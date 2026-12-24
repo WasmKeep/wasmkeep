@@ -49,6 +49,7 @@ pub(super) fn verify(
         ts,
         body: body.to_owned(),
         sender: None,
+        arrived: (std::time::Instant::now(), now),
     })
 }
 
@@ -87,6 +88,57 @@ pub(crate) struct Signed {
     /// The node its [`SENDER`] names, bound to this signature and checked
     /// a live node of this app; `None` only before that check.
     pub(crate) sender: Option<String>,
+    /// When this node checked it, by its two clocks: as the request's head
+    /// arrived, its body still to come.
+    pub(super) arrived: (std::time::Instant, u64),
+}
+
+/// Until when an event may start for a node's call (ADR 0058, section 1.2):
+/// [`FORWARD_TIMEOUT`] after it was sent, when its sender gave up. On the
+/// request, from the check of its signature to the actor's queue.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartBy {
+    /// By the clock that nobody sets, and never later than the limit after
+    /// it arrived: a sender whose clock is ahead gains nothing more.
+    at: std::time::Instant,
+    /// And by the wall clock (ms), which also counts a machine's sleep.
+    wall_ms: u64,
+}
+
+impl StartBy {
+    pub(super) fn new(signed: &Signed, limit: Duration) -> Self {
+        let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        let (at, now) = signed.arrived;
+        let wall_ms = signed.ts.saturating_add(limit_ms);
+        let left = Duration::from_millis(wall_ms.saturating_sub(now)).min(limit);
+        Self {
+            at: at + left,
+            wall_ms,
+        }
+    }
+
+    pub(crate) fn passed(&self) -> bool {
+        self.passed_at(std::time::Instant::now(), now_ms())
+    }
+
+    pub(super) fn passed_at(&self, now: std::time::Instant, wall_ms: u64) -> bool {
+        now > self.at || wall_ms > self.wall_ms
+    }
+}
+
+/// This node's hold on the actor that makes a call, on the call's request.
+///
+/// Read once the call is signed, and where it starts on this node: a process
+/// that was stopped (a paused machine) while its lease ran out may go on for
+/// a moment with an event it should have cut, and the actor may have been
+/// restored elsewhere meanwhile (ADR 0058, section 1.2).
+#[derive(Debug, Clone)]
+pub(crate) struct CallerHold(pub(crate) LeaseView);
+
+impl CallerHold {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.0.is_valid()
+    }
 }
 
 /// What a hop's [`INTERNAL`] signature makes of a request

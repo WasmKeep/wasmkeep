@@ -4,8 +4,26 @@
 
 ### Breaking changes
 
+- **`wasmkeep actor restore` needs every node of the app on 0.19,** stopped nodes
+  included, and the restored actor answers `503` for about 31 s before it runs
+  again: no call it sent before can still arrive then. Restore no single actor
+  during the upgrade, with a 0.18 command either
+  ([what to change](../deploy/upgrading-to-0.19.md#actor-restore),
+  [#992](https://github.com/WasmKeep/wasmkeep/pull/992)).
+- **Names that start with `WASMKEEP_HOST_` are the host's.** `deploy --config`,
+  `--requires`, `--env`, `--front-env`, `[dev] env` and `secrets set` refuse one: a
+  node with one in such a file does not start. A value that a running app has under
+  one is no longer read
+  ([what to look for](../deploy/upgrading-to-0.19.md#names-that-start-with-wasmkeep_host_),
+  [#992](https://github.com/WasmKeep/wasmkeep/pull/992)).
+
 ### Added
 
+- **An actor can tell that it was restored:** `env.get("WASMKEEP_HOST_INCARNATION")`
+  answers its [incarnation](../concepts.md#incarnations) in every event, from every
+  SDK that reads the environment. It changes with each restore
+  ([#940](https://github.com/WasmKeep/wasmkeep/issues/940),
+  [#992](https://github.com/WasmKeep/wasmkeep/pull/992)).
 - **`wasmkeep deploy --replace-lost-version` replaces a current version whose
   manifest, or a configuration, is gone from the bucket,** and keeps the app's
   actors and files. Before, every deploy and rollback was refused

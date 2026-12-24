@@ -69,6 +69,11 @@ impl ActorState {
     }
 }
 
+/// The marker of a restore: `operator_restore` in the database it leaves.
+fn mark_of(intent: &RestoreIntent) -> String {
+    format!("{} {}", intent.written_at_ms, intent.id)
+}
+
 enum Restored {
     End(&'static str, String),
     Retry,
@@ -217,6 +222,15 @@ impl ActorState {
             intent.written_at_ms,
             &intent.id,
         ) {
+            // Its reset landed and this node (or one lost since) could not
+            // say so: the wait is this node's to end now.
+            let mark = mark_of(&intent);
+            if outcome == "done"
+                && self.restore_meta(wasmkeep_cluster::restore_wait::KEY).await
+                    == Ok(Some(wasmkeep_cluster::restore_wait::waiting(&mark)))
+            {
+                self.begin_wait(&mark);
+            }
             let marks = self.delete_marks().await;
             if marks.is_err() || !self.fence().await {
                 return Restored::Retry;
@@ -524,7 +538,7 @@ impl ActorState {
         } else {
             None
         };
-        let mark = format!("{} {}", intent.written_at_ms, intent.id);
+        let mark = mark_of(&intent);
         let fresh_entry = entry.clone();
         let cleanup_debt = stale_debt.clone();
         let replacement = format!("restore {txid} {mark}");
@@ -532,6 +546,10 @@ impl ActorState {
             for (key, value) in [
                 (OPERATOR_DELETE_KEY, delete.unwrap_or_default()),
                 (wasmkeep_cluster::incarnation::COUNTED_KEY, mark.clone()),
+                (
+                    wasmkeep_cluster::restore_wait::KEY,
+                    wasmkeep_cluster::restore_wait::waiting(&mark),
+                ),
                 (OPERATOR_RESTORE_KEY, mark),
                 ("restore_stale_alarms", stale_debt),
                 ("replaced", replacement),
@@ -578,6 +596,11 @@ impl ActorState {
             return Restored::Retry;
         }
         let head = replica.head();
+        // It is another past's from here on: whoever holds it next waits,
+        // this node too, from now. What this hold knew of its incarnation is
+        // the replaced database's.
+        self.incarnation = None;
+        self.begin_wait(&mark_of(&intent));
         // ADR 0054, amendment 16: the database replaced under this hold,
         // an entry an earlier release left in the ended index is no longer
         // true. This hold's release clears it, or idle expiry would skip

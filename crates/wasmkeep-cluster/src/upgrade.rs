@@ -1049,6 +1049,14 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["actor-restore", "blobs", crate::incarnation::WORD]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
+    // From 0.19, gated as version 2 is: a node before it would restore the
+    // actor and let it run at once (ADR 0058, section 1.2).
+    row(
+        "wasmkeep-restore 3",
+        m(0, 19),
+        Rule::Gate(&crate::actor_restore::NEEDS),
+        "a_later_header_is_never_read_as_a_known_one",
+    ),
     // An actor's incarnation (ADR 0049, amendment of 2026-12-22): the
     // hash two headers of a call carry. An older node sends neither, and
     // is sent none it would have to verify.

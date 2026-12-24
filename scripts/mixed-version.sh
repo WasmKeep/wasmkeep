@@ -93,6 +93,11 @@
 #   an actor the old node owns is done there and counted by nobody: the
 #   actor's incarnation is another one after the upgrade. With every node
 #   new a restore is done, and counted;
+# - the wait after `actor restore` (ADR 0058, section 1.2, from a new side
+#   of 0.19): beside a node of the old release the new CLI refuses it,
+#   naming the node, and a `wasmkeep-restore 3` request that reaches the
+#   old node as the owner is refused by it and replaces nothing. With every
+#   node new the restored actor answers 503 with a retry time, then runs;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -422,6 +427,10 @@ gate_marker=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.17 && ! minor_ge "$old_minor" 0.17; then gate_marker=1; fi
 # Incarnations on calls, and operator restores that count in them (ADR
 # 0049, amendment of 2026-12-22): a capability word, from 0.18.
+# A restored actor's wait (ADR 0058, section 1.2): a capability word and the
+# request's third version, from 0.19.
+gate_restore_wait=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.19 && ! minor_ge "$old_minor" 0.19; then gate_restore_wait=1; fi
 gate_incarnations=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.18 && ! minor_ge "$old_minor" 0.18; then gate_incarnations=1; fi
 # Then the old side is 0.12, which has `peer-held`: the counter's class is
@@ -1892,6 +1901,60 @@ incarnations_new() {
   else fail "actor restore on a cluster of $(versions): exit $RC, incarnation '$before' then '$after' (want .0 then .1): $OUT"; fi
 }
 
+# ---------------------------------------------------------------- the wait after a restore
+# Beside c on the old release, a and b new.
+restore_wait_mixed() {
+  local key id=00000000000000a3 before ended deadline
+  pin_actor rsw a || return
+  req_retry 20 POST a /actor/t/rsw/durable
+  run_cli restore-wait-mixed new actor restore --app "$APP" --bucket "$BUCKET" t/rsw --txid "$(head_txid rsw)"
+  if [ "$RC" != 0 ] && [[ $OUT == *"node c lacks"* ]] && [[ $OUT == *restore-wait* ]] && [ -z "$(restore_keys rsw)" ]; then
+    pass "actor restore by the new CLI beside c ($old_label) is refused, naming it: $OUT"
+  else fail "actor restore by the new CLI beside c ($old_label): exit $RC, keys '$(restore_keys rsw)': $OUT"; fi
+  # A request of the old CLI waits at a, which does not carry it out. Taken
+  # back, and staged as version 3 for an actor c holds.
+  run_cli restore-wait-old-cli old actor restore --app "$APP" --bucket "$BUCKET" t/rsw --txid "$(head_txid rsw)" --no-wait
+  sleep 8
+  key=$(restore_keys rsw | grep -E '/[0-9a-f]{16}$' || true)
+  if [ "$RC" = 0 ] && [ -n "$key" ] && [ "$(restore_keys rsw | wc -l)" = 2 ]; then
+    pass "a request of the $old_short CLI is not carried out by a (new) while c is on $old_short"
+  else fail "a request of the $old_short CLI at a (new): exit $RC, keys '$(restore_keys rsw)': $OUT"; return; fi
+  s3 "$key" -o "$run/restore-old" || true
+  s3 "$key.ltx" -o "$run/restore-wait.ltx" || true
+  del_obj "$key"; del_obj "$key.ltx"
+  sed '1s/.*/wasmkeep-restore 3/' "$run/restore-old" > "$run/restore-v3"
+  pin_actor rsw c || return
+  req_retry 20 POST c /actor/t/rsw/durable; before=$RB
+  key=${key%/*}/$id
+  s3 "$key.ltx" -X PUT --data-binary "@$run/restore-wait.ltx" >/dev/null || fail "staging the restore's data failed"
+  s3 "$key" -X PUT --data-binary "@$run/restore-v3" >/dev/null || fail "staging the version 3 request failed"
+  s3 control/changed -X PUT --data-binary "$id" >/dev/null || fail "announcing the version 3 request failed"
+  ended=""; deadline=$((SECONDS + 60))
+  while [ $SECONDS -lt $deadline ]; do
+    ended=$(restore_keys rsw | grep "/$id\.[a-z]*$" | grep -v '\.ltx$' || true)
+    [ -z "$ended" ] || break
+    sleep 1
+  done
+  req_retry 20 GET c /actor/t/rsw/durable
+  if [ "$ended" = "$key.refused" ] && [ "$RB" = "$before" ]; then
+    pass "a version 3 request at c ($old_short, the owner) is refused by it and replaces nothing (t/rsw still $RB)"
+  else fail "a version 3 request at c ($old_short, on '$(holder t/rsw)'): outcome '$ended', t/rsw '$before' then '$RB'"; fi
+}
+# Every node new: the restore is done, the actor waits, then runs.
+restore_wait_new() {
+  local started waited
+  run_cli restore-wait-new new actor restore --app "$APP" --bucket "$BUCKET" t/rsw --txid "$(head_txid rsw)"
+  started=$SECONDS
+  req GET a /actor/t/rsw/durable
+  if [ "$RC" = 0 ] && [ "$RS" = 503 ] && grep -qi '^retry-after: ' "$run/resp.head"; then
+    pass "actor restore on a cluster of $(versions) is done, and the actor answers 503 with a retry time: $OUT"
+  else fail "actor restore on a cluster of $(versions): exit $RC, then $RS '$RB': $OUT"; fi
+  req_retry 90 GET a /actor/t/rsw/durable
+  waited=$((SECONDS - started))
+  if [ "$RS" = 200 ] && [ $waited -ge 25 ]; then pass "the restored actor runs again after about $waited s"
+  else fail "the restored actor after $waited s: $RS '$RB' (want 200 after about 31 s)"; fi
+}
+
 # ---------------------------------------------------------------- CLI skew
 # One CLI drains a node and puts it back, the new CLI reading the state.
 drain_by() { # drain_by CLI ID
@@ -2491,6 +2554,11 @@ if [ $gated = 1 ]; then
     incarnations_mixed
     begin "gate-finalize-beside-$old_short"
   fi
+  if [ $gate_restore_wait = 1 ]; then
+    begin "restore-wait-beside-$old_short"
+    restore_wait_mixed
+    begin "gate-finalize-beside-$old_short"
+  fi
   # What the refusal sends the operator to: refused too, naming the node.
   run_cli finalize-mixed new cluster upgrade finalize --bucket "$BUCKET" --app "$APP" --yes
   if [ "$RC" != 0 ] && [[ $OUT == *"c ($old_label"* ]]; then
@@ -2667,6 +2735,7 @@ if [ $gated = 1 ]; then
   fi
   if [ $gate_rewrite = 1 ]; then no_second_write "before the finalize"; fi
   if [ $gate_incarnations = 1 ]; then incarnations_new; fi
+  if [ $gate_restore_wait = 1 ]; then restore_wait_new; fi
   if [ $gate_move_ids = 1 ]; then
     move_twice ids-before
     if [ "$MV1|$MV2|$MVKEYS" = "0|0|mv-nobody " ]; then

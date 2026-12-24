@@ -12,18 +12,18 @@ use super::restore::{
     actor_restore_meta, actor_restore_outcome, actor_restore_stage, actor_restore_submit,
 };
 
-type Store = Arc<dyn ObjectStore>;
-type Stage = (Vec<u8>, wasmkeep_cluster::actor_restore::Request);
+pub(super) type Store = Arc<dyn ObjectStore>;
+pub(super) type Stage = (Vec<u8>, wasmkeep_cluster::actor_restore::Request);
 
 const CALLER: &str = "x-wasmkeep-caller-incarnation";
 const CALLEE: &str = "x-wasmkeep-incarnation";
 
 /// A node serving the test actor as `t`, wake-ups never placed elsewhere.
-async fn node_t(id: &str, data: &Path, store: &Store) -> Node {
+pub(super) async fn node_t(id: &str, data: &Path, store: &Store) -> Node {
     node_as(id, data, store, test_actor_wasm(), |_| {}).await
 }
 
-async fn node_as(
+pub(super) async fn node_as(
     id: &str,
     data: &Path,
     store: &Store,
@@ -80,11 +80,15 @@ async fn header_seen(addr: SocketAddr, from: &str, to: &str, name: &str) -> Stri
     }
 }
 
-/// The incarnation of `t/<name>`: what it is told it is, which is also
-/// what an actor it calls is told of it. Checked to be `<scope>.<n>`.
-async fn incarnation(addr: SocketAddr, name: &str) -> String {
+/// The incarnation of `t/<name>`: what it is told it is, on a call and in
+/// its environment, which is also what an actor it calls is told of it.
+/// Checked to be `<scope>.<n>`.
+pub(super) async fn incarnation(addr: SocketAddr, name: &str) -> String {
     let own = header_seen(addr, "maker", name, CALLEE).await;
     assert_eq!(header_seen(addr, name, "echo", CALLER).await, own);
+    let env = format!("/actor/t/{name}/env?name=WASMKEEP_HOST_INCARNATION");
+    let env = send_runnable(addr, "GET", &env, "").await;
+    assert_eq!(env.body.trim(), format!("{own} wasi=unset"));
     let (scope, n) = own.split_once('.').unwrap_or_else(|| panic!("{own}"));
     assert!(
         scope.len() == 16 && scope.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -101,11 +105,11 @@ async fn write_again(addr: SocketAddr) {
     assert_eq!(r.status, 200, "{}", r.body);
 }
 
-fn scope(incarnation: &str) -> &str {
+pub(super) fn scope(incarnation: &str) -> &str {
     incarnation.split_once('.').unwrap().0
 }
 
-fn count(incarnation: &str) -> u64 {
+pub(super) fn count(incarnation: &str) -> u64 {
     incarnation.split_once('.').unwrap().1.parse().unwrap()
 }
 
@@ -134,7 +138,11 @@ impl Given {
 }
 
 /// `stage` with its host metadata changed by `edit`.
-fn edited(name: &str, stage: &Stage, edit: impl FnOnce(&mut wasmkeep_storage::ActorDb)) -> Stage {
+pub(super) fn edited(
+    name: &str,
+    stage: &Stage,
+    edit: impl FnOnce(&mut wasmkeep_storage::ActorDb),
+) -> Stage {
     let txid = wasmkeep_storage::ltx::decode(&stage.0)
         .unwrap()
         .header
@@ -177,7 +185,7 @@ fn rebuilt(
 
 /// Leaves `stage` as the whole history of `t/<name>`, at its head: what a
 /// restore by a node of another version left. No node runs meanwhile.
-async fn replace_history(store: &Store, name: &str, stage: &Stage) {
+pub(super) async fn replace_history(store: &Store, name: &str, stage: &Stage) {
     let keys = actor_keys(store, name).await;
     let prefix = format!("{}/", test_key(Family::History, &format!("t/{name}")));
     let head = wasmkeep_cluster::replication::plan_restore(
@@ -215,7 +223,7 @@ async fn replace_history(store: &Store, name: &str, stage: &Stage) {
 
 /// What an `actor restore` to `stage` by a node before 0.18 leaves: the
 /// marker of the restore, and the snapshot's own metadata for the rest.
-fn restored_by_0_17(name: &str, stage: &Stage, marker: &str) -> Stage {
+pub(super) fn restored_by_0_17(name: &str, stage: &Stage, marker: &str) -> Stage {
     edited(name, stage, |db| {
         db.set_meta("operator_restore", marker).unwrap();
         db.set_meta("replaced", &format!("restore 9 {marker}"))
@@ -224,7 +232,7 @@ fn restored_by_0_17(name: &str, stage: &Stage, marker: &str) -> Stage {
 }
 
 /// Restores `t/<name>` to `stage` and waits until it is done.
-async fn restore(store: &Store, name: &str, id: u32, stage: &Stage) {
+pub(super) async fn restore(store: &Store, name: &str, id: u32, stage: &Stage) {
     let key = actor_restore_submit(store, name, &format!("{id:016x}"), stage).await;
     actor_restore_outcome(store, &key, "done").await;
 }
@@ -336,7 +344,7 @@ async fn a_restore_adds_one_to_the_count_of_what_it_replaces() {
     }
     // A request of a node before 0.18 is carried out, and counted, too.
     let body = String::from_utf8(stage.1.encode()).unwrap();
-    let v1 = body.replacen("wasmkeep-restore 2\n", "wasmkeep-restore 1\n", 1);
+    let v1 = body.replacen("wasmkeep-restore 3\n", "wasmkeep-restore 1\n", 1);
     assert_ne!(v1, body);
     let key = wasmkeep_cluster::control::checked_restore_key(
         &StateRoot::new("", "default", "default"),
@@ -593,7 +601,8 @@ async fn a_restore_nothing_counted_begins_another_life_once() {
         let dir = tempfile::tempdir().unwrap();
         let a = node_t(&format!("n{i}"), dir.path(), &store).await;
         let now = given.new_one(incarnation(a.addr, "x").await, "restored, not counted");
-        assert_eq!(count(&now), 0);
+        // 1, not 0: `.0` says "never restored" (ADR 0058, section 1.1).
+        assert_eq!(count(&now), 1);
         // In the bucket, though no event wrote anything.
         let life = actor_restore_meta(&store, "x", LIFE_KEY).await;
         assert_eq!(
@@ -725,11 +734,21 @@ async fn a_restore_waits_until_every_node_announces_the_word() {
         assert!(store.head(&outcome).await.is_err(), "{suffix}");
     }
     assert_eq!(count(&incarnation(a.addr, "x").await), 0);
-    // Upgraded.
+    // On 0.18: it would run a call from before the restore (ADR 0058,
+    // section 1.2).
+    let half = beat("default/default", now_ms(), " incarnations");
+    store.put(&old, half.into()).await.unwrap();
+    tokio::time::sleep(settle + Duration::from_secs(1)).await;
+    let done = Key::from(format!("{key}.done"));
+    assert!(store.head(&done).await.is_err(), "restored beside a 0.18");
+    // Upgraded, after a while on a version that has neither word.
+    let none = beat("default/default", now_ms(), "");
+    store.put(&old, none.into()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
     store
         .put(
             &old,
-            beat("default/default", now_ms(), " incarnations").into(),
+            beat("default/default", now_ms(), " incarnations restore-wait").into(),
         )
         .await
         .unwrap();

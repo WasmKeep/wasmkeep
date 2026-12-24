@@ -93,6 +93,7 @@ pub(super) fn state(
         owner_hint: None,
         behind_deploy: false,
         activation_interrupted: false,
+        waiting: None,
         egress: Arc::default(),
         guest_log: crate::guest_log::GuestLog::default(),
         residency,

@@ -417,6 +417,66 @@ async fn an_old_view_never_takes_the_callers_incarnation_out_of_a_call() {
     }
 }
 
+/// A call is sent only while this node holds its caller, checked once it is
+/// signed: a process paused past its lease sends nothing for an actor that
+/// may have been restored elsewhere (ADR 0058, section 1.2).
+#[tokio::test]
+async fn a_call_is_not_sent_once_this_node_lost_its_caller() {
+    let target = ActorAddress::new("t", "room", "a").unwrap();
+    for held in [true, false] {
+        let (base, captured) = recorder().await;
+        let me = sender(&base).await;
+        let (view, validity) = LeaseView::lapsable(1);
+        let mut req = Request::post("/")
+            .header(CALLER, "t/room/caller")
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .unwrap();
+        req.extensions_mut().insert(CallerHold(view));
+        if !held {
+            validity.invalidate();
+        }
+        let answer = me.call("owner", &target, &[], req).await;
+        assert_eq!(answer.is_ok(), held, "{answer:?}");
+        assert_eq!(captured.0.lock().unwrap().len(), usize::from(held));
+    }
+}
+
+/// Until when a call may start: the limit after it was signed, whichever
+/// clock says so first, and never later than the limit after it arrived.
+#[test]
+fn a_call_may_start_until_its_sender_gave_up() {
+    let limit = Duration::from_secs(30);
+    let at = std::time::Instant::now();
+    let now = 1_000_000_000;
+    let by = |ts: u64| {
+        let signed = Signed {
+            mac: [0; 32],
+            ts,
+            body: String::new(),
+            sender: None,
+            arrived: (at, now),
+        };
+        StartBy::new(&signed, limit)
+    };
+    // (signed at, and how long after its arrival it may still start)
+    for (ts, left_ms) in [
+        (now, 30_000),
+        (now - 10_000, 20_000),
+        (now - 30_000, 0),
+        (now - 45_000, 0),
+        // Ahead of this node's clock: no more than from its arrival.
+        (now + 5_000, 30_000),
+    ] {
+        let by = by(ts);
+        let left = Duration::from_millis(left_ms);
+        let wall = ts + 30_000;
+        assert!(!by.passed_at(at + left, wall), "{ts}");
+        let more = left + Duration::from_millis(1);
+        assert!(by.passed_at(at + more, 0), "{ts}: the steady clock");
+        assert!(by.passed_at(at, wall + 1), "{ts}: the wall clock");
+    }
+}
+
 /// The gate of `actor restore` opens once every node has announced the word
 /// for as long as a call sent by a view from before may still run.
 #[tokio::test]

@@ -66,6 +66,7 @@ mod rebalancing;
 pub(crate) mod reclaim;
 mod removal;
 mod requests;
+mod restore_wait;
 mod restores;
 mod routing;
 mod slow_routes;
@@ -507,6 +508,8 @@ struct ServiceInner {
     /// [`ActorConfig::no_alarms`]: this node's timer fires nothing.
     no_alarms: bool,
     restoring: std::sync::Mutex<std::collections::HashMap<ActorAddress, usize>>,
+    /// The restored actors that wait on this node before they run again.
+    restore_waits: restore_wait::Waits,
     tenant: String,
     wall: Duration,
     sockets: Arc<Sockets>,
@@ -1651,6 +1654,7 @@ impl ActorService {
             socket_queued_bytes: self.inner.sockets.budget.queued_bytes().in_use(),
             socket_queued_bytes_limit: self.inner.sockets.budget.queued_bytes().cap(),
             resident: self.resident(),
+            restored_waiting: self.inner.restore_waits.waiting(),
             websockets: self.websockets(),
             classes: self.class_names().len(),
             not_ready: self.not_ready(),
@@ -1832,11 +1836,15 @@ pub(crate) const FRONT_NAME: &str = "main";
 
 /// Who makes an `actors.call`: an actor, or the app's front (ADR 0023).
 /// The front is never in a call chain: it cannot be called back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Caller {
-    /// An actor, and its incarnation if it has one yet (ADR 0049,
-    /// amendment of 2026-12-22).
-    Actor(ActorAddress, Option<Arc<str>>),
+    /// An actor, its incarnation if it has one yet (ADR 0049, amendment of
+    /// 2026-12-22), and in a cluster this node's hold on it.
+    Actor(
+        ActorAddress,
+        Option<Arc<str>>,
+        Option<crate::cluster::CallerHold>,
+    ),
     Front,
 }
 
@@ -1845,7 +1853,7 @@ impl Caller {
     /// percent-encoded), or `<tenant>/_front/main`.
     pub(crate) fn value(&self, tenant: &str) -> String {
         match self {
-            Self::Actor(a, _) => encode_address(a),
+            Self::Actor(a, ..) => encode_address(a),
             Self::Front => format!("{tenant}/{FRONT_CLASS}/{FRONT_NAME}"),
         }
     }
@@ -1854,7 +1862,7 @@ impl Caller {
     /// for an actor whose first `on-init` is not recorded yet.
     pub(crate) fn incarnation(&self) -> Option<&str> {
         match self {
-            Self::Actor(_, incarnation) => incarnation.as_deref(),
+            Self::Actor(_, incarnation, _) => incarnation.as_deref(),
             Self::Front => None,
         }
     }
@@ -1868,11 +1876,19 @@ struct CallContext {
     /// Its incarnation when the event started; none once it deleted itself
     /// durably.
     incarnation: Option<Arc<str>>,
+    /// This node's hold on it, in a cluster.
+    hold: Option<crate::cluster::CallerHold>,
     /// Actors waiting on this event; calling any of them would deadlock.
     chain: Chain,
     /// When this event's calls give up (ADR 0025): its wall less the
     /// margin it keeps to answer with what they returned.
     deadline: tokio::time::Instant,
+}
+
+impl CallContext {
+    fn caller(&self) -> Caller {
+        Caller::Actor(self.me.clone(), self.incarnation.clone(), self.hold.clone())
+    }
 }
 
 /// What an actor's event keeps of its wall after its calls give up, so it

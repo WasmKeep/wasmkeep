@@ -302,6 +302,12 @@ pub(super) fn render_page(
         "Actors resident in memory.",
         gauges.resident,
     );
+    gauge(
+        &mut out,
+        "wasmkeep_restored_actors_waiting",
+        "Restored actors that answer 503 on this node until no call sent before the restore can still start.",
+        gauges.restored_waiting,
+    );
     for (name, help, value) in [
         (
             "wasmkeep_socket_sessions",

@@ -488,6 +488,13 @@ impl ServiceInner {
                 },
             )
             .await;
+        // Restored, and it must wait: an answer before the 101, with when to
+        // come back.
+        if matches!(result, Ok(Err(OpenFailure::NotNow(_))))
+            && let Some(left) = self.restore_waits.left(&address)
+        {
+            return Err(crate::websocket::OpenError::Restored(left));
+        }
         let by_guest = matches!(result, Ok(Ok(Err(_))));
         // Only the guest's own reason reaches the client; host failures
         // (bucket errors, traps, node names) are logged, not shown.

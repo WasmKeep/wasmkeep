@@ -35,28 +35,46 @@ enum Found {
     Uncounted(String),
 }
 
-/// The operator restore of `db` that nothing counted, if any.
-fn uncounted_restore(db: &mut ActorDb) -> Result<Option<String>, wasmkeep_storage::SqlError> {
-    let Some(marker) = db.meta(OPERATOR_RESTORE_KEY)? else {
+/// The last operator restore of `db`, by its marker, and whether nothing
+/// counted it. One read for an actor never restored.
+fn last_restore(db: &mut ActorDb) -> Result<Option<(String, bool)>, wasmkeep_storage::SqlError> {
+    let Some(marker) = db.meta(OPERATOR_RESTORE_KEY)?.filter(|m| !m.is_empty()) else {
         return Ok(None);
     };
     let counted = db.meta(COUNTED_KEY)?;
-    Ok(uncounted(Some(&marker), counted.as_deref()).map(str::to_owned))
+    let uncounted = uncounted(Some(&marker), counted.as_deref()).is_some();
+    Ok(Some((marker, uncounted)))
+}
+
+/// The operator restore of `db` that nothing counted, if any.
+fn uncounted_restore(db: &mut ActorDb) -> Result<Option<String>, wasmkeep_storage::SqlError> {
+    Ok(last_restore(db)?.and_then(|(marker, uncounted)| uncounted.then_some(marker)))
 }
 
 fn read(epoch: &str, db: &mut ActorDb) -> Result<Found, String> {
+    read_with_restore(epoch, db).map(|(found, _)| found)
+}
+
+/// [`read`], and the last operator restore ([`last_restore`]) of a life that
+/// has one.
+fn read_with_restore(
+    epoch: &str,
+    db: &mut ActorDb,
+) -> Result<(Found, Option<(String, bool)>), String> {
     let failed = |e| format!("reading the incarnation: {e}");
     let life = db.meta(LIFE_KEY).map_err(failed)?;
     let life = life_of(life.as_deref())?;
     if life.is_none() && db.meta(INIT_VERSION_KEY).map_err(failed)?.is_none() {
-        return Ok(Found::None);
+        return Ok((Found::None, None));
     }
-    if let Some(marker) = uncounted_restore(db).map_err(failed)? {
-        return Ok(Found::Uncounted(marker));
+    let restore = last_restore(db).map_err(failed)?;
+    if let Some((marker, true)) = &restore {
+        return Ok((Found::Uncounted(marker.clone()), restore));
     }
     let restores = db.meta(RESTORES_KEY).map_err(failed)?;
     let restores = restores_of(restores.as_deref())?;
-    Ok(Found::Value(value(epoch, life, restores).into()))
+    let value = value(epoch, life, restores).into();
+    Ok((Found::Value(value), restore))
 }
 
 /// Records in `db` that `on-init` succeeded for component `version`. The
@@ -96,6 +114,10 @@ pub(super) struct Known {
     pub(super) value: Option<Arc<str>>,
     /// The operator restore found uncounted, until a new life is recorded.
     uncounted: Option<String>,
+    /// The last operator restore, and whether nothing counted it, until
+    /// this hold found that the actor need not wait for it any more
+    /// (ADR 0058, section 1.2).
+    restore: Option<(String, bool)>,
 }
 
 impl ActorState {
@@ -111,17 +133,36 @@ impl ActorState {
         {
             return Ok(());
         }
-        let (value, uncounted) = match read(&self.epoch, db)? {
+        let (found, restore) = read_with_restore(&self.epoch, db)?;
+        let (value, uncounted) = match found {
             Found::None => (None, None),
             Found::Value(value) => (Some(value), None),
             Found::Uncounted(marker) => (None, Some(marker)),
         };
+        if restore.is_none() {
+            // Once per hold: a life that no restore made.
+            self.forget_wait();
+        }
         self.incarnation = Some(Known {
             hold,
             value,
             uncounted,
+            restore,
         });
         Ok(())
+    }
+
+    /// The restore this hold's database names, and whether nothing counted
+    /// it, while the actor may have to wait for it.
+    pub(super) fn last_restore(&self) -> Option<(String, bool)> {
+        self.incarnation.as_ref()?.restore.clone()
+    }
+
+    /// The actor need not wait, or no longer: not asked again of this hold.
+    pub(super) fn restore_waited(&mut self) {
+        if let Some(known) = self.incarnation.as_mut() {
+            known.restore = None;
+        }
     }
 
     /// A node before 0.18 restored this actor and counted nothing: begins a
@@ -129,7 +170,8 @@ impl ActorState {
     /// and not one more on the count: the snapshot it was restored from may
     /// name an earlier life or count, so any value made from it may have
     /// been given before. In the bucket before this returns, so that the
-    /// restored actor never speaks under a value a failover takes back.
+    /// restored actor never speaks under a value a failover takes back. Its
+    /// count starts at 1: `.0` says "never restored" (ADR 0058, section 1.1).
     pub(super) async fn begin_life_after_uncounted(&mut self) -> Result<(), String> {
         let Some(marker) = self.incarnation.as_ref().and_then(|k| k.uncounted.clone()) else {
             return Ok(());
@@ -140,7 +182,7 @@ impl ActorState {
         let found = with_db(&mut live.store, move |db| {
             db.set_metas(&[
                 (LIFE_KEY, &life),
-                (RESTORES_KEY, "0"),
+                (RESTORES_KEY, "1"),
                 (COUNTED_KEY, &marker),
             ])
             .map_err(|e| format!("recording a new life: {e}"))?;
@@ -176,7 +218,15 @@ impl ActorState {
             hold,
             value,
             uncounted: None,
+            restore: None,
         });
+    }
+
+    /// The actor's life ends here: the next one's incarnation is not this
+    /// one's, and it waits for no restore.
+    pub(super) fn end_incarnation(&mut self) {
+        self.incarnation = None;
+        self.forget_wait();
     }
 
     /// The incarnation the running event has, if any.

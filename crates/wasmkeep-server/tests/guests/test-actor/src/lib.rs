@@ -31,6 +31,7 @@
 //! - `POST /call-many?to=A,B,...&path=P`: one `calls::call_many` with a
 //!   POST P to each address (comma-separated, P percent-encoded); answers
 //!   each entry as `/call` does, joined by ` | `, in input order
+//!   (`&times=N`: the batch N times in one event, the last one's answers)
 //! - `POST /sleep?ms=MS`: waits MS on the host clock (no CPU used), counts
 //!   in `slept`; `GET /slept`
 //! - `POST /durable`: adds 1 to `durable` with `exec-durable`; answers the
@@ -89,6 +90,11 @@
 //!   N responses from `127.0.0.1:P/stall` as `/fetch-park` does, then
 //!   clear the alarm (`clear`) or move it an hour out
 //! - `GET /env?name=N`: `env.get(N)`, and whether WASI saw N
+//! - `GET /told`: what `env.get("WASMKEEP_HOST_INCARNATION")` last answered
+//!   in each kind of event of an actor whose name starts with `told`
+//!   (`init`, `alarm`, `open`, `message`, `close`), as `KIND=VALUE` lines
+//! - `POST /delete-durable?then=told`: what it answers after the delete, in
+//!   the same event
 //! - `POST /fields?n=N&bytes=B`: holds N `wasi:http` `fields` of one
 //!   B-byte header each, then drops them; answers `held N`, or `err:E` for
 //!   the first one refused (past the store's table, the call traps)
@@ -153,6 +159,26 @@ fn on_alarm_does(mode: i64, at: u64) {
     set("observed_after", alarm_value());
 }
 
+/// The actor's incarnation, by the host (`none` if it says nothing).
+fn told() -> String {
+    env::get("WASMKEEP_HOST_INCARNATION").unwrap_or_else(|| "none".into())
+}
+
+/// Keeps what the host says of the actor in this event, of kind `kind`, for
+/// `GET /told`: actors named `told...` only.
+fn keep_told(kind: &str) {
+    if actors::self_address().name.starts_with("told") {
+        let _ = storage::exec(
+            "CREATE TABLE IF NOT EXISTS told (kind TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            &[],
+        );
+        let _ = storage::exec(
+            "INSERT OR REPLACE INTO told VALUES (?1, ?2)",
+            &params![kind, told()],
+        );
+    }
+}
+
 fn count(table: &str) -> i64 {
     storage::query(&format!("SELECT count(*) AS n FROM {table}"), &[])
         .ok()
@@ -172,6 +198,7 @@ impl Actor for TestActor {
         ] {
             storage::exec(sql, &[]).map_err(|e| e.to_string())?;
         }
+        keep_told("init");
         // Actors named alarm-on-init... set an alarm from on-init, 1.5 s out.
         if actors::self_address().name.starts_with("alarm-on-init") && alarms::get_alarm().is_none()
         {
@@ -213,6 +240,7 @@ impl Actor for TestActor {
         if path.contains("refuse") {
             return Err("go away".into());
         }
+        keep_told("open");
         if path == "/slow-close" {
             // The writer starts after this hook: fill all 256 frame permits
             // deterministically, without relying on OS TCP buffer sizes.
@@ -228,6 +256,7 @@ impl Actor for TestActor {
     }
 
     fn on_websocket_message(conn: u64, msg: wasmkeep_sdk::Message) {
+        keep_told("message");
         // `sleep:N`: a slow event of N ms, echoed after; `hush:N`: the
         // same, not echoed.
         if let wasmkeep_sdk::Message::Text(t) = &msg {
@@ -248,6 +277,7 @@ impl Actor for TestActor {
     }
 
     fn on_websocket_close(_conn: u64, code: u16, _reason: String) {
+        keep_told("close");
         set("ws_closed", get("ws_closed") + 1);
         set("ws_close_code", i64::from(code));
     }
@@ -256,6 +286,7 @@ impl Actor for TestActor {
         let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
         storage::exec("INSERT INTO attempts VALUES (?1)", &params![now])
             .map_err(|e| e.to_string())?;
+        keep_told("alarm");
         match get("delete_on_alarm") {
             2 => return storage::delete_self_durable().map_err(|e| e.to_string()),
             3 => {
@@ -597,6 +628,9 @@ impl http::Guest for TestActor {
                         (a.to_owned(), request)
                     })
                     .collect();
+                for _ in 1..num("times") {
+                    calls::call_many(&entries);
+                }
                 calls::call_many(&entries)
                     .into_iter()
                     .map(answer)
@@ -951,6 +985,18 @@ impl http::Guest for TestActor {
                 let name = "A".repeat(usize::try_from(num("mb")).unwrap_or(0) << 20);
                 format!("{:?}", env::get(&name))
             }
+            (Method::Get, "/told") => storage::query("SELECT kind, value FROM told ORDER BY kind", &[])
+                .map(|rows| {
+                    let text = |i, column| match rows.get(i, column) {
+                        Some(Value::Text(t)) => t.clone(),
+                        _ => String::new(),
+                    };
+                    (0..rows.len())
+                        .map(|i| format!("{}={}", text(i, "kind"), text(i, "value")))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
             (Method::Get, "/env") => {
                 // `env.get`, and whether the same name leaked into the WASI
                 // environment (it must not).
@@ -1005,6 +1051,7 @@ impl http::Guest for TestActor {
                         Err(e) => format!("err:{:?}", e.kind),
                     }
                 }
+                Ok(()) if query_param(&full, "then").as_deref() == Some("told") => told(),
                 Ok(()) => "deleted".to_owned(),
                 Err(e) => {
                     http::respond(out, 503, "text/plain", format!("{e:?}\n").as_bytes());

@@ -120,6 +120,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -4253,6 +4254,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -4444,6 +4446,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -4859,6 +4862,7 @@ async fn a_full_signature_record_still_accepts_control_calls() {
             ts: now,
             body: String::new(),
             sender: None,
+            arrived: (std::time::Instant::now(), now),
         }
     };
     for n in 0..u32::try_from(MAX_SEEN).unwrap() {
@@ -7210,6 +7214,7 @@ fn node_info(id: &str) -> NodeInfo {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,

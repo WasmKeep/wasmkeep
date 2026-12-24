@@ -5,15 +5,30 @@ use crate::replication::SegmentId;
 /// refuses and deletes a request under any other header (ADR 0043,
 /// section 2).
 ///
-/// Version 2 has version 1's fields. The number says the node that carries
-/// it out must count the restore in the actor's incarnation
-/// ([`crate::incarnation`]): a node before 0.18, which would not, refuses
-/// it and replaces nothing.
-pub const HEADER: &str = "wasmkeep-restore 2";
+/// Every version has the same fields. The number says what the node that
+/// carries it out must do besides:
+///
+/// - 2: count the restore in the actor's incarnation
+///   ([`crate::incarnation`]). A node before 0.18 would not.
+/// - 3: have the actor wait before it runs again ([`crate::restore_wait`]).
+///   A node before 0.19 would not.
+///
+/// A node that does not know the number refuses the request and replaces
+/// nothing.
+pub const HEADER: &str = "wasmkeep-restore 3";
 
-/// The header of requests written before 0.18, still carried out (and
-/// counted).
-pub const HEADER_V1: &str = "wasmkeep-restore 1";
+/// The headers of requests written before 0.19 and before 0.18, still
+/// carried out: counted, and waited for.
+pub const EARLIER_HEADERS: [&str; 2] = ["wasmkeep-restore 2", "wasmkeep-restore 1"];
+
+/// The capability words every node of the app must announce before a
+/// request is written, and before one is carried out.
+pub const NEEDS: [&str; 4] = [
+    "actor-restore",
+    "blobs",
+    crate::incarnation::WORD,
+    crate::restore_wait::WORD,
+];
 
 /// Validated description of a staged LTX snapshot. No credentials belong here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +64,8 @@ impl Request {
             return None;
         }
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        if !matches!(lines.next()?, HEADER | HEADER_V1) {
+        let header = lines.next()?;
+        if header != HEADER && !EARLIER_HEADERS.contains(&header) {
             return None;
         }
         let source = lines.next()?.to_owned();

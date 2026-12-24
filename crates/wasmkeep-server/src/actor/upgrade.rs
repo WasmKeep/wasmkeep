@@ -860,6 +860,10 @@ pub(super) fn open_error_response(
             crate::metrics::refused(crate::metrics::Refusal::Unavailable);
             return crate::cluster::unavailable("actor unavailable\n");
         }
+        crate::websocket::OpenError::Restored(left) => {
+            crate::metrics::unavailable(crate::metrics::Unavailable::Restored);
+            return super::restore_wait::waiting_response(left, relayed);
+        }
         crate::websocket::OpenError::ActorFull | crate::websocket::OpenError::NodeFull => {}
     }
     crate::metrics::refused(crate::metrics::Refusal::Capacity);

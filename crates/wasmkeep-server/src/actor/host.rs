@@ -1071,7 +1071,7 @@ impl actors::Host for ActorHost {
         }
         Ok(service
             .call(
-                &Caller::Actor(ctx.me.clone(), ctx.incarnation.clone()),
+                &ctx.caller(),
                 &ctx.chain,
                 target,
                 request,
@@ -1121,7 +1121,7 @@ impl calls::Host for ActorHost {
             return failed("node is shutting down");
         };
         let deadline = ctx.deadline;
-        let caller = Caller::Actor(ctx.me.clone(), ctx.incarnation.clone());
+        let caller = ctx.caller();
         let budget = BodyBudget::one();
         let entries = calls.into_iter().map(|(address, request)| {
             let service = Arc::clone(&service);
@@ -1143,6 +1143,14 @@ impl calls::Host for ActorHost {
 
 impl env::Host for ActorHost {
     async fn get(&mut self, name: String) -> wasmtime::Result<Option<String>> {
+        // The host's own, before the class's values, which every actor of the
+        // class shares (ADR 0058, section 1.1).
+        if name.starts_with(crate::env::HOST_PREFIX) {
+            let incarnation = self.call.as_ref().and_then(|c| c.incarnation.as_deref());
+            return Ok(incarnation
+                .filter(|_| name == crate::env::HOST_INCARNATION)
+                .map(str::to_owned));
+        }
         Ok(self.env.get(&name).cloned())
     }
 }

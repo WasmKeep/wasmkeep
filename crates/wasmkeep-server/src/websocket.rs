@@ -281,6 +281,9 @@ pub(crate) enum SendError {
 #[derive(Debug)]
 pub(crate) enum OpenError {
     RestorePending,
+    /// The actor was restored, and waits this long before it runs again
+    /// (ADR 0058, section 1.2).
+    Restored(std::time::Duration),
     /// A move or a drain's hand-over is closing the actor's sockets here
     /// (ADR 0040, section 14).
     Moving,

@@ -2117,6 +2117,10 @@ node that announces the word `incarnations`, as `x-wasmkeep-placed` goes
 only to one that announces `place`; to any other the call is, byte for
 byte, what it was.
 
+From 0.19 the actor also reads its own in `env.get("WASMKEEP_HOST_INCARNATION")`, in every
+event, and `actor restore` has it wait before it runs again
+([ADR 0058](0058-a-restore-brings-back-rows-not-rights.md), section 1).
+
 ### The gate, and version 2 of the request
 
 A node before 0.18 that carried out an `actor restore` would not count it.
@@ -2146,7 +2150,8 @@ sender's own clock: past it, a node no longer believes such a heartbeat, and
 refuses the call rather than send it without the header. A call sent just
 before can still wait at its callee as long as its sender waits for an
 answer (`FORWARD_TIMEOUT`, 30 s): then the sender closes the connection, and
-a queued event whose sender has left is not run. So the owner carries a
+a queued event whose sender has left is not run. From 0.19 the callee does not
+start one that is older, whatever it saw of the sender (ADR 0058). So the owner carries a
 restore out only once it has itself seen every node announce the word for
 the horizon, one more skew and that time: 41 seconds with the defaults. What
 it saw is in memory: a restore asked just after the owner started waits as

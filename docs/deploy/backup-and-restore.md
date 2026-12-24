@@ -924,6 +924,10 @@ fix them):
   `check` is clean, and serves them. `Admin::status` lists the begin and the end of the
   last 64 changes: choose a moment after the last one that this shard was in. To go
   back further, restore the whole map, or the app, to one moment.
+- **From 0.19, wait until the restored actor answers again,** about 31 s; the command
+  says so ([why](../actor-data-access.md#while-a-restored-actor-waits)). Until then
+  `check` reports it as `silent N`, `no-keeper` or `no-map`, and `repair` refuses and
+  changes nothing: run them again.
 - **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
 - **If `repair` stops before its end,** by an error, a time-out or your own hand,
   keep the map held and run it again. Between two of its steps, two shards can

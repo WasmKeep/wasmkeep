@@ -218,8 +218,9 @@ outcome are in the live bucket, so `--resume` takes neither `--from` nor
 changed head; `--no-wait` returns the request id immediately, and `--wait`
 defaults to 120 seconds (maximum 3000).
 
-From 0.18, every node of the app must run 0.18, stopped ones included: the command
-names one that does not. Just after an upgrade, or a start of the actor's node, the
+From 0.19, every node of the app must run 0.19, stopped ones included: the command
+names those that do not, and writes nothing. **During an upgrade restore no single
+actor,** with an older command either: a node of 0.18 lets the actor run at once. Just after an upgrade, or a start of the actor's node, the
 restore first waits up to about 45 seconds. An actor of a sharded map is refused
 unless [the map is held](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
@@ -252,12 +253,46 @@ has been collected, restore requires history retention of at least 3003 seconds
 with the default clock skew; the default 3600 seconds clears this bound.
 Shorter retention refuses restoration when the reset is missing.
 Only the `.done` outcome acknowledges restoration; the request disappearing
-alone does not. Right after `.done`, the actor can answer 503 with
-`Retry-After: 1` for a moment, while the owner ships the replacement's
-snapshot and ends its previous hold of the actor; clients retry it like any
-other 503. During a rolling upgrade, older nodes do not process restore
+alone does not. During a rolling upgrade, older nodes do not process restore
 requests or preserve their markers through deletes: finish upgrading before
 using this command.
+
+### While a restored actor waits
+
+From 0.19 the actor does not run for **about 31 seconds** after its restore, and
+the command says so:
+
+```
+Restored to txid 4123 of generation 7, now 9:4181
+The actor answers again in about 31 seconds: until then it answers 503 with Retry-After, ...
+```
+
+A call that the actor sent just before can still be on its way: "delete that
+copy", say, from an actor that no longer remembers it. No node starts a call more
+than 30 s after it was sent; one more second is for the nodes' clocks. So once the
+actor speaks again, everything it said before is over.
+
+- **Requests, calls and WebSocket upgrades** get `503`, `actor restored; it waits
+  before it runs again; retry`, with the seconds left in `Retry-After`.
+- **In the first moment** it can be `503` with `Retry-After: 1` and another text,
+  while the node ends its previous hold of the actor. Clients retry it alike.
+- **Clients with an open WebSocket** were disconnected before the rows were
+  replaced: code 1012, `actor restored`. When they connect again they get that
+  `503` in place of the 101. A browser shows it as a connection that failed, with no
+  status: let the page try again with a growing pause, for a minute at least.
+- **Its alarms** wait, and then fire.
+- **If its node stops or the actor moves meanwhile,** the next node waits from the
+  start, by its own clock.
+- `wasmkeep_restored_actors_waiting` counts the actors that wait on a node, and
+  `wasmkeep_admission_unavailable_total{cause="restored"}` what they refused.
+- An actor deleted while it waits, and used again, starts at once.
+
+**What it does not cover.** A client's request sent before the restore can still
+arrive after it, and runs on the restored rows. So can what the actor had sent out
+of the platform: an HTTP request, a message in a queue. If that matters, stop the
+traffic to the actor before the restore, for longer than your clients wait.
+
+An actor can also [tell that it was restored](concepts.md#incarnations).
 
 **Rows, not files.** An actor's [files](files.md) are not in its
 database: `actor restore` leaves them as they are now. A restored row

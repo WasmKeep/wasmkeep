@@ -314,8 +314,32 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
         assert!(begun.elapsed() < Duration::from_secs(60), "{keys:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let report = send("POST", "admin/check?highest=1").await;
-    assert!(report.contains("clean"), "{report}");
+    // The restored shard answers nobody for 31 s (ADR 0058): `check` says
+    // `silent 0`, which is never clean, and an operator asks it again.
+    let restored = std::time::Instant::now();
+    let mut silent = 0;
+    loop {
+        let path = "/actor/app/main/admin/check?highest=1";
+        match support::request(addr, "POST", path, &admin, "") {
+            Some((200, report)) => {
+                assert!(report.contains("clean"), "{report}");
+                break;
+            }
+            Some((409, report)) if report.contains("silent 0") => silent += 1,
+            Some((503, _)) | None => {}
+            other => panic!("{path}: {other:?}"),
+        }
+        assert!(
+            restored.elapsed() < Duration::from_secs(90),
+            "silent {silent} times, and still not clean"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Only a stall longer than most of the wait could hide it.
+    assert!(
+        silent > 0 || restored.elapsed() > Duration::from_secs(25),
+        "the restored shard answered at once"
+    );
     hold("carts");
     for n in 0..8 {
         assert_eq!(send("GET", &format!("kv/key-{n}")).await, "v");

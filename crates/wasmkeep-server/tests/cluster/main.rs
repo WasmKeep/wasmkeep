@@ -158,6 +158,8 @@ mod recorded_head;
 #[path = "removal.rs"]
 mod removal;
 mod restore;
+// ADR 0058, section 1.2: a restored actor waits before it runs again.
+mod restore_wait;
 mod room;
 #[path = "routing.rs"]
 mod routing;
@@ -866,6 +868,8 @@ async fn start_node_pooled(
     // Restores wait for calls sent before an upgrade: none here, but in the
     // test of that wait (`incarnations.rs`).
     cluster.incarnations_settle = Some(Duration::ZERO);
+    // Nor does a restored actor, but in the tests of it (`restore_wait.rs`).
+    cluster.restore_wait = Some(Duration::ZERO);
     // Off unless a test asks (`failover_wait.rs`): every other test sees
     // the answer a node gives at once.
     cluster.failover_wait = Some(Duration::ZERO);

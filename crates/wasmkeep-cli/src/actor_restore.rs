@@ -131,18 +131,17 @@ async fn execute(
     let nodes = wasmkeep_cluster::membership::all_heartbeats(&keys).await?;
     let served = format!("{tenant}/{app}");
     let lacking = wasmkeep_cluster::upgrade::without(
-        &[
-            "actor-restore",
-            "blobs",
-            wasmkeep_cluster::incarnation::WORD,
-        ],
+        &wasmkeep_cluster::actor_restore::NEEDS,
         nodes.iter().filter(|n| n.app == served),
     );
-    if let Some(node) = lacking.first() {
+    if !lacking.is_empty() {
         bail!(
-            "node {node} lacks the actor-restore, blobs or incarnations capability (including offline \
-             nodes); upgrade it before restoring (a node without them would bring back an earlier \
-             incarnation of the actor or of its files)"
+            "node {} lacks what a restore needs (stopped nodes count). Every node of the app must \
+             run 0.19 or later (capabilities {}): an older one would run a call that the actor \
+             sent before it was restored, or bring back an earlier incarnation of the actor or of \
+             its files. Upgrade each, or `wasmkeep cluster forget` one that is gone",
+            lacking.join(", "),
+            wasmkeep_cluster::actor_restore::NEEDS.join(", ")
         );
     }
     ensure!(
@@ -392,6 +391,15 @@ fn waiting() -> String {
     )
 }
 
+/// What the command says once a restore is done.
+fn answers_again() -> String {
+    format!(
+        "The actor answers again in about {} seconds: until then it answers 503 with Retry-After, \
+         so that no call it sent before the restore is still on its way. Its alarms wait too.",
+        wasmkeep_server::restored_actor_waits().as_secs()
+    )
+}
+
 async fn wait(
     args: &RestoreArgs,
     keys: &impl control::Keys,
@@ -427,6 +435,7 @@ async fn wait(
                 } else {
                     println!("Restore {id} done: now {}", String::from_utf8_lossy(&body));
                 }
+                println!("{}", answers_again());
                 return Ok(());
             }
         }
@@ -773,6 +782,7 @@ mod tests {
         let listing = wasmkeep_server::DEFAULT_HEARTBEAT * 10;
         assert!(cli.args.wait >= (owner + listing).as_secs() + 30);
         assert!(waiting().contains(&format!("{} seconds", owner.as_secs())));
+        assert!(answers_again().contains("about 31 seconds"));
     }
 
     #[tokio::test]
