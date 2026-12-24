@@ -21,6 +21,15 @@ use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
 
 /// Heads a listing runs at once to read its entries' types.
 const LIST_HEADS: usize = 16;
+/// The largest body sent before it is known whether its file is there: a file that is
+/// then costs one more request, and the body again.
+const TRY_AS_NEW: usize = 256 * 1024;
+/// How often a write that replaces whatever is there looks again, each time another
+/// one came first or it got no answer.
+const REPLACE_TRIES: u32 = 8;
+const REPLACE_UNANSWERED: u32 = 3;
+/// Files whose last ETag is remembered, to save a request when they are written again.
+const REMEMBERED: usize = 4_096;
 /// A multipart upload's part size.
 const PART: usize = 8 * 1024 * 1024;
 
@@ -34,6 +43,9 @@ pub(super) struct Bucket {
     base: String,
     /// Where streamed writes are spooled before they are uploaded.
     spool_dir: PathBuf,
+    /// The ETag each file had when this process last wrote it: a hint, which the
+    /// bucket refuses if the file changed since.
+    etags: std::sync::Mutex<std::collections::HashMap<Path, String>>,
 }
 
 impl std::fmt::Debug for Bucket {
@@ -108,6 +120,7 @@ impl Bucket {
             epoch: epoch.to_owned(),
             base,
             spool_dir,
+            etags: std::sync::Mutex::default(),
         })
     }
 
@@ -209,24 +222,22 @@ impl Bucket {
         let path = self.path(ns, key)?;
         let size = body.len() as u64;
         let mode = match &write.condition {
-            Condition::Any => PutMode::Overwrite,
+            Condition::Any => {
+                let r = self.replace(&path, PutPayload::from(body), write).await?;
+                return Ok(written(key, size, write, r));
+            }
             Condition::Absent => PutMode::Create,
-            Condition::Etag(e) => PutMode::Update(UpdateVersion {
-                e_tag: Some(e.clone()),
-                version: None,
-            }),
-        };
-        let options = PutOptions {
-            mode,
-            attributes: attributes(write),
-            ..PutOptions::default()
+            Condition::Etag(e) => if_match(e.clone()),
         };
         match self
             .store
-            .put_opts(&path, PutPayload::from(body), options)
+            .put_opts(&path, PutPayload::from(body), options(write, mode))
             .await
         {
-            Ok(r) => Ok(written(key, size, write, r)),
+            Ok(r) => {
+                self.remember(&path, r.e_tag.as_deref());
+                Ok(written(key, size, write, r))
+            }
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
@@ -238,6 +249,95 @@ impl Bucket {
                 Err(BlobError::Conflict)
             }
             Err(e) => Err(bucket_error(e)),
+        }
+    }
+
+    /// Writes `body` at `path` whatever is there, by a request that says what that is
+    /// (ADR 0030, amendment of 2026-12-24): a copy of it that the network delivers late
+    /// is refused once a later write replaced that, instead of undoing it. The bucket
+    /// client never sends such a request again by itself after no answer; this does, over
+    /// what it finds then.
+    async fn replace(
+        &self,
+        path: &Path,
+        body: PutPayload,
+        write: &Write,
+    ) -> Result<object_store::PutResult, BlobError> {
+        use object_store::Error as E;
+        // What the file is taken to be: a guess first, then as the bucket says.
+        let known = self.remembered(path);
+        let mut mode = match known {
+            Some(etag) => if_match(etag),
+            None if body.content_length() <= TRY_AS_NEW => PutMode::Create,
+            None => self.what_is_there(path).await?,
+        };
+        let (mut tries, mut unanswered) = (0, 0);
+        loop {
+            let sent = self
+                .store
+                .put_opts(path, body.clone(), options(write, mode))
+                .await;
+            tries += 1;
+            match sent {
+                Ok(r) => {
+                    self.remember(path, r.e_tag.as_deref());
+                    return Ok(r);
+                }
+                // Not what was taken: another write came first, or an attempt of this
+                // one landed without its answer.
+                Err(E::AlreadyExists { .. } | E::Precondition { .. } | E::NotFound { .. })
+                    if tries < REPLACE_TRIES => {}
+                Err(e @ E::Generic { .. })
+                    if unanswered < REPLACE_UNANSWERED && tries < REPLACE_TRIES =>
+                {
+                    unanswered += 1;
+                    tracing::debug!(error = %e, "writing a file got no answer; sending it again");
+                    tokio::time::sleep(std::time::Duration::from_millis(100 << unanswered)).await;
+                }
+                Err(e) => {
+                    self.remember(path, None);
+                    return Err(bucket_error(e));
+                }
+            }
+            mode = self.what_is_there(path).await?;
+        }
+    }
+
+    /// The condition that a write over what is at `path` now carries. On a store that
+    /// names no version, none.
+    async fn what_is_there(&self, path: &Path) -> Result<PutMode, BlobError> {
+        let head = GetOptions {
+            head: true,
+            ..GetOptions::default()
+        };
+        match self.store.get_opts(path, head).await {
+            Ok(r) => Ok(r
+                .meta
+                .e_tag
+                .filter(|e| !e.is_empty())
+                .map_or(PutMode::Overwrite, if_match)),
+            Err(object_store::Error::NotFound { .. }) => Ok(PutMode::Create),
+            Err(e) => Err(bucket_error(e)),
+        }
+    }
+
+    fn remembered(&self, path: &Path) -> Option<String> {
+        let etags = self.etags.lock().unwrap_or_else(|p| p.into_inner());
+        etags.get(path).cloned()
+    }
+
+    fn remember(&self, path: &Path, etag: Option<&str>) {
+        let mut etags = self.etags.lock().unwrap_or_else(|p| p.into_inner());
+        match etag.filter(|e| !e.is_empty()) {
+            Some(etag) => {
+                if etags.len() >= REMEMBERED && !etags.contains_key(path) {
+                    etags.clear();
+                }
+                etags.insert(path.clone(), etag.to_owned());
+            }
+            None => {
+                etags.remove(path);
+            }
         }
     }
 
@@ -315,11 +415,13 @@ impl Bucket {
                 return Err(e);
             }
         };
+        self.remember(&path, r.e_tag.as_deref());
         Ok(written(key, spooled.size, write, r))
     }
 
     pub(super) async fn delete(&self, ns: &Namespace, key: &str) -> Result<(), BlobError> {
         let path = self.path(ns, key)?;
+        self.remember(&path, None);
         match self.store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(bucket_error(e)),
@@ -413,6 +515,21 @@ impl Bucket {
             .into_iter()
             .collect::<Result<_, _>>()?;
         Ok((entries.into_iter().flatten().collect(), next.flatten()))
+    }
+}
+
+fn if_match(etag: String) -> PutMode {
+    PutMode::Update(UpdateVersion {
+        e_tag: Some(etag),
+        version: None,
+    })
+}
+
+fn options(write: &Write, mode: PutMode) -> PutOptions {
+    PutOptions {
+        mode,
+        attributes: attributes(write),
+        ..PutOptions::default()
     }
 }
 
