@@ -74,30 +74,27 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 | **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed; SQL limits hold inside one row and one sort; the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
-**Also before 1.0,** decided on 2026-12-24, in this order and after the work under
-[Next](#next). Each starts with its design, and what helps developers may come
-before what helps operators:
+**Also before 1.0,** decided on 2026-12-24, after the work under [Next](#next). It is
+what nearly every application needs; each starts with its design:
 
-1. **A ready-made browser client** with live updates and reconnection. Today the
-   [React guide](docs/build/react.md) has you write it.
-2. **AI agents:** a guide, a template and what an agent needs around one actor for
-   each agent. Today there is [one example](examples/agent).
-3. **Kubernetes:** a tested guide and a Helm chart.
-4. **Alerts, and a web page to watch and manage a cluster.** Today's
-   [inspector](docs/inspector.md) is local and read-only.
-5. **Google Cloud Storage and Azure Blob Storage**
-   ([ADR 0031](docs/adr/0031-google-cloud-storage-and-azure-blob-buckets.md)).
-6. **A record of who changed what:** deploys, secrets, moves, deletes, restores.
-7. **A connector for external buckets** (S3 API), beside PostgreSQL, MySQL, Redis and
-   NATS: an app reads, writes, lists and signs links in a bucket of its own.
-8. **APIs outside:** a guide (retries, timeouts, keys against doubles, webhooks, sending
-   mail through a provider), and answers read as a stream in every main language.
-9. **Limits and usage per app.**
-10. **Gradual rollouts:** a part of the traffic to a new version first.
-11. **Roles for operators:** someone who may look and not delete.
-12. **A test kit for app developers,** with "the node dies here".
-13. **Easier install, and a support promise for 1.x:** how long a version gets fixes.
-14. **An SMTP connector,** off until the operator turns it on.
+- **Easier install.**
+- **A test kit for app developers,** with "the node dies here".
+- **A ready-made browser client** with live updates and reconnection. Today the
+  [React guide](docs/build/react.md) has you write it.
+- **A connector for external buckets** (S3 API), beside PostgreSQL, MySQL, Redis and
+  NATS: an app reads, writes, lists and signs links in a bucket of its own.
+- **APIs outside:** a guide (retries, timeouts, keys against doubles, webhooks, sending
+  mail through a provider), and answers read as a stream in every main language.
+- **Limits and usage per app.**
+- **A record of who changed what:** deploys, secrets, moves, deletes, restores.
+- **A support promise for 1.x:** how long a version gets fixes.
+
+**When someone needs it,** and before or after 1.0: a kit for AI agents (today
+[one example](examples/agent)); a tested guide and a Helm chart for Kubernetes; alerts,
+and a web page to manage a cluster; Google Cloud Storage and Azure Blob Storage
+([ADR 0031](docs/adr/0031-google-cloud-storage-and-azure-blob-buckets.md)); gradual
+rollouts; roles for operators; an SMTP connector, off until the operator turns it on.
+Tell us [what you miss](https://github.com/WasmKeep/wasmkeep/issues).
 
 ## Next
 
@@ -108,7 +105,7 @@ In no fixed order, and with no date:
   lists every known case.
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
-  This is the main work for 0.19. Backups, restores and checks of an encrypted
+  It is planned for 0.20, after 0.19. Backups, restores and checks of an encrypted
   app are in the sources, and so are its keys; the nodes' part is being built.
   No release encrypts anything yet.
 - **An app's files encrypted too**, after its actor state
