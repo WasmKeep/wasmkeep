@@ -56,7 +56,7 @@ own machines.**
   different languages calling each other. SDK capabilities and runtime
   tradeoffs vary. Rust, TypeScript, Python, C, Zig and Go (TinyGo and
   standard Go) have SDKs and pass the same
-  tests; D and MoonBit are experimental, and a C# counter
+  tests; D, MoonBit and Blood are experimental, and a C# counter
   builds through componentize-dotnet; more are next ([languages](docs/languages.md)). An
   actor imports WasmKeep's own interfaces (`wasmkeep:actor`, for storage,
   alarms, calls and sockets) besides WASI, so it runs on a host that
@@ -285,7 +285,7 @@ deploy, and Prometheus and Grafana on the same cluster;
   blocks; also [in TypeScript](examples/ts-redis)), a
   [counter built for WASI 0.3](examples/counter-p3) (experimental, opt-in per node), and
   the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter,
-  chat room and jobs app in D and MoonBit, a counter in C#,
+  chat room and jobs app in D and MoonBit, a counter in C# and in Blood,
   [workflows](examples/workflows) and [Watch](examples/watch), an uptime monitor (`examples/`)
 - [Running a cluster](docs/cluster.md): replication, failover, forwarding, `wasmkeep deploy`
 - [When a node dies, and how it scales](docs/failover-and-scaling.md): what callers get meanwhile, what adding a node does, what does not happen, and when to keep a database

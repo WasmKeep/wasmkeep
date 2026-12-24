@@ -52,7 +52,7 @@ on disk, unless tmpfs is named.
 
 - **Any language, as an equal.** Actors are standard WebAssembly components
   run by Wasmtime: Rust, TypeScript, Python, C, Zig and Go, with
-  D and MoonBit experimental ([languages](languages.md)). celld runs the
+  D, MoonBit and Blood experimental ([languages](languages.md)). celld runs the
   Workers API on V8: JavaScript first, other languages as WebAssembly inside it.
 - **Less CPU and memory on one node.** On the same counter, each write in
   the bucket, WasmKeep with Rust used 85% of celld's CPU per request,

@@ -170,7 +170,7 @@ Rules:
 - **Licences.** A WasmKeep release lists the adapter it bundles and that adapter's licence. A component that embeds a runtime carries that runtime's licence; the language page names each runtime so you can check its terms before distributing a component.
 - **Measurements.** For each language with numbers, the docs publish component size, cold start, CPU per request (median and tail), memory per resident actor and peak memory, as far as `bench/run.sh` measures them, with the machine, the versions and the command to reproduce them. They are measured values, not thresholds or budgets: no tier requires a number to be below a limit, and limits are a property of the node, not of the tier.
 
-## 10. Placement (2026-12-18)
+## 10. Placement (2026-12-24)
 
 | Language | Class | Tier | WASI 0.3 | Reason and stated limits |
 |---|---|---|---|---|
@@ -185,6 +185,7 @@ Rules:
 | D | W | **Experimental** | Unknown | Missing the batch helper (criterion 4) and numbers (criterion 6); `-betterC` only |
 | MoonBit | M | **Experimental** | In progress (its bindings model `future` and `stream`; untried) | Missing the batch helper and numbers; a breaking upstream change in 2026 (criterion 3) |
 | C# / .NET | N | **Experimental** (embedded runtime) | In progress | A counter on the raw bindings; no SDK, and every upstream release is a preview (criteria 3 to 6) |
+| Blood | W | **Experimental** | None (its bindings have no async) | The counter and outbound HTTP, over the C SDK. No WebSockets, calls, batch helper or pattern clients (criterion 4), no chat room or jobs app (criterion 5), no numbers (criterion 6); early pre-alpha, no compatibility between releases (criterion 3) |
 | Nim, Odin, Haskell | - | **Unlisted (watch)** | - | No counter has been built. Nim compiles to C and could use the C SDK; Odin (LLVM) and Haskell (a WASI 0.1 backend) would need the C bindings through their foreign-function interface and class W |
 | Kotlin, Java, Scala, Dart, OCaml | - | **Unlisted (watch)** | - | Garbage-collected WebAssembly (section 7); Kotlin's prototype also needs a forked generator and exceptions; Java and Dart have no maintained WASI component path |
 | Swift | - | **Unlisted (watch)** | - | No WASI 0.2 target and no guest bindings generator |
@@ -208,6 +209,7 @@ No language is Partial / community today.
 | 2026-12-18 | Python | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper (criterion 4 met) |
 | 2026-12-18 | C / C++ | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper (criterion 4 met) |
 | 2026-12-18 | Zig | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper, over the C SDK's (criterion 4 met) |
+| 2026-12-24 | Blood | Unlisted (watch) to Experimental | A counter passes the shared test in nightly CI, on an SDK over the C SDK |
 
 ## 12. Review of this policy
 

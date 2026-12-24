@@ -54,6 +54,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 | **D** | Experimental | W | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Unknown | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. Missing for Supported: the batch helper for outbound HTTP, and numbers from `bench/run.sh` (see [D](#d)) |
 | **MoonBit** | Experimental | M | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | In progress upstream | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. Missing for Supported: the batch helper, numbers from `bench/run.sh`, and a year without a breaking upstream change (the language is pre-1.0) (see [MoonBit](#moonbit)) |
 | **C# / .NET** | Experimental (spike; embedded runtime) | N | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | In progress upstream | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK or chat room, and no published numbers yet (`bench/run.sh` measures it as `wasmkeep-csharp` when .NET is installed); every tool is preview (see [C#](#c-spike)) |
+| **Blood** | Experimental | W | [Blood SDK](../sdks/blood) over the C SDK; Blood 0.0.22 exactly (`scripts/install-blood.sh`, pinned), wasi-sdk, the WASI 0.1 adapter | None (its bindings have no async) | The [counter](../examples/blood-counter) passes, and so does its outbound HTTP, nightly; 69 KB. Missing for Supported: a chat room and a jobs app, WebSockets, actor calls, the batch helper and the pattern clients in its SDK, numbers from `bench/run.sh`, and a stable language: Blood is early pre-alpha, with known gaps in its ownership checker (see [Blood](#blood)) |
 
 ### WASI 0.3
 
@@ -76,7 +77,7 @@ Each SDK has the version of the server it is released with
 | C / C++ | `wasmkeep-c-sdk-0.18.3.tar.gz`, a file of the [release](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.3) | The build command in the archive's README ([C SDK](../sdks/c/README.md)) |
 | Zig | `wasmkeep-zig-sdk-0.18.3.tar.gz`, a file of the release | The build command in the archive's README ([Zig SDK](../sdks/zig/README.md)) |
 | Go (standard) | The same module as Go (TinyGo) | `componentize-go build` in the app's directory ([README](../sdks/go/README.md#standard-go)) |
-| D, MoonBit, C# | The repository's source at the release's tag | Each example's `build.sh` |
+| D, MoonBit, C#, Blood | The repository's source at the release's tag | Each example's `build.sh` |
 
 **Fronts** (an app's stateless `wasi:http` component, the
 `wasmkeep:actor/front` world, [ADR 0023](adr/0023-the-front.md)): Rust
@@ -133,7 +134,7 @@ open together.
 | TypeScript (both engines) | `http.fetchAll` |
 | Go (TinyGo) | `FetchAll` |
 | Python | `http.fetch_all` |
-| D, MoonBit | One request at a time (`fetchUrl`, `fetch_url`); no batch helper yet |
+| D, MoonBit, Blood | One request at a time (`fetchUrl`, `fetch_url`, `fetch`); no batch helper yet |
 | C, Zig | `wk_http_fetch_all`, `wk.fetchAll` |
 
 ### A database kept by one actor
@@ -168,13 +169,12 @@ built, so they are unlisted until a counter passes
 ### Unlisted (watch)
 
 No supported way today. Rows were checked on 2026-12-15, except
-AssemblyScript, Lua and Javy, carried over from earlier checks, and Blood and
-Goose, tried on 2026-12-24.
+AssemblyScript, Lua and Javy, carried over from earlier checks, and Goose
+and Rattle, looked at on 2026-12-24.
 
 | Language | What blocks it | What would unblock it |
 | --- | --- | --- |
 | Nim, Odin, Haskell | Nobody has built a counter. Nim compiles to C; Odin (LLVM) and Haskell (a WASI 0.1 backend) would call the C bindings through their foreign-function interface | A counter that passes the shared test, with a maintainer |
-| [Blood](https://github.com/anomalyco/blood) | The language is early pre-alpha: no compatibility before its 1.0, and known gaps in its ownership checker. A counter over the C SDK passed the shared test once, with 0.0.22; it is not in this repository | A language that stops changing under it; then a counter in nightly CI |
 | [Goose](https://github.com/aardappel/goose) | It stops a data stack that outgrows its space with a protected memory page, which WebAssembly has not: 1.5 MB went into a 1 MB stack without an error. A counter over the C SDK passed the shared test once, with v2026.6; it is not in this repository | A limit on data stacks that does not need `mprotect` |
 | [Rattle](https://github.com/anthropics/rattle) | Its compiler and its proofs target x86-64 Linux only, and its authors call it a research preview that is not maintained. WebAssembly exists in [a community fork](https://github.com/davesnx/rattle-wasm) that builds without the proofs, for JavaScript hosts. Read on 2026-12-24, not tried | A maintained WebAssembly target that can import and export functions as a component needs |
 | Kotlin | Kotlin 2.4 has experimental component support, but its sample builds a WASI 0.1 module with the adapter, on a forked bindings generator, and it compiles to garbage-collected Wasm with exceptions | JetBrains shipping WASI 0.2 with an upstream generator, and WasmKeep enabling Wasm GC |
@@ -198,6 +198,7 @@ The same counter, as built by each example's `build.sh` (sizes on disk; see
 | Zig | 30 KB |
 | MoonBit | 49 KB |
 | C | 63 KB |
+| Blood | 69 KB |
 | D | 88 KB |
 | Rust | 99 KB |
 | Go (TinyGo) | 192 KB |
@@ -456,6 +457,23 @@ What is missing:
 - **Size.** 2.5 MB as built, 929 KB with its debug sections stripped
   (`wasm-tools strip --all`, which `build.sh` runs): NativeAOT compiles
   the runtime and the garbage collector in.
+
+## Blood
+
+[Blood](https://github.com/anomalyco/blood) compiles to a WASI 0.1 module and
+links C, so the [Blood SDK](../sdks/blood) goes through the C SDK, as Zig's
+does; a small C file between the two passes only numbers and byte slices.
+The SDK has storage, the alarm, the actor's address, `env` and outbound HTTP
+(`fetch`). Its [README](../sdks/blood/README.md) starts from nothing and
+lists the traps.
+
+The [counter](../examples/blood-counter) passes the shared test and `fetch`
+gives the Rust SDK's answers, in a nightly job of their own. Use it to try
+the language, not for data you need to keep: Blood is early pre-alpha, a new
+release comes every day or so and may break your code, and its authors say
+the ownership checker still accepts some unsafe programs. Such a bug can
+damage the data of the actor it runs in, but not another actor's nor the
+node's: each has its own WebAssembly sandbox.
 
 ## Versions
 
