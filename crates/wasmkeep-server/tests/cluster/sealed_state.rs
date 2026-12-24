@@ -5,13 +5,14 @@
 
 use super::app_delete::{app_node_adjusted, deploy};
 use super::prefixed::{PREFIX, Prefixed};
-use super::sealed_app::seal_app;
+use super::sealed_app::{seal_app, seal_history};
 use super::*;
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::sealed_state::SealedState;
+use wasmkeep_server::sealed::{ObjectName, seal};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{StateKeys, Use};
 use wasmkeep_server::{ClusterConfig, SealingConfig};
@@ -640,6 +641,241 @@ async fn an_object_that_is_not_the_apps_is_corrupt_and_stays() {
             store.put(path, body.clone().into()).await.unwrap();
         }
     }
+}
+
+/// Submits the restore of `t/x` that `stage` holds, `sealed` being what is staged
+/// for it. Its key.
+async fn submit(
+    store: &Arc<dyn ObjectStore>,
+    id: &str,
+    stage: &(Vec<u8>, wasmkeep_cluster::actor_restore::Request),
+    sealed: impl FnOnce(&str, Vec<u8>) -> Vec<u8>,
+) -> String {
+    let key = wasmkeep_cluster::control::checked_restore_key(
+        &StateRoot::new("", "default", "default"),
+        "t",
+        "x",
+        id,
+    )
+    .unwrap();
+    let folder = test_key(Family::Restores, "");
+    let tail = format!("{}.ltx", key.strip_prefix(&folder).unwrap());
+    let object = sealed(&tail, stage.0.clone());
+    let mut request = stage.1.clone();
+    request.size = object.len() as u64;
+    super::restore::actor_restore_submit(store, "x", id, &(object, request)).await
+}
+
+/// `actor restore` in an app whose state is encrypted: the staged object is
+/// opened, and what takes the actor's place is sealed. A second node reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_of_a_sealed_app_is_restored_and_stays_sealed() {
+    for used in [Use::Sealed, Use::SealedOnly] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (key, keys, stage) = staged_at_two(&store, used).await;
+        let secrets = std::slice::from_ref(&key);
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let node = node_that("a", &dirs[0], &store, seals(secrets)).await;
+        settle().await;
+        let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "4"), "{}", r.body);
+        let data_key = keys.read(secrets, 0).await.unwrap();
+        let sealed = |tail: &str, ltx| {
+            let name = ObjectName::staged(&root("default"), tail);
+            seal(&data_key, &name, ltx).unwrap()
+        };
+        let request = submit(&store, "0000000000000001", &stage, sealed).await;
+        super::restore::actor_restore_outcome(&store, &request, "done").await;
+        assert_eq!(x_on(&node).await.0, "2");
+        let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+        drop(node);
+        after_stopped(dirs[0].path()).await;
+        let written = forms(&store).await;
+        assert!(written.iter().all(|(_, sealed)| *sealed), "{written:?}");
+        let node = node_that("b", &dirs[1], &store, seals(secrets)).await;
+        settle().await;
+        assert_eq!(x_on(&node).await.0, "3");
+    }
+}
+
+/// `t/x` at 3, in an app sealed as `used`; its secrets key, the app's data keys,
+/// and the actor as it was at 2, for a restore.
+async fn staged_at_two(
+    store: &Arc<dyn ObjectStore>,
+    used: Use,
+) -> (
+    SecretsKey,
+    StateKeys,
+    (Vec<u8>, wasmkeep_cluster::actor_restore::Request),
+) {
+    let data = tempfile::tempdir().unwrap();
+    let before = node_that("before", &data, store, |_| {}).await;
+    for _ in 0..2 {
+        let r = send(before.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let stage = super::restore::actor_restore_stage(store, "x").await;
+    let r = send(before.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+    drop(before);
+    after_stopped(data.path()).await;
+    let key = SecretsKey::generate().unwrap();
+    let keys = seal_app(&whole(store), &root("default"), &key, used).await;
+    (key, keys, stage)
+}
+
+/// What is staged and is not the request's own object is refused, with the
+/// reason, and the actor goes on as it was: one of another request, one altered,
+/// one under a data key that does not exist, and a plain one once the app takes
+/// sealed objects only. Before that, a plain one is what an older command stages,
+/// and is carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_object_that_is_not_the_requests_is_refused() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys, stage) = staged_at_two(&store, Use::Sealed).await;
+    let secrets = std::slice::from_ref(&key);
+    let data = tempfile::tempdir().unwrap();
+    let node = node_that("a", &data, &store, seals(secrets)).await;
+    settle().await;
+    assert_eq!(x_on(&node).await.0, "3");
+    let data_key = keys.read(secrets, 0).await.unwrap();
+    let as_of = |tail: &str, ltx: Vec<u8>| {
+        let name = ObjectName::staged(&root("default"), tail);
+        seal(&data_key, &name, ltx).unwrap()
+    };
+    let refused = async |id: &str, said: &str, sealed: &dyn Fn(&str, Vec<u8>) -> Vec<u8>| {
+        let request = submit(&store, id, &stage, sealed).await;
+        let why = super::restore::actor_restore_outcome(&store, &request, "refused").await;
+        assert!(why.contains(said), "{id}: {why}");
+        assert_eq!(x_on(&node).await.0, "3", "{id}");
+    };
+    refused("0000000000000001", "does not open", &|tail, ltx| {
+        as_of(&tail.replace("0000000000000001", "0000000000000009"), ltx)
+    })
+    .await;
+    refused("0000000000000002", "does not open", &|tail, ltx| {
+        let mut object = as_of(tail, ltx);
+        *object.last_mut().unwrap() ^= 1;
+        object
+    })
+    .await;
+    refused("0000000000000003", "data key 7", &|tail, ltx| {
+        let mut object = as_of(tail, ltx);
+        object[15] = 7;
+        object
+    })
+    .await;
+    let request = submit(&store, "0000000000000004", &stage, |_, ltx| ltx).await;
+    super::restore::actor_restore_outcome(&store, &request, "done").await;
+    assert_eq!(x_on(&node).await.0, "2");
+    let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+
+    let line = |used| wasmkeep_server::state_keys::Current {
+        number: 0,
+        oldest: 0,
+        used,
+    };
+    keys.advance(secrets, line(Use::Sealed), line(Use::SealedOnly))
+        .await
+        .unwrap();
+    // Without a deploy nothing follows the line: a new epoch reads it.
+    drop(node);
+    after_stopped(data.path()).await;
+    let node = node_that("a", &data, &store, seals(secrets)).await;
+    settle().await;
+    assert_eq!(x_on(&node).await.0, "3");
+    let request = submit(&store, "0000000000000005", &stage, |_, ltx| ltx).await;
+    let why = super::restore::actor_restore_outcome(&store, &request, "refused").await;
+    assert!(why.contains("only sealed objects"), "{why}");
+    assert_eq!(x_on(&node).await.0, "3");
+}
+
+/// Staged under one data key and carried out after a rotation: restored while the
+/// old number is still accepted, and refused once it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_staged_before_a_rotation_is_done_until_it_finishes() {
+    for finished in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (key, keys, stage) = staged_at_two(&store, Use::Sealed).await;
+        let secrets = std::slice::from_ref(&key);
+        let data_key = keys.read(secrets, 0).await.unwrap();
+        let request = submit(&store, "0000000000000001", &stage, |tail, ltx| {
+            let name = ObjectName::staged(&root("default"), tail);
+            seal(&data_key, &name, ltx).unwrap()
+        })
+        .await;
+        keys.rotate(secrets, 0).await.unwrap();
+        if finished {
+            let line = |oldest| wasmkeep_server::state_keys::Current {
+                number: 1,
+                oldest,
+                used: Use::Sealed,
+            };
+            // As the end of a rotation finds it: nothing is under the old key.
+            let new = keys.read(secrets, 1).await.unwrap();
+            let old = std::slice::from_ref(&data_key);
+            seal_history(&whole(&store), &root("default"), old, &new).await;
+            keys.advance(secrets, line(0), line(1)).await.unwrap();
+        }
+        let data = tempfile::tempdir().unwrap();
+        let node = node_that("a", &data, &store, seals(secrets)).await;
+        settle().await;
+        let (outcome, value) = if finished {
+            ("refused", "3")
+        } else {
+            ("done", "2")
+        };
+        let why = super::restore::actor_restore_outcome(&store, &request, outcome).await;
+        assert!(!finished || why.contains("takes none below 1"), "{why}");
+        assert_eq!(x_on(&node).await.0, value);
+    }
+}
+
+/// A process that is killed while it restores an actor leaves a database in the
+/// clear in its scratch space. The next one removes it before it serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_starts_empties_its_scratch_space() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let scratch = wasmkeep_server::state_dir(&root("default")).scratch;
+    let left = data.path().join(scratch).join("restore-0/actors/t");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("x.db"), "a database").unwrap();
+    let node = node_that("a", &data, &store, |_| {}).await;
+    assert!(!left.exists());
+    let r = send(node.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
+/// A node that lacks the app's key applies nothing and ends nothing: the request
+/// waits for one that has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_the_key_leaves_a_restore_to_another() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys, stage) = staged_at_two(&store, Use::Sealed).await;
+    let secrets = std::slice::from_ref(&key);
+    let before = history(&store).await;
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let _none = node_that("none", &dirs[0], &store, seals(&[])).await;
+    settle().await;
+    let data_key = keys.read(secrets, 0).await.unwrap();
+    let request = submit(&store, "0000000000000001", &stage, |tail, ltx| {
+        let name = ObjectName::staged(&root("default"), tail);
+        seal(&data_key, &name, ltx).unwrap()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let is_there = async |key: String| store.head(&StorePath::from(key)).await.is_ok();
+    assert!(is_there(request.clone()).await);
+    for ended in ["done", "refused", "conflict", "absent"] {
+        assert!(!is_there(format!("{request}.{ended}")).await, "{ended}");
+    }
+    assert_eq!(history(&store).await, before);
+    let with = node_that("with", &dirs[1], &store, seals(secrets)).await;
+    super::restore::actor_restore_outcome(&store, &request, "done").await;
+    assert_eq!(x_on(&with).await.0, "2");
 }
 
 /// A node follows the line as it does the app's other keys: at the change

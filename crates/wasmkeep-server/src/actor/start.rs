@@ -154,6 +154,7 @@ impl ActorService {
             storage_config.max_statement_time.min(config.wall_per_event);
         let data_dir = storage_config.data_dir.clone();
         let storage = Storage::new(storage_config, crate::state_dir(&root));
+        crate::scratch::sweep(&storage.scratch_dir());
         let factory_classes = Arc::clone(&classes);
         let factory_runtime = runtime.clone();
         let limits = EventLimits {

@@ -231,8 +231,9 @@ impl StateRoot {
         self.local_root(encode).join("actors")
     }
 
-    /// Scratch space, relative to the data directory, emptied after each
-    /// use.
+    /// Scratch space, relative to the data directory. Each use has a folder of
+    /// its own in it, which goes with it; a start removes what a killed process
+    /// left.
     pub fn scratch(&self, encode: impl Fn(&str) -> String) -> PathBuf {
         self.local_root(encode).join(".deleting")
     }

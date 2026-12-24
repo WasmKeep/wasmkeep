@@ -7,6 +7,8 @@ use wasmkeep_cluster::{
 };
 use wasmkeep_storage::wal::{Changes, Restorer};
 
+use crate::scratch::Scratch;
+
 impl ActorState {
     /// Read host metadata without invoking guest code. Also used before deletes
     /// close the old database, so every reset carries the last restore marker.
@@ -84,14 +86,9 @@ enum Restored {
 // Close callbacks may write, which must conflict with a conditional restore.
 struct Prepared {
     checked_head: Option<SegmentId>,
-    db: Option<ActorDb>,
-    scratch: std::path::PathBuf,
-}
-impl Drop for Prepared {
-    fn drop(&mut self) {
-        self.db.take();
-        let _ = std::fs::remove_dir_all(&self.scratch);
-    }
+    // Closed before its directory goes. Together: whoever has the one has the
+    // other, also a thread that outlives the job.
+    built: Option<(ActorDb, Scratch)>,
 }
 
 struct Admission {
@@ -139,6 +136,39 @@ fn delete_order_unread(e: ReplicaError) -> Restored {
         ReplicaError::Bucket(_) => Restored::Retry,
         e => Restored::End("refused", e.to_string()),
     }
+}
+
+/// The LTX file in `object`, the staged object of `intent`: opened as that one,
+/// in an app whose state is encrypted (ADR 0051), so that one copied from
+/// another request, or another actor's, is refused. `limit` is the longest file.
+///
+/// Refused for good only for what the object is. While this node cannot tell, or
+/// may not serve the app or read its keys, nothing is applied and the request
+/// stays, for this node or another to carry out, until it expires.
+async fn open_staged(
+    cluster: &Cluster,
+    intent: &RestoreIntent,
+    object: Vec<u8>,
+    limit: u64,
+) -> Result<bytes::Bytes, Restored> {
+    let root = cluster.state_root();
+    let request = intent.key();
+    let folder = format!(
+        "{}/",
+        root.base(wasmkeep_cluster::state_root::Family::Restores)
+    );
+    let Some(request) = request.strip_prefix(&folder) else {
+        return Err(Restored::End("refused", "a request of another app".into()));
+    };
+    let name = || crate::sealed::ObjectName::staged(root, &format!("{request}.ltx"));
+    let path = cluster.location(&format!("{}.ltx", intent.key()));
+    let epoch = cluster.lease_epoch();
+    let sealing = cluster.sealing();
+    let opened = sealing.open_staged(epoch, name, &path, object.into(), limit);
+    opened.await.map_err(|not| {
+        let refused = |why| Restored::End("refused", why);
+        not.for_good().map_or(Restored::Retry, refused)
+    })
 }
 
 impl ActorState {
@@ -292,26 +322,32 @@ impl ActorState {
             Err(e) if e.contains("exceeds limit") => return Restored::End("refused", e),
             Err(_) => return Restored::Retry,
         };
+        // The size of the object as it was staged, sealed or not.
+        if bytes.len() as u64 != request.size {
+            return Restored::End("refused", "staged object of another size".into());
+        }
+        let bytes = match open_staged(&cluster, &intent, bytes, cap.saturating_mul(2)).await {
+            Ok(ltx) => ltx,
+            Err(ended) => return ended,
+        };
         if head.txid == u64::MAX {
             return Restored::End("refused", "transaction id exhausted".into());
         }
-        // Scratch files are unique per attempt, including concurrent requests.
-        let scratch = self.storage.scratch_dir().join(format!(
-            "restore-{}",
-            wasmkeep_cluster::control::new_request_id()
-        ));
-        let storage = Storage::new(
-            wasmkeep_storage::StorageConfig {
-                data_dir: scratch.clone(),
-                ..self.storage.config().clone()
-            },
-            self.storage.state().clone(),
-        );
+        let own = self.storage.clone();
         let a = self.address.clone();
         let current_path = self.storage.db_path(a.class(), a.name());
         let request_copy = request.clone();
-        let staged = tokio::task::spawn_blocking(move || -> Result<ActorDb, String> {
+        let staged = tokio::task::spawn_blocking(move || -> Result<_, String> {
             use std::io::Read as _;
+            // Its own per attempt, also of concurrent requests.
+            let scratch = Scratch::new(&own.scratch_dir()).map_err(|e| e.to_string())?;
+            let storage = Storage::new(
+                wasmkeep_storage::StorageConfig {
+                    data_dir: scratch.path().to_owned(),
+                    ..own.config().clone()
+                },
+                own.state().clone(),
+            );
             let mut header = [0; 100];
             std::fs::File::open(current_path)
                 .and_then(|mut f| f.read_exact(&mut header))
@@ -329,8 +365,7 @@ impl ActorState {
             std::fs::create_dir_all(path.parent().ok_or("scratch path has no parent")?)
                 .map_err(|e| e.to_string())?;
             let file = wasmkeep_storage::ltx::decode(&bytes).map_err(|e| e.to_string())?;
-            if bytes.len() as u64 != request_copy.size
-                || !file.header.is_snapshot()
+            if !file.header.is_snapshot()
                 || file.header.no_checksum()
                 || file.header.page_size != request_copy.page_size
                 || file.trailer.post_apply_checksum != request_copy.checksum
@@ -346,32 +381,29 @@ impl ActorState {
             if restorer.finish().map_err(|e| e.to_string())?.value() != request_copy.checksum {
                 return Err("staged checksum mismatch".into());
             }
-            storage.open(a.class(), a.name()).map_err(|e| e.to_string())
+            let db = storage.open(a.class(), a.name());
+            Ok((db.map_err(|e| e.to_string())?, scratch))
         })
         .await;
-        let mut db = match staged {
-            Ok(Ok(db)) => db,
+        let mut built = match staged {
+            Ok(Ok(built)) => built,
             other => {
                 let reason = match other {
                     Ok(Err(e)) => e,
                     Err(e) => e.to_string(),
                     _ => unreachable!(),
                 };
-                let _ = std::fs::remove_dir_all(&scratch);
                 return Restored::End("refused", reason);
             }
         };
-        if db.alarm().is_err() {
-            drop(db);
-            let _ = std::fs::remove_dir_all(&scratch);
+        if built.0.alarm().is_err() {
             return Restored::Retry;
         }
         self.finish_restore(
             intent,
             Box::new(Prepared {
                 checked_head: admission.checked_head.get().copied(),
-                db: Some(db),
-                scratch,
+                built: Some(built),
             }),
             admission,
         )
@@ -480,11 +512,10 @@ impl ActorState {
             stale_debt.push_str(&alarm_index::to_meta(Some(stale)));
             stale_debt.push('\n');
         }
-        let Some(mut db) = prepared.db.take() else {
+        let Some(mut built) = prepared.built.take() else {
             return Restored::Retry;
         };
-        let scratch = prepared.scratch.clone();
-        let alarm = match db.alarm() {
+        let alarm = match built.0.alarm() {
             Ok(a) => a,
             Err(_) => return Restored::Retry,
         };
@@ -492,15 +523,11 @@ impl ActorState {
             let candidates = match cluster.alarm_entries_at(&self.address, at).await {
                 Ok(v) => v,
                 Err(_) => {
-                    drop(db);
-                    let _ = std::fs::remove_dir_all(&scratch);
                     return Restored::Retry;
                 }
             };
             for old in candidates {
                 if !slot.lock().await.collector().lease_valid() {
-                    drop(db);
-                    let _ = std::fs::remove_dir_all(&scratch);
                     return Restored::Retry;
                 }
                 if Some(&old) != stale.as_ref()
@@ -510,8 +537,6 @@ impl ActorState {
                         .await
                         .is_err()
                 {
-                    drop(db);
-                    let _ = std::fs::remove_dir_all(&scratch);
                     return Restored::Retry;
                 }
             }
@@ -523,15 +548,11 @@ impl ActorState {
                         .is_err()
                     {
                         let _ = cluster.delete_alarm_entry(&self.address, &entry).await;
-                        drop(db);
-                        let _ = std::fs::remove_dir_all(&scratch);
                         return Restored::Retry;
                     }
                     Some(entry)
                 }
                 Err(_) => {
-                    drop(db);
-                    let _ = std::fs::remove_dir_all(&scratch);
                     return Restored::Retry;
                 }
             }
@@ -543,6 +564,7 @@ impl ActorState {
         let cleanup_debt = stale_debt.clone();
         let replacement = format!("restore {txid} {mark}");
         let built = tokio::task::spawn_blocking(move || -> Result<Changes, String> {
+            let (db, _scratch) = &mut built;
             for (key, value) in [
                 (OPERATOR_DELETE_KEY, delete.unwrap_or_default()),
                 (wasmkeep_cluster::incarnation::COUNTED_KEY, mark.clone()),
@@ -570,7 +592,6 @@ impl ActorState {
             db.snapshot().map_err(|e| e.to_string())
         })
         .await;
-        let _ = std::fs::remove_dir_all(&scratch);
         let all = match built {
             Ok(Ok(all)) => all,
             _ => {
