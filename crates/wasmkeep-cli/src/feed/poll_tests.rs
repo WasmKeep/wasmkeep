@@ -5,7 +5,7 @@ use parquet::{
     file::reader::{FileReader, SerializedFileReader},
     record::Field,
 };
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, fs::OpenOptions, path::Path};
 
 async fn fixture() -> Arc<dyn ObjectStore> {
     let dir = tempfile::tempdir().unwrap();
@@ -838,7 +838,7 @@ async fn f5_views_quote_identifiers_cast_blobs_and_ignore_orphans() {
     let dir = out.join("tables/c").join(encode_segment("odd\"table"));
     let file = files(&dir).into_keys().next().unwrap();
     std::fs::copy(file, dir.join("00000000000000000999.parquet")).unwrap();
-    views::publish(&out).unwrap();
+    views::publish(&out, Rights::Umask).unwrap();
     assert_eq!(
         sql,
         std::fs::read_to_string(out.join("views.duckdb.sql")).unwrap()
@@ -1176,6 +1176,7 @@ async fn f7_compaction_preserves_cross_file_casts_and_column_spelling() {
         commit_batch(
             &mut db,
             out.path(),
+            Rights::Umask,
             vec![Changed {
                 declarations: BTreeMap::new(),
                 class: "c".into(),
@@ -1234,7 +1235,7 @@ async fn f7_compaction_adopts_visible_f3_batch_before_poll_retry() {
         .is_err()
     );
     // SQL still names the previous batches; regenerate for the visible state.
-    views::publish(out.path()).unwrap();
+    views::publish(out.path(), Rights::Umask).unwrap();
     let before = f7_view_rows(out.path());
     compact::compact(out.path(), state.path(), &mut |_| Ok(())).unwrap();
     assert_eq!(f7_view_rows(out.path()), before);
@@ -1263,7 +1264,7 @@ async fn views_name_the_same_paths_through_a_link_to_the_output() {
     let store = fixture().await;
     poll(&args(&out, &state), &store, "").await.unwrap();
     let polled = std::fs::read_to_string(out.join("views.duckdb.sql")).unwrap();
-    views::publish(&out).unwrap();
+    views::publish(&out, Rights::Umask).unwrap();
     assert_eq!(
         polled,
         std::fs::read_to_string(out.join("views.duckdb.sql")).unwrap()

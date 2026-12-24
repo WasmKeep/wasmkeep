@@ -49,6 +49,17 @@
 
 ### Fixed
 
+- **With `--secrets-key`, the files of `wasmkeep feed` that hold an actor's data
+  are private whatever the directory's default rights.** In 0.18.0 and 0.18.1
+  they could come out readable by other accounts of the machine, against what the
+  docs said. **Look at the ones you have, once:** the next poll with the key names
+  an `--out` or `--state` that is open and gives the command that closes it. It
+  changes no rights itself
+  ([the feed's output](../change-feed.md),
+  [#1001](https://github.com/WasmKeep/wasmkeep/pull/1001)).
+- **`wasmkeep backup create --cache` creates its directory for your account
+  alone.** Its files already were
+  ([#1001](https://github.com/WasmKeep/wasmkeep/pull/1001)).
 - **A late delete of an old version can no longer break the version an app runs.**
   `wasmkeep deploy` removes versions beyond the five kept. If one of its deletes
   landed after six rollbacks in a row, or after the app was deleted and created

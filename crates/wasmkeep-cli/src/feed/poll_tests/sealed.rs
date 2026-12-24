@@ -69,53 +69,194 @@ async fn a_sealed_app_is_polled_with_its_key_and_leaves_no_file_without() {
     assert_eq!(values(&out, "d"), ["5"].map(String::from).into());
 }
 
-/// 0600 and 0700, compaction included; a directory that is there keeps its
-/// mode. An app that is not sealed is written as before.
+/// The modes below `paths`, themselves included: whether it is a directory, and
+/// what it lets whom do.
 #[cfg(unix)]
-#[tokio::test]
-async fn the_files_of_a_sealed_app_are_private() {
+fn modes(paths: &[&Path]) -> BTreeSet<(bool, u32)> {
     use std::os::unix::fs::PermissionsExt as _;
-    fn modes(path: &Path, found: &mut BTreeSet<(bool, u32)>) {
+    fn add(path: &Path, found: &mut BTreeSet<(bool, u32)>) {
         let meta = std::fs::metadata(path).unwrap();
         found.insert((meta.is_dir(), meta.permissions().mode() & 0o777));
         if meta.is_dir() {
             for entry in std::fs::read_dir(path).unwrap() {
-                modes(&entry.unwrap().path(), found);
+                add(&entry.unwrap().path(), found);
             }
         }
     }
-    let of = |paths: &[&Path]| {
-        let mut found = BTreeSet::new();
-        paths.iter().for_each(|path| modes(path, &mut found));
-        found
-    };
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    let mut found = BTreeSet::new();
+    paths.iter().for_each(|path| add(path, &mut found));
+    found
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn private() -> BTreeSet<(bool, u32)> {
+    [(false, 0o600), (true, 0o700)].into()
+}
+
+/// 0600 and 0700, compaction included, and the process keeps its umask. An app
+/// that is not sealed is written as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_files_of_a_sealed_app_are_private() {
+    let umask = || rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    umask();
     let store = fixture().await;
     let dir = tempfile::tempdir().unwrap();
     let (key, file) = secrets_key(dir.path(), "key");
     let (out, state) = (dir.path().join("out"), dir.path().join("state"));
-    assert_eq!(poll(&args(&out, &state), &store, "").await.unwrap(), 0);
-    assert_eq!(
-        of(&[&out]),
-        [(false, 0o644), (true, 0o755)].into(),
-        "as before"
-    );
+    let plain = args(&out, &state);
+    assert_eq!(poll(&plain, &store, "").await.unwrap(), 0);
+    let before = BTreeSet::from([(false, 0o644), (true, 0o755)]);
+    assert_eq!(modes(&[&out]), before, "as before");
+    compact::compact(&out, &state, &mut |_| Ok(())).unwrap();
+    assert_eq!(modes(&[&out]), before, "as before");
 
     // A key given is enough, before the app is sealed and after.
-    let private = BTreeSet::from([(false, 0o600), (true, 0o700)]);
     let (out, state) = (dir.path().join("out2"), dir.path().join("state2"));
+    let without = args(&out, &state);
     let args = with_keys(args(&out, &state), &[&file]);
     assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
-    assert_eq!(of(&[&out, &state]), private);
-    seal_app(&store, &app(), &key, Use::Sealed).await;
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
-    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
-    assert_eq!(of(&[&out, &state]), private);
-    // Another process, which does not ask the bucket.
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    assert_eq!(modes(&[&out, &state]), private());
+    // And holds for a poll without one, while the app can be read so.
+    assert_eq!(poll(&without, &store, "").await.unwrap(), 0);
     compact::compact(&out, &state, &mut |_| Ok(())).unwrap();
-    assert_eq!(of(&[&out, &state]), private);
+    assert_eq!(modes(&[&out, &state]), private());
+    seal_app(&store, &app(), &key, Use::Sealed).await;
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert_eq!(modes(&[&out, &state]), private());
+    // Another process, which does not ask the bucket.
+    compact::compact(&out, &state, &mut |_| Ok(())).unwrap();
+    assert_eq!(modes(&[&out, &state]), private());
+    // A feed that noted nothing yet says it by its newest file.
+    let db = Connection::open(state.join("state.db")).unwrap();
+    set_note(&db, "private", None).unwrap();
+    drop(db);
+    compact::compact(&out, &state, &mut |_| Ok(())).unwrap();
+    assert_eq!(modes(&[&out, &state]), private());
     projection(&out);
+    assert_eq!(umask().as_raw_mode() & 0o777, 0o022);
+}
+
+/// The rights are the feed's own at every step, also where a directory gives
+/// what is created in it other ones than the umask would.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_files_of_a_sealed_app_are_private_whatever_the_default_rights() {
+    let store = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (key, file) = secrets_key(dir.path(), "key");
+    seal_app(&store, &app(), &key, Use::Sealed).await;
+    // The feed's own directories are new, or there and open.
+    for there in [false, true] {
+        let parent = dir.path().join(format!("{there}"));
+        std::fs::create_dir(&parent).unwrap();
+        if !crate::default_rights::open_to_all(&parent) {
+            eprintln!("skipped: no default rights on this file system");
+            return;
+        }
+        let (out, state) = (parent.join("out"), parent.join("state"));
+        if there {
+            std::fs::create_dir(&out).unwrap();
+            std::fs::create_dir(&state).unwrap();
+        }
+        std::fs::write(parent.join("probe"), b"").unwrap();
+        assert_eq!(
+            modes(&[&parent.join("probe")]),
+            [(false, 0o666)].into(),
+            "the default rights count"
+        );
+        let within = || {
+            let mut found = BTreeSet::new();
+            for dir in [&out, &state] {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    found.extend(modes(&[&entry.unwrap().path()]));
+                }
+                if !there {
+                    found.extend(modes(&[dir]));
+                }
+            }
+            found
+        };
+        let mut steps = 0;
+        let mut look = |step: &str| {
+            steps += 1;
+            assert!(within().is_subset(&private()), "{step}: {:?}", within());
+            Ok(())
+        };
+        let args = with_keys(args(&out, &state), &[&file]);
+        let polled = poll_with_checkpoint(&args, &store, "", &mut look).await;
+        assert_eq!(polled.unwrap(), 0);
+        compact::compact(&out, &state, &mut look).unwrap();
+        assert!(steps > 10, "{steps}");
+        assert_eq!(within(), private());
+        projection(&out);
+    }
+}
+
+/// What an earlier release wrote open is named, with the command that closes
+/// it, and left as it is; `compact` writes private files all the same.
+#[cfg(unix)]
+#[tokio::test]
+async fn files_that_are_open_are_named_and_left() {
+    let store = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, file) = secrets_key(dir.path(), "key");
+    let (out, state) = (dir.path().join("it's out"), dir.path().join("state"));
+    let args = with_keys(args(&out, &state), &[&file]);
+    assert!(
+        rights::open_to_others(&[&out, &state]).is_empty(),
+        "none yet"
+    );
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert!(rights::open_to_others(&[&out, &state]).is_empty());
+
+    // A closed directory closes what is in it.
+    let states = out.join("_wk_states");
+    let newest = std::fs::read_dir(&states).unwrap().next().unwrap();
+    let newest = newest.unwrap().path();
+    set_mode(&newest, 0o644);
+    assert!(rights::open_to_others(&[&out, &state]).is_empty());
+
+    set_mode(&out, 0o755);
+    let said = rights::open_to_others(&[&out, &state]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    let shown = dir.path().display().to_string();
+    let command = format!(r"chmod -R go= -- '{shown}/it'\''s out'");
+    assert!(said[0].ends_with(&command), "{said:?}");
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert_eq!(modes(&[&newest]), [(false, 0o644)].into(), "left");
+
+    // The newest file is open, and says nothing of what the feed noted.
+    compact::compact(&out, &state, &mut |_| Ok(())).unwrap();
+    assert!(!newest.exists());
+    let said = rights::open_to_others(&[&out, &state]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("the files in it are not"), "{said:?}");
+    let ran = std::process::Command::new("sh")
+        .args(["-c", said[0].split_once("run: ").unwrap().1])
+        .status();
+    assert!(ran.unwrap().success());
+    assert!(rights::open_to_others(&[&out, &state]).is_empty());
+    assert_eq!(modes(&[&out, &state]), private());
+}
+
+/// What a stopped command left with other rights is not written over.
+#[cfg(unix)]
+#[test]
+fn a_file_left_half_written_is_made_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.partial");
+    std::fs::write(&path, b"left").unwrap();
+    set_mode(&path, 0o644);
+    drop(Rights::Private.create_anew(&path).unwrap());
+    assert_eq!(modes(&[&path]), [(false, 0o600)].into());
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
 }
 
 #[tokio::test]
