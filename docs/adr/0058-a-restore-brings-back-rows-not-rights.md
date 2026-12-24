@@ -78,11 +78,21 @@ A restore starts only once every node of the app announces that it does (a), by 
 `restore-wait`. Not covered: a client's request sent before the restore, and what the actor sent
 out of the platform.
 
-The restore of a member of a held map names the deploy that held it (`hold <seq>`, the `seq` of
-the app's `current`). The request can wait up to 50 minutes, and a hold lifted meanwhile lets a
-split move the rows. The node reads it before it closes a socket and again just before the
-replacement. After another deploy it refuses, and replaces nothing. A hold that a node's own
-`--env` lifts is not seen.
+The restore of a member of a held map names what the command saw of it: `hold <seq> <part>`. The
+request can wait up to 50 minutes, and the node compares both before it closes a socket and again
+just before the replacement, in the actor's own queue. If either differs it refuses, and replaces
+nothing.
+
+- `seq` is that of the app's `current`: a hold lifted meanwhile lets a split move the rows.
+- `part` is what the member has been through, by its own database: a shard's `seen`, `ended`,
+  `asks` and the record of its change, the keeper's counters, the directory's version. A repair
+  moves rows, and changes the directory, **under** the hold. Not the head of the history: the
+  alarm of a held shard moves that every ten seconds.
+
+Not seen: a hold that a node's own `--env` lifts, and a `clear_aside` with `Drop`. It asks the
+shard that serves the range who it is, and deletes the other copy; if a restore of that shard
+waits, it can then go back to a moment without those rows. The command and the guide say to run
+none until the restore is done.
 
 ### 1.3 The callee's incarnation is not in the contract
 

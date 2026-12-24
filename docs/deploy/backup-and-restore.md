@@ -1074,7 +1074,15 @@ back since, the command says that the change **may** have moved rows, and refuse
 It does so too where the directory's class has `writes = "peer-held"`: leave that
 class `strict`, the default.
 
-**From 0.19, deploy nothing until the restore is done.** The request, which can wait up
+**From 0.19, run no `repair` and no `clear_aside` until the restore is done.** Both move
+or delete rows while the map is held. After a repair that this part of the map was in,
+the node refuses the restore and replaces nothing: run `check`, and ask again if it is
+still needed. **After a `clear_aside` with `Drop` it does not:** the shard that serves
+those rows then goes back to a moment that can lack them, and they are left in the
+histories only. A restore that was asked for is done once `wasmkeep actor restore
+--resume` says so.
+
+**Deploy nothing until then either.** The request, which can wait up
 to 50 minutes, is of the deploy that held the map: after another deploy or a rollback of
 the app the node refuses it and replaces nothing, since the hold may have been lifted
 in between. Hold the map and ask again. It does not see a hold that a node's own

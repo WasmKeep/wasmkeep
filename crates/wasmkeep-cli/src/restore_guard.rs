@@ -128,7 +128,9 @@ enum Took {
     /// refused by the directory. But a keeper that was stopped after the
     /// directory took it, and whose source was then put back, looks the same once
     /// `repair` has ended the change. The version of the map tells
-    /// ([`Changes::settle`]): it moves with each change that is taken.
+    /// ([`Changes::settle`]): it moves with each change that is taken. With one
+    /// that is not, too, since 0.19: the keeper has the directory shut it out. The
+    /// entries tell then, since that moves none of theirs.
     Perhaps {
         /// It when this change was let in, by the answer the keeper recorded.
         before: Option<i64>,
@@ -149,6 +151,8 @@ enum After {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Directory {
     pub(crate) version: i64,
+    /// The highest version of an entry: that of the last change that was taken.
+    taken: Option<i64>,
     /// Put back, it has a version again that it had before.
     forgot: Forgot,
 }
@@ -164,6 +168,7 @@ impl Directory {
         };
         Ok(Self {
             version: *version,
+            taken: number_of(db, "SELECT max(version) FROM wasmkeep_directory_entries"),
             forgot: forgot(db)?,
         })
     }
@@ -289,7 +294,9 @@ impl Changes {
                     After::Now => Some(directory.version),
                     After::Missing => None,
                 };
-                !(whole(c) && before.is_some() && before == after)
+                // None that was asked at that version or later was taken.
+                let none = before.is_some() && directory.taken.is_some_and(|v| Some(v) <= before);
+                !(whole(c) && before.is_some() && (before == after || none))
             });
         }
     }
@@ -319,6 +326,12 @@ impl Changes {
             }
             (None, _) => Some("the keeper is not there, or lists only requests it refused".into()),
         }
+    }
+    /// Whether a `repair` moves rows to or from the shard `actor` now. Its source may be
+    /// deleting them already, which shows at no other shard.
+    fn moves_now(&self, actor: &str) -> bool {
+        let mut of = self.moved.iter().flatten();
+        of.any(|c| c.repair && c.ended.is_none() && (c.from == actor || c.to == actor))
     }
     /// The last change that `actor` was in ([`Self::concerns`]) after `ms`, however
     /// soon after: that the moment is also beside it is another matter, which
@@ -539,6 +552,15 @@ fn deleted(db: &mut ActorDb) -> anyhow::Result<Option<i64>> {
     Ok(deleted.filter(|_| deleted > back))
 }
 
+/// The number that `sql` gives, if it does.
+fn number_of(db: &mut ActorDb, sql: &str) -> Option<i64> {
+    let rows = db.query(sql, &[]).ok()?;
+    match rows.values.first()?.first()? {
+        SqlValue::Integer(n) => Some(*n),
+        _ => None,
+    }
+}
+
 /// `CLASS/NAME` of the directory, as the keeper wrote it.
 fn directory_of(db: &mut ActorDb) -> Option<String> {
     let rows = db.query("SELECT directory FROM wasmkeep_shard_keeper", &[]);
@@ -728,17 +750,10 @@ fn shard(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Mem
             SqlValue::Integer(op) => Some(*op),
             _ => None,
         });
-    let number = |db: &mut ActorDb, sql: &str| {
-        let rows = db.query(sql, &[]).ok()?;
-        match rows.values.first()?.first()? {
-            SqlValue::Integer(op) => Some(*op),
-            _ => None,
-        }
-    };
-    let ended = number(db, "SELECT ended FROM wasmkeep_shard_meta WHERE id = 1");
+    let ended = number_of(db, "SELECT ended FROM wasmkeep_shard_meta WHERE id = 1");
     // The other side of a change serves its rows once its part is `open`, and
     // hears later that the change is over.
-    let open = number(
+    let open = number_of(
         db,
         "SELECT op FROM wasmkeep_shard_change WHERE role = 'target' AND step = 'open'",
     );
@@ -1102,6 +1117,15 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
     if let Some(old) = old.as_ref().filter(|_| asked.accepts_old) {
         eprintln!("warning: {old}");
     }
+    let runs = asked.moment.changes.as_ref();
+    if runs.is_ok_and(|changes| changes.moves_now(actor)) && !asked.accepted {
+        bail!(
+            "{what}, and a repair moves rows to it or from it now. Put back in the middle of that, \
+             the rows can be on no shard. Let the repair end: run it again until check is clean, \
+             then ask for this restore again. To restore now, and lose what that can lose: \
+             --accept-lost-writes. Nothing was changed."
+        );
+    }
     // Where rows or the map may be older, that is said above, and refused.
     if let Near::Unknown(why) = near
         && old.is_none()
@@ -1163,7 +1187,8 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
             "{what}, which is held: {HOLD} names it in the configuration deployed {age}. A node's \
              own --env, or a secret of that name, wins over it, and this command sees neither. \
              After this restore: {after} Lift the hold only once check is clean. Until the \
-             restore is done, deploy nothing: a node refuses it after another deploy."
+             restore is done, deploy nothing and run no repair: a node refuses it after either. \
+             And clear no range that is aside (Admin::clear_aside): nothing finds that out."
         );
         return Ok(true);
     };
@@ -1768,7 +1793,17 @@ mod tests {
             let sql: Vec<_> = sql.iter().map(String::as_str).collect();
             database("kv", "users", &sql, |db| Changes::of(db).unwrap())
         };
-        let map = |version, forgot| Directory { version, forgot };
+        let map = |version, forgot| Directory {
+            version,
+            taken: Some(version),
+            forgot,
+        };
+        // As 0.19 leaves it: changes were shut out, and none was taken since `taken`.
+        let shut_out = |version, taken| Directory {
+            version,
+            taken: Some(taken),
+            forgot: Forgot::Nothing,
+        };
         let whole = Forgot::Nothing;
         for (what, changes, directory, counts) in [
             (
@@ -1785,6 +1820,24 @@ mod tests {
             ),
             ("not the last", list(6, &[(5, 7)]), map(9, whole), false),
             (
+                "the last, and shut out",
+                list(5, &[]),
+                shut_out(8, 7),
+                false,
+            ),
+            (
+                "not the last, and all shut out",
+                list(6, &[(5, 8)]),
+                shut_out(9, 6),
+                false,
+            ),
+            (
+                "shut out or taken, and a later one was",
+                list(6, &[(5, 8)]),
+                shut_out(9, 9),
+                true,
+            ),
+            (
                 "the next found the map moved",
                 list(6, &[(5, 8)]),
                 map(9, whole),
@@ -1793,13 +1846,19 @@ mod tests {
             (
                 "the next is missing",
                 list(7, &[(6, 7)]),
-                map(7, whole),
+                map(9, whole),
                 true,
+            ),
+            (
+                "the next is missing, and none was taken since",
+                list(7, &[(6, 8)]),
+                shut_out(9, 7),
+                false,
             ),
             (
                 "numbers were passed over since",
                 list(6, &[]),
-                map(7, whole),
+                map(9, whole),
                 true,
             ),
             (
@@ -1870,10 +1929,18 @@ mod tests {
                 Directory::of(db)
             })
         };
-        let of = |forgot| Directory { version: 7, forgot };
+        let of = |forgot| Directory {
+            version: 7,
+            taken: None,
+            forgot,
+        };
         assert_eq!(read(&map, None).unwrap(), of(Forgot::Nothing));
         let until = Forgot::Until(1_000 + FORGETS_FOR_MS);
         assert_eq!(read(&map, Some("1000 a")).unwrap(), of(until));
+        let entries = "CREATE TABLE wasmkeep_directory_entries (lo BLOB, version INTEGER)";
+        let rows = "INSERT INTO wasmkeep_directory_entries VALUES (x'00', 3), (x'80', 5)";
+        let taken = read(&[&map[..], &[entries, rows]].concat(), None).unwrap();
+        assert_eq!((taken.version, taken.taken), (7, Some(5)));
         assert!(read(&[], None).is_err());
         assert!(read(&map[..1], None).is_err());
     }
@@ -2092,6 +2159,21 @@ mod tests {
             assert!(!after.needs_old_rows(&directory), "{ms}");
             assert_eq!(after.is(&directory), Near::Quiet, "{ms}");
         }
+        // A move of a repair that runs, at its two shards and no other.
+        let mut runs = listed(&[(2_000_000, None)], whole);
+        runs.moved = Some(vec![Moved {
+            ended: None,
+            ..repair.clone()
+        }]);
+        for (actor, moves) in [
+            ("kv/users.0", true),
+            ("kv/users.1", true),
+            ("kv/users.2", false),
+        ] {
+            assert_eq!(runs.moves_now(actor), moves, "{actor}");
+        }
+        runs.moved = Some(vec![repair.clone()]);
+        assert!(!runs.moves_now("kv/users.0"));
         // Not known: refused, unless the map of then is a later one than now.
         for (named, since) in [(false, whole), (true, None), (true, Some(9_000_000))] {
             assert!(at(3_000_000, named, since, false).needs_old_rows(&directory));

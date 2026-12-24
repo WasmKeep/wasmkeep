@@ -488,6 +488,11 @@ async fn actor_restore_refuses_absent_conflicting_corrupt_and_other_page_size() 
 }
 
 /// Construct a real, checksum-valid historical snapshot, also returning its head.
+/// A map held at the deploy `seq`, of whose part nothing is known.
+fn held_at(seq: u64) -> wasmkeep_cluster::actor_restore::Hold {
+    wasmkeep_cluster::actor_restore::Hold { seq, part: None }
+}
+
 pub(super) async fn actor_restore_stage(
     store: &Arc<dyn ObjectStore>,
     name: &str,
@@ -1468,7 +1473,7 @@ async fn actor_restore_is_not_carried_out_after_another_deploy() {
         let key = Key::from("apps/default/default/current");
         store.put(&key, body.into()).await.unwrap();
     };
-    stage.1.hold = Some(4);
+    stage.1.hold = Some(held_at(4));
     current("v1 5 3\n").await;
     let key = actor_restore_submit(&store, "held", "1111111111111111", &stage).await;
     let why = actor_restore_outcome(&store, &key, "refused").await;
@@ -1508,7 +1513,7 @@ async fn actor_restore_finds_a_deploy_out_until_it_replaces() {
     assert_eq!(write.body.trim(), "2");
     let current = Key::from("apps/default/default/current");
     store.put(&current, "v1 4 3\n".into()).await.unwrap();
-    stage.1.hold = Some(4);
+    stage.1.hold = Some(held_at(4));
     let url = format!("ws://{}/actor/t/lifted", a.addr);
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let key = actor_restore_submit(&store, "lifted", "3333333333333333", &stage).await;

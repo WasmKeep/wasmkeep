@@ -3141,10 +3141,7 @@ impl Cluster {
 
     /// Whether the deploy with this `seq`, under which a map was held for a
     /// restore, is still the current one.
-    pub(crate) async fn hold_stands(&self, hold: Option<u64>) -> HoldNow {
-        let Some(seq) = hold else {
-            return HoldNow::Stands;
-        };
+    pub(crate) async fn hold_stands(&self, seq: u64) -> HoldNow {
         let app = crate::apps::AppRef::new(
             Arc::clone(&self.store),
             self.root.prefix(),

@@ -47,12 +47,35 @@ pub struct Request {
     /// Of an actor of a sharded map: the deploy (`seq` of the app's `current`)
     /// under which the map was held. Every deploy and rollback raises it, so
     /// another one is found out, whether or not it held the map again.
-    pub hold: Option<u64>,
+    pub hold: Option<Hold>,
+}
+/// What the command saw of a held map, and the node must find again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    /// `seq` of the app's `current`.
+    pub seq: u64,
+    /// The changes of the map that the actor had been in, by its own database: a
+    /// `repair` changes a map under its hold. One word, compared as it is. `None`:
+    /// it could not be read, and the operator accepted old rows.
+    pub part: Option<String>,
+}
+impl Hold {
+    fn encode(&self) -> String {
+        let part = self.part.as_ref().map(|part| format!(" {part}"));
+        format!("hold {}{}\n", self.seq, part.unwrap_or_default())
+    }
+    fn decode(line: &str) -> Option<Self> {
+        let mut words = line.strip_prefix("hold ")?.split(' ');
+        let seq = words.next()?.parse().ok()?;
+        let part = words.next().map(str::to_owned);
+        let whole = words.next().is_none() && part.as_ref().is_none_or(|part| !part.is_empty());
+        whole.then_some(Self { seq, part })
+    }
 }
 impl Request {
     /// Stable, bounded text format.
     pub fn encode(&self) -> Vec<u8> {
-        let hold = self.hold.map(|seq| format!("hold {seq}\n"));
+        let hold = self.hold.as_ref().map(Hold::encode);
         format!(
             "{HEADER}\n{}\n{} {} {}\n{}\n{}",
             self.source,
@@ -104,7 +127,7 @@ impl Request {
         };
         let hold = match lines.next() {
             None => None,
-            Some(line) if header == HEADER => Some(line.strip_prefix("hold ")?.parse().ok()?),
+            Some(line) if header == HEADER => Some(Hold::decode(line)?),
             Some(_) => return None,
         };
         if lines.next().is_some() {
@@ -166,17 +189,27 @@ mod tests {
         };
         assert_eq!(Request::decode(&request.encode()), Some(request.clone()));
         let held = Request {
-            hold: Some(7),
+            hold: Some(Hold {
+                seq: 7,
+                part: Some("shard:seen=3".into()),
+            }),
             ..request.clone()
         };
         let body = String::from_utf8(held.encode()).unwrap();
-        assert!(body.ends_with("\n5:10\nhold 7\n"), "{body}");
-        assert_eq!(Request::decode(body.as_bytes()), Some(held));
+        assert!(body.ends_with("\n5:10\nhold 7 shard:seen=3\n"), "{body}");
+        assert_eq!(Request::decode(body.as_bytes()), Some(held.clone()));
+        let unread = Request {
+            hold: Some(Hold { seq: 7, part: None }),
+            ..held
+        };
+        assert_eq!(Request::decode(&unread.encode()), Some(unread));
         for (was, is) in [
-            ("hold 7", "hold"),
+            ("hold 7 shard:seen=3", "hold"),
+            ("hold 7 shard:seen=3", "hold 7 "),
+            ("hold 7 shard:seen=3", "hold 7 a b"),
             ("hold 7", "hold x"),
             ("hold 7", "held 7"),
-            ("hold 7\n", "hold 7\nhold 8\n"),
+            ("seen=3\n", "seen=3\nhold 8\n"),
             // Before version 3 there is no such line.
             (HEADER, EARLIER_HEADERS[0]),
         ] {

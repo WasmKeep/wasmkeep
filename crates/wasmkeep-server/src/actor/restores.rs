@@ -1,7 +1,7 @@
 //! Live single-actor replacement: a new owner-fenced write, never a history edit.
 use super::*;
 use wasmkeep_cluster::{
-    actor_restore::{Request as RestoreRequest, replay},
+    actor_restore::{Hold, Request as RestoreRequest, replay},
     control::RestoreIntent,
     replication::SegmentId,
 };
@@ -18,14 +18,21 @@ impl ActorState {
         &mut self,
         key: &'static str,
     ) -> Result<Option<String>, String> {
+        self.read_database(move |db| db.meta(key).map_err(|e| e.to_string()))
+            .await
+    }
+    /// What `read` finds in the actor's database, wherever that is open.
+    async fn read_database<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(&mut ActorDb) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         if let Some(live) = self.live.as_mut() {
-            return with_db(&mut live.store, move |db| db.meta(key))
+            return with_db(&mut live.store, read)
                 .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())?;
         }
         if let Some(db) = self.db.as_mut() {
-            return db.meta(key).map_err(|e| e.to_string());
+            return read(db);
         }
         // Not even a passing connection under a batched hold that lost
         // its own (#812).
@@ -33,14 +40,27 @@ impl ActorState {
         let storage = self.storage.clone();
         let address = self.address.clone();
         tokio::task::spawn_blocking(move || {
-            storage
-                .open(address.class(), address.name())
-                .map_err(|e| e.to_string())?
-                .meta(key)
-                .map_err(|e| e.to_string())
+            let db = storage.open(address.class(), address.name());
+            read(&mut db.map_err(|e| e.to_string())?)
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+    /// How a restore ends, or waits, if the hold that it was asked for under is gone,
+    /// or the actor was in a change of its map since; `None`: it goes on. Asked in the
+    /// actor's own queue, where none of its events runs until the job is over.
+    async fn hold_ends(&mut self, cluster: &Cluster, hold: Option<&Hold>) -> Option<Restored> {
+        let hold = hold?;
+        if let Some(ended) = deploy_ends(cluster.hold_stands(hold.seq).await) {
+            return Some(ended);
+        }
+        let asked = hold.part.as_ref()?;
+        let now = self.read_database(|db| crate::map_state::of(db).map_err(|e| e.to_string()));
+        match now.await {
+            Ok(now) if now == *asked => None,
+            Ok(_) => Some(Restored::End("refused", MAP_CHANGED.into())),
+            Err(_) => Some(Restored::Retry),
+        }
     }
     async fn retire_restore_alarms(
         &mut self,
@@ -92,7 +112,7 @@ enum Restored {
 // Retain the validated image and exact precondition across socket draining.
 // Close callbacks may write, which must conflict with a conditional restore.
 struct Prepared {
-    hold: Option<u64>,
+    hold: Option<Hold>,
     // Closed before its directory goes. Together: whoever has the one has the
     // other, also a thread that outlives the job.
     built: Option<(ActorDb, Scratch)>,
@@ -204,9 +224,14 @@ const BROKEN_CURRENT: &str = "the app's `current` cannot be read: it is not one 
      writes, so nothing says whether the map is still held. Deploy the app, hold the map, wait, \
      and ask for the restore again";
 
+/// Why a restore is not carried out after a change of its map.
+const MAP_CHANGED: &str = "this part of the map was in a change since the restore was asked for: \
+     most often a repair moved rows to it or from it, or another part of the map was put back. \
+     Run check, and ask for the restore again only if it is still needed";
+
 /// How a restore ends, or waits, by the deploy that its map was held under; `None`:
 /// it goes on.
-fn hold_ends(hold: HoldNow) -> Option<Restored> {
+fn deploy_ends(hold: HoldNow) -> Option<Restored> {
     match hold {
         HoldNow::Stands => None,
         HoldNow::Lifted => Some(Restored::End("refused", ANOTHER_DEPLOY.into())),
@@ -398,7 +423,7 @@ impl ActorState {
         };
         let head = slot.lock().await.head();
         // Asked again just before the replacement; here before anything is closed.
-        if let Some(ended) = hold_ends(cluster.hold_stands(request.hold).await) {
+        if let Some(ended) = self.hold_ends(&cluster, request.hold.as_ref()).await {
             return ended;
         }
         // An earlier pass here compared it, and has kept the head it left.
@@ -507,7 +532,7 @@ impl ActorState {
         self.finish_restore(
             intent,
             Box::new(Prepared {
-                hold: request.hold,
+                hold: request.hold.clone(),
                 built: Some(built),
             }),
             admission,
@@ -737,7 +762,7 @@ impl ActorState {
         // request, last thing: the staged database was read and built meanwhile,
         // or the sockets waited for, time enough for someone to end it, or for its
         // command to take it back and say that nothing was restored.
-        let stops = match hold_ends(cluster.hold_stands(prepared.hold).await) {
+        let stops = match self.hold_ends(&cluster, prepared.hold.as_ref()).await {
             None => request_ends(&cluster, intent).await,
             ended => ended,
         };

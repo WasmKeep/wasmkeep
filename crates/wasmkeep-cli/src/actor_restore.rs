@@ -290,6 +290,23 @@ async fn execute(
         // Before anything is read of the map: whatever is deployed from here on is
         // found out by the node that carries the request out.
         let deploy = app_ref.current().await.ok().flatten().map(|c| c.seq);
+        // Then what this part of the map has been through, before the keeper's list: a
+        // change that is in neither comes later, and the node finds it out.
+        let directory = member.is_directory();
+        let read = move |db: &mut wasmkeep_storage::ActorDb| {
+            let follows = if directory {
+                restore_guard::takes_notes(db)
+            } else {
+                restore_guard::follows(db)
+            };
+            let state = wasmkeep_server::map_state::of(db).map_err(|e| e.to_string());
+            Ok((matches!(follows, Ok(true)), state))
+        };
+        let itself = read_at(&scratch, &store, &opener, &address, Point::Head, read).await;
+        let (itself_follows, part) = match itself {
+            Ok((follows, state)) => (follows, state),
+            Err(e) => (false, Err(format!("{e:#}"))),
+        };
         let (class, map) = member.keeper();
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
         // Each as it is now: what was put back is no matter.
@@ -303,16 +320,8 @@ async fn execute(
             Err(e) => (Err(e), false),
         };
         let mut lawless = Vec::new();
-        if keeper != address {
-            let read = if member.is_directory() {
-                restore_guard::takes_notes
-            } else {
-                restore_guard::follows
-            };
-            let itself = read_at(&scratch, &store, &opener, &address, Point::Head, read).await;
-            if !matches!(itself, Ok(true)) {
-                lawless.push(format!("{}/{}", address.class(), address.name()));
-            }
+        if keeper != address && !itself_follows {
+            lawless.push(format!("{}/{}", address.class(), address.name()));
         }
         if !follows {
             lawless.push(format!("{class}/{map}"));
@@ -401,7 +410,22 @@ async fn execute(
             lawless,
         };
         if restore_guard::check(&asked, &member).await? {
-            hold = Some(deploy.context("the deploy that holds the map could not be read")?);
+            let seq = deploy.context("the deploy that holds the map could not be read")?;
+            // Let through only with old rows accepted: what it is now is not known.
+            if let Err(e) = &part {
+                eprintln!(
+                    "warning: {}/{} could not be read as it is now ({e}): if a repair of the \
+                     map runs before this restore is done, nothing finds it out.",
+                    address.class(),
+                    address.name()
+                );
+                ensure!(
+                    args.accept_old_rows,
+                    "To restore it all the same: --accept-old-rows. Nothing was changed."
+                );
+            }
+            let part = part.ok();
+            hold = Some(wasmkeep_cluster::actor_restore::Hold { seq, part });
         }
     }
     let id = control::new_request_id();

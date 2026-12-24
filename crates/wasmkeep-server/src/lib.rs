@@ -29,6 +29,7 @@ mod guest_tables;
 mod http;
 mod local_layout;
 mod logging;
+pub mod map_state;
 pub mod metrics;
 mod own_addresses;
 mod rate_limit;
