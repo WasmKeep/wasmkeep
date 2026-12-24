@@ -4,7 +4,7 @@ use super::{ROOTED_TOKEN, Writes, limits};
 use crate::access::AccessRules;
 use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
-use crate::secrets::{planned_kind, valid_binding};
+use crate::secrets::valid_binding;
 
 /// What `current` points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,10 +416,8 @@ pub struct Manifest {
     pub connections: BTreeMap<String, Connection>,
 }
 
-/// The connection kinds this version carries (ADR 0032, section 2); the
-/// others are refused by name until their own change brings them, the
-/// planned ones ([`crate::secrets::PLANNED_KINDS`]) naming the release that
-/// adds them.
+/// The connection kinds this version carries (ADR 0032, section 2); any
+/// other is refused by name.
 pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis", "mysql", "nats"];
 /// At most this many connections in a version (ADR 0032, section 3).
 pub const MAX_CONNECTIONS: usize = 8;
@@ -642,20 +640,11 @@ impl Connection {
             ));
         }
         if !CONNECTION_KINDS.contains(&self.kind.as_str()) {
-            return Err(if let Some(release) = planned_kind(&self.kind) {
-                format!(
-                    "connection {binding}: kind `{}` is not built yet (WasmKeep {release} adds \
-                     it); this version carries {}",
-                    self.kind,
-                    CONNECTION_KINDS.join(", ")
-                )
-            } else {
-                format!(
-                    "connection {binding}: unknown kind `{}`; this version carries {}",
-                    self.kind,
-                    CONNECTION_KINDS.join(", ")
-                )
-            });
+            return Err(format!(
+                "connection {binding}: unknown kind `{}`; this version carries {}",
+                self.kind,
+                CONNECTION_KINDS.join(", ")
+            ));
         }
         if !(1..=MAX_POOL).contains(&self.pool) {
             return Err(format!(

@@ -960,7 +960,12 @@ fn the_not_ready_reasons_are_every_reason_given() {
         &rest[..end]
     }
     fn quoted(src: &str, after: &str) -> Vec<String> {
-        src.split(after)
+        // A text on a line of its own, or over several, is read as one.
+        let flat: String = src
+            .lines()
+            .map(|l| l.trim().strip_suffix('\\').unwrap_or(l.trim()))
+            .collect();
+        flat.split(after)
             .skip(1)
             .filter_map(|s| Some(s.split_once('"')?.0.to_owned()))
             .collect()

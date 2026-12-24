@@ -2,9 +2,6 @@
 //! which apps this process serves and how. `serve --node-file FILE` reads
 //! it; `serve --app` is translated into a one-entry file with the same
 //! meaning ([`NodeFile::from_serve`]).
-//!
-//! Until a process can serve several apps, a file lists exactly one
-//! `[[app]]`: a second is refused, after every other check of the file.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

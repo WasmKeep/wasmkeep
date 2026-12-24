@@ -1666,13 +1666,15 @@ pub(crate) const BLOB_SWEEP_OUTCOMES: [&str; 6] = [
     "old_epoch",
 ];
 /// `outcome` of `wasmkeep_blob_node_link_requests_total`.
-pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 6] = [
+pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 8] = [
     "ok",
     "expired",
     "bad_token",
     "wrong_app",
     "exists",
     "wrong_size",
+    "busy",
+    "slow",
 ];
 
 /// Counts a sweep record of the app `app` names acted on.
@@ -1883,7 +1885,7 @@ pub(crate) const FRONT_CALL_OUTCOMES: [&str; 4] = ["ok", "busy", "timeout", "fai
 /// [`crate::ActorService::not_ready`], of the cluster's readiness and the
 /// words of a stopped node. A reason not listed here is still rendered
 /// while it holds; a test keeps the list complete.
-pub(crate) const NOT_READY_REASONS: [&str; 23] = [
+pub(crate) const NOT_READY_REASONS: [&str; 25] = [
     "shutting down",
     "checking that no other process runs with this node id",
     "another process runs with this node id",
@@ -1895,6 +1897,8 @@ pub(crate) const NOT_READY_REASONS: [&str; 23] = [
     "this node holds no lease",
     "the bucket does not enforce conditional writes",
     "the app's upgrade floor is above this node's version, or unreadable",
+    "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
+    "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",
     "cluster secret not loaded",
     "a live node of an older version (no multi-app) runs in this cluster",
     "bucket unreachable (node lease not renewed)",

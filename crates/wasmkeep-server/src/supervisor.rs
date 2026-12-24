@@ -529,13 +529,6 @@ async fn run_app(
     }
 }
 
-impl Supervisor {
-    /// The process's node ids (one per app runtime running now).
-    pub fn node_ids(&self) -> Vec<String> {
-        self.process.serving()
-    }
-}
-
 /// The live nodes on the bucket `prefix` that do not announce `multi-app`
 /// (ADR 0038, section 10): a process listing a second app refuses to start
 /// while any is found.

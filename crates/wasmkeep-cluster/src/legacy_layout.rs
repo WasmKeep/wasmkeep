@@ -59,7 +59,7 @@ pub enum StartRefusal {
          (`wasmkeep cluster migrate --bucket <this bucket>`, a dry run, then `--apply`), bring \
          the cluster to 0.8.1 as the upgrade pages say, then upgrade one minor version at a \
          time (0.9.0, 0.10, and so on), finalizing each, up to 0.14 before this one \
-         (docs/deploy/upgrading-to-0.4.md)"
+         (docs/deploy/upgrading-before-0.15.md)"
     )]
     Unmigrated(String, String),
     /// The bucket could not be read.

@@ -123,8 +123,8 @@ pub(super) struct ServeArgs {
 
     /// Never remove released node leases (ADR 0020, amendment of
     /// 2026-11-27). By default the lowest-id live node of an app removes
-    /// its app's `released` node leases a day after their release, once
-    /// the app's upgrade to 0.9 is finalized, as `cluster forget` would.
+    /// its app's `released` node leases a day after their release, as
+    /// `cluster forget` would.
     /// `[process] lease-removal = false` in a node file says the same.
     #[arg(long)]
     pub(super) no_lease_removal: bool,
@@ -132,9 +132,8 @@ pub(super) struct ServeArgs {
     /// Seconds the ownership record of an ended actor (deleted, or never
     /// written) stays unwritten before it is removed with its last history
     /// (ADR 0054): a day by default, two hours at least. Under `existing`
-    /// access a deleted name is unknown again after this. Removals start
-    /// once the app's upgrade to 0.15 is finalized.
-    #[arg(long, value_name = "SECS", default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(7_200..))]
+    /// access a deleted name is unknown again after this.
+    #[arg(long, value_name = "SECS", default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(wasmkeep_cluster::removal::MIN_AGE_MS / 1000..))]
     pub(super) ended_record_age_secs: u64,
 
     /// Tests only (the mixed-version check): `--ended-record-age-secs` in
