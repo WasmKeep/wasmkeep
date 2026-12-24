@@ -575,6 +575,11 @@ Cut off after any step, and the hold lifted at once, nothing commits, opens or d
 a `repair` runs again, and no other change begins. `check` is not clean in that state: it says `grant`, and
 `incoming` with `orphan`, or `aside`. In the old order it was clean.
 
+One case keeps the old order: a range that serves again after a reopening, and is held until the bucket has it. A
+shard before 0.18.6 that forgets its change there does not release the range. In the key-value store its next alarm
+does, but one with a store of its own sets no alarm for it. That source still copies, so nothing is committed if a
+repair stops between the two.
+
 Two rules stay, for what an older `repair` has left:
 
 - A Rust source that copies, or is closed without a seal of that round, cancels its change when it hears that the target

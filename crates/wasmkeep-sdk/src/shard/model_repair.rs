@@ -1052,6 +1052,37 @@ fn left_inside_its_copy(f: &[Frame]) -> World {
         &[(&shard(0), source), (&shard(1), target)],
     )
 }
+/// The hold arrives as a reopened range waits for the bucket, and a repair ends that
+/// change: it leaves no range held. Nothing would release one afterwards in a shard
+/// with a store of its own, whose alarm is only what [`node::on_alarm_with`] asks for.
+#[test]
+fn a_repair_leaves_no_range_held_after_a_reopening() {
+    let (f, c) = frames_reopened(81);
+    let mut met = 0;
+    for frame in &f {
+        let w = left(81, frame, &[]);
+        let reopened = |c: &ChangeRow| c.step == Step::Copying && c.round >= 2;
+        let copy = |c: &ChangeRow| c.step == Step::Incoming;
+        if !w.change_row(&shard(0)).is_some_and(|c| reopened(&c))
+            || !w.change_row(&shard(1)).is_some_and(|c| copy(&c))
+        {
+            continue;
+        }
+        met += 1;
+        w.ctx(&shard(0), true)
+            .exec(
+                "UPDATE wasmkeep_shard_ranges SET held = 1 WHERE lo = ?1",
+                &[node::pt(HALF)],
+            )
+            .unwrap();
+        let (report, steps) = repair_held(&w, &c);
+        assert!(report.clean(), "{:?} after {steps:?}", report.lines);
+        let ranges = node::ranges_in(&mut w.ctx(&shard(0), true)).unwrap().0;
+        assert!(!ranges.iter().any(|r| r.held), "{ranges:?} after {steps:?}");
+        lifted(&w, &c, "reopened, and repaired");
+    }
+    assert!(met > 0);
+}
 /// #835: after #830's directed case both copies are aside, and the map
 /// names the target. `clear_aside` refuses to reopen the target's copy,
 /// which was never opened (version 0) and lacks what was never sent to it,

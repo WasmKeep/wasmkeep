@@ -2482,17 +2482,27 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
     uint64_t t;
     bool parted = how && strcmp(how, "cancel") == 0 && copied && strcmp(step, "cancelling") != 0 &&
                   is_shard(p.names, c->peer, &t);
-    if (parted) how = forget;
-    if (how) {
-      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
-      x->op = cop;
-      x->how = how;
-      x->version = m->version;
-    }
-    if (parted) {
-      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, t);
-      x->span = tc->span;
-      x->op = cop;
+    /* A range that serves again after a reopening is held until the bucket has
+     * it. A shard before 0.18.6 that forgets its change there never releases it,
+     * if its store is the app's own. So that one is cancelled, after its target's
+     * copy is aside: it still copies, so nothing is committed if a repair stops
+     * between the two. */
+    bool held = false;
+    for (size_t i = 0; parted && strcmp(forget, "forget") == 0 && i < v->range_count; i++)
+      if (v->ranges[i].held && overlaps(v->ranges[i].span, s)) held = true;
+    if (parted && !held) how = forget;
+    for (int turn = 0; turn < 2; turn++) {
+      if (how && (turn == 1) == held) {
+        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
+        x->op = cop;
+        x->how = how;
+        x->version = m->version;
+      }
+      if (parted && (turn == 0) == held) {
+        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, t);
+        x->span = tc->span;
+        x->op = cop;
+      }
     }
   }
   /* Incoming ranges no change brings: opened when sealed and the map names

@@ -352,7 +352,13 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         }
         // A copy at the target: forgotten here, never cancelled (below).
         const past = ['cancelling', 'cleaning', 'finishing'].includes(c.step), parted = how === 'cancel' && copy && !past;
-        if (parted)
+        // A range that serves again after a reopening is held until the bucket has
+        // it. A shard before 0.18.6 that forgets its change there never releases it,
+        // if its store is the app's own. So that one is cancelled, after its target's
+        // copy is aside: it still copies, so nothing is committed if a repair stops
+        // between the two.
+        const held = parted && forget === 'forget' && v.ranges.some(r => r.held && overlaps([r.lo, r.hi], s));
+        if (parted && !held)
             how = forget;
         const serving = (o: ShardView, parts: Span[]): Span[] => o.ranges.filter(r => r.state === 'serving').flatMap(r => parts.map(p => meet([r.lo, r.hi], p)).filter((m): m is Span => !!m));
         // A closed range that serves again, beside another shard that serves
@@ -406,10 +412,13 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         // The target first, and a repair cut off between the two, a source of an SDK
         // before 0.19 took "ended" for opened, and deleted its rows. One cancelling
         // already sent its target nothing past what it holds.
-        if (how)
-            steps.push({ kind: 'adopt', shard: n, op, how, version: map.version });
+        const own: RepairStep[] = how ? [{ kind: 'adopt', shard: n, op, how, version: map.version }] : [];
+        if (!held)
+            steps.push(...own);
         if (t !== undefined && copy && (parted || how === 'forget-aside' && !past))
             steps.push({ kind: 'aside', shard: t, lo: tc.lo, hi: tc.hi, op });
+        if (held)
+            steps.push(...own);
     });
     // Incoming ranges no change brings: opened when sealed and the map names
     // their shard for all of them (any other shard serving some of them is

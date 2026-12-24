@@ -958,8 +958,8 @@ a later merge. Export them and compare: versions do not say which write came las
 `Admin::clear_aside`, as the advice writes it out, deletes them. Once the hold is lifted, write again
 through the map what only the export has.
 
-If `repair` stops before its end, by an error, a time-out or your own hand, keep the map held and
-run it again. Between two of its steps two shards can serve one range: only the hold keeps
+**A `repair` that returned an error has not ended. Keep the map held and run it again until it returns and `check` is
+clean.** The same if it timed out, or you stopped it. Between two of its steps two shards can serve one range: only the hold keeps
 clients away from it. **Call `repair` from an app that is built with an SDK of this version**, whatever the
 shards' class is built with. One of an SDK from 0.17.0 to 0.18.5 that stops there can cost rows, also when it runs again
 and `check` is clean: the node does not change that.

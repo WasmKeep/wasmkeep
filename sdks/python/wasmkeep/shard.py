@@ -1590,12 +1590,17 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
         # before 0.19 took "ended" for opened, and deleted its rows. One cancelling
         # already sent its target nothing past what it holds.
         parted = how == "cancel" and copied and c.step != "cancelling"
-        if parted:
+        # A range that serves again after a reopening is held until the bucket has
+        # it. A shard before 0.18.6 that forgets its change there never releases it,
+        # if its store is the app's own. So that one is cancelled, after its target's
+        # copy is aside: it still copies, so nothing is committed if a repair stops
+        # between the two.
+        held = parted and named_here and any(r.held and _overlaps((r.lo, r.hi), s) for r in v.ranges)
+        if parted and not held:
             how = forget
-        if how:
-            steps.append(Step("adopt", shard=n, op=op, how=how, version=m.version))
-        if parted:
-            steps.append(Step("aside", shard=names.shard_number(c.peer), lo=tc.lo, hi=tc.hi, op=op))
+        own = [Step("adopt", shard=n, op=op, how=how, version=m.version)] if how else []
+        copy = [Step("aside", shard=names.shard_number(c.peer), lo=tc.lo, hi=tc.hi, op=op)] if parted else []
+        steps += copy + own if held else own + copy
     # Incoming ranges no change brings: opened when sealed and the map names
     # their shard for all of them (any other shard serving some of them set
     # aside first); otherwise kept aside.
