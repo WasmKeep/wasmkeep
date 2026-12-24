@@ -20,10 +20,11 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use wasmkeep_cluster::alarm_index::{self, Entry};
 use wasmkeep_cluster::control::{self, Control};
-use wasmkeep_cluster::lease::{Clock, LeaseConfig};
+use wasmkeep_cluster::lease::{Clock, LeaseConfig, Version};
 use wasmkeep_cluster::membership::{DrainState, InvalidNodeId, Membership, NODES_PREFIX, NodeInfo};
 use wasmkeep_cluster::node_lease::Owners;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
+use wasmkeep_cluster::restore_state::{self, State as RestoreState};
 use wasmkeep_cluster::state_root::{Family, RelativeKey, StateRoot};
 use wasmkeep_runtime::ActorAddress;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
@@ -3128,26 +3129,38 @@ impl Cluster {
             .collect()
     }
 
-    /// Writes the outcome `suffix` of a restore request beside it: whether the
-    /// bucket has it. Called with the actor held, in the lease of `epoch`, and
-    /// sent only while that lease is valid, within one heartbeat read attempt:
-    /// a refusal that landed once another node holds the actor would be read
-    /// of a restore that node carried out.
-    pub(crate) async fn restore_outcome(
+    /// What became of a restore request so far, within one heartbeat read attempt.
+    /// `Err`: not known.
+    pub(crate) async fn restore_state(
+        &self,
+        intent: &control::RestoreIntent,
+    ) -> Result<Option<(RestoreState, Version)>, ()> {
+        let key = intent.key();
+        let read = restore_state::read(&self.control_keys, &key);
+        match tokio::time::timeout(self.heartbeat_read_attempt, read).await {
+            Ok(Ok(state)) => Ok(state),
+            Ok(Err(_)) | Err(_) => Err(()),
+        }
+    }
+
+    /// Writes what became of a restore request in the place of the version that was
+    /// read: the new one, if the bucket is known to have it. Called with the actor
+    /// held, in the lease of `epoch`, and sent only while that lease is valid, within
+    /// one heartbeat read attempt.
+    pub(crate) async fn write_restore_state(
         &self,
         epoch: u64,
         intent: &control::RestoreIntent,
-        suffix: &str,
-        body: &str,
-    ) -> bool {
-        use control::Keys as _;
-        let key = format!("{}.{suffix}", intent.key());
-        let keys = self.bounded_control();
-        let written = keys.put_body(&key, body.as_bytes().to_vec());
-        matches!(
-            self.validity.while_valid(epoch, written).await,
-            Some(Ok(()))
-        )
+        read: Option<&Version>,
+        state: &RestoreState,
+    ) -> Option<Version> {
+        let key = intent.key();
+        let written = restore_state::write(&self.control_keys, &key, read, state);
+        let written = tokio::time::timeout(self.heartbeat_read_attempt, written);
+        match self.validity.while_valid(epoch, written).await {
+            Some(Ok(Ok(version))) => Some(version),
+            _ => None,
+        }
     }
 
     /// Whether the restore request at `key` (an intent's key) has ended

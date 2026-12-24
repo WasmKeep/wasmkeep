@@ -38,7 +38,7 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
 - **Nodes** come from their heartbeats (`nodes/<id>`): the WasmKeep version
   each runs, the capability words it announces (`WORDS`, `words` in
   `--json`: `flush`, `rate_limits`, `restore`, `actor-restore`,
-  `recorded-head`, `incarnations` (from 0.18) and `restore-wait` (from 0.19;
+  `recorded-head`, `incarnations` (from 0.18) and `restore-wait`, `restore-state` (both from 0.19;
   `actor restore` needs both on every node of the app), and the older ones), the app it serves, its advertised and cluster addresses, and
   whether it publishes a TLS pin. **State** is whether it takes actors:
   `serving`, or, while it is drained ([ADR 0014](adr/0014-draining-a-node-and-moving-an-actor.md)),

@@ -972,6 +972,32 @@ Another node judges for itself. So a request that ended `<id>.refused` and
 whose key was left can gain `<id>.absent` or `<id>.conflict` beside it: each of
 them, and any such pair, means that nothing was restored.
 
+**Amendment (2026-12-24, for 0.19): one object says what became of a request.** The
+bounds above say when a word is sent, not when it lands, and nothing kept back the
+*replacement* of a node that is gone: it could land after `<id>.conflict` or
+`<id>.refused` had been said, on a history that nobody had written to since, and become
+the actor's state. So the outcomes' keys go, and `<id>.state` takes their place, one
+object, every write of it conditional on what its writer has read:
+
+- **claimed**, with the generation and the node: written, and acknowledged, before the
+  replacement is sent. No claim that is known to be there, no replacement;
+- **ended**, with the outcome and its text. `done` replaces the claim. Any other word is
+  created where nothing is, or replaces what the node has read.
+
+A word that was sent before a claim and lands after it is refused by the bucket. A node
+that finds a claim says that nothing was restored only once **its own generation** has a
+segment after what it read (step 5's fence): a replacement that lands later is of a lower
+generation, on no chain. If it holds the actor at the very generation of the claim, a
+write of its own takes the place that the replacement was sent to. Without a claim there
+is no fence, so that a refusal leaves the head alone. A conflict names the head as it is
+after that, to ask again with.
+
+The command believes an outcome, and waits on a claim. A request that is gone with only a
+claim beside it is reported as not known. The object is deleted as old as a request may
+be. A node of 0.18 passes over it, and none may run while a restore is asked for: the
+command asks for the word `restore-state` of every node, stopped ones included. A command
+of 0.18 does not read it, and says that its request left no outcome.
+
 Two requests that no later pass can carry out are refused at once, not tried
 until they expire: one whose staged database is not there (the request landed
 after its command had looked for it, found none and deleted the database), and
@@ -1143,7 +1169,7 @@ like `operator_delete`, never the staged database's: a restore to a
 point before a delete brings back rows whose files were swept, and they
 stay gone (that record, section 5, amendment of 2026-11-17).
 
-**The command's answers**: `.done` prints "Restored to txid N of
+**The command's answers** (by the outcome's word; its key until 0.18): `.done` prints "Restored to txid N of
 generation G, now txid M" and removes the outcome; `.conflict` prints
 the head found, non-zero; `.refused` prints why, non-zero; `.absent`
 and `.superseded` say so, non-zero; no outcome

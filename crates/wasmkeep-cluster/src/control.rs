@@ -249,7 +249,8 @@ pub async fn delete_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, 
     Ok(outcome || !present)
 }
 
-/// The outcomes of an actor restore request, each a key beside it:
+/// The outcomes of an actor restore request: what its state says
+/// ([`crate::restore_state`]). Before 0.19 each was a key beside it,
 /// `<id>.<outcome>`.
 pub const RESTORE_OUTCOMES: [&str; 5] = ["done", "conflict", "refused", "absent", "superseded"];
 
@@ -761,7 +762,7 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
             }
             // Staged files and outcomes left by interrupted operators expire too.
             if let Some((base, suffix)) = rest.rsplit_once('.')
-                && (suffix == "ltx" || RESTORE_OUTCOMES.contains(&suffix))
+                && (["ltx", "state"].contains(&suffix) || RESTORE_OUTCOMES.contains(&suffix))
                 && parse_restore(base, *modified).is_some()
             {
                 if now_ms.saturating_sub(*modified) > RESTORE_TTL_MS {

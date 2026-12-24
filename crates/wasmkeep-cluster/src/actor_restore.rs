@@ -24,11 +24,12 @@ pub const EARLIER_HEADERS: [&str; 2] = ["wasmkeep-restore 2", "wasmkeep-restore 
 
 /// The capability words every node of the app must announce before a
 /// request is written, and before one is carried out.
-pub const NEEDS: [&str; 4] = [
+pub const NEEDS: [&str; 5] = [
     "actor-restore",
     "blobs",
     crate::incarnation::WORD,
     crate::restore_wait::WORD,
+    crate::restore_state::WORD,
 ];
 
 /// Validated description of a staged LTX snapshot. No credentials belong here.

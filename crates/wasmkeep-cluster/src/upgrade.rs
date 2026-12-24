@@ -1072,6 +1072,14 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&crate::actor_restore::NEEDS),
         "a_later_header_is_never_read_as_a_known_one",
     ),
+    // What became of a restore request: beside one that only nodes with the word
+    // carry out. An older node passes over the object.
+    row(
+        "wasmkeep-restore-state 1",
+        m(0, 19),
+        Rule::Gate(&crate::actor_restore::NEEDS),
+        "a_later_header_is_never_read_as_a_known_one",
+    ),
     // An actor's incarnation (ADR 0049, amendment of 2026-12-22): the
     // hash two headers of a call carry. An older node sends neither, and
     // is sent none it would have to verify.

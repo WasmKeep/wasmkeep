@@ -266,7 +266,7 @@ async fn the_next_holder_waits_from_the_start() {
         if before_the_outcome {
             let root = StateRoot::new("", "default", "default");
             let key = wasmkeep_cluster::control::checked_restore_key(&root, "t", "x", id);
-            *flaky.fail_puts_of.lock().unwrap() = Some(key.unwrap() + ".done");
+            *flaky.fail_done_of.lock().unwrap() = Some(key.unwrap());
         }
         let key = actor_restore_submit(&store, "x", id, &stage).await;
         eventually("the reset", async || {

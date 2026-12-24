@@ -59,5 +59,5 @@ how often the actor's record is read meanwhile depends on the time.
 | sleep, a socket open (parked) | 2 | 1 LIST history, 1 PUT snapshot | - |
 | wake, parked | 3 | 1 GET owners, 1 LIST history, 1 PUT owners | - |
 | delete, asked by an operator, resident | 9 | 1 DELETE deletes, 1 DELETE snapshot, 1 DELETE wal, 1 LIST blobs, 1 LIST deletes, 1 LIST history, 2 PUT blobs, 1 PUT control, 1 PUT deletes, 1 PUT ended, 1 PUT owners, 1 PUT snapshot, 1 PUT wal | - |
-| restore, asked by an operator, resident | 10 | 2 DELETE restores, 2 GET restores, 8 HEAD apps, 1 LIST ended, 1 LIST history, 2 LIST restores, 1 PUT control, 1 PUT owners, 1 PUT restores, 1 PUT snapshot, 1 PUT wal | - |
+| restore, asked by an operator, resident | 12 | 2 DELETE restores, 3 GET restores, 8 HEAD apps, 1 LIST ended, 1 LIST history, 2 LIST restores, 1 PUT control, 1 PUT owners, 2 PUT restores, 1 PUT snapshot, 1 PUT wal | - |
 | takeover, its node fenced | 6 | 1 GET nodes, 2 GET owners, 1 GET snapshot, 1 GET wal, 1 LIST history, 1 PUT owners | - |

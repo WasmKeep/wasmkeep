@@ -5,6 +5,7 @@ use clap::Args;
 use wasmkeep_cluster::{
     control::{self, Keys as _},
     replication::SegmentId,
+    restore_state::{self, State},
     state_root::StateRoot,
 };
 use wasmkeep_server::apps::Writes;
@@ -653,35 +654,42 @@ async fn wait(
         // outcome visible to the reads below. The other order reads a
         // restore that ended between the two as dropped.
         let pending = keys.get_body(key).await?.is_some();
-        for suffix in ["done", "conflict", "refused", "absent", "superseded"] {
-            let outcome = format!("{key}.{suffix}");
-            let body = keys.get_body(&outcome).await?;
-            if let Some(body) = body {
-                if suffix != "done" {
-                    bail!("restore {suffix}: {}", String::from_utf8_lossy(&body));
-                }
-                let after = if let Some(source) = source {
-                    println!(
-                        "Restored to txid {} of generation {}, now {}",
-                        source.txid,
-                        source.generation,
-                        String::from_utf8_lossy(&body)
-                    );
-                    answers_again()
-                } else {
-                    println!("Restore {id} done: now {}", String::from_utf8_lossy(&body));
-                    answered_again()
-                };
-                println!("{after}");
-                return Ok(());
+        let state = match keys.get_body(&restore_state::key(key)).await? {
+            None => None,
+            Some(body) => Some(State::decode(&body).with_context(|| {
+                format!("restore {id}: what became of it does not read; a newer command may know")
+            })?),
+        };
+        if let Some(State::Ended { outcome, said }) = &state {
+            if outcome != "done" {
+                bail!("restore {outcome}: {said}");
             }
+            let after = if let Some(source) = source {
+                println!(
+                    "Restored to txid {} of generation {}, now {said}",
+                    source.txid, source.generation
+                );
+                answers_again()
+            } else {
+                println!("Restore {id} done: now {said}");
+                answered_again()
+            };
+            println!("{after}");
+            return Ok(());
         }
         if !pending {
+            let begun = match &state {
+                Some(State::Claimed { node, .. }) => format!(
+                    "Node {node} had begun to carry it out, so it may have been: look at the \
+                     actor's data first."
+                ),
+                _ => "Check the actor's data.".to_owned(),
+            };
             bail!(
                 "restore {id}: the request is gone and left no outcome: it expired ({} minutes \
                  after its bucket timestamp) or was removed, so nothing says the actor was \
-                 restored. Check the actor's data; if it still needs restoring, stage a new \
-                 request (--resume cannot revive this one)",
+                 restored. {begun} If it still needs restoring, stage a new request (--resume \
+                 cannot revive this one)",
                 control::RESTORE_TTL_MS / 60_000
             );
         }
@@ -1812,7 +1820,7 @@ mod tests {
         // A request whose wait ended before the node publishes its outcome.
         assert!(run().await.is_ok());
         store
-            .put(&Path::from(format!("{key}.done")), b"2:7".to_vec().into())
+            .put(&Path::from(restore_state::key(key)), done("2:7").into())
             .await
             .unwrap();
         store.delete(&Path::from(key)).await.unwrap();
@@ -1825,8 +1833,19 @@ mod tests {
                 "keep"
             );
             assert!(store.get(&Path::from(key)).await.is_err());
-            assert!(store.get(&Path::from(format!("{key}.done"))).await.is_ok());
+            assert!(
+                store
+                    .get(&Path::from(restore_state::key(key)))
+                    .await
+                    .is_ok()
+            );
         }
+    }
+
+    /// The state of a request that is done.
+    fn done(said: &str) -> Vec<u8> {
+        let (outcome, said) = ("done".into(), said.into());
+        State::Ended { outcome, said }.encode()
     }
 
     /// The node's ending (`end_restore_request`: the outcome, then the
@@ -1844,8 +1863,8 @@ mod tests {
         impl EndsDuringPoll {
             async fn node_ends(&self) {
                 if !self.ended.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    let done = format!("{}.done", self.request);
-                    self.inner.put_body(&done, b"2:8".to_vec()).await.unwrap();
+                    let state = restore_state::key(&self.request);
+                    self.inner.put_body(&state, done("2:8")).await.unwrap();
                     self.inner.delete(&self.request).await.unwrap();
                 }
             }
@@ -1862,9 +1881,9 @@ mod tests {
             }
             async fn get_body(&self, key: &str) -> Result<Option<Vec<u8>>, BucketError> {
                 // The node ends the request right after the command's
-                // last outcome read of a poll.
+                // read of its state.
                 let got = self.inner.get_body(key).await;
-                if key.ends_with(".superseded") {
+                if key.ends_with(restore_state::SUFFIX) {
                     self.node_ends().await;
                 }
                 got

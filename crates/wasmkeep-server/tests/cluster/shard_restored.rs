@@ -267,10 +267,7 @@ async fn a_restore_that_a_repair_overtook_is_refused() {
     assert!(moved.await, "{}", last.borrow());
     let key = actor_restore_submit_of(&map.store, "kv", "users.0", "00000000000000d2", &waits);
     let key = key.await;
-    let ended = async |how: &str| {
-        let outcome = object_store::path::Path::from(format!("{key}.{how}"));
-        map.store.head(&outcome).await.is_ok()
-    };
+    let ended = async |how: &str| super::restore::ended_as(&map.store, &key, how).await;
     assert!(within_a_minute(async || ended("done").await || ended("refused").await).await);
     let left = map.has("users.0", new).await;
     assert!(

@@ -138,6 +138,10 @@ pub struct NodeInfo {
     /// that was restored wait before it runs (capability word
     /// `restore-wait`, ADR 0058, section 1.2).
     pub can_restore_wait: bool,
+    /// Whether it keeps what became of a restore request in one object, which it
+    /// claims before it replaces anything (`restore-state`, ADR 0033, amendment of
+    /// 2026-12-24).
+    pub can_restore_state: bool,
     /// It opens and seals the history of an encrypted app, and has a secrets
     /// key for it (capability word `sealed-state`, ADR 0051, section 9).
     pub can_sealed_state: bool,
@@ -554,6 +558,7 @@ impl NodeInfo {
             can_load_moves: words.can_load_moves,
             can_incarnations: words.can_incarnations,
             can_restore_wait: words.can_restore_wait,
+            can_restore_state: words.can_restore_state,
             can_sealed_state: words.can_sealed_state,
             can_apart: words.can_apart,
             can_genfloor: words.can_genfloor,
@@ -596,7 +601,7 @@ impl NodeInfo {
     /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
     /// `connect-postgres-transactions`,
     /// `records-removed`, `traces`, `wasi3`, `pool-total`, `load-moves`, `incarnations`,
-    /// `restore-wait`, `sealed-state`).
+    /// `restore-wait`, `restore-state`, `sealed-state`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -633,6 +638,7 @@ impl NodeInfo {
             (self.can_load_moves, crate::rebalance::by_load::WORD),
             (self.can_incarnations, crate::incarnation::WORD),
             (self.can_restore_wait, crate::restore_wait::WORD),
+            (self.can_restore_state, crate::restore_state::WORD),
             (self.can_sealed_state, crate::sealed_state::WORD),
         ]
         .into_iter()
@@ -681,6 +687,7 @@ impl NodeInfo {
             can_load_moves: words.contains(&crate::rebalance::by_load::WORD),
             can_incarnations: words.contains(&crate::incarnation::WORD),
             can_restore_wait: words.contains(&crate::restore_wait::WORD),
+            can_restore_state: words.contains(&crate::restore_state::WORD),
             can_sealed_state: words.contains(&crate::sealed_state::WORD),
             can_apart: words.contains(&"apart"),
             can_genfloor: words.contains(&"genfloor"),
@@ -1118,6 +1125,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_load_moves: self.load_moves,
             can_incarnations: true,
             can_restore_wait: true,
+            can_restore_state: true,
             can_sealed_state,
             can_apart: true,
             // Only a node of the version that reads the generation floor

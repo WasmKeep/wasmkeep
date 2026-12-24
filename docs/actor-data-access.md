@@ -260,7 +260,7 @@ node's database limit. Requests expire after 50 minutes by the bucket's clock. A
 has been collected, restore requires history retention of at least 3003 seconds
 with the default clock skew; the default 3600 seconds clears this bound.
 Shorter retention refuses restoration when the reset is missing.
-Only the `.done` outcome acknowledges restoration; the request disappearing
+Only the outcome `done` acknowledges restoration; the request disappearing
 alone does not.
 
 ### While a restored actor waits

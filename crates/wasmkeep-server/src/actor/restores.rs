@@ -3,7 +3,9 @@ use super::*;
 use wasmkeep_cluster::{
     actor_restore::{Hold, Request as RestoreRequest, replay},
     control::RestoreIntent,
+    lease::Version,
     replication::SegmentId,
+    restore_state::State as RestoreState,
 };
 use wasmkeep_storage::wal::{Changes, Restorer};
 
@@ -102,8 +104,8 @@ enum Restored {
     /// How the request ends, still to be written: [`ActorState::operator_restore`]
     /// does, before the actor can go to another node.
     End(&'static str, String),
-    /// The request has ended, its outcome beside it (or its key gone): by
-    /// this job, or before it.
+    /// The request has ended, as its state says (or its key is gone): by this job,
+    /// or before it.
     Ended,
     Retry,
     Busy(Box<Prepared>),
@@ -245,6 +247,9 @@ fn deploy_ends(hold: HoldNow) -> Option<Restored> {
     }
 }
 
+/// Written over the place that a replacement of the hold's own generation was sent to.
+const SHUT_OUT_KEY: &str = "restore_shut_out";
+
 /// Whether the request has ended meanwhile, or that cannot be read; `None`: it
 /// goes on.
 async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
@@ -278,12 +283,71 @@ impl ActorState {
         let Some(cluster) = self.cluster.clone() else {
             return Restored::Retry;
         };
-        let epoch = self.hold_epoch();
-        if cluster.restore_outcome(epoch, &intent, outcome, &why).await {
+        if self.end_restore(&cluster, &intent, outcome, why).await {
             Restored::Ended
         } else {
             Restored::Retry
         }
+    }
+
+    /// Writes that the request ended as `outcome`: whether its state says how it
+    /// ended, by this or before.
+    ///
+    /// A claim that is there is of a node that may have sent its replacement, and
+    /// that is not known to have landed. Nothing is said to be left as it was before
+    /// this hold has a segment after what it read: a late one is on no chain then
+    /// ([`Self::fence`]).
+    async fn end_restore(
+        &mut self,
+        cluster: &Cluster,
+        intent: &RestoreIntent,
+        outcome: &str,
+        mut said: String,
+    ) -> bool {
+        let read = match cluster.restore_state(intent).await {
+            Ok(Some((RestoreState::Ended { .. }, _))) => return true,
+            Ok(read) => read,
+            Err(()) => return false,
+        };
+        if let Some((RestoreState::Claimed { generation, .. }, _)) = &read
+            && outcome != "done"
+            && !self.fence_out(*generation, intent).await
+        {
+            return false;
+        }
+        if outcome == "conflict" {
+            // Where the actor is now, to ask again with.
+            let Some(slot) = self.replica().cloned() else {
+                return false;
+            };
+            let head = slot.lock().await.head();
+            said = format!("{}:{}", head.generation, head.txid);
+        }
+        let state = RestoreState::Ended {
+            outcome: outcome.to_owned(),
+            said,
+        };
+        let (epoch, version) = (self.hold_epoch(), read.map(|(_, version)| version));
+        let written = cluster.write_restore_state(epoch, intent, version.as_ref(), &state);
+        written.await.is_some()
+    }
+
+    /// Makes sure that a replacement that the holder of `generation` may have sent
+    /// never becomes the actor's state. An actor that is not in the bucket has no
+    /// place for a segment, and `false` leaves its request open.
+    async fn fence_out(&mut self, generation: u64, intent: &RestoreIntent) -> bool {
+        // The database that the fence is written in.
+        if self.delete_marks().await.is_err() || !self.fence().await {
+            return false;
+        }
+        if self.hold_generation().is_none_or(|own| generation < own) {
+            return true;
+        }
+        // Of this very generation, given up and taken again: a write takes the place
+        // that the replacement was sent to.
+        let why = "shutting out a restore's replacement that got no answer";
+        self.write_host_meta(SHUT_OUT_KEY, mark_of(intent), why)
+            .await
     }
 
     async fn restore_pass(
@@ -367,12 +431,18 @@ impl ActorState {
         // prepared it), and died before it deleted the key: whoever sent it
         // was told that nothing was restored, and what the actor wrote since
         // stays. Before any fence, which would be a write for nothing. Not for
-        // one carried out, whose alarms may still have to be retired. Asked
-        // again right before the reset.
-        if replayed != Some("done")
-            && let Some(ended) = request_ends(&cluster, intent).await
-        {
-            return ended;
+        // one carried out, whose alarms may still have to be retired. Claimed
+        // right before the reset, which finds it out again.
+        let mut state = None;
+        if replayed != Some("done") {
+            match cluster.restore_state(intent).await {
+                Ok(Some((RestoreState::Ended { .. }, _))) => return Restored::Ended,
+                Ok(read) => state = read.map(|(_, version)| version),
+                Err(()) => return Restored::Retry,
+            }
+            if let Some(ended) = request_ends(&cluster, intent).await {
+                return ended;
+            }
         }
         if let Some(outcome) = replayed {
             // Its reset landed and this node (or one lost since) could not
@@ -397,8 +467,7 @@ impl ActorState {
             }
             let head = slot.lock().await.head();
             let body = format!("{}:{}", head.generation, head.txid);
-            let epoch = self.hold_epoch();
-            if !cluster.restore_outcome(epoch, intent, outcome, &body).await {
+            if !self.end_restore(&cluster, intent, outcome, body).await {
                 return Restored::Retry;
             }
             let generation = slot.lock().await.generation();
@@ -417,7 +486,9 @@ impl ActorState {
             return Restored::End(outcome, why);
         }
         if let Some(prepared) = prepared {
-            return self.finish_restore(intent, prepared, admission).await;
+            return self
+                .finish_restore(intent, prepared, state, admission)
+                .await;
         }
         let request = match cluster.restore_object(&intent.key(), 4096).await {
             Ok(Some(bytes)) => match RestoreRequest::decode(&bytes) {
@@ -551,6 +622,7 @@ impl ActorState {
                 hold: request.hold.clone(),
                 built: Some(built),
             }),
+            state,
             admission,
         )
         .await
@@ -560,6 +632,8 @@ impl ActorState {
         &mut self,
         intent: &RestoreIntent,
         mut prepared: Box<Prepared>,
+        // What was read of the request's state, for the claim to replace.
+        state: Option<Version>,
         admission: Arc<Admission>,
     ) -> Restored {
         let Some(cluster) = self.cluster.clone() else {
@@ -778,8 +852,24 @@ impl ActorState {
         // request, last thing: the staged database was read and built meanwhile,
         // or the sockets waited for, time enough for someone to end it, or for its
         // command to take it back and say that nothing was restored.
+        // Claimed before it is looked for: a word that lands from now on that it did
+        // not happen is refused, and whoever ends it later finds the claim.
+        let mut claim = None;
         let stops = match self.hold_ends(&cluster, prepared.hold.as_ref()).await {
-            None => request_ends(&cluster, intent).await,
+            None => {
+                let claimed = RestoreState::Claimed {
+                    generation,
+                    node: cluster.node_id.clone(),
+                };
+                claim = cluster
+                    .write_restore_state(epoch, intent, state.as_ref(), &claimed)
+                    .await;
+                match claim {
+                    Some(_) => request_ends(&cluster, intent).await,
+                    // Not known to be there, or another's is.
+                    None => Some(Restored::Retry),
+                }
+            }
             ended => ended,
         };
         if let Some(ended) = stops {
@@ -813,7 +903,12 @@ impl ActorState {
         let body = format!("{}:{}", head.generation, head.txid);
         // Publish done before retiring anything. A failed outcome leaves the
         // request for the next holder, which recognizes its durable marker.
-        let mut ended = cluster.restore_outcome(epoch, intent, "done", &body).await;
+        let done = RestoreState::Ended {
+            outcome: "done".into(),
+            said: body,
+        };
+        let written = cluster.write_restore_state(epoch, intent, claim.as_ref(), &done);
+        let mut ended = written.await.is_some();
         if ended {
             for stale in cleanup_debt.lines().filter_map(alarm_index::parse_meta) {
                 if !replica.collector().lease_valid()

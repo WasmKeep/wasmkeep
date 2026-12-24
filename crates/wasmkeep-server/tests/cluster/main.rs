@@ -1399,6 +1399,12 @@ struct Flaky {
     /// without whoever sent them: each lands once `land_stranded` is set,
     /// also after the event that sent it was cut and its request dropped.
     strand_wal_puts: AtomicUsize,
+    /// But for this many before them.
+    strand_wal_after: AtomicUsize,
+    /// The next write of this key is stranded too, and lands as the store takes it.
+    strand_put_of: std::sync::Mutex<Option<String>>,
+    /// The word that the restore request of this key is done is refused.
+    fail_done_of: std::sync::Mutex<Option<String>>,
     land_stranded: tokio::sync::watch::Sender<bool>,
     /// The next this-many snapshot uploads likewise.
     strand_snapshot_puts: AtomicUsize,
@@ -1617,6 +1623,9 @@ impl Flaky {
             held_wal_puts: Arc::default(),
             strand_wal_puts: AtomicUsize::new(0),
             strand_snapshot_puts: AtomicUsize::new(0),
+            strand_wal_after: AtomicUsize::new(0),
+            strand_put_of: std::sync::Mutex::default(),
+            fail_done_of: std::sync::Mutex::default(),
             land_stranded: tokio::sync::watch::channel(false).0,
             stranded_landed: Arc::default(),
             delay_alarm_puts_ms: Arc::default(),
@@ -1929,12 +1938,43 @@ impl ObjectStore for Flaky {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
         }
+        let one = |of: &std::sync::Mutex<Option<String>>, suffix: &str| {
+            let of = of.lock().unwrap();
+            let key = of.as_ref().map(|key| format!("{key}{suffix}"));
+            key.as_deref() == Some(location.as_ref())
+        };
+        if one(&self.fail_done_of, ".state")
+            && String::from_utf8_lossy(&bytes::Bytes::from(payload.clone())).contains("\ndone\n")
+        {
+            return Err(object_store::Error::Generic {
+                store: "flaky",
+                source: "write refused".into(),
+            });
+        }
+        if one(&self.strand_put_of, "") {
+            self.strand_put_of.lock().unwrap().take();
+            let (inner, location) = (Arc::clone(&self.inner), location.clone());
+            let mut land = self.land_stranded.subscribe();
+            let landed = Arc::clone(&self.stranded_landed);
+            tokio::spawn(async move {
+                let _ = land.wait_for(|land| *land).await;
+                let _ = inner.put_opts(&location, payload, opts).await;
+                landed.fetch_add(1, Ordering::SeqCst);
+            });
+            return std::future::pending().await;
+        }
+        let spared = location.as_ref().contains("/wal/")
+            && self.strand_wal_puts.load(Ordering::SeqCst) > 0
+            && self
+                .strand_wal_after
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
         let strand = match location.as_ref() {
             at if at.contains("/wal/") => Some(&self.strand_wal_puts),
             at if at.contains("/snapshot/") => Some(&self.strand_snapshot_puts),
             _ => None,
         };
-        if strand.is_some_and(|left| {
+        if !spared && strand.is_some_and(|left| {
             left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
         }) {
@@ -1943,7 +1983,7 @@ impl ObjectStore for Flaky {
             let landed = Arc::clone(&self.stranded_landed);
             tokio::spawn(async move {
                 let _ = land.wait_for(|land| *land).await;
-                inner.put_opts(&location, payload, opts).await.unwrap();
+                let _ = inner.put_opts(&location, payload, opts).await;
                 landed.fetch_add(1, Ordering::SeqCst);
             });
             return std::future::pending().await;
@@ -2198,13 +2238,9 @@ impl ObjectStore for Flaky {
                         && path.filename().is_some_and(|name| !name.contains('.'))
                     {
                         let mut announced = false;
-                        for suffix in ["done", "conflict", "refused", "absent", "superseded"] {
-                            let outcome =
-                                object_store::path::Path::from(format!("{path}.{suffix}"));
-                            announced |= object_store::ObjectStoreExt::head(&inner, &outcome)
-                                .await
-                                .is_ok();
-                        }
+                        announced |= restore::restore_ended(&inner, path.as_ref())
+                            .await
+                            .is_some();
                         if !announced {
                             unannounced.fetch_add(1, Ordering::SeqCst);
                         }

@@ -1047,6 +1047,7 @@ pub(crate) async fn restored(bed: &Bed, name: &str) -> Observed {
         checksum: all.post_apply.value(),
         if_head: None,
         hold: None,
+        moment: None,
     };
     let id = control::new_request_id();
     let key = control::checked_restore_key(&root, STRICT, name, &id).unwrap();
