@@ -98,3 +98,7 @@
 - **A rollback whose answer from the bucket was lost is no longer reported as
   failed.** Run again, it went two versions back
   ([#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
+- **An actor moved twice in a row stays where the last `actor move` sent it.**
+  Two moves within about 3 s could leave it on the first target
+  ([moving one actor](../cluster-operations.md#moving-one-actor),
+  [#1019](https://github.com/WasmKeep/wasmkeep/pull/1019)).
