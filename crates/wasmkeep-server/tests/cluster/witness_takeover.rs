@@ -962,6 +962,8 @@ async fn the_owner_killed_in_a_sealed_app_loses_nothing_acknowledged() {
     super::sealed_app::seal_app(&app, &root, &key, Use::SealedOnly).await;
     let sealing = wasmkeep_server::SealingConfig {
         secrets: vec![key],
+        // As a later release: this one serves no sealed app.
+        serves: true,
         on: true,
         ..Default::default()
     };
