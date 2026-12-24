@@ -22,6 +22,14 @@ first its node acquires: the app's floor is written once, and
 `formats/.../recorded-head` is read once per node, so neither is in the
 lines below it.
 
+A released actor's wake reads its ownership record twice: routing asks who holds
+it, and the acquisition asks again before it writes. Writing over the record that
+routing read was considered, built and left out on 2026-12-24. It saves that one
+read, but it is a second way to own an actor: its own path through the
+acquisition, and a rule that every later one would have to keep (no read used
+across a hold by the same process, or a stale read back passes for one's own
+write).
+
 | Operation | In sequence | Before the answer | After the answer |
 | --- | --- | --- | --- |
 | create, the first actor of an app | 17 | 4 GET apps, 2 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 2 LIST history, 1 LIST nodes, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
@@ -38,6 +46,7 @@ lines below it.
 | read, right after such an event | 2 | 1 PUT alarms, 1 PUT wal | 1 DELETE alarms |
 | write, strict, durable, alarm set again | 2 | 1 PUT alarms, 1 PUT wal | 1 DELETE alarms |
 | flush, strict, alarm set again | 2 | 1 PUT alarms, 1 PUT wal | 1 DELETE alarms |
+| sweep, an alarm entry with nothing left | 3 | 2 GET owners, 1 LIST history | - |
 | sleep, after a write | 3 | 1 LIST history, 1 PUT owners, 1 PUT snapshot | - |
 | wake, released, same node | 4 | 2 GET owners, 1 LIST history, 1 PUT owners | - |
 | sleep, nothing written | 1 | 1 PUT owners | - |

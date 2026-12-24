@@ -100,6 +100,10 @@
 
 ### Fixed
 
+- **An alarm entry left behind by a deleted actor is now removed.** A node killed
+  at the wrong moment could leave one. Once the actor's record was gone too, it
+  was tried every five minutes for ever, each time with a write to the bucket
+  ([#1005](https://github.com/WasmKeep/wasmkeep/pull/1005)).
 - **On macOS, the command that `wasmkeep feed` prints to close an open output
   works.** In 0.18.2 it was `chmod -R go= -- PATH`, which ends with an error on
   macOS. It is now `chmod -R -- go= PATH`, right on Linux too

@@ -9,6 +9,7 @@
 - Amended 2026-11-20 (0.7.0): what `on-alarm` sets or clears is its new alarm, the delivered time included; only an alarm it left untouched is cleared after delivery, and inside `on-alarm` `get-alarm` answers none until the handler touches the alarm. See "Amendment of 2026-11-20" below.
 - Amended 2026-12-18: an alarm moved later by less than a window, the sweep period or the overdue age (a lease period plus grace) if that is shorter, keeps its earlier entry; a delivery that finds its alarm not yet due writes the true entry. An entry is never kept later than its alarm. See "Amendment of 2026-12-18" below.
 - Amended 2026-12-23: a strict actor no longer waits for the DELETE of the entry an event replaced; it runs behind the actor once the replacing segment is in the bucket, at most 64 at once for an app on a node. See "Amendment of 2026-12-23" below.
+- Amended 2026-12-23 (2): a swept entry of an actor with nothing in the bucket no longer writes its ownership record at every try, and is removed once no upload that names it can still land. See "Second amendment of 2026-12-23" below.
 - Date: 2026-11-03
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -83,13 +84,16 @@ pending alarms that any node can read cheaply, and every node sweeps it.
      entries as stale (found in review): at most one
      extra upload per hold. An owner that found nothing in the bucket for
      the actor, and has uploaded nothing since, removes nothing: an earlier
-     owner's first snapshot can name an entry (R4) and still land. It does
+     owner's first snapshot can name an entry (R4) and still land. (Since the
+     second amendment of 2026-12-23 such an entry goes once no such upload can
+     be left, an hour later.) It does
      not fence by uploading either: that would create the actor in the
      bucket, empty, and the joining node whose snapshot never landed would
      later restore that empty state over its own data (no sidecar matches,
      so the bucket's version is downloaded and its own file set aside as
      `.replaced`). It retries such an entry after the longest backoff
-     (`retry_max`, 5 min) rather than on every sweep, and releases the
+     (`retry_max`, 5 min; since that amendment by reads alone) rather than on
+     every sweep, and releases the
      actor's lease at once: held until the idle timeout, it would route
      client requests to this node, whose first would create the actor
      empty in the same way (as any request reaching another node first
@@ -102,8 +106,9 @@ pending alarms that any node can read cheaply, and every node sweeps it.
      upload.** A node that ran on its own and joins a cluster uploads each
      actor's database as its first snapshot when the bucket has nothing for
      it. If that database holds an alarm, the node lists it under a fresh
-     key and records the entry in the database first, so the snapshot names
-     an entry that exists; if it cannot, nothing is uploaded and the alarm
+     key and records the entry in the database first, whatever entry that
+     already names, so the snapshot names an entry that exists (and only the
+     uploads of one hold can name an entry left behind); if it cannot, nothing is uploaded and the alarm
      stays on that node only. (Before 2026-11-05 the snapshot went first:
      a node cut off before the actor's first event ended left an alarm in
      the bucket that no entry listed.)
@@ -698,3 +703,65 @@ request ledger (an event queued behind one that sets its alarm again waits for
 two requests, not three), and by `sim/tests/madsim_alarm_index.rs`, whose
 owners now send this DELETE behind their back too: the invariant that a
 committed alarm's named entry exists is checked every 50 ms as before.
+
+## Second amendment of 2026-12-23: an entry with nothing left behind it
+
+An entry can outlive its actor: a node killed between an upload and its DELETE
+leaves one, and the actor is then deleted and its record and history removed
+([ADR 0054](0054-ownership-records-that-are-removed.md)). When it came due it
+was delivered: the actor acquired, nothing found in the bucket, and the entry
+kept, since nothing told it from the entry of a first upload still on its way.
+It was tried again after the longest backoff, five minutes, for ever, and each
+try wrote the ownership record, which so never grew old enough to be removed.
+
+- **What tells them apart is time.** Only an upload of the entry's own hold can
+  still make a state that names it: any other hold that finds the bucket empty
+  lists its alarm under a fresh key before its first upload (R4). A record that
+  names nobody, at the entry's generation or above, was written after that
+  hold's lease ended. **That is not the end of its uploads.** The lease is asked
+  before an attempt, not during it, and the bucket's client sends one again
+  after an error by itself. All of them end within 20 s and a second per
+  megabyte of the upload's start: 17.4 minutes for the largest database (1 GiB),
+  and the last request may land 30 s later. So a node waits **an hour**, which
+  is below the two hours an ended actor's record is kept at least: the removal
+  of the record would otherwise start the count again. A test holds the three
+  in order.
+- **It assumes that the uploading process keeps running.** One frozen for more
+  than an hour in the middle of a first upload can send it again as it wakes:
+  its state then names an entry that is gone, and the alarm waits for the
+  actor's next event. The removal of ownership records rests on the same
+  assumption ([ADR 0054](0054-ownership-records-that-are-removed.md)).
+- **The hour is this node's own:** from when it first saw that version of the
+  record, never from the bucket's date, which another clock wrote in whole
+  seconds. A node started since begins again.
+- **A swept delivery reads before it acquires.** The record names nobody, points
+  at no witness and names no position in a history, the bucket has no history of
+  the actor and this node has no database of it: then nothing is acquired or
+  written. The entries due then, of generations up to the
+  record's, are removed after the hour; until then they are tried again after
+  the longest backoff. Anything else is delivered as before, a read that fails
+  included. A node whose own lease is not valid removes nothing. Nor does one
+  beside a whole-app restore or delete under way: that is asked
+  for before the history is listed, since a restore may put the index back
+  first, and once more before the first DELETE.
+- **An absent record is delivered as before, once.** That writes one, and the
+  next try ends as above; the record goes later, as ADR 0054 says.
+- **A legacy entry has no generation:** it stays, tried again after the longest
+  backoff, now without a write.
+- **What it costs:** one GET for each alarm a sweep delivers. A LIST of one page
+  too if the record names nobody and no position; a record without a recorded
+  head names none, so it gets the LIST. For a leftover, two GETs (routing's
+  is the other) and a LIST every five minutes for an hour, on each live node:
+  an entry overdue for long is tried by all of them.
+
+Checked by cluster tests: the leftover of an erased actor
+(`a_leftover_entry_of_an_erased_actor_goes_with_one_write_of_its_record`), the
+wait (`an_entry_stays_while_a_first_upload_may_still_land`,
+`an_alarm_whose_first_upload_lands_after_several_tries_fires`), and each doubt
+that protects an alarm: a history
+(`a_sleeping_actors_alarm_fires_though_its_record_names_nobody`), a local
+database (`a_swept_entry_takes_an_actor_whose_data_only_this_node_has`) and a
+witness (`an_entry_stays_while_a_witness_may_hold_what_the_bucket_lacks`). And by
+`sim/tests/madsim_alarm_index.rs`, where a first upload is applied up to 12 s
+after its hold ended, twice what one request lives: removing at once is caught,
+and so is waiting for one request's life.

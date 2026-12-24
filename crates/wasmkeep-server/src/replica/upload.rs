@@ -626,3 +626,22 @@ impl Replica {
         }
     }
 }
+
+#[cfg(test)]
+mod longest_tests {
+    use super::*;
+
+    #[test]
+    fn an_upload_of_the_largest_database_ends_well_before_a_leftover_is_removed() {
+        use std::time::Duration;
+        let largest = wasmkeep_storage::StorageConfig::new("").max_db_bytes;
+        // Twice its size: an upload is a copy of its pages, with headers.
+        let seconds = u64::from(started_mib(largest * 2));
+        let upload = UPLOAD_IDLE * UPLOAD_BUDGET_IDLES + Duration::from_secs(seconds);
+        let lands = upload + crate::cluster::LATE_LANDING;
+        let age = crate::cluster::ALARM_LEFTOVER_AGE;
+        assert!(lands < age, "{lands:?}");
+        let removed = Duration::from_millis(wasmkeep_cluster::removal::MIN_AGE_MS);
+        assert!(age * 2 <= removed, "{removed:?}");
+    }
+}

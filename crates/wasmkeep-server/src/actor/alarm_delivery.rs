@@ -50,6 +50,12 @@ impl ActorState {
             self.timing.delivered(Delivered::Deferred);
             return;
         }
+        // An entry for an actor of which nothing is left: no acquisition,
+        // which would write its ownership record again at every try.
+        if swept && self.nothing_left(hint).await {
+            self.timing.delivered(Delivered::Stale);
+            return;
+        }
         // This node's own wake-up: an actor kept apart from a companion
         // held here is handed to a peer as a drain hands it (ADR 0041,
         // amendment of 2026-11-22).
@@ -158,14 +164,9 @@ impl ActorState {
             if !self.clear_stale_hint(Some(hint), Some(indexed)).await {
                 // Not removable yet (the bucket has nothing for the actor:
                 // an earlier owner's first upload may still land and name
-                // them). Come back after the longest backoff instead of on
-                // every sweep: a registered time within it keeps priority
-                // over the sweep's delivery of the same entries. Fixed
-                // rather than doubling, since the actor's mailbox (and its
-                // failure count) does not outlive its idle timeout.
-                let wait = u64::try_from(self.limits.retry_max.as_millis()).unwrap_or(u64::MAX);
-                self.alarms
-                    .set(self.address.clone(), now_ms().saturating_add(wait));
+                // them). The next try reads only, and removes them once no
+                // such upload is left ([`Self::nothing_left`]).
+                self.pause_sweeps();
                 // And let the actor go at once: holding its lease until the
                 // idle timeout would route client requests here, and the
                 // first would create the actor empty, while the node that
@@ -451,6 +452,146 @@ impl ActorState {
         }
     }
 
+    /// Whether nothing is left of the actor whose entry due at `hint` a sweep
+    /// delivers, judged by reads alone: its record names nobody, the bucket
+    /// has no history of it, and this node no database. `true`: there is
+    /// nothing to deliver, and the caller must not acquire it, which would
+    /// write its record again. The entries due at `hint` are removed if no
+    /// upload that names them can still land; else they wait for a later try.
+    ///
+    /// Such an entry is left by a node killed between an upload and its
+    /// DELETE, or by a first upload that never landed. A state can name it
+    /// only through an upload of its own hold: another hold that finds the
+    /// bucket empty lists its alarm under a fresh key before its first upload
+    /// ([`Self::index_first_alarm`]). A record that names nobody at the
+    /// entry's generation or above was written after that hold's lease ended.
+    /// Its uploads were begun before, but may go on for long after:
+    /// [`crate::cluster::ALARM_LEFTOVER_AGE`] is past them all. A node whose own
+    /// lease is not valid removes nothing, and does not acquire either: at its
+    /// start it would write the record of every leftover once.
+    ///
+    /// **Any doubt is `false`, the ordinary delivery:**
+    /// - the actor is held, open or parked here;
+    /// - this node has a database of it, which may hold the alarm;
+    /// - the record is absent, unreadable or a removal's mark, names a holder,
+    ///   points at a witness, or names a position in a history;
+    /// - the bucket has a history, or does not say.
+    ///
+    /// After the ordinary delivery of an absent record there is one, and the
+    /// next try ends here.
+    async fn nothing_left(&mut self, hint: u64) -> bool {
+        use wasmkeep_cluster::recorded_head::Position;
+        let Some(cluster) = self.cluster.clone() else {
+            return false;
+        };
+        if self.held.is_some()
+            || self.live.is_some()
+            || self.db.is_some()
+            || cluster.is_parked(&self.address)
+        {
+            return false;
+        }
+        let path = self
+            .storage
+            .db_path(self.address.class(), self.address.name());
+        let local = tokio::task::spawn_blocking(move || {
+            let files = wasmkeep_storage::ActorFiles::new(&path);
+            [path.clone(), files.with(wasmkeep_storage::files::WAL)]
+                .iter()
+                .any(|p| std::fs::symlink_metadata(p).is_ok())
+        });
+        if !matches!(local.await, Ok(false)) {
+            return false;
+        }
+        let Ok(Some((listed, Some(record)))) = cluster.owner_record_listed(&self.address).await
+        else {
+            return false;
+        };
+        let has_history = record
+            .recorded
+            .as_ref()
+            .is_some_and(|r| matches!(r.head, Position::Known { .. }));
+        if record.holder.is_some() || record.carries() || has_history {
+            return false;
+        }
+        let age = cluster.unchanged_for(&self.address, &listed.version);
+        // Read before the listing: a whole-app restore or delete under way
+        // may have put the index back before the history.
+        let settled = age >= cluster.alarm_leftover_age
+            && cluster.node_lease_valid()
+            && cluster.removal_app_epoch_ok().await.is_ok();
+        if !cluster.no_history(&self.address).await {
+            return false;
+        }
+        if settled
+            && self
+                .remove_leftovers(&cluster, hint, record.generation)
+                .await
+        {
+            self.alarms.clear(self.address.clone());
+        } else {
+            self.pause_sweeps();
+        }
+        true
+    }
+
+    /// Removes the entries due at `hint` of holds up to `generation`, which
+    /// nothing names ([`Self::nothing_left`]). `false`: some stay.
+    async fn remove_leftovers(
+        &mut self,
+        cluster: &Arc<Cluster>,
+        hint: u64,
+        generation: u64,
+    ) -> bool {
+        let Ok(entries) = cluster.alarm_entries_at(&self.address, hint).await else {
+            return false;
+        };
+        if entries.is_empty() {
+            // The time of a pause, not of an entry; or a legacy entry, which
+            // that listing leaves out and no generation tells the age of: it
+            // is older than a pause.
+            let pause = u64::try_from(self.limits.retry_max.as_millis()).unwrap_or(u64::MAX);
+            return now_ms() < hint.saturating_add(pause);
+        }
+        // Once more, right before the first DELETE.
+        if cluster.removal_app_epoch_ok().await.is_err() {
+            return false;
+        }
+        let mut all = true;
+        for entry in &entries {
+            if !alarm_index::may_delete(entry, generation) || !cluster.node_lease_valid() {
+                all = false;
+                continue;
+            }
+            match cluster.delete_alarm_entry(&self.address, entry).await {
+                Ok(()) => {
+                    tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), ?entry, "removed an alarm entry of an actor with nothing left");
+                }
+                Err(e) => {
+                    all = false;
+                    tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "removing an alarm entry failed");
+                }
+            }
+        }
+        all
+    }
+
+    /// No sweep delivers the actor here for the longest backoff: a time
+    /// registered within it keeps priority over the sweep's delivery of the
+    /// same entries. Registered as a sweep's, so that what comes of it reads
+    /// before it acquires ([`Self::nothing_left`]). Fixed rather than
+    /// doubling, since the actor's mailbox (and its failure count) does not
+    /// outlive its idle timeout.
+    fn pause_sweeps(&self) {
+        let wait = u64::try_from(self.limits.retry_max.as_millis()).unwrap_or(u64::MAX);
+        self.alarms.clear(self.address.clone());
+        self.alarms.sweep(
+            self.address.clone(),
+            now_ms().saturating_add(wait),
+            Duration::ZERO,
+        );
+    }
+
     /// In a cluster, before an alarm event when no instance is loaded:
     /// whether the actor has no state an alarm could belong to, read from
     /// its (restored) database without instantiating it. That is a
@@ -665,8 +806,10 @@ impl ActorState {
     /// An `Err` means nothing may be uploaded: the alarm then stays on
     /// this node only, as before it joined. A crash after the PUT and
     /// before the upload leaves an entry the bucket's state does not name;
-    /// it is never removed while the bucket has nothing for the actor (see
-    /// `fence`), and is resolved once that node uploads.
+    /// while the bucket has nothing for the actor it is removed only once that
+    /// upload can no longer land ([`Self::nothing_left`]). This hold's or a
+    /// later one's first upload lists the alarm again here, under a key of its
+    /// own, whatever the database already names.
     pub(super) async fn index_first_alarm(&mut self, db: ResidentDb) -> Result<ResidentDb, String> {
         if self.cluster.is_none() {
             return Ok(db);
