@@ -49,11 +49,13 @@ function decodeChange(b: Uint8Array): Change {
     const r = new Reader(b), kind = num(r), lo = num(r), x = num(r), target = text(r), expect = num(r), op = text(r);
     return kind === 0n ? { kind: 'split', lo, at: x, target, expect, op, meta: new Uint8Array() } : { kind: 'merge', lo, keep: x === 1n ? 'right' : 'left', expect, op };
 }
-/** `setup`'s request: the shard count and the directory's class. */
-export function decodeKeeperSetup(body: Uint8Array): [bigint, string] {
-    const r = new Reader(body), n = num(r), cls = text(r);
+/** `setup`'s request: the shard count and the directory's class, then, from a
+ * caller of 0.19, whether the map has lived, as the first shard says (any other
+ * word is no answer). This keeper does not ask for it. */
+export function decodeKeeperSetup(body: Uint8Array): [bigint, string, boolean | undefined] {
+    const r = new Reader(body), n = num(r), cls = text(r), lived = r.u64();
     end(r);
-    return [n, cls];
+    return [n, cls, lived === 0n ? false : lived === 1n ? true : undefined];
 }
 function setup(env: Env, dir: Dir, names: Names, body: Uint8Array): Reply {
     const [n, cls] = decodeKeeperSetup(body);

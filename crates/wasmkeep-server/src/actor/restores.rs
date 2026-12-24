@@ -630,6 +630,10 @@ impl ActorState {
             Ok(a) => a,
             Err(_) => return Restored::Retry,
         };
+        let alarm = match wake_member(&mut built.0, alarm) {
+            Ok(at) => at,
+            Err(_) => return Restored::Retry,
+        };
         let entry = if let Some(at) = alarm {
             // All of them, before the restored alarm is listed at that time.
             let all = usize::MAX;
@@ -823,6 +827,31 @@ impl ActorState {
             Restored::Retry
         }
     }
+}
+
+/// The alarm that the database `db`, which had `alarm` at the restored moment,
+/// starts with.
+///
+/// An actor finds out in its first event that it was put back, and one that
+/// nobody calls may have none for a long time. A shard or the keeper of a map
+/// must not wait for that: others wait for what it says then (ADR 0058, section
+/// 3). So its alarm is now, unless it had an earlier one: in the database that
+/// replaces its own, so it rings after the wait, on whichever node. It works out
+/// the next one itself at each run. A directory does nothing by itself.
+fn wake_member(
+    db: &mut ActorDb,
+    alarm: Option<u64>,
+) -> Result<Option<u64>, wasmkeep_storage::SqlError> {
+    // A table of the same name that does not read as a map's: no member of one.
+    if super::part_of::what(db).ok().flatten() != Some("sharded_map") {
+        return Ok(alarm);
+    }
+    let now = now_ms();
+    if alarm.is_some_and(|at| at <= now) {
+        return Ok(alarm);
+    }
+    db.set_alarm(now)?;
+    Ok(Some(now))
 }
 
 #[derive(Default)]

@@ -90,6 +90,12 @@ after `npm ci` in `sdks/typescript`).
 | `db.define({ migrations })`, `new db.Client(address)` | a database kept by one actor: the class's handler and the client (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
 | `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.18.4/docs/workflows.md#typescript)) |
 
+**A map whose classes are written in TypeScript does not notice a restore.** After `wasmkeep actor restore` of one
+of its parts, two shards can serve one range. Use the Rust shard and directory classes where that matters: `kv.Client`
+and `shard.Admin` work with them as they are. `admin.repair` throws a `shard.NewerError` when shards have rows that the map
+leaves behind: export them, then call it again with the error's `list`. `admin.advice(report)` says in words what to do
+next; the calls that it names are Rust's (`Admin::repair(5)` is `admin.repair(5n)`).
+
 SQL errors throw `SqlError` (with `kind`), failed calls throw `CallError`.
 A `fetch` handler returns a string, bytes, or `{ status, headers, body }`;
 an exception becomes a 500. `req.bytes()`, `req.text()` and `req.json()`

@@ -3,4 +3,5 @@ ts_fetch.wasm
 ts_fetch-starlingmonkey.wasm
 .wasmkeep-actor.js
 stub_edge.wasm
+mapped_kv.wasm
 stub_edge-starlingmonkey.wasm

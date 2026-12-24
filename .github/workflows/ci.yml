@@ -315,6 +315,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As a front builds the SDK: the workspace turns the feature on for every build.
+      - run: cargo clippy -p wasmkeep-sdk --lib --no-default-features --locked -- -D warnings
 
   # The storage tests with SQLite as published, without the changes of
   # vendor/libsqlite3-sys/stops.rs: the way back stays open. Then, but on a
@@ -1049,6 +1051,8 @@ jobs:
         run: cargo nextest run -p wasmkeep-server --test big_room --locked --run-ignored only -E 'test(=typescript_big_room_full_window_at_default_budget_starlingmonkey)'
       - name: the todo front, in Rust and in TypeScript, with its actor; the projects wasmkeep new writes
         run: cargo nextest run -p wasmkeep-cli --test todo_front --test new_project --locked
+      - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK
+        run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
 
   docs:
     name: docs site

@@ -174,6 +174,8 @@ mod routing;
 mod sealed_app;
 #[path = "sealed_state.rs"]
 mod sealed_state;
+#[path = "shard_restored.rs"]
+mod shard_restored;
 #[path = "shard_target.rs"]
 mod shard_target;
 #[path = "signed_calls.rs"]

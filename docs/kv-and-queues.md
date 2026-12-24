@@ -191,6 +191,8 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   ([has it happened?](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map)).
 - **An `aside` range** left by a `repair` is reopened or dropped with
   `admin.clear_aside(highest, shard, lo, how)` while the map is held.
+- **After a restore, the operator is the Rust or the TypeScript SDK.** The `repair` of Go, Python, C and Zig does
+  not confirm a keeper of 0.19 that was put back, and says so.
 - **After restoring an app with a sharded store, hold the map and run `check`**
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
@@ -426,7 +428,7 @@ v1 = users.put("user:42", "Ada")
 users.compare_and_set("user:42", v1, "Ada L.")
 op = admin.split(0, 1 << 59)                     # behind the app's own check
 report = admin.check(highest)                    # after a restore; report.clean
-report = admin.repair(highest)                   # with the map held, after check
+report = admin.repair(highest)                   # with the map held, after check; not for a keeper of 0.19 put back
 
 views = aggregate.Client("views", route=aggregate.Leaves(8))
 views.add(client_ip, [("total", 1)])
@@ -538,7 +540,7 @@ v1, err := users.Put("user:42", []byte("Ada"))
 _, err = users.CompareAndSet("user:42", kv.Version(v1), []byte("Ada L."))
 op, err := admin.Split(0, 1<<59)                    // behind the app's own check
 report, err := admin.Check(&highest)                // after a restore; report.Clean()
-report, err = admin.Repair(highest)                 // with the map held, after Check
+report, err = admin.Repair(highest)                 // with the map held, after Check; not for a keeper of 0.19 put back
 
 views := aggregate.New("views", wasmkeep.HeaderCaller).Route(aggregate.Leaves(8))
 err = views.Add(clientIP, []aggregate.Amount{{Series: "total", Amount: 1}})

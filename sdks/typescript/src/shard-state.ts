@@ -6,7 +6,7 @@ export const MAX_SHAPE = MAX_ENTRIES, CLOSED_DELAY_MS = 50n, RETRY_FOR_MS = 1000
 export const PAGE_ROWS = 4096, PAGE_BYTES = 1 << 20, CLEAN_ROWS = 4096;
 export const WALKED = new Uint8Array([2]);
 export const U64_MAX = (1n << 64n) - 1n;
-export type ErrorKind = 'closed' | 'not-built' | 'busy' | 'refused' | 'forbidden' | 'conflict' | 'invalid' | 'storage' | 'call';
+export type ErrorKind = 'closed' | 'not-built' | 'busy' | 'refused' | 'forbidden' | 'conflict' | 'invalid' | 'storage' | 'call' | 'newer';
 export class ShardError extends Error {
     constructor(readonly kind: ErrorKind, message = kind as string) { super(message); this.name = 'ShardError'; }
 }
@@ -523,10 +523,52 @@ export interface Granted {
     begun: bigint;
     ended?: bigint;
 }
+/** A change that the map holds and that has not ended (ADR 0058): the range
+ * that it gave, and its two shards. */
+export interface OpenChange {
+    op: bigint;
+    lo: bigint;
+    hi: bigint | undefined;
+    source: string;
+    target: string;
+}
+/** What the map notes of its last change: it has ended, it runs, or nobody
+ * knows. `older`: the directory, or the keeper, is from before the note. */
+export type Note = {
+    kind: 'ended';
+} | {
+    kind: 'open';
+    change: OpenChange;
+} | {
+    kind: 'unknown';
+    op: bigint | undefined;
+} | {
+    kind: 'older';
+};
+export function putOpen(w: Writer, o: OpenChange): Writer { return w.u64(o.op).u64(o.lo).u64(o.hi ?? 0n).bytes(toBytes(o.source)).bytes(toBytes(o.target)); }
+function getOpen(r: Reader): OpenChange { const op = num(r), lo = num(r), hi = num(r); return { op, lo, hi: hi > 0n ? hi : undefined, source: text(r), target: text(r) }; }
+/** Rows of a shard that an operator has accepted to leave behind: which
+ * shard, beside which, and the incarnation of both. */
+export interface Accepted {
+    shard: bigint;
+    of: string | undefined;
+    lo: bigint;
+    hi: bigint | undefined;
+    named: bigint;
+    namedOf: string | undefined;
+}
 export interface KeeperStatus {
     current?: Granted;
     lastEnded: bigint;
     changes: Granted[];
+    /** What a keeper of 0.19 says besides (ADR 0058); absent from one before.
+     * `unconfirmed`: it or its directory was put back, and a repair confirms it. */
+    unconfirmed?: boolean;
+    note?: Note;
+    /** The incarnation of the directory, and the keeper's own. */
+    directory?: string;
+    incarnation?: string;
+    accepted?: Accepted[];
 }
 function putGranted(w: Writer, g: Granted): void { w.u64(g.op).bytes(toBytes(g.source)).bytes(toBytes(g.target)).bytes(toBytes(g.state)).u64(g.begun).u64(g.ended === undefined ? 0n : g.ended + 1n); }
 function getGranted(r: Reader): Granted { return { op: num(r), source: text(r), target: text(r), state: text(r), begun: num(r), ended: opt(num(r)) }; }
@@ -538,6 +580,24 @@ export function decodeKeeperStatus(body: Uint8Array): KeeperStatus {
     // At most the 64 a keeper lists are read; any after them are trailing bytes.
     for (let i = 0n; i < n && i < 64n; i++)
         changes.push(getGranted(r));
+    const status: KeeperStatus = { current, lastEnded, changes }, unconfirmed = r.u64();
+    // A keeper before 0.19 ends here.
+    if (unconfirmed === undefined)
+        return status;
+    status.unconfirmed = unconfirmed === 1n;
+    const word = r.u64();
+    status.note = word === 1n ? { kind: 'ended' } : word === 2n ? { kind: 'open', change: getOpen(r) } : word === 3n ? { kind: 'unknown', op: num(r) || undefined } : { kind: 'older' };
+    const said = () => { const b = r.bytes(); return b && b.length ? new TextDecoder().decode(b) : undefined; };
+    status.directory = said();
+    status.incarnation = said();
+    status.accepted = [];
+    const kept = r.u64() ?? 0n;
+    for (let i = 0n; i < kept && i < 1000n; i++) {
+        const shard = r.u64(), of = said(), lo = r.u64(), hi = r.u64(), named = r.u64(), namedOf = said();
+        if (shard === undefined || lo === undefined || hi === undefined || named === undefined)
+            break;
+        status.accepted.push({ shard, of, lo, hi: hi > 0n ? hi : undefined, named, namedOf });
+    }
     end(r);
-    return { current, lastEnded, changes };
+    return status;
 }

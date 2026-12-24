@@ -157,12 +157,14 @@ pub(super) fn edited(
     (bytes, request)
 }
 
-/// The whole database of `stage`, changed by `edit`.
+/// The whole database of `stage`, of `t/<name>` or of the `<class>/<name>` given,
+/// changed by `edit`.
 fn rebuilt(
     name: &str,
     stage: &Stage,
     edit: impl FnOnce(&mut wasmkeep_storage::ActorDb),
 ) -> wasmkeep_storage::wal::Changes {
+    let (class, name) = name.split_once('/').unwrap_or(("t", name));
     let tmp = tempfile::tempdir().unwrap();
     let storage = wasmkeep_storage::Storage::new(
         wasmkeep_storage::StorageConfig::new(tmp.path()),
@@ -172,12 +174,12 @@ fn rebuilt(
             tenant: "default".into(),
         },
     );
-    let path = storage.db_path("t", name);
+    let path = storage.db_path(class, name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut replay = wasmkeep_storage::wal::Restorer::create(&path, 1 << 20).unwrap();
     replay.apply(&stage.0).unwrap();
     replay.finish().unwrap();
-    let mut db = storage.open("t", name).unwrap();
+    let mut db = storage.open(class, name).unwrap();
     edit(&mut db);
     db.start_capture().unwrap();
     db.snapshot().unwrap()

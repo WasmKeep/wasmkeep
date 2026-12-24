@@ -1,621 +1,400 @@
 # 0058. A restore brings back rows, not the right to act
 
-- Status: section 1, the host's part, **accepted and built in 0.19** (2026-12-23).
-  **The rest is proposed, and nothing of it is built.** The rules for shards ran in
-  the Rust shard model only ([What was run](#what-was-run)). Statements marked
-  *(not run)* rest on reading.
-- Milestone: section 1 in 0.19. The rest: none yet.
-- Issue: [#940](https://github.com/WasmKeep/wasmkeep/issues/940) for the
-  [host's part](#1-the-host-a-contract-of-its-own), which stands alone and can be
-  built first.
-- Follows: [ADR 0049](0049-sharding-on-the-directory.md), sections 3, 5 and 9, and
-  its amendment of 2026-12-22 (the host says which incarnation calls).
-- Amends, when built: ADR 0049, section 9 (after a restore) and section 5's guard;
-  the reopening of a range in section 5 asks the map first.
+- Status: accepted. Section 1, the host's part, is built (0.19). Sections 2 to 7 are built in
+  the Rust SDK for 0.19, and for operators in TypeScript ([section 7](#7-moving-an-existing-map-over)).
+  Sharded maps stay a preview.
+- Issue: [#940](https://github.com/WasmKeep/wasmkeep/issues/940) for the host's part.
+- Amends [ADR 0049](0049-sharding-on-the-directory.md): section 9 (after a restore), and
+  section 5, where a range that opens again asks the map first.
+- **[The notes](0058-notes.md)** beside this record have the rest: how it was found, the rules
+  that were withdrawn, the messages byte by byte, the runs, and the alternatives. This record
+  is what holds. Where the two differ, this one is right.
 
 ## Context
 
-An actor's database holds two things: its rows, and what it may do with them. For a
-shard of a sharded map (ADR 0049) the second is a row that says "I serve this range"
-and another that says "I am in the middle of this change". `wasmkeep actor restore`
-rewinds both. The actor cannot see that it happened.
+An actor's database holds its rows, and what it may do with them. For a shard of a sharded map
+the second is a row that says "I serve this range" and one that says "I am in the middle of this
+change". `wasmkeep actor restore` rewinds both, and the actor cannot see that it happened.
 
-So a restored shard goes on as it was. The simplest case takes one restore:
-
-1. A split is long over. The upper half of shard 0 belongs to shard 1.
-2. Shard 0 is put back to before the split. No change is running, then or now.
-3. Its database says that it serves the whole range. It answers `200` to a write in
-   the upper half, and so does shard 1.
-
-No rule about splits can stop that: none is running. Rules that look at the answers of
-*other* actors, and conclude from them that somebody was put back, always leave a
-case out: each of those actors can have been put back too. Each such rule we wrote
-closed one schedule, and a longer search found the next.
-
-The way out of the circle is not a better guess. It is to have the actor **know**.
+One restore is enough. A split is long over, and the upper half of shard 0 belongs to shard 1.
+Shard 0 is put back to before the split. It answers `200` to a write in the upper half, and so
+does shard 1. No rule about splits stops that: none is running. Nor does a rule that looks at the
+answers of *others* and concludes that somebody was put back, for each of them can have been put
+back too. The way out is not a better guess. The actor has to **know**.
 
 ### Words
 
-- **Map**: the directory's list of ranges, each with the shard that has it. The
-  **directory** is an actor that keeps it; the **keeper** is the actor, one per map,
-  that changes it and answers for it.
-- **Member**: a shard or the keeper. The directory is not one: it runs no code of this
-  record.
-- **Change**: a split, a merge, or a repair's move. The **source** gives a range, the
-  **target** receives it, in **pages**. The source **fences** the range (`closed`),
-  **seals** the copy with its last page, the keeper **commits** the change in the
-  directory, the target **opens** the range, and the source **cleans** its rows.
-- **Incarnation**: the host's name for one stretch of an actor's history that no
-  restore and no delete cut: `<scope>.<n>`, with `n` the restores so far (ADR 0049,
-  amendment of 2026-12-22).
-- **Hold**: a configuration value under which the shards of a map answer no client
-  while an operator restores and repairs.
+- **Map**: the list of ranges, each with the shard that has it. The **directory** is the actor
+  that keeps the list. The **keeper**, one per map, is the actor that changes it and answers for it.
+- **Member**: a shard or the keeper. The directory is not one: it has no rights to lose.
+- **Change**: a split, a merge, or a repair's move. The **source** gives a range and the
+  **target** receives it, in pages. The source *fences* the range and *seals* the copy; the
+  keeper *commits* the change in the directory; the target *opens* the range; the source *cleans*
+  its rows.
+- **Incarnation**: the host's name for a stretch of an actor's history that no restore and no
+  delete cut: `<scope>.<n>`, with `n` the restores so far.
+- **Hold**: a configuration value under which a map answers no client while an operator works.
+- **Aside**: a range whose rows a shard keeps and does not serve. An operator exports them and
+  clears them.
 
 ## Decision
 
-**A restored member has its rows and no right to act on them.** It stores the
-incarnation that it last ran as, compares it with the host's in every event, before
-anything else, and if they differ it leaves everything: it serves nothing and is in no
-change. It comes back only by the word of the map.
-
-This needs two things of the host ([section 1](#1-the-host-a-contract-of-its-own)),
-one rule for who may serve ([section 2](#2-who-may-serve-one-rule)), and a few lines in
-each kind of member ([sections 3 to 5](#3-a-shard-that-was-put-back)).
+**A restored member has its rows and no right to act on them.** It stores the incarnation that it
+last ran as, and compares it with the host's in every event, before anything else. If they differ
+it leaves everything: it serves nothing and is in no change. It comes back only by the word of
+the map.
 
 ## 1. The host: a contract of its own
 
-Useful to any actor that must not act on a restored past, not to shards only. Built in
-0.19, before anything else here. Two parts: an actor can read who it
-is, and a restored actor does not run before everything sent in its past is over.
-
-Names of constants and functions are those of the code at the time of writing.
+For any actor that must not act on a restored past, not for shards only.
 
 ### 1.1 An actor can read its own incarnation in every event
 
-- **`env.get("WASMKEEP_HOST_INCARNATION")`** answers it. No WIT change, no new host call: the
-  interface returns an optional string already.
-- **In every event**: a client's request, a call from another actor or from the front, an
-  alarm, a socket event, `on-init`. The header `x-wasmkeep-incarnation` on a call from
-  another actor, all there was in 0.18, stays, and says the same.
-- **One value for the whole event**, and the one under which its writes commit. After an
-  `actor restore` the first event that runs guest code reads the new one. One exception,
-  as for the header: after `delete-self-durable`, `none` for the rest of that event.
-  While the component is instantiated, before any event, it is `none` too.
-- **The host's word only.** The *prefix* `WASMKEEP_HOST_` is reserved, not one name, so that
-  the next value needs no new rule. `deploy --config`, `--requires`, `--env`,
-  `--front-env`, `dev` and `secrets set` refuse a name that starts with it. If a running app has one already, the host's answer wins, and a
-  name of that prefix that the host does not know is `none`. The whole of `WASMKEEP_` cannot
-  be reserved: `WASMKEEP_SHARD_HOLD` is set by users.
-- **Not known is `none`**: never an empty string, never a made-up value.
-- **The front** is no actor: `none`.
+`env.get("WASMKEEP_HOST_INCARNATION")` answers it: one value for the whole event, the one under
+which its writes commit. The whole prefix `WASMKEEP_HOST_` is the host's; configuration and
+secrets refuse such a name. **Not known is `none`**, never an empty or a made-up value: on a node
+before 0.19, on the front, before the first `on-init` is recorded, and after
+`delete-self-durable`. A reader cannot tell an old node from a new actor by it, so `none` must
+never mean "go on".
 
-The host reads the value from the actor's metadata once per hold, before any guest code
-of that hold (`learn_incarnation`), and keeps it with the event (`CallContext.incarnation`).
-`env.get` answers from a map shared by the class, so this name is answered per event,
-before that map is asked. **Every SDK that reads the environment reads it**, with no change:
-the name is passed on to the host as it is.
-
-#### What the guest gets
-
-| Case | Value | What a reader may conclude |
-|---|---|---|
-| A node of 0.17 | `none` | Nothing. **It can be a restored actor.** |
-| A node of 0.18 | `none`; the header on calls between actors | The same, but for those calls |
-| Before the first `on-init` is recorded | `none` | Nothing. The actor may be new, or on an older node |
-| Never restored in this life | `<scope>.0` | |
-| After `n` restores by nodes that count | `<scope>.<n>` | |
-| Restored by a node of 0.17, then run by one that has this record | a new scope, and **`.1`** | Restored. A new life that begins because of a restore starts its count at 1 (`begin_life_after_uncounted`), as the first counted restore of an actor with no life does |
-| The same, first run by a node of 0.18 | a new scope, and `.0` | **Reads as never restored.** It differs from any value stored before |
-| A life begun before 0.18 and never restored | `<scope of life 0>.0` | |
-
-A reader **cannot tell `none` on an old node from `none` on a new actor**. One that has read
-a value before, and now reads `none`, runs on an older node, and may have been restored
-since. What it does then is its own rule; it must not be "go on".
-
-#### What changes the scope
-
-The scope is made of the app's epoch and the actor's life. The epoch is a hash of two
-markers in the app's prefix, `recreated` and `restored` (`blobs::epoch`).
-
-| What happens | The value |
-|---|---|
-| Failover, move, eviction, restart, upgrade, redeploy | the same |
-| `actor restore` | `n + 1` |
-| Any delete of the actor, then a new life | a new life, so a new scope, `.0` |
-| `deploy --recreate` | new epoch: a new scope for every actor |
-| A whole-app `backup restore`, in place or into another bucket or app name | writes `restored`: the same. **So a copy of an app made with the backup tools is told apart from the original** |
-| `dev`, or a node with no bucket | the epoch of no markers, and the life in the data directory: `<scope>.0`, the same across restarts as long as the directory is kept. `actor restore` needs a bucket |
-
-#### A rewind that is not the host's
-
-**Not seen**, because the metadata is rewound with the rest: objects of a bucket put back by
-hand or by the bucket's own versioning or snapshots, a bucket copied object by object, a data
-directory copied or put back. The actor reads a value that it had before, and two copies of
-one app read the same ones. Only `actor restore` and `backup restore` count as a restore. The
-guide says so, and says to use them.
+`<scope>.0` was never restored, `<scope>.<n>` was, `n` times. A failover, a move, an upgrade and a
+deploy change nothing. A delete, `deploy --recreate` and a whole-app `backup restore` give a new
+scope. **A rewind that is not the host's is not seen**: objects of the bucket or a data directory
+put back by other means bring the old value back too.
 
 ### 1.2 A restored actor runs once nothing sent in its past can still start
 
-Knowing its own past protects an actor from itself. It does not protect the *others* from a
-call that it sent just before: a "delete that copy" still on its way when its sender is put
-back to a time when it had not sent it. The receiver sees an ordinary call.
+A call that an actor sent just before it was put back would reach the others as an ordinary call.
+Two rules keep it out:
 
-So two rules, one at each end. Together they give a number.
+- **(a) A node does not start an event for a call older than 30 s** (`FORWARD_TIMEOUT`), by the
+  time in the call's signature. The sender has given up by then.
+- **(b) A restored actor waits W = 31 s before its first event**: those 30 s and the largest
+  clock difference that leases tolerate. Until then it answers `503` with the seconds left, and
+  its alarms wait. The wait is a mark in the restored data, so whichever node holds the actor
+  next keeps it.
 
-**(a) A node does not *start* an event for a call that is too old.** A call between nodes
-carries the time at which it was sent, in its signature (`StartBy`).
+A restore starts only once every node of the app announces that it does (a), by the word
+`restore-wait`. Not covered: a client's request sent before the restore, and what the actor sent
+out of the platform.
 
-- **The limit** is `FORWARD_TIMEOUT` (30 s) after that time, when the sender gave up: nobody
-  waits for that answer any more. It is never more than 30 s after the call *arrived*, so a
-  sender whose clock is ahead gains nothing. The node keeps it on its steady clock and
-  compares its wall clock too, which counts a machine's sleep. A machine frozen by its
-  hypervisor and gone on with neither clock moved forward is not covered, by this rule or by
-  the wait, as it is not for a lease.
-- **Asked three times**: when the call leaves the actor's queue; once the actor is held,
-  since a takeover's restore can be long; and just before the guest runs, since an
-  activation can be.
-- **What the caller is told**: `503`, `Retry-After: 1`, as for any call that a node could not
-  run. The call's handler did not run, so it may be sent again. The actor's `on-init` may
-  have, on the third question, and is kept. A placed call's sender runs the call itself.
-  Whether the sender has left is asked again at the same three places.
+The restore of a member of a held map names the deploy that held it (`hold <seq>`, the `seq` of
+the app's `current`). The request can wait up to 50 minutes, and a hold lifted meanwhile lets a
+split move the rows. The node reads it before it closes a socket and again just before the
+replacement. After another deploy it refuses, and replaces nothing. A hold that a node's own
+`--env` lifts is not seen.
 
-This is needed. The host also leaves out a queued event when it *sees* that the sender has
-left (`ActorState::abandoned`), and it does not always see it: not when the sender's machine
-vanished, or the network was cut, without closing the connection. A call's body is read whole
-before the call is queued, up to 30 s after its head arrived, and the wait in the queue comes
-after that. The check of the signature is made before both, and allows 60 s. The rule does
-not depend on seeing anything.
+### 1.3 The callee's incarnation is not in the contract
 
-**It is for calls that a node signed**, and that is enough: what an actor sends another
-actor on another node is always one, on the public port and the cluster port alike, and one
-sent a second time is signed again. **A client's request that a node forwards is not one.** It
-goes to the queue while its body still arrives, and carries a signed time only when the
-cluster's secret is loaded and the client's address is known. No actor sent it, so it breaks
-nothing here: but **a client's request sent before a restore can still arrive after it**, and
-run on the restored rows. So can what an actor sent out of the platform (HTTP, a queue, a
-database) and that comes back in.
-
-**The caller must still be this node's when it calls.** A process that is stopped while its
-lease runs out (a paused machine) goes on for a moment with the event that it should have cut.
-By then another node may have restored the actor. So the node checks its hold on the caller
-**after** it has signed the call, and does not send it if the hold is gone. The signature's
-time is then one at which the hold was still valid, however long the process stopped before,
-between or after. A call that is sent long after the check has its age, by (a), and the
-restored actor waits for it, by (b).
-On the caller's own node, where nothing is signed, the callee's side asks the same just before
-its event starts. Of what else such a process may still do, nothing reaches another actor: an
-alarm that it hands over is the actor's own, and the peer reads the database before it fires
-it; a request that it forwards is a client's; a segment that it uploads is of an older
-generation and no restore reads it; a file that it writes is in the actor's own namespace.
-What it sends out of the platform is not covered.
-
-**(b) The first event of a restored actor waits.** The bound is
-
-> **W = `FORWARD_TIMEOUT` + the largest clock difference that leases tolerate: 31 s with the
-> defaults.**
-
-- *Between nodes*: by (a), a call starts at most 30 s after it was sent by the callee's clock,
-  which is W at most.
-- *Inside one node*: no wait is needed. The restore runs in the actor's own queue, so its last
-  event has ended, and a call ends with the event that made it: its place in the callee's
-  queue is then empty, which that node knows at once. (While it runs, such a call can wait as
-  long as the event's wall less its margin, 25 s with the defaults. That is over before the
-  restore begins.)
-- *A call that has started* before the wait is over may end after it. It is one event of the
-  callee, so whatever the restored actor says to that callee comes after it.
-
-**The wait belongs to the actor's data, not to who restored it.**
-
-1. The segment that replaces the database also writes a mark, `restore_wait`: `wait` and the
-   restore's own marker. A mark that names another restore came with the staged snapshot,
-   and says nothing.
-2. Any node that loads an actor with that mark waits W before anything of the guest runs, its
-   instantiation included. Then it writes `over` in the mark's place. So does a node that finds
-   a restore which nothing counted (`uncounted_restore`): a node of 0.17 did it.
-3. **The clock is the waiting node's own steady one**, from when it first loaded the actor
-   after that restore; the node that restored it counts from the replacement. If the actor's
-   holder changes meanwhile, the next one waits W from the start. The time is kept for the
-   node, not with the actor: one that hibernates while it waits does not begin again, or an
-   actor asked for once a minute would never answer. It counts the time that another node held
-   the actor too, and may: what must pass is time since the restore, whoever holds the actor.
-   A call from before it was sent before the node first loaded the restored actor. In between no
-   node runs the actor before its own wait is over, and what the actor sends then is not of the
-   past. Another restore of the actor is another wait, and a delete drops it; so does the next load
-   that finds nothing to wait for, after a delete on another node.
-4. If `over` is lost with its node, the next one waits once more. Nothing needs to be in the
-   bucket before the first event.
-5. **The wait ends by itself.** The node that waits leaves itself a job for its end, which
-   arms the actor's alarm and uploads the mark. So the first request to an actor restored an
-   hour ago does not wait. Without the job, or with its node lost, it does, once.
-6. **A restore by a node of 0.18** (an older command and an older holder, during an upgrade) is
-   counted and leaves no mark, so a node of 0.19 does not wait for it. The 0.18 node runs the
-   restored actor itself, at once, and a callee on 0.18 has no rule (a): a wait later would
-   protect only an actor that ran nothing and moved within 31 s. The upgrade page asks for no
-   single restore until every node runs 0.19.
-7. **A node that goes back to 0.18** after a restore by 0.19 does not know the mark. It keeps it
-   with the rest, runs the actor at once, waiting or not, and its own restores leave another
-   marker, which the mark then does not name. If the actor had not waited, the next node of
-   0.19 has it wait, once, for nothing.
-
-**An actor deleted while it waits** begins its next life at once, as after any delete: `replaced`
-names the delete.
-
-**During the wait the actor answers nothing:** requests, calls and WebSocket upgrades get `503`
-with the seconds left in `Retry-After`. They are refused at their turn in the actor's queue,
-which is short since nothing runs, so that none waits there for the actor to run again. Its
-sockets were closed before the rows were replaced (1012, `actor restored`). Its alarms wait, and count no failure. `wasmkeep actor
-restore` says it: done, and answering again in about 31 s. The metrics are
-`wasmkeep_restored_actors_waiting` and
-`wasmkeep_admission_unavailable_total{cause="restored"}`; the log has one line at the start and
-one at the end.
-
-**A restore starts only once every node of the app announces that it does (a)**, stopped nodes
-included, by the word `restore-wait`, as the gate of 0.18 does for `incarnations`. A node
-without it would start an old call. And the request is `wasmkeep-restore 3`, with the same
-fields: a node of 0.18 that holds the actor refuses it and replaces nothing. A node of 0.19
-carries out versions 1 and 2 too, with the wait.
-
-One field is new in version 3: `hold <seq>`, for an actor of a sharded map that is held. The
-command judges the map as it is, and the request can wait up to 50 minutes: a hold lifted
-meanwhile lets a split move the rows. `seq` is that of the app's `current` when the command
-looked; every deploy and rollback raises it. The node reads it before it closes a socket, and
-again just before the replacement, when no event of the actor runs. Another one: refused,
-nothing replaced. Unreadable: left for a later pass. A hold that a node's own `--env` lifts is
-not seen.
-
-**An actor never restored pays nothing**: no request to the bucket, no write, and no read of its
-database that was not made before. An event pays for a comparison of two times (a call from
-another node), a look at the hold (a call by an actor) and one name in `env.get`.
-
-**Proven needed in the shard model:** without the wait, late calls took rows again, 2 in 560
-histories. The model waits before the replacement and this waits after it. The two are the
-same to every other actor: in both, the restored actor says nothing until its old calls are
-over.
-
-### 1.3 The callee's incarnation in a call: not part of the contract
-
-A caller could name the incarnation that it means to reach, and the host refuse the call if
-the callee has been restored since. We expected to need it, and **take it out**: every call
-ever sent to an actor, 19,494 cases, was delivered to it once more just after its restore,
-with no row lost, never two servers and nothing served incomplete. A member that left
-everything has nothing that such a call can act on. The wait keeps most of them away too.
-
-### 1.4 What the tests show
-
-In `crates/wasmkeep-server/tests/cluster/restore_wait.rs`, `incarnations.rs` beside it, and
-the unit tests of `StartBy`, `restore_wait` and `Cluster::call`:
-
-- The value in each kind of event, equal to the header's where both exist. With WASI 0.3 only
-  the header is tested; both come from one place.
-- Across an eviction, a move, a failover, a redeploy: unchanged. After a restore, a delete, a
-  restore of the whole app: changed.
-- A failover right after the replacement, and one during the wait: the restored actor never
-  runs under the old value, and never before W on the new holder.
-- A failed restore: no wait, and the same value.
-- What a restore by a node of 0.17 leaves: the wait, and a new scope, `.1`. What one of 0.18
-  leaves: no wait. The databases are made by hand; no older binary runs in them.
-- A call that waits in a busy actor's queue past its time with its connection held open, and
-  one whose body arrives slowly: neither is run.
-- A request, a call, a socket and an alarm during the wait.
-- A name with the reserved prefix: refused, and `none` when read.
-
-Run by hand, with two nodes and an S3 server on one machine, one node stopped past its lease
-and its actor restored on the other. Not kept as tests: a round takes two minutes, and the
-first needs a debugger.
-
-| | Before this record | With it |
-|---|---|---|
-| The caller's node stopped just before it signed a call, and gone on once the actor was restored; plain HTTP between nodes | the call ran, after the restore: 3 of 3 | not sent: 3 of 3 |
-| The same over mutual TLS | not sent: the callee's heartbeat, as last read, had expired | not sent, by the check of the hold |
-| The sender's node stopped while its call waited in a busy actor's queue, and the calling actor restored | it ran, 49 s after it was sent, over plain HTTP and over mutual TLS | not run |
-
-The first needs the process to stop at that very place, the restore to be done within the 20 s
-that a connection to the other node is kept, and the call to be written before the lease's end
-is noticed. The debugger chose the place, and let that thread run first. A process stopped at
-random places did not show it.
+A caller could name the incarnation that it means to reach. It is not needed: a member that has
+left everything has nothing that a late call can act on.
 
 ## 2. Who may serve: one rule
 
-> **A shard starts to serve a range, or serves it again, only if the map, asked of the
-> keeper in that same event, names it for the whole of what it opens.**
+> **A shard starts to serve a range, or serves it again, only if the map, asked of the keeper in
+> that same event, names it for the whole of what it opens, and no change of that range runs but
+> the one whose copy it opens now.**
 
-No answer given before, no clock, no other shard and no report stands in for that
-question. Without an answer the range stays as it is, and the shard asks again. In the
-code this is one function: it alone writes `serving`, and it takes a value that only
-the asking can make, so a new path cannot leave the question out.
+No earlier answer, no clock, no other shard and no report stands in for that question. One
+function alone writes `serving`, and takes a value that only the asking can make. Every start goes
+through it: a target that opens, a source that reopens or gives up, a restored shard, a step of
+`repair`, and `clear_aside`. If the keeper does not say, the range stays closed and is asked for again.
 
-| A range starts to be served when | On whose word | If the keeper does not answer |
-|---|---|---|
-| a target opens a copy: a split, a merge | the map, asked by the target, for all of the range; and the copy is the one its source names, sealed | not opened; its source asks again |
-| a target opens the copy of a repair's move | the same. The move changes no map, so its commit is no evidence | the same |
-| a source reopens a fenced range: its budget ran out | the map, asked by the source | stays closed, asked again |
-| a source gives up, or an operator cancels, or the commit failed | the map. All of it: served. A part: that part, the rest aside, in one transaction. None: aside, once the target has dropped its copy | stays closed |
-| a range that serves again is released, once the bucket has that fact | the map, **again**: it can be a later event, with a restore in between | stays closed |
-| a restored shard comes back ([section 3](#3-a-shard-that-was-put-back)) | the map, for each range whose rows are whole | stays closed |
-| `repair` opens a sealed copy, or forgets a change whose range is closed | the map, asked by the shard. The report that the plan was made from is an answer given before | the step fails; run `repair` again |
-| `clear_aside` reopens a range that the map gives this shard | the map | refused, asked again |
-| `clear_aside` reopens a range that the map does **not** give it, for lack of a complete copy elsewhere | **the operator's.** The one exception. The map is held, and the shard asks every other shard whether it serves any of the range | refused |
-| shard 0 is born | its own: there is no map yet | |
+**The one exception is the operator's**: `clear_aside` with `Reopen`, for a range that the map
+gives to another shard when no complete copy is left there. The map is held, and the shard asks
+every other shard first whether it serves any of it.
 
-Two things are not a start. A shard that dies and comes back from its bucket serves what
-the bucket says, if its incarnation is still the same. And a range already served stays
-served when the map later gives it away: its change, or a repair, takes it out.
+A shard that dies and comes back from its bucket in the same incarnation serves what the bucket
+says. That is not a start.
 
-**Who stops serving:** a source at its fence; a restored shard, at its first event; any
-shard that `repair` sets aside.
+**The map notes the change that runs.** A name alone is not enough. A merge back to shard 0 has
+just been committed, and shard 0 is put back to before the split: the map names it, and shard 1
+has the newer rows. So the directory writes each change's number, range, source and target in the
+transaction of the change, and the keeper has the note taken out when the change ends. With each
+answer to `named` the keeper says one of three words: *ended*; *open*, with the change; or *not
+known*. A shard does not serve a range that an open note covers, unless it is the target that
+opens it now. **A missing word is "not known"**, never "no change".
 
 ## 3. A shard that was put back
 
-One value per shard: the incarnation that it last ran as. In every event, before it
-answers or does anything, a shard compares it with the host's.
+The comparison is made in every way in: a key, a listing, the alarm, a call of the map's own. It
+sits *inside* the functions that say whether a shard may serve (`admit`, `serving`,
+`served_version`), which apps with a store of their own call too. The same value costs one
+comparison, no call and no write. No value: `503` to everything, and nothing is stored. Another
+value: the shard leaves, in one transaction and with no call to anyone.
 
-**They differ.** In one transaction, with no call to anyone:
+| What it has | becomes |
+|---|---|
+| a range it serves, or had fenced as a source | closed: whole, as of the restore's moment |
+| a range it had begun to clean | aside: some rows are gone |
+| a copy it was receiving | aside: some rows never came. Once they are cleared, that change may send them again |
+| the row of its change | deleted, unless it is a target that had *opened*: its source waits for that answer |
 
-| What it has | becomes | because |
-|---|---|---|
-| a range it serves | `closed` | its rows are whole, as of the restore's moment |
-| a range fenced as a source, not cleaning yet | `closed` | its rows are whole **as of its fence**. Its target can have taken writes since; then the map names the target |
-| a range it had begun to clean | `aside` | some of its rows are gone |
-| a copy it was receiving | `aside` | some of its rows never came |
-| the row of its change, and the keys written during it | deleted | it is in no change |
-| the stored incarnation | the host's | |
+Then it asks the map for each closed range: served, or aside, part by part. One that never stored a
+value and was restored at some time asks the keeper first; if the keeper has older code, it goes on
+as before.
 
-`aside` keeps the rows and serves none of them; an operator exports, compares and clears
-them. Nothing is deleted.
+### Who ends the change that it left
 
-**Then it asks the map** for each `closed` range that no change explains: served if the
-map names it, aside if not, part by part. That is the rule of section 2. Until the keeper
-answers, the range answers as a closed range does, and clients wait and ask again.
+It leaves without a word, and its partner asks the keeper. The keeper stores with each grant the
+incarnation of the source, and a target asks once a minute what became of its change (`fate`).
 
-A range that comes back can therefore be older than what another shard held. After a restore
-of the *directory* that is what the operator asked for: the map names the older holder. The
-newer rows were set aside by the `repair` ([section 5](#5-repair)), and `check` lists them.
+| Put back | What happens |
+|---|---|
+| the source, before the commit | the grant ends, the source serves again, the target's copy goes aside |
+| the source, after the commit | the target opens its sealed copy, or has opened it, and ends the change. The source's rows stay aside |
+| the target, before it opened | the copy starts again from the first page. The half copy is aside and in the way until the operator clears it: `check` says `blocked` |
+| the target, to a moment when it had opened | it opens the same copy again on the map's word, and the change ends |
+| the target, to before it opened, once the source had begun to clean | **the operator's**: those rows are in the target's history only. `check` says `lost`, and `repair` refuses |
 
-**They do not differ:** one comparison, no call, no write.
+A fenced source whose target answers that it has opened asks the map in the same event. If the map
+gives it none of the range, it sets its rows aside and ends the change. It deletes nothing, so
+whichever of the two has the newer rows, both keep theirs.
 
-**The host says `none`:** the shard goes on as before this record.
+### The alarm
 
-**It has stored nothing yet** and the host's value ends in `.0`: it stores it and goes on.
-It ends in anything else: it was restored at some time, before or after this code first
-ran, and nothing tells which. It leaves, as above. If it was long ago the map names it,
-and it comes back at once.
+**A restored actor that nobody calls does not run by itself, and a change would then wait for it
+for ever.** So the restore sets an alarm in the very segment that replaces the database, for the
+moment of the restore, unless there is an earlier one. After its wait the actor runs once,
+compares, leaves, and sets the alarm that its own work needs. **A later alarm is replaced, also one that the app set**: a class
+of your own around the shard's handlers has to set its alarm again at each run.
+
+- Only for a shard or a keeper of a map, which the host knows **by its tables**
+  ([section 6](#frozen-names)), never by a class's name. An ordinary actor's alarm is not touched.
+- The alarm's entry in the bucket's index is written before the segment is, and the restore is
+  reported done only after both. It does not depend on the node that did it.
+- An alarm that comes early is harmless, also to code before 0.19: the handler finds nothing due
+  and sets its own time again.
+- **It replaces a later alarm**, for an actor has one. The SDK works out its next time at each run,
+  so nothing of its own is lost. An app that sets an alarm of its own in a class of a map, beside the
+  SDK's handler, has to do the same: after a restore its handler runs early, and must set its time again.
+
+**No member calls the one it waits for.** A target must not wake its source, nor the keeper: an
+actor runs one event at a time, two chains of calls that wait for each other are refused by
+nobody, and both stand still for 30 s.
 
 ## 4. A keeper or a directory that was put back
 
-The rule of section 2 is as good as the keeper's answer. A keeper that forgot a commit,
-or a directory that did, gives an answer from the past.
+**A keeper is *confirmed*, or it answers `503`** to every question that a right or a change rests
+on (`begin`, `commit`, `end`, `named`, `fate`). Shards that were not restored go on serving; no
+change runs. Only `repair` confirms it. It is not confirmed if
 
-- **The keeper compares its incarnation too.** If it differs it is **not confirmed**: it
-  refuses `begin`, `commit`, `end` and the question of section 2 until a `repair` has
-  confirmed it.
-- **It keeps the highest version of the map that it has seen**, and refuses the same calls
-  while the directory answers a lower one. The directory needs no code of its own.
-- **That record holds the version it has just committed, in the bucket before the commit is
-  answered.** A target opens only after that answer, so a directory put back behind it is
-  always found out. *Proven needed:* with a record of what it had read only, two shards
-  served one range in 10 of 1,800 histories.
+- it was put back itself: its own incarnation differs;
+- its directory was: the directory says its incarnation with `named`, and the keeper stores the
+  one that a `repair` confirmed. The version of the map does not tell: a map put back to a later
+  moment goes forward, as if by a change;
+- it was set up over a map that has lived ([below](#setup-in-two-steps)).
 
-Shards that were not restored go on serving. Nothing *new* is served, and no change
-moves, until the operator has run `repair`. That is on purpose.
+A directory with older code is known by its version only: no change begins there, and no keeper is
+confirmed there. That holds for good if its class is written in TypeScript; `check` says
+`old-directory`, which does not block.
 
-**`check` and the advice say it in one line**, at the top:
+**What a commit needs.** The map, read in that event, gives the source the very entry that it asked
+for, and for a merge the same neighbour. The version alone comes again after a restore, with other
+entries.
 
-```
-unconfirmed: the keeper or its directory was put back. Hold the map, wait 30 s, then run repair.
-```
+**A grant that is not committed ends for a restored source only once its change cannot come any
+more.** The keeper asks for the change in an event, and the keeper can give up waiting, or that
+event die with its node, while the call is still on its way. If the source then came back, served its range again and took writes, the late
+call would give the range to a target without them. So before the keeper ends such a grant, for the source or
+for a `repair`, it has the directory *shut the change out* (`fence`): the directory says whether
+it was made, and if not, moves the map's version on, with the same entries. A change names the version
+that it was asked at, so this one meets a conflict however late it comes. It is one answer to both
+questions, since between two the change could be made. Until it comes, the source gets `503`. A
+move of a `repair` changes no map, so its grant ends without that. A directory before 0.19 does not know the question: then the grant ends only by a `repair`, under the
+hold, where such a call is too old to start.
+
+**The number of a change never comes again.** `raise`, the step of `repair` that confirms, sets the
+next one past every number that a shard knows *and past the clock* in milliseconds. This rests on
+clocks that differ by less than the 31 s of the wait; leases allow 1 s.
+
+**An answer waits for the bucket.** `named`, `fate`, `begin`, `commit` and `end` are answered once
+what they rest on is there, for a shard gives up its change on the answer.
+
+### `setup` in two steps
+
+A keeper set up over a map whose keeper was deleted would count shards and changes from 1. A map
+has lived if its version is not 1 or it has more than one entry. If neither, only shard 0 knows:
+every change can have been cancelled.
+
+1. `setup` to a keeper that is not set up, over a map that looks new, **stores nothing** and
+   answers `409`, "ask the first shard whether the map has lived, then set up again with its answer".
+2. The caller asks shard 0 (`lived`), from outside, and calls `setup` again with the word: `0`, or
+   `1` if it has seen a change, was ever put back, or holds something else than the whole space. A
+   `404` counts as `1`. Any other word is no answer.
+
+The keeper does not ask by itself: in its first event shard 0 asks the keeper, and the two would
+wait for each other. A `setup` that is repeated asks nobody. An older caller gets the sentence of
+step 1, with nothing stored. With `1` the keeper stores "not confirmed" *first*, and then that it is set
+up: a keeper that dies between the two must not come back trusted.
+
+### Whom a member believes
+
+A fact about another actor outlives that actor's restore, so it is compared by something that a
+restore does not bring back: by incarnation (the source of a grant, the directory, each shard that
+`repair` or `clear_aside` has read), by a number that never comes again (a change, a request), by
+the copy's own random name (before a source deletes), or it is not kept and is asked for in the event (whom
+the map names). [The notes](0058-notes.md#what-each-one-knows-of-another) list every such fact.
+**A new one needs its line there.**
 
 ## 5. `repair`
 
-`repair` confirms the keeper, and the order matters:
+It reads every shard and the keeper, and refuses before its first step if one is silent, if the
+highest shard number is too low, or if a range is `lost` or `stale`. Then, in this order:
 
-1. **First, every shard that serves what this map gives another sets it aside**, whatever
-   change it is in. Those shards were not put back: they serve under a later map than the
-   one restored.
-2. **Only then is the keeper confirmed**, its counters raised past what any shard has seen,
-   and its record set to the directory's version.
-3. The restored shards then come back by themselves, and the plan goes on as before.
+1. **It lists the rows that the map leaves behind, and stops.**
+2. Every shard that serves what this map gives another sets that aside. It was not put back: it
+   serves under a later map.
+3. `raise` confirms the keeper, and names the incarnations of keeper and directory that were read.
+4. The restored shards come back by themselves, and the rest of the plan is that of ADR 0049.
+   Before a change is taken on to its commit, every other server of its range is set aside.
 
-*Proven needed:* confirmed first, a restored shard came back beside one that still served.
+Each step names the incarnation of the shard as it was read, and is refused for another one.
 
-The same order holds in every plan: **before a change is taken on to its commit, every
-other server of its range is set aside**, whether it is in a change or not. ADR 0049's
-plan does that for some of them. On 0.17.6 and today, two shards can serve one range
-between two steps of a repair; the hold hides it from clients.
+**The list.** For each range, the shard that the map names is compared, key by key, with every
+other shard that has rows there. A key is on the list if the named shard lacks it, has it under a
+lower version, or has the same version with another value. `repair` goes on only when it is called
+again with that list (`repair_accepting`), and asks again at each later plan and at its end. An accepted line
+speaks for its two shards, in the incarnations that were read, and for its range, not for the single keys: under the hold
+no client writes, so while neither shard is put back the rows are those that were listed.
+What was accepted is kept at the keeper and not shown twice. Two things it cannot tell: a key
+that a client deleted looks like one that is missing, and a later write can have the lower version, since
+each shard counts its own.
 
-A repair can be stopped between two steps. If it stopped after "aside" and before the
-commit, nobody serves the range: `check` says `none`, with the rows listed as `aside`,
-and the next `repair` goes on *(what the lines say there was read, not tested)*.
+### An older map over shards that serve
 
-## 6. What goes, and what stays
+If only the directory was put back, nothing is wrong with the shards, and yet a `repair` that keeps
+this map takes their ranges out of service. So `check`, and `repair` with its list, first give the
+way without a loss, to be copied:
 
-### Rules
+```text
+wasmkeep actor restore directory/shard:users --app TENANT/APP --bucket BUCKET --at 2026-12-24T12:01:59.596Z
+```
 
-"Allowed by": the runs in which the rule was off, with no row lost, never two servers and
-nothing served incomplete.
+- **It is known by this**: a shard serves on a map's word only, so one that is in no change and
+  serves what this map gives another had it from a later map. Nothing is offered if the keeper
+  does not list the change that gave it.
+- **The moment** is 31 s after the keeper's last change ended. `actor restore` refuses one nearer than
+  30 s to a change.
+- **It lasts** for `--history-retention-secs` after the restore, an hour by default, whatever the
+  directory has written since. The SDK cannot see the history, so the advice says this too. After
+  that time the command refuses and changes nothing, and what is left is the list and the exports.
+- While a change runs there is no such moment. The advice then says to which shard the source gave
+  the range, and to put the directory forward to a point where the map names that one.
 
-| Rule | Released | Fate | Allowed by |
-|---|---|---|---|
-| A source finds its target's copy *behind* its own count of pages, empties it and starts again | since 0.17 | goes | 403,200 histories, 37,696 combinations |
-| A source finds pages that it never sent, or a later round, and does the same | since 0.17 | goes | the same |
-| A source told that its change has ended, or that its target serves, works out which of them was put back | no | goes | the same |
-| A target keeps a copy because another incarnation of its source called | no | goes, if the run allows it | **still running** |
-| A target remembers that it was put back during a copy | no | the same | **still running** |
-| A target refuses an older incarnation of its source | no | the same | **still running** |
-| A `reset` names the copy that it empties | no | the same | **still running** |
-| The second question to the map, before a range that was held is released | no | the same | **still running** |
-| A page names the page before it; `open` names the copy | no | **stays**: rows are deleted on it | |
-| `ended` proves nothing to a source that cleans | no | **stays** | |
+### What `check` promises when it says clean
 
-A rule goes only once no shard of a map runs an SDK from before this record: beside
-an older one it still does its work.
+> **Every range is served by the shard that the map names, and by no other, or moves in a change
+> that a line names. Wherever another shard has a newer row, a line names that shard and the
+> range. And nothing is half done that no line names.**
 
-**Rows are deleted first-hand only**, and that does not change: a source deletes on its
-target's `200` to its own `open`, which names the very copy: the change, the range, the
-round and the last page.
+It says nothing of rows that only a history or an export has. "Newer" is by version, and leaves
+out what a client deleted. New lines: `unconfirmed` and `noted OP` (the map notes a change that no
+shard is in) block, and `repair` ends both; `waits S RANGE` (a restored shard waits for the map's
+word) does not block. **An implementation keeps this promise as an assertion in its tests**,
+wherever a report reads clean: it is what an operator lifts the hold on.
 
-### Lines of `check`
+## 6. What stays, and what is frozen
 
-Seen in the experiment's reports: every line but these four.
+Rows are deleted first-hand only: a source deletes on its target's `200` to its own `open`, which
+names the very copy, by change, range, round and last page. These rules stay, and each guards a
+deletion:
 
-| Line | Fate |
+- a target that answers with fewer pages than it had confirmed gets the copy again from the start;
+- a target refuses an older incarnation of its source;
+- a `reset` names the copy that it empties. The token guards against a late call only while the
+  target was *not* put back, since it comes back with the copy. After a restore it is the leaving that
+  guards: the target is in no change;
+- a page names the page before it, and `open` names the copy;
+- "ended" proves nothing to a source that cleans.
+
+A rule that works out from another actor's answers that somebody was put back does not come back.
+
+### Frozen names
+
+| Name | Who relies on it |
 |---|---|
-| `behind S OP` | goes: a restored source is in no change |
-| `kept S OP`, with and without `ends` | not released; not needed |
-| `two` | **stays**: a shard with an older SDK can still serve beside another |
-| `unconfirmed` | new, blocks |
-
-A shard whose SDK does not know this record says nothing of itself in `inspect`. `check`
-names it, because a restore of that shard is not covered: `older S`, which does not block
-*(not run)*.
-
-### Proven needed, and kept without proof
-
-| Part | |
-|---|---|
-| A restored shard leaves everything | **proven needed**: without it, two servers in 102 of 560 histories |
-| A half-received copy stays out | **proven needed**: without it, a range served with rows missing, 14 of 560 |
-| A range that had begun to be cleaned stays out | **proven needed**: the same, 2 of 560 |
-| "Not confirmed", and the version record | **proven needed** |
-| The record holds what was just committed | **proven needed** |
-| `repair` sets aside before it confirms | **proven needed** |
-| The restore's wait | **proven needed** |
-| The callee's incarnation in a call | not needed: **taken out** |
-| The second question to the map, before a held range is released | **kept without proof** for now: its run has not ended |
+| tables `wasmkeep_shard_keeper`, `wasmkeep_shard_meta` and `wasmkeep_shard_ranges`: a keeper, or a shard, has a row there | the host, for the alarm and for idle limits ([ADR 0043](0043-rolling-upgrades.md)) |
+| the column `own` of `wasmkeep_shard_life`, and the table `wasmkeep_directory_note` | `wasmkeep actor restore`, which asks where a member is not known to follow these rules |
+| `WASMKEEP_HOST_INCARNATION`, its prefix, and the form `<scope>.<n>` | every SDK, and any app |
+| the messages, as the shared vectors have them. A reader ignores what follows the fields that it knows | every SDK, and members of two versions beside each other |
+| a caller before 0.16 refuses any byte after the fields that it knows: what a keeper of 0.19 adds to `status` goes only to a caller whose body asks for it | the same |
+| `404` is "I do not know that question"; "no such change" is a `409`; `503` is asked again | the same |
 
 ## 7. Moving an existing map over
 
-- **No migration step.** The new value is a table of its own, created at the first event. The
-  wire keeps its prefix. A shard that was never restored stores its value and goes on.
-- **The keeper must run the new SDK to answer the question of section 2.** Keeper and shards
-  are one class, so one deploy brings all of them; a keeper that still runs the old code
-  answers `404`. A range that is closed for a change then stays closed until the keeper
-  runs the new code. To keep that window shut, a source asks the question once *before* it
-  fences, and does not fence without an answer *(not run)*.
-- **Until every shard runs the new SDK, a restore is not covered.** The procedure of ADR 0049
-  (hold, wait, restore, `check`, `repair`) stays the documented one, and stays correct
-  after it.
-- **A whole app restored from a backup** renews every scope, so every member leaves and the
-  keeper is not confirmed: the map serves nothing until it is repaired. The backup guide
-  already asks for a hold and a repair there. It must say that they are now required.
+- **Nodes first, then the SDK.** On a node before 0.19 every shard and keeper built with the 0.19
+  SDK answers `503`, says so in a sentence, and stores nothing: deploying the version before undoes it.
+- **Let a running change end first**, stop the policy, and start none until the deploy is over. No hold is
+  needed: a deploy reaches one actor after another, and members of both versions run beside each other.
+  But a target with the new code gets no word from an old keeper, so a change that is committed then
+  leaves its range *with no server* until the keeper has the new code. No row is lost.
+- **Deploy the directory's class with the shards', from the Rust SDK of 0.19 too.** Under a new keeper with a
+  directory built with an older SDK, or written in TypeScript, no split or merge ever begins. Every range is served.
+- **A keeper or a directory that was ever restored** is not confirmed after the deploy, since
+  nobody can say what came of it. One `repair` confirms it; until then no change runs, and a
+  shard that was restored too waits, closed.
+- **Until every actor of the map runs the new SDK, a restore is not covered**, and the procedure
+  of ADR 0049 is the one to follow.
+- **An app built with the 0.17 SDK** may go straight to 0.19. What it left is read right, or refused
+  with what to do.
+- **A whole app restored from a backup** renews every scope: every member leaves, and the map serves
+  nothing until it is repaired. The hold and the `repair` are required.
 
-### What each SDK needs
-
-| SDK | Runs shards | Needs |
-|---|---|---|
-| Rust | yes | all of it |
-| TypeScript | yes | all of it, against shared vectors: the table of section 3 (state before, state after), the question and its answer, the keeper's refusals, the new plan |
-| Go, Python, C, Zig | no: `check` and `repair` where the SDK has them | read `unconfirmed` and `older`; the plan's new first part; the new order. From shared vectors |
-
-An SDK that does not know `unconfirmed` reads the keeper's status as before. Its `repair`
-raises the counters, which confirms the keeper, **without setting anything aside first**.
-So the keeper takes the confirmation only from a call that says it did *(not run)*; an
-older `repair` then ends unclean, and says to use a newer SDK.
+**Only the Rust classes follow these rules.** A shard, keeper or directory class written in TypeScript behaves after a
+restore as in 0.18, and the procedure of ADR 0049 is what protects its map. `Admin` in TypeScript follows them from the
+operator's side: `setup` in two steps, `check`, `repair` with its list, and the advice. The other SDKs have `check` and
+`repair` at most: they read `unconfirmed` and the note, and write the body of `raise`.
 
 ## 8. The price
 
-Histories, of 1,200, in which the shard that the map names serves the range at the end with
-no operator. "Today" is the unreleased set of rules that this replaces, on the same
-generator; its samples are small (150 to 500), so read it as rough. The last column is of
-14,400 histories each.
+Per change, one more durable write and two more questions; per restored range, one question. One small row per member. About
+31 s per restore. A client's request costs no question, but at a shard that waits for the map's word: that one asks at most once a second,
+whatever the clients ask.
 
-| Put back, with no hold | Today | This record |
-|---|---|---|
-| The source of a change, once | about 1,102 | 1,098 |
-| The target, once | about 1,075 | 989 |
-| Both, up to twice each | about 880 | 789 |
-| The keeper or the directory, once | about 1,104 | 1,023 |
-| The source, and the keeper or the directory | about 1,096 | 812 |
+**The closed window of a split is no longer bounded by the source alone.** A source whose time to be fenced ran out used to
+serve again by itself. Now it asks first, so it needs the keeper, the directory and the bucket. If one of them does not
+answer, the range stays closed until it does.
 
-- **The target:** its half-received copy goes aside, and blocks the next one until an operator
-  clears it (`check` says `blocked`, and the advice names the call).
-- **The keeper or the directory:** by design ([section 4](#4-a-keeper-or-a-directory-that-was-put-back)).
-- **Requests:** one question to the keeper per change more than today, and one per restored
-  range. None per client request.
-- **Storage:** one small row per member.
-- **Time:** some 30 s per `actor restore`.
+A restore that nobody attends to costs availability, never rows:
 
-### Tried, and left out: dropping the half-received copy
+| Put back, with no hold, during a split or a merge | Served again with no operator, of 1,200 |
+|---|---|
+| the source, once | 1,115 |
+| the target, once | 979 |
+| both, up to twice each | 789 |
+| the keeper or the directory, once | 972 |
+| the source, and the keeper or the directory | 638 |
 
-The largest part of the target's price is its half-received copy: aside, it blocks the
-next one. If its source still has every row that it sent, the copy is worth nothing, and
-the target could delete it. The proof would be first-hand: in the event that deletes, the
-target asks its source, by the incarnation that it stored with the copy; the source says yes
-only if it is still that one, still in that change, and holds the whole range.
+They are a part of more than 250,000 searched histories and combinations ([the notes](0058-notes.md#what-was-run)). In none was a row
+lost without a line that says so, nor a range served by two shards. Each rule that a search guards was also taken out
+once, and that search then failed.
 
-- **"And it has not sealed" does not help at all.** In every case where the range was left
-  with no server, 70 of 70, the map named the target already, so the source had sealed.
-- **"And it has deleted nothing" is as safe, and helps a little:** a source that has sealed and
-  not begun to clean still has all it ever sent. Over 201,600 histories it cost no row.
+## 9. What the model cannot see, and what stays open
 
-| Put back | Without | With |
-|---|---|---|
-| The target, once | 989 | 1,025 |
-| The target, up to three times | 982 | 1,019 |
-| Source and target, once each | 923 | 927 |
-| Both, up to twice each | 789 | 787 |
+**This is searched, not proven.** The Rust shard model runs the real handlers over simulated storage,
+calls and time, with at most three shards that change places. It stands in for the host, and
+three faults were found only by building it. These need tests on real nodes, and have a reason to be looked at first:
 
-It wins back 36 of the 86 that the target loses, and nothing where both go back. For that it
-adds a call, and one more place that deletes rows. **Left out.** It can be added later without
-changing anything else.
+- which event is a restored actor's first, and what the host tells it: its own incarnation, and its caller's;
+- that a restore leaves the alarm, and that it runs once the node that restored is gone;
+- **two chains of calls that wait for each other**, since the model runs one event at a time. A new
+  call between members has to be checked by hand against [the pairs that can cross](0058-notes.md#calls-that-can-cross);
+- an upload that falls between two commits which belong together;
+- a hold that a deploy has not set everywhere yet; a directory that dies; time that passes inside an event.
 
-## 9. What this does not promise
+**Not promised:**
 
-- **Rows are kept, not merged.** Writes that went to a history a restore took back are in
-  that history, or aside. An operator compares.
-- **A shard restored to an old moment serves old rows** if the map still names it. That is
-  what a restore is for.
-- **One batch of a source's cleaning** can fall between its target's `200` and a restore of
-  that target. Those rows are in the target's history.
-- **A client's request, or something sent out of the platform,** can arrive after the wait
-  (1.2).
-- **A restore by a node of 0.17** of a shard that has stored nothing yet is not seen (1.1).
-- **It is not proven.** It was searched, hard, in a model of the Rust SDK. The model has no
-  key that expires during a restore, no policy, and no shard of an older SDK beside a new
-  one. The host's part is assumed there to do what section 1 says.
+- *The keeper, the directory and shard 0 deleted* while other shards exist: nobody can say that the map
+  has lived, and two shards can serve. `wasmkeep actor delete` refuses to delete a part of a map.
+- Two operators who repair at once are not kept apart. Each step is checked by its shard.
+- Rows are kept, not merged. A key deleted last on a shard that the map does not name comes back with the map.
+- A shard restored to an old moment serves old rows if the map names it. That is what a restore is for.
+- One batch of a source's cleaning can fall between its target's `200` and a restore of that target. Those
+  rows are in the target's history.
+- A row's version can come again after a restore, on another value. A client that writes only over the
+  version it has read can be misled, as with any restored actor.
 
-## What was run
-
-In the Rust shard model: the real handlers of the shards, the keeper and the directory,
-over simulated storage, calls and time. Calls are lost, late, repeated; actors die between
-and inside events.
-
-| Run | Size | Result |
-|---|---|---|
-| Random histories: 14 kinds of restore, of the shards, the keeper and the directory, alone and together, up to three times | 201,600 | no row lost, never two servers, nothing served with rows missing |
-| The same, with the target's half-received copy dropped | 201,600 | the same, but for one history where the check asked too much; that part is **running again** |
-| Every combination of the steps that each actor was ever at, in a split followed by another, and in a split merged back; with no hold first, and held at once | 37,696 | the same |
-| Every call ever sent to an actor, once more, just after its restore | 19,494 | the same |
-| A repair cut off after two of its steps, the hold lifted, writes to every shard that takes them, a second repair (an earlier build) | 3,428 | no acknowledged write gone |
-
-The combinations and the late calls were made on the last build with the
-half-received copy dropped. Without that, the combinations ran in full on an earlier build,
-which did not yet look for rows missing.
-
-On the rules that this replaces, the combinations find a shard serving what the map
-gives another in 671 of 5,295 combinations.
-
-**The searches are checked by taking parts out.** A clean run says nothing if it could not
-have failed, and twice it could not: "never two" was first not asserted between a restore
-and a repair, and "served with rows missing" was not seen at all. Both are asserted at
-every event now. What a shard has to hold is worked out from what the servers held at the
-moment that its rows are from, not from any flag of the protocol.
-
-## Alternatives
-
-- **More rules about what other actors answer.** What we did. Each closes one schedule.
-- **The shard holds itself after a restore**, and an operator lifts it. Simple and safe, and
-  measured: 463 of 1,200 histories served again with no operator, against 1,190.
-- **A refusal of any restore that is not held.** The host does not know what a map is. As a
-  warning in the command it is worth having.
-- **A barrier in the host over every actor of a map**, which pins the state before the
-  restore. It would close what section 9 leaves. It is a protocol of its own, for one batch
-  that `check` reports.
-
-## Order of work
-
-1. The host's part (section 1), released on its own: built in 0.19.
-2. The rule of section 2, in the Rust SDK. It needs no host change.
-3. Sections 3 to 5 in the Rust SDK, with the model, then shared vectors.
-4. TypeScript, then the other SDKs' `check` and `repair`.
-5. The rules of section 6, one at a time, each with its run.
-6. The guides.
+**Beside the released 0.18.1** the final code was run once, before 0.19: 20,000 random deploys, `setup` in every mix of
+old and new, and a whole change in each of the 16 mixes. No write was lost and no range had two servers
+([the notes](0058-notes.md#beside-the-released-0181)). A later change of the protocol has to be run so again.

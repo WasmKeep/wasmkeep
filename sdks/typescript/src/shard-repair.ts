@@ -5,10 +5,13 @@
  * its steps, and the repair's loop. */
 import type { Map } from './directory-state';
 import { Reader, Writer } from './wire';
-import { Names, ShardError, invalid, corrupt as corruptState, newChange, num, getHi, putHi, parseRole, end, type ChangeRow, type State, type KeeperStatus, type Reply } from './shard-state';
+import { toBytes } from './wire';
+import { Names, ShardError, putOpen, type OpenChange, invalid, corrupt as corruptState, newChange, num, getHi, putHi, parseRole, end, type ChangeRow, type State, type KeeperStatus, type Reply } from './shard-state';
 import { heldIn, loadChange, saveChange, deleteChange, setEnded, outcome, coalesce, rangesIn, transaction, flush, int, pt, optPt, textReply, type Db, type Env } from './shard-node';
 import { cancelNow, holdsRange } from './shard-change';
-import { lineText, reportClean, type Line, type ShardView, type ChangeView } from './shard-restore';
+import { lineText, neverOpens, older, reportClean, type Line, type ShardView, type ChangeView } from './shard-restore';
+import { covered, NewerError, notCompared, type Newer } from './shard-newer';
+import { beforeARepair } from './shard-advice';
 
 /** How a repair takes over a change the keeper does not hold: `cancel`
  * (before its seal, its target not activated: cancelled by the protocol; a
@@ -18,6 +21,15 @@ import { lineText, reportClean, type Line, type ShardView, type ChangeView } fro
  * another history, or it never had its grant: the row forgotten, its range
  * serving again). */
 export type Adopt = 'cancel' | 'commit' | 'forget' | 'forget-aside';
+/** What a repair read, as it confirms the keeper (ADR 0058, section 5): the
+ * map's version, the change that some shard is in, and the incarnation of the
+ * directory and of the keeper that said so. */
+export interface Read {
+    map: bigint;
+    directory: string | undefined;
+    keeper: string | undefined;
+    runs: OpenChange | undefined;
+}
 /** One step of a repair, in the order `repairPlan` gives them (the Rust
  * SDK's `RepairStep`). */
 export type RepairStep =
@@ -27,6 +39,8 @@ export type RepairStep =
     kind: 'raise';
     op: bigint;
     shard: bigint;
+    /** What this repair read, which confirms a keeper of 0.19. */
+    read?: Read;
 }
 /** The keeper's grant whose source has no change: ended. */
  | {
@@ -113,13 +127,16 @@ function pushAside(steps: RepairStep[], shard: bigint, lo: bigint, hi: bigint | 
         steps.push({ kind: 'aside', shard, lo, hi, op: 0n });
 }
 const refused = (m: string): never => { throw new ShardError('refused', m); };
+/** The first line saying that `check` did not see the whole map, if any: a
+ * copy such a report does not show may still exist. */
+export function incomplete(report: Checked): Line | undefined { return report.lines.find(l => l.kind === 'no-number' || l.kind === 'no-map' || l.kind === 'no-keeper' || l.kind === 'silent' || l.kind === 'beyond'); }
 /** The plan of a repair (ADR 0049, section 9) from a complete report of
  * `check` with every shard held: a pure function, specified by
  * `repair-vectors.txt`. Refused (`refused`) when the report is incomplete
  * or a shard is not held. Empty when there is nothing the rule can do (the
  * report may still be unclean: what is left is the operator's). */
 export function repairPlan(names: Names, report: Checked): RepairStep[] {
-    const missing = report.lines.find(l => l.kind === 'no-number' || l.kind === 'no-map' || l.kind === 'no-keeper' || l.kind === 'silent' || l.kind === 'beyond');
+    const missing = incomplete(report);
     if (missing)
         refused(`check is not complete (${lineText(missing)}): repair needs every shard, the keeper and the map`);
     const notHeld = report.lines.find(l => l.kind === 'not-held');
@@ -149,7 +166,50 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         for (const x of [v.seen, v.ended, v.change?.op ?? 0n])
             if (x > op)
                 op = x;
-    steps.push({ kind: 'raise', op, shard: highest + 1n });
+    // The change that a shard is in, by either of its two: the map's note
+    // stays for that one alone.
+    let runs: OpenChange | undefined;
+    views.forEach((v, i) => {
+        const c = v.change;
+        if (!c || c.op === undefined || (runs && c.op < runs.op))
+            return;
+        const me = names.shard(BigInt(i));
+        runs = { op: c.op, lo: c.lo, hi: c.hi, source: c.source ? me : c.peer, target: c.source ? c.peer : me };
+    });
+    // A highest number that is too low does not show, unless the map names a
+    // shard above it. Its note does: both shards of that change must be read.
+    if (keeper.note?.kind === 'open') {
+        const o = keeper.note.change;
+        if ([o.source, o.target].some(s => { const n = names.shardNumber(s); return n === undefined || n > highest; }))
+            refused(`the map's change ${o.op} is between ${o.source} and ${o.target}: read them too`);
+    }
+    steps.push({ kind: 'raise', op, shard: highest + 1n, read: { map: map.version, directory: keeper.directory, keeper: keeper.incarnation, runs } });
+    // The shards that were put back wait for this first. And the keeper speaks
+    // for this map only once no shard serves what the map gives another: those
+    // that were not put back serve under a later one.
+    if (keeper.unconfirmed) {
+        const first: RepairStep[] = [];
+        views.forEach((v, i) => {
+            const n = BigInt(i), others = map.entries.filter(e => e.target !== names.shard(n)), c = v.change;
+            for (const r of v.ranges.filter(r => r.state === 'serving'))
+                for (const e of others) {
+                    const m = meet([e.lo, e.hi], [r.lo, r.hi]);
+                    if (!m)
+                        continue;
+                    let step: RepairStep | undefined;
+                    if (!c || !overlaps([c.lo, c.hi], m))
+                        pushAside(first, n, m[0], m[1]);
+                    else if (c.source)
+                        step = { kind: 'adopt', shard: n, op: c.op ?? 0n, how: c.op === undefined ? 'forget' : 'forget-aside', version: map.version };
+                    else
+                        step = { kind: 'end-target', shard: n, op: c.op ?? 0n };
+                    const last = first.at(-1);
+                    if (step && !(last && last.kind === step.kind && stepText(last) === stepText(step)))
+                        first.push(step);
+                }
+        });
+        return first.length ? first : steps;
+    }
     for (const l of report.lines)
         if (l.kind === 'grant')
             steps.push({ kind: 'abandon', op: l.op });
@@ -221,6 +281,10 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         // (#686); a range it names in part serves again.
         const namedHere = map.entries.some(e => overlaps([e.lo, e.hi], s) && e.target === names.shard(n));
         const forget: Adopt = namedHere ? 'forget' : 'forget-aside';
+        const astray = map.entries.some(e => overlaps([e.lo, e.hi], s) && e.target !== names.shard(n) && e.target !== c.peer);
+        const opens = ended || (!!tc && (tc.step === 'open' || tc.sealed !== 0n && tc.sealed === c.round));
+        const dead = neverOpens(c, op, names, report.shards);
+        const awaited = views.some(v => !!v.change && v.change.source && v.change.peer === names.shard(n));
         // The target holds a copy of this op it has not opened (#835).
         const copy = tc?.step === 'incoming';
         let how: Adopt | undefined;
@@ -230,15 +294,28 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
             case 'committed':
             case 'cleaning':
             case 'finishing':
-                how = ungranted || !named ? 'commit' : undefined;
+                // Cleaning, a source asks its target until it opens. One that
+                // holds nothing of the change never will (put back, the range
+                // served by another shard, or it were lost): the rows left go
+                // aside. A shard before 0.19 knows no such step.
+                how = v.marks && c.step !== 'committed' && (ungranted || !named) && !opens ? 'forget-aside'
+                    : ungranted || !named || (c.step === 'committed' && dead) ? 'commit' : undefined;
                 break;
             case 'cancelling':
-                how = ungranted ? 'cancel' : undefined;
+                // Granted, it goes on by itself, but not while the map is held:
+                // taken over if another shard's change waits for this one's end.
+                how = ungranted || awaited ? 'cancel' : undefined;
                 break;
             // Fenced, its target activated or named by the map: on from its
             // commit (the target keeps the newest copy).
             case 'closed':
             case 'sealed':
+                // Its target has ended the change, and holds nothing of it: it
+                // never opens the range. Served here again if the map says so.
+                if (dead) {
+                    how = namedHere ? 'cancel' : 'forget-aside';
+                    break;
+                }
                 // Its target's copy of a later round (#835): the source was
                 // put back past a reopening, and the copy holds rows of the
                 // round it lost. Taken on from its commit, the target would
@@ -252,7 +329,10 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 // names that knows it or holds nothing of the range (one
                 // serving it under another history refuses the copy:
                 // forgotten instead).
-                how = opened || (named && !ended && (knows || !holds)) ? 'commit' : serves ? forget : ungranted || behind ? 'cancel' : undefined;
+                how = opened || (named && !ended && (knows || !holds)) ? 'commit' : serves ? forget
+                    // So is one whose range the map gives to a third shard: it
+                    // was put back since, and refuses the commit.
+                    : ungranted || behind || astray ? 'cancel' : undefined;
                 break;
             case 'copying':
                 // Ungranted, or its target holding a copy (#835): a source
@@ -263,6 +343,50 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 how = opened || serves ? forget : ungranted || copy ? 'cancel' : undefined;
                 break;
         }
+        const serving = (o: ShardView, parts: Span[]): Span[] => o.ranges.filter(r => r.state === 'serving').flatMap(r => parts.map(p => meet([r.lo, r.hi], p)).filter((m): m is Span => !!m));
+        // A closed range that serves again, beside another shard that serves
+        // it: at most one may. Not here if the map names this shard for none of
+        // it; else the others' parts that it names here go aside first. Not
+        // while one of them is in a change: the next round plans again.
+        const again = (c.step === 'closed' || c.step === 'sealed') && (how === 'forget' || how === 'cancel');
+        const beside: [bigint, Span][] = again ? views.flatMap((o, x) => BigInt(x) === n ? [] : serving(o, [s]).map((m): [bigint, Span] => [BigInt(x), m])) : [];
+        if (beside.length && !namedHere)
+            how = 'forget-aside';
+        const before: [bigint, Span][] = [];
+        for (const e of map.entries.filter(e => e.target === names.shard(n)))
+            for (const [x, part] of beside) {
+                const m = meet([e.lo, e.hi], part);
+                if (m)
+                    before.push([x, m]);
+            }
+        // Taken on to its commit, a change has its target open the range, where
+        // a shard put back into a change of its own can serve it still. One that
+        // only asked, forgotten above, is no longer in a change: what it serves
+        // there goes aside in this plan. Only what the map gives another shard.
+        const asked = (x: bigint) => steps.some(s => s.kind === 'adopt' && s.op === 0n && s.shard === x);
+        const old: [bigint, Span][] = [];
+        if (how === 'commit')
+            views.forEach((o, i) => {
+                const x = BigInt(i);
+                if (x === n || names.shard(x) === c.peer)
+                    return;
+                for (const e of map.entries.filter(e => e.target !== names.shard(x)))
+                    for (const part of serving(o, [s])) {
+                        const m = meet([e.lo, e.hi], part);
+                        if (m)
+                            old.push([x, m]);
+                    }
+            });
+        // One in a change that began has to leave it first, by a step of this
+        // plan or by itself: the next plan sees which.
+        if (old.some(([x, m]) => !asked(x) && moving(x, m)))
+            return;
+        for (const [x, m] of old)
+            pushAside(steps, x, m[0], m[1]);
+        if (before.some(([x, m]) => moving(x, m)))
+            return;
+        for (const [x, m] of before)
+            pushAside(steps, x, m[0], m[1]);
         // A cancel drops the target's copy, which may hold rows newer than
         // what the source serves (#830): a source put back, even inside its
         // round, sent them from the history the restore took back, and no
@@ -271,7 +395,7 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         // reported, the operator's (the source's drop then finds the op
         // ended there and deletes nothing). One cancelling already sent its
         // target nothing past what it holds.
-        if (how === 'cancel' && c.step !== 'cancelling' && t !== undefined && tc?.step === 'incoming')
+        if ((how === 'cancel' || how === 'forget-aside') && !['cancelling', 'cleaning', 'finishing'].includes(c.step) && t !== undefined && tc?.step === 'incoming')
             steps.push({ kind: 'aside', shard: t, lo: tc.lo, hi: tc.hi, op });
         if (how)
             steps.push({ kind: 'adopt', shard: n, op, how, version: map.version });
@@ -298,8 +422,10 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 }
         });
         // Nothing opens while another shard holds part of the range in a
-        // change: it may reopen or serve it.
-        if (others.some(([n, a, b]) => moving(n, [a, b])) || views.some((_, i) => BigInt(i) !== l.shard && moving(BigInt(i), s)))
+        // change: it may reopen or serve it. Not one with no source, which ends
+        // no more by itself: two such copies would wait for each other.
+        const orphan = (n: bigint) => report.lines.some(x => x.kind === 'orphan' && x.shard === n);
+        if (others.some(([n, a, b]) => moving(n, [a, b])) || views.some((_, i) => BigInt(i) !== l.shard && !orphan(BigInt(i)) && moving(BigInt(i), s)))
             continue;
         if (l.sealed > 0n && op > 0n && allNamed(s, me)) {
             for (const [n, a, b] of others)
@@ -339,7 +465,11 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 if (t === undefined || t >= BigInt(views.length))
                     continue;
                 const tv = view(t);
-                if (tv.ranges.some(x => overlaps([x.lo, x.hi], m)))
+                // Fenced, and deleting nothing yet, a source brings the same
+                // range there: what it holds came after what an unnamed shard
+                // was put back to (#943).
+                const brought = views.some(({ change: c }) => !!c && c.source && ['closed', 'sealed', 'committed'].includes(c.step) && c.peer === e.target && overlaps([c.lo, c.hi], m));
+                if (brought || tv.ranges.some(x => overlaps([x.lo, x.hi], m)))
                     pushAside(steps, n, m[0], m[1]);
                 else if (!tv.change && !v.change)
                     steps.push({ kind: 'move', shard: n, lo: m[0], hi: m[1] });
@@ -348,9 +478,9 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
     return steps;
 }
 
-/** The body of a shard's `repair` call for a step; `undefined` for a step
- * that is the keeper's. */
-export function encodeStep(s: RepairStep): Uint8Array | undefined {
+/** The body of a shard's `repair` call for a step, for the incarnation `of`
+ * of that shard alone; `undefined` for a step that is the keeper's. */
+export function encodeStep(s: RepairStep, of?: string): Uint8Array | undefined {
     const w = new Writer();
     switch (s.kind) {
         case 'raise':
@@ -371,6 +501,8 @@ export function encodeStep(s: RepairStep): Uint8Array | undefined {
             w.u64(4).u64(s.op).u64(s.how === 'cancel' ? 0 : s.how === 'commit' ? 1 : s.how === 'forget' ? 2 : 3).u64(s.version);
             break;
     }
+    if (of !== undefined)
+        w.bytes(toBytes(of));
     return w.finish();
 }
 /** The shard a step is sent to; `undefined` for the keeper's. */
@@ -410,8 +542,18 @@ export function decodeStep(body: Uint8Array, shard: bigint): RepairStep {
     end(r);
     return step;
 }
-/** The body of the keeper's `raise` call. */
-export function encodeRaise(op: bigint, shard: bigint): Uint8Array { return new Writer().u64(op).u64(shard).finish(); }
+/** The body of the keeper's `raise` call. Without `read` it raises the
+ * counters and confirms nothing. */
+export function encodeRaise(op: bigint, shard: bigint, read?: Read): Uint8Array {
+    const w = new Writer().u64(op).u64(shard);
+    if (read) {
+        w.u64(read.map).u64(read.runs ? 1 : 0);
+        if (read.runs)
+            putOpen(w, read.runs);
+        w.bytes(toBytes(read.directory ?? '')).bytes(toBytes(read.keeper ?? ''));
+    }
+    return w.finish();
+}
 
 /** Answers once the bucket holds what the step wrote. */
 function flushed(env: Env, s: string): Reply { return flush(env) ? textReply(200, s) : textReply(503, 'not durable: still uploading'); }
@@ -563,31 +705,76 @@ export function serveRepair(env: Env, body: Uint8Array): Reply {
     }
 }
 
+/** Said of a step for another incarnation of its shard than the one that was
+ * read: the plan is made again. */
+const PUT_BACK = 'this shard was put back since it was read';
 /** What a repair's loop reaches: `check`, a step's call, and a wait. */
 export interface RepairIo<R extends Checked> {
     report(): R;
-    apply(step: RepairStep): void;
+    /** `of`: the incarnation of the step's shard that the plan has read. */
+    apply(step: RepairStep, of?: string): void;
     /** Waits a little; `false` once the repair's time is out. */
     wait(): boolean;
     /** The plan of a report: `repairPlan` when absent (a test sets it). */
     plan?(names: Names, report: R): RepairStep[];
+    /** The rows that the map leaves behind, as the shards say now. */
+    newer?(report: R, steps: RepairStep[]): Newer[];
+    /** The keeper keeps what the operator accepted. */
+    accept?(list: Newer[]): void;
 }
 /** Whether a change the repair started or took over is still running: a
  * source's change of the kind `move`. */
 function repairing(r: Checked): boolean { return r.shards.some(v => !!v?.change && v.change.source && v.change.kind === 'move'); }
+/** Whether the keeper grants a change that this plan does not end: it starts
+ * no move then. */
+const busyWith = (r: Checked, steps: RepairStep[]): boolean => !!r.keeper?.current && !steps.some(s => s.kind === 'abandon');
+/** Whether a repair would do more now than raise the keeper's counters. */
+export function acts(r: Checked, steps: RepairStep[]): boolean {
+    const busy = busyWith(r, steps);
+    // `raise` confirms a keeper that was put back, and takes a note out.
+    return steps.some(s => s.kind === 'raise' ? !!r.keeper?.unconfirmed || r.lines.some(l => l.kind === 'noted') : s.kind !== 'move' || !busy);
+}
 /** The repair's loop (ADR 0049, section 9): `check`, the plan, its steps
  * (one move at a time, waited for), then `check` again, until the report
  * is clean with nothing to end (#835) or a plan repeats (what is left is
  * the operator's). Returns the last report; `not-built` when its time ran
- * out while a move was running. */
-export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>): R {
-    let last: string | undefined;
+ * out while a move was running.
+ *
+ * Before its first step, before each later plan and at its end it asks which
+ * rows the map leaves behind (ADR 0058, section 5): what `accepted` does not
+ * speak of ends it, with a `NewerError`. */
+export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[] = []): R {
+    const told = (report: R, steps: RepairStep[]) => {
+        const known = [...accepted, ...(report.keeper?.accepted ?? [])];
+        const list = (io.newer?.(report, steps) ?? []).filter(n => !covered(known, n));
+        const first = beforeARepair(names, report), said = [...(first === undefined ? [] : [first]), ...notCompared(names, report)];
+        if (list.length)
+            throw new NewerError(list, said.length ? said.join(' ') : undefined);
+    };
+    // The one way out: however the rounds end, what the map leaves behind is told.
+    const report = rounds(names, io, accepted, told);
+    told(report, []);
+    return report;
+}
+function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[], told: (report: R, steps: RepairStep[]) => void): R {
+    let last: string | undefined, kept = !accepted.length;
     for (;;) {
         const report = io.report();
-        if (repairing(report)) {
-            if (!io.wait())
-                throw new ShardError('not-built', 'repair is moving a range: keep the map held, and run repair again');
-            continue;
+        // A move is waited for only while nothing in the report says that no
+        // wait brings it on: rows aside in its way are the operator's to clear;
+        // a range lost or stale is refused by the plan, which says what mends
+        // it; and a keeper that is not confirmed comes first.
+        const has = (...kinds: Line['kind'][]) => report.lines.some(l => kinds.includes(l.kind));
+        if (repairing(report) && !report.keeper?.unconfirmed) {
+            if (has('blocked'))
+                return report;
+            if (!has('lost', 'stale')) {
+                if (!io.wait()) {
+                    const why = older(names, report.shards);
+                    throw new ShardError('not-built', why ? `repair is moving a range, and cannot end: ${why}` : 'repair is moving a range: keep the map held, and run repair again');
+                }
+                continue;
+            }
         }
         // A clean report may still hold a change the hold must end (#835: a
         // source put back inside its copy, the keeper still granting, its
@@ -606,24 +793,38 @@ export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>): R {
                     return report;
                 throw e;
             }
-            if (!steps.some(s => s.kind !== 'raise'))
+            if (!acts(report, steps))
                 return report;
         }
         else
             steps = plan(report);
-        const key = steps.map(s => `${s.kind}|${stepText(s)}`).join(';');
+        told(report, steps);
+        if (!kept) {
+            io.accept?.(accepted);
+            kept = true;
+        }
+        // What `raise` read is a part of the plan: another map, another plan.
+        const key = steps.map(s => `${s.kind}|${stepText(s)}|${s.kind === 'raise' && s.read ? encodeRaise(0n, 0n, s.read).join() : ''}`).join(';');
         if (last === key)
             return report;
-        const busy = !!report.keeper?.current && !steps.some(s => s.kind === 'abandon');
+        const busy = busyWith(report, steps);
+        let again = false;
         for (const step of steps) {
-            if (step.kind === 'move') {
-                if (busy)
-                    continue;
-                io.apply(step);
-                break;
+            if (step.kind === 'move' && busy)
+                continue;
+            const n = stepShard(step);
+            try {
+                io.apply(step, n === undefined ? undefined : report.shards[Number(n)]?.incarnation);
             }
-            io.apply(step);
+            catch (e) {
+                // The plan was for another one: read again, and plan again.
+                if (!(e instanceof ShardError && e.message.includes(PUT_BACK)))
+                    throw e;
+                again = true;
+            }
+            if (again || step.kind === 'move')
+                break;
         }
-        last = key;
+        last = again ? undefined : key;
     }
 }

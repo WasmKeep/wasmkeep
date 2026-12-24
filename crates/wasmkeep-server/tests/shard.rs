@@ -329,7 +329,9 @@ async fn both_shard_handlers_refuse_a_bad_ttl_and_clamp_the_largest() {
 /// and directory built from the published 0.15.0 SDK serve a caller built
 /// from this one, and the other way round. The same app source on both
 /// sides; each side reads and writes `wasmkeep-shard/v1/` as its release
-/// does (a 0.15 decoder refuses any byte after the fields it knows).
+/// does (a 0.15 decoder refuses any byte after the fields it knows). But a new map
+/// at a keeper of 0.19 is set up by an SDK of 0.19: an older one is told so, and
+/// nothing is stored (ADR 0058, section 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_map_of_one_release_serves_a_caller_of_another() {
     let new = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
@@ -339,6 +341,16 @@ async fn a_map_of_one_release_serves_a_caller_of_another() {
     );
     for (nodes, driver) in [(&old, &new), (&new, &old)] {
         let data = tempfile::tempdir().unwrap();
+        if std::ptr::eq(driver, &raw const old) {
+            let server = start_with(data.path(), nodes, driver).await;
+            let refused = request(server.addr, "/actor/driver/main/test/born", None).await;
+            assert_eq!(refused.0, 500);
+            assert!(refused.1.contains("ask the first shard"), "{}", refused.1);
+            server.stop().await;
+            let server = start_with(data.path(), nodes, &new).await;
+            command(server.addr, "set-up").await;
+            server.stop().await;
+        }
         let server = start_with(data.path(), nodes, driver).await;
         // Setup, every route, compare-and-set conflicts, a listing; then a
         // split under writes through a stale map and a shape, with the
@@ -348,4 +360,21 @@ async fn a_map_of_one_release_serves_a_caller_of_another() {
         command(server.addr, "two").await;
         server.stop().await;
     }
+}
+
+/// Every answer of a map that a caller reads and that changes nothing, by the decoders
+/// of the caller's SDK. Here that is this one; `scripts/released-sdk.sh` runs this test
+/// with a released one, since an answer that grew can be one that it refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_reads_every_answer_of_a_map() {
+    let nodes = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let caller = guests::build_guest("../wasmkeep-sdk/tests/shard-caller", "shard_caller");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &nodes).await;
+    command(server.addr, "born").await;
+    command(server.addr, "split").await;
+    server.stop().await;
+    let server = start_with(data.path(), &nodes, &caller).await;
+    command(server.addr, "reads").await;
+    server.stop().await;
 }

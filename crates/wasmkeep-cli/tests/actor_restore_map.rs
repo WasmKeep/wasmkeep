@@ -648,3 +648,168 @@ async fn a_split_that_the_keeper_lost_sight_of_still_counts() {
     assert!(says.contains(may), "{says}");
     assert!(!says.contains("could not be read"), "{says}");
 }
+
+/// The directory alone is put back to before a split, while both shards have the
+/// rows that they had. The way out without a loss is to put it forward again, to a
+/// moment after its last change: the command that `check` gives, as it is typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_put_back_is_put_forward_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = S3::start("live", "us-east-1").await;
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let deploy = |args: &[&str]| {
+        let output = wasmkeep(&live, &[&["deploy", "--app", "acme/shop"], args].concat());
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    let of = |class: &str| format!("{class}={}", component(class).display());
+    let app = format!("app={}", file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n")));
+    let classes = [of("kv"), of("directory"), of("app")];
+    let [kv, directory, front] = classes.each_ref().map(String::as_str);
+    let actors = ["--actor", kv, "--actor", directory, "--actor", front];
+    deploy(&[&actors[..], &["--config", &app]].concat());
+    let log = dir.path().join("node.log");
+    let (_node, addr) = serve(&live, dir.path(), &log);
+    let admin = format!("Authorization: Bearer {TOKEN}\r\n");
+    let send = async |method: &str, path: &str, body: &str| {
+        for _ in 0..600 {
+            let path = format!("/actor/app/main/{path}");
+            match support::request(addr, method, &path, &admin, body) {
+                Some((200..=299, body)) => return body,
+                Some((503, _)) | None => {}
+                other => panic!("{method} {path}: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{method} {path}: no answer")
+    };
+    let sql = |actor: &str, query: &str| {
+        text(&wasmkeep(
+            &live,
+            &["actor", "sql", "acme/shop", actor, query],
+        ))
+    };
+    let hold = |maps: &str| {
+        let file = file("hold.env", &format!("WASMKEEP_SHARD_HOLD={maps}\n"));
+        deploy(&["--config", &format!("kv={file}")]);
+    };
+    let put = |moment: &str, more: &[&str]| {
+        let args = ["actor", "restore", "directory/shard:users"];
+        let to = ["--app", "acme/shop", "--at", moment];
+        let output = wasmkeep(&live, &[&args[..], &to, more].concat());
+        (output.status.success(), text(&output))
+    };
+    let entries = || {
+        let found = sql(
+            "directory/shard:users",
+            "SELECT 'shard: ' || target AS t FROM wasmkeep_directory_entries",
+        );
+        found.matches("shard: ").count()
+    };
+    send("POST", "admin/setup", "").await;
+    for n in 0..8 {
+        send("PUT", &format!("kv/key-{n}"), "before").await;
+    }
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    let quiet = chrono::Utc::now().to_rfc3339();
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    send("POST", "admin/split?lo=0&at=9223372036854775808", "").await;
+    for n in 0.. {
+        if send("GET", "admin/status", "").await.contains("idle") {
+            break;
+        }
+        assert!(n < 300, "the split does not end");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for n in 0..8 {
+        send("PUT", &format!("kv/key-{n}"), "after").await;
+    }
+    assert_eq!(entries(), 2);
+    hold("users");
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    let (done, back) = put(&quiet, &[]);
+    assert!(
+        !done && back.contains("healthy ranges out of service"),
+        "{back}"
+    );
+    let (done, back) = put(&quiet, &["--accept-old-rows"]);
+    assert!(done, "{back}");
+    assert_eq!(entries(), 1, "the map of before the split");
+
+    // `check` and the list of `repair`, which has changed nothing, give the way out.
+    let said = async |path: &str| {
+        for _ in 0..600 {
+            let path = format!("/actor/app/main/admin/{path}?highest=1");
+            match support::request(addr, "POST", &path, &admin, "") {
+                Some((200 | 409, body)) if !body.contains("silent") && !body.contains("no-map") => {
+                    return body;
+                }
+                Some((409 | 503, _)) | None => {}
+                other => panic!("{path}: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{path}: no answer")
+    };
+    let mut given = Vec::new();
+    for path in ["check", "repair"] {
+        let text = said(path).await;
+        println!("H18 {path}: {text}");
+        assert!(
+            text.contains("serve now, and nothing is wrong with them"),
+            "{text}"
+        );
+        let command = text
+            .split("wasmkeep actor restore ")
+            .nth(1)
+            .expect("the command");
+        given.push(command.split(". ").next().unwrap().to_owned());
+    }
+    assert_eq!(given[0], given[1]);
+    // What the keeper knows: when its last change ended. Half a minute later no
+    // call of it was on its way.
+    let ended = sql(
+        "kv/users",
+        "SELECT 'ended: ' || max(ended) || '.' AS t FROM wasmkeep_shard_grants WHERE state = 'ended'",
+    );
+    let ended = ended.split("ended: ").nth(1).unwrap();
+    let ended: i64 = ended.split('.').next().unwrap().parse().unwrap();
+    let moment = |ms| chrono::DateTime::from_timestamp_millis(ms).unwrap();
+    let (done, text) = put(&moment(ended).to_rfc3339(), &[]);
+    assert!(!done && text.contains("less than 31 s away"), "{text}");
+    // As it was given, but for the two names that the SDK does not know.
+    let command = given.remove(0);
+    let typed = command.replace("TENANT/APP", "acme/shop");
+    let typed: Vec<_> = typed.split(' ').filter(|w| !w.is_empty()).collect();
+    let [actor, "--app", app, "--bucket", "BUCKET", "--at", at] = typed[..] else {
+        panic!("{command}")
+    };
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(at).unwrap(),
+        moment(ended + 31_000)
+    );
+    let output = wasmkeep(
+        &live,
+        &["actor", "restore", actor, "--app", app, "--at", at],
+    );
+    assert!(output.status.success(), "{}", self::text(&output));
+    assert_eq!(entries(), 2, "the map as the shards have it");
+    // The directory is another one, which a repair confirms: `check` says so, and
+    // it has nothing to list any more.
+    let text = said("check").await;
+    assert!(
+        text.starts_with("unconfirmed\n-> Next: Admin::repair(1)."),
+        "{text}"
+    );
+    let text = said("repair").await;
+    assert!(text.ends_with("\nclean\n") || text == "clean\n", "{text}");
+    let text = said("check").await;
+    assert!(text.contains("Clean. Next: lift the hold"), "{text}");
+    hold("carts");
+    for n in 0..8 {
+        assert_eq!(send("GET", &format!("kv/key-{n}"), "").await, "after");
+    }
+}

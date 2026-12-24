@@ -305,6 +305,7 @@ format it really writes behind the gate, or the gate ships untested
 | Guest interface | `wasmkeep:actor@0.2.0` | A component importing a function the node lacks does not link: not ready on a running node, `serve` exits at start | Gate each new import on a word. Only `storage.flush`, `storage.delete-self-durable` and the files interface are detected today; `check_imports` must learn each new one |
 | Node file | Known keys only | `serve` exits on an unknown key | A key new in N is documented as "remove before going back" |
 | Data directory | No version marker | Opens the same files | A change to the local layout needs a marker first; none is planned |
+| Tables of the SDK that the host reads | n/a (a row in `wasmkeep_shard_keeper`, `wasmkeep_shard_meta` or `wasmkeep_shard_ranges` says that an actor is a part of a sharded map, from `0.19`, [ADR 0058](0058-a-restore-brings-back-rows-not-rights.md)) | n/a | **Names frozen**, and that a keeper or a shard has a row there. The SDK may add columns and tables |
 | Component cache | Keyed by Wasmtime's hash | Miss, recompile | Nothing |
 
 Rows marked "CLI only" were checked by searching the node's crates for

@@ -1488,3 +1488,63 @@ async fn either_idle_switch_disables_discovery_without_listing() {
         assert_eq!(hooked.owner_gets.load(Ordering::SeqCst), 0);
     }
 }
+
+/// An actor put back is put forward again, to just before its restore, though it
+/// has written since: its history has that moment for a retention window, however
+/// often it is compacted. After it, the moment is refused, and never answered with
+/// another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_put_back_goes_forward_again_within_the_window() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    // Long next to all that comes before the first pass.
+    let window = Duration::from_secs(12);
+    let a = compacting("a", dir.path(), &store, window).await;
+    settle().await;
+    writes(&a, "undo", 0, 2).await;
+    hibernated(&a).await;
+    let old = super::restore::actor_restore_stage(&store, "undo").await;
+    writes(&a, "undo", 2, 5).await;
+    hibernated(&a).await;
+    let now = || {
+        i64::try_from(
+            std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap()
+                .as_millis(),
+        )
+    };
+    let moment = now().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let put_back = std::time::Instant::now();
+    super::incarnations::restore(&store, "undo", 1, &old).await;
+    writes(&a, "undo", 2, 70).await;
+    hibernated(&a).await;
+    assert_eq!(export(&store, "undo", Point::Head).await.1, 72);
+    // Within the window a pass takes nothing of it.
+    run_one_pass(&a).await;
+    assert!(put_back.elapsed() < window, "too slow");
+    assert_eq!(export(&store, "undo", Point::At(moment)).await.1, 7);
+
+    tokio::time::sleep(window.saturating_sub(put_back.elapsed()) + Duration::from_secs(1)).await;
+    writes(&a, "undo", 72, 1).await;
+    hibernated(&a).await;
+    for _ in 0..20 {
+        if a.service.idle_passes_queued().is_empty() {
+            break;
+        }
+        run_one_pass(&a).await;
+    }
+    let out = tempfile::tempdir().unwrap();
+    let gone = history::export(
+        &store,
+        &StateRoot::new("", "default", "default"),
+        &ActorAddress::new("default", "t", "undo").unwrap(),
+        Point::At(moment),
+        &out.path().join("export.db"),
+        1 << 20,
+    )
+    .await;
+    let why = gone.expect_err("the moment is gone").to_string();
+    assert!(why.contains("older than retained history"), "{why}");
+}

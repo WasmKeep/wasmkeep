@@ -171,7 +171,7 @@ function wireDecoded(message: string, body: Uint8Array): string {
         case 'listing': { const [rs, keys] = decodeListing(body); return `${rs.map(([lo, hi]) => range(lo, hi)).join(',')};${keys.map(utf8).join(',')}`; }
         // A PUT's or DELETE's 200 (the mapped client), the keeper's setup 200: one number.
         case 'version': return s.num(new Reader(body)).toString();
-        case 'keeper-setup': { const [n, cls] = decodeKeeperSetup(body); return `${n},${cls}`; }
+        case 'keeper-setup': { const [n, cls, lived] = decodeKeeperSetup(body); return `${n},${cls}${lived === undefined ? '' : lived ? ',lived' : ',new'}`; }
         case 'ask': {
             const a = s.decodeAsk(new Reader(body));
             return a.kind.kind === 'split' ? `split ${range(a.lo, a.hi)} at ${a.kind.at.toString(16).padStart(16, '0')}` : a.kind.kind === 'merge' ? `merge ${range(a.lo, a.hi)} ${a.kind.keep}` : `move ${range(a.lo, a.hi)}`;
@@ -185,6 +185,11 @@ function wireDecoded(message: string, body: Uint8Array): string {
         case 'start-reply': return hex(s.bytes(new Reader(body)));
         case 'cancel': { const [op, request] = decodeCancel(body); return `${op},${hex(request)}`; }
         case 'keeper-status': { const k = s.decodeKeeperStatus(body); return `current=${k.current ? granted(k.current) : '-'};last=${k.lastEnded};changes=${k.changes.map(granted).join(';')}`; }
+        case 'keeper-status-0.19': {
+            const k = s.decodeKeeperStatus(body), n = k.note ?? { kind: 'older' as const };
+            const note = n.kind === 'open' ? `open ${n.change.op} ${range(n.change.lo, n.change.hi)} ${n.change.source} ${n.change.target}` : n.kind === 'unknown' ? `unknown ${n.op ?? '-'}` : n.kind;
+            return `unconfirmed=${k.unconfirmed ? 1 : 0};note=${note};directory=${k.directory ?? '-'};keeper=${k.incarnation ?? '-'}`;
+        }
         case 'shard-status': {
             const st = s.decodeShardStatus(body), c = st.change;
             const change = c ? [c.source ? 'source' : 'target', c.op ?? '-', hex(c.request), c.step, c.round, range(c.lo, c.hi), c.peer, c.delta, c.stalled ? 1 : 0, c.closedMs, c.reopenings, c.pages].join(',') : '-';
@@ -213,6 +218,8 @@ test('shared shard wire vectors: the v1 bytes, trailing bytes ignored, short bod
         'start-reply': new Writer().bytes(new Uint8Array([0, 1])).finish(),
         cancel: new Writer().u64(3).bytes(new Uint8Array()).finish(),
         'keeper-status': s.encodeKeeperStatus({ current: { op: 2n, source: 'kv/users.0', target: 'kv/users.1', state: 'granted', begun: 100n }, lastEnded: 1n, changes: [{ op: 1n, source: 'kv/users.0', target: 'kv/users.1', state: 'ended', begun: 10n, ended: 20n }] }),
+        // Written by the Rust keeper alone; read here.
+        'keeper-status-0.19': s.putOpen(new Writer().u64(0).u64(1).u64(0).u64(1).u64(2), { op: 2n, lo: 1n << 63n, hi: undefined, source: 'kv/users.0', target: 'kv/users.1' }).bytes(toBytes('3f9a1c0e5b7d2a44.1')).bytes(toBytes('0123456789abcdef.0')).u64(0).finish(),
         repair: encodeStep({ kind: 'aside', shard: 0n, lo: 1n << 63n, hi: undefined, op: 3n })!,
         'keeper-raise': encodeRaise(6n, 2n),
         inspect: encodeShardView({ held: true, version: 2n, seen: 4n, ended: 3n, ranges: [
