@@ -402,6 +402,9 @@ impl wasmkeep_cluster::store::Store for Removal {
         }
         self.ep.delete(key).await
     }
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+        wasmkeep_cluster::store::Store::delete(self, key).await
+    }
 }
 
 #[derive(Debug, Default)]

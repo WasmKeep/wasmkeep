@@ -1012,8 +1012,11 @@ async fn a_bounded_listing_counts_what_the_bucket_lists() {
 /// Node `a` on `store`, with 100 ms heartbeats.
 fn node(store: &Arc<dyn ObjectStore>) -> Arc<crate::cluster::Cluster> {
     use wasmkeep_cluster::lease::LeaseConfig;
-    let mut config =
-        crate::cluster::ClusterConfig::new("a", "http://a-one-reader", Arc::clone(store));
+    let mut config = crate::cluster::ClusterConfig::over_one_client(
+        "a",
+        "http://a-one-reader",
+        Arc::clone(store),
+    );
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let root = wasmkeep_cluster::state_root::StateRoot::new("", "t", "default");

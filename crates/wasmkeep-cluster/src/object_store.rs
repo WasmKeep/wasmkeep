@@ -14,6 +14,8 @@ use crate::membership::Directory;
 #[derive(Debug, Clone)]
 pub struct ObjectStoreBucket {
     store: Arc<dyn ObjectStore>,
+    /// [`Self::with_once`].
+    once: Arc<dyn ObjectStore>,
     prefix: String,
     reads_at_once: usize,
 }
@@ -30,10 +32,20 @@ impl ObjectStoreBucket {
             prefix.push('/');
         }
         Self {
+            once: Arc::clone(&store),
             store,
             prefix,
             reads_at_once: READS_AT_ONCE,
         }
+    }
+
+    /// Sends [`delete_once`](crate::store::Store::delete_once) through `once`: the same
+    /// bucket, by a client that repeats no request. Without this, the one of
+    /// [`Self::new`], which must then be such a client, or one in memory.
+    #[must_use]
+    pub fn with_once(mut self, once: Arc<dyn ObjectStore>) -> Self {
+        self.once = once;
+        self
     }
 
     /// Override concurrent directory body reads for an operator view.
@@ -479,6 +491,13 @@ impl crate::store::Store for ObjectStoreBucket {
 
     async fn delete(&self, key: &str) -> Result<(), BucketError> {
         Keys::delete(self, key).await
+    }
+
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+        match self.once.delete(&self.path(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(BucketError::Unavailable(e.to_string())),
+        }
     }
 }
 

@@ -1619,3 +1619,42 @@ What the build found, and what it changed in the record above.
     - a file last written in the middle of a generation (its node cut off
       before its last uploads were acknowledged) is not in the list, and
       stays.
+
+## Amendment of 2026-12-24
+
+34. **The mark's DELETE is one request, also for the bucket's client** (section 4). The
+    text says that it is never sent again without an answer. The client under it did
+    send it again: after a 5xx, for minutes, though the first may have taken effect. An
+    acquirer that found the record gone had created it by then, and the repeat erased
+    it under its owner. The node sends this request through a client that repeats
+    nothing (`Store::delete_once`, `ClusterConfig::store_once`), whose attempts count at
+    a stop as those of the other do (ADR 0020). An error leaves the mark, or its absence,
+    to a finisher. The simulation answers a DELETE that took effect with a 502 now and
+    then, and its client repeats it.
+
+    **Every DELETE and every overwriting PUT of a node has a row here.** A bucket applies
+    a request again when the client repeats it, and later than it was sent when the
+    network holds it. A new one belongs in this table before it is merged, with the
+    reason why neither does harm. "Never written again" means: no later write uses that
+    key.
+
+    | Key | Request | Why a repeat or a late one does no harm |
+    |---|---|---|
+    | `owners/`: the mark of a removal | DELETE | It would, since the next owner creates the record at the same key. Sent once (`delete_once`), given up at the mark's deadline |
+    | `owners/`, `nodes/` (the lease, which is the heartbeat too), `generation-floor`, `current` of the app and of the secrets | PUT | Each has a condition: a repeat that comes too late is refused. Its writer reads what is there before it judges a refusal |
+    | `nodes/`: the mark of a removed lease | DELETE | Given up after 10 s; a node creates that lease again only 15 s after the mark at the earliest |
+    | `actors/`: history | DELETE | Never written again: a key names its generation and transaction. A restore of the whole app may write one again, and waits longer than such a request lives |
+    | `actors/`: history | PUT | Create only, and under the lease |
+    | `alarms/`: an entry | PUT, DELETE | Never written again: each has a tag of its own. The PUT writes the same empty body. The DELETE runs under the lease, for the restore of a whole app |
+    | `ended/`: an entry | PUT, DELETE | Named by the generation of the hold that wrote it: the PUT writes the same empty body, and an entry that is missing or left over only delays a removal |
+    | `moves/`, `deletes/`, `restores/`: a request with an id, its outcome, its staged database | PUT, DELETE | Never written again: the id is new for each. In an app whose floor is below 0.14 a move has none, and a repeat can take a later request for the same move away: ask again |
+    | `control/changed` | PUT | Only its change counts: one more look at the requests |
+    | `blobs/`: a file | PUT, DELETE | It would, since the actor's next owner writes the same key. Runs under the lease (`Gate::send`): it is asked before each repeat. A write over a file names the version it replaces. A DELETE, or the end of a multipart upload, that was already sent when its event was cut stays possible: the release does not wait for it |
+    | `blobs/`: the files of an incarnation that ended; `blob-sweeps/`: its record | DELETE | Never written again: the incarnation is in the key |
+    | `blob-usage`: the app's count of bytes | PUT | An older count holds until the next one |
+    | `secrets/`: a sealed version | DELETE | Never written again: numbers only go up |
+    | `probe/` | PUT, DELETE | Named at random for each check |
+
+    Commands that write to the bucket themselves have the same duty. Of `wasmkeep deploy`,
+    the collection and the removal of a tombstone (`--recreate`) go through a client that
+    repeats nothing (`AppRef::with_collector_store`).

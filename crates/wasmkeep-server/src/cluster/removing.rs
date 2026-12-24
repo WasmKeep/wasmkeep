@@ -1220,7 +1220,7 @@ mod tests {
     async fn a_name_is_found_past_a_page_of_empty_entries() {
         use wasmkeep_cluster::control::Keys as _;
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("n1", "http://n1", store);
+        let config = ClusterConfig::over_one_client("n1", "http://n1", store);
         let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         let name = format!("long-{}", "n".repeat(220));
         let record = wasmkeep_storage::encode_segment(&name);
@@ -1251,7 +1251,7 @@ mod tests {
             inner: Arc::new(object_store::memory::InMemory::new()),
             failing: AtomicBool::new(true),
         });
-        let config = ClusterConfig::new("n1", "http://n1", Arc::clone(&store) as _);
+        let config = ClusterConfig::over_one_client("n1", "http://n1", Arc::clone(&store) as _);
         let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         *c.removals.gate.lock().unwrap() = Some((tokio::time::Instant::now(), true));
         let named = removal::ended_key(&c.root, "c", "long~0123", 7);

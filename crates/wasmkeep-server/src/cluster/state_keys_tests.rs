@@ -19,7 +19,7 @@ fn long() -> String {
 /// A node on a memory store under `prefix`, serving app `acme/blog`.
 fn node_on(prefix: &str) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("n1", "http://n1", store);
+    let mut config = ClusterConfig::over_one_client("n1", "http://n1", store);
     config.prefix = prefix.into();
     Cluster::new(&config, &StateRoot::new("ignored/", "acme", "blog")).unwrap()
 }

@@ -43,7 +43,7 @@ fn node(id: &str, data: &std::path::Path, store: &Arc<dyn ObjectStore>, root: &S
     let mut config = ActorConfig::new(data);
     config.tenant = root.tenant().to_owned();
     config.app = root.app().to_owned();
-    let mut cluster = ClusterConfig::new(id, String::new(), Arc::clone(store));
+    let mut cluster = ClusterConfig::over_one_client(id, String::new(), Arc::clone(store));
     cluster.prefix = root.prefix().to_owned();
     // A tenth of the defaults (ttl 10 s, grace 5 s, safety 2 s, skew 1 s;
     // heartbeat 3 s; sweep 10 s).

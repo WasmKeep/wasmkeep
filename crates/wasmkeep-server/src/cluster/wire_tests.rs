@@ -222,7 +222,7 @@ async fn sender(base: &str) -> Arc<Cluster> {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("me", "http://me", store);
+    let mut config = ClusterConfig::over_one_client("me", "http://me", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();

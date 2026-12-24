@@ -177,7 +177,7 @@ fn node(
         } else {
             format!("http://{addr}")
         };
-        let mut cluster = ClusterConfig::new(id, advertise, Arc::clone(store));
+        let mut cluster = ClusterConfig::over_one_client(id, advertise, Arc::clone(store));
         let cluster_listener = if tls {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let advertise = format!("https://{}", l.local_addr().unwrap());

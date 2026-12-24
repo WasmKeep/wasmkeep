@@ -460,7 +460,7 @@ pub(crate) mod tests {
     use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
 
     pub(crate) fn fixture() -> (tempfile::TempDir, ActorService, Arc<Cluster>) {
-        fixture_with(ClusterConfig::new(
+        fixture_with(ClusterConfig::over_one_client(
             "b",
             "http://b",
             Arc::new(object_store::memory::InMemory::new()),
@@ -792,7 +792,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn idle_sweep_round_honours_bucket_prefix() {
-        let mut config = ClusterConfig::new(
+        let mut config = ClusterConfig::over_one_client(
             "b",
             "http://b",
             Arc::new(object_store::memory::InMemory::new()),
@@ -815,7 +815,7 @@ pub(crate) mod tests {
     /// `%52oom`, and queued under the key a release would use (#477).
     #[tokio::test]
     async fn idle_sweep_judges_a_name_with_an_escaped_byte_as_itself() {
-        let mut config = ClusterConfig::new(
+        let mut config = ClusterConfig::over_one_client(
             "b",
             "http://b",
             Arc::new(object_store::memory::InMemory::new()),
@@ -849,7 +849,7 @@ pub(crate) mod tests {
         // The CLI trims outer slashes but preserves internal ones in
         // s3://b/p//q; an embedded server can also supply a leading slash.
         for prefix in ["/p", "p//q", "/p//q/"] {
-            let mut config = ClusterConfig::new(
+            let mut config = ClusterConfig::over_one_client(
                 "b",
                 "http://b",
                 Arc::new(object_store::memory::InMemory::new()),
@@ -1118,7 +1118,8 @@ pub(crate) mod tests {
             slow_list: stage,
             ..SweepStore::default()
         });
-        let (_dir, service, cluster) = fixture_with(ClusterConfig::new("b", "http://b", store));
+        let (_dir, service, cluster) =
+            fixture_with(ClusterConfig::over_one_client("b", "http://b", store));
         let mut keys = Vec::new();
         for name in ["first", "second", "third"] {
             keys.push(released(&cluster, name).await);
@@ -1139,8 +1140,11 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn idle_sweep_bounds_list_get_and_body_reads() {
         let store = Arc::new(SweepStore::default());
-        let (_dir, service, cluster) =
-            fixture_with(ClusterConfig::new("b", "http://b", store.clone()));
+        let (_dir, service, cluster) = fixture_with(ClusterConfig::over_one_client(
+            "b",
+            "http://b",
+            store.clone(),
+        ));
         released(&cluster, "timeout").await;
         let failed = || {
             crate::metrics::METRICS
@@ -1173,7 +1177,8 @@ pub(crate) mod tests {
             no_etag: true,
             ..SweepStore::default()
         });
-        let (_dir, service, cluster) = fixture_with(ClusterConfig::new("b", "http://b", store));
+        let (_dir, service, cluster) =
+            fixture_with(ClusterConfig::over_one_client("b", "http://b", store));
         let bad = cluster.state_root().key(Family::Owners, "t/bad");
         cluster
             .store

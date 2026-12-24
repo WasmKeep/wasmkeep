@@ -19,7 +19,7 @@ async fn node(id: &str) -> Arc<Cluster> {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new(id, format!("http://{id}"), store);
+    let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -406,7 +406,7 @@ async fn node_of_several(id: &str) -> Arc<Cluster> {
         .unwrap();
     let process = NodeProcess::new();
     process.serve_several();
-    let mut config = ClusterConfig::new(id, format!("http://{id}"), store);
+    let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.process = Some(process);
@@ -441,7 +441,7 @@ async fn a_forwarder_of_several_apps_without_the_secret_does_not_forward_unsigne
     let fresh = {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         Cluster::new(
-            &ClusterConfig::new("d", "http://d", store),
+            &ClusterConfig::over_one_client("d", "http://d", store),
             &StateRoot::new("", "t", "default"),
         )
         .unwrap()
@@ -526,7 +526,7 @@ async fn a_live_node_without_multi_app_makes_several_apps_not_ready() {
 #[tokio::test]
 async fn an_answer_is_trusted_only_while_its_destination_node_id_is() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("me", "http://me", store);
+    let mut config = ClusterConfig::over_one_client("me", "http://me", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://me.test:7443"));
@@ -572,7 +572,8 @@ async fn a_sender_a_sibling_runtime_listed_is_live() {
         .unwrap();
     let process = NodeProcess::new();
     let make = |id: &str, app: &str| {
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), Arc::clone(&store));
+        let mut config =
+            ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(&store));
         config.heartbeat = Duration::from_secs(3_600);
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
         config.process = Some(Arc::clone(&process));
@@ -642,7 +643,8 @@ async fn a_hop_replayed_to_another_apps_node_is_refused() {
         .unwrap();
     let process = NodeProcess::new();
     let make = |id: &str, app: &str| {
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), Arc::clone(&store));
+        let mut config =
+            ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(&store));
         config.heartbeat = Duration::from_secs(3_600);
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
         config.process = Some(Arc::clone(&process));

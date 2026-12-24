@@ -179,6 +179,10 @@ pub struct ClusterConfig {
     pub advertise: String,
     /// The shared bucket (S3, R2, MinIO, ...).
     pub store: Arc<dyn ObjectStore>,
+    /// The same bucket, by a client that repeats no request: for a DELETE of a key
+    /// that is written again. A repeat of one that took effect deletes what was written
+    /// there since.
+    pub store_once: Arc<dyn ObjectStore>,
     /// Key prefix in the bucket, so several clusters can share one.
     pub prefix: String,
     /// Lease timing.
@@ -419,16 +423,28 @@ impl ClusterTlsConfig {
 }
 
 impl ClusterConfig {
+    /// [`Self::new`] with `store` for [`Self::store_once`] too: only for a client that
+    /// repeats no request, such as one in memory.
+    pub fn over_one_client(
+        node_id: impl Into<String>,
+        advertise: impl Into<String>,
+        store: Arc<dyn ObjectStore>,
+    ) -> Self {
+        Self::new(node_id, advertise, Arc::clone(&store), store)
+    }
+
     /// Hand-off defaults (lease ttl 10 s, grace 5 s; heartbeat 3 s).
     pub fn new(
         node_id: impl Into<String>,
         advertise: impl Into<String>,
         store: Arc<dyn ObjectStore>,
+        store_once: Arc<dyn ObjectStore>,
     ) -> Self {
         Self {
             node_id: node_id.into(),
             advertise: advertise.into(),
             store,
+            store_once,
             prefix: String::new(),
             lease: LeaseConfig::default_safe(),
             heartbeat: DEFAULT_HEARTBEAT,
@@ -1240,7 +1256,10 @@ impl Cluster {
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
         let (known, questions) = hello::Known::new();
-        let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone());
+        let store_once =
+            crate::counted_store::counted_with(Arc::clone(&config.store_once), Arc::clone(&writes));
+        let bucket =
+            ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone()).with_once(store_once);
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
             return Err(crate::Error::LeaseTiming(format!(

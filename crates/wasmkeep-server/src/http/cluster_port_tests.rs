@@ -423,7 +423,7 @@ async fn assets_are_public_only_and_admission_precedes_lookup() {
 async fn a_hello_whose_body_never_comes_releases_its_connection() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::ActorConfig::new(dir.path());
-    config.cluster = Some(crate::ClusterConfig::new(
+    config.cluster = Some(crate::ClusterConfig::over_one_client(
         "b",
         "http://b",
         Arc::new(object_store::memory::InMemory::new()),

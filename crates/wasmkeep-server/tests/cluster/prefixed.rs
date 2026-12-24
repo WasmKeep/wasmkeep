@@ -31,7 +31,7 @@ pub(crate) fn cluster_config(
     advertise: impl Into<String>,
     store: Arc<dyn ObjectStore>,
 ) -> ClusterConfig {
-    let mut config = ClusterConfig::new(node, advertise, Arc::new(Prefixed(store)));
+    let mut config = ClusterConfig::over_one_client(node, advertise, Arc::new(Prefixed(store)));
     config.prefix = PREFIX.to_owned();
     config
 }

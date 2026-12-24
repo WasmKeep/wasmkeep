@@ -138,7 +138,7 @@ struct AssetsCollectArgs {
 
 fn assets_collect(args: AssetsCollectArgs) -> anyhow::Result<()> {
     let (store, prefix) = open_bucket(&args.bucket)?;
-    let deletes = wasmkeep_cli::open_collector_store(&args.bucket)?;
+    let deletes = wasmkeep_cli::open_bucket_once(&args.bucket)?;
     assets_collect_in(args, store, deletes, &prefix)
 }
 
@@ -1198,9 +1198,9 @@ pub(crate) fn open_bucket(
 /// [`open_bucket`], its client's attempts watched
 /// ([`wasmkeep_cli::open_bucket_watched`]).
 pub(crate) fn open_bucket_watched(url: &str) -> anyhow::Result<wasmkeep_cli::WatchedBucket> {
-    let (store, prefix, attempts) = wasmkeep_cli::open_bucket_watched(url)?;
-    refuse_locked(url, &store, &prefix)?;
-    Ok((store, prefix, attempts))
+    let bucket = wasmkeep_cli::open_bucket_watched(url)?;
+    refuse_locked(url, &bucket.store, &bucket.prefix)?;
+    Ok(bucket)
 }
 
 /// Runs `check` on a thread of its own (callers may hold a runtime of

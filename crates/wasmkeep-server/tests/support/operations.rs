@@ -683,7 +683,8 @@ async fn node(
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = settings.idle;
     config.batched.insert(BATCHED.to_owned());
-    let mut cluster = ClusterConfig::new(id, format!("http://{addr}"), Arc::new(watched));
+    let mut cluster =
+        ClusterConfig::over_one_client(id, format!("http://{addr}"), Arc::new(watched));
     cluster.lease = settings.lease;
     cluster.heartbeat = settings.heartbeat;
     cluster.placement = settings.placement;

@@ -513,7 +513,7 @@ fn only_a_full_strength_secret_is_accepted() {
 
 /// Node `id` on `store`, with 100 ms heartbeats.
 fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
-    let mut config = ClusterConfig::new(
+    let mut config = ClusterConfig::over_one_client(
         id,
         format!("http://{id}-{}", random_hex(4).unwrap()),
         Arc::clone(store),
@@ -535,7 +535,7 @@ fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
 /// refusing correctly, not what such a test checks. Here that takes about
 /// 3.7 s; the price is the start check's wait of ttl plus grace (4.2 s).
 fn stall_tolerant_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
-    let mut config = ClusterConfig::new(
+    let mut config = ClusterConfig::over_one_client(
         id,
         format!("http://{id}-{}", random_hex(4).unwrap()),
         Arc::clone(store),
@@ -705,7 +705,7 @@ async fn a_new_node_id_waits_ttl_plus_grace_too() {
 fn node(id: &str) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     Cluster::new(
-        &ClusterConfig::new(id, format!("http://{id}"), store),
+        &ClusterConfig::over_one_client(id, format!("http://{id}"), store),
         &StateRoot::new("", "t", "default"),
     )
     .unwrap()
@@ -714,7 +714,7 @@ fn node(id: &str) -> Arc<Cluster> {
 #[tokio::test]
 async fn the_sweep_cursor_resumes_under_a_prefix_that_needs_escaping() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.prefix = "team~1".into(); // `~` is escaped in stored keys
     let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
@@ -745,7 +745,7 @@ async fn the_sweep_cursor_resumes_under_a_prefix_that_needs_escaping() {
 #[tokio::test]
 async fn an_actors_entries_at_one_time_are_listed_and_deleted_exactly() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.prefix = "team~1".into();
     let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -1320,7 +1320,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
 #[tokio::test]
 async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(600);
     // Short, so the start check (ttl plus grace) fits the deadline below.
     config.lease = LeaseConfig::new(1_800, 200, 200, 100).unwrap();
@@ -1446,7 +1446,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
 #[tokio::test]
 async fn connection_pools_are_dropped_when_an_address_changes_hands() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     // No listing but the ones this test makes.
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
@@ -1485,7 +1485,7 @@ async fn connection_pools_are_dropped_when_an_address_changes_hands() {
 #[tokio::test]
 async fn after_a_heartbeat_outage_the_identity_counts_as_published_anew() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1507,7 +1507,7 @@ async fn after_a_heartbeat_outage_the_identity_counts_as_published_anew() {
 #[tokio::test]
 async fn only_every_live_peers_answer_since_the_publication_counts() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1575,7 +1575,7 @@ async fn beside_b(address: &str, tls: bool) -> (Arc<dyn ObjectStore>, Arc<Cluste
         async move { store.put(&key, body.into()).await.unwrap() }
     };
     put(SECRET_KEY, secret).await;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1676,7 +1676,7 @@ async fn a_peer_without_a_cluster_listener_gets_one_hello() {
 #[tokio::test]
 async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     // Refusing plain HTTP needs a cluster listener.
@@ -1761,7 +1761,7 @@ async fn refuse_mode_honours_node_signatures_on_the_cluster_port_only() {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1854,7 +1854,7 @@ async fn refuse_node(secret: &str) -> Arc<Cluster> {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1927,7 +1927,7 @@ async fn a_signature_made_before_this_node_started_is_refused() {
             )
             .await
             .unwrap();
-        let mut config = ClusterConfig::new("a", "http://a", store);
+        let mut config = ClusterConfig::over_one_client("a", "http://a", store);
         config.heartbeat = Duration::from_secs(3_600);
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
         let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -2013,7 +2013,7 @@ async fn only_a_nodes_signed_hello_asks_for_a_listing() {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -2130,7 +2130,7 @@ async fn a_hellos_body_is_refused_unread_or_read_briefly() {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -2214,7 +2214,7 @@ async fn a_hellos_body_is_refused_unread_or_read_briefly() {
 #[tokio::test]
 async fn each_refusal_reason_has_its_own_log_slot() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -2339,7 +2339,7 @@ fn a_forwarded_request_keeps_its_framing_but_not_its_connection_headers() {
 #[tokio::test]
 async fn a_bad_cluster_address_is_refused_at_start() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.cluster_tls = Some(ClusterTlsConfig::new("http://a.test:7443"));
     assert!(matches!(
         Cluster::new(&config, &StateRoot::new("", "t", "default")),
@@ -2709,7 +2709,7 @@ async fn a_forgotten_mark_never_removed_stops_the_start() {
 #[test]
 fn a_heartbeat_period_above_a_third_of_the_ttl_is_refused() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.heartbeat = Duration::from_millis(334);
     let err = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap_err();
@@ -3091,7 +3091,7 @@ async fn stop_during_the_first_lease_write(reply_ms: u64, after_landing: Duratio
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3147,7 +3147,7 @@ async fn a_stop_while_the_first_lease_write_gets_no_answer_makes_one_more_try() 
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3199,7 +3199,7 @@ async fn a_stop_after_a_failed_first_try_creates_and_releases_the_lease() {
         fail_first: std::sync::atomic::AtomicBool::new(true),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     // A long wait between tries, so the stop lands in it.
     config.heartbeat = Duration::from_millis(1_000);
     config.lease = LeaseConfig::new(10_000, 5_000, 2_000, 1_000).unwrap();
@@ -3246,7 +3246,7 @@ async fn a_stop_before_the_first_try_sends_nothing() {
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3282,7 +3282,7 @@ fn the_stop_limit_covers_two_first_tries_and_the_release() {
             .build()
             .unwrap();
         let _entered = rt.enter();
-        let mut config = ClusterConfig::new(
+        let mut config = ClusterConfig::over_one_client(
             "a",
             "http://a",
             Arc::new(object_store::memory::InMemory::new()),
@@ -3319,7 +3319,7 @@ async fn a_stop_waits_for_two_slow_first_tries_and_a_slow_release() {
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     // The default lease (an 8 s window, so a release retry's second does
     // not hide the first tries' time), with a short period so the start
     // check is quick.
@@ -3366,7 +3366,7 @@ async fn a_stop_waits_for_two_slow_first_tries_and_a_slow_release() {
 #[tokio::test]
 async fn a_stop_during_the_start_check_writes_no_lease() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3406,7 +3406,7 @@ async fn one_hung_lease_write_does_not_make_the_node_not_ready() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_millis(333);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3449,7 +3449,7 @@ async fn a_clean_stop_during_a_hung_lease_write_still_releases() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3495,7 +3495,7 @@ async fn a_clean_stop_retries_a_failed_released_write() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3542,7 +3542,7 @@ async fn a_released_write_that_landed_unanswered_is_not_retried_wrongly() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3647,7 +3647,7 @@ async fn nodes_that_renew_are_never_fenced() {
 #[tokio::test]
 async fn a_fenced_node_s_pins_are_not_trusted() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -3683,7 +3683,7 @@ async fn a_fenced_node_s_pins_are_not_trusted() {
 #[tokio::test]
 async fn no_fence_is_started_without_room_left_in_the_lease() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3744,7 +3744,7 @@ async fn a_hung_fence_does_not_hold_up_the_listing() {
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     // As in the room test: a 3 h ttl, so the node never passes its start
     // check (nothing runs in the background) and its validity is set here.
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3788,7 +3788,7 @@ async fn a_hung_fence_does_not_hold_up_the_listing() {
 #[tokio::test]
 async fn a_lapse_after_a_node_was_found_due_cancels_its_fence() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -4171,7 +4171,7 @@ async fn many_parked_releases_land_quickly() {
 #[test]
 fn a_foreground_release_waits_at_most_a_second() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let config = ClusterConfig::new("a", "http://a", store);
+    let config = ClusterConfig::over_one_client("a", "http://a", store);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -4692,7 +4692,7 @@ async fn an_acquisition_whose_epoch_moved_writes_nothing() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -4725,7 +4725,7 @@ fn the_default_failover_wait_follows_the_lease_timing() {
         failover_wait_default(&LeaseConfig::default_safe(), DEFAULT_HEARTBEAT),
         Duration::from_millis(24_999)
     );
-    let config = ClusterConfig::new(
+    let config = ClusterConfig::over_one_client(
         "a",
         "http://a",
         Arc::new(object_store::memory::InMemory::new()),
@@ -4798,7 +4798,7 @@ const STALE: Duration = Duration::from_millis(64_400);
 /// the test alone says what it knows. Its lease is set valid by hand.
 fn waiting_node(max: usize, wait: Duration) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("b", "http://b", store);
+    let mut config = ClusterConfig::over_one_client("b", "http://b", store);
     config.heartbeat = Duration::from_secs(20);
     config.lease = LeaseConfig::new(60_000, 5_000, 2_000, 1_000).unwrap();
     config.failover_wait = Some(wait);
@@ -7888,7 +7888,7 @@ impl ObjectStore for SlowNodeReads {
 /// heartbeat reads time out after 1 s.
 fn quiet_tls_node(store: &Arc<SlowNodeReads>, skew_ms: u64) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, skew_ms).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -8161,7 +8161,7 @@ async fn a_runtime_restarted_in_place_is_not_its_own_predecessors_twin() {
     let process = super::process::NodeProcess::new();
     let runtime = || {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new("a", "http://a", shared);
+        let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
         config.heartbeat = Duration::from_millis(100);
         // A 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -8224,7 +8224,7 @@ async fn a_runtime_that_joins_late_does_not_trust_a_dead_fast_clock_peer_again()
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // Horizon 400 ms; a 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -8405,7 +8405,7 @@ async fn a_siblings_read_of_this_nodes_predecessor_is_not_a_twin() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         config.app = format!("t/{app}");
@@ -8528,7 +8528,7 @@ async fn only_the_replaced_writers_past_is_not_a_twin() {
 async fn a_stopped_runtime_does_not_judge_its_successor_a_twin() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let runtime = || {
-        let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+        let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
@@ -8574,7 +8574,7 @@ async fn a_stopped_runtime_does_not_judge_its_successor_a_twin() {
 /// no object): it writes and reads nothing in the background.
 fn quiet_node(store: &Arc<SlowNodeReads>) -> Arc<Cluster> {
     let shared: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", shared);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
     Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
@@ -8812,7 +8812,7 @@ async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
     let body = node_lease_body("a", "released", "beef", now_ms() - 3_600_000);
     let key = StorePath::from("nodes/a");
     store.put(&key, body.into_bytes().into()).await.unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(60);
     config.lease = LeaseConfig::new(180_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -8834,7 +8834,7 @@ async fn started_after(
     early: Option<Arc<super::identity::FirstRead>>,
     since: tokio::time::Instant,
 ) -> Duration {
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(store));
     config.heartbeat = Duration::from_millis(600);
     config.lease = LeaseConfig::new(2_000, 500, 200, 100).unwrap();
     config.first_read = early;
@@ -8962,7 +8962,7 @@ async fn a_hidden_attempt_without_an_answer_costs_the_word() {
     use std::sync::atomic::Ordering::Acquire;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let attempts = crate::settle::Settle::new();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.attempts = Some(Arc::clone(&attempts));
@@ -8986,7 +8986,7 @@ async fn a_hidden_attempt_without_an_answer_costs_the_word() {
 #[tokio::test]
 async fn without_a_record_of_the_attempts_no_stop_is_complete() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let config = ClusterConfig::new("a", "http://a", store);
+    let config = ClusterConfig::over_one_client("a", "http://a", store);
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     a.stop_writing(true, tokio::time::Instant::now()).await;
     let says = a
@@ -9006,7 +9006,7 @@ async fn a_runtime_joining_a_process_does_not_wait_for_a_slow_listing() {
     let process = super::process::NodeProcess::new();
     let shared = || Arc::clone(&store) as Arc<dyn ObjectStore>;
     // Shop, which never gets past its start check, read b already.
-    let mut config = ClusterConfig::new("shop-1", "http://shop-1", shared());
+    let mut config = ClusterConfig::over_one_client("shop-1", "http://shop-1", shared());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
     config.process = Some(Arc::clone(&process));
@@ -9019,7 +9019,7 @@ async fn a_runtime_joining_a_process_does_not_wait_for_a_slow_listing() {
         .list_nodes_delay_ms
         .store(3_000, std::sync::atomic::Ordering::SeqCst);
     // Blog joins with a short lease: its start check ends in about 1.2 s.
-    let mut config = ClusterConfig::new("blog-1", "http://blog-1", shared());
+    let mut config = ClusterConfig::over_one_client("blog-1", "http://blog-1", shared());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.process = Some(Arc::clone(&process));
@@ -9057,7 +9057,7 @@ async fn a_fence_another_app_read_reaches_this_apps_failover_wait() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // A 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -9107,7 +9107,7 @@ async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         config.process = Some(Arc::clone(&process));
@@ -9193,7 +9193,7 @@ async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
 async fn a_trust_ending_between_two_rounds_is_read_early_in_time() {
     let store = Arc::new(SlowNodeReads::default());
     let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", shared);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
     config.heartbeat = Duration::from_secs(1);
     // A 5 s lease: c, unchanged for 2.9 s, is not fenced meanwhile.
     config.lease = LeaseConfig::new(5_000, 200, 200, 100).unwrap();
@@ -9263,7 +9263,7 @@ async fn a_trust_ending_between_two_rounds_is_read_early_in_time() {
 /// past its first round.
 async fn joined_runtime(store: &Arc<SlowNodeReads>, every: Duration, ttl_ms: u64) -> Arc<Cluster> {
     let shared: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", shared);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
     config.heartbeat = every;
     config.lease = LeaseConfig::new(ttl_ms, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -9426,7 +9426,7 @@ async fn a_read_of_one_runtime_reaches_the_others_and_an_older_one_none() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // A 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -9541,7 +9541,7 @@ async fn an_app_joining_while_a_peers_reads_fail_keeps_no_request_for_it() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // Horizon 400 ms; a 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -9577,7 +9577,7 @@ async fn another_apps_older_read_misleads_no_kept_request() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
         config.process = Some(Arc::clone(&process));
@@ -10045,7 +10045,7 @@ async fn a_move_request_that_cannot_be_read_waits_and_is_said_once() {
 #[tokio::test]
 async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut old_config = ClusterConfig::new("old", "http://old", Arc::clone(&store));
+    let mut old_config = ClusterConfig::over_one_client("old", "http://old", Arc::clone(&store));
     old_config.version = Some("0.10.1".into());
     old_config.heartbeat = Duration::from_millis(100);
     old_config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
@@ -10056,7 +10056,7 @@ async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
         !older.sweeps_idle(),
         "a node advertising 0.10 must not elect itself"
     );
-    let mut config = ClusterConfig::new("b", "http://b", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("b", "http://b", Arc::clone(&store));
     config.version = Some("0.11.0".into());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
@@ -10091,7 +10091,7 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     use crate::actor::idle_sweep::tests::{SweepStore, fixture_with, released};
     let store: Arc<dyn ObjectStore> = Arc::new(SweepStore::aged());
     let config = |id: &str| {
-        let mut c = ClusterConfig::new(id, format!("http://{id}"), Arc::clone(&store));
+        let mut c = ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(&store));
         c.version = Some("0.11.0".into());
         c.heartbeat = Duration::from_millis(100);
         c

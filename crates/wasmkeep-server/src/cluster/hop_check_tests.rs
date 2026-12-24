@@ -32,7 +32,7 @@ async fn receiver(refuse: bool, secret: bool) -> Arc<Cluster> {
             .await
             .unwrap();
     }
-    let mut config = ClusterConfig::new("b", "http://b", store);
+    let mut config = ClusterConfig::over_one_client("b", "http://b", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     if refuse {
@@ -568,7 +568,7 @@ async fn a_hop_is_followed_only_from_a_node_that_traces() {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();

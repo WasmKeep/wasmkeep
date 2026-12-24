@@ -2281,7 +2281,8 @@ async fn an_acquired_restore_logs_one_line_at_its_start_and_one_at_its_end() {
     const START: &str = "restoring the acquired actor before it serves";
     const END: &str = "restored the acquired actor";
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let mut config = crate::cluster::ClusterConfig::new("a", "http://a-logs", Arc::clone(&store));
+    let mut config =
+        crate::cluster::ClusterConfig::over_one_client("a", "http://a-logs", Arc::clone(&store));
     config.heartbeat = std::time::Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let root = wasmkeep_cluster::state_root::StateRoot::new("", "t", "default");

@@ -55,7 +55,11 @@ async fn a_second_move_of_a_parked_actor_leaves_the_first_ones_entry() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let mut config = crate::ActorConfig::new(dir.path());
-    config.cluster = Some(crate::ClusterConfig::new("a", "http://a-move", store));
+    config.cluster = Some(crate::ClusterConfig::over_one_client(
+        "a",
+        "http://a-move",
+        store,
+    ));
     let service = ActorService::new(crate::test_runtime(), config, vec![]).unwrap();
     let inner = &service.inner;
     let cluster = inner.cluster.clone().unwrap();

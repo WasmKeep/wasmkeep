@@ -933,6 +933,7 @@ async fn start_node_pooled(
     if !prefix.is_empty() {
         // A test of its own prefix, which names its keys whole.
         cluster.store = Arc::clone(store);
+        cluster.store_once = Arc::clone(store);
         cluster.prefix = prefix.to_owned();
     }
     // Short timings so takeover is quick; same machine, so no real skew.

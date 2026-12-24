@@ -450,10 +450,10 @@ mod concurrent {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s3_assets() {
-    super::s3::run(
+    Box::pin(super::s3::run(
         "assets",
         assets_http_switch_missing_index_repair_and_rollback_on,
-    )
+    ))
     .await;
 }
 

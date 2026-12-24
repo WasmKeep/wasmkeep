@@ -66,7 +66,7 @@ async fn node(id: &'static str, store: Arc<dyn ObjectStore>, wasm: Vec<u8>) -> N
             for class in ["kv", "directory"] {
                 config.access.set(class, wasmkeep_server::Access::Internal);
             }
-            let mut cluster = ClusterConfig::new(id, format!("http://{addr}"), store);
+            let mut cluster = ClusterConfig::over_one_client(id, format!("http://{addr}"), store);
             cluster.lease = LeaseConfig::new(2000, 400, 200, 100).unwrap();
             cluster.heartbeat = Duration::from_millis(200);
             // c is the observer; it must not take an alarm while b is the designated survivor.

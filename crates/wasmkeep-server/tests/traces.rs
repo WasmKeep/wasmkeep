@@ -52,7 +52,7 @@ impl Node {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut config = ActorConfig::new(directory.path());
-        let mut cluster = ClusterConfig::new(
+        let mut cluster = ClusterConfig::over_one_client(
             "traces",
             format!("http://{addr}"),
             Arc::new(InMemory::new()),

@@ -18,7 +18,7 @@ fn store() -> Arc<dyn ObjectStore> {
 
 /// A node of app `t/default`, standing for `version`.
 fn node_at(id: &str, version: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
-    let mut config = ClusterConfig::new(
+    let mut config = ClusterConfig::over_one_client(
         id,
         format!("http://{id}-{}", random_hex(4).unwrap()),
         Arc::clone(store),

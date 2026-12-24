@@ -258,7 +258,7 @@ async fn node(id: &str, data: &Path, shared: &Arc<dyn ObjectStore>) -> Node {
     config.mailbox.idle_timeout = Duration::from_secs(30);
     let gate = Gate::new(shared, id);
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut cluster = ClusterConfig::new(id, "http://127.0.0.1:9", store);
+    let mut cluster = ClusterConfig::over_one_client(id, "http://127.0.0.1:9", store);
     // Max skew 100 ms: with the 100 ms period, the horizon is 400 ms.
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     cluster.heartbeat = PERIOD;

@@ -55,8 +55,14 @@ pub trait Store: Bucket {
     async fn copy(&self, from: &str, to: &str) -> Result<(), BucketError>;
     /// Writes `key`, whatever is there.
     async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError>;
-    /// Deletes `key` (absent is fine).
+    /// Deletes `key` (absent is fine). The bucket's client may send it again after
+    /// an answer that never came or a 5xx, though the first took effect: only for a
+    /// key that nobody writes again.
     async fn delete(&self, key: &str) -> Result<(), BucketError>;
+    /// Deletes `key`, a key that is written again once it is gone: one request, which
+    /// no client repeats. A repeat of one that took effect would delete what the next
+    /// writer put there. An error says nothing of whether it took effect.
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError>;
 }
 
 /// A page cut from a whole listing in key order, for a store that lists
