@@ -2159,6 +2159,13 @@ impl Cluster {
             .await
     }
 
+    /// Whether this node last found that `address` waits for its witness.
+    pub(crate) fn waits_for_witness(&self, address: &ActorAddress) -> bool {
+        self.pending
+            .cooldown(&self.owner_key(address))
+            .is_some_and(|(_, why)| why == Cooldown::Witness)
+    }
+
     /// Whether this node holds `address` now, with its lease valid: a
     /// resident actor that acquired it. One that hibernated released it.
     pub(crate) fn holds_here(&self, address: &ActorAddress) -> bool {

@@ -525,7 +525,7 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     if !over_tls() {
         return;
     }
-    let t = trio().await;
+    let mut t = trio().await;
     let (witness, other) = owned_by_a(&t).await;
     backlog_on_a(&t, 3).await;
     t.kill(witness);
@@ -561,6 +561,15 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     // Still waiting, by the metric that names the reason.
     let r = poll_get(t.node(other).addr, PATH).await;
     assert_eq!(r.status, 503, "{}", r.body);
+    assert!(
+        r.body
+            .contains("waits for a node that may have its last writes"),
+        "{}",
+        r.body
+    );
+    for private in [witness, "accept-loss", "witness"] {
+        assert!(!r.body.contains(private), "{private}: {}", r.body);
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let metrics = listener.local_addr().unwrap();
     tokio::spawn(wasmkeep_server::serve_metrics(
@@ -616,6 +625,67 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
         "1",
         "the writes held by both lost nodes are gone"
     );
+
+    // The node that ran the actor comes back with its disk: its own file still
+    // has the writes given up, and once the actor is back there, that file is
+    // set aside whole beside the new one, and the log says so.
+    let a = t.nodes.remove(0);
+    stop_listening(a).await;
+    let data = t._dirs[0].path().to_owned();
+    after_stopped(&data).await;
+    let folder = data.join(test_dir("t"));
+    let count = |file: &Path| {
+        let sql = "SELECT value FROM config WHERE key = 'durable'";
+        format!(
+            "{:?}",
+            wasmkeep_storage::readonly::query(file, sql).unwrap()
+        )
+    };
+    let own = folder.join("x.db");
+    // As the page tells an operator to: a copy, taken before the node starts.
+    let copies = tempfile::tempdir().unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let from = folder.join(format!("x.db{suffix}"));
+        if from.exists() {
+            std::fs::copy(&from, copies.path().join(format!("x.db{suffix}"))).unwrap();
+        }
+    }
+    let copied = count(&copies.path().join("x.db"));
+    assert!(copied.contains('3'), "the writes given up: {copied}");
+    assert!(own.exists());
+    t.flaky[0].down.store(false, Ordering::SeqCst);
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    let store: Arc<dyn ObjectStore> = t.flaky[0].clone();
+    let a = node_configured(
+        "a",
+        &data,
+        &store,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| {
+            no_placement(config);
+            config.peer_held.insert("t".into());
+        },
+    )
+    .await;
+    settle().await;
+    request_move(&t.shared, "x", "a").await;
+    let started = std::time::Instant::now();
+    loop {
+        let r = poll_get(a.addr, PATH).await;
+        if r.status == 200 && r.node.as_deref() == Some("a") {
+            assert_eq!(r.body.trim(), "1", "the bucket's, not the old file's");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "never moved");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let aside = folder.join("x.db.replaced");
+    assert_eq!(count(&aside), copied, "set aside whole");
+    assert!(!logged(&["set aside the local database it replaced", "x.db"]).is_empty());
 }
 
 /// Three nodes of the deployed app `default/shop`, as `serve --app` runs

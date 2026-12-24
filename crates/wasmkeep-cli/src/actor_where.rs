@@ -13,6 +13,8 @@ use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 
+use wasmkeep_cli::waiting::{self, Heard, Waiting};
+
 use crate::status::{age, table};
 
 #[derive(Debug, Args)]
@@ -49,11 +51,15 @@ pub(crate) struct Row {
     /// When the record was written (the bucket's clock, ms): the owner's
     /// acquisition, as records are written on acquire and release only.
     since_ms: Option<u64>,
+    /// The witness it waits for, or will at its next event.
+    waits: Option<Waiting>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Report {
     rows: Vec<Row>,
+    /// The bucket, as given.
+    bucket: String,
     /// What a read-only command warns about and goes on (ADR 0043,
     /// section 5): an app named whose live nodes are outside this
     /// `wasmkeep`'s range, or whose floor is above it. Printed on standard
@@ -81,6 +87,9 @@ impl Report {
             .collect();
         let mut out = String::new();
         table(&mut out, ["ACTOR", "OWNER", "LIVE", "SINCE"], &rows);
+        for waits in self.rows.iter().filter_map(|r| r.waits.as_ref()) {
+            out.push_str(&format!("\n{}\n", waits.text(now_ms, &self.bucket)));
+        }
         out
     }
 
@@ -96,6 +105,7 @@ impl Report {
                         "owner": r.owner,
                         "live": r.live,
                         "since_ms": r.since_ms,
+                        "waits_for": r.waits.as_ref().map(Waiting::to_json),
                     })
                 })
                 .collect(),
@@ -190,6 +200,7 @@ pub(crate) fn report_on(
         // Absent and released are "not placed"; a record that cannot be
         // decoded (written by a newer version, or damaged) is an error,
         // never reported as not placed.
+        let mut waits = None;
         let (holder, since_ms) = match read {
             None => (None, None),
             // A removal under way (ADR 0054): the actor is ending, held by
@@ -204,6 +215,14 @@ pub(crate) fn report_on(
                          decoded (written by a newer wasmkeep, or damaged)"
                     )
                 })?;
+                waits = rt
+                    .block_on(waiting_for(&keys, &record, now))
+                    .map(|(awaited, witness)| Waiting {
+                        app: format!("{tenant}/{app}"),
+                        actor: format!("{class}/{name}"),
+                        awaited,
+                        witness,
+                    });
                 match record.holder {
                     Some((node, _)) => (Some(node), Some(modified)),
                     None => (None, None),
@@ -221,7 +240,35 @@ pub(crate) fn report_on(
             owner: holder,
             live,
             since_ms,
+            waits,
         });
     }
-    Ok(Report { rows, warnings })
+    Ok(Report {
+        rows,
+        bucket: args.bucket.clone(),
+        warnings,
+    })
+}
+
+/// Whom the actor of `record` waits for, and what is known of that node. A
+/// lease that is not given is not known: nothing is said to be live or gone.
+pub(crate) async fn waiting_for(
+    keys: &ObjectStoreBucket,
+    record: &OwnerRecord,
+    now_ms: u64,
+) -> Option<(wasmkeep_cluster::takeover::Awaited, Heard)> {
+    use wasmkeep_cluster::lease::Bucket as _;
+    wasmkeep_cluster::takeover::pointer(record)?;
+    let lease = async |node: &str| keys.get(&format!("nodes/{node}")).await;
+    let holder = match &record.holder {
+        Some((node, _)) => lease(node).await.ok()?.map(|(body, _)| body),
+        None => None,
+    };
+    let live = waiting::holder_live(record, holder.as_deref(), now_ms);
+    let awaited = wasmkeep_cluster::takeover::awaited(record, live)?;
+    let witness = match lease(awaited.node.as_str()).await {
+        Ok(body) => Heard::of(body.as_ref().map(|(b, _)| b.as_slice()), &awaited, now_ms),
+        Err(_) => Heard::Unknown,
+    };
+    Some((awaited, witness))
 }

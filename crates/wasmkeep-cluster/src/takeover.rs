@@ -592,6 +592,32 @@ pub fn pointer(record: &OwnerRecord) -> Option<(NodeName, RecordStore, u64)> {
         .map(|w| (w.node, w.store, record.generation))
 }
 
+/// A store that an actor's takeover asks before it restores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Awaited {
+    /// The witness's node.
+    pub node: NodeName,
+    /// Its store.
+    pub store: RecordStore,
+    /// The generation whose writes it may have.
+    pub generation: u64,
+}
+
+/// Whom the actor of `record` waits for, or will at its next event: its record
+/// points at a store that may have writes the bucket lacks, and nobody live
+/// holds it (`holder_live`, of the process the record names). An actor that is
+/// held asks its witness for nothing.
+pub fn awaited(record: &OwnerRecord, holder_live: bool) -> Option<Awaited> {
+    if record.holder.is_some() && holder_live {
+        return None;
+    }
+    pointer(record).map(|(node, store, generation)| Awaited {
+        node,
+        store,
+        generation,
+    })
+}
+
 /// Whether `record`, the actor's ownership record as read now, shows that
 /// no takeover will ask a store for the actor's tenure at `generation`
 /// again (ADR 0046, amendment of 2026-12-23), so that what a store still

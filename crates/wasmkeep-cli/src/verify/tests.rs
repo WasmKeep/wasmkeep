@@ -668,6 +668,7 @@ async fn problems_are_kept_once_and_up_to_the_cap() {
         sample: None,
         budget: Arc::new(tokio::sync::Semaphore::new(1)),
         found: Mutex::default(),
+        leases: tokio::sync::Mutex::default(),
     };
     run.add((0..MAX_PROBLEMS + 500).map(|i| problem(format!("k{i}"), "history", "gone")));
     run.add([problem("k1", "history", "gone")]);
@@ -1234,4 +1235,50 @@ async fn retired_heartbeats_are_reported_as_unreadable() {
         "{}",
         report.to_text()
     );
+}
+
+/// An actor whose node and witness are gone: the bucket's own objects are whole
+/// and the exit code stays, but neither the actor nor the bucket is called
+/// whole without a word of the actors that wait.
+#[tokio::test]
+async fn an_actor_that_waits_for_its_witness_is_not_called_whole() {
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let root = root();
+    let owner = root.bucket_key(Family::Owners, "c/a");
+    let store = whole_bucket().await;
+    put(
+        &store,
+        &app_format::key_of(&root),
+        app_format::ENABLED_BODY.to_vec(),
+    )
+    .await;
+    let tail = |generation| {
+        released(Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("n1").unwrap(),
+                store: StoreId([7; 16]),
+                generation,
+            }),
+            ..RecordedHead::UNKNOWN
+        }))
+    };
+    put(&store, &owner, tail(1)).await;
+    let all = check(&store, true).await;
+    let options = Options {
+        app: Some(("acme".into(), "shop".into())),
+        actor: Some(("c".into(), "a".into())),
+        ..Options::default()
+    };
+    let one = verify(Arc::clone(&store), PREFIX, &options).await;
+    for report in [&all, &one] {
+        let text = report.to_text();
+        assert_eq!((report.exit_code(), report.waiting_total), (0, 1), "{text}");
+        assert!(text.contains("c/a waits for its witness n1"), "{text}");
+        assert!(text.contains("actor accept-loss --app acme/shop c/a"));
+        assert!(!text.contains("The bucket is whole"), "{text}");
+        assert!(!text.contains("The actor is whole"), "{text}");
+        assert_eq!(report.to_json()["waiting"][0]["witness"], "n1");
+    }
+    assert_eq!(all.to_json()["whole"], true);
+    assert_eq!(one.to_json()["whole"], false);
 }

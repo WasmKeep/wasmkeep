@@ -1592,7 +1592,7 @@ impl Replica {
                 tracing::info!(prefix = %crate::logging::text(&self.prefix), "removed an earlier copy of the bucket's history from local disk")
             }
             MadeWay::SetAside => {
-                tracing::info!(prefix = %crate::logging::text(&self.prefix), "set aside the local database it replaced, as it may hold data the bucket does not")
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), file = %self.db_path.display(), "set aside the local database it replaced, as it may hold data the bucket does not: beside it, its name ending in .replaced")
             }
         }
         tracing::info!(prefix = %crate::logging::text(&self.prefix), head = ?plan.head(), segments = plan.segments.len(), "restored from the bucket");

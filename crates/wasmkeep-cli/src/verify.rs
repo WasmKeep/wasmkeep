@@ -44,7 +44,7 @@ use object_store::{ObjectMeta, ObjectStore};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use wasmkeep_cluster::local_heads::{Proof, Requirement, linked_back, prove};
-use wasmkeep_cluster::node_lease::{NodeLeaseObject, OwnerObject};
+use wasmkeep_cluster::node_lease::{NodeLeaseObject, OwnerObject, OwnerRecord};
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::replication::{
     EMPTY, Listing, PlanError, SegmentId, plan_restore, segment_key, snapshot_key,
@@ -57,6 +57,7 @@ use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{StateKeys, Use};
 
 use crate::actor_groups::group_listing;
+use crate::waiting::{self, Heard, Waiting};
 
 type Store = Arc<dyn ObjectStore>;
 type Objects = BTreeMap<String, ObjectMeta>;
@@ -70,6 +71,8 @@ const MAX_PROBLEMS: usize = 1_000;
 /// Actors remembered as having history (16 bytes each); past it, what
 /// would have been looked up is read from the bucket instead.
 const MAX_SEEN: usize = 4_000_000;
+/// Actors that wait for a witness, printed one line each; the rest are counted.
+const WAITING_PRINTED: usize = 20;
 /// The longest a history object is read (as an export's replay bound).
 const MAX_OBJECT: u64 = (2 << 30) + (2 << 30) / 16 + (1 << 20);
 /// The longest a component or a configuration is read.
@@ -285,6 +288,12 @@ pub struct Report {
     /// the verdict nor the exit code. Today: a `cluster forget` that did
     /// not finish.
     pub notes: Vec<String>,
+    /// The actors that wait for a witness, or will at their next event: the
+    /// bucket may lack writes they acknowledged. At most 1,000. They change
+    /// neither the verdict on what the bucket holds nor the exit code.
+    pub waiting: Vec<Waiting>,
+    /// How many there are in all.
+    pub waiting_total: u64,
     /// The problems, at most 1,000.
     pub problems: Vec<Problem>,
     /// How many there are in all.
@@ -395,7 +404,8 @@ impl Report {
         let (problems, unread) = (listed(&self.problems), listed(&self.unread));
         json!({
             "bucket": self.bucket,
-            "whole": self.whole(),
+            // Of one actor: not if writes it acknowledged may be elsewhere.
+            "whole": self.whole() && (self.actor.is_none() || self.waiting_total == 0),
             "complete": self.complete(),
             "exit_code": self.exit_code(),
             "deep": self.deep,
@@ -404,6 +414,8 @@ impl Report {
             "apps": apps,
             "nodes": {"leases": self.nodes},
             "notes": self.notes,
+            "waiting": self.waiting.iter().map(Waiting::to_json).collect::<Vec<_>>(),
+            "waiting_total": self.waiting_total,
             "problems": problems,
             "problems_total": self.problems_total,
             "unread": unread,
@@ -595,6 +607,21 @@ impl Report {
                 self.unread_total - self.unread.len() as u64
             );
         }
+        for w in self.waiting.iter().take(WAITING_PRINTED) {
+            let _ = writeln!(
+                out,
+                "waiting: {}: {}",
+                w.app,
+                w.text(unix_ms(), &self.bucket)
+            );
+        }
+        if self.waiting_total > WAITING_PRINTED as u64 {
+            let _ = writeln!(
+                out,
+                "... and {} more actors that wait for a witness (--json names up to {MAX_PROBLEMS})",
+                self.waiting_total - WAITING_PRINTED as u64
+            );
+        }
         for a in &self.apps {
             if let Some(why) = &a.stopped {
                 let _ = writeln!(out, "stopped: app {}: {why}", a.name);
@@ -627,7 +654,27 @@ impl Report {
             } else {
                 "The bucket"
             };
-            let _ = writeln!(out, "{what} is whole{scope}.");
+            if self.waiting_total == 0 {
+                let _ = writeln!(out, "{what} is whole{scope}.");
+            } else if self.actor.is_some() {
+                let _ = writeln!(
+                    out,
+                    "What the bucket holds of the actor is whole, but the actor is not: it waits \
+                     for its witness, which may have writes the bucket lacks."
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "What the bucket holds is whole{scope}, but {} actor{} for a witness, which \
+                     may have writes the bucket lacks.",
+                    self.waiting_total,
+                    if self.waiting_total == 1 {
+                        " waits"
+                    } else {
+                        "s wait"
+                    }
+                );
+            }
         } else if self.problems_total > 0 {
             let _ = writeln!(
                 out,
@@ -649,6 +696,12 @@ impl Report {
         }
         out
     }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn size(bytes: u64) -> String {
@@ -731,6 +784,7 @@ pub async fn verify(store: Store, prefix: &str, options: &Options) -> Report {
         secrets: options.secrets.clone(),
         budget: Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET as usize)),
         found: Mutex::default(),
+        leases: tokio::sync::Mutex::default(),
     };
     let mut report = Report {
         deep: options.deep,
@@ -750,6 +804,8 @@ pub async fn verify(store: Store, prefix: &str, options: &Options) -> Report {
     report.unread = found.unread;
     report.unread_total = found.unread_total;
     report.notes.extend(found.notes);
+    report.waiting_total = found.waiting.len() as u64 + found.waiting_more;
+    report.waiting = found.waiting.into_values().collect();
     report.notes.sort();
     report.objects_read = counts.objects();
     report.bytes_read = counts.bytes();
@@ -769,6 +825,10 @@ struct Found {
     /// Notes found while reading actors: removals that did not finish
     /// (ADR 0054).
     notes: Vec<String>,
+    /// By app and actor: one checked again counts once.
+    waiting: BTreeMap<(String, String), Waiting>,
+    /// Those past [`MAX_PROBLEMS`].
+    waiting_more: u64,
 }
 
 /// Where the findings stood: [`Run::mark`].
@@ -785,6 +845,9 @@ struct Run {
     /// MiB of history bodies in memory.
     budget: Arc<tokio::sync::Semaphore>,
     found: Mutex<Found>,
+    /// The objects at `nodes/<id>` read for records that name them: an error if
+    /// the bucket did not give one.
+    leases: tokio::sync::Mutex<BTreeMap<String, Result<Option<bytes::Bytes>, ()>>>,
 }
 
 /// What a read gave.
@@ -1997,6 +2060,67 @@ impl Run {
         actor
     }
 
+    /// The object at `nodes/<id>`, read once.
+    async fn lease(&self, id: &str) -> Result<Option<bytes::Bytes>, ()> {
+        let mut leases = self.leases.lock().await;
+        if let Some(read) = leases.get(id) {
+            return read.clone();
+        }
+        let key = format!("{}nodes/{id}", self.prefix);
+        let read = match self.read(&key, MAX_RECORD).await {
+            Read::Body(body) => Ok(Some(body)),
+            Read::Absent => Ok(None),
+            Read::Failed(..) => Err(()),
+        };
+        leases.insert(id.to_owned(), read.clone());
+        read
+    }
+
+    /// Notes the witness that the actor of `record` waits for, if it does. A
+    /// lease the bucket does not give is not a finding: it is said not to be
+    /// known, and a holder's, that nothing is.
+    async fn waits(&self, view: &AppView, class: &str, encoded: &str, record: &OwnerRecord) {
+        let name = wasmkeep_storage::decode_segment(encoded).unwrap_or_else(|| encoded.to_owned());
+        let key = (
+            format!("{}/{}", view.root.tenant(), view.root.app()),
+            format!("{class}/{name}"),
+        );
+        let found = || self.found.lock().unwrap_or_else(|p| p.into_inner());
+        // Of an earlier attempt.
+        found().waiting.remove(&key);
+        if !record.carries() {
+            return;
+        }
+        let holder = match &record.holder {
+            None => None,
+            Some((node, _)) => match self.lease(node).await {
+                Ok(body) => body,
+                Err(()) => return,
+            },
+        };
+        let live = waiting::holder_live(record, holder.as_deref(), unix_ms());
+        let Some(awaited) = wasmkeep_cluster::takeover::awaited(record, live) else {
+            return;
+        };
+        let witness = match self.lease(awaited.node.as_str()).await {
+            Ok(body) => Heard::of(body.as_deref(), &awaited, unix_ms()),
+            Err(()) => Heard::Unknown,
+        };
+        let mut found = found();
+        if found.waiting.len() >= MAX_PROBLEMS {
+            found.waiting_more += 1;
+            return;
+        }
+        let (app, actor) = key.clone();
+        let waiting = Waiting {
+            app,
+            actor,
+            awaited,
+            witness,
+        };
+        found.waiting.insert(key, waiting);
+    }
+
     /// The part of an actor's check that reads: its record, with `--deep`
     /// its bodies, and its recorded head.
     #[allow(clippy::too_many_arguments)]
@@ -2020,7 +2144,10 @@ impl Run {
             Read::Body(body) => {
                 actor.record_read = true;
                 match OwnerObject::decode(&body) {
-                    Some(OwnerObject::Record(record)) => Some(record),
+                    Some(OwnerObject::Record(record)) => {
+                        self.waits(view, class, encoded, &record).await;
+                        Some(record)
+                    }
                     // A removal under way (ADR 0054): not a record, and not
                     // a problem. One older than a removal takes did not
                     // finish: a note, as for `cluster forget`'s mark.

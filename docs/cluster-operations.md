@@ -261,6 +261,15 @@ a pause, and then listed apart, as `not read:` lines and `unread` in
 holds (32 MiB of key names and ETags), which is not checked, and an app
 under restore.
 
+A `waiting:` line (`waiting` in `--json`) names an actor that
+[waits for its witness](#an-actor-that-waits-for-its-witness), or will at its next
+event: writes it acknowledged may be on that node and not in the bucket. The last
+line then says that what the bucket holds is whole, and how many actors wait; an
+actor asked for with `--actor` is not called whole. The exit code stays that of
+what the bucket holds, 0 if nothing else was found: a script that must know reads
+`waiting_total`. At most 20 are printed and 1,000 are in `--json`; all are
+counted. With `--sample`, only the actors sampled are looked at.
+
 A `note:` line (`notes` in `--json`) is neither: it changes neither the
 verdict nor the exit code. One is for the mark a `wasmkeep
 cluster forget` left at `nodes/<id>` more than 5 s ago: the command did
@@ -746,6 +755,13 @@ actor, the witness and its store, and counts the wait in
 ([monitoring](monitoring.md)). Nothing is restored without the writes
 the witness may hold.
 
+The caller's 503 says that the actor waits for a node that may have its last
+writes, and names no node. `wasmkeep actor where` names it, when its lease was
+last written, and what ends the wait; `wasmkeep cluster verify` lists every actor
+that waits. Both only read, with the rights they had. They cannot say when the
+wait began: the record is written again at every try. The date of the witness's
+lease is the nearest thing to it.
+
 Bringing the witness's node back with its data directory ends the wait:
 its store keeps its id across restarts, and the next try resolves.
 
@@ -757,6 +773,16 @@ the writes acknowledged on it and not yet in the bucket are gone (at most
 wasmkeep actor accept-loss --app acme/shop cart/u-1842 --bucket s3://acme-wasmkeep/prod
 wasmkeep actor accept-loss --app acme/shop --node n3 --bucket s3://acme-wasmkeep/prod
 ```
+
+**Do not hurry.** The command cannot be undone, and it cannot say how many writes
+go: only the two lost nodes know. It shows the actors, the node and the generation
+first. At a terminal it then asks, and without a `yes` gives nothing up and exits
+with 1; `--yes` goes on without the question. Run without a terminal it does not ask, as before it
+had a question, so that no script stops: write `--yes` in a new one, which says
+what is meant. Each record is written only if it is still as it was shown.
+
+Afterwards an actor can answer 503 for up to 30 s more: a node that waited for it
+asks again less and less often.
 
 The first names one actor (as for `actor move`). The second takes every
 actor of the app whose record names node `n3` as its witness, or as the
@@ -777,6 +803,22 @@ bucket not answering, say) still shows every change already made; run
 the command again for the rest. The actor's next event serves what the
 bucket holds. It cannot be undone: if the node comes back after all, its
 store drops the bytes given up about an hour later.
+
+**The writes given up may still be in a file.** The node that ran the actor wrote
+them to its own database first. If its disk turns up later, take them out before
+that node starts:
+
+1. Copy `<data_dir>/state/TENANT/APP/actors/CLASS/NAME.db`, with `NAME.db-wal` and
+   `NAME.db-shm` if they are there, to another place.
+2. Open the copy with `sqlite3` and compare it with what the actor holds now
+   (`wasmkeep actor export`). No command puts the difference back: the actor went on
+   without those writes, and only its application knows what they mean now.
+
+Once the node runs, the actor may come back to it. Its restore then sets the old
+file aside, whole, as `NAME.db.replaced` (`.replaced.1` and so on if there is one
+already), and logs `set aside the local database it replaced` with the file's path.
+That line is not proof of a loss: an ordinary return leaves such copies too. Keep
+one of an actor whose loss was accepted until it was looked at.
 
 ### A tenure that gets its level back
 
