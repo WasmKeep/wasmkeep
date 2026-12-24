@@ -991,8 +991,11 @@ of a map in these cases, says why, and writes nothing:
   first good moment after the last of them, and never one before;
 - from 0.19: it is a shard, and nobody can say whether its rows have moved since.
   The keeper's list no longer reaches back that far, cannot be read, or the keeper
-  was itself put back or deleted: its list is then whole only from 70 minutes after
-  that was asked for. What goes wrong here shows nowhere afterwards.
+  was itself put back or deleted: its list is then whole only from 80 minutes after
+  that was asked for. What goes wrong here shows nowhere afterwards. **With automatic
+  splits, expect this often:** the list keeps the last 256 requests, and the refused
+  ones take places too, so a restore to an older moment will often need
+  `--accept-old-rows`.
 
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. For the keeper and the directory, it says so

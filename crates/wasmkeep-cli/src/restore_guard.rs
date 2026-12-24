@@ -49,10 +49,18 @@ impl Member {
 const MARGIN_MS: i64 = 30_000;
 
 /// How long after a keeper's mark of a restore or a delete its list may still
-/// lack a change: the request lives that long before it is carried out, and what
-/// the keeper took in meanwhile is gone. With 10 minutes for the last try, and
-/// for two clocks.
-const FORGETS_FOR_MS: i64 = 70 * 60_000;
+/// lack a change: the longest a request lives before it is carried out, since
+/// what the keeper took in meanwhile is gone. With 20 minutes for one begun in its
+/// last minute, and for a node whose clock is behind. The same for both kinds.
+const FORGETS_FOR_MS: i64 = {
+    use wasmkeep_cluster::control::{DELETE_TTL_MS, RESTORE_TTL_MS};
+    let longest = if DELETE_TTL_MS > RESTORE_TTL_MS {
+        DELETE_TTL_MS
+    } else {
+        RESTORE_TTL_MS
+    };
+    longest as i64 + 20 * 60_000
+};
 
 /// A map's changes as its keeper lists them.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1233,9 +1241,12 @@ mod tests {
                 Changes::of(db).unwrap()
             })
         };
-        let late = i64::try_from(RESTORE_TTL_MS.max(DELETE_TTL_MS)).unwrap();
         let lag = FORGETS_FOR_MS;
-        assert!(lag >= late + 10 * 60_000);
+        for lives in [RESTORE_TTL_MS, DELETE_TTL_MS] {
+            assert!(lag >= i64::try_from(lives).unwrap() + 20 * 60_000);
+        }
+        // What the guide says.
+        assert_eq!(lag, 80 * 60_000);
         assert_eq!(back(&[]).since, Some(i64::MIN));
         for (marks, asked) in [
             (
