@@ -97,6 +97,8 @@
 
 ### Changed
 
+- [Failover and scaling](../failover-and-scaling.md) says when a `503` may be sent again:
+  with `Retry-After` the request did not run, so that is safe for a write too.
 - **A sharded map with Rust classes needs 0.19 on every node** before you deploy
   classes built with the 0.19 SDK. On an older node its shards answer `503` and
   change nothing.
@@ -213,6 +215,13 @@
 
 ### Fixed
 
+- **A request forwarded between nodes could end in a connection closed without an answer,**
+  when the node that ran it stopped being trusted right as it answered. The client now gets
+  `503` with `x-wasmkeep-outcome: unknown`: the request may have run.
+- **A request sent right after a write that was cut or failed was often refused** with
+  `503 this node cannot run the actor now; retry`. It now waits for the node to finish
+  giving the actor up, at most 1 s. With a bucket that answers in 30 ms, 30 of 100 such
+  requests were refused; none is now.
 - **`wasmkeep actor restore` of a shard, a keeper or a directory of a held map is refused if
   a repair changed that part of the map before the restore was carried out.** Run `check`,
   and ask again if it is still needed. Run no `repair` and no `clear_aside` until a restore
