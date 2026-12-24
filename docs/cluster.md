@@ -697,7 +697,8 @@ heartbeat, conditioned on the version it read last. So:
   graceful shutdown, waits 5 s for it to leave the data directory and is then
   refused: let the service manager retry it. A process locks its app's part of the
   data directory (`.locks/`) as long as it lives. On a file system without locks the
-  node says so, and always waits the 15 s.
+  node says so, and always waits the 15 s. Do not share a data directory between
+  machines: NFS mounted with `nolock` gives each of them the lock.
 - If the bucket cannot be read, the node keeps retrying and does not
   start serving.
 - Two processes started within a moment of each other can both pass the

@@ -116,6 +116,9 @@ pub struct Breaks {
     /// A start over the lease of a complete stop does not wait for its date, so the two
     /// instances' bodies may be dated in the other order.
     pub follow_whatever_the_date: bool,
+    /// A start takes the word of a complete stop from any `released` body that has one,
+    /// whichever instance the word names.
+    pub word_of_any_instance: bool,
 }
 
 /// How long the resolver waits for an unresolved acquire's unchanged record
@@ -481,10 +484,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 &key,
                 &cfg,
                 env,
-                (
-                    setup.breaks.start_over_mark,
-                    setup.breaks.follow_whatever_the_date,
-                ),
+                &setup.breaks,
                 (!before).then_some(instance),
             )
             .await
@@ -1350,9 +1350,10 @@ async fn start_check<B: Bucket, C: Clock>(
     key: &str,
     cfg: &LeaseConfig,
     env: &impl Env,
-    (over_mark, whatever_the_date): (bool, bool),
+    breaks: &Breaks,
     own: Option<&str>,
 ) -> Checked {
+    let over_mark = breaks.start_over_mark;
     let ttl_grace = cfg.ttl_ms() + cfg.grace_ms();
     let window = wasmkeep_cluster::node_lease::fence_window_ms(cfg);
     // The server's rule: a start that met a removal (a mark, or the
@@ -1379,11 +1380,17 @@ async fn start_check<B: Bucket, C: Clock>(
             continue;
         }
         // The lease of a complete stop: its successor waits for its date alone.
-        let at_once = first
-            .as_ref()
-            .and_then(|(b, _)| wasmkeep_cluster::node_lease::follows_at_once_from_ms(b, cfg));
+        let at_once = first.as_ref().and_then(|(b, _)| {
+            if breaks.word_of_any_instance {
+                let o = NodeLeaseObject::decode(b)?;
+                let said = String::from_utf8_lossy(b).contains("complete=");
+                return (o.state == NodeState::Released && said)
+                    .then(|| o.written_at_ms.saturating_add(window));
+            }
+            wasmkeep_cluster::node_lease::follows_at_once_from_ms(b, cfg)
+        });
         let wait = if let Some(from) = at_once {
-            if whatever_the_date {
+            if breaks.follow_whatever_the_date {
                 0
             } else {
                 from.saturating_sub(clock.now_ms())

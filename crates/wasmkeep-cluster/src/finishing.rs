@@ -30,6 +30,12 @@ impl Unfinished {
         }
     }
 
+    /// An attempt got no answer, though the write it belongs to may still get one: the
+    /// client sent it again.
+    pub fn unanswered(&mut self, now_ms: u64) {
+        self.unknown_ms = Some(now_ms);
+    }
+
     /// None is sent from here on. Always before [`Self::finished`] is asked: otherwise
     /// one could begin after the answer.
     pub fn close(&mut self) {

@@ -1175,6 +1175,14 @@ pub(crate) fn open_bucket(
     Ok((store, prefix))
 }
 
+/// [`open_bucket`], its client's attempts watched
+/// ([`wasmkeep_cli::open_bucket_watched`]).
+pub(crate) fn open_bucket_watched(url: &str) -> anyhow::Result<wasmkeep_cli::WatchedBucket> {
+    let (store, prefix, attempts) = wasmkeep_cli::open_bucket_watched(url)?;
+    refuse_locked(url, &store, &prefix)?;
+    Ok((store, prefix, attempts))
+}
+
 /// Runs `check` on a thread of its own (callers may hold a runtime of
 /// their own), bounded: an unreachable bucket is the command's to report.
 fn on_own_thread<T: Send>(check: impl std::future::Future<Output = T> + Send) -> Option<T> {

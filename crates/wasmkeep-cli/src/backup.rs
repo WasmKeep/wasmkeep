@@ -577,21 +577,6 @@ fn configured(
     configured_settled(url, &settings, source_bucket, None)
 }
 
-/// Every HTTP attempt of a store, recorded in a [`wasmkeep_server::settle::Settle`]:
-/// the store's own retries can hide an attempt without an answer behind a
-/// call that succeeds.
-#[derive(Debug)]
-struct Observed(Arc<wasmkeep_server::settle::Settle>);
-impl object_store::client::HttpConnector for Observed {
-    fn connect(
-        &self,
-        options: &object_store::ClientOptions,
-    ) -> object_store::Result<object_store::client::HttpClient> {
-        let inner = object_store::client::ReqwestConnector::default().connect(options)?;
-        Ok(wasmkeep_server::settle::observe(inner, Arc::clone(&self.0)))
-    }
-}
-
 /// The archive at `url` as [`crate::open_bucket_unchecked`] opens it, with
 /// every HTTP attempt recorded in `settle`.
 fn open_observed(
@@ -601,7 +586,7 @@ fn open_observed(
     let (bucket, prefix) = crate::parse_bucket(url)?;
     let store = object_store::aws::AmazonS3Builder::from_env()
         .with_bucket_name(bucket)
-        .with_http_connector(Observed(Arc::clone(settle)))
+        .with_http_connector(crate::Observed(Arc::clone(settle)))
         .build()
         .with_context(|| format!("opening bucket {url}"))?;
     Ok((Arc::new(store), prefix.to_owned()))
@@ -675,7 +660,7 @@ fn configured_settled(
     );
     let endpoint = endpoint_identity(&endpoint)?;
     if let Some(settle) = settle {
-        builder = builder.with_http_connector(Observed(settle));
+        builder = builder.with_http_connector(crate::Observed(settle));
     }
     let store = builder
         .with_bucket_name(bucket)

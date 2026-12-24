@@ -4,26 +4,28 @@
 //! follows is being removed, and one bucket that applies one
 //! request in ten late and answers another in ten only after its client gave up.
 //!
-//! Each process sends PUTs and DELETEs in the background as long as it runs, each under a
-//! key of its own that names the process. At its stop some are under way, and some of
-//! those are cut. It then asks the server's own rule ([`Unfinished`]) whether anything it
-//! sent may still land, and says so in its `released` lease; a process with too little
-//! time for its stop does not. The start check runs the server's rule too
-//! ([`follows_at_once_from_ms`]).
+//! Each process has writers that send PUTs and DELETEs in the background, each request
+//! under a key of its own that names the process, from its start until it is gone: also
+//! while it stops, and after. A client sends a request that got no answer again, by itself,
+//! and says only how the last attempt ended. At the stop some requests are under way, and
+//! some of those are cut. The stop closes the server's own gate ([`Unfinished`]), which
+//! refuses the writers from then on, asks it whether anything sent may still land, and says
+//! so in its `released` lease; one with too little time does not. The process then takes a
+//! while to be gone, with its data directory, which it holds locked. The start check runs
+//! the server's rule too ([`follows_at_once_from_ms`]).
 //!
 //! Checked: once a process wrote its first lease over that of a complete stop, nothing
 //! that an earlier process sent lands any more; the bodies of successive processes are
-//! dated in the order they were written; two processes never have a valid lease at once;
-//! and a process does start at once after a complete stop, and only then. Each broken
-//! variant must be caught: the stop that does not look at what is under way, the one that
-//! forgets the requests nobody answered, a lease that says it whatever the stop did, and
-//! a start that does not wait for the date.
+//! dated in the order they were written; two processes never have a valid lease at once,
+//! nor one data directory; and a process does start at once after a complete stop, and only
+//! then. Each fault planted in the stop or the start must be caught ([`Variant`]).
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -88,12 +90,25 @@ enum Variant {
     AlwaysSaysSo,
     /// The first write does not wait for the date of the lease it follows.
     WhateverTheDate,
+    /// The stop asks whether all is done, and closes the gate only then.
+    AsksThenCloses,
+    /// One of the writers does not go through the gate.
+    Uncounted,
+    /// The attempts that the client's own retries hide are not looked at.
+    TrustsTheClient,
+    /// A lease carries on the word of the one it replaced; the start looks at the
+    /// instance, so nothing comes of it.
+    CarriesTheWordOn,
+    /// The same, and the start takes a word whichever instance it names.
+    WordOfAnyInstance,
+    /// The start does not wait for the lock on the data directory.
+    WithoutTheLock,
 }
 
 /// What a process of the past left in the bucket when its successor wrote its lease.
 struct Left {
     instance: String,
-    keys: BTreeSet<String>,
+    keys: BTreeSet<(String, u64)>,
 }
 
 #[derive(Default)]
@@ -105,6 +120,10 @@ struct Seen {
     at_once: u64,
     waited: u64,
     cut: u64,
+    /// Writes the gate refused, of a process that was stopping.
+    refused: u64,
+    /// The process that has the data directory.
+    disk: Option<String>,
     /// Released leases removed while a process started.
     removed: u64,
     /// Every process has stopped.
@@ -117,15 +136,16 @@ impl Seen {
     }
 }
 
-/// The keys of `instance` that show what of it landed: the objects it put, and those it
-/// has deleted (seeded before it ran) by their absence.
-fn keys_of(store: &Store, instance: &str) -> BTreeSet<String> {
+/// What shows which requests of `instance` landed: the objects it put, each at its
+/// version (a copy that lands once more writes another), and those it deleted (seeded
+/// before it ran) by their absence.
+fn landed_of(store: &Store, instance: &str) -> BTreeSet<(String, u64)> {
     let store = store.lock().unwrap();
     let mark = format!("/{instance}/");
     store
-        .keys()
-        .filter(|k| k.contains(&mark))
-        .cloned()
+        .iter()
+        .filter(|(key, _)| key.contains(&mark))
+        .map(|(key, (_, version))| (key.clone(), *version))
         .collect()
 }
 
@@ -136,7 +156,7 @@ fn lease_of(store: &Store) -> Option<Vec<u8>> {
 
 /// A write under way: ended when dropped, without an answer if nothing said otherwise.
 struct Writing {
-    of: Rc<std::cell::RefCell<Unfinished>>,
+    of: Rc<RefCell<Unfinished>>,
     env: SimEnv,
     known: bool,
 }
@@ -165,6 +185,7 @@ async fn one_life(
     };
     let breaks = Breaks {
         follow_whatever_the_date: variant == Variant::WhateverTheDate,
+        word_of_any_instance: variant == Variant::WordOfAnyInstance,
         ..Breaks::default()
     };
     let setup = NodeSetup {
@@ -182,15 +203,34 @@ async fn one_life(
         records: EpBucket::connect().await,
     };
     // What its DELETEs remove, there before it starts.
-    for n in 0..200 {
+    for n in 0..300 {
         let key = format!("d/{instance}/{n}");
         store.lock().unwrap().insert(key, (Vec::new(), 1));
     }
+    // The lock on the data directory, before anything else. The other process of a pair
+    // started at once is one with a directory of its own.
+    let alone = seed & (1 << 20) == 0;
+    while alone && variant != Variant::WithoutTheLock && seen.lock().unwrap().disk.is_some() {
+        sleep(Duration::from_millis(20)).await;
+    }
+    if alone {
+        let mut s = seen.lock().unwrap();
+        if let Some(other) = s.disk.replace(instance.clone()) {
+            s.breaks(format!("{instance} shares the data directory with {other}"));
+        }
+    }
+    let gone = |seen: &Mutex<Seen>| {
+        let mut s = seen.lock().unwrap();
+        if s.disk.as_ref() == Some(&instance) {
+            s.disk = None;
+        }
+    };
     let before = lease_of(&store);
     let began = env.now();
     let Some((node, task)) =
         LeaseNode::try_start(setup, &instance, clock, buckets, Vec::new(), &env).await
     else {
+        gone(&seen);
         return;
     };
     {
@@ -203,10 +243,11 @@ async fn one_life(
         {
             let quick = env.now() - began < cfg.ttl_ms();
             let said = before.as_deref().is_some_and(is_stopped_complete);
-            if said {
+            // By whatever it went on at once: what the one before it sent is over.
+            if said || (quick && variant == Variant::WordOfAnyInstance) {
                 s.at_once += u64::from(quick);
                 let gone = prev.instance.unwrap();
-                let keys = keys_of(&store, &gone);
+                let keys = landed_of(&store, &gone);
                 s.left.push(Left {
                     instance: gone,
                     keys,
@@ -240,14 +281,27 @@ async fn one_life(
     }
     let node = Rc::new(node);
     madsim::task::spawn_local(task.run(env));
-    // Its writes, each on a task of its own, until the stop.
-    let writes: Rc<std::cell::RefCell<Unfinished>> = Rc::default();
-    let client = Rc::new(EpBucket::connect().await);
+    // Its writers, until it is gone; their requests each on a task of its own.
+    let writes: Rc<RefCell<Unfinished>> = Rc::default();
+    let sent: Rc<RefCell<Vec<madsim::task::JoinHandle<()>>>> = Rc::default();
+    // Half of the processes write little before the stop, so that every request may well
+    // be answered; all of them try again at the stop.
+    let most = if rng.chance(50) { rng.below(3) } else { 200 };
     let stop_at = env.now() + 300 + rng.below(2_500);
-    let mut sent = Vec::new();
-    let mut n = 0;
-    // Half of them write little, so that every request may well be answered.
-    let most = if rng.chance(50) { rng.below(4) } else { 200 };
+    let mut writers = Vec::new();
+    for writer in 0..3u64 {
+        writers.push(madsim::task::spawn_local(write_on(
+            env,
+            Rng::new(seed ^ (writer << 48) ^ 0x3A11),
+            variant,
+            instance.clone(),
+            writer,
+            (most, stop_at),
+            Rc::clone(&writes),
+            Rc::clone(&sent),
+            Arc::clone(&seen),
+        )));
+    }
     while env.now() < stop_at && !node.lost() {
         {
             let mut s = seen.lock().unwrap();
@@ -261,45 +315,37 @@ async fn one_life(
                 s.breaks(both);
             }
         }
-        sleep(Duration::from_millis(20 + rng.below(60))).await;
-        if n >= most {
-            continue;
-        }
-        assert!(writes.borrow_mut().begin());
-        let (client, id) = (Rc::clone(&client), instance.clone());
-        let writing = Writing {
-            of: Rc::clone(&writes),
-            env,
-            known: false,
-        };
-        let put = rng.chance(50);
-        sent.push(madsim::task::spawn_local(async move {
-            // The whole of it, not its one field used here: dropped with this task.
-            let mut writing = writing;
-            let done = if put {
-                client.put(&format!("w/{id}/{n}"), Vec::new()).await
-            } else {
-                client.delete(&format!("d/{id}/{n}")).await
-            };
-            writing.known = !matches!(done, Err(BucketError::Unavailable(_)));
-        }));
-        n += 1;
+        sleep(Duration::from_millis(20)).await;
     }
     seen.lock().unwrap().valid.remove(&instance);
     if node.lost() {
+        for writer in writers {
+            writer.abort();
+        }
+        gone(&seen);
         return;
     }
     // Some of what is under way is cut, as a step past its stop's limit is.
     if rng.chance(30) {
-        for task in &sent {
+        for task in sent.borrow().iter() {
             if !task.is_finished() && rng.chance(50) {
                 task.abort();
                 seen.lock().unwrap().cut += 1;
             }
         }
     }
-    writes.borrow_mut().close();
     let until = env.now() + rng.below(600);
+    let mut asked = None;
+    if variant == Variant::AsksThenCloses {
+        // As if it were closed, until it says so; and only then closed.
+        while env.now() < until && asked != Some(true) {
+            let mut as_closed = writes.borrow().clone();
+            as_closed.close();
+            asked = as_closed.finished(env.now(), UNRESOLVED_WAIT_MS);
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+    writes.borrow_mut().close();
     let finished = loop {
         let said = writes.borrow().finished(env.now(), UNRESOLVED_WAIT_MS);
         match said {
@@ -309,7 +355,14 @@ async fn one_life(
         }
     };
     let says = match variant {
-        Variant::Correct | Variant::WhateverTheDate => finished,
+        Variant::Correct
+        | Variant::WhateverTheDate
+        | Variant::Uncounted
+        | Variant::TrustsTheClient
+        | Variant::CarriesTheWordOn
+        | Variant::WordOfAnyInstance
+        | Variant::WithoutTheLock => finished,
+        Variant::AsksThenCloses => asked == Some(true),
         // Nothing unanswered before the stop, whatever is still under way.
         Variant::IgnoresUnderWay => {
             let mut unknown_only = writes.borrow().clone();
@@ -324,7 +377,89 @@ async fn one_life(
         Variant::ForgetsUnknown => writes.borrow().finished(u64::MAX, 0).is_some(),
         Variant::AlwaysSaysSo => true,
     };
-    node.stop(&env, says.then_some(instance.as_str())).await;
+    let carried = before
+        .as_deref()
+        .filter(|_| {
+            matches!(
+                variant,
+                Variant::CarriesTheWordOn | Variant::WordOfAnyInstance
+            )
+        })
+        .filter(|body| is_stopped_complete(body))
+        .and_then(NodeLeaseObject::decode)
+        .and_then(|o| o.instance);
+    let word = says.then(|| instance.clone()).or(carried);
+    node.stop(&env, word.as_deref()).await;
+    // The process is gone a moment later, and with it what still ran.
+    let seen_later = Arc::clone(&seen);
+    let last = Duration::from_millis(rng.below(400));
+    madsim::task::spawn_local(async move {
+        sleep(last).await;
+        for writer in writers {
+            writer.abort();
+        }
+        let mut s = seen_later.lock().unwrap();
+        if s.disk.as_ref() == Some(&instance) {
+            s.disk = None;
+        }
+    });
+}
+
+/// One writer of a process: a request now and then through the gate, until its task ends
+/// with the process.
+#[allow(clippy::too_many_arguments)]
+async fn write_on(
+    env: SimEnv,
+    mut rng: Rng,
+    variant: Variant,
+    instance: String,
+    writer: u64,
+    (most, stop_at): (u64, u64),
+    writes: Rc<RefCell<Unfinished>>,
+    sent: Rc<RefCell<Vec<madsim::task::JoinHandle<()>>>>,
+    seen: Arc<Mutex<Seen>>,
+) {
+    let client = Rc::new(EpBucket::connect().await);
+    for n in (writer..).step_by(3) {
+        sleep(Duration::from_millis(50 + rng.below(150))).await;
+        if n / 3 >= most && env.now() + 100 < stop_at {
+            continue;
+        }
+        let counted = variant != Variant::Uncounted || writer > 0;
+        if counted && !writes.borrow_mut().begin() {
+            seen.lock().unwrap().refused += 1;
+            continue;
+        }
+        let writing = counted.then(|| Writing {
+            of: Rc::clone(&writes),
+            env,
+            known: false,
+        });
+        let (client, id, put) = (Rc::clone(&client), instance.clone(), rng.chance(50));
+        sent.borrow_mut()
+            .push(madsim::task::spawn_local(async move {
+                // The whole of it, not its one field used here: dropped with this task.
+                let mut writing = writing;
+                // The client's own retries: up to three attempts, and the last one's answer.
+                for _ in 0..3 {
+                    let done = if put {
+                        client.put(&format!("w/{id}/{n}"), Vec::new()).await
+                    } else {
+                        client.delete(&format!("d/{id}/{n}")).await
+                    };
+                    let answered = !matches!(done, Err(BucketError::Unavailable(_)));
+                    if let Some(writing) = &mut writing {
+                        writing.known = answered;
+                        if !answered && variant != Variant::TrustsTheClient {
+                            writing.of.borrow_mut().unanswered(env.now());
+                        }
+                    }
+                    if answered {
+                        break;
+                    }
+                }
+            }));
+    }
 }
 
 /// Removes the node's released lease as the live nodes do (a day after its release; here
@@ -405,6 +540,7 @@ async fn lives(env: SimEnv, seed: u64, variant: Variant, store: Store, seen: Arc
 
 struct Outcome {
     broken: Option<String>,
+    refused: u64,
     removed: u64,
     at_once: u64,
     waited: u64,
@@ -452,7 +588,7 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
         let mut s = seen.lock().unwrap();
         let left = std::mem::take(&mut s.left);
         for l in left {
-            let now = keys_of(&store, &l.instance);
+            let now = landed_of(&store, &l.instance);
             if now != l.keys {
                 let landed: Vec<_> = now.symmetric_difference(&l.keys).collect();
                 s.breaks(format!(
@@ -465,6 +601,7 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
     let s = out.lock().unwrap();
     Outcome {
         broken: s.broken.clone(),
+        refused: s.refused,
         removed: s.removed,
         at_once: s.at_once,
         waited: s.waited,
@@ -478,7 +615,7 @@ fn seeds() -> u64 {
 
 #[test]
 fn nothing_of_a_stopped_process_lands_after_its_successor_began() {
-    let (mut at_once, mut waited, mut cut, mut removed) = (0, 0, 0, 0);
+    let (mut at_once, mut waited, mut cut, mut removed, mut refused) = (0, 0, 0, 0, 0);
     for seed in 0..seeds() {
         let o = simulate(seed, Variant::Correct);
         if let Some(broken) = o.broken {
@@ -488,18 +625,31 @@ fn nothing_of_a_stopped_process_lands_after_its_successor_began() {
         waited += o.waited;
         cut += o.cut;
         removed += o.removed;
+        refused += o.refused;
     }
     eprintln!(
         "{} seeds: {at_once} starts at once after a complete stop, {waited} after another \
-         one, {cut} requests cut, {removed} leases removed during a start",
+         one, {cut} requests cut, {removed} leases removed during a start, \
+         {refused} writes refused at a stop",
         seeds()
     );
-    assert!(at_once >= seeds() * 2, "{at_once} starts at once");
+    assert!(at_once >= seeds(), "{at_once} starts at once");
     assert!(removed >= seeds() / 4, "{removed} leases removed");
+    assert!(refused >= seeds() * 5, "{refused} writes refused at a stop");
     assert!(
         waited >= seeds(),
         "{waited} starts after a stop without a word"
     );
+}
+
+/// The instance in the word: one that a lease carries on says nothing of its own.
+#[test]
+fn a_word_carried_on_starts_nobody_at_once() {
+    for seed in 0..seeds() {
+        if let Some(broken) = simulate(seed, Variant::CarriesTheWordOn).broken {
+            panic!("seed {seed}: {broken}");
+        }
+    }
 }
 
 #[test]
@@ -509,6 +659,11 @@ fn each_broken_variant_is_caught() {
         Variant::ForgetsUnknown,
         Variant::AlwaysSaysSo,
         Variant::WhateverTheDate,
+        Variant::AsksThenCloses,
+        Variant::Uncounted,
+        Variant::TrustsTheClient,
+        Variant::WordOfAnyInstance,
+        Variant::WithoutTheLock,
     ] {
         let caught = (0..seeds().max(200)).find(|seed| simulate(*seed, variant).broken.is_some());
         eprintln!("{variant:?}: caught at seed {caught:?}");

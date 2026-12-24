@@ -259,6 +259,10 @@ pub struct ClusterConfig {
     /// predecessor whose stop was complete, which may still be ending. Set by
     /// [`crate::ActorService::new`].
     pub data_dir_held: bool,
+    /// Every HTTP attempt of [`Self::store`]'s client, if it is watched
+    /// ([`crate::settle::observe`]): one without an answer may still land even when the
+    /// client sent it again and that succeeded, and then a stop is not complete.
+    pub attempts: Option<Arc<crate::settle::Settle>>,
     /// The first read of this node id's lease, made before the app's components were
     /// compiled ([`identity::first_lease_read`]): the start check counts its wait from there.
     pub first_read: Option<Arc<FirstRead>>,
@@ -443,6 +447,7 @@ impl ClusterConfig {
             lease_removal_every: None,
             after_removal_wait: None,
             data_dir_held: false,
+            attempts: None,
             first_read: None,
             snapshot_retry_min: crate::replica::SNAPSHOT_RETRY_MIN,
             restore_budget: crate::replica::RESTORE_BUDGET,
@@ -758,6 +763,8 @@ pub(crate) struct Cluster {
     first_read: Mutex<Option<Arc<FirstRead>>>,
     /// The writes that may still reach the bucket, by the wrapper of `store`.
     pub(crate) writes: Arc<crate::counted_store::Writes>,
+    /// [`ClusterConfig::attempts`].
+    attempts: Option<Arc<crate::settle::Settle>>,
     /// This node's stop was complete: its `released` lease says so.
     stopped_complete: std::sync::atomic::AtomicBool,
     /// Idle snapshots this node takes at once (ADR 0042, section 2): a
@@ -1408,6 +1415,7 @@ impl Cluster {
             data_dir_held: config.data_dir_held,
             first_read: Mutex::new(config.first_read.clone()),
             writes,
+            attempts: config.attempts.clone(),
             stopped_complete: std::sync::atomic::AtomicBool::new(false),
             after_removal_wait: config.after_removal_wait.unwrap_or_else(|| {
                 Duration::from_millis(wasmkeep_cluster::node_lease::after_removal_wait_ms(
@@ -1722,7 +1730,13 @@ impl Cluster {
     /// land, has that lease say that the stop was complete (ADR 0020, amendment of
     /// 2026-12-24).
     pub(crate) async fn stop_writing(&self, ended: bool, deadline: tokio::time::Instant) {
-        let finished = self.writes.finished(deadline).await;
+        let may_land = Duration::from_millis(wasmkeep_cluster::removal::LATE_REQUEST_MS);
+        // The calls first: once each of its own ended, so did their attempts.
+        let finished = self.writes.finished(deadline).await
+            && self
+                .attempts
+                .as_ref()
+                .is_none_or(|attempts| attempts.answered_within(may_land));
         self.stopped_complete
             .store(ended && finished, std::sync::atomic::Ordering::Release);
         if !(ended && finished) {

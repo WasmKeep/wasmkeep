@@ -8798,6 +8798,32 @@ async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
     assert!(a.node_lease_valid());
 }
 
+/// The word of a complete stop is not earned while an attempt that the bucket client hid
+/// behind its own retry may still land, nor when what the stop waited for did not end.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_attempt_without_an_answer_costs_the_word() {
+    use std::sync::atomic::Ordering::Acquire;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let attempts = crate::settle::Settle::new();
+    let mut config = ClusterConfig::new("a", "http://a", store);
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    config.attempts = Some(Arc::clone(&attempts));
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let says = async |ended: bool| {
+        a.stop_writing(ended, tokio::time::Instant::now()).await;
+        a.stopped_complete.load(Acquire)
+    };
+    assert!(says(true).await);
+    assert!(!says(false).await);
+    attempts.lose_one();
+    assert!(!says(true).await);
+    tokio::time::sleep(Duration::from_secs(39)).await;
+    assert!(!says(true).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(says(true).await);
+}
+
 /// A runtime that starts in a process that already read the nodes (a
 /// second app, or a runtime restarted in place) reads them by key in its
 /// first round, and leaves the listing to the listing task: a slow LIST

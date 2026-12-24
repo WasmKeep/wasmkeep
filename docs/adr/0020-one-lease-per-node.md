@@ -3462,8 +3462,8 @@ that the process has **finished**:
 
 ### The mark of a complete stop
 
-A stopping node says in its `released` lease that the stop was complete if nothing of its app
-can write to the bucket any more. Two conditions, both needed:
+A stopping node says in its `released` lease that the stop was complete if nothing it runs can
+write under the app's state (`state/<tenant>/<app>/`) any more. Two conditions, both needed:
 
 1. **What the stop waits for has ended, within its limit:** no actor is resident and no step
    runs, every actor's release landed, the alarm entries' DELETEs and the ended entries are
@@ -3476,11 +3476,14 @@ can write to the bucket any more. Two conditions, both needed:
    **then** is asked. No request may be under way, a multipart upload being under way from its
    start to the answer of its complete or abort. And none may have ended without an answer (cut,
    timed out, a connection lost) in the last 40 s of the process's monotonic clock: as long as a
-   removal and a restore wait for such a request (`LATE_REQUEST_MS`).
+   removal and a restore wait for such a request (`LATE_REQUEST_MS`). The attempts below the
+   client's own retries count too (`settle`): one without an answer may still land although it was
+   sent again and that succeeded, over a key that is written in place.
 
-What is outside the wrapper by nature writes neither an actor's history nor the alarm index:
-presigned links are for downloads only, a node that follows its app only reads the deploys, the
-check of the links writes under `probe/`, and the command line runs beside any node anyway.
+What is outside the wrapper writes nothing under the app's state: presigned links are for
+downloads only, a node that follows its app and its secrets only reads them (deploys, assets and
+their collector write under `apps/`, from the command line), the check of the links writes under
+`probe/`, and what a node does after its stop (metrics, traces) does not go to the bucket.
 
 The word is `complete=<instance>`, among the heartbeat's words on the ninth line of the lease's
 payload, where a reader skips what it does not know. The three lines a lease is judged by are as
@@ -3506,11 +3509,11 @@ rule waits as before.
   whole wait.
 - **Peers are unchanged:** a record that a `released` lease leaves behind is free after 15 s, or
   with the successor's first write. After a complete stop there is none.
-- **A request that the bucket client itself sent again, and that then succeeded,** may still
-  have a first copy on the wire. For everything but the actors' files that changes nothing: the
-  object is conditional, or its key carries a generation or a nonce. A file is overwritten and
-  deleted in place, so a late copy could undo a later write of it. That can happen within one
-  process, with no restart, and is not changed here.
+- **The instance** is 64 random bits, drawn at each start and in no other way: without
+  randomness a node does not start. A successor so never takes a word for its own.
+- **What the successor deletes** does not rest on the wait: an owner's collection removes objects
+  of earlier generations only once a snapshot of its own was acknowledged, which holds all they
+  held, so also with a retention of 0.
 
 ### The data directory
 
@@ -3520,7 +3523,10 @@ data directory (`.locks/<tenant>/<app>`), before it reads or removes a local fil
 first lease write, and never gives it back: the kernel does, when the process is gone. A successor
 waits 5 s for it, then stops with a message that names the directory, as the witness store does
 with its own. **The lock excludes; it never proves who owns an actor.** Where the file system has
-no locks, that is said once, and **the node waits the 15 s**, whatever the lease says.
+no locks, that is said once, and **the node waits the 15 s**, whatever the lease says. Within one
+process it excludes nothing: an app's runtime that is started again in place finds the lock its
+own, and rests on the first condition, that no step runs. And NFS mounted with `nolock` grants it
+to every machine.
 
 ### After a crash
 

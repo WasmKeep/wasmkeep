@@ -13,8 +13,7 @@ use wasmkeep_server::{ActorConfig, ActorService, App, ClusterConfig, HttpCompone
 use crate::node_file::NodeFile;
 use crate::{
     ClusterPlaintext, DEPLOY_CHECK_EVERY, ServeArgs, check_layout, egress_policy, front_requests,
-    load_env, load_front_env, open_bucket, require_rooted, serve_app_rules, serve_writes,
-    stop_signal,
+    load_env, load_front_env, require_rooted, serve_app_rules, serve_writes, stop_signal,
 };
 
 /// What the app runtimes of one process share.
@@ -33,6 +32,8 @@ struct Shared {
     max_connections: usize,
     process: Arc<wasmkeep_server::NodeProcess>,
     store: Arc<dyn object_store::ObjectStore>,
+    /// Every HTTP attempt of `store`'s client.
+    attempts: Arc<wasmkeep_server::settle::Settle>,
     prefix: String,
     bucket: String,
     /// Presigns downloads when the start proof passed, once per process
@@ -68,7 +69,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         wasmkeep_cli::prepare_data_root(dir)?;
     }
     let bucket = base.bucket.clone().context("--node-file needs --bucket")?;
-    let (store, prefix) = open_bucket(&bucket)?;
+    let (store, prefix, attempts) = crate::open_bucket_watched(&bucket)?;
     let several = entries.len() > 1;
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: base.max_instances,
@@ -158,6 +159,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         max_connections: effective.public_connections,
         process: supervisor.process(),
         store,
+        attempts,
         prefix,
         bucket: bucket.clone(),
         egress_limits: wasmkeep_server::egress::NodeLimits::shared_by(file.apps.len()),
@@ -438,6 +440,7 @@ async fn start_runtime(
     let mut cluster = ClusterConfig::new(&node_id, &advertise, Arc::clone(&shared.store));
     cluster.prefix = shared.prefix.clone();
     cluster.first_read = first_read.await.ok().flatten();
+    cluster.attempts = Some(Arc::clone(&shared.attempts));
     cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
     cluster.idle_compaction = !args.no_idle_compaction;
     cluster.idle_sweep = !args.no_idle_sweep;
