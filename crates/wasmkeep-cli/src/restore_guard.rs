@@ -8,7 +8,10 @@
 //!
 //! A quiet moment is no good either if it lies before a change that moved rows
 //! of this shard: it would serve the rows of then, and once that change has
-//! ended nothing in the map tells them from the newer ones.
+//! ended nothing in the map tells them from the newer ones. Nor is one before a
+//! change that the directory took, for the directory: its map is then older than the
+//! shards, and gives what they serve to others. The keeper may go back: the directory
+//! alone says who serves, and `repair` raises the keeper's numbers.
 use anyhow::bail;
 use wasmkeep_storage::{ActorDb, SqlValue};
 
@@ -39,8 +42,13 @@ pub(crate) struct Member {
     /// database: no clock is asked. `None`: not a shard, or one that was itself
     /// put back or deleted, whose number says nothing.
     pub(crate) done: Option<i64>,
+    /// The version of the map in this database: the directory's.
+    pub(crate) version: Option<i64>,
 }
 impl Member {
+    pub(crate) fn is_directory(&self) -> bool {
+        self.part == Part::Directory
+    }
     /// The map's keeper, `(class, name)`: it lists the map's changes.
     pub(crate) fn keeper(&self) -> (&str, &str) {
         (&self.class, &self.map)
@@ -134,7 +142,7 @@ enum After {
 /// What the directory's database says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Directory {
-    version: i64,
+    pub(crate) version: i64,
     /// Put back, it has a version again that it had before.
     forgot: Forgot,
 }
@@ -164,6 +172,12 @@ enum Near {
     Unknown(String),
 }
 impl Changes {
+    /// Whether `c` moved rows of the shard `actor`, or the map if it is the
+    /// directory: a repair's move changes no map.
+    fn concerns(&self, c: &Moved, actor: &str) -> bool {
+        let map = self.directory.as_deref() == Some(actor) && !c.repair;
+        map || c.from == actor || c.to == actor
+    }
     /// From the keeper's database; one that is no keeper's lists none.
     ///
     /// A keeper forgets its oldest requests, the ones it refused counted
@@ -244,7 +258,7 @@ impl Changes {
     /// it.
     pub(crate) fn asks(&self, actor: &str) -> Option<(&str, &str)> {
         let mut of = self.moved.iter().flatten();
-        let open = of.any(|c| c.took != Took::Yes && (c.from == actor || c.to == actor));
+        let open = of.any(|c| c.took != Took::Yes && self.concerns(c, actor));
         self.directory
             .as_deref()
             .filter(|_| open)
@@ -300,12 +314,12 @@ impl Changes {
             (None, _) => Some("the keeper is not there, or lists only requests it refused".into()),
         }
     }
-    /// The last change that moved rows of the shard `actor` after `ms`, however
+    /// The last change that `actor` was in ([`Self::concerns`]) after `ms`, however
     /// soon after: that the moment is also beside it is another matter, which
     /// `--accept-lost-writes` accepts.
     fn later(&self, actor: &str, ms: i64) -> Option<&Moved> {
         let of = self.moved.iter().flatten();
-        of.filter(|c| c.from == actor || c.to == actor)
+        of.filter(|c| self.concerns(c, actor))
             .filter(|c| c.begun > ms)
             .max_by_key(|c| c.begun)
     }
@@ -315,7 +329,7 @@ impl Changes {
     /// give a number again.
     fn unfinished(&self, actor: &str, done: i64) -> Option<&Moved> {
         let of = self.moved.iter().flatten();
-        of.filter(|c| c.from == actor || c.to == actor)
+        of.filter(|c| self.concerns(c, actor))
             .filter(|c| c.ended.is_some() && c.op > done)
             .filter(|_| self.forgot == Forgot::Nothing)
             .max_by_key(|c| c.begun)
@@ -359,6 +373,8 @@ pub(crate) struct Moment {
     pub(crate) actor: String,
     /// It is the last of the actor's history: to go back there loses nothing.
     pub(crate) last: bool,
+    /// It has a later version of the map than the directory now.
+    pub(crate) ahead: bool,
 }
 impl Moment {
     /// Whether a change of the map ran then, by the actor's own database or
@@ -382,9 +398,10 @@ impl Moment {
         Some(format!("the keeper's list could not be read: {e}"))
     }
     /// Why nobody can say whether rows of this shard have moved since the
-    /// moment, if so. The others hold no rows.
-    fn untold(&self, member: &Member) -> Option<String> {
-        if member.part != Part::Shard || self.last {
+    /// moment, or whether the map has changed since, for its directory. The keeper
+    /// may go back.
+    pub(crate) fn untold(&self, member: &Member) -> Option<String> {
+        if member.part == Part::Keeper || self.last || self.ahead {
             return None;
         }
         let Ok(changes) = &self.changes else {
@@ -392,6 +409,9 @@ impl Moment {
         };
         if changes.moved.is_none() {
             return Some("the keeper's list does not say which shards were in a change".into());
+        }
+        if member.is_directory() && changes.directory.as_ref() != Some(&self.actor) {
+            return Some("the keeper does not name this directory".into());
         }
         changes.lacks(self.ms)
     }
@@ -414,7 +434,7 @@ impl Moment {
         member.changing && !self.changes.as_ref().is_ok_and(over)
     }
     /// The last change that moved rows of the actor after the moment, by the
-    /// clocks or by its own database. Only a shard is ever in one.
+    /// clocks or by its own database. The keeper is never in one.
     fn later(&self, member: &Member) -> Option<&Moved> {
         let changes = self.changes.as_ref().ok().filter(|_| !self.last)?;
         let by_clock = changes.later(&self.actor, self.ms);
@@ -642,6 +662,7 @@ fn keeper(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Me
         changing: row.first().is_some_and(|v| *v != SqlValue::Null),
         ending: None,
         done: None,
+        version: None,
     }))
 }
 
@@ -703,6 +724,7 @@ fn shard(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Mem
         changing: !change.is_empty(),
         ending,
         done,
+        version: None,
     }))
 }
 
@@ -724,6 +746,7 @@ fn directory(db: &mut ActorDb, _: &str, _: &str) -> anyhow::Result<Option<Member
     let (Some(owner), Some(target)) = (text(&owner), text(&target)) else {
         return Ok(None);
     };
+    let version = Directory::of(db).ok().map(|directory| directory.version);
     // The keeper `CLASS/MAP` owns it, and its entries are `CLASS/MAP.<n>`.
     Ok(target.split_once('/').and_then(|(class, name)| {
         let map = shard_name(name)?;
@@ -736,6 +759,7 @@ fn directory(db: &mut ActorDb, _: &str, _: &str) -> anyhow::Result<Option<Member
             changing: false,
             ending: None,
             done: None,
+            version,
         })
     }))
 }
@@ -771,11 +795,21 @@ pub(crate) struct Asked<'a> {
     pub(crate) accepted: bool,
     /// `--accept-old-rows`.
     pub(crate) accepts_old: bool,
+    /// The actor is the map's directory.
+    pub(crate) directory: bool,
 }
 impl Asked<'_> {
-    /// Why this shard cannot go back to the moment alone: `last` moved rows of
-    /// it since.
+    /// What comes of a directory that is put back to an older map than its shards
+    /// have.
+    const OLDER_MAP: &str = "The directory put back alone names the shards of that moment, and \
+         the shards do not go back with it: each still serves what a later map gave it, the older \
+         one gives that to others, and repair then takes healthy ranges out of service.";
+    /// Why this actor cannot go back to the moment alone: `last` moved rows of
+    /// it since, or changed the map.
     fn old(&self, last: &Moved) -> String {
+        if last.from != self.actor && last.to != self.actor {
+            return self.old_map(last);
+        }
         let what = if last.repair {
             "a move by `repair`"
         } else {
@@ -818,6 +852,58 @@ impl Asked<'_> {
         text + " To go back further, restore the whole map, or the app, to one moment. Only if the \
                 rows written since are of no value: --accept-old-rows."
     }
+    /// Why the directory cannot go back to the moment alone: the map took `last`
+    /// since.
+    fn old_map(&self, last: &Moved) -> String {
+        let ended = last.ended.map_or("has not ended".to_owned(), |ms| {
+            format!("ended {}", time(ms))
+        });
+        let sure = if last.took == Took::Yes {
+            ""
+        } else {
+            " (whether it was carried out or cancelled cannot be told)"
+        };
+        let mut text = format!(
+            "The moment you chose ({}) is before a split or a merge that gave rows of {} to {}: \
+             it began {} and {ended}{sure}. {}",
+            time(self.moment.ms),
+            last.from,
+            last.to,
+            time(last.begun),
+            Self::OLDER_MAP,
+        );
+        if self.accepts_old {
+            return text;
+        }
+        text += &match self.others[1] {
+            Some(ms) => format!(" --at {} is after it, and loses nothing.", time(ms)),
+            None => " Choose a moment at least 30 s after its end: the latest one loses nothing."
+                .to_owned(),
+        };
+        text + " To go back further, restore the whole map, or the app, to one moment. Only to \
+                have the older map, knowingly: --accept-old-rows."
+    }
+    /// Why the directory cannot go back to the moment alone, when nobody can say
+    /// whether the map has changed since.
+    fn untold_map(&self, why: &str) -> String {
+        let mut text = format!(
+            "Whether a split or a merge has changed the map since the moment you chose ({}) \
+             cannot be told: {why}. If one has: {}",
+            time(self.moment.ms),
+            Self::OLDER_MAP,
+        );
+        if self.accepts_old {
+            return text;
+        }
+        if let Some(ms) = self.others[1] {
+            text += &format!(
+                " --at {} is a moment that can be told, and is good.",
+                time(ms)
+            );
+        }
+        text + " Or restore the whole map, or the app, to one moment. If you know that the map has \
+                not changed since then: --accept-old-rows."
+    }
     /// Why this shard cannot go back to the moment alone, when nobody can say
     /// whether its rows have moved since.
     fn untold(&self, why: &str) -> String {
@@ -857,8 +943,13 @@ impl Asked<'_> {
                 time(ms)
             );
         } else if self.no_way_before() {
-            text += " No moment before it is good for this shard alone: that change moved rows of \
-                     it, and it would serve the old ones. Only the whole map can go back there.";
+            text += if self.directory {
+                " No moment before it is good for the directory alone: the shards have made that \
+                 change. Only the whole map can go back there."
+            } else {
+                " No moment before it is good for this shard alone: that change moved rows of it, \
+                 and it would serve the old ones. Only the whole map can go back there."
+            };
         }
         if let Some(ms) = after.filter(|_| !said) {
             text += &format!(
@@ -924,7 +1015,13 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
     let near = asked.moment.is(member);
     let old = match asked.moment.later(member) {
         Some(last) => Some(asked.old(last)),
-        None => asked.moment.untold(member).map(|why| asked.untold(&why)),
+        None => asked.moment.untold(member).map(|why| {
+            if asked.directory {
+                asked.untold_map(&why)
+            } else {
+                asked.untold(&why)
+            }
+        }),
     };
     // Neither the hold nor `--accept-lost-writes` makes up for it.
     let refused = old.as_ref().filter(|_| !asked.accepts_old);
@@ -944,9 +1041,9 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
     if let Some(old) = old.as_ref().filter(|_| asked.accepts_old) {
         eprintln!("warning: {old}");
     }
-    // Of a shard it is said above, and refused.
+    // Where rows or the map may be older, that is said above, and refused.
     if let Near::Unknown(why) = near
-        && *part != Part::Shard
+        && old.is_none()
     {
         eprintln!(
             "warning: could not check whether a split or a merge was running at the moment you \
@@ -1090,6 +1187,7 @@ mod tests {
             changing,
             ending: None,
             done: None,
+            version: None,
         })
     }
 
@@ -1314,6 +1412,7 @@ mod tests {
             changes,
             actor: "kv/users.0".into(),
             last: false,
+            ahead: false,
         };
         let is = |changing, m: &Moment| m.is(&shard(changing));
         assert_eq!(is(false, &moment(5_000, list())), Near::Quiet);
@@ -1356,6 +1455,7 @@ mod tests {
                 changes,
                 actor: "kv/users.0".into(),
                 last: false,
+                ahead: false,
             };
             moment.is(&shard)
         };
@@ -1398,6 +1498,7 @@ mod tests {
                 changes: Ok(list()),
                 actor: format!("kv/users.{shard}"),
                 last: false,
+                ahead: false,
             };
             let last = moment.later(&member).map(|c| c.begun / 1_000_000);
             (last, moment.others(&member, i64::MAX))
@@ -1439,6 +1540,7 @@ mod tests {
             })),
             actor: "kv/users.0".into(),
             last: false,
+            ahead: false,
         };
         assert!(matches!(at(2_000_000).is(&shard), Near::Unknown(_)));
         assert!(at(2_000_000).needs_old_rows(&shard));
@@ -1505,6 +1607,7 @@ mod tests {
                 changes: Ok(back(marks)),
                 actor: "kv/users.0".into(),
                 last: false,
+                ahead: false,
             };
             assert!(moment(asked).needs_old_rows(&shard));
             assert!(!moment(asked + lag).needs_old_rows(&shard));
@@ -1629,6 +1732,7 @@ mod tests {
                 changes: Ok(settled),
                 actor: "kv/users.0".into(),
                 last: false,
+                ahead: false,
             };
             assert_eq!(moment.later(&shard).is_some(), counts, "{what}");
         }
@@ -1705,6 +1809,7 @@ mod tests {
                 changes: Ok(changes),
                 actor: "kv/users.1".into(),
                 last: false,
+                ahead: false,
             };
             moment.later(&shard).map(|c| c.op)
         };
@@ -1801,9 +1906,75 @@ mod tests {
                     changes,
                     actor: "kv/users.0".into(),
                     last,
+                    ahead: false,
                 };
                 assert_eq!(moment.needs_old_rows(&shard), !last);
             }
+        }
+    }
+
+    /// The directory does not go back to before a change that the map took, since
+    /// its shards have made it. A repair's move, and one that was cancelled, change
+    /// no map. Forward, to after its last change, nothing is asked; the keeper may
+    /// go back.
+    #[test]
+    fn a_directory_does_not_go_back_to_before_a_change_of_the_map() {
+        let split = Moved {
+            op: 1,
+            begun: 1_000_000,
+            ended: Some(1_001_000),
+            from: "kv/users.0".into(),
+            to: "kv/users.1".into(),
+            repair: false,
+            took: Took::Yes,
+        };
+        let repair = Moved {
+            op: 2,
+            begun: 2_000_000,
+            ended: Some(2_001_000),
+            repair: true,
+            ..split.clone()
+        };
+        let at = |ms, named: bool, since, ahead| {
+            let all = [(1_000_000, Some(1_001_000)), (2_000_000, Some(2_001_000))];
+            let mut changes = listed(&all, since);
+            changes.moved = Some(vec![split.clone(), repair.clone()]);
+            changes.directory = named.then(|| "directory/shard:users".into());
+            Moment {
+                ms,
+                changes: Ok(changes),
+                actor: "directory/shard:users".into(),
+                last: false,
+                ahead,
+            }
+        };
+        let of = |which| part(which, false).unwrap();
+        let (directory, whole) = (of(Part::Directory), Some(i64::MIN));
+        let before = at(500_000, true, whole, false);
+        assert_eq!(before.later(&directory).map(|c| c.op), Some(1));
+        assert!(before.needs_old_rows(&directory));
+        let offered = [None, Some(1_032_000)];
+        assert_eq!(before.others(&directory, i64::MAX), offered);
+        // After the split, before the repair and after it.
+        for ms in [1_032_000, 2_032_000] {
+            let after = at(ms, true, whole, false);
+            assert!(!after.needs_old_rows(&directory), "{ms}");
+            assert_eq!(after.is(&directory), Near::Quiet, "{ms}");
+        }
+        // Not known: refused, unless the map of then is a later one than now.
+        for (named, since) in [(false, whole), (true, None), (true, Some(9_000_000))] {
+            assert!(at(3_000_000, named, since, false).needs_old_rows(&directory));
+            assert!(!at(3_000_000, named, since, true).needs_old_rows(&directory));
+        }
+        // A later version does not hide a change that is known.
+        assert!(at(500_000, true, whole, true).needs_old_rows(&directory));
+        for since in [whole, None] {
+            let moment = at(500_000, true, since, false);
+            let moment = Moment {
+                actor: "kv/users".into(),
+                ..moment
+            };
+            assert!(!moment.needs_old_rows(&of(Part::Keeper)));
         }
     }
 

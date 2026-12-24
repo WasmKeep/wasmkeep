@@ -995,7 +995,13 @@ of a map in these cases, says why, and writes nothing:
   `--accept-old-rows`.
   Its last state is let through, since that loses nothing: the request then names
   that position, and if the shard has written before a node carries it out, it ends
-  as a conflict and changes nothing.
+  as a conflict and changes nothing;
+- from 0.19: it is the directory, and a split or a merge has changed the map since the
+  moment you chose, or nobody can say. The shards do not go back with it: each still
+  serves what the later map gave it, the older one gives that to others, and `repair`
+  then takes healthy ranges out of service. A moment after the last change loses
+  nothing and is not refused. That is also the way out if it was put back already:
+  put it forward again.
 
 A split or a merge that was cancelled moved no rows, and does not count. The version
 of the map shows it. Where that does not show, as when the directory was itself put
@@ -1012,14 +1018,16 @@ backup's: a split that ran during the backup is then not seen. Give no `--at` la
 the backup there.
 
 It knows such an actor by the tables in its database, and the changes by the
-actor's own state and the keeper's list. For the keeper and the directory, it says so
-when it cannot tell whether a change ran at the moment, and goes on. **It does not see a node's own `--env`, nor a secret:** a
+actor's own state and the keeper's list. For the keeper, it says so when it cannot
+tell whether a change ran at the moment, and goes on. So it does for the directory if
+the map of that moment is of a later version than the one it has now. **It does not see a node's own `--env`, nor a secret:** a
 `WASMKEEP_SHARD_HOLD` there wins over the deployed one, and can lift the hold.
 
 `--accept-old-rows` lets a shard go back to before its rows moved. It then serves
 the rows of that moment, or gives them away, and `check` cannot tell: only if what
 was written to them since is of no value, or if you know that no change has moved
-them. A moment within the 30 s before such a change needs `--accept-lost-writes` too.
+them. For the directory it gives the older map described above. A moment within the
+30 s before such a change needs `--accept-lost-writes` too.
 
 `--accept-lost-writes` restores in the other cases. The only restores that need it with
 the map held are those of [what is left to you](#what-is-left-to-you).

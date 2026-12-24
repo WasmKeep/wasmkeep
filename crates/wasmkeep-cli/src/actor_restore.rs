@@ -53,7 +53,7 @@ pub(crate) struct RestoreArgs {
     /// Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range.
     #[arg(long)]
     accept_lost_writes: bool,
-    /// Restore a shard of a sharded map to a moment before a split or a merge that moved its rows: it then serves the rows of that moment instead of the newer ones, and nothing in the map can tell.
+    /// Restore a shard of a sharded map, or its directory, to a moment before a split or a merge that moved the shard's rows, or changed the map: the shard then serves the rows of that moment instead of the newer ones, and nothing in the map can tell; an older directory gives the ranges of healthy shards to others.
     #[arg(long)]
     accept_old_rows: bool,
     #[command(flatten)]
@@ -287,19 +287,31 @@ async fn execute(
             changes: changes.map_err(|e| e.to_string()),
             actor: format!("{}/{}", address.class(), address.name()),
             last: false,
+            ahead: false,
         };
-        // Whether the map took a change that the keeper does not say: its
-        // directory tells. One that does not answer leaves it open, and so does
+        // Whether the map took a change that the keeper does not say, or whether the
+        // directory is put forward, where the keeper cannot say: the directory
+        // tells. One that does not answer leaves it open, and so does
         // one whose writes may be on another node and not in the bucket yet: read
         // here, it could show the version from before a change that it took.
-        if let Ok(changes) = &mut moment.changes
-            && let Some((class, name)) = changes.asks(&moment.actor)
+        let itself = member.is_directory() && moment.untold(&member).is_some();
+        let asks = match &moment.changes {
+            _ if itself => moment.actor.split_once('/'),
+            Ok(changes) => changes.asks(&moment.actor),
+            Err(_) => None,
+        };
+        if let Some((class, name)) = asks
             && let Ok(at) = wasmkeep_runtime::ActorAddress::new(&tenant, class, name)
             && let Ok(Some(Writes::Strict | Writes::Batched)) = app_ref.deployed_writes(class).await
         {
             let of = restore_guard::Directory::of;
             match read_at(&scratch, &store, &opener, &at, Point::Head, of).await {
-                Ok(directory) => changes.settle(&directory),
+                Ok(directory) => {
+                    moment.ahead = itself && member.version > Some(directory.version);
+                    if let Ok(changes) = &mut moment.changes {
+                        changes.settle(&directory);
+                    }
+                }
                 Err(e) => eprintln!("warning: the map's directory could not be read: {e}"),
             }
         }
@@ -350,6 +362,7 @@ async fn execute(
             others,
             accepted: args.accept_lost_writes,
             accepts_old: args.accept_old_rows,
+            directory: member.is_directory(),
         };
         restore_guard::check(&asked, &member).await?;
     }
@@ -1003,6 +1016,16 @@ mod tests {
     async fn restore_shard(
         live: &Store,
         archive: Option<&Store>,
+        at: (Point, Option<SegmentId>),
+        more: &[&str],
+    ) -> anyhow::Result<()> {
+        restore_part(live, archive, ("kv", "users.0"), at, more).await
+    }
+    /// `actor restore` of an actor of the map, with `more`.
+    async fn restore_part(
+        live: &Store,
+        archive: Option<&Store>,
+        (class, name): (&str, &str),
         (point, if_head): (Point, Option<SegmentId>),
         more: &[&str],
     ) -> anyhow::Result<()> {
@@ -1011,20 +1034,15 @@ mod tests {
             #[command(flatten)]
             args: RestoreArgs,
         }
-        let args = [
-            "restore",
-            "kv/users.0",
-            "--bucket",
-            "s3://live",
-            "--no-wait",
-        ];
+        let actor = format!("{class}/{name}");
+        let args = ["restore", &actor, "--bucket", "s3://live", "--no-wait"];
         let cli = Cli::parse_from([&args[..], more].concat());
         let archive = archive.map(|store| wasmkeep_cli::backup::ActorArchive {
             store: store.clone(),
             prefix: String::new(),
             settle: wasmkeep_server::settle::Settle::new(),
         });
-        let [t, a, c, n] = ["t", "a", "kv", "users.0"].map(String::from);
+        let [t, a, c, n] = ["t", "a", class, name].map(String::from);
         let (live, none) = (live.clone(), String::new());
         execute(&cli.args, archive, live, none, t, a, c, n, point, if_head).await
     }
@@ -1120,6 +1138,101 @@ mod tests {
         let at = (Point::Txid(1), None);
         restore_shard(&live, None, at, &more).await.unwrap();
         assert_eq!(asked().await, [None]);
+    }
+
+    /// The directory put back to before a split is older than its shards: refused.
+    /// Put back all the same, it goes forward to after the split with no acceptance,
+    /// as `check` and `repair` say to do.
+    #[tokio::test]
+    async fn a_directory_goes_forward_and_not_back() {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let live = small_app().await;
+        // A split from second 1000 to 1001.
+        let keeper = [
+            "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER, \
+             next_op INTEGER, directory TEXT)",
+            "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL, 2, 'directory/shard:users')",
+            "CREATE TABLE wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, op INTEGER, \
+             begun INTEGER, ended INTEGER, caller TEXT, target TEXT, change BLOB, \
+             version INTEGER, answer BLOB)",
+            "INSERT INTO wasmkeep_shard_grants VALUES (1, 1, 1000000, 1001000, 'kv/users.0', \
+             'kv/users.1', x'00', 2, NULL)",
+        ];
+        put_actor(&live, "kv", "users", &keeper, false).await;
+        let temp = tempfile::tempdir().unwrap();
+        let state = wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        };
+        let config = wasmkeep_storage::StorageConfig::new(temp.path());
+        let storage = wasmkeep_storage::Storage::new(config, state);
+        let mut db = storage.open("directory", "shard:users").unwrap();
+        for sql in [
+            "CREATE TABLE wasmkeep_directory_map (id INTEGER PRIMARY KEY, owner TEXT, \
+             version INTEGER)",
+            "INSERT INTO wasmkeep_directory_map VALUES (1, 'kv/users', 1)",
+            "CREATE TABLE wasmkeep_directory_entries (lo BLOB PRIMARY KEY, target TEXT)",
+            "INSERT INTO wasmkeep_directory_entries VALUES (x'00', 'kv/users.0')",
+        ] {
+            db.exec(sql, &[]).unwrap();
+        }
+        db.start_capture().unwrap();
+        let folder = wasmkeep_server::history_folder(
+            &StateRoot::new("", "t", "a"),
+            "directory",
+            "shard:users",
+        )
+        .trim_end_matches('/')
+        .to_owned();
+        let put = async |file: &str, ltx: Vec<u8>| {
+            let key = Path::from(format!("{folder}/{file}.ltx"));
+            live.put(&key, ltx.into()).await.unwrap();
+        };
+        let first = db.snapshot().unwrap().to_ltx(1, 1, 500_000).unwrap();
+        put("snapshot/0000000000000001-0000000000000001", first).await;
+        // The split, then what a restore to before it leaves.
+        for (txid, sql, at) in [
+            (
+                2,
+                "UPDATE wasmkeep_directory_map SET version = 2",
+                1_000_500,
+            ),
+            (
+                3,
+                "UPDATE wasmkeep_directory_map SET version = 1",
+                5_000_000,
+            ),
+        ] {
+            db.exec(sql, &[]).unwrap();
+            let changes = db.take_changes().unwrap().unwrap();
+            let file = format!("wal/{txid:016x}-0000000000000001-0000000000000001");
+            put(&file, changes.to_ltx(txid, txid, at).unwrap()).await;
+        }
+        let lost = "--accept-lost-writes";
+        let restore = async |seconds: i64, more: &[&str]| {
+            let at = (Point::At(seconds * 1_000), None);
+            let directory = ("directory", "shard:users");
+            restore_part(&live, None, directory, at, more).await
+        };
+        let refused = restore(900, &[lost]).await.unwrap_err().to_string();
+        for says in [
+            "gave rows of kv/users.0 to kv/users.1",
+            "healthy ranges out of service",
+            "--at 1970-01-01T00:17:12Z is after it, and loses nothing",
+        ] {
+            assert!(refused.contains(says), "{refused}");
+        }
+        assert!(staged(&live).await.is_empty());
+        restore(1_032, &[lost]).await.unwrap();
+        assert_eq!(staged(&live).await.len(), 1);
+        restore(900, &[lost, "--accept-old-rows"]).await.unwrap();
+        assert_eq!(staged(&live).await.len(), 2);
+        // The keeper may go back.
+        let at = (Point::Txid(1), None);
+        let keeper = restore_part(&live, None, ("kv", "users"), at, &[lost]).await;
+        keeper.unwrap();
+        assert_eq!(staged(&live).await.len(), 3);
     }
 
     /// The time the command waits by default leaves room for the owner's

@@ -246,8 +246,19 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     assert!(!done && text.contains("s ago"), "{text}");
     assert_eq!(requests().await, before);
     tokio::time::sleep(Duration::from_secs(31)).await;
-    for (actor, _) in &map[2..] {
-        let (done, text) = asked(actor, &[]);
+    // The keeper may go back; the directory not to before the split, which the
+    // shards have made, whatever is accepted about lost writes.
+    let (keeper, directory) = (map[2].0, map[3].0);
+    let before = requests().await;
+    for more in [&[][..], &["--accept-lost-writes"]] {
+        let (done, text) = asked(directory, more);
+        let says = "is before a split or a merge that gave rows of kv/users.0 to kv/users.1";
+        assert!(!done && text.contains(says), "{text}");
+        assert!(text.contains("healthy ranges out of service"), "{text}");
+    }
+    assert_eq!(requests().await, before);
+    for (actor, more) in [(keeper, &[][..]), (directory, &["--accept-old-rows"])] {
+        let (done, text) = asked(actor, more);
         assert!(done && text.contains("which is held"), "{actor}: {text}");
         assert!(text.contains("Operation ID: "), "{actor}: {text}");
     }

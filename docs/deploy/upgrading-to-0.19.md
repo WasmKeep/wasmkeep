@@ -96,7 +96,8 @@ Change a script that asks the actor right after a restore: it must try again for
 longer than that.
 
 **One shard of a sharded map is not put back to before a split or a merge that moved
-its rows,** nor where the command cannot tell. It offers the first good moment.
+its rows,** nor its directory to before one that changed the map, nor where the
+command cannot tell. It offers the first good moment.
 `--accept-old-rows` restores all the same; `--accept-lost-writes` does not cover it
 ([more](backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
