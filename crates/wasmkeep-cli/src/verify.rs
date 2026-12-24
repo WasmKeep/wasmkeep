@@ -39,7 +39,9 @@ use object_store::path::Path as Key;
 use object_store::{ObjectMeta, ObjectStore};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use wasmkeep_cluster::local_heads::{Proof, Requirement, linked_back, prove};
+use wasmkeep_cluster::local_heads::{
+    Proof, Requirement, collected_by_its_holder, linked_back, prove,
+};
 use wasmkeep_cluster::node_lease::{NodeLeaseObject, OwnerObject};
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::replication::{
@@ -556,7 +558,10 @@ impl Report {
             } else {
                 " (history bodies not read: --deep reads them)"
             };
-            let what = if self.actor.is_some() {
+            let what = if self.actor.is_some() && !self.notes.is_empty() {
+                // A note says what a node would make of it.
+                "What the bucket holds of the actor"
+            } else if self.actor.is_some() {
                 "The actor"
             } else {
                 "The bucket"
@@ -1813,11 +1818,19 @@ impl Run {
         }
         // A witness or a tail (version 3, ADR 0046): acknowledged writes up
         // to the recorded head may still be on a witness, to be uploaded
-        // by the next hold before it restores. The bucket is not expected
-        // to hold the head yet, so it is not judged against it.
-        if record.carries() {
+        // by the next hold before it restores. Of an actor that a node
+        // holds, nothing is judged; of another, what a node would find.
+        let owed = record.carries();
+        let held = record.holder.is_some();
+        if owed && held {
             return actor;
         }
+        let note = |why: String| {
+            let mut found = self.found.lock().unwrap_or_else(|p| p.into_inner());
+            if found.notes.len() < MAX_PROBLEMS {
+                found.notes.push(format!("{}: {why}", spelled(&owner_key)));
+            }
+        };
         // ADR 0035, section 3, as a restore proves it.
         let floor = Requirement::of_record(&record);
         let proving: Vec<(SegmentId, Option<u64>)> = chain
@@ -1849,7 +1862,25 @@ impl Run {
                 let linked = plan
                     .snapshot
                     .is_some_and(|base| linked_back(floor.as_ref(), base, listing));
-                if !linked {
+                let collected = !linked
+                    && plan
+                        .snapshot
+                        .is_some_and(|base| collected_by_its_holder(floor.as_ref(), base, listing));
+                if collected {
+                    if !held {
+                        note(format!(
+                            "the recorded head (transaction {txid}) was collected by the node \
+                             that recorded it, and the snapshot it left shows it: a node of \
+                             0.18.5 or later serves this actor, an older one refuses it until \
+                             one of those has written to it, or released it"
+                        ));
+                    }
+                } else if !linked && owed {
+                    note(format!(
+                        "the bucket does not show the recorded head (transaction {txid}): no node \
+                         serves this actor before its witness has given what it holds"
+                    ));
+                } else if !linked {
                     actor.problems.push(problem(
                         spelled(&owner_key),
                         "recorded-head",
