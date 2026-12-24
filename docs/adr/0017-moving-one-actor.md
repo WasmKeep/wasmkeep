@@ -455,16 +455,35 @@ an operator moves an actor to b, then on to a; a, which listed the first
 request and not yet its end, receives the actor and moves it back to b.
 The later request is done and deleted, so the actor stays on b.
 
-So a node reads the request's key (one GET) before it closes a socket,
-releases the actor or takes one nobody holds. A request that is gone is
-forgotten and not acted on. A read that fails starts nothing; the next pass
-asks again. The key names one request once requests carry ids; before that,
-a new request to the same target has the same key, and is acted on as the
-request it is.
+So a node reads the request's key before it acts:
 
-What is left: a request replaced between that read and the release is still
-carried out, and the later one after it, except when the later one names
-the node that holds the actor at that moment: that node finds it done.
+- **Before it starts**: before it closes a socket, or takes an actor nobody
+  holds. A request that is gone is forgotten and not acted on. A read that
+  fails starts nothing, and the next pass asks again; once it has failed for
+  three periods, the node says so in its log, once per request.
+- **Right before the release**, for an operator's move of a resident actor.
+  Its sockets' closes, the events queued before the job and a batched
+  actor's flush lie between, tens of seconds at worst, time enough for an
+  operator to ask for something else. A request gone by then ends the move,
+  the actor kept; clients closed for it reconnect. A read that fails here
+  does not end the move, whose request stood when it began.
 
-**Test:** `tests/cluster/spread.rs`,
-`a_request_that_ended_does_not_take_the_actor_back`.
+The key names one request once requests carry ids; before that, a new
+request to the same target has the same key, and is acted on as the request
+it is.
+
+**Cost:** one GET to start, only once the target can take actors, and one
+before the release. A target that takes an actor nobody holds reads its
+ownership record first, on every pass as before, then the request once that
+record names nobody. A move the rebalance decides has no request and reads
+none.
+
+**What is left.** The time between the last read and the release: one write
+of the record. And the versions: it is the node that receives the actor
+that must read again. A node of 0.18 or before, in a rolling upgrade, still
+sends it back to an ended request's target.
+
+**Tests:** `tests/cluster/spread.rs`,
+`a_request_that_ended_does_not_take_the_actor_back`; the job's last read in
+`actor/moving/withdrawn_tests.rs`; the reads that fail in
+`cluster::tests::a_move_request_that_cannot_be_read_waits_and_is_said_once`.

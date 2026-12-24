@@ -3166,10 +3166,10 @@ async fn a_move_waits_for_a_target_past_its_horizon() {
 
 /// A move request is read again before it is acted on (ADR 0017, amendment
 /// of 2026-12-24). An operator moves an edge from c to b, then on to a. a
-/// listed the first request and, its reads of `control/changed` failing, has
-/// not listed since: it still has that request when the edge arrives. The
-/// edge stays on a. Before, a moved it back to b, where it stayed: the later
-/// request was done and deleted.
+/// listed the first request, and no listing lands on it since: it still has
+/// that request when the edge arrives, reads that it ended and forgets it.
+/// The edge stays on a. Before, a moved it back to b, where it stayed: the
+/// later request was done and deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_ended_does_not_take_the_actor_back() {
     use object_store::ObjectStoreExt as _;
@@ -3187,22 +3187,31 @@ async fn a_request_that_ended_does_not_take_the_actor_back() {
         wait_until(listed, Duration::from_secs(10)).await,
         "a never listed the first request"
     );
-    *of_a.fail_gets_of.lock().unwrap() = Some("control/changed".to_owned());
+    // No listing of the requests lands on a from now on, the one it makes
+    // every 20 periods included.
+    *of_a.delay_lists_of.lock().unwrap() = Some(("/moves".to_owned(), Duration::from_secs(600)));
     b.service.hold_takes_for_tests(false);
     eventually("the first move ended", async || {
         store.head(&first).await.is_err()
             && holder(&store, "edge", &edge).await.as_deref() == Some("b")
     })
     .await;
+    assert!(listed(), "a no longer has the first request");
     let second = request_move_of(&store, "edge", &edge, "a").await;
     eventually("the second move ended", async || {
         store.head(&second).await.is_err()
     })
     .await;
-    // Five passes of a's with the edge there, which act on what it listed.
+    // Only the read of its key makes a forget it.
+    eventually("a acted on the first request, or forgot it", async || {
+        a.service.moves_listed_for_tests().is_empty()
+            || holder(&store, "edge", &edge).await.as_deref() != Some("a")
+    })
+    .await;
+    // And a pass later the edge is still there.
     let passes = a.service.rebalance_passes_holding();
     eventually("a made its passes, or lost the edge", async || {
-        a.service.rebalance_passes_holding() >= passes + 5
+        a.service.rebalance_passes_holding() >= passes + 2
             || holder(&store, "edge", &edge).await.as_deref() != Some("a")
     })
     .await;
