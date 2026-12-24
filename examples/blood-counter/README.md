@@ -4,7 +4,7 @@ The [Rust counter](../counter) in Blood, with the
 [Blood SDK](../../sdks/blood) (experimental; its README has the tools to
 install and the limits). It passes the same black-box test
 (`crates/wasmkeep-server/tests/languages.rs`). The whole component is about
-69 KB ([measured](../../docs/languages.md#component-sizes)).
+70 KB ([measured](../../docs/languages.md#component-sizes)).
 
 ```bash
 (cd examples/blood-counter && ./build.sh)   # writes examples/blood-counter/counter.wasm (see sdks/blood/build.sh for the tools)

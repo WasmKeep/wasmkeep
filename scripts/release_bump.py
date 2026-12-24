@@ -70,6 +70,7 @@ PINNED = [
     'github.com/WasmKeep/wasmkeep/releases/download/v{v}/',
     'github.com/wasmkeep/wasmkeep/sdks/go@v{v}',
     '@wasmkeep/sdk@{v} ',
+    '--branch v{v} https://github.com/wasmkeep/wasmkeep',
     'ghcr.io/wasmkeep/wasmkeep:{v}',
     'github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v{v}',
     'wasmkeep-{v}-x86_64-unknown-linux-gnu',

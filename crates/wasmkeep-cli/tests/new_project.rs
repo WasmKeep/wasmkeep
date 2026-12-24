@@ -77,7 +77,11 @@ fn generate(args: &[&str]) -> (tempfile::TempDir, PathBuf) {
     let dir = temp.path().join("hits");
     // What every variant has, and what it tells the reader to run.
     let readme = read(&dir, "README.md");
-    for command in ["wasmkeep dev", "wasmkeep deploy"] {
+    for command in [
+        "wasmkeep dev",
+        "wasmkeep serve --project .",
+        "wasmkeep deploy",
+    ] {
         assert!(readme.contains(command), "README.md: no {command}");
         assert!(out.contains(command), "the next steps: no {command}: {out}");
     }
@@ -115,9 +119,9 @@ fn redirect_rust_sdk(temp: &Path) {
 fn check_crate(dir: &Path, front: bool) {
     let manifest = read(dir, "Cargo.toml");
     let pin = if front {
-        format!("wasmkeep-sdk = {{ version = \"{VERSION}\", default-features = false }}")
+        format!("wasmkeep-sdk = {{ version = \"={VERSION}\", default-features = false }}")
     } else {
-        format!("wasmkeep-sdk = \"{VERSION}\"")
+        format!("wasmkeep-sdk = \"={VERSION}\"")
     };
     assert!(manifest.contains(&pin), "{manifest}");
     assert!(manifest.contains("\n[workspace]\n"), "{manifest}");

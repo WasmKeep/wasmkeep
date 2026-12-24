@@ -29,7 +29,9 @@
 //!
 //! **An app that is not sealed pays nothing until the gate opens.** Until
 //! [`STATE_SEALING_BUILT`] no command seals an app, so nothing here asks the
-//! bucket anything, unless a restore meets a sealed object all the same.
+//! bucket anything, unless a restore meets a sealed object all the same, or the
+//! app's upgrade floor says that it is sealed. Such an app is then of a later
+//! release, and refused: its floor alone stops the start of this one.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -91,7 +93,8 @@ pub struct SealingConfig {
     #[doc(hidden)]
     pub on: bool,
     /// Whether a sealed app is served: not by a version that may send some of its
-    /// history in the clear. Tests turn it off to be one.
+    /// history in the clear, nor by one from before the release that lets an app be
+    /// sealed, whatever it can do. Tests turn it on, to be a later one.
     #[doc(hidden)]
     pub serves: bool,
     /// How long the app is still served once its current data key cannot be
@@ -105,7 +108,7 @@ impl Default for SealingConfig {
         Self {
             secrets: Vec::new(),
             on: STATE_SEALING_BUILT,
-            serves: SEALS_HISTORY,
+            serves: STATE_SEALING_BUILT && SEALS_HISTORY,
             stale_after: crate::secret_store::STALE_AFTER,
         }
     }
@@ -971,11 +974,11 @@ impl Sealing {
                         Block::new(
                             "version",
                             format!(
-                                "{} is encrypted in the bucket, and this version ({}) reads such \
-                                 history but does not write all of it: the app needs {} or later",
+                                "{} is encrypted in the bucket, and this version ({}) does not \
+                                 serve such an app: it needs {}",
                                 self.app,
                                 crate::VERSION,
-                                wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE
+                                wasmkeep_cluster::upgrade::sealing_release()
                             ),
                         )
                     });

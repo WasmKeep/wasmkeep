@@ -800,7 +800,10 @@ fn an_interrupted_write_aborts_the_events_transaction() {
         assert!(db.flushable().is_err());
     }
     // The guest's own ROLLBACK (an error handler's) is what happened: Ok.
-    assert_eq!(db.exec("ROLLBACK", &[]).unwrap(), 0);
+    // However it is written.
+    for rollback in ["ROLLBACK", "ROLLBACK TRANSACTION t1;", "/* x */ rollback"] {
+        assert_eq!(db.exec(rollback, &[]).unwrap(), 0, "{rollback}");
+    }
     let err = db.query("SELECT count(*) FROM t", &[]).unwrap_err();
     assert_eq!(err.kind, SqlErrorKind::NotAllowed, "{err:?}");
     // The event ends; the next one starts clean, with nothing of the

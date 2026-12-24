@@ -50,11 +50,20 @@ wit-bindgen c crates/wasmkeep-wit/wit --world actor --out-dir gen
 # WASI_SDK: a wasi-sdk 25 or later (scripts/install-wasi-sdk.sh DIR downloads one on Linux x86_64);
 # on Arch, clang, lld, wasi-libc, wasi-compiler-rt and wasm-component-ld work with SYSROOT=/usr/share/wasi-sysroot.
 CC=${CC:-$WASI_SDK/bin/clang}; SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
-"$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -Igen -Isdks/c \
+"$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug \
+  -Wl,--stack-first -Wl,-z,stack-size=1048576 -Igen -Isdks/c \
   app.c sdks/c/wasmkeep.c sdks/c/wasmkeep_kv.c sdks/c/wasmkeep_wire.c sdks/c/wasmkeep_workflow.c sdks/c/wasmkeep_patterns.c \
   gen/actor.c gen/actor_component_type.o -o actor.wasm
 wasmkeep serve --actor hits=actor.wasm
 ```
+
+**Keep `--stack-first` and the stack's size.** They give the actor 1 MiB for
+its local variables, as Rust and Zig do, and put it below everything else in
+memory: a call too deep, or a local array too large, traps, and the event
+ends with a 500. Without them, wasi-sdk 29 links a 64 KiB stack above the
+static data, and one that overflows runs over that data without an error. The
+memory of a stack that is not used is not taken: a resident counter takes the
+same with 64 KiB and with 1 MiB.
 
 ## API
 

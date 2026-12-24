@@ -1257,6 +1257,13 @@ Three rows in the gate table (ADR 0043, section 2):
   after it met a sealed object. ADR 0016 had no such line; the
   commands of sections 7 and 8 need it to refuse instead of turning a
   node into a 503.
+- **0.19 holds sections 2 to 7 and the nodes' part, and lets no app be sealed.** The
+  release that builds this record comes later, and has no number yet: the constant and
+  the rows of the build have one that no release could have. A node of 0.19 announces no
+  word, so `state seal` refuses beside one. It asks the bucket nothing about an app that
+  is not sealed. It does not start on an app that was finalized at that release; past that, it refuses the app as soon as the
+  floor's line or a sealed object says that it is sealed, whatever key it has. Its
+  commands read such an app and its backups, and write nothing into it.
 - **Before opt-in**, nothing differs: a mixed cluster across the release
   that builds it writes plain history, and going back is an ordinary
   rollback.

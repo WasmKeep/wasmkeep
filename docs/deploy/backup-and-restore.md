@@ -50,8 +50,9 @@ the backup. The recorded-head setting
 (`formats/<tenant>/<app>/recorded-head`) is not carried: after a restore into
 another prefix, run `wasmkeep app format --enable` again there.
 
-**Format 3**, from 0.19, is a run in which an app is encrypted in the bucket
-([below](#an-app-that-is-encrypted-in-the-bucket)). Every other run is written as
+**Format 3** is a run in which an app is encrypted in the bucket
+([below](#an-app-that-is-encrypted-in-the-bucket)). No release encrypts one yet;
+0.19 reads such a run. Every other run is written as
 before. **Upgrade your backup jobs to 0.19 before the first such run:** an older
 `wasmkeep` refuses it, with `unknown or inconsistent backup format` (the message
 names no version). On an archive that holds one, with an older `wasmkeep`:
@@ -162,8 +163,8 @@ records partial verification (of files too, below). Use full verification before
 From 0.19, `backup list` and `backup verify` say which version of `wasmkeep` wrote
 the run (`written by 0.19.0`; an older one says nothing of itself), `verify` also of
 a run that it refuses. Look there
-before you encrypt an app: a backup job that runs an older version can no longer back
-it up. It is for you to read, and nothing is refused by it. It tells of the runs in
+for a backup job that runs an older version: before 0.19, it can not back up an
+encrypted app. It is for you to read, and nothing is refused by it. It tells of the runs in
 this archive only, not of a job that writes to another, or has not run since. An
 older `wasmkeep` reads such a run as before.
 
@@ -289,8 +290,9 @@ and does not warn.
 ### An app that is encrypted in the bucket
 
 No release encrypts actor state in the bucket yet
-([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). Backups and
-restores of such an app are ready for it. They take the app's secrets key, the
+([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). 0.19 makes and
+verifies backups of such an app, and refuses to restore one: that takes the release
+that encrypts. They take the app's secrets key, the
 file `serve --secrets-key` takes: `create` and `restore` replay each actor.
 
 ```bash

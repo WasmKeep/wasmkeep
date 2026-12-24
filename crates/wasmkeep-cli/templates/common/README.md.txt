@@ -26,11 +26,19 @@ terminal:
 {{try}}
 ```
 
-## Deploy it
+## Put it on a server
 
-Choose `tenant` and `name` under `[app]` in `wasmkeep.toml` first: nodes
-find the app by them. Then, with nodes serving the bucket
-(https://docs.wasmkeep.dev/cluster.html):
+Choose `tenant` and `name` under `[app]` in `wasmkeep.toml` first: the app's
+data is kept under them. Then, on one server, copy the project with its built
+components and run
+
+```bash
+wasmkeep serve --project .
+```
+
+It needs no bucket (https://docs.wasmkeep.dev/deploy/single-node.html). With
+nodes that share a bucket (https://docs.wasmkeep.dev/cluster.html), deploy
+instead:
 
 ```bash
 wasmkeep deploy --bucket s3://my-bucket/prod

@@ -425,8 +425,9 @@ async fn an_app_whose_key_is_not_here_is_refused_by_the_name_of_that_key() {
     );
 }
 
-/// A version that does not seal what it writes serves no sealed app, whatever
-/// key it has.
+/// A version that is not to serve sealed apps, since it would write some of their
+/// history in the clear or is from before the release that has them, refuses one,
+/// whatever key it has.
 #[tokio::test]
 async fn a_version_that_does_not_seal_refuses_a_sealed_app() {
     let app = App::sealed(Use::Sealed).await;
@@ -437,7 +438,7 @@ async fn a_version_that_does_not_seal_refuses_a_sealed_app() {
         ..SealingConfig::default()
     });
     let why = refused(node.gate(1).await);
-    assert!(why.contains("does not write all of it"), "{why}");
+    assert!(why.contains("does not serve such an app"), "{why}");
     let (announces, line) = node.said();
     assert!(!announces, "it would seal nothing");
     assert_eq!(line.unwrap().refused.as_deref(), Some("version"));
@@ -451,7 +452,7 @@ async fn a_version_that_does_not_seal_refuses_a_sealed_app() {
     let object = app.seal(0, "wal").await;
     let opened = app.open(&node, 1, &object).await;
     assert!(
-        matches!(&opened, Err(NotOpened::Refused(why)) if why.contains("does not write all of it"))
+        matches!(&opened, Err(NotOpened::Refused(why)) if why.contains("does not serve such an app"))
     );
     refused(node.gate(1).await);
 }

@@ -1150,10 +1150,11 @@ pub const FORMATS: &[Format] = &[
     ),
     // A run of an app sealed in the bucket (ADR 0051): it carries the app's
     // wrapped data keys, and says under which each object is sealed. A reader
-    // of format 2 would restore the objects without the keys that open them.
+    // of format 2 would restore the objects without the keys that open them. 0.19
+    // reads one too, and no release before `STATE_SEALING_RELEASE` writes one.
     row(
         "backup run format 3",
-        m(0, 19),
+        STATE_SEALING_RELEASE,
         Rule::CliOnly,
         "a_run_of_an_encrypted_app_is_format_3_and_any_other_stays_as_it_was",
     ),
@@ -1211,12 +1212,13 @@ pub const FORMATS: &[Format] = &[
     ),
     // A history object sealed for an app that opted in (ADR 0051): opened by
     // a node's restore and by the CLI, and sealed by every writer of a node's
-    // (`wasmkeep-server`'s `cluster::sealing`). `since` is the minor whose `.0` holds every reader and writer of the form, a later
-    // one than this if they are not all in 0.19.0. The word also covers a node
-    // that has no secrets key: it announces it at no version.
+    // (`wasmkeep-server`'s `cluster::sealing`). `since` is the minor whose `.0`
+    // lets an app be sealed. 0.19 has the readers and most of the writers, and
+    // serves no such app. The word also covers a node that has no secrets key: it
+    // announces it at no version.
     row(
         "wasmkeep-sealed 1",
-        m(0, 19),
+        STATE_SEALING_RELEASE,
         Rule::Gate(&[crate::sealed_state::WORD]),
         "a_sealed_object_of_a_later_form_is_refused",
     ),
@@ -1227,7 +1229,7 @@ pub const FORMATS: &[Format] = &[
     // changes as the row above says.
     row(
         "wasmkeep-state-key 1",
-        m(0, 19),
+        STATE_SEALING_RELEASE,
         Rule::Gate(&[crate::sealed_state::WORD]),
         "a_wrapped_key_of_a_later_form_is_refused",
     ),
@@ -1245,17 +1247,28 @@ pub const FORMATS: &[Format] = &[
 
 /// Whether this build seals the state of an app that opts in (ADR 0051):
 /// every reader and every writer of history, on a node and in the CLI, does.
-/// Until then `wasmkeep state seal` and `wasmkeep state rotate-key` refuse,
-/// naming [`STATE_SEALING_RELEASE`]. Set by the change that opens the gate, in
+/// Until then `wasmkeep state seal` and `wasmkeep state rotate-key` refuse, and
+/// a node serves no app that is sealed. Set by the change that opens the gate, in
 /// a minor version's first release, and by nothing else: there is no flag or
 /// setting that turns it on.
 pub const STATE_SEALING_BUILT: bool = false;
 
-/// The release that seals state, as a build without it names it: the `since`
-/// of the rows `wasmkeep-sealed 1` and `wasmkeep-state-key 1`, and always
-/// above this build's version while [`STATE_SEALING_BUILT`] is off (a test
-/// holds both).
-pub const STATE_SEALING_RELEASE: Minor = m(0, 19);
+/// The release that seals state: the `since` of the rows `wasmkeep-sealed 1`,
+/// `wasmkeep-state-key 1` and `backup run format 3`, and always above this build's
+/// version while [`STATE_SEALING_BUILT`] is off (a test holds both). It has no
+/// number yet, and this one is none that a release could have: whoever opens the
+/// gate puts the real one here. What a person reads says [`sealing_release`].
+pub const STATE_SEALING_RELEASE: Minor = m(0, 1000);
+
+/// [`STATE_SEALING_RELEASE`] in words.
+#[must_use]
+pub fn sealing_release() -> String {
+    if STATE_SEALING_BUILT {
+        format!("WasmKeep {STATE_SEALING_RELEASE}")
+    } else {
+        "a later release of WasmKeep".into()
+    }
+}
 
 /// The row of [`FORMATS`] named `name`.
 pub fn format(name: &str) -> Option<&'static Format> {

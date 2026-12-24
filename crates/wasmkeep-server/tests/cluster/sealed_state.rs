@@ -337,30 +337,41 @@ async fn a_version_that_does_not_seal_everything_writes_nothing_into_a_sealed_ap
     assert_eq!(forms(&store).await, before);
 }
 
-/// This build, its gate closed, in an app that something else sealed: the app's
-/// floor says so, and the node reads that one at its start. So it seals what it
-/// writes from its first actor on, also one that it never saw.
+/// This build, its gate closed, given the right key, in an app that a later
+/// release sealed. The floor of such an app stops its start; past that one, the
+/// line in it or a sealed object does: it serves no actor, also none that it never
+/// saw, announces nothing, and writes nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_build_whose_gate_is_closed_seals_in_an_app_that_is_marked() {
+async fn a_build_whose_gate_is_closed_serves_no_encrypted_app() {
+    use wasmkeep_cluster::app_format::floor;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (key, _) = sealed_history(&store, 2, Use::Sealed).await;
-    let data = tempfile::tempdir().unwrap();
-    let as_built = move |cluster: &mut ClusterConfig| cluster.sealing.secrets = vec![key];
-    let node = node_that("now", &data, &store, as_built).await;
-    settle().await;
-    let write = async |name: &str| {
-        let path = format!("/actor/t/{name}/durable");
-        let r = send_runnable(node.addr, "POST", &path, "").await;
-        assert_eq!(r.status, 200, "{name}: {}", r.body);
-        r.body.trim().to_owned()
-    };
-    assert_eq!(write("new").await, "1");
-    assert_eq!(write("x").await, "3");
-    let written = forms(&store).await;
-    assert!(written.iter().any(|(name, _)| name.contains("/t/new/")));
-    assert!(written.iter().all(|(_, sealed)| *sealed), "{written:?}");
-    // It does not say that it could serve such apps: no gate opens on its word.
-    assert!(!info(&store, "now").await.can_sealed_state);
+    let before = forms(&store).await;
+    let at = StorePath::from("formats/default/default/floor");
+    let marked = store.get(&at).await.unwrap().bytes().await.unwrap();
+    let record = floor::decode_record(Some(&marked)).unwrap().unwrap();
+    assert!(record.sealed);
+    // Without the line, a sealed object says it.
+    for (id, floor) in [
+        ("marked", marked.clone()),
+        ("not", floor::encode(record.floor).into()),
+    ] {
+        store.put(&at, floor.into()).await.unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let key = key.clone();
+        let as_built = move |cluster: &mut ClusterConfig| cluster.sealing.secrets = vec![key];
+        let node = node_that(id, &data, &store, as_built).await;
+        settle().await;
+        let first = if id == "marked" { "new" } else { "x" };
+        for name in [first, "x", "new"] {
+            let path = format!("/actor/t/{name}/durable");
+            let r = send(node.addr, "POST", &path, "").await;
+            assert_eq!(r.status, 503, "{id} {name}: {}", r.body);
+        }
+        says(&store, id, Some("version")).await;
+        assert!(!info(&store, id).await.can_sealed_state);
+        assert_eq!(forms(&store).await, before);
+    }
 }
 
 /// Every writer of history there is, in an app that takes sealed objects only,

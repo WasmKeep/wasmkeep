@@ -37,21 +37,30 @@ pub struct CommandArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
+    /// The app, TENANT/APP.
     #[arg(value_name = "TENANT/APP", value_parser = crate::parse_app)]
     app: (String, String),
+    /// The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come
+    /// from the AWS_* environment variables. It is only read.
     #[arg(long)]
     bucket: String,
+    /// Where the states go: `parquet`, local files; or `postgres`, a database.
     #[arg(long, value_enum)]
     to: Target,
+    /// With --to parquet: the directory of the files, for this feed alone.
     #[arg(long, required_if_eq("to", "parquet"), conflicts_with = "dsn_env")]
     out: Option<PathBuf>,
+    /// With --to parquet: the directory where the feed keeps what it has already
+    /// exported.
     #[arg(long, required_if_eq("to", "parquet"), conflicts_with = "dsn_env")]
     state: Option<PathBuf>,
     /// Environment variable containing the PostgreSQL connection string.
     #[arg(long, required_if_eq("to", "postgres"))]
     dsn_env: Option<String>,
+    /// Only these classes, separated by commas. Default: every class.
     #[arg(long, value_delimiter = ',')]
     classes: Vec<String>,
+    /// The largest actor database it reads, in bytes.
     #[arg(long, default_value_t = 2 << 30)]
     max_bytes: u64,
     /// Concurrent history LIST ranges after the first poll (1-64); 1 is sequential.
@@ -76,8 +85,10 @@ pub struct Args {
 enum FeedCommand {
     /// Keep each actor's latest state, without reading the bucket.
     Compact {
+        /// The feed's directory of Parquet files, as --out of `wasmkeep feed`.
         #[arg(long)]
         out: PathBuf,
+        /// The feed's state directory, as --state of `wasmkeep feed`.
         #[arg(long)]
         state: PathBuf,
     },

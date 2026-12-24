@@ -19,6 +19,20 @@
 
 ### Added
 
+- **`wasmkeep serve --project PATH` puts a project on one server without a bucket.**
+  Copy `wasmkeep.toml` and the built components, and start it. The app's rules are the
+  file's, so a class without `access` is closed. The data goes on when you add a bucket
+  later ([One server](../deploy/single-node.md)).
+- **[Your first hour](../tutorials/first-actor.md)** replaces "Your first actor": one
+  page from the download to a restored backup, in Rust or TypeScript, with nothing to
+  clone. Every command on it is run nightly.
+- New page: [What it costs to run](../deploy/cost.md).
+- **Actors in Goose (experimental)**: the [Goose SDK](../../sdks/goose/README.md), a
+  counter and a pinned installer, for Goose v2026.6. Storage, alarms and outbound HTTP;
+  no WebSockets, actor calls or pattern clients yet. A growing array holds up to 4 MB
+  unless `GOOSE_STACK` says otherwise; one that outgrows it ends the event with a 500.
+- The Blood and Goose SDKs have `exec_durable`, for the writes an answer promises, and
+  their counters use it.
 - **Actors in Blood (experimental)**: the [Blood SDK](../../sdks/blood/README.md), a
   counter and a pinned installer, for Blood 0.0.22. Storage, alarms and outbound HTTP;
   no WebSockets, actor calls or pattern clients yet. Its counter passes the shared
@@ -39,23 +53,24 @@
   it yet
   ([backups](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#957](https://github.com/WasmKeep/wasmkeep/pull/957)).
-- **`backup restore` and `actor restore` take such an app too,** with
-  `--secrets-key`, and `--from-secrets-key` where the backup has another. It comes
-  back encrypted. A backup of one carries its data keys, wrapped, and needs the
-  secrets key alone. It is backup format 3, which a `wasmkeep` before 0.19 refuses;
-  it reads every other backup as before
-  ([restoring one](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
+- **A backup of such an app is a run of format 3,** which carries its data keys,
+  wrapped. A `wasmkeep` before 0.19 refuses one; 0.19 makes and verifies it, and
+  leaves restoring it to the release that encrypts. Every other backup is written and
+  read as before
+  ([more](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
+- **`actor restore` refuses below the app's upgrade floor,** as every other command that
+  writes does: a `wasmkeep` older than the version an app was finalized at staged a
+  restore into it before.
 - **A backup says which version wrote it:** `backup list` and `backup verify` show it.
-  Look there for a backup job that still runs an older version before you encrypt an
-  app. An older `wasmkeep` reads such a backup as before
+  Look there for a backup job that still runs an older version. An older
+  `wasmkeep` reads such a backup as before
   ([more](../deploy/backup-and-restore.md#online-archives),
   [#1013](https://github.com/WasmKeep/wasmkeep/pull/1013)).
 - **`wasmkeep cluster diagnose --app TENANT/APP`** says, on each node, whether its
   credentials and its secrets key will do for an app whose state is encrypted in the
-  bucket: run it before you encrypt one. It names the right that is missing, and
-  writes nothing. A node that may not read an app's data keys warns at start and
-  serves the app as before (`wasmkeep_state_keys_denied`)
+  bucket, which a later release will do. It names the right that is missing, and
+  writes nothing. No node looks for it by itself in 0.19
   ([before you encrypt](../deploy/encrypted-state.md),
   [#1016](https://github.com/WasmKeep/wasmkeep/pull/1016)).
 - **`wasmkeep cluster status` warns of a node with `--no-secrets` beside others** of
@@ -64,6 +79,13 @@
 
 ### Changed
 
+- Every option of `wasmkeep --help` says what it does. About 30 of them, in `backup`,
+  `feed`, `actor` and `deploy`, said nothing.
+- `wasmkeep new --lang rust` pins the SDK to its exact version (`=`). In a project you
+  already have, write `wasmkeep-sdk = "=VERSION"`.
+- When a port is taken, `serve` and `dev` name it and the option that chooses another.
+- The toolchain image's page says how to use it on macOS, and its Docker command for
+  `wasmkeep dev` publishes the port.
 - **An actor that waits for a lost witness is no longer called whole.** `cluster
   verify` names each one, and `actor where` says for which node it waits, when that
   node was last heard of, and which command ends the wait. Exit codes are as before
@@ -131,6 +153,25 @@
 
 ### Fixed
 
+- **`wasmkeep actor delete` can no longer delete an actor created after it answered
+  "nothing was deleted".** If the actor was just being removed when you asked, and a
+  client used the same name again at once, a second node could still carry the delete
+  out, and writes already acknowledged were lost. In every version since 0.15; during an
+  upgrade, until every node runs this one.
+- **Build your C and D actors again.** The build command given for C since 0.1.0, in the
+  C SDK's archive too, and the one for D let a call stack that overflows run over the
+  actor's own static data without an error, with wasi-sdk 29 and other linkers that put
+  the stack above the data. Use the command of this release, or add
+  `-Wl,--stack-first -Wl,-z,stack-size=1048576` to yours: an overflow then ends the
+  event with a 500, and the stack is 1 MiB instead of 64 KiB. To see whether a component
+  has the fault: `python3 -I scripts/check-call-stack.py actor.wasm`. Only that actor's
+  memory was ever at risk, not another actor's nor the node's. Actors in Rust and Zig
+  need nothing.
+- **After an error rolled an event's transaction back, its next statements are refused at
+  once.** Before, SQLite prepared each of them first, and the time it took did not count
+  in the event's SQL CPU budget.
+- **The snapshot script of "One server" stops with an error** when it finds no database or
+  cannot copy one, and copies the actors' files too.
 - **An idle limit no longer deletes the parts of an aggregation tree or of a large
   room.** If a class of one has `expire-after-idle`, **first take the limit off with a
   deploy**, then upgrade. Before, a leaf that expired lost everything added to it

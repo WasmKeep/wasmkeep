@@ -68,20 +68,13 @@ Each complete run in the list ends with `, written by VERSION`, and `verify` beg
 a line `RUN: written by VERSION`. Change a script that matches the end of a line of
 `list`, or takes the first line of `verify`.
 
-## If you mean to encrypt an app's state
+## Encrypting an app's state
 
-The upgrade encrypts nothing and stops nothing. Before you run `wasmkeep state seal`
-for an app, see that every node of it may GET and LIST
-`formats/<tenant>/<app>/state-keys/`: credentials that are limited by prefix may not
-reach there.
-
-- A node says so: a warning in its log at start, and `wasmkeep_state_keys_denied` at 1
-  for the app. It serves the app as before, until `state seal` has begun on it.
-- `wasmkeep cluster diagnose --bucket URL --app TENANT/APP`, on each node, names the
-  right that is missing.
-
-[All that must be true first](encrypted-state.md): rights, keys, jobs, and a copy of
-the key.
+**0.19 encrypts nothing**, and nothing has to be done for it. If you mean to encrypt an
+app with a later release, you can [prepare it](encrypted-state.md) now: rights, keys and
+jobs. `wasmkeep cluster diagnose --bucket URL --app TENANT/APP`, on each node, says what
+is missing. Nothing else does: a 0.19 node does not look for those rights and does not
+warn.
 
 ## `actor restore`
 

@@ -4,8 +4,8 @@ Most applications are well served by stateless servers in front of
 Postgres, with Valkey (or Redis) for caching, queues and pub/sub. WasmKeep
 does not replace that stack. It is for the parts of an application where
 that stack gets awkward: state that many requests fight over, connections
-that must meet in one place, timers that must fire exactly when they
-should, and code or data that must stay isolated per customer.
+that must meet in one place, timers that must fire even if their server dies,
+and code or data that must stay isolated per customer.
 
 The short version:
 
@@ -159,6 +159,10 @@ a tool or a person, then acting again. That is an actor.
   MinIO, without outbound network at run time.
 
 ### Customer code in a SaaS product
+
+**Not yet for code you do not trust**: read the [security
+model](security.md) first. The model fits; the isolation between hostile
+tenants is not promised today.
 
 - **One actor per** tenant or plugin instance.
 - **Keeps**: the plugin's own data, separate from every other tenant.

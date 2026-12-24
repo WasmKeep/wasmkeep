@@ -122,10 +122,11 @@ REVIEWED_PATHS = {
     "docs/deploy/front-door.md": {"/actor"},
     "docs/deploy/single-node.md": {
         "/var/lib/wasmkeep",
-        "/var/lib/wasmkeep/classes/", "/var/lib/wasmkeep/classes/chat_room.wasm",
-        "/var/lib/wasmkeep/classes/counter.wasm", "/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache",
-        "/backup/$db",
+        "/var/lib/wasmkeep/app", "/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache",
+        "/var/lib/wasmkeep/data/state", "/var/lib/wasmkeep/data/state.before", "/var/lib/wasmkeep/data/",
+        "/var/backups/wasmkeep", "/var/backups/wasmkeep/2027-01-31-0300/state",
     },
+    # A route of the page as it was before 0.19 (--range reads old commits too).
     "docs/tutorials/first-actor.md": {"/?who=alice"},
     # The React tutorial's source files: URL paths and a regular expression
     # literal, and the dev server's proxy address, none of them files.
@@ -157,8 +158,10 @@ REVIEWED_LITERALS = {
     CHANGELOG: ("`~/.wasi-sdk`",),
     # A Redis URL's database index, not a filename.
     "docs/connect-redis.md": ("`/0` to `/9999`",),
+    # Where the first hour installs the binary: a common place in anyone's home.
+    "docs/tutorials/first-actor.md": ("~/.local/bin/", "~/.local/bin", "${f%.tar.gz}/wasmkeep"),
     "docs/deploy/single-node.md": (
-        '/backup/$(dirname "$db")', "/var/lib/wasmkeep/{classes,data,cache}",
+        '"/var/backups/wasmkeep/$(date +%F-%H%M)"',
     ),
     # Reviewed sed programs, a find glob, suffix removal and a dirname-based
     # relative path contain slash-delimited syntax, not absolute filenames.

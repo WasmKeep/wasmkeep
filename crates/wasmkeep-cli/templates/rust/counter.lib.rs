@@ -10,7 +10,7 @@ use wasmkeep_sdk::{Actor, storage};
 struct Counter;
 
 impl Actor for Counter {
-    /// Runs before the actor's first request, every time it starts.
+    /// Runs before an actor's first request, once for each version of the code.
     fn on_init() -> Result<(), String> {
         storage::exec(
             "CREATE TABLE IF NOT EXISTS counter (

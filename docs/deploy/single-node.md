@@ -2,8 +2,12 @@
 
 WasmKeep on one Linux machine, behind a reverse proxy that terminates TLS,
 run by systemd. This is the right setup for most projects: one node serves
-thousands of requests per second (see [benchmarks](../benchmarks.md)), and
-adding a bucket gives it continuous off-machine backups.
+thousands of requests per second (see [benchmarks](../benchmarks.md)). It needs
+no bucket (from 0.19); adding one later gives it continuous off-machine copies, and keeps
+the data you have ([step 5](#5-add-a-bucket)).
+
+This page serves the project of [your first hour](../tutorials/first-actor.md),
+`my-team/hits`. Your own `wasmkeep.toml` takes its place.
 
 > **Alpha.** Fine for side projects and staging; keep a backup of any
 > data you care about.
@@ -52,7 +56,7 @@ Then a system user and its directories:
 
 ```bash
 sudo useradd --system --home-dir /var/lib/wasmkeep --shell /usr/sbin/nologin wasmkeep
-sudo install -d -o wasmkeep -g wasmkeep /var/lib/wasmkeep/classes/
+sudo install -d /var/lib/wasmkeep/app
 sudo install -d -m 0700 -o wasmkeep -g wasmkeep /var/lib/wasmkeep/data /var/lib/wasmkeep/cache
 ```
 
@@ -64,13 +68,34 @@ mode of a directory that exists. The cache directory holds native code the
 server runs: it loads from it only while the directory and its files belong
 to the service's user and no one else can write to them.
 
-Copy your components (built as in each SDK's README) into
-`/var/lib/wasmkeep/classes/`. The unit below serves two: the counter, which
-a release carries prebuilt (`counter.wasm`, downloaded like the binary),
-and a chat room built from [`examples/chat-room`](../../examples/chat-room);
-leave the chat lines out to serve the counter alone.
+## 2. Copy the project
 
-Configuration and secrets for a class (API keys, webhook URLs: see
+The server needs `wasmkeep.toml` and the files it names: each `component`, each
+`config`, the `[assets]` directory. It builds nothing, so build on your machine
+(`wasmkeep dev` does). In Rust:
+
+<!-- test: pack-rust -->
+```bash
+tar czf hits.tar.gz wasmkeep.toml counter/target/wasm32-wasip2/release/counter.wasm
+```
+
+In TypeScript:
+
+<!-- test: pack-typescript -->
+```bash
+tar czf hits.tar.gz wasmkeep.toml counter.wasm
+```
+
+Then unpack it on the server:
+
+```bash
+scp hits.tar.gz server:
+ssh -t server sudo tar xzf hits.tar.gz -C /var/lib/wasmkeep/app --no-same-owner
+```
+
+The files are root's: the service reads its code and cannot change it.
+
+Values that must stay out of `wasmkeep.toml` (API keys, webhook URLs: see
 [Configuration and secrets](../concepts.md#configuration-and-secrets)) go in
 a file only the service can read, and cannot rewrite: root's (`0640`,
 group `wasmkeep`). The server refuses a file other users can open, a file
@@ -79,25 +104,16 @@ owns it (that one is `0600`):
 
 ```bash
 sudo install -d -m 750 -o root -g wasmkeep /etc/wasmkeep
-sudo install -m 640 -o root -g wasmkeep /dev/null /etc/wasmkeep/chat.env
-sudoedit /etc/wasmkeep/chat.env       # NAME=value lines
+sudo install -m 640 -o root -g wasmkeep /dev/null /etc/wasmkeep/counter.env
+sudoedit /etc/wasmkeep/counter.env       # NAME=value lines
 ```
 
-An app that keeps its secrets in the bucket (`--app`, see
-[Secrets in the bucket](../cluster-deploying.md#secrets-in-the-bucket)) also needs a
-secrets key on the node. The key file is `0600` and owned by the service's
-user, or, from 0.18, root's as an env file is (`0640`). Create it once and hand it over:
+Give it to a class with `--env counter=/etc/wasmkeep/counter.env`, to the front
+with `--front-env FILE`. `.env.local` is for `wasmkeep dev`: the server never
+reads it. A class or a front whose `requires` names a value that is missing
+answers 503 until you give it and restart, as a deployed one does.
 
-```bash
-sudo wasmkeep secrets new-key --out /etc/wasmkeep/secrets.key
-sudo chown wasmkeep:wasmkeep /etc/wasmkeep/secrets.key   # stays 0600
-```
-
-and add `--secrets-key /etc/wasmkeep/secrets.key` to `ExecStart`. Keep a copy
-of the key off the machine: without it the sealed secrets in the bucket
-cannot be opened.
-
-## 2. Run it with systemd
+## 3. Run it with systemd
 
 `/etc/systemd/system/wasmkeep.service`:
 
@@ -111,19 +127,17 @@ Wants=network-online.target
 User=wasmkeep
 Group=wasmkeep
 ExecStart=/usr/local/bin/wasmkeep serve \
-  --actor chat=/var/lib/wasmkeep/classes/chat_room.wasm \
-  --actor counter=/var/lib/wasmkeep/classes/counter.wasm \
+  --project /var/lib/wasmkeep/app \
   --data-dir /var/lib/wasmkeep/data \
   --cache-dir /var/lib/wasmkeep/cache \
-  --env chat=/etc/wasmkeep/chat.env \
   --listen 127.0.0.1:8080
 Environment=RUST_LOG=info
 Restart=on-failure
 # Files the service creates (databases, scratch copies, cache) are its own.
 UMask=0077
 # SIGTERM: in-flight requests get up to 10 s, then actors finish their
-# queued events (up to 10 s more) and, in a cluster, hand over. Give it room.
-TimeoutStopSec=30
+# queued events (up to 10 s more) and, with a bucket, hand over. Give it room.
+TimeoutStopSec=35
 LimitNOFILE=65536
 # Hardening. Do not add MemoryDenyWriteExecute (Wasmtime maps compiled code
 # executable) or a LimitAS (the instance pool reserves a lot of virtual
@@ -163,7 +177,7 @@ sudo systemctl enable --now wasmkeep
 journalctl -u wasmkeep -f          # logs; RUST_LOG=debug for more
 curl localhost:8080/_wasmkeep/health   # ok
 curl localhost:8080/_wasmkeep/ready    # ready (see docs/monitoring.md)
-curl -X POST localhost:8080/actor/counter/hello
+curl localhost:8080/actor/counter/hello
 ```
 
 The first start compiles each component and caches the result in
@@ -182,7 +196,27 @@ the proxy, add `AmbientCapabilities=CAP_NET_BIND_SERVICE` and the same
 capability to `CapabilityBoundingSet`. `systemd-analyze security wasmkeep`
 shows what the unit still allows.
 
-## 3. Put a reverse proxy in front
+### What the file means here
+
+`serve --project` runs the app as a deployed version runs: its front, its rules,
+its configuration, its `requires`, its `[limits]`. A class without `access` is
+`internal`: no request from outside reaches it. The app has its own name on
+disk, `state/<tenant>/<app>/`, so do not change `tenant` and `name` later. What
+is different without a bucket:
+
+| In `wasmkeep.toml` | Without a bucket |
+| --- | --- |
+| `expire-after-idle` | The start is refused: no idle actor would be deleted. Delete old data in the class, on an alarm |
+| `writes = "peer-held"` | The start is refused: there is no second node to hold a write |
+| `writes = "batched"`, `apart-from`, `spread` | They change nothing on one node, and the log says so once |
+| `[assets]` | Served from the directory, without compressed variants |
+| `[connections]` | Each URL comes from `--connection NAME=FILE` |
+| `build`, `watch`, `[dev]` | Not used: they are for `wasmkeep dev` and `wasmkeep deploy` |
+
+`wasmkeep secrets` and `wasmkeep deploy` need a bucket. A key that WasmKeep does
+not know stops the start, as everywhere.
+
+## 4. Put a reverse proxy in front
 
 WasmKeep speaks plain HTTP/1.1 and listens on localhost by default. Let a
 reverse proxy handle TLS and public traffic. With
@@ -207,8 +241,8 @@ location / {
 }
 ```
 
-Every actor is reachable by anyone who knows its address, and a request to
-a new name creates that actor. Put authentication in your actors, or in the
+Every actor of an `open` class is reachable by anyone who knows its address, and
+a request to a new name creates that actor. Put authentication in your actors, or in the
 proxy. In an actor: give the class a token with `--env`, and compare the
 `Authorization` header with it in `fetch` without stopping at the first
 differing byte (Watch's hub does this, `examples/watch/hub`). Calls between
@@ -218,10 +252,10 @@ the host sets and strips from outside requests, so an actor can accept some
 changes only from another class.
 
 Classes whose actors only other actors should create (a per-user actor
-created at sign-up, a worker the scheduler starts) take `--access
-CLASS=existing`: a request for an unknown name answers 404 and creates
-nothing, so no one can fill the disk one name at a time. `--access
-CLASS=internal` keeps a class away from outside requests entirely.
+created at sign-up, a worker the scheduler starts) take `access = "existing"`
+in `wasmkeep.toml`: a request for an unknown name answers 404 and creates
+nothing, so no one can fill the disk one name at a time. `internal`, the default,
+keeps a class away from outside requests entirely.
 
 Actors' outbound HTTP reaches public addresses only, and not this
 machine's own, even public: a service closed only by the provider's
@@ -236,23 +270,32 @@ Ports other protocols use (mail on 25, 465 and 587, SSH, FTP and the rest
 of the list browsers block) are refused too; `--allow-outbound-port 587`
 opens one, for a mail relay your actors call over HTTP.
 
-## 4. Back up the data
+## 5. Add a bucket
 
-Each actor is one SQLite file:
-`<data-dir>/state/<tenant>/<app>/actors/<class>/<name>.db` (`default/default`
-without `--app`). Two ways to
-keep copies:
+A snapshot (step 6) is as old as its last run. With an S3-compatible bucket
+(AWS S3, Cloudflare R2, MinIO: [what it must do](buckets.md)), the node uploads
+each event's writes, a durable write is answered once it is in the bucket, and a
+lost disk is restored from it. The app is then a deployed one: no copy, no
+restart for a new version, and online backups. It is a one-node cluster.
 
-**Continuous, to a bucket (recommended).** Run the node as a one-node
-cluster: every event's writes are uploaded to an S3-compatible bucket
-(AWS S3, Cloudflare R2, MinIO, anything with conditional writes), and a
-lost disk is restored from it on the next request to each actor. Add to
-`ExecStart`:
+From the project's directory, with the bucket's `AWS_*` variables set:
+
+```bash
+wasmkeep deploy --bucket s3://my-bucket/wasmkeep
+```
+
+In the unit, put these lines in the place of `--project`, and keep the same
+`--data-dir`:
 
 ```text
-  --node-id vps-1 --advertise http://127.0.0.1:8080 --bucket s3://my-bucket/wasmkeep \
-  --cluster-listen 127.0.0.1:7443 --cluster-advertise https://127.0.0.1:7443
+  --app my-team/hits --bucket s3://my-bucket/wasmkeep \
+  --node-id vps-1 --advertise http://127.0.0.1:8080 \
+  --cluster-listen 127.0.0.1:7443 --cluster-advertise https://127.0.0.1:7443 \
 ```
+
+The data goes on where it was. **An actor's data reaches the bucket when the
+actor is next used**, not at the start: keep the disk and the snapshots until
+the actors that matter have each had a request or an alarm.
 
 With `--node-id`, a start also checks its node id in the bucket before it
 listens, for up to 15 s: all of it the first time or after a crash, and
@@ -273,6 +316,20 @@ Environment=AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=auto
 Environment=AWS_ENDPOINT=https://<account>.r2.cloudflarestorage.com
 ```
 
+Secrets can then live in the bucket too, sealed
+([Secrets in the bucket](../cluster-deploying.md#secrets-in-the-bucket)), and the
+node needs their key. The key file is `0600` and owned by the service's
+user, or, from 0.18, root's as an env file is (`0640`):
+
+```bash
+sudo wasmkeep secrets new-key --out /etc/wasmkeep/secrets.key
+sudo chown wasmkeep:wasmkeep /etc/wasmkeep/secrets.key   # stays 0600
+```
+
+Add `--secrets-key /etc/wasmkeep/secrets.key` to `ExecStart`, and keep a copy
+of the key off the machine: without it the sealed secrets in the bucket
+cannot be opened.
+
 The bucket is then the only copy that survives the machine, and it needs
 a backup of its own:
 [Back up and restore a cluster's bucket](backup-and-restore.md).
@@ -282,27 +339,75 @@ more servers later means starting them on the same bucket, with
 `--advertise` set to an address the others can reach
 ([three nodes](three-nodes.md)).
 
-**Snapshots.** Without a bucket, copy the files with SQLite's online
-backup, which is safe while the server runs:
+## 6. Take snapshots
 
+Without a bucket, this is your backup. Each actor is one SQLite file:
+`<data-dir>/state/<tenant>/<app>/actors/<class>/<name>.db`. Its newest writes can
+be in a second file beside it, so a plain `cp` of a live database can lose them
+or give a corrupt copy. SQLite's online backup is safe while the server runs.
+Install the `sqlite3` command, and save this as `/usr/local/bin/wasmkeep-snapshot`:
+
+<!-- test: snapshot -->
 ```bash
-cd /var/lib/wasmkeep/data
-find state -name '*.db' | while read -r db; do
-  mkdir -p "/backup/$(dirname "$db")"
-  sqlite3 "$db" ".backup '/backup/$db'"
-done
+#!/usr/bin/env bash
+# wasmkeep-snapshot DATA_DIR TO: copies every actor's database and file
+set -euo pipefail
+to=$(realpath -m "$2")
+cd "$1"
+list=$(mktemp)
+trap 'rm -f "$list"' EXIT
+find state -type f -name '*.db' > "$list"
+[ -s "$list" ] || { echo "wasmkeep-snapshot: no database under $PWD/state" >&2; exit 1; }
+[ ! -e "$to" ] || { echo "wasmkeep-snapshot: $to exists already" >&2; exit 1; }
+while IFS= read -r db; do
+  [ -e "$db" ] || continue   # deleted since the list was made
+  mkdir -p "$to.partial/${db%/*}"
+  sqlite3 -bail "$db" ".backup '$to.partial/$db'"
+  [ "$(sqlite3 "$to.partial/$db" 'PRAGMA integrity_check')" = ok ]
+done < "$list"
+# Files the actors store (docs/files.md), after the databases that name them.
+find state -type f ! -name '*.db' ! -name '*.db-*' -exec cp --parents {} "$to.partial/" \;
+mv "$to.partial" "$to"
+echo "$(find "$to" -name '*.db' | wc -l) databases copied to $to"
 ```
 
-A plain `cp` of a live database can produce a corrupt copy.
+It stops with an error, and leaves no `TO` (only `TO.partial`), if it finds no database or cannot
+copy one. Run it as the service's user, from a timer or cron, then send the copy
+to another machine:
 
-## 5. Updating
+```bash
+sudo chmod 755 /usr/local/bin/wasmkeep-snapshot
+sudo install -d -m 700 -o wasmkeep -g wasmkeep /var/backups/wasmkeep
+sudo -u wasmkeep wasmkeep-snapshot /var/lib/wasmkeep/data "/var/backups/wasmkeep/$(date +%F-%H%M)"
+```
 
-- **New component version**: replace the `.wasm` and
-  `systemctl restart wasmkeep`. Each actor runs `on-init` again on its next
-  event, so migrations happen lazily, per actor.
-- **No-restart deploys** need a bucket: `wasmkeep deploy --app acme/shop ...`
-  uploads a version, and nodes started with `--app acme/shop` switch to it
-  within seconds, actor by actor (see [Running a cluster](../cluster-deploying.md#deploying)).
+Each actor is copied at its own moment. To restore a snapshot, stop the service,
+put the old state aside, copy the snapshot's in its place, and start:
+
+```bash
+sudo systemctl stop wasmkeep
+sudo mv /var/lib/wasmkeep/data/state /var/lib/wasmkeep/data/state.before
+sudo cp -a /var/backups/wasmkeep/2027-01-31-0300/state /var/lib/wasmkeep/data/
+sudo systemctl start wasmkeep
+```
+
+Try it once before you need it, on another machine: any `wasmkeep serve --project`
+on a data directory that holds only this `state` serves the copy. Start it with
+`--no-alarms`, so that it does not send what the real one sends.
+
+With a bucket, use [online archives](backup-and-restore.md#online-archives) and
+not this: a node that has a bucket follows the bucket, not its disk.
+
+## 7. Updating
+
+- **Your app, without a bucket**: copy the new files over the old ones and
+  `sudo systemctl restart wasmkeep`. Clients get your proxy's 502 until the
+  service listens again, and open WebSockets close; clients reconnect. A new
+  version of a class runs its `init` once in each actor, before the actor's next
+  request, so a migration happens actor by actor.
+- **Your app, with a bucket**: `wasmkeep deploy`, and nothing stops: the node
+  switches to the new version within seconds, actor by actor
+  ([Deploying](../cluster-deploying.md#deploying)).
 - **New WasmKeep binary**: install it and restart. Open WebSockets are
   closed; clients reconnect.
 
@@ -319,3 +424,11 @@ about twice the memory. At most
 `--max-instances` actors (1,000 by default) are resident at once; raise it
 if more are active within the idle timeout, and budget the memory. CPU
 scales with request rate.
+
+## Without a project file
+
+`wasmkeep serve --actor counter=counter.wasm` serves a component with no
+`wasmkeep.toml`. It is a quick way to try one. It has three limits: a class is
+open to everyone unless you add `--access counter=internal`; the data is under
+`default/default`, not under an app's name; and an online backup of
+`default/default` cannot be restored. Give an app you keep a project file.

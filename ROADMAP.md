@@ -105,9 +105,10 @@ In no fixed order, and with no date:
   lists every known case.
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
-  It is planned for 0.20, after 0.19. Backups, restores and checks of an encrypted
-  app are in the sources, and so are its keys; the nodes' part is being built.
-  No release encrypts anything yet.
+  It comes after 0.19 and after a release that only makes things smaller. Backups,
+  restores and checks of an encrypted app are in the sources, and so are its keys;
+  the nodes' part is being built. No release encrypts anything yet, and 0.19 serves no
+  encrypted app.
 - **An app's files encrypted too**, after its actor state
   ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
   Until then, files stay readable in the bucket.

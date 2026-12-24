@@ -17,12 +17,18 @@ pub(crate) struct RestoreArgs {
     resume: Option<String>,
     /// CLASS/NAME (or default/CLASS/NAME without --app).
     actor: String,
+    /// The app, TENANT/APP. Default: the implicit app `default/default`.
     #[arg(long, value_parser = crate::parse_app)]
     app: Option<(String, String)>,
+    /// The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come
+    /// from the AWS_* environment variables.
     #[arg(long)]
     bucket: String,
+    /// Go back to this transaction, by its number in `actor history`. Or --at, or --from.
     #[arg(long, conflicts_with = "at", value_parser = clap::value_parser!(u64).range(1..))]
     txid: Option<u64>,
+    /// Go back to this moment: a time (RFC 3339, 2027-01-31T09:30:00Z) or an age (-15m,
+    /// -2h, -1d).
     #[arg(long, allow_hyphen_values = true)]
     at: Option<String>,
     /// Backup destination instead of live history.
@@ -31,6 +37,8 @@ pub(crate) struct RestoreArgs {
     /// The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the live bucket, which keeps the environment's.
     #[arg(long, value_name = "FILE", requires = "from")]
     from_env: Option<std::path::PathBuf>,
+    /// With --from: the run to take the actor from, by its id from `backup list`.
+    /// Default: the latest.
     #[arg(long, requires = "from")]
     run: Option<String>,
     /// Refuse if the owner's flushed head changed (GEN:TXID).
@@ -148,6 +156,12 @@ async fn execute(
             wasmkeep_cluster::actor_restore::NEEDS.join(", ")
         );
     }
+    // As every other command that writes: not below the app's upgrade floor.
+    let readers =
+        wasmkeep_server::apps::Readers::read(store.clone(), &prefix, &tenant, &app).await?;
+    wasmkeep_cluster::upgrade::this_minor()
+        .and_then(|this| readers.writer(this))
+        .map_err(|why| anyhow::anyhow!("{served}: {why}; nothing written"))?;
     ensure!(
         !keys
             .list_keys(&wasmkeep_server::history_folder(&root, &class, &name))
@@ -831,6 +845,22 @@ mod tests {
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.contains("is encrypted in backup"), "{refused}");
         assert!(refused.contains("s3:ListBucket"), "{refused}");
+        assert!(staged(&live).await.is_empty());
+    }
+
+    /// Finalized above this `wasmkeep`, as an app that a later release encrypted is:
+    /// nothing is staged.
+    #[tokio::test]
+    async fn nothing_is_staged_below_the_upgrade_floor() {
+        use object_store::ObjectStoreExt as _;
+        use wasmkeep_cluster::app_format::floor;
+        let live = small_app().await;
+        let next = wasmkeep_cluster::upgrade::this_minor().unwrap().next();
+        let at = object_store::path::Path::from("formats/t/a/floor");
+        live.put(&at, floor::encode(next).into()).await.unwrap();
+        let refused = restore_actor(&live, None, &[]).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains("older than the cluster"), "{refused}");
         assert!(staged(&live).await.is_empty());
     }
 

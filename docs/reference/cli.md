@@ -64,14 +64,14 @@ Usage: `wasmkeep feed [OPTIONS] --bucket <BUCKET> --to <TO> <TENANT/APP>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<TENANT/APP>` | |  |
-| `--bucket <BUCKET>` |  |  |
-| `--to <TO>` |  |  One of: parquet, postgres. |
-| `--out <OUT>` |  |  |
-| `--state <STATE>` |  |  |
+| `<TENANT/APP>` | | The app, TENANT/APP |
+| `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables. |
+| `--to <TO>` |  | Where the states go: `parquet`, local files; or `postgres`, a database. One of: parquet, postgres. |
+| `--out <OUT>` |  | With --to parquet: the directory of the files, for this feed alone |
+| `--state <STATE>` |  | With --to parquet: the directory where the feed keeps what it has already exported |
 | `--dsn-env <DSN_ENV>` |  | Environment variable containing the PostgreSQL connection string |
-| `--classes <CLASSES>` |  |  |
-| `--max-bytes <MAX_BYTES>` | `2147483648` |  |
+| `--classes <CLASSES>` |  | Only these classes, separated by commas. |
+| `--max-bytes <MAX_BYTES>` | `2147483648` | The largest actor database it reads, in bytes |
 | `--list-concurrency <LIST_CONCURRENCY>` | `16` | Concurrent history LIST ranges after the first poll (1-64); 1 is sequential |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 | `--accept-current <LINE>` |  | Accept that `state-keys/current`, which says how the app is encrypted, went back since an earlier poll: LINE is the one the refusal shows, and no other is accepted. |
@@ -84,8 +84,8 @@ Usage: `wasmkeep feed compact [OPTIONS] --out <OUT> --state <STATE>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--out <OUT>` |  |  |
-| `--state <STATE>` |  |  |
+| `--out <OUT>` |  | The feed's directory of Parquet files, as --out of `wasmkeep feed` |
+| `--state <STATE>` |  | The feed's state directory, as --state of `wasmkeep feed` |
 
 ### `wasmkeep backup`
 
@@ -95,16 +95,18 @@ Usage: `wasmkeep backup [OPTIONS] <COMMAND>`
 
 #### `wasmkeep backup create`
 
+Copy running apps into an archive, without stopping them
+
 Usage: `wasmkeep backup create [OPTIONS] --bucket <BUCKET> --to <TO>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--bucket <BUCKET>` |  |  |
-| `--to <TO>` |  |  |
-| `--app <APP>` |  |  |
-| `--all` |  |  |
-| `--history <HISTORY>` | `head] [possible values: head, all` |  |
-| `--require-continuous <REQUIRE_CONTINUOUS>` |  | Fail if listed retained history could not be archived (default for all) One of: true, false. |
+| `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables. |
+| `--to <TO>` |  | Where the archive goes, s3://BUCKET[/PREFIX]: a bucket and an account of its own |
+| `--app <APP>` |  | The app to copy, TENANT/APP. |
+| `--all` |  | Copy every deployed app under the prefix, instead of --app |
+| `--history <HISTORY>` | `head` | What to keep of each actor: `head`, its present state; or `all`, the earlier moments that the bucket still has too. One of: head, all. |
+| `--require-continuous <REQUIRE_CONTINUOUS>` |  | Fail if listed retained history could not be archived (default for all). One of: true, false. |
 | `--history-retention-secs <SECS>` | `3600` | The cluster's history retention window: with --history all, a key gone during the run from below a kept snapshot and its segment, and last modified at least this long before, was collected and is not a gap |
 | `--cache <CACHE>` |  | Local verified content cache; contains plaintext actor data, unless the app is encrypted in the bucket |
 | `--to-env <TO_ENV>` |  | Destination AWS_* settings, without changing the source environment |
@@ -112,20 +114,24 @@ Usage: `wasmkeep backup create [OPTIONS] --bucket <BUCKET> --to <TO>`
 
 #### `wasmkeep backup list`
 
+List an archive's runs, with their ids
+
 Usage: `wasmkeep backup list [OPTIONS] --from <FROM>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--from <FROM>` |  |  |
+| `--from <FROM>` |  | The archive that `backup create` wrote, s3://BUCKET[/PREFIX] |
 
 #### `wasmkeep backup verify`
+
+Check that a run of the archive can be restored, reading what it holds
 
 Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--from <FROM>` |  |  |
-| `--run <RUN>` |  |  |
+| `--from <FROM>` |  | The archive that `backup create` wrote, s3://BUCKET[/PREFIX] |
+| `--run <RUN>` |  | The run to check, by its id from `backup list`. |
 | `--sample <N>` |  | Verify only N actors, and the content of N objects of each app's files, at random. |
 | `--skip-file-bodies` |  | Do not download the files' content: only check that each is there, with its size. |
 | `--digests-only` |  | Accept that the encrypted history of a run is not opened: check that its objects are the ones archived, and exit 0. |
@@ -133,19 +139,21 @@ Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 
 #### `wasmkeep backup restore`
 
+Restore an app from an archive, with the app's nodes stopped
+
 Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BUCKET>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
-| `--from <FROM>` |  |  |
+| `--from <FROM>` |  | The archive that `backup create` wrote, s3://BUCKET[/PREFIX] |
 | `--from-env <FILE>` |  | The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the target, which keeps the environment's |
-| `--run <RUN>` |  |  |
-| `--app <APP>` |  |  |
-| `--bucket <BUCKET>` |  |  |
-| `--in-place` |  |  |
+| `--run <RUN>` |  | The run to restore, by its id from `backup list`. |
+| `--app <APP>` |  | The app to restore, TENANT/APP |
+| `--bucket <BUCKET>` |  | The bucket to restore into, s3://BUCKET[/PREFIX] |
+| `--in-place` |  | Replace the state the app has there, after a backup of it in the archive (the undo run). |
 | `--abort` |  | Cancel an empty-root restore before opening; in-place restores only in prepare |
-| `--deploy <DEPLOY>` |  |  One of: backup, keep. |
+| `--deploy <DEPLOY>` |  | Which code and secrets the app has afterwards: those in the backup, or the ones it has now. One of: backup, keep. |
 | `--skip-file-bodies` |  | With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. |
 | `--force` |  | Allow old nodes and a partial undo backup, with a warning; never live nodes |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
@@ -153,11 +161,13 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 
 #### `wasmkeep backup prune`
 
+Remove an archive's old runs
+
 Usage: `wasmkeep backup prune [OPTIONS] --from <FROM> --keep-runs <KEEP_RUNS>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `--from <FROM>` |  |  |
+| `--from <FROM>` |  | The archive that `backup create` wrote, s3://BUCKET[/PREFIX] |
 | `--keep-runs <KEEP_RUNS>` |  | Keep the newest N complete runs, plus latest, recent runs and pins |
 
 ### `wasmkeep serve`
@@ -170,6 +180,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 |---|---|---|
 | `[COMPONENT]` | | The front: a stateless component (.wasm exporting wasi:http/incoming-handler) for every path outside /actor/ and /_wasmkeep/. It may call the --actor classes with actors.call, and read its values (--front-env) with env.get. |
 | `--assets-cache-bytes <ASSETS_CACHE_BYTES>` | `1073741824` | Process-wide static asset disk cache ceiling in bytes |
+| `--project <PATH>` |  | Serve a project file on this one node, without a bucket: PATH is `wasmkeep.toml` or its directory. |
 | `--actor <CLASS=PATH>` |  | Actor class served at `/actor/<CLASS>/<name>/...`, as CLASS=PATH to a component implementing the wasmkeep:actor world. |
 | `--data-dir <DATA_DIR>` | `.wasmkeep/data` | Where actor databases live |
 | `--idle-timeout-secs <IDLE_TIMEOUT_SECS>` | `30` | Seconds an idle actor stays in memory before hibernating |
@@ -244,7 +255,7 @@ Usage: `wasmkeep dev [OPTIONS] [CRATES]...`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `[CRATES]...  Actor crate directories (each with a Cargo.toml using wasmkeep-sdk). Without any, the project file (./wasmkeep.toml, or --project) is run: its front and classes, as deployed (ADR 0026)` | |  |
+| `[CRATES]...` | | Actor crate directories (each with a Cargo.toml using wasmkeep-sdk). |
 | `--project <PATH>` |  | The project file: a wasmkeep.toml, or a directory holding one |
 | `--no-project` |  | Ignore ./wasmkeep.toml (with crate directories) |
 | `--listen <LISTEN>` |  | Address to listen on (default 127.0.0.1:8080, or the project file's [dev] port) |
@@ -282,9 +293,9 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 | `--front-requires <NAMES>` |  | Names the front requires among its values, as --requires is a class's: while one is not set, the front answers 503. |
 | `--assets <ASSETS>` |  | Static files to deploy (ADR 0030) |
 | `--no-assets` |  | Remove static assets from the new version |
-| `--assets-not-found <ASSETS_NOT_FOUND>` |  |  One of: front, spa, 404. |
-| `--assets-front-first <ASSETS_FRONT_FIRST>` |  |  |
-| `--assets-immutable <ASSETS_IMMUTABLE>` |  |  |
+| `--assets-not-found <ASSETS_NOT_FOUND>` |  | What a path with no file gets: `front` (the default), the front's answer; `spa`, index.html; or `404`. One of: front, spa, 404. |
+| `--assets-front-first <ASSETS_FRONT_FIRST>` |  | Prefixes that go to the front even if a file matches, each ending in `/`, separated by commas |
+| `--assets-immutable <ASSETS_IMMUTABLE>` |  | Prefixes whose files browsers may keep for a year without asking again, each ending in `/`, separated by commas: only for names that change with the content |
 | `--assets-verify` |  | Download asset objects to detect and repair same-size corruption |
 | `--yes` |  | Confirm a changed deploy with assets without an interactive prompt |
 | `--rollback` |  | Go back to the version deployed before the current one, with its access rules, configuration and front |
@@ -304,7 +315,7 @@ Usage: `wasmkeep build [OPTIONS] --out <PATH> <MODULE>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<MODULE>  The core module: WASI 0.1, a reactor (no `_start`), built with the actor bindings` | |  |
+| `<MODULE>` | | The core module: WASI 0.1, a reactor (no `_start`), built with the actor bindings |
 | `-o, --out <PATH>` |  | Where to write the component. |
 
 ### `wasmkeep cluster`
@@ -332,7 +343,7 @@ Usage: `wasmkeep cluster drain [OPTIONS] --bucket <BUCKET> [NODE]`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `[NODE]  The node's id` | |  |
+| `[NODE]` | | The node's id |
 | `--process <ID>` |  | Every node id this process runs (ADR 0038: the `process=` its heartbeats name), instead of one node. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--force` |  | Write (or withdraw) the request even though no live node has the id (and, for `undrain`, no request names it) |
@@ -345,7 +356,7 @@ Usage: `wasmkeep cluster undrain [OPTIONS] --bucket <BUCKET> [NODE]`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `[NODE]  The node's id` | |  |
+| `[NODE]` | | The node's id |
 | `--process <ID>` |  | Every node id this process runs (ADR 0038: the `process=` its heartbeats name), instead of one node. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--force` |  | Write (or withdraw) the request even though no live node has the id (and, for `undrain`, no request names it) |
@@ -358,7 +369,7 @@ Usage: `wasmkeep cluster fence [OPTIONS] --bucket <BUCKET> <NODE>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<NODE>  The node's id` | |  |
+| `<NODE>` | | The node's id |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 
 #### `wasmkeep cluster forget`
@@ -369,7 +380,7 @@ Usage: `wasmkeep cluster forget [OPTIONS] --bucket <BUCKET> <NODE>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<NODE>  The node's id` | |  |
+| `<NODE>` | | The node's id |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 
 #### `wasmkeep cluster upgrade`
@@ -469,11 +480,11 @@ Usage: `wasmkeep actor history [OPTIONS] --bucket <BUCKET> <TENANT/APP> <ACTOR>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<TENANT/APP>` | |  |
-| `<ACTOR>` | |  |
-| `--bucket <BUCKET>` |  |  |
-| `--deep` |  |  |
-| `--json` |  |  |
+| `<TENANT/APP>` | | The app, TENANT/APP |
+| `<ACTOR>` | | The actor, CLASS/NAME |
+| `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables. |
+| `--deep` |  | Read the history too, and rebuild the actor's database from it to check it |
+| `--json` |  | Print JSON, for scripts |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 #### `wasmkeep actor export`
@@ -484,8 +495,8 @@ Usage: `wasmkeep actor export [OPTIONS] --bucket <BUCKET> --output <FILE> <TENAN
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<TENANT/APP>  Actor's app, TENANT/APP` | |  |
-| `<ACTOR>       Actor address, CLASS/NAME` | |  |
+| `<TENANT/APP>` | | Actor's app, TENANT/APP |
+| `<ACTOR>` | | Actor address, CLASS/NAME |
 | `--bucket <BUCKET>` |  | s3://BUCKET[/PREFIX]; endpoint, region and credentials from AWS_* |
 | `--at <AT>` |  | Capture-time boundary: RFC3339 or relative -15m, -2h, -1d. |
 | `--txid <TXID>` |  | Exact retained transaction boundary on the current ancestry |
@@ -503,9 +514,9 @@ Usage: `wasmkeep actor sql [OPTIONS] --bucket <BUCKET> <TENANT/APP> <ACTOR> <QUE
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<TENANT/APP>  Actor's app, TENANT/APP` | |  |
-| `<ACTOR>       Actor address, CLASS/NAME` | |  |
-| `<QUERY>       One read-only statement. Host/schema tables and PRAGMAs are denied` | |  |
+| `<TENANT/APP>` | | Actor's app, TENANT/APP |
+| `<ACTOR>` | | Actor address, CLASS/NAME |
+| `<QUERY>` | | One read-only statement. |
 | `--bucket <BUCKET>` |  | s3://BUCKET[/PREFIX]; endpoint, region and credentials from AWS_* |
 | `--at <AT>` |  | Capture-time boundary: RFC3339 or relative -15m, -2h, -1d. |
 | `--txid <TXID>` |  | Exact retained transaction boundary on the current ancestry |
@@ -513,7 +524,7 @@ Usage: `wasmkeep actor sql [OPTIONS] --bucket <BUCKET> <TENANT/APP> <ACTOR> <QUE
 | `--tmpdir <DIR>` |  | Parent directory for the plaintext scratch copy |
 | `--require-owner-match` |  | Refuse an unavailable or mismatched owner hint (exit 3). |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
-| `--format <FORMAT>` |  | Output format (default: table on a terminal, csv otherwise) One of: table, csv, tsv, json, jsonl. |
+| `--format <FORMAT>` |  | Output format (default: table on a terminal, csv otherwise). One of: table, csv, tsv, json, jsonl. |
 
 #### `wasmkeep actor move`
 
@@ -523,7 +534,7 @@ Usage: `wasmkeep actor move [OPTIONS] --to <TO> --bucket <BUCKET> <ACTOR>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<ACTOR>  The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`)` | |  |
+| `<ACTOR>` | | The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`) |
 | `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` (classes given on the command line) when the actor is written `default/CLASS/NAME` |
 | `--to <TO>` |  | The node to move it to |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
@@ -537,7 +548,7 @@ Usage: `wasmkeep actor delete [OPTIONS] --bucket <BUCKET> <ACTOR>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<ACTOR>  The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`)` | |  |
+| `<ACTOR>` | | The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`) |
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
 | `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` (classes given on the command line) when the actor is written `default/CLASS/NAME` |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
@@ -552,15 +563,15 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<ACTOR>  CLASS/NAME (or default/CLASS/NAME without --app)` | |  |
+| `<ACTOR>` | | CLASS/NAME (or default/CLASS/NAME without --app) |
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
-| `--app <APP>` |  |  |
-| `--bucket <BUCKET>` |  |  |
-| `--txid <TXID>` |  |  |
-| `--at <AT>` |  |  |
+| `--app <APP>` |  | The app, TENANT/APP. |
+| `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables |
+| `--txid <TXID>` |  | Go back to this transaction, by its number in `actor history`. |
+| `--at <AT>` |  | Go back to this moment: a time (RFC 3339, 2027-01-31T09:30:00Z) or an age (-15m, -2h, -1d) |
 | `--from <FROM>` |  | Backup destination instead of live history |
 | `--from-env <FILE>` |  | The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the live bucket, which keeps the environment's |
-| `--run <RUN>` |  |  |
+| `--run <RUN>` |  | With --from: the run to take the actor from, by its id from `backup list`. |
 | `--if-head <IF_HEAD>` |  | Refuse if the owner's flushed head changed (GEN:TXID) |
 | `--wait <WAIT>` | `120` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
@@ -577,7 +588,7 @@ Usage: `wasmkeep actor accept-loss [OPTIONS] --bucket <BUCKET> [ACTOR]`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `[ACTOR]  The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default`. Or `--node` instead` | |  |
+| `[ACTOR]` | | The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default`. |
 | `--node <NODE>` |  | Every actor of the app whose record names this node as its witness or tail: after the node and the owners it witnessed were lost together |
 | `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` when the actor is written `default/CLASS/NAME`, or with `--node` and no `--app` |
 | `-y, --yes` |  | Give the writes up without the question that the command asks at a terminal (a script without one is never asked). |
@@ -591,7 +602,7 @@ Usage: `wasmkeep actor where [OPTIONS] --bucket <BUCKET> <ACTORS>...`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<ACTORS>...  The actors: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`)` | |  |
+| `<ACTORS>...` | | The actors: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default` (the name may contain `/`) |
 | `--app <APP>` |  | The actors' app, TENANT/APP; `default/default` when an actor is written `default/CLASS/NAME` |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables; read access is enough) |
 | `--json` |  | Print JSON instead of a table, for scripts |
@@ -604,8 +615,8 @@ Usage: `wasmkeep actor list [OPTIONS] --bucket <BUCKET> <TENANT/APP> <CLASS>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<TENANT/APP>  The app, TENANT/APP` | |  |
-| `<CLASS>       The class whose actors to list` | |  |
+| `<TENANT/APP>` | | The app, TENANT/APP |
+| `<CLASS>` | | The class whose actors to list |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables; read access is enough) |
 | `--map <MAP>` |  | Only the shards of this sharded map (actors named `MAP.<n>`), in number order, then the highest number: what `Admin::check` takes |
 | `--json` |  | Print JSON instead of lines, for scripts |
@@ -634,7 +645,7 @@ Usage: `wasmkeep secrets set [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEYS
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `[NAME]  The secret's name (its value is read from stdin)` | |  |
+| `[NAME]` | | The secret's name (its value is read from stdin) |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -653,7 +664,7 @@ Usage: `wasmkeep secrets unset [OPTIONS] --bucket <BUCKET> --app <APP> --key <KE
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<NAMES>...  The names to remove` | |  |
+| `<NAMES>...` | | The names to remove |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
@@ -726,36 +737,6 @@ Usage: `wasmkeep state status [OPTIONS] --bucket <BUCKET> --app <APP>`
 | `--history` |  | Also count the plain and the encrypted objects of the history, by data key, by the first bytes of each: none is opened, so this proves nothing of their content. |
 | `--json` |  | Print it as JSON |
 
-#### `wasmkeep state seal`
-
-Refused by this version: it encrypts nothing.
-
-Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
-
-| Flag or argument | Default | Meaning |
-|---|---|---|
-| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
-| `--app <APP>` |  | The app, as TENANT/APP |
-| `--secrets-key <FILE>` |  | The secrets key file, which wraps the data key. |
-| `--key-is-backed-up [<FILE>]` |  | Say that the secrets key file is backed up, away from the nodes and from the bucket. |
-| `--backups-are-upgraded` |  | Say that every machine that runs `wasmkeep backup` for this bucket has a version that can encrypt state. |
-| `--rewrite-current` |  | Write `state-keys/current` again, once lost or damaged. |
-| `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
-| `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |
-| `--sealed-only` |  | Say that the lost object said `sealed-only`: plain history is refused. |
-
-#### `wasmkeep state rotate-key`
-
-Refused by this version, as `state seal` is.
-
-Usage: `wasmkeep state rotate-key [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
-
-| Flag or argument | Default | Meaning |
-|---|---|---|
-| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
-| `--app <APP>` |  | The app, as TENANT/APP |
-| `--secrets-key <FILE>` |  | The secrets key file, which opens the current data key and wraps the new one. |
-
 ### `wasmkeep new`
 
 Write a new project into an empty directory: a class (a counter), optionally a front, its wasmkeep.toml, a README, .gitignore and an .env.local example.
@@ -764,8 +745,8 @@ Usage: `wasmkeep new [OPTIONS] --lang <LANG> <DIR>`
 
 | Flag or argument | Default | Meaning |
 |---|---|---|
-| `<DIR>  The directory to write the project in: created if it does not exist, refused if it is not empty` | |  |
-| `--lang <LANG>` |  | The language of the class and of the front One of: rust, typescript. |
+| `<DIR>` | | The directory to write the project in: created if it does not exist, refused if it is not empty |
+| `--lang <LANG>` |  | The language of the class and of the front. One of: rust, typescript. |
 | `--front` |  | Add a front: a page and an API over the class, which then stays `internal` (only the front reaches it). |
 | `--app <TENANT/APP>` |  | TENANT/APP for `[app]` (each `[a-z][a-z0-9-]{0,63}`). |
 

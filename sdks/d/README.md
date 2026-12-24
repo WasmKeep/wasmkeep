@@ -64,12 +64,14 @@ ldc2 -mtriple=wasm32-unknown-wasi -betterC -O2 -release -Igen -Isdks/d -od=gen/o
   app.d sdks/d/*.d $(find gen/wit -name '*.d')
 # wasi-libc: /usr on Debian, /usr/share/wasi-sysroot on Arch
 clang --target=wasm32-wasi --sysroot=/usr/share/wasi-sysroot -mexec-model=reactor -nostartfiles \
-  -Wl,--no-entry -Wl,--export-dynamic -Wl,--strip-debug gen/obj/*.o -o core.wasm
+  -Wl,--stack-first -Wl,-z,stack-size=1048576 -Wl,--no-entry -Wl,--export-dynamic -Wl,--strip-debug gen/obj/*.o -o core.wasm
 scripts/componentize-core.sh core.wasm actor.wasm
 wasmkeep serve --actor hits=actor.wasm
 ```
 
-`gen/` is the build's own directory: start it empty.
+`gen/` is the build's own directory: start it empty. Keep `--stack-first`
+and its size: without them, a call stack that overflows can run over the
+actor's static data without an error, where it now ends the event.
 
 CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 `wit-bindgen` 0.64.0.

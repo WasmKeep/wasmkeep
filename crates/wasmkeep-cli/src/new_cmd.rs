@@ -326,7 +326,9 @@ fn next_steps(plan: &Plan, dir: &Path) -> String {
     };
     format!(
         "wrote {tenant}/{app} in {dir} ({what})\n\nnext:\n  cd {dir}\n  {install}\n  \
-         wasmkeep dev\n\nthen, to deploy it (see README.md):\n  \
+         wasmkeep dev\n\nthen, on one server (see README.md):\n  \
+         wasmkeep serve --project .\n\
+         or, on nodes that share a bucket:\n  \
          wasmkeep deploy --bucket s3://BUCKET/PREFIX\n",
         tenant = plan.tenant,
         app = plan.app,
@@ -388,7 +390,11 @@ mod tests {
             let pinned = files
                 .iter()
                 .filter(|(p, _)| p.ends_with("Cargo.toml") || *p == "package.json")
-                .all(|(_, t)| t.contains(&format!("\"{}\"", SDK_VERSION)));
+                .all(|(p, t)| {
+                    // cargo reads a bare version as "or later": `=` pins it.
+                    let pin = if *p == "package.json" { "" } else { "=" };
+                    t.contains(&format!("\"{pin}{SDK_VERSION}\""))
+                });
             assert!(pinned, "{plan:?}");
             let front_file = |p: &str| p.starts_with("front/") || p == "src/front.ts";
             assert_eq!(files.iter().any(|(p, _)| front_file(p)), plan.front);
@@ -412,7 +418,7 @@ mod tests {
             TS_PACKAGE,
             TS_PACKAGE_FRONT,
         ] {
-            assert!(template.contains("\"{{version}}\""), "{template}");
+            assert!(template.contains("{{version}}\""), "{template}");
             assert!(!template.contains(SDK_VERSION), "{template}");
         }
     }

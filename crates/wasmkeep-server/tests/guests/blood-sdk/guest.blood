@@ -74,6 +74,12 @@ fn handle(req: wasmkeep.Request) -> wasmkeep.Response needs { wasmkeep.Host } fa
         let kind = try { let _ = wasmkeep.exec("NOT SQL", [])?; "none" } catch { wasmkeep.Error { kind, .. } => kind }
         return wasmkeep.reply(200, kind)
     }
+    // exec accepts BEGIN, exec_durable refuses it: which of them ran shows.
+    if path == "/durable" {
+        let n = wasmkeep.exec_durable("INSERT INTO t VALUES ('durable', ?)", [.Int(1)])?
+        let begin = try { let _ = wasmkeep.exec_durable("BEGIN", [])?; "began" } catch { wasmkeep.Error { .. } => "refused" }
+        return wasmkeep.reply(200, "$n $begin")
+    }
     // Two rows with one key: the failure is not caught here.
     if path == "/fails" {
         let _ = wasmkeep.exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)", [])?

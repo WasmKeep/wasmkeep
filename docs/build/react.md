@@ -269,8 +269,7 @@ npm run build:actor
 ```
 
 `wasmkeep-ts` bundles `src/todos.ts` into `todos.wasm`, a WebAssembly
-component, as the Rust build of the [first actor](../tutorials/first-actor.md)
-does.
+component, as `wasmkeep dev` does in [your first hour](../tutorials/first-actor.md).
 
 ## 5. Write the page
 

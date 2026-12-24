@@ -5,29 +5,24 @@ S3-compatible bucket. You will send requests through different nodes and
 see one actor, kill a node and watch its actor come back on another with
 its value, then drain a node and take it out.
 
-This follows [Your first actor](first-actor.md). Commands assume Linux and
+This follows [Your first hour](first-actor.md). Commands assume Linux and
 one terminal: the nodes run in its background, and the variables you set
 stay set. Run every command from the clone's directory.
 
 ## 1. Get the code
 
-You need [rustup](https://rustup.rs) with the `wasm32-wasip2` target (as in
-the first tutorial), `curl`, and [uv](https://docs.astral.sh/uv/) or `pip`
-for the local bucket. Clone WasmKeep and build the server:
+You need `wasmkeep` ([installed](first-actor.md#1-install-and-verify)),
+[rustup](https://rustup.rs) with the `wasm32-wasip2` target, `curl`, and
+[uv](https://docs.astral.sh/uv/) or `pip` for the local bucket. The counter is
+an example in WasmKeep's repository, so clone it. There is no server to build:
 
 <!-- test: clone -->
 ```bash
-git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep
-```
-
-<!-- test: build-server -->
-```bash
-cargo build --release -p wasmkeep-cli
-export PATH="$PWD/target/release:$PATH"
 wasmkeep --version
+git clone --depth 1 --branch v0.18.3 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
 ```
 
-You should see `wasmkeep` and its version.
+You should see `wasmkeep` and its version: clone the tag of the same version.
 
 ## 2. Build the counter
 

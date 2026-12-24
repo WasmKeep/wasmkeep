@@ -126,6 +126,8 @@ done
 # C components carries the WASI 0.1 adapter.
 echo '-- crates/wasmkeep-server/tests/guests/c-fetch'
 crates/wasmkeep-server/tests/guests/c-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/c-stack'
+crates/wasmkeep-server/tests/guests/c-stack/build.sh
 for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm \
   examples/c-sharded-kv/sharded_kv.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
   # Print first: a failed print stops the script (set -e), and only grep's no-match is tolerated.
@@ -185,15 +187,19 @@ if [ "${CHECK_CSHARP:-}" = 1 ] && command -v dotnet >/dev/null 2>&1; then
 else
   skip_lang 'C# (CHECK_CSHARP=1 with dotnet: restores ~800 MB of packages)' 'test(csharp)'
 fi
-# Blood: its tests are ignored here and run in a nightly job of their own,
-# with the compiler scripts/install-blood.sh pins.
+# Blood and Goose: their tests are ignored here and run in nightly jobs of
+# their own, with the compilers scripts/install-blood.sh and install-goose.sh
+# pin.
 skip_lang 'Blood (the nightly runs it: scripts/install-blood.sh, sdks/blood/README.md)' 'test(=blood)'
+skip_lang 'Goose (the nightly runs it: scripts/install-goose.sh, sdks/goose/README.md)' 'test(=goose)'
 for ex in examples/zig-*/; do
   echo "-- $ex"
   ZIG="${ZIG:-zig}" "$ex/build.sh"
 done
 echo '-- crates/wasmkeep-server/tests/guests/zig-fetch'
 ZIG="${ZIG:-zig}" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
+# A call stack that overflows traps, instead of damaging static data.
+python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmkeep-server/tests/guests/{c,d,zig}-*/*.wasm
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \

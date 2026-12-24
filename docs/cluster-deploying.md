@@ -402,9 +402,9 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
     message names that one object. If the copy under the old key opens
     (`wasmkeep state status --secrets-key old.key`), delete the damaged one by
     hand and run `rotate-key` again.
-- **Between the two steps, `wasmkeep state rotate-key` takes both key files**
-  (`--secrets-key` twice), and is refused with one: a data key drawn under one
-  of them alone would be lost with it.
+- **Between the two steps, a new data key takes both key files** (`wasmkeep state
+  rotate-key`, once a release encrypts state, with `--secrets-key` twice), and is
+  refused with one: a data key drawn under one of them alone would be lost with it.
 - **Back up the new key file at once.** From then on it alone opens the state of
   every encrypted app; `--finish` names the file and its key id.
 - **Keep the old key file as long as you keep a backup made before the

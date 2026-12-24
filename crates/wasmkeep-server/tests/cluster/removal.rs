@@ -251,6 +251,7 @@ async fn a_stopping_carrier_can_recreate_a_removed_delete_outcome() {
         let (release, wait) = oneshot::channel();
         *flaky.hold_next_list_of.lock().unwrap() = Some(HeldListing {
             prefix: key.as_ref().rsplit_once('/').unwrap().0.to_owned(),
+            answered: false,
             entered,
             release: wait,
         });

@@ -12,9 +12,9 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-# The SDK at the version of the wasmkeep that wrote this project: keep the
-# two the same when you upgrade.
-wasmkeep-sdk = "{{version}}"
+# The SDK at the version of the wasmkeep that wrote this project, exactly
+# (`=`): change the two together when you upgrade.
+wasmkeep-sdk = "={{version}}"
 
 # Keeps the component small.
 [profile.release]

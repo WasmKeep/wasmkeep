@@ -7,7 +7,7 @@ it on your machine with `wasmkeep dev`, then deploy it to a local bucket,
 run a node, give the front its secret, change the front and roll the
 change back.
 
-This follows [Your first actor](first-actor.md).
+This follows [Your first hour](first-actor.md).
 `wasmkeep new todo --lang rust --front` writes an app of the same shape to
 start your own from: a front and an internal class, its project file and a
 README
@@ -18,24 +18,19 @@ background, and the variables you set stay set.
 
 ## 1. Get the code
 
-You need [rustup](https://rustup.rs) with the `wasm32-wasip2` target (as
-in the first tutorial), `curl`, `openssl`, and
-[uv](https://docs.astral.sh/uv/) or `pip` for the local bucket. Clone
-WasmKeep and build the server:
+You need `wasmkeep` ([installed](first-actor.md#1-install-and-verify)),
+[rustup](https://rustup.rs) with the `wasm32-wasip2` target, `curl`,
+`openssl`, and [uv](https://docs.astral.sh/uv/) or `pip` for the local bucket.
+The app is an example in WasmKeep's repository, so clone it. There is no server
+to build:
 
 <!-- test: clone -->
 ```bash
-git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep
-```
-
-<!-- test: build-server -->
-```bash
-cargo build --release -p wasmkeep-cli
-export PATH="$PWD/target/release:$PATH"
 wasmkeep --version
+git clone --depth 1 --branch v0.18.3 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
 ```
 
-You should see `wasmkeep` and its version.
+You should see `wasmkeep` and its version: clone the tag of the same version.
 
 ## 2. Copy the example
 

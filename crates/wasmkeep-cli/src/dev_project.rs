@@ -28,26 +28,29 @@ pub(crate) struct Options {
 }
 
 /// The app as compiled from disk: what a reload swaps in.
-struct Loaded {
-    classes: Vec<(String, wasmtime::component::Component, Vec<u8>)>,
-    config: BTreeMap<String, wasmkeep_server::env::Vars>,
-    front: Option<DeployedFront>,
+pub(crate) struct Loaded {
+    pub(crate) classes: Vec<(String, wasmtime::component::Component, Vec<u8>)>,
+    pub(crate) config: BTreeMap<String, wasmkeep_server::env::Vars>,
+    pub(crate) front: Option<DeployedFront>,
 }
 
-fn load(runtime: &Runtime, project: &Project) -> anyhow::Result<Loaded> {
+/// Reads the project's components and configuration, compiling each
+/// component with `compile`.
+pub(crate) fn load(
+    project: &Project,
+    compile: impl Fn(&[u8]) -> anyhow::Result<wasmtime::component::Component>,
+) -> anyhow::Result<Loaded> {
     let parts = project::read_parts(project, &mut |w| tracing::warn!("{w}"))?;
     let mut config = parts.config;
     let front_config = config.remove(crate::FRONT_SCOPE).unwrap_or_default();
     let mut classes = Vec::new();
     for (name, wasm) in parts.classes {
-        let component = runtime
-            .compile(&wasm)
-            .with_context(|| format!("compiling class {name}"))?;
+        let component = compile(&wasm).with_context(|| format!("compiling class {name}"))?;
         classes.push((name, component, wasm));
     }
     let front = match (parts.front, &project.front) {
         (Some(wasm), Some(item)) => Some(DeployedFront {
-            component: runtime.compile(&wasm).context("compiling the front")?,
+            component: compile(&wasm).context("compiling the front")?,
             config: front_config,
             requires: item.requires.clone(),
         }),
@@ -75,7 +78,7 @@ fn local_values(project: &Project) -> anyhow::Result<wasmkeep_server::env::Vars>
     Ok(vars)
 }
 
-fn rules(project: &Project) -> anyhow::Result<wasmkeep_server::AccessRules> {
+pub(crate) fn rules(project: &Project) -> anyhow::Result<wasmkeep_server::AccessRules> {
     let mut rules = wasmkeep_server::AccessRules::default();
     for (name, class) in &project.classes {
         rules
@@ -100,7 +103,7 @@ fn with_mode(
         .collect()
 }
 
-fn batched(project: &Project) -> std::collections::BTreeSet<String> {
+pub(crate) fn batched(project: &Project) -> std::collections::BTreeSet<String> {
     with_mode(project, wasmkeep_server::apps::Writes::Batched)
 }
 
@@ -108,7 +111,7 @@ fn peer_held(project: &Project) -> std::collections::BTreeSet<String> {
     with_mode(project, wasmkeep_server::apps::Writes::PeerHeld)
 }
 
-fn requires(project: &Project) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+pub(crate) fn requires(project: &Project) -> BTreeMap<String, std::collections::BTreeSet<String>> {
     project
         .classes
         .iter()
@@ -181,7 +184,7 @@ fn dev_serve_limits(sized: &DevBudget) -> wasmkeep_server::ServeLimits {
 /// and refuses it on each read, so an asset replaced by a link to one
 /// between scans is not served either. A file replaced at one of those
 /// paths during the scan is protected too, and the scan runs again.
-fn dev_scan(
+pub(crate) fn dev_scan(
     local: &wasmkeep_server::assets::Local,
     rules: &wasmkeep_server::assets::Index,
     never: &[&std::path::Path],
@@ -244,7 +247,7 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
         experimental_wasi_0_3: options.experimental_wasi_0_3,
         ..RuntimeConfig::default()
     })?;
-    let loaded = load(&runtime, &project)?;
+    let loaded = load(&project, |wasm| Ok(runtime.compile(wasm)?))?;
     let local = local_values(&project)?;
     let rules = rules(&project)?;
 
@@ -309,7 +312,7 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(options.listen)
             .await
-            .with_context(|| format!("binding {}", options.listen))?;
+            .map_err(|e| crate::bind_error(e, options.listen, "--listen"))?;
         let addr = listener.local_addr()?;
         tracing::info!("listening on http://{addr}");
         tracing::info!(
@@ -520,7 +523,8 @@ async fn watch(
         seen_inputs = inputs_now;
         let runtime = service.runtime().clone();
         let p = project.clone();
-        let loaded = tokio::task::spawn_blocking(move || load(&runtime, &p)).await;
+        let loaded =
+            tokio::task::spawn_blocking(move || load(&p, |wasm| Ok(runtime.compile(wasm)?))).await;
         let loaded = match loaded {
             Ok(Ok(l)) => l,
             Ok(Err(e)) => {

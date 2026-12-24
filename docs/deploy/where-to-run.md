@@ -38,7 +38,7 @@ WebAssembly. Isolating tenants who may be hostile needs a stronger tier
 - **A private network** between nodes, in the same region as the bucket;
   only the load balancer reaches them ([front door](front-door.md)).
 - **Local disk durability**: on one node, the local disk *is* the
-  database, so back it up ([one server](single-node.md#4-back-up-the-data));
+  database, so back it up ([one server](single-node.md#6-take-snapshots));
   in a cluster the bucket is the source of truth and a node's disk can be
   lost.
 

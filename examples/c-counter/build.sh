@@ -19,6 +19,8 @@ fi
 mkdir -p gen
 wit-bindgen c "$WIT" --world actor --out-dir gen >/dev/null
 SDK=../../sdks/c
-"$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -Wall -Wextra -Igen -I"$SDK" \
+# A 1 MiB call stack, as Rust's, below all data: one that overflows traps instead of running
+# over the actor's static data. What is not used takes no memory.
+"$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -Wl,--stack-first -Wl,-z,stack-size=1048576 -Wall -Wextra -Igen -I"$SDK" \
   counter.c "$SDK/wasmkeep.c" "$SDK/wasmkeep_kv.c" "$SDK/wasmkeep_wire.c" "$SDK/wasmkeep_workflow.c" "$SDK/wasmkeep_patterns.c" gen/actor.c gen/actor_component_type.o -o counter.wasm
 echo "wrote $(pwd)/counter.wasm ($(wc -c < counter.wasm) bytes)"

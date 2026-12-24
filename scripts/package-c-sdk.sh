@@ -113,6 +113,7 @@ try() { # archive, example source, app file name
   wasm-tools component wit "$dir/actor.wasm" > "$dir/actor.wit"
   grep -q 'export on-init: func' "$dir/actor.wit" && grep -q 'export wasi:http/incoming-handler@' "$dir/actor.wit" \
     || { echo "$1: the component does not export the actor world" >&2; exit 1; }
+  python3 -I scripts/check-call-stack.py "$dir/actor.wasm"
   echo "built $(wc -c < "$dir/actor.wasm") bytes from $1.tar.gz"
 }
 try "$c" examples/c-counter/counter.c app.c
