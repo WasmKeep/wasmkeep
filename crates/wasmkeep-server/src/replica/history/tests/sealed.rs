@@ -875,32 +875,38 @@ async fn an_export_is_for_its_owner_alone() {
     assert_eq!(mode(scratch_in(dir.path()).unwrap().path()), 0o700);
 }
 
-/// Objects a backup holds already, by their first bytes: what they are sealed
+/// Objects a backup holds already, by what it says of them: what they are sealed
 /// under must open, as if they were read again; in the live app a plain one,
 /// or one below the oldest number, is refused as it is when it is read.
 #[tokio::test]
-async fn an_object_is_accounted_for_by_its_first_bytes() {
+async fn an_object_is_accounted_for_by_what_a_backup_says_of_it() {
     let app = App::sealed(Use::SealedOnly).await;
     let object = segment(3);
     let of = ("c", ENCODED, object.as_str());
-    let first = app.body(&object).await[..sealed::PEEK_LEN].to_vec();
+    let form = async || sealed::peek(&app.body(&object).await).unwrap();
+    let first = form().await;
     let opener = |keys| Opener::new(&app.f.store, &app.f.root, keys);
     for place in [Place::Live, Place::Archive] {
-        let sealed = opener(app.own()).account(of, &first, place).await;
+        let sealed = opener(app.own()).account(of, first, place).await;
         assert!(sealed.unwrap());
-        let without = opener(Vec::new()).account(of, &first, place).await;
+        let without = opener(Vec::new()).account(of, first, place).await;
         assert!(matches!(without, Err(Error::NeedsKey { .. })));
-        // Another data key id, and no object of ours.
-        let mut other = first.clone();
-        other[20] ^= 1;
-        let other = opener(app.own()).account(of, &other, place).await;
+        // Another data key id.
+        let sealed::Form::Sealed { number, .. } = first else {
+            panic!("plain")
+        };
+        let id = sealed::DataKeyId::new([7; 16]);
+        let other = sealed::Form::Sealed { number, id };
+        let other = opener(app.own()).account(of, other, place).await;
         corrupt(other.map(i64::from), &["with id", &object]);
-        let junk = opener(app.own()).account(of, b"junk", place).await;
-        corrupt(junk.map(i64::from), &["neither"]);
     }
-    let plain = opener(app.own()).account(of, b"LTX1", Place::Live).await;
+    let plain = opener(app.own())
+        .account(of, sealed::Form::Plain, Place::Live)
+        .await;
     corrupt(plain.map(i64::from), &["plain", &object]);
-    let plain = opener(app.own()).account(of, b"LTX1", Place::Archive).await;
+    let plain = opener(app.own())
+        .account(of, sealed::Form::Plain, Place::Archive)
+        .await;
     assert!(!plain.unwrap());
 
     // A number retired since, which an archive may still name.
@@ -909,14 +915,14 @@ async fn an_object_is_accounted_for_by_its_first_bytes() {
     app.unseal(&object).await;
     app.seal(&object, 1).await;
     app.advance(1, 1, Use::SealedOnly).await;
-    let live = opener(app.own()).account(of, &first, Place::Live).await;
+    let live = opener(app.own()).account(of, first, Place::Live).await;
     corrupt(live.map(i64::from), &["takes none below 1"]);
-    let archived = opener(app.own()).account(of, &first, Place::Archive).await;
+    let archived = opener(app.own()).account(of, first, Place::Archive).await;
     assert!(archived.unwrap());
     // The line of before, put back.
     app.put_line(line).await;
-    let later = app.body(&object).await[..sealed::PEEK_LEN].to_vec();
-    let later = opener(app.own()).account(of, &later, Place::Archive).await;
+    let later = form().await;
+    let later = opener(app.own()).account(of, later, Place::Archive).await;
     refused(later.map(i64::from), &["an older one was put back"]);
 }
 

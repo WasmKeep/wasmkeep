@@ -13,9 +13,16 @@
   [#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
 - **`cluster verify`, `backup create` and `backup verify` read an app whose
   state is encrypted in the bucket**, with `--secrets-key`. No release encrypts
-  it yet, and restores do not take such an app yet
+  it yet
   ([backups](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#957](https://github.com/WasmKeep/wasmkeep/pull/957)).
+- **`backup restore` and `actor restore` take such an app too,** with
+  `--secrets-key`, and `--from-secrets-key` where the backup has another. It comes
+  back encrypted. A backup of one carries its data keys, wrapped, and needs the
+  secrets key alone. It is backup format 3, which a `wasmkeep` before 0.19 refuses;
+  every other backup is written as before
+  ([restoring one](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
+  [#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
 
 ### Changed
 
@@ -30,6 +37,11 @@
   Where that is denied, it ends with exit code 2
   ([verifying a bucket](../cluster-operations.md#verifying-a-bucket),
   [#957](https://github.com/WasmKeep/wasmkeep/pull/957)).
+- **`backup restore` and `actor restore` need GET and LIST on
+  `formats/<tenant>/<app>/state-keys/` in the bucket they write to**, for any app.
+  Where that is denied they are refused, since they could write in the clear into
+  an encrypted app
+  ([#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
 
 ### Fixed
 

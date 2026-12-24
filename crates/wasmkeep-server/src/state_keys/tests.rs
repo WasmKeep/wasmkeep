@@ -8,6 +8,7 @@ use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, P
 
 use super::*;
 
+mod carry;
 mod commands;
 
 type Stream<T> = futures_util::stream::BoxStream<'static, object_store::Result<T>>;
@@ -182,7 +183,11 @@ impl ObjectStore for Bucket {
                 now.then(|| follows.take()).flatten()
             };
             for (name, body) in follows.into_iter().flat_map(|(_, raw)| raw) {
-                let name = StorePath::from(format!("{FOLDER}/{name}"));
+                // A whole key, for one beside the folder.
+                let name = match name.starts_with(FOLDER) {
+                    true => StorePath::from(name),
+                    false => StorePath::from(format!("{FOLDER}/{name}")),
+                };
                 self.inner.put(&name, body.into()).await?;
             }
             if fault.is_none() {

@@ -170,9 +170,14 @@ impl Lanes {
 
     /// With a directory for every file of the command, which goes with it, or
     /// with the next command if this one is killed.
-    pub(super) fn with_scratch(mut self) -> anyhow::Result<Self> {
-        self.scratch = Some(Arc::new(Scratch::new()?));
-        Ok(self)
+    pub(super) fn with_scratch(self) -> anyhow::Result<Self> {
+        Ok(self.in_scratch(Arc::new(Scratch::new()?)))
+    }
+
+    /// With one that is there already.
+    pub(super) fn in_scratch(mut self, scratch: Arc<Scratch>) -> Self {
+        self.scratch = Some(scratch);
+        self
     }
 
     pub(super) fn scratch(&self) -> Option<Arc<Scratch>> {
@@ -514,7 +519,7 @@ impl Near {
                 async move {
                     let bytes = lanes
                         .carry(size, async || {
-                            read(archive, path.as_ref(), OBJECT_MAX).await
+                            read(archive, path.as_ref(), STORED_MAX).await
                         })
                         .await?;
                     put(near, path.as_ref(), bytes, false).await

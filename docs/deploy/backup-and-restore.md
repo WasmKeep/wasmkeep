@@ -61,6 +61,12 @@ message names no version). On an archive that holds one:
   refused create, and nothing else.
 - `prune` is refused when it keeps a format 2 run.
 
+**Format 3**, from 0.19, is a run in which an app is encrypted in the bucket
+([below](#an-app-that-is-encrypted-in-the-bucket)). What is said here of 0.8 and
+format 2 is true of 0.9 to 0.18 and format 3, with the same message; `verify` of
+0.18 also puts that refusal in the place of the run's report, until a later
+version verifies it again. Every other run is written as before.
+
 The `create` that writes an archive's first format 2 run after a format 1 one
 says so: `this archive now needs wasmkeep 0.9 or later`. An in-place restore
 does it too, without a `create`: its undo run is a backup of the target, so
@@ -277,35 +283,40 @@ and does not warn.
 ### An app that is encrypted in the bucket
 
 No release encrypts actor state in the bucket yet
-([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)), and restores
-do not take such an app yet: `backup restore` and `actor restore --from` refuse
-a run of it, and a restore in place over it is refused, each before anything is
-written to the target. If the app's data keys are gone and its history is only
-partly encrypted, a restore in place can find that out later, as it backs up the
-state: nothing is replaced then, and `--abort` lets the app go. `backup create` and `backup verify` read one already. `create` needs the app's secrets
-key, the file `serve --secrets-key` takes, since it replays each actor:
+([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). Backups and
+restores of such an app are ready for it. They take the app's secrets key, the
+file `serve --secrets-key` takes: `create` and `restore` replay each actor.
 
 ```bash
 wasmkeep backup create --bucket s3://live/prod --app acme/shop \
   --to s3://archive/prod --to-env backup.env --secrets-key secrets.key
-wasmkeep backup verify --from s3://archive/prod \
-  --bucket s3://live/prod --secrets-key secrets.key
+wasmkeep backup verify --from s3://archive/prod --secrets-key secrets.key
 # Where the key is not at hand: the digests alone.
 wasmkeep backup verify --from s3://archive/prod --digests-only
+wasmkeep backup restore --from s3://archive/prod --app acme/shop \
+  --bucket s3://live/recovery --secrets-key secrets.key
 ```
 
-- **The archive holds the objects as the bucket does**, encrypted, and **not
-  the app's data keys**: they stay in the live bucket, under
-  `formats/<tenant>/<app>/state-keys/`. Nothing opens the run without them and
-  the secrets key, so `create` says so. `verify` reads them from `--bucket`,
-  with the same `AWS_*` environment as the archive.
+**A run opens with the secrets key and nothing else.** It holds the history as
+the bucket does, encrypted, and the app's data keys, wrapped under the secrets
+key. The live bucket is not needed. **Keep the secrets key away from the archive,
+and for as long as the runs made under it**: without it, nothing opens them.
+
+**The app's files are not encrypted**
+([#967](https://github.com/WasmKeep/wasmkeep/issues/967)), in the bucket or in a
+backup, nor are its assets, names, sizes and times. `create` says so when the app
+has files.
+
+**Making and checking a run:**
+
 - **Without the key**, or with another, `create` refuses before it writes
   anything, and names the key it needs. With `--all`, one such app stops the
   run: give every app's key (`--secrets-key` is repeatable), or back the apps
   up one by one.
 - **`verify` without the key, or with another, gives no verdict** and exits 2,
   as `cluster verify --deep` does. Without one it still checks that every object
-  is the one that was archived, by its digest; one that is not is an error (1).
+  is the one that was archived, by its digest, and that the run has the data key
+  of each; a run that fails that is an error (1).
   With `--digests-only` that is all that was asked for: it exits 0, and its
   last line says that nothing was opened or replayed. So does the report
   (`runs/<id>/verified`): `verdict` is `digests only`, `digests_only` counts
@@ -315,28 +326,92 @@ wasmkeep backup verify --from s3://archive/prod --digests-only
 - **An encrypted object that nothing accounts for ends the run**: its data key
   is gone, or what says that the app is encrypted is. No run is completed, and
   `latest` stays. This holds for objects that an earlier run archived and this
-  one does not read again: for an app that says it is encrypted, the first
-  bytes of each are looked at in the archive, one small read per object. For any
-  other app, those of one object are. An object that is damaged fails its
-  actor, as in any app.
+  one does not read again. An object that is damaged fails its actor, as in any
+  app.
 - **The credentials for the live bucket** need GET and LIST on
   `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
   encrypted is backed up as before, with a warning, and an encrypted object
   ends the run. Any other failure to read there is an error.
-- **This machine** holds no database of the app once the command ends. `--cache`
-  keeps the encrypted objects only, and drops the databases it held from
-  before. While a run replays an actor, its database is in the clear in the
-  system's directory for temporary files (`TMPDIR`), for this account alone. It
-  goes when the command ends, fails or is stopped with Ctrl-C or SIGTERM. After
-  SIGKILL or a power cut it stays until the next `backup create` or `backup
-  verify` with the same `TMPDIR`: put that on a disk that is encrypted, or in
-  memory. **`TMPDIR` must be local to this machine.** File locks tell a command
-  that runs from one that was killed: where there are none, a warning says that
-  nothing is swept, and machines that share a directory whose locks do not reach
-  between them could remove each other's files.
-- **What was copied before the app was encrypted stays plain**: older runs, and
-  the plain objects in an older `--cache`. Delete both once you no longer need
-  them.
+
+**Restoring one:**
+
+- **The credentials for the target** need GET, LIST and PUT on
+  `formats/<tenant>/<app>/`, for any app: a restore that cannot read there whether
+  the app is encrypted is refused.
+- **The app comes back encrypted**, whatever `--deploy` says. Its data keys are
+  written before any of its history, wrapped under the key given with
+  `--secrets-key`: the one that the target's nodes hold.
+- **Into another cluster, with another secrets key**, give the backup's as well:
+  `--secrets-key target.key --from-secrets-key secrets.key`. Under another
+  prefix, in another bucket or at another endpoint, the copy also gets a data key
+  of its own, so that what it writes from then on does not open in the app it was
+  made from.
+- **One address, bucket and prefix is one place.** If you reach two stores through
+  the same address, a tunnel to `localhost` for example, a restore into the second
+  is taken for one into the first, and gets no data key of its own. Give the second
+  another address. The output says which it is: a copy, or the place where the
+  backup was made.
+- **A data key that leaked must be retired in each copy too.** Retiring it in the
+  app does not reach them. Change the data key of each copy and finish that change
+  there, or delete the copy.
+- **A copy can be refreshed from its app** as often as you like, a staging copy
+  for example: in place, or into its empty root once it is deleted. Both may have
+  changed their data keys since. The copy keeps its own keys, so its undo run and
+  its older backups still restore. What does not open under them is encrypted
+  again as it is written: the output says how many objects. That takes no request
+  more. It takes the processor about 1 second per GiB on one machine (a Ryzen 9
+  7950X, 61 ms for an object of 64 MiB, 3 µs for one of 1 KiB:
+  [`2026-12-23-restore-sealed-again-step.csv`](../../bench/results/2026-12-23-restore-sealed-again-step.csv)).
+  Of a whole restore in memory, where no request hides it, that was under 1 % for
+  10,000 small objects and 1.6 % for 8 databases of 64 MiB
+  ([`2026-12-23-restore-sealed-again.csv`](../../bench/results/2026-12-23-restore-sealed-again.csv)).
+- **In place**, `--secrets-key` is needed as soon as the target is encrypted,
+  for a run that is not too: the state it replaces is backed up first. An app
+  that was not encrypted is from then on, and neither `--abort` nor the undo run
+  changes that. The command says so before it starts.
+- **A backup from before the app was encrypted** can be restored over it while
+  the app still reads plain history. What it brings is **not encrypted** until it
+  is converted, and the output says how many objects that is. Once the app takes only
+  encrypted history (`sealed-only`), such a run is refused: restore it into
+  another prefix, and encrypt the app there.
+- **A `sealed-only` app restored in place into one that was not** is `sealed`
+  afterwards: plain history is read again, since the undo run may hold some.
+  The output says so, and gives the command that ends it.
+- **A backup from before a data key was changed**: what is encrypted under a
+  number that the app no longer takes is encrypted again as it is written.
+  If that key had leaked, whoever held it could have put objects in the archive
+  that open as well as the real ones; the command says when it relies on that.
+- **A backup from before the secrets key was changed** is restored over the same
+  app with the new key alone, by the data keys that the app still has. Anywhere
+  else, and for `verify`, it takes the old one (`--from-secrets-key`).
+- **Refused, before anything is written**: a key that does not open the run or
+  the target; a target whose data keys or `state-keys/current` are missing
+  or damaged; a target that cannot be at the release that reads encrypted history;
+  a secrets key that `secrets rotate-key --finish` gave up for the target. That
+  last one is known only where it ran: an app that is not encrypted yet, or is new,
+  has no such mark, so check that the key you give is one that your nodes hold.
+- **What a run cannot bring back**: history whose data key is gone from the
+  bucket before the run was made (no run is completed then), and anything at all
+  once the secrets key is lost.
+- `actor restore --from` takes the same two flags. It writes an actor of an
+  encrypted run only into an app that is encrypted, and, as any `actor restore`,
+  nothing at all where the credentials may not read whether the app is.
+
+**On this machine**, no database of the app is left once the command ends.
+`--cache` keeps the encrypted objects only, and drops the databases it held from
+before. While an actor is replayed, its database is in the clear in the
+system's directory for temporary files (`TMPDIR`), for this account alone. It
+goes when the command ends, fails or is stopped with Ctrl-C or SIGTERM. After
+SIGKILL or a power cut it stays until the next `backup create`, `verify` or
+`restore`, or `actor restore`, with the same `TMPDIR`: put that on a disk that is
+encrypted, or in memory. **`TMPDIR` must be local to this machine.** File locks tell a command
+that runs from one that was killed: where there are none, a warning says that
+nothing is swept, and machines that share a directory whose locks do not reach
+between them could remove each other's files.
+
+**What was copied before the app was encrypted stays plain**: older runs, and
+the plain objects in an older `--cache`. Delete both once you no longer need
+them.
 
 ## Prune an online archive
 

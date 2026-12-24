@@ -23,6 +23,9 @@ mod new_cmd;
 mod node_file;
 mod project;
 mod restore_guard;
+#[cfg(test)]
+#[path = "../tests/support/sealed_app.rs"]
+mod sealed_app;
 mod secrets_cmd;
 mod serve;
 mod serve_many;

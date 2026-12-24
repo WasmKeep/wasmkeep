@@ -425,6 +425,7 @@ fn an_error_names_the_line_of_a_settings_file_and_none_of_its_text() {
             cache: None,
             to_env: None,
             secrets: Default::default(),
+            endpoint: None,
         };
         create.to_env = Some(path.clone());
         let restore = Restore {

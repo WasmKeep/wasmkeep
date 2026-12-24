@@ -4,8 +4,9 @@
   [Amendment of 2026-12-22](#amendment-of-2026-12-22)). Of it, only the
   sealed object of section 3, the wrapped data keys of section 2 and the
   readers without a lease (section 4, "Commands that read without a lease";
-  `cluster verify`, `backup create` and `backup verify`) are in the sources,
-  and nothing in the product writes a sealed object.
+  `cluster verify`, `backup create` and `backup verify`), backups that can be
+  restored and `actor restore`'s command (section 7) are in the sources. No
+  command seals an app that is not, and no node reads one yet.
 - Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
   The [roadmap](../../ROADMAP.md) says which release builds it; this
   record calls it "the release that builds it".
@@ -527,11 +528,10 @@ and no pass over its objects.
 **`backup create`** looks at every app before it writes anything, and reads the
 bucket by the same rules. Where the others warn, it fails: an error of the
 whole app ends the run, and no run is completed. An object that an earlier run
-archived is not read again, so its first bytes are looked at in the archive:
-of every such object for an app that says it is sealed, and of one for any other
-app. If that one cannot be read, nothing is concluded from it.
-Once a run says under which number each object is sealed (format 3, section 7),
-that takes no request.
+archived is not read again: that run says under which number it is sealed
+(format 3, section 7), and its data key must still open. So an app whose data
+keys are gone is found by the first object that the run before calls sealed,
+though nothing says any more that the app is, and nothing of it changed.
 
 **An archive is not the live app.** What `backup` reads back from one may be
 sealed under a number below the oldest the app takes, or plain in an app that
@@ -733,12 +733,24 @@ because it records each actor's head and checksum by replaying. `backup
 verify` checks content with the key. Without it, it checks digests, and gives no
 verdict (exit code 2) unless `--digests-only` says that this is enough.
 
-Until runs of format 3 are built, a run does not carry the keys: `backup
-create` says so, `backup verify` takes them from the cluster's bucket
-(`--bucket`, whose prefix must be the one the run recorded), and `backup
-restore` and `actor restore --from` refuse a run that holds a sealed object
-before they write to the target. A restore in place over a sealed app is
-refused too, before its fence: it could not make its undo backup.
+**Format 3** adds two things to format 2, and changes nothing of a run in
+which no app is sealed, which stays format 1 or 2, byte for byte:
+
+- the app's record has `state_keys`: the objects under the app's
+  `state-keys/`, by name, each with its body as it is in the bucket. A key
+  stays wrapped. They are in the record and not among the content-addressed
+  objects, so that the digests that hold the record hold them, and a prune
+  that keeps the run keeps them;
+- each object of the history that is sealed has `sealed`: the `number` and the
+  `id` of its data key, from its header. One without it is plain. Whoever
+  reads the object compares the two, and refuses the run if they differ;
+- `complete` has `source_endpoint`: where the bucket is, beside its name. It is
+  the endpoint's address, or one name for all of AWS's, and holds no credential.
+
+The number is 3 if and only if an app's record has `state_keys`; a floor, which
+such an app has, goes with it. `backup create` reads the run's keys back from
+the record it is about to write, and opens with them every number that the run's
+objects name, before the run is completed.
 
 **Restore into another bucket or prefix, or another cluster.** History
 objects restore as they are: their associated data binds the app and the
@@ -746,22 +758,107 @@ name, not the prefix. The wrapped keys are bound to the prefix (as
 secrets are), so `backup restore` into another prefix asks for the
 source's secrets key and writes the data keys wrapped for the target
 prefix and the target's secrets key (`--from-secrets-key FILE`). It keeps
-the bytes of the history. It draws a new number for the copy and names it in
-the copy's `current`, with the run's oldest number and use: what the copy
-writes from then on does not open in the app it was made from (section 8). A
+the bytes of the history where it can. It draws a new number for the copy and
+names it in the copy's `current`, with the run's oldest number and use: what the
+copy writes from then on does not open in the app it was made from (section 8). A
 restore under another tenant or app name is refused for a sealed app:
 every object's associated data names its app.
 
-`actor restore --from` an archive opens the archive's objects under the
-live app's data keys when the number and the id are the same. For another
-cluster's archive they are not: the command reads the wrapped keys the
-archive carries and asks for `--from-secrets-key`, or refuses naming the
-number it has no key for.
+**A target of another bucket, prefix or endpoint than the run records is a
+copy**: under the same prefix it parts from the app just as well. An endpoint
+that was renamed makes one too, which costs a number and nothing else. The other
+way about, **one address, bucket and prefix is one place**, whatever answers
+there: through a tunnel to `localhost` two stores look the same, and what is a
+copy would go on under the app's own key. A restore cannot tell, so it says which
+of the two it took, and where.
+
+**A copy seals under a number of its own at every moment**, not only once it is
+restored. The number is above every one of the app and of the copy; it is
+reserved, wrapped and read back, and then `current` moves to it in one write. If
+the restore stops before that write, `current` is what it was, and the number
+stays unused. A copy whose `current` is its own already, and above every number
+it is brought, draws none.
+
+**A copy can be made anew from the app** as often as wanted, in place or into its
+empty root, though both have drawn data keys since. Their numbers then name
+different keys. The copy keeps its own, so that the run which undoes the restore
+and its older runs still open. An object of the app that is sealed under such a
+number is sealed again under the copy's current one as it is written, in the way
+of an object below the oldest number (below), and that key of the app is not
+brought. The app's oldest number is about its own numbers: it is taken with a
+first copy, and does not change a line that the copy has. The same holds for any
+target that has another key of a needed number: an app of that name whose first
+key was drawn there, sealed or not, and one in which a wrapped copy of that number
+is damaged, though another opens: no copy is written over, and what is restored
+does not rest on a number that a node may not open.
+
+**Giving up a data key in the app does not give it up in its copies.** A copy has
+the keys that its restored history needs, and an oldest number of its own. After a
+leak, each copy needs its own `state rotate-key` and `--finish`, or is deleted.
+
+It costs no request more than a copy of the bytes. It costs the processor: one
+opening, one sealing and one digest for each such object.
+
+**A run from before the secrets key was changed** has its keys wrapped under
+the old one, which the operator may have destroyed. The app itself has the
+same data keys under the new one. So `backup restore` and `actor restore
+--from`, which are given the app's bucket, open a number that the run's copies
+do not open with the target's copy of it, if number and id are the same. Where
+the target does not have them (another cluster, a bucket that was lost), the
+old secrets key is needed: it must be kept for as long as such runs are.
+`backup verify` is given no bucket, and needs it too.
+
+**The secrets keys of a target** are given with `--secrets-key`, all those
+that its current number is wrapped under, as for a rotation. The run's data
+keys are wrapped under these and under no other: a copy under a key that the
+target does not have, or gave up, is not brought. One that is marked as retired
+there (above) is refused; the marks are read again once the copies are written,
+so that a `secrets rotate-key --finish` at the same time sees them or is seen. A
+restore that finds a mark then stops, and leaves what it wrote: the bucket has no
+delete on a condition, and a copy of that name may be another command's by then.
+The change of secrets key, run once more, wraps those data keys under the key that
+is kept and removes the copies; the error says so.
+Marks are the target's own: an app that never changed its secrets key with data
+keys there has none, and a restore cannot know that the key it is given was given
+up elsewhere.
+
+`actor restore --from` an archive opens the archive's objects in the same way,
+and `actor restore` seals what it stages under the live app's current number,
+as the object it is staged as. It refuses to stage an actor of a sealed run in
+an app that is not sealed, or when it may not read whether the app is: that
+would write in the clear what was not. A node
+opens a staged object once it reads sealed history at all; one that does not
+refuses the request, and applies nothing.
 
 **`backup restore` reconciles before it writes anything**, whatever
 `--deploy` says (the in-place default is `--deploy keep`, which skips the
 deploy and secrets step of ADR 0033, section 5; the state keys are not part
-of that step):
+of that step). Everything that is refused is refused before the fence: a key that
+does not open, plain history for a sealed-only app, secrets keys that are not the
+target's, a target whose
+`current` cannot be read or checked, and a target whose floor, once raised to
+the run's, is below the release that seals state (section 9: a restore of a
+sealed run asks the gate as `state seal` does). Then, in this order:
+
+1. the fence, the quiet wait, and in place the undo backup, which is made and
+   verified with the target's secrets keys;
+2. the floor;
+3. the data keys and `current`, as below. In place this comes before the old
+   state is removed: a bucket that refuses these writes has lost nothing;
+4. the removal of the old state, then the history, floors, alarms, files and
+   deploy;
+5. every actor read back from the target, with the target's keys, as a node
+   will;
+6. into an empty root only, `sealed-only`, if the run said so and holds no plain
+   object that was restored;
+7. the end of the fence.
+
+Steps 2 to 7 are done again by a command that goes on, whichever was reached,
+and none needs to be remembered: each looks at what is there. A restore given
+up with `--abort` in the moment between steps 6 and 7 leaves an empty app that is
+`sealed-only`; at any other, `sealed` at most.
+
+What becomes of the target's keys, its `current` and the history:
 
 - Run sealed, target not sealed (a fresh root, or in place): write the
   wrapped data keys, then `current`, before the first history object, so no
@@ -772,8 +869,9 @@ of that step):
 - Target sealed, run plain or partly plain, target not sealed-only:
   allowed; the re-sealing pass converts it.
 - **`current` is merged**, after the keys and before the first history
-  object: field by field, the higher number, the higher oldest number, the
-  later use, and a MAC under the key of the number that results. Into a
+  object. Where the run was made: field by field, the higher number, the higher
+  oldest number, the later use, and a MAC under the key of the number that
+  results. In a copy the number and the oldest number are as said above. Into a
   fresh root that is `none`, then the keys, then the line with its use.
 
   One exception: in place, a restore moves the use to `sealed` at most,
@@ -791,14 +889,17 @@ of that step):
   whose `current` is `none` or `unused` is a run of an app that is not
   sealed, and carries neither it nor its keys.
 - A target's `current` never goes back in a restore; a run's data keys
-  are added beside the target's, never in place of them (their numbers
-  are reserved as in section 7; a number already reserved with another
-  data key id refuses the restore).
+  are added beside the target's, never in place of them. Only those are added
+  that a restored object needs, and, where the run was made, its current one if
+  the target knows of no later: a number that the target retired does not come
+  back with an old run.
 - Objects of a run that are sealed under a number below the target's oldest
   (the run was taken before a rotation that finished, or before the app was
-  deleted and created again) are sealed again under the target's current
+  deleted and created again), or under one that is another key in the target, are
+  sealed again under the target's current
   number as they are written; the others keep their bytes. The target's
-  oldest number is never lowered.
+  oldest number is never lowered. No two sealings are alike, so a restore that
+  is run again takes such an object for its own if it opens as the same file.
 
 **Who opens an object below the oldest number:** `backup restore`, `backup
 verify` with the key, and `actor restore --from` an archive, each on an
@@ -1342,3 +1443,10 @@ And from the security review of the sealed object:
   that they could not move an object or add plain history.
 - What is wiped from memory is the data key's own buffer, no more (section
   3).
+
+Settled as backups were built (section 7): how a run of format 3 is made; that
+a restore into a bucket of another name, or at another endpoint, is a copy too;
+that a copy can be made anew after both drew data keys; that a run from before a
+change of secrets key opens by the target's own copies; that an actor of a sealed
+run is not staged in an app that is not sealed; and the order of a restore's
+writes, in which `sealed-only` comes last and only into an empty root.

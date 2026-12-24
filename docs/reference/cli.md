@@ -128,7 +128,6 @@ Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 | `--run <RUN>` |  |  |
 | `--sample <N>` |  | Verify only N actors, and the content of N objects of each app's files, at random. |
 | `--skip-file-bodies` |  | Do not download the files' content: only check that each is there, with its size. |
-| `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX], with the credentials of the environment: an app that is encrypted has its data keys there, and a run does not carry them yet. |
 | `--digests-only` |  | Accept that the encrypted history of a run is not opened: check that its objects are the ones archived, and exit 0. |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
@@ -149,6 +148,8 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 | `--deploy <DEPLOY>` |  |  One of: backup, keep. |
 | `--skip-file-bodies` |  | With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. |
 | `--force` |  | Allow old nodes and a partial undo backup, with a warning; never live nodes |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--from-secrets-key <FILE>` |  | The secrets key file that the backup's app had, for an app that is encrypted, when it is not the target's: a backup of another cluster, or one from before the secrets key was changed. |
 
 #### `wasmkeep backup prune`
 
@@ -562,6 +563,8 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--wait <WAIT>` | `120` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
 | `--accept-lost-writes` |  | Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--from-secrets-key <FILE>` |  | With --from: the secrets key file that the backup's app had, when it is not the live one's. |
 
 #### `wasmkeep actor accept-loss`
 
