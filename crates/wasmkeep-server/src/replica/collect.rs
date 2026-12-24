@@ -14,6 +14,7 @@ pub(crate) struct Collector {
     pub(super) prefix: String,
     pub(super) generation: u64,
     pub(super) lease: LeaseView,
+    pub(super) sealing: Arc<Sealing>,
 }
 
 impl Collector {
@@ -26,6 +27,7 @@ impl Collector {
             prefix: prefix.into(),
             generation,
             lease: LeaseView::always_valid(generation),
+            sealing: Sealing::off(),
         }
     }
 
@@ -77,6 +79,7 @@ impl Collector {
             prefix: format!("{}/", cluster.history_key(address)),
             generation,
             lease,
+            sealing: Arc::clone(cluster.sealing()),
         }
     }
 
@@ -104,6 +107,17 @@ impl Collector {
         let Some((snapshot, gone)) = idle_collectable(&listing, self.generation) else {
             return Ok(IdleCollected::NoSnapshot);
         };
+        // This hold did not make that snapshot, and knows it by its name alone.
+        // What is about to go is all that is left if nobody can open it (ADR
+        // 0051, section 8).
+        if self.sealing.looks_first() {
+            let at = StorePath::from(format!("{}{}", self.prefix, snapshot_key(snapshot)));
+            let takes = self.sealing.takes(self.store.as_ref(), &at).await;
+            if !takes.map_err(|e| ReplicaError::Bucket(e.to_string()))? {
+                tracing::error!(object = %at, "the app takes this snapshot no more, so nothing below it is collected: it landed after the end of a key rotation or of a conversion. Move it aside, under a name of its own outside of the app's state, and keep it");
+                return Ok(IdleCollected::NoSnapshot);
+            }
+        }
         let d = self
             .delete_older(&listed, gone, retention, batch, stop)
             .await?;

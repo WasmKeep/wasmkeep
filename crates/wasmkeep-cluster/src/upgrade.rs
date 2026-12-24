@@ -1198,8 +1198,8 @@ pub const FORMATS: &[Format] = &[
         "a_reclaim_root_of_a_later_form_is_refused",
     ),
     // A history object sealed for an app that opted in (ADR 0051): opened by
-    // a node's restore and by the CLI, and sealed by no node yet. `since` is
-    // the minor whose `.0` holds every reader and writer of the form, a later
+    // a node's restore and by the CLI, and sealed by every writer of a node's
+    // (`wasmkeep-server`'s `cluster::sealing`). `since` is the minor whose `.0` holds every reader and writer of the form, a later
     // one than this if they are not all in 0.19.0. The word also covers a node
     // that has no secrets key: it announces it at no version.
     row(

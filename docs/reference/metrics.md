@@ -142,6 +142,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_placements_received_total` | counter | app, `outcome` | Placed wake-ups received. |
 | `wasmkeep_placement_kept_total` | counter | app, `reason` | Placeable wake-ups kept on this node. |
 | `wasmkeep_placement_apart_total` | counter | app, `outcome` | Wake-ups of an actor whose companion this node held (apart). |
+| `wasmkeep_sealed_writes_refused_total` | counter | app | Writes not sent because this node refuses the app for its encryption ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
 | `wasmkeep_state_keys_denied` | gauge | app | 1 while this node may not read how the app is encrypted in the bucket ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
 | `wasmkeep_placement_spread_total` | counter | app, `outcome` | Wake-ups of a big room's edge spread over the live nodes (spread). |
 | `wasmkeep_placement_fill` | gauge | app, `kind` (`residents`, `sockets`) | This node id's fill, in thousandths. |

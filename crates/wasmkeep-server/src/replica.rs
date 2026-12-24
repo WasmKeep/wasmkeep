@@ -26,6 +26,7 @@ use wasmkeep_runtime::ActorAddress;
 use wasmkeep_storage::ltx::DbChecksum;
 use wasmkeep_storage::wal::Changes;
 
+use crate::cluster::sealing::{HistoryObject, NotSealed, Sealing, WitnessAppend, Writer};
 use crate::cluster::{Cluster, LeaseView};
 
 mod batched;
@@ -114,6 +115,8 @@ pub(crate) fn jittered(d: std::time::Duration) -> std::time::Duration {
 /// lease.
 pub(crate) struct Replica {
     store: Arc<dyn ObjectStore>,
+    /// What its history is sealed with, if the app is (ADR 0051).
+    sealing: Arc<Sealing>,
     prefix: String,
     generation: u64,
     lease: LeaseView,
@@ -258,6 +261,7 @@ impl Replica {
             prefix: self.prefix.clone(),
             generation: self.generation,
             lease: self.lease.clone(),
+            sealing: Arc::clone(&self.sealing),
         }
     }
 

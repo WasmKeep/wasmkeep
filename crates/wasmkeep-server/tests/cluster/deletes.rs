@@ -289,6 +289,46 @@ async fn a_request_carried_out_without_its_outcome_is_ended_with_one() {
     ended_within(&shared, &key, ".done", Duration::from_secs(30)).await;
 }
 
+/// A request that has ended, still in the nodes' copies or left in the bucket:
+/// for an actor nobody holds, its outcome is found before the actor is taken,
+/// and nobody takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_delete_request_takes_no_actor() {
+    use object_store::ObjectStoreExt as _;
+    let (store, a, b, _dirs) = two_nodes(Duration::from_millis(300)).await;
+    write(a.addr, "kept", 2).await;
+    eventually("let go", async || {
+        holder(&store, "t", "kept").await.is_none()
+    })
+    .await;
+    let before = record_generation(&store, "kept").await;
+    // The outcome first, so that no node ever sees the request without it.
+    let key = wasmkeep_cluster::control::checked_delete_key(
+        &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
+        "t",
+        "kept",
+        &wasmkeep_cluster::control::new_request_id(),
+    )
+    .unwrap();
+    let done = wasmkeep_cluster::control::DeleteOutcome::Done.key(&key);
+    for path in [done.as_str(), key.as_str()] {
+        let path = object_store::path::Path::from(path);
+        store.put(&path, Vec::new().into()).await.unwrap();
+    }
+    announce_intent(&store).await;
+    ended_within(
+        &store,
+        &object_store::path::Path::from(key),
+        ".done",
+        Duration::from_secs(10),
+    )
+    .await;
+    // Time for the other node's pass too.
+    settle().await;
+    assert_eq!(record_generation(&store, "kept").await, before, "taken");
+    assert_eq!(read(b.addr, "kept").await, "2");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_request_for_no_such_actor_creates_nothing() {
     let (store, _a, _b, _dirs) = two_nodes(Duration::from_secs(30)).await;

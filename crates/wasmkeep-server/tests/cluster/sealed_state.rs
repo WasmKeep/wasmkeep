@@ -1,8 +1,7 @@
 //! Nodes of an app whose state is encrypted in the bucket (ADR 0051): what they
-//! open, what they refuse, and what they say of it. No node seals yet, so the
-//! tests seal the history that is there, and run the nodes as those of a version
-//! that does: what these write goes in the clear, as in an app that is only
-//! partly converted.
+//! open, what they write, what they refuse, and what they say of it. No command
+//! seals an app yet, so the tests seal the history that is there, and run the
+//! nodes as those of a version whose gate is open.
 
 use super::app_delete::{app_node_adjusted, deploy};
 use super::prefixed::{PREFIX, Prefixed};
@@ -120,7 +119,7 @@ async fn x_on(node: &Node) -> (String, Option<String>) {
 
 /// An app sealed while it was stopped: a node opens the history, another takes
 /// the actor over when the first is cut off, and hands it to a third when it
-/// drains. What was written since is plain, and read with the rest.
+/// drains. What each of them wrote is sealed too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sealed_app_is_restored_taken_over_and_moved() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -170,6 +169,8 @@ async fn a_sealed_app_is_restored_taken_over_and_moved() {
     // Nothing of what was sealed was written over or removed.
     let now = history(&store).await;
     assert!(sealed.iter().all(|object| now.contains(object)));
+    assert!(now.len() > sealed.len());
+    assert!(now.iter().all(|(_, body)| body.starts_with(b"WKSEAL")));
 }
 
 /// A node without the key, which is also one with `--no-secrets`, claims
@@ -220,35 +221,144 @@ async fn without_the_key(store: Arc<dyn ObjectStore>) {
     assert_eq!(x_on(&with).await.0, "2");
 }
 
-/// This version opens and does not seal: it serves no sealed app, whatever key
-/// it has, and writes nothing of one. The app's floor tells it so at its start,
-/// before any object of the history does: a new actor is refused first.
+/// Every object under the app's `actors/`, with its first bytes' form.
+async fn forms(store: &Arc<dyn ObjectStore>) -> Vec<(String, bool)> {
+    let folder = StorePath::from(test_key(Family::History, "").trim_end_matches('/'));
+    let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
+    let mut all = Vec::new();
+    for one in listed {
+        let body = store.get(&one.location).await.unwrap();
+        let sealed = body.bytes().await.unwrap().starts_with(b"WKSEAL\0\x01");
+        all.push((one.location.to_string(), sealed));
+    }
+    all
+}
+
+/// A version that may send some of a sealed app's history in the clear serves
+/// none of the app, whatever key it has: neither an actor it never saw, asked
+/// first, nor one whose history is there. It writes nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn this_version_writes_nothing_into_a_sealed_app() {
+async fn a_version_that_does_not_seal_everything_writes_nothing_into_a_sealed_app() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (key, _) = sealed_history(&store, 2, Use::Sealed).await;
-    let before = all_history(&store).await;
+    let before = forms(&store).await;
+    let data = tempfile::tempdir().unwrap();
+    let seals = seals(&[key]);
+    let not_all = move |cluster: &mut ClusterConfig| {
+        seals(cluster);
+        cluster.sealing.serves = false;
+    };
+    let node = node_that("now", &data, &store, not_all).await;
+    settle().await;
+    for name in ["new", "x", "new", "x"] {
+        let path = format!("/actor/t/{name}/durable");
+        let r = send(node.addr, "POST", &path, "").await;
+        assert_eq!(r.status, 503, "{name}: {}", r.body);
+    }
+    says(&store, "now", Some("version")).await;
+    assert!(!info(&store, "now").await.can_sealed_state);
+    assert_eq!(forms(&store).await, before);
+}
+
+/// This build, its gate closed, in an app that something else sealed: the app's
+/// floor says so, and the node reads that one at its start. So it seals what it
+/// writes from its first actor on, also one that it never saw.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_whose_gate_is_closed_seals_in_an_app_that_is_marked() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, _) = sealed_history(&store, 2, Use::Sealed).await;
     let data = tempfile::tempdir().unwrap();
     let as_built = move |cluster: &mut ClusterConfig| cluster.sealing.secrets = vec![key];
     let node = node_that("now", &data, &store, as_built).await;
     settle().await;
-    for actor in ["new", "x", "new", "x"] {
-        let path = format!("/actor/t/{actor}/durable");
-        let r = send(node.addr, "POST", &path, "").await;
-        assert_eq!(r.status, 503, "{actor}: {}", r.body);
-    }
-    says(&store, "now", Some("version")).await;
+    let write = async |name: &str| {
+        let path = format!("/actor/t/{name}/durable");
+        let r = send_runnable(node.addr, "POST", &path, "").await;
+        assert_eq!(r.status, 200, "{name}: {}", r.body);
+        r.body.trim().to_owned()
+    };
+    assert_eq!(write("new").await, "1");
+    assert_eq!(write("x").await, "3");
+    let written = forms(&store).await;
+    assert!(written.iter().any(|(name, _)| name.contains("/t/new/")));
+    assert!(written.iter().all(|(_, sealed)| *sealed), "{written:?}");
+    // It does not say that it could serve such apps: no gate opens on its word.
     assert!(!info(&store, "now").await.can_sealed_state);
-    assert_eq!(all_history(&store).await, before);
 }
 
-/// Every object of every actor's history.
-async fn all_history(store: &Arc<dyn ObjectStore>) -> Vec<StorePath> {
-    let base = root("default").bucket_base(Family::History);
-    let base = base.strip_prefix(&format!("{PREFIX}/")).unwrap().to_owned();
-    let folder = StorePath::from(base.trim_end_matches('/'));
-    let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
-    listed.into_iter().map(|one| one.location).collect()
+/// Every writer of history there is, in an app that takes sealed objects only,
+/// from its first actor on: nothing under its history is in the clear. A writer
+/// that is added and not run here fails this test, by its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_writer_of_a_sealed_app_seals() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let app = whole(&store);
+    seal_app(&app, &root("default"), &key, Use::SealedOnly).await;
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let node = async |id: &str, data: &tempfile::TempDir| {
+        let adjust = seals(keys);
+        node_configured(
+            id,
+            data.path(),
+            &store,
+            Duration::from_millis(500),
+            &["t", "b"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| {
+                config.batched.insert("b".into());
+                adjust(config.cluster.as_mut().unwrap());
+            },
+        )
+        .await
+    };
+    let a = node("a", &dirs[0]).await;
+    settle().await;
+    // A strict class past its periodic snapshot, and a durable delete: the reset
+    // and the snapshot after it.
+    for n in 1..=66 {
+        let r = send_runnable(a.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, n.to_string().as_str()));
+    }
+    send_runnable(a.addr, "POST", "/actor/t/gone/durable", "").await;
+    let r = send_runnable(a.addr, "POST", "/actor/t/gone/delete-durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // A batched class, and the snapshot of its sleep.
+    for _ in 0..5 {
+        let r = send_runnable(a.addr, "POST", "/actor/b/x/plain", "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    eventually("asleep", async || a.service.resident() == 0).await;
+    let wrote = |node: &Node| {
+        let mut wrote = node.service.wrote_sealed();
+        wrote.sort_unstable();
+        wrote
+    };
+    // The last one needs a witness, so a cluster listener: `witness_takeover.rs`.
+    let mut all = wasmkeep_server::history_writers();
+    all.retain(|writer| *writer != "witness tail");
+    all.sort_unstable();
+    eventually("every writer wrote", async || wrote(&a) == all).await;
+
+    let written = forms(&store).await;
+    assert!(written.len() > 70, "{}", written.len());
+    assert!(written.iter().all(|(_, sealed)| *sealed), "{written:?}");
+    // And all of it opens, on a node that has nothing of it.
+    drop(a);
+    after_stopped(dirs[0].path()).await;
+    let b = node("b", &dirs[1]).await;
+    settle().await;
+    for (path, count) in [
+        ("/actor/t/x/durable", "66"),
+        ("/actor/b/x/plain", "5"),
+        ("/actor/t/gone/durable", "0"),
+    ] {
+        let r = send_runnable(b.addr, "GET", path, "").await;
+        assert_eq!((r.status, r.body.trim()), (200, count), "{path}");
+    }
 }
 
 /// A bucket whose credentials may not read `state-keys/`, and may the rest.
@@ -389,7 +499,7 @@ async fn a_node_without_the_rights_serves_plain_apps_alone() {
     after_stopped(data.path()).await;
 
     seal_app(&whole(&store), &root("default"), &key, Use::Sealed).await;
-    let before = all_history(&store).await;
+    let before = forms(&store).await;
     let data = tempfile::tempdir().unwrap();
     let node = node_that("fresh", &data, &narrow, seals(keys)).await;
     settle().await;
@@ -399,7 +509,7 @@ async fn a_node_without_the_rights_serves_plain_apps_alone() {
         assert_eq!(r.status, 503, "{actor}: {}", r.body);
     }
     says(&store, "fresh", Some("denied")).await;
-    assert_eq!(all_history(&store).await, before);
+    assert_eq!(forms(&store).await, before);
 }
 
 /// Once the app takes sealed objects only, a plain one put in the place of a
@@ -444,7 +554,7 @@ async fn an_object_that_is_not_the_apps_is_corrupt_and_stays() {
         assert_eq!(x_on(&node).await.0, "3", "{n}: put back");
         drop(node);
         after_stopped(data.path()).await;
-        // Its plain writes would be refused by the next one.
+        // The next one finds the history as this one did.
         for (path, _) in history(&store).await {
             if !sealed.iter().any(|(kept, _)| *kept == path) {
                 store.delete(&path).await.unwrap();

@@ -695,6 +695,15 @@ impl ActorService {
         }
     }
 
+    /// The names of the writers that made a sealed object on this node, of
+    /// [`crate::history_writers`].
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn wrote_sealed(&self) -> Vec<&'static str> {
+        let cluster = self.inner.cluster.as_ref();
+        cluster.map_or_else(Vec::new, |cluster| cluster.sealing().wrote_sealed())
+    }
+
     /// This node's cluster, if it is in one.
     pub(crate) fn cluster(&self) -> Option<Arc<crate::cluster::Cluster>> {
         self.inner.cluster.clone()

@@ -1100,10 +1100,13 @@ async fn execute_in(
     let undo_to_come = args.in_place
         && (existing.is_none()
             || (journal["phase"] == "prepare" && journal["before_restore"].is_null()));
-    if undo_to_come {
-        into.refuse_lost_keys().await.map_err(unchanged)?;
+    let stands = if undo_to_come {
+        into.refuse_lost_keys().await
     } else {
-        into.stands().await.map_err(unchanged)?;
+        into.stands().await
+    };
+    if let Some(why) = stands.map_err(unchanged)?.unread {
+        eprintln!("Warning: {why}");
     }
     let mut opens = secrets.clone();
     for given in crate::load_secrets_keys(&args.from_secrets)? {
@@ -1444,6 +1447,14 @@ async fn execute_in(
         nodes(args, target, tp).await?;
 
         if journal["phase"] == "prepare" {
+            // The app may have been encrypted since the first look, up to the end
+            // of the wait: refused here it can still be let go, and the undo
+            // backup is made with what opens it now.
+            let stands = if args.in_place && journal["before_restore"].is_null() {
+                into.refuse_lost_keys().await?
+            } else {
+                into.stands().await?
+            };
             if args.in_place {
                 // It must open with what the app's nodes hold, and nothing else.
                 let undo_keys = reading::Keys { secrets: &secrets, ..run_keys };
@@ -1451,7 +1462,9 @@ async fn execute_in(
                     let create_args = Create { bucket: args.bucket.clone(), to: args.from.clone(),
                         app: Some(args.app.clone()), all: false, history: History::Head,
                         require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None,
-                        secrets: args.secrets.clone(), endpoint: args.endpoint.clone() };
+                        // The app is not encrypted, and the key opens nothing of it.
+                        secrets: if stands.unread.is_some() { crate::SecretsKeyArgs::default() } else { args.secrets.clone() },
+                        endpoint: args.endpoint.clone() };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
                     let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), known.as_ref(), lanes).await?;
@@ -1554,6 +1567,8 @@ async fn execute_in(
             if let Some(generation) = kept_floor {
                 journal["generation_floor"] = json!(generation);
             }
+            // Once more, while nothing is replaced: the undo backup takes its time.
+            plan.check().await?;
             journal["phase"] = json!(if args.in_place { "clear" } else { "copy" });
             save_journal(target, &fence, &journal).await?;
         }

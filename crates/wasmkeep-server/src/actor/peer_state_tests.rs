@@ -44,7 +44,7 @@ impl WitnessCalls for Holds {
     fn append(
         &self,
         _: rh::Witness,
-        _: wire::Append,
+        _: crate::cluster::sealing::WitnessAppend,
     ) -> BoxFuture<'static, Result<Answer, String>> {
         Box::pin(async { Ok(Answer::Held) })
     }

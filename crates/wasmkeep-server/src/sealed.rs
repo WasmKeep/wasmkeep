@@ -25,7 +25,8 @@
 //! largest snapshot is not held twice. Nothing here logs, and no error or
 //! `Debug` shows a key or a byte of a file.
 //!
-//! Nothing writes a sealed object yet.
+//! A node seals what it writes through `cluster::sealing`, once an app can be
+//! sealed.
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::SystemRandom;

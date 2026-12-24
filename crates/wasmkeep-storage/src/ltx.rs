@@ -294,7 +294,17 @@ impl Encoder {
 
     /// Ends the file with the database checksum after applying it (ignored
     /// when the header says no checksums).
-    pub fn finish(mut self, post_apply: DbChecksum) -> Result<Vec<u8>, LtxError> {
+    pub fn finish(self, post_apply: DbChecksum) -> Result<Vec<u8>, LtxError> {
+        self.finish_with_room(post_apply, 0)
+    }
+
+    /// [`Self::finish`], the buffer having room for `room` bytes more: asked for
+    /// with the file's last bytes, so that it grows once for both at most.
+    pub fn finish_with_room(
+        mut self,
+        post_apply: DbChecksum,
+        room: usize,
+    ) -> Result<Vec<u8>, LtxError> {
         if self.index.is_empty() {
             return Err(invalid("a file needs at least one page"));
         }
@@ -313,6 +323,10 @@ impl Encoder {
             uvarint(&mut index, size);
         }
         uvarint(&mut index, 0);
+        if room > 0 {
+            // The index, its length, and the trailer's two checksums.
+            self.out.reserve(index.len() + 3 * 8 + room);
+        }
         self.write(&index);
         let len = (self.out.len() - start) as u64;
         self.write(&len.to_be_bytes());

@@ -158,15 +158,11 @@ async fn execute(
     // How the app stands, before anything is read of it: what is staged for an
     // encrypted app is encrypted, so not to know is no reason to go on.
     let secrets = args.secrets.load()?;
-    let opener = wasmkeep_cli::history_opener(&store, &root, secrets.clone()).await?;
+    let (opener, unread) = opener_of(&store, &root, &secrets, &served).await?;
     let encrypted = opener.look().await?;
-    if let Some(denied) = opener.denied().await {
-        bail!(
-            "whether {served} is encrypted in the bucket is not known: {denied}. An actor could \
-             be written there in the clear. Nothing was changed"
-        );
+    if unread.is_none() {
+        wasmkeep_cli::print_warning(&opener).await;
     }
-    wasmkeep_cli::print_warning(&opener).await;
     let scratch = wasmkeep_cli::backup::ActorScratch::new()?;
     let temp = scratch.tempdir()?;
     let storage = wasmkeep_storage::Storage::new(
@@ -196,6 +192,13 @@ async fn execute(
             &scratch,
         )
         .await?;
+        if let Some(missing) = unread.filter(|_| from.encrypted) {
+            bail!(
+                "{served} is encrypted in backup {}: the actor would be written to the bucket in \
+                 the clear. {missing}. Nothing was changed",
+                from.run
+            );
+        }
         ensure!(
             encrypted || !from.encrypted,
             "{served} is encrypted in backup {}, and the live app is not: the actor would be \
@@ -357,6 +360,40 @@ async fn execute(
     }
     println!("Operation ID: {id}");
     wait(args, &keys, &key, &id, Some(export.position)).await
+}
+
+/// Opens the history of the app that an actor is restored into, and says what the
+/// credentials lack if they may not read how it is encrypted. One that was never
+/// encrypted is restored into all the same, with a warning; nothing is staged for
+/// one that is, or that may be.
+async fn opener_of(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    root: &StateRoot,
+    secrets: &[wasmkeep_server::secrets::SecretsKey],
+    app: &str,
+) -> anyhow::Result<(history::Opener, Option<String>)> {
+    use wasmkeep_server::state_keys::{StateKeys, Unread};
+    let found = wasmkeep_cli::history_opener(store, root, secrets.to_vec()).await;
+    match found {
+        Ok(opener) if opener.denied().await.is_none() => return Ok((opener, None)),
+        Err(e) if !matches!(e.downcast_ref(), Some(history::Error::Denied(_))) => return Err(e),
+        _ => {}
+    }
+    let keys = StateKeys::new(store.clone(), root.prefix(), root.tenant(), root.app());
+    let unread = keys.unread().await;
+    let unread =
+        unread.with_context(|| format!("whether {app} is encrypted in the bucket is not known"))?;
+    let missing = match &unread {
+        Unread::Never(missing) => missing.clone(),
+        _ => String::new(),
+    };
+    match unread.plain(app) {
+        Ok(warning) => eprintln!("Warning: {warning}"),
+        Err(why) => bail!("{why}. Nothing was changed"),
+    }
+    // Without a key: it opens nothing of an app that is not encrypted.
+    let opener = wasmkeep_cli::history_opener(store, root, Vec::new()).await?;
+    Ok((opener, Some(missing)))
 }
 
 /// The staged database of an app that is encrypted, sealed as the object
@@ -660,6 +697,14 @@ mod tests {
         found
     }
 
+    /// The upgrade floor of `t/a`, which was never encrypted.
+    async fn with_floor(live: &Store) {
+        use object_store::ObjectStoreExt as _;
+        let at = object_store::path::Path::from("formats/t/a/floor");
+        let floor = b"wasmkeep-floor 1\n0.10\n".to_vec();
+        live.put(&at, floor.into()).await.unwrap();
+    }
+
     /// Reads under `state-keys/` are denied.
     #[derive(Debug)]
     struct Denied(Store);
@@ -739,28 +784,54 @@ mod tests {
     }
 
     /// Credentials that may not read whether the app is encrypted: nothing is
-    /// staged, whatever the app is and wherever the actor comes from.
+    /// staged for one that is, wherever the actor comes from; an app that never was
+    /// goes on as before, with a secrets key given or not, but takes no actor of an
+    /// encrypted run.
     #[tokio::test]
-    async fn an_app_that_may_be_encrypted_is_staged_nothing() {
+    async fn without_the_right_to_check_only_a_plain_app_is_restored_into() {
         use wasmkeep_server::state_keys::Use;
         let dir = tempfile::tempdir().unwrap();
-        let (key, _) = sealed_app::secrets_key(dir.path(), "key");
-        for encrypted in [true, false] {
-            let live = small_app().await;
-            let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
-            back_up(&live, &archive, None).await;
-            if encrypted {
-                let root = StateRoot::new("", "t", "a");
-                sealed_app::seal_app(&live, &root, &key, Use::SealedOnly).await;
-            }
-            let hidden: Store = std::sync::Arc::new(Denied(live.clone()));
-            for from in [Some(&archive), None] {
-                let refused = restore_actor(&hidden, from, &[]).await.unwrap_err();
+        let (key, file) = sealed_app::secrets_key(dir.path(), "key");
+        let given = ["--secrets-key", file.to_str().unwrap()];
+        let root = StateRoot::new("", "t", "a");
+        let [plain, sealed]: [Store; 2] =
+            [(); 2].map(|()| std::sync::Arc::new(object_store::memory::InMemory::new()) as Store);
+        let encrypted = small_app().await;
+        back_up(&encrypted, &plain, None).await;
+        sealed_app::seal_app(&encrypted, &root, &key, Use::SealedOnly).await;
+        back_up(&encrypted, &sealed, Some(&file)).await;
+        for secrets in [&[][..], &given] {
+            let hidden: Store = std::sync::Arc::new(Denied(encrypted.clone()));
+            for from in [Some(&plain), None] {
+                let refused = restore_actor(&hidden, from, secrets).await.unwrap_err();
                 let refused = format!("{refused:#}");
-                assert!(refused.contains("is not known"), "{refused}");
+                assert!(refused.contains("is encrypted in the bucket"), "{refused}");
+                assert!(refused.contains("s3:ListBucket"), "{refused}");
+                assert!(staged(&encrypted).await.is_empty());
+            }
+            for from in [Some(&plain), None] {
+                let live = small_app().await;
+                let hidden: Store = std::sync::Arc::new(Denied(live.clone()));
+                // Without a floor nobody can tell, once there is history.
+                let refused = restore_actor(&hidden, from, secrets).await.unwrap_err();
+                let refused = format!("{refused:#}");
+                assert!(refused.contains("no upgrade floor"), "{refused}");
                 assert!(staged(&live).await.is_empty());
+                with_floor(&live).await;
+                restore_actor(&hidden, from, secrets).await.unwrap();
+                let filed = staged(&live).await;
+                assert_eq!(filed.len(), 1);
+                assert!(wasmkeep_storage::ltx::decode(&filed[0].1).is_ok());
             }
         }
+        let live = small_app().await;
+        with_floor(&live).await;
+        let hidden: Store = std::sync::Arc::new(Denied(live.clone()));
+        let refused = restore_actor(&hidden, Some(&sealed), &given).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("is encrypted in backup"), "{refused}");
+        assert!(refused.contains("s3:ListBucket"), "{refused}");
+        assert!(staged(&live).await.is_empty());
     }
 
     /// What is staged for an app that is encrypted is encrypted, under its

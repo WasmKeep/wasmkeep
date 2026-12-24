@@ -64,6 +64,20 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 | **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed; SQL limits hold inside one row and one sort; the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
+**Also before 1.0,** decided on 2026-12-24, in this order and after the work under
+[Next](#next). Each starts with its design:
+
+1. **A ready-made browser client** with live updates and reconnection. Today the
+   [React guide](docs/build/react.md) has you write it.
+2. **AI agents:** a guide, a template and what an agent needs around one actor for
+   each agent. Today there is [one example](examples/agent).
+3. **Kubernetes:** a tested guide and a Helm chart.
+4. **Alerts, and a web page to watch and manage a cluster.** Today's
+   [inspector](docs/inspector.md) is local and read-only.
+5. **Google Cloud Storage and Azure Blob Storage**
+   ([ADR 0031](docs/adr/0031-google-cloud-storage-and-azure-blob-buckets.md)).
+6. **A record of who changed what:** deploys, secrets, moves, deletes, restores.
+
 ## Next
 
 In no fixed order, and with no date:
@@ -155,8 +169,6 @@ not block the patch and maintenance batches above.
   connectors beyond the existing four, and a `wasi:sockets` grant per
   class for a protocol no connector covers
   ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
-- **Google Cloud Storage and Azure Blob Storage**, on hold
-  ([ADR 0031](docs/adr/0031-google-cloud-storage-and-azure-blob-buckets.md)).
 - **Isolation tiers per app:** a sandboxed process per app, then an
   operator-supplied launcher for a microVM or another isolation system.
   Each tier must document what it protects against; WasmKeep does not
@@ -170,8 +182,8 @@ not block the patch and maintenance batches above.
   region. Until then, keep a cluster near its bucket
   ([why](docs/deploy/three-nodes.md#one-region)).
 - **Other demand-led work:** additional client and guest languages,
-  native key-value or queue interfaces, vector search, cron triggers,
-  built-in TLS and a Helm chart.
+  native key-value or queue interfaces, vector search, cron triggers and
+  built-in TLS.
 - **M5, raw Linux workloads:** programs rather than components, behind
   the same routing and storage API.
 

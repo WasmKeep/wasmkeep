@@ -67,7 +67,7 @@ pub use history::{History, Under};
 pub use operate::{Lost, OperateError, Operator, Rewrite, Rotated, Sealed};
 pub use report::{Copy, Number, Report, Standing};
 pub use retire::{Kept, Retired, apps_with_data_keys};
-pub use rights::{Right, Rights};
+pub use rights::{Right, Rights, Unread};
 
 /// The first line of a wrapped key, and the start of its associated data
 /// and of the derivation's info.
@@ -621,6 +621,16 @@ impl Current {
         self.number < seen.number || self.oldest < seen.oldest || self.used < seen.used
     }
 
+    /// What another node says it checked. `None`: a use that this version does
+    /// not know.
+    pub(crate) fn seen(seen: &wasmkeep_cluster::sealed_state::Seen) -> Option<Self> {
+        Some(Self {
+            number: seen.number,
+            oldest: seen.oldest,
+            used: Use::ALL.into_iter().find(|used| used.word() == seen.used)?,
+        })
+    }
+
     /// The line without its MAC.
     pub(crate) fn shown(self) -> String {
         self.text()
@@ -826,30 +836,35 @@ impl StateKeys {
     }
 
     /// What the record of the app's upgrade floor says of its encryption
-    /// ([`Self::mark`]).
+    /// ([`Self::mark`]), for a node: without a record, that it never was.
     ///
     /// # Errors
     /// [`StateKeyError::Bucket`]: no answer.
     pub(crate) async fn marked(&self) -> Result<Marked, StateKeyError> {
+        Ok(self.marked_record().await?.unwrap_or(Marked::Never))
+    }
+
+    /// [`Self::marked`]; `None`: there is no record.
+    async fn marked_record(&self) -> Result<Option<Marked>, StateKeyError> {
         let key = self.under_prefix(&floor::relative_key(&self.tenant, &self.app));
         let failed = bucket("read", key.as_ref());
         let body = match self.store.get(&key).await {
             Ok(found) => crate::apps::bounded_bytes(found, MAX_OBJECT)
                 .await
                 .map_err(&failed)?,
-            Err(object_store::Error::NotFound { .. }) => return Ok(Marked::Never),
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(e) => match failed(e) {
-                StateKeyError::Bucket(NoAnswer::Denied { .. }) => return Ok(Marked::Unclear),
+                StateKeyError::Bucket(NoAnswer::Denied { .. }) => return Ok(Some(Marked::Unclear)),
                 e => return Err(e),
             },
         };
         // `None`: longer than any.
         let record = body.map(|body| floor::decode_record(Some(&body)));
-        Ok(match record {
+        Ok(Some(match record {
             Some(Ok(Some(record))) if record.sealed => Marked::Sealed,
             Some(Ok(_)) => Marked::Never,
             Some(Err(_)) | None => Marked::Unclear,
-        })
+        }))
     }
 
     /// Says in the record of the app's upgrade floor that the app is encrypted.

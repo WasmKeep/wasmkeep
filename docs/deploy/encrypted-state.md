@@ -9,9 +9,9 @@ it: rights, keys and jobs.
 needs none of this: a node whose credentials do not reach the data keys serves it as
 before, and says so in its log. Once `state seal` has begun on an app, such a node
 refuses it (503) until it has the rights, also if the command stopped half way.
-**One exception:** `backup restore` and `actor restore` need [their
-rights](#1-rights-on-the-bucket) for any app, encrypted or not, since they could write
-in the clear into one that is.
+`backup restore` and `actor restore` go on in the same way, with a warning. Once
+`state seal` has marked the app in its upgrade floor, just before it encrypts, they
+refuse, name the right that is missing, and change nothing.
 
 ## Check it: `cluster diagnose --app`
 
@@ -54,7 +54,7 @@ nodes; run the check above there to see which right is missing.
 If your credentials may use the whole bucket, as the
 [three-node guide](three-nodes.md#connection-settings-by-provider) sets them up,
 nothing is to do. If a policy names prefixes, it needs these, under your prefix, for
-each app `T/A` that you want to encrypt (the two restores: for any app):
+each app `T/A` that you want to encrypt:
 
 | Who | Under `formats/T/A/` | Why |
 |---|---|---|
@@ -68,6 +68,10 @@ each app `T/A` that you want to encrypt (the two restores: for any app):
   condition on the prefix if you use one. Without it S3 answers "denied" and not "not
   there" for an object that does not exist, so nobody can tell an app that is not
   encrypted.
+- **Give LIST on `formats/T/A/`, not on `state-keys/` alone.** The app's upgrade floor
+  is beside it. If LIST is limited by prefix and leaves the floor out, S3 answers
+  "denied" for a floor that is not there: a restore into an empty place is then
+  refused, since nobody can tell.
 - **PUT and DELETE under `formats/` are best kept from the nodes** once your apps have
   a floor: who can write there can put an older state of the keys back. Nodes need
   them under the other prefixes.

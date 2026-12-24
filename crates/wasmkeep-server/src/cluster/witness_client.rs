@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use http_body_util::BodyExt;
 use wasmkeep_cluster::recorded_head::Witness as Named;
 use wasmkeep_cluster::takeover::{Silence, answered_by};
-use wasmkeep_cluster::witness::{Answer, Append, Position, StoreId, codec::Message};
+use wasmkeep_cluster::witness::{Answer, Position, StoreId, codec::Message};
 
 use super::witness::PATH;
 use super::*;
@@ -398,7 +398,12 @@ impl crate::replica::WitnessCalls for NodeWitness {
             .is_some_and(|cluster| cluster.opens_earlier(witness.node.as_str()))
     }
 
-    fn append(&self, witness: Named, append: Append) -> BoxFuture<'static, Result<Answer, String>> {
+    fn append(
+        &self,
+        witness: Named,
+        append: crate::cluster::sealing::WitnessAppend,
+    ) -> BoxFuture<'static, Result<Answer, String>> {
+        let append = append.into_wire();
         let cluster = self.0.clone();
         Box::pin(async move {
             let cluster = cluster.upgrade().ok_or("the node stopped")?;

@@ -20,12 +20,15 @@ pub async fn seal_app(
     key: &SecretsKey,
     used: Use,
 ) -> StateKeys {
-    // Every app that is sealed has a floor by then. Of one without, this says
-    // what no record does.
+    // Every app that is sealed has a floor by then. Of one without, this is what
+    // its first writer creates.
     let floors = ObjectStoreBucket::new(Arc::clone(store), root.prefix().to_owned());
     let floor = floor::relative_key(root.tenant(), root.app());
     let raised = floor::raise(&floors, &floor, floor::ABSENT).await;
-    raised.unwrap();
+    if raised.unwrap() == floor::Raised::Created {
+        let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+        floor::raise(&floors, &floor, this).await.unwrap();
+    }
     let app = StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app());
     let keys = std::slice::from_ref(key);
     let data_key = app.first(keys).await.unwrap();

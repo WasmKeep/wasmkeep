@@ -73,18 +73,41 @@ async fn a_sealed_app_is_polled_with_its_key_and_leaves_no_file_without() {
 /// what it lets whom do.
 #[cfg(unix)]
 fn modes(paths: &[&Path]) -> BTreeSet<(bool, u32)> {
+    modes_beside(paths, None)
+}
+
+/// The same while a poll runs. Other threads read actors into `scratch`, where
+/// SQLite makes files beside each copy and removes them: one that is gone when it
+/// is looked at counts for nothing. Anywhere else a file that goes is an error.
+#[cfg(unix)]
+fn modes_beside(paths: &[&Path], scratch: Option<&Path>) -> BTreeSet<(bool, u32)> {
     use std::os::unix::fs::PermissionsExt as _;
-    fn add(path: &Path, found: &mut BTreeSet<(bool, u32)>) {
-        let meta = std::fs::metadata(path).unwrap();
+    fn add(
+        path: &Path,
+        scratch: Option<&Path>,
+        found: &mut BTreeSet<(bool, u32)>,
+    ) -> std::io::Result<()> {
+        let named =
+            |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let meta = std::fs::metadata(path).map_err(named)?;
         found.insert((meta.is_dir(), meta.permissions().mode() & 0o777));
         if meta.is_dir() {
-            for entry in std::fs::read_dir(path).unwrap() {
-                add(&entry.unwrap().path(), found);
+            for entry in std::fs::read_dir(path).map_err(named)? {
+                let path = entry?.path();
+                match add(&path, scratch, found) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && scratch.is_some_and(|scratch| path.starts_with(scratch)) => {}
+                    added => added?,
+                }
             }
         }
+        Ok(())
     }
     let mut found = BTreeSet::new();
-    paths.iter().for_each(|path| add(path, &mut found));
+    for path in paths {
+        add(path, scratch, &mut found).unwrap();
+    }
     found
 }
 
@@ -171,30 +194,34 @@ async fn the_files_of_a_sealed_app_are_private_whatever_the_default_rights() {
             [(false, 0o666)].into(),
             "the default rights count"
         );
-        let within = || {
+        let within = |scratch: Option<&Path>| {
             let mut found = BTreeSet::new();
             for dir in [&out, &state] {
                 for entry in std::fs::read_dir(dir).unwrap() {
-                    found.extend(modes(&[&entry.unwrap().path()]));
+                    found.extend(modes_beside(&[&entry.unwrap().path()], scratch));
                 }
                 if !there {
-                    found.extend(modes(&[dir]));
+                    found.extend(modes_beside(&[dir], scratch));
                 }
             }
             found
         };
+        let scratch = state.join("scratch");
         let mut steps = 0;
         let mut look = |step: &str| {
             steps += 1;
-            assert!(within().is_subset(&private()), "{step}: {:?}", within());
+            let found = within(Some(&scratch));
+            assert!(found.is_subset(&private()), "{step}: {found:?}");
             Ok(())
         };
         let args = with_keys(args(&out, &state), &[&file]);
         let polled = poll_with_checkpoint(&args, &store, "", &mut look).await;
         assert_eq!(polled.unwrap(), 0);
+        // Nothing of the poll is at work any more.
+        assert_eq!(within(None), private());
         compact::compact(&out, &state, &mut look).unwrap();
         assert!(steps > 10, "{steps}");
-        assert_eq!(within(), private());
+        assert_eq!(within(None), private());
         projection(&out);
     }
 }

@@ -40,10 +40,10 @@ files ([how](../cluster-deploying.md#when-the-current-version-is-lost)).
 ## Restores read whether the app is encrypted
 
 `wasmkeep backup restore` and `actor restore` now read
-`formats/<tenant>/<app>/state-keys/` in the bucket they write to, for any app, and
-are refused where the credentials may not. If yours are limited by prefix, allow
-GET and LIST there. Nothing else changes for an
-app that you do not encrypt: its backups are written as by 0.18.
+`formats/<tenant>/<app>/state-keys/` in the bucket they write to. If your credentials
+are limited by prefix and may not, an app that was never encrypted is restored as
+before, with a warning that names the right to give. Nothing else changes for such an
+app: its backups are written as by 0.18.
 
 ## If you mean to encrypt an app's state
 

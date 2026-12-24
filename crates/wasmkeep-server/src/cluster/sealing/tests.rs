@@ -68,10 +68,14 @@ impl Bucket {
                     source: "403".into(),
                 })
             }
-            Some(Fault::Down) => Err(object_store::Error::Generic {
-                store: "test",
-                source: "down".into(),
-            }),
+            Some(Fault::Down) => {
+                // Not before those that ask together all have.
+                tokio::task::yield_now().await;
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "down".into(),
+                })
+            }
         }
     }
 }
@@ -417,7 +421,7 @@ async fn an_app_whose_key_is_not_here_is_refused_by_the_name_of_that_key() {
     let id = app.secret.id();
     assert_eq!(
         said,
-        format!("sealed-state secrets={id} keys=0 seen=0:0:sealed")
+        format!("sealed-state secrets={id} keys=0 seen=0:0:sealed seals=0")
     );
 }
 
@@ -429,22 +433,26 @@ async fn a_version_that_does_not_seal_refuses_a_sealed_app() {
     let node = app.node_as(SealingConfig {
         secrets: vec![app.secret.clone()],
         on: true,
+        serves: false,
         ..SealingConfig::default()
     });
     let why = refused(node.gate(1).await);
-    assert!(why.contains("does not write it"), "{why}");
+    assert!(why.contains("does not write all of it"), "{why}");
     let (announces, line) = node.said();
     assert!(!announces, "it would seal nothing");
     assert_eq!(line.unwrap().refused.as_deref(), Some("version"));
     // Off, it finds out from the history.
     let node = app.node_as(SealingConfig {
         secrets: vec![app.secret.clone()],
+        serves: false,
         ..SealingConfig::default()
     });
     node.gate(1).await.unwrap();
     let object = app.seal(0, "wal").await;
     let opened = app.open(&node, 1, &object).await;
-    assert!(matches!(&opened, Err(NotOpened::Refused(why)) if why.contains("does not write it")));
+    assert!(
+        matches!(&opened, Err(NotOpened::Refused(why)) if why.contains("does not write all of it"))
+    );
     refused(node.gate(1).await);
 }
 
@@ -896,6 +904,64 @@ async fn an_app_that_went_back_is_refused_after_a_restart_too() {
     app.node().gate(1).await.unwrap();
 }
 
+/// A node that never saw the app holds the line against what live nodes saw: one
+/// that says `unused` under a number that nobody can check, or an older one, or
+/// none. Without such a node it cannot tell.
+#[tokio::test]
+async fn a_new_node_does_not_believe_less_than_a_live_one_saw() {
+    let app = App::sealed(Use::Unused).await;
+    let unused = app.object("current").await;
+    let text = String::from_utf8(unused.clone()).unwrap();
+    let unsigned = text.replacen("0000000000000000", "0000000000000007", 2);
+    app.advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
+        .await;
+    let sealed = app.object("current").await;
+    let seen = line(0, 0, Use::Sealed);
+    for lower in [unused, unsigned.into_bytes(), b"none\n".to_vec()] {
+        app.put("current", lower).await;
+        let node = app.node();
+        std::fs::remove_dir_all(app.dir.path().join(SEEN_FOLDER)).ok();
+        node.ask_peers(Box::new(move || vec![(seen, "node-b".into())]));
+        let why = refused(node.gate(1).await);
+        for named in [
+            "live node node-b saw",
+            "(node-b): stop it",
+            "state-keys-seen/acme/shop",
+        ] {
+            assert!(why.contains(named), "{named}: {why}");
+        }
+        // Nobody saw more: what is there is all there is to go by.
+        app.node().gate(1).await.unwrap();
+        std::fs::remove_dir_all(app.dir.path().join(SEEN_FOLDER)).ok();
+    }
+    // Several saw it, not all of them as far: each is named, whose memory it is.
+    app.put("current", b"none\n".to_vec()).await;
+    let node = app.node();
+    let further = line(1, 0, Use::Sealed);
+    let all = [(seen, "c"), (further, "b"), (seen, "a")];
+    let all = all.map(|(line, node)| (line, node.to_owned())).to_vec();
+    node.ask_peers(Box::new(move || all.clone()));
+    let why = refused(node.gate(1).await);
+    assert!(why.contains("(a, b, c)"), "{why}");
+    assert!(why.contains(&further.shown()), "{why}");
+    // What is there is as far, or further: no reason to refuse.
+    app.put("current", sealed).await;
+    app.keys.rotate(app.secrets(), 0).await.unwrap();
+    let node = app.node();
+    node.ask_peers(Box::new(move || vec![(seen, "node-b".into())]));
+    node.gate(1).await.unwrap();
+
+    // And a floor that lost its mark does not outweigh them, for a node that may
+    // not read the line.
+    std::fs::remove_dir_all(app.dir.path().join(SEEN_FOLDER)).unwrap();
+    app.unmark().await;
+    app.fault(Some(Fault::NoRights));
+    let node = app.node();
+    node.ask_peers(Box::new(move || vec![(seen, "node-b".into())]));
+    refused(node.gate(1).await);
+    app.node().gate(1).await.unwrap();
+}
+
 /// `current` gone beside its keys is an error for a node that never saw it too,
 /// and stays one between epochs, where it asks for the line alone.
 #[tokio::test]
@@ -1253,6 +1319,75 @@ async fn another_key_under_the_same_number_refuses_the_app() {
         .await;
     again(&node, 1).await;
     assert_eq!(word(&node).as_deref(), Some("keys-broken"));
+}
+
+/// What a witness held is opened under any number up to the one in use, by its
+/// name, and only as that: the same bytes from the bucket are refused, and do not
+/// count as having landed.
+#[tokio::test]
+async fn what_a_witness_held_is_opened_and_does_not_count_in_the_bucket() {
+    let app = App::sealed(Use::Sealed).await;
+    let (path, held) = app.seal(0, "wal").await;
+    let node = app.node();
+    assert!(!node.counts(&held), "nothing is known yet");
+    node.gate(1).await.unwrap();
+    assert!(node.counts(&held) && node.counts(PLAIN_FILE));
+    app.keys.rotate(app.secrets(), 0).await.unwrap();
+    app.advance(line(1, 0, Use::Sealed), line(1, 1, Use::SealedOnly))
+        .await;
+    let late = app.node();
+    for (node, epoch) in [(&node, 2), (&late, 1)] {
+        node.gate(epoch).await.unwrap();
+        let held = bytes::Bytes::from(held.clone());
+        assert!(!node.counts(&held) && !node.counts(PLAIN_FILE));
+        let opened = node.open_held(|| app.name("wal"), &path, held.clone());
+        assert_eq!(opened.await.unwrap(), PLAIN_FILE);
+        let other = node.open_held(|| app.name("wal2"), &path, held.clone());
+        let Err(NotOpened::Corrupt(why)) = other.await else {
+            panic!("it opened as another");
+        };
+        assert!(why.starts_with("the witness's copy of wal: "), "{why}");
+        let stored = node.open_stored(|| app.name("wal"), &path, held, LIMIT);
+        assert!(matches!(stored.await, Err(NotOpened::Corrupt(_))));
+        assert!(!node.blocked());
+    }
+    // A node that thinks the app plain learns otherwise from the tail.
+    let app = App::sealed(Use::Unused).await;
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    app.advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
+        .await;
+    let (path, held) = app.seal(0, "wal").await;
+    assert!(!node.counts(&held));
+    let opened = node.open_held(|| app.name("wal"), &path, held.into());
+    assert_eq!(opened.await.unwrap(), PLAIN_FILE);
+    assert_eq!(node.number(), Some(0));
+}
+
+/// A tail under a number above the one that the app's line names, whose data key
+/// is there: an older line was put back. It is not opened, the app stops, and
+/// nothing in the bucket counts by that line.
+#[tokio::test]
+async fn a_tail_above_the_line_is_not_opened() {
+    let app = App::sealed(Use::Sealed).await;
+    let (_, first) = app.seal(0, "wal").await;
+    let before = app.object("current").await;
+    app.keys.rotate(app.secrets(), 0).await.unwrap();
+    let (path, held) = app.seal(1, "wal").await;
+    app.put("current", before).await;
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    assert!(node.counts(&first));
+    let opened = node.open_held(|| app.name("wal"), &path, held.into());
+    let opened = opened.await;
+    assert!(
+        matches!(opened, Err(NotOpened::Refused(_))),
+        "{:?}",
+        opened.is_ok()
+    );
+    assert!(node.blocked());
+    // The right line may say that nobody takes it.
+    assert!(!node.counts(&first));
 }
 
 /// What a restore takes is counted in the LTX file, sealed or not.

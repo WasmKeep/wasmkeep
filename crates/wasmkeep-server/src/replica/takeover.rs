@@ -11,7 +11,9 @@
 //! - The tail's segments are uploaded under the keys their owner would have
 //!   used, create-only, while the hold is valid: an old owner's late upload
 //!   of the same segment is the same bytes under the same key, read back as
-//!   ours.
+//!   ours. In an app whose state is encrypted, one that is not under the data
+//!   key in use is sealed again (`UploadTarget::put_tail`, ADR 0051): the same
+//!   file in other bytes, and known by the file.
 //! - The restore that follows lists again, after the uploads, and must list
 //!   at least the last segment uploaded (or the covering head): a listing
 //!   behind them is listed again, never restored. The hold is marked
@@ -60,15 +62,10 @@ impl TailCalls for Calls<'_> {
             },
             parent_generation: append.parent.generation,
         };
-        self.target
-            .put_bounded(
-                &segment_key(&segment),
-                append.bytes.clone(),
-                "witness tail",
-                None,
-            )
-            .await
-            .map_err(|e| e.to_string())
+        let sent = self
+            .target
+            .put_tail(segment_key(&segment), append.bytes.clone());
+        sent.await.map_err(|e| e.to_string())
     }
 
     async fn landed(&mut self, tail: &Tail, at: wire::Position) -> Result<(), Silence> {
@@ -124,7 +121,7 @@ impl Replica {
             address,
             store: Arc::clone(&cluster.store),
             prefix: prefix.clone(),
-            target: UploadTarget::new(Arc::clone(&cluster.store), prefix, lease.clone()),
+            target: UploadTarget::new(cluster, address, prefix, lease.clone()),
             actor,
         };
         let started = std::time::Instant::now();

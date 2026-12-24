@@ -101,7 +101,8 @@ const SWEEP_KEYS: usize = wasmkeep_cluster::witness::TENURE_ENTRIES + 1000;
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SweepRead {
     /// The bytes under the last held segment's key: `None` for no such
-    /// object, or one of another length (not read).
+    /// object, one of another length (not read), or one that the app takes no
+    /// more ([`Cluster::witness_sweep_get`]).
     pub(crate) last: Option<bytes::Bytes>,
     /// The segment keys listed, relative to the history (`wal/...`), from
     /// the first held one to the last.
@@ -1774,7 +1775,10 @@ impl Cluster {
 
     /// What the bucket holds under the key of `held`'s last segment, in the
     /// history whose key ends in `tail`: its bytes; `None` for no such
-    /// object, or one of another length (not read).
+    /// object, one of another length (not read), or one that the app takes no
+    /// more: it landed after a data key rotation or a conversion had ended (ADR
+    /// 0051), nobody can open it there, and what is held here is the only copy
+    /// that a takeover can still use.
     async fn witness_sweep_get(
         &self,
         tail: &str,
@@ -1798,7 +1802,7 @@ impl Cluster {
         match tokio::time::timeout(SWEEP_READ, got.bytes()).await {
             Err(_) => Err("no answer".into()),
             Ok(Err(e)) => Err(e.to_string()),
-            Ok(Ok(bytes)) => Ok(Some(bytes)),
+            Ok(Ok(bytes)) => Ok(Some(bytes).filter(|bytes| self.sealing().counts(bytes))),
         }
     }
 
