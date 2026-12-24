@@ -2,6 +2,7 @@
 //! The directory decides who serves, rows travel only by the protocol, and
 //! nothing is deleted outside it. A pure plan from what `check` read
 //! (`plan`), and the shard's and the keeper's handlers of its steps.
+use super::node::{Note, Open};
 use super::restore::{ChangeView, Line, Report, ShardView};
 use super::*;
 
@@ -29,7 +30,12 @@ pub enum RepairStep {
     /// The keeper's counters raised past every `op` a shard has seen and
     /// every shard number the bucket holds, so that a keeper put back
     /// never issues one twice.
-    Raise { op: u64, shard: u64 },
+    /// `read`: what this repair read, which confirms the keeper.
+    Raise {
+        op: u64,
+        shard: u64,
+        read: Option<Read>,
+    },
     /// The keeper's grant whose source has no change: ended.
     Abandon { op: u64 },
     /// A target's change, `open` with no source: ended (its range is
@@ -79,7 +85,7 @@ impl std::fmt::Display for RepairStep {
             format!("{lo:x}-{}", hi.map_or("max".into(), |h| format!("{h:x}")))
         };
         match self {
-            Self::Raise { op, shard } => write!(f, "raise op={op} shard={shard}"),
+            Self::Raise { op, shard, .. } => write!(f, "raise op={op} shard={shard}"),
             Self::Abandon { op } => write!(f, "abandon {op}"),
             Self::EndTarget { shard, op } => write!(f, "end-target {shard} {op}"),
             Self::Adopt {
@@ -179,10 +185,88 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             op = op.max(c.op.unwrap_or(0));
         }
     }
+    // The change that a shard is in, by either of its two: the map's note stays
+    // for that one alone.
+    let runs = views.iter().zip(0..).filter_map(|(v, n)| {
+        let c = v.change.as_ref()?;
+        let (me, peer) = (names.shard(n), c.peer.clone());
+        let (source, target) = if c.source { (me, peer) } else { (peer, me) };
+        Some(Open {
+            op: c.op?,
+            lo: c.lo,
+            hi: c.hi,
+            source,
+            target,
+        })
+    });
+    let runs = runs.max_by_key(|o| o.op);
+    // A highest number that is too low does not show, unless the map names a
+    // shard above it. Its note does: both shards of that change must be read.
+    if let Note::Open(o) = &keeper.note {
+        let unread = |s: &String| names.shard_number(s).is_none_or(|s| s > highest);
+        if [&o.source, &o.target].into_iter().any(unread) {
+            return Err(Error::Refused(format!(
+                "the map's change {} is between {} and {}: read them too",
+                o.op, o.source, o.target
+            )));
+        }
+    }
     steps.push(RepairStep::Raise {
         op,
         shard: highest.saturating_add(1),
+        read: Some(Read {
+            map: map.version,
+            directory: keeper.directory.clone(),
+            keeper: keeper.incarnation.clone(),
+            runs,
+        }),
     });
+    // The shards that were put back wait for this first.
+    // And it speaks for this map only once no shard serves what the map
+    // gives another: those that were not put back serve under a later one.
+    if keeper.unconfirmed {
+        let mut first = Vec::new();
+        for (v, n) in views.iter().zip(0..) {
+            let me = names.shard(n);
+            let others = map.entries.iter().filter(|e| e.target != me);
+            let serving = v.ranges.iter().filter(|r| r.state == State::Serving);
+            let parts: Vec<_> = serving
+                .flat_map(|r| {
+                    let part = |e: &directory::Entry| meet((e.lo, e.hi), (r.lo, r.hi));
+                    others.clone().filter_map(part)
+                })
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            for (lo, hi) in parts {
+                let in_change = v
+                    .change
+                    .as_ref()
+                    .filter(|c| overlaps((c.lo, c.hi), (lo, hi)));
+                match in_change {
+                    None => push_aside(&mut first, n, lo, hi),
+                    Some(c) if c.source => first.push(RepairStep::Adopt {
+                        shard: n,
+                        op: c.op.unwrap_or(0),
+                        how: match c.op {
+                            None => Adopt::Forget,
+                            // An SDK before 0.19 forgets no change that late.
+                            Some(_) if !v.marks && c.step == "cancelling" => Adopt::Cancel,
+                            Some(_) => Adopt::ForgetAside,
+                        },
+                        version: map.version,
+                    }),
+                    Some(c) => first.push(RepairStep::EndTarget {
+                        shard: n,
+                        op: c.op.unwrap_or(0),
+                    }),
+                }
+            }
+        }
+        first.dedup();
+        return Ok(if first.is_empty() { steps } else { first });
+    }
     for l in &report.lines {
         if let Line::Grant { op, .. } = l {
             steps.push(RepairStep::Abandon { op: *op });
@@ -306,6 +390,8 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // target opened this op only while it serves the range.
         let opened = tc.is_some_and(|tc| tc.step == "open") || (ended && serves);
         let named = all_named((c.lo, c.hi), &c.peer);
+        let sealed = |tc: &ChangeView| tc.sealed != 0 && tc.sealed == c.round;
+        let opens = ended || tc.is_some_and(|tc| tc.step == "open" || sealed(tc));
         // Set aside only when the map names this shard for none of the
         // range (#686): a range it names in part serves again, and the
         // next round sets aside, on each shard, only what the map gives
@@ -315,6 +401,10 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             .entries
             .iter()
             .any(|e| overlaps((e.lo, e.hi), (c.lo, c.hi)) && e.target == me);
+        let astray = map
+            .entries
+            .iter()
+            .any(|e| overlaps((e.lo, e.hi), (c.lo, c.hi)) && e.target != me && e.target != c.peer);
         let forget = if named_here {
             Adopt::Forget
         } else {
@@ -322,11 +412,33 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         };
         // The target holds a copy of this op it has not opened (#835).
         let copy = tc.is_some_and(|tc| tc.step == "incoming");
+        let dead = super::restore::never_opens(c, op, names, &report.shards);
+        let awaited = views.iter().any(|v| {
+            let waits = |c: &ChangeView| c.source && c.peer == me;
+            v.change.as_ref().is_some_and(waits)
+        });
         let how = match c.step.as_str() {
+            // Past its commit and cleaning, a source asks its target until it
+            // opens. One that holds nothing of the change never will (put
+            // back, the range served by another shard, or it were lost): the
+            // rows left go aside. An SDK before 0.19 refuses that, and goes on
+            // asking as it always did.
+            "cleaning" | "finishing" if v.marks && (ungranted || !named) && !opens => {
+                Some(Adopt::ForgetAside)
+            }
             // Past its commit, but the keeper or the map put back: it ends
-            // under the hold, its target holding the range.
+            // under the hold, its target holding the range. Or its target
+            // keeps the copy, and empties it for no source: this one opens
+            // it, or sets its own rows aside.
             "committed" | "cleaning" | "finishing" if ungranted || !named => Some(Adopt::Commit),
-            "cancelling" if ungranted => Some(Adopt::Cancel),
+            // Granted, it goes on by itself, but not while the map is held:
+            // taken over if another shard's change waits for this one's end.
+            "cancelling" if ungranted || awaited => Some(Adopt::Cancel),
+            // Its target has ended the change, and holds nothing of it: it
+            // never opens the range. Served here again if the map says so.
+            "closed" | "sealed" if dead && named_here => Some(Adopt::Cancel),
+            "closed" | "sealed" if dead => Some(Adopt::ForgetAside),
+            "committed" if dead => Some(Adopt::Commit),
             // Fenced, its target's copy of a later round (#835): the source
             // was put back past a reopening, and the copy holds rows of the
             // round it lost. Taken on from its commit, the target would
@@ -347,8 +459,9 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             "closed" | "sealed" if serves => Some(forget),
             // Ungranted, or behind its target (`check`'s `behind`): cancelled
             // by the protocol, under the hold, the target's copy set aside
-            // first (below).
-            "closed" | "sealed" if ungranted || behind => Some(Adopt::Cancel),
+            // first (below). So is one whose range the map gives to a third
+            // shard: it was put back since, and refuses the commit.
+            "closed" | "sealed" if ungranted || behind || astray => Some(Adopt::Cancel),
             "copying" if opened || serves => Some(forget),
             // Ungranted, or its target holding a copy (#835): a source put
             // back inside its copy, the keeper still granting, would find
@@ -358,6 +471,74 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             "copying" if ungranted || copy => Some(Adopt::Cancel),
             _ => None,
         };
+        // A closed range that serves again, beside another shard that serves
+        // it: at most one may. Not here if the map names this shard for none
+        // of it; else the others' parts that it names here go aside first.
+        // Not while one of them is in a change: the next round plans again.
+        let closed = matches!(c.step.as_str(), "closed" | "sealed");
+        let again = closed && matches!(how, Some(Adopt::Forget | Adopt::Cancel));
+        let beside: Vec<_> = views
+            .iter()
+            .zip(0..)
+            .filter(|(_, other)| again && *other != n)
+            .flat_map(|(v, other)| {
+                let serving = v.ranges.iter().filter(|r| r.state == State::Serving);
+                serving.filter_map(move |r| Some((other, meet((r.lo, r.hi), span)?)))
+            })
+            .collect();
+        let how = if beside.is_empty() || named_here {
+            how
+        } else {
+            Some(Adopt::ForgetAside)
+        };
+        let here = map.entries.iter().filter(|e| e.target == me);
+        let first: Vec<_> = here
+            .flat_map(|e| {
+                let part = |(other, r): &(u64, _)| Some((*other, meet((e.lo, e.hi), *r)?));
+                beside.iter().filter_map(part)
+            })
+            .collect();
+        // Taken on to its commit, a change has its target open the range,
+        // where a shard put back into a change of its own can serve it still.
+        // One that only asked, forgotten above, is no longer in a change:
+        // what it serves there goes aside in this plan.
+        let asked = |n: u64| {
+            let ask =
+                |s: &RepairStep| matches!(s, RepairStep::Adopt { shard, op: 0, .. } if *shard == n);
+            steps.iter().any(ask)
+        };
+        let mut old = Vec::new();
+        for (v, other) in views.iter().zip(0..) {
+            let target = names.shard(other) == c.peer;
+            if how != Some(Adopt::Commit) || other == n || target {
+                continue;
+            }
+            // Only what the map gives another shard: it can be the target.
+            for e in map
+                .entries
+                .iter()
+                .filter(|e| e.target != names.shard(other))
+            {
+                let serving = v.ranges.iter().filter(|r| r.state == State::Serving);
+                let parts = serving.filter_map(|r| meet((r.lo, r.hi), span));
+                old.extend(parts.filter_map(|r| Some((other, meet((e.lo, e.hi), r)?))));
+            }
+        }
+        // One in a change that began has to leave it first, by a step of
+        // this plan or by itself: the next plan sees which.
+        let busy = |other: u64, part| !asked(other) && moving(other, part);
+        if old.iter().any(|(other, part)| busy(*other, *part)) {
+            continue;
+        }
+        for (other, (lo, hi)) in old {
+            push_aside(&mut steps, other, lo, hi);
+        }
+        if first.iter().any(|(other, part)| moving(*other, *part)) {
+            continue;
+        }
+        for (other, (lo, hi)) in first {
+            push_aside(&mut steps, other, lo, hi);
+        }
         // A cancel drops the target's copy, which may hold rows newer than
         // what the source serves (#830): a source put back, even inside its
         // round, sent them from the history the restore took back, and no
@@ -366,8 +547,8 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // kept, reported, the operator's (the source's drop then finds the
         // op ended there and deletes nothing). One cancelling already sent
         // its target nothing past what it holds.
-        if how == Some(Adopt::Cancel)
-            && c.step != "cancelling"
+        if matches!(how, Some(Adopt::Cancel | Adopt::ForgetAside))
+            && !matches!(&*c.step, "cancelling" | "cleaning" | "finishing")
             && let (Some(t), Some(tc)) = (names.shard_number(&c.peer), tc)
             && tc.step == "incoming"
         {
@@ -420,9 +601,14 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             })
             .collect();
         // Nothing opens while another shard holds part of the range in a
-        // change: it may reopen or serve it.
+        // change: it may reopen or serve it. Not one with no source, which
+        // ends no more by itself: two such copies would wait for each other.
+        let orphan = |n: u64| {
+            let mut lines = report.lines.iter();
+            lines.any(|l| matches!(l, Line::Orphan { shard, .. } if *shard == n))
+        };
         if others.iter().any(|(n, a, b)| moving(*n, (*a, *b)))
-            || (0..views.len() as u64).any(|n| n != *shard && moving(n, span))
+            || (0..views.len() as u64).any(|n| n != *shard && !orphan(n) && moving(n, span))
         {
             continue;
         }
@@ -499,7 +685,16 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
                 let Some(tv) = views.get(t as usize) else {
                     continue;
                 };
-                if tv.ranges.iter().any(|x| overlaps((x.lo, x.hi), (lo, hi))) {
+                // Fenced, and deleting nothing yet, a source brings the
+                // same range there: what it holds came after what an
+                // unnamed shard was put back to (#943).
+                let brought = views.iter().any(|v| {
+                    v.change.as_ref().is_some_and(|c| {
+                        let whole = matches!(&*c.step, "closed" | "sealed" | "committed");
+                        c.source && whole && c.peer == e.target && overlaps((c.lo, c.hi), (lo, hi))
+                    })
+                });
+                if brought || tv.ranges.iter().any(|x| overlaps((x.lo, x.hi), (lo, hi))) {
                     push_aside(&mut steps, n as u64, lo, hi);
                 } else if tv.change.is_none() && v.change.is_none() {
                     steps.push(RepairStep::Move {
@@ -536,6 +731,71 @@ fn push_aside(steps: &mut Vec<RepairStep>, shard: u64, lo: u64, hi: Option<u64>)
     }
 }
 
+/// What a repair read, as it confirms the keeper: the map's version, and the
+/// change that some shard is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    pub map: u64,
+    /// The incarnation of the directory that gave it.
+    pub directory: Option<String>,
+    /// The incarnation of the keeper that answered.
+    pub keeper: Option<String>,
+    pub runs: Option<Open>,
+}
+/// The body of the keeper's `raise`: written by [`Raise::encode`] alone, for
+/// the host's repair and the model's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Raise {
+    pub op: u64,
+    pub shard: u64,
+    /// `None`: from a repair of before the confirmation.
+    pub read: Option<Read>,
+}
+impl Raise {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.op).u64(self.shard);
+        if let Some(read) = &self.read {
+            w.u64(read.map).u64(u64::from(read.runs.is_some()));
+            if let Some(o) = &read.runs {
+                o.put(&mut w);
+            }
+            w.bytes(read.directory.as_deref().unwrap_or_default().as_bytes());
+            w.bytes(read.keeper.as_deref().unwrap_or_default().as_bytes());
+        }
+        w.finish()
+    }
+    pub(crate) fn decode(body: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(body);
+        let (op, shard) = (r.u64()?, r.u64()?);
+        if r.is_empty() {
+            return Some(Self {
+                op,
+                shard,
+                read: None,
+            });
+        }
+        let map = r.u64()?;
+        let runs = match r.u64()? {
+            0 => None,
+            _ => Some(Open::get(&mut r)?),
+        };
+        let directory = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+        let directory = Some(directory).filter(|d| !d.is_empty());
+        let keeper = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+        let keeper = Some(keeper).filter(|d| !d.is_empty());
+        Some(Self {
+            op,
+            shard,
+            read: Some(Read {
+                map,
+                directory,
+                keeper,
+                runs,
+            }),
+        })
+    }
+}
 /// The body of a shard's `repair` call for a step, and what the shard reads
 /// from it. `None` for a step that is the keeper's.
 pub(crate) fn encode_step(step: &RepairStep) -> Option<Vec<u8>> {
@@ -594,7 +854,23 @@ pub(crate) fn step_shard(step: &RepairStep) -> Option<u64> {
     }
 }
 /// What a shard reads from a `repair` call (the shard number is its own).
+#[cfg(test)]
 pub(crate) fn decode_step(body: &[u8], shard: u64) -> Result<RepairStep, Error> {
+    decode_step_of(body, shard).map(|s| s.0)
+}
+/// The call's body: the step, then the incarnation that the plan has read.
+pub(crate) fn encode_step_of(step: &RepairStep, of: Option<&str>) -> Option<Vec<u8>> {
+    let mut body = encode_step(step)?;
+    if let Some(of) = of {
+        let mut w = Writer::default();
+        w.bytes(of.as_bytes());
+        body.extend(w.finish());
+    }
+    Some(body)
+}
+/// Said of a step or a call for another incarnation than this one.
+pub(crate) const PUT_BACK: &str = "this shard was put back since it was read";
+fn decode_step_of(body: &[u8], shard: u64) -> Result<(RepairStep, Option<String>), Error> {
     let mut r = Reader::new(body);
     let n = |r: &mut Reader<'_>| r.u64().ok_or_else(invalid);
     let hi = |r: &mut Reader<'_>, lo: u64| match (r.u64(), r.u64()) {
@@ -647,8 +923,9 @@ pub(crate) fn decode_step(body: &[u8], shard: u64) -> Result<RepairStep, Error> 
         },
         _ => return Err(invalid()),
     };
+    let of = r.bytes().and_then(|b| String::from_utf8(b.to_vec()).ok());
     super::change::end(&r);
-    Ok(step)
+    Ok((step, of))
 }
 
 #[cfg(feature = "actor")]
@@ -656,14 +933,17 @@ pub(crate) use node_side::serve;
 #[cfg(feature = "actor")]
 mod node_side {
     use super::super::change::{
-        self, ChangeRow, Kind, Side, Step as Phase, cancel_now, delete_row, load, save, set_ended,
+        self, ChangeRow, Kind, Side, Step as Phase, cancel_closed, delete_row, load, save,
+        set_ended,
     };
     use super::super::node::{
         Db, Env, coalesce, corrupt, flush, held_in, i, int, opt_pt, pt, ranges_in, sql, transaction,
     };
+    use super::super::serve::{Says, To, ask, lay};
     use super::*;
     use crate::Value;
 
+    const NO_KEEPER: &str = "the keeper does not say whom the map names";
     fn reply(status: u16, s: &str) -> Result<(u16, Vec<u8>), Error> {
         Ok((status, format!("{s}\n").into_bytes()))
     }
@@ -743,7 +1023,10 @@ mod node_side {
             Role::Shard { number, .. } => number,
             Role::Keeper { .. } => return Err(invalid()),
         };
-        let step = decode_step(body, shard)?;
+        let (step, of) = decode_step_of(body, shard)?;
+        if of.is_some() && of != env.incarnation() {
+            return reply(409, &format!("refused: {PUT_BACK}"));
+        }
         let row = load(env)?;
         let now = env.now_ms();
         match step {
@@ -795,16 +1078,21 @@ mod node_side {
                 if !ok {
                     return reply(409, "refused: no sealed incoming change of that op");
                 }
-                transaction(env, false, |db| {
-                    let n = db
-                        .exec(
-                            "UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0, version = ?1 WHERE lo = ?2 AND hi IS ?3 AND state = 'incoming'",
-                            &[i(version), pt(lo), opt_pt(hi)],
-                        )
-                        .map_err(sql)?;
-                    if n != 1 {
-                        return Err(corrupt());
+                // The plan's map is an answer given before: asked again.
+                let word = match ask(env, lo, hi)? {
+                    Says::Mine(word) => word,
+                    Says::Unknown | Says::Pending { .. } => return reply(503, NO_KEEPER),
+                    Says::Part(_) | Says::Others(_) => {
+                        return reply(409, "refused: the map does not name this shard for it");
                     }
+                };
+                let version = version.max(word.version);
+                transaction(env, false, |db| {
+                    let to = To::Served {
+                        by: &word,
+                        held: false,
+                    };
+                    lay(db, lo, hi, to, version)?;
                     db.exec(
                         "UPDATE wasmkeep_shard_meta SET version = max(version, ?1) WHERE id = 1",
                         &[i(version)],
@@ -886,35 +1174,47 @@ mod node_side {
                 let ok = row.as_ref().is_some_and(|c| {
                     c.side == Side::Source
                         && c.op == (op > 0).then_some(op)
-                        && matches!(
+                        && (matches!(
                             c.step,
                             Phase::Asked | Phase::Copying | Phase::Closed | Phase::Sealed
-                        )
+                        ) || how == Adopt::ForgetAside
+                            && matches!(
+                                c.step,
+                                Phase::Committed
+                                    | Phase::Cleaning
+                                    | Phase::Finishing
+                                    | Phase::Cancelling
+                            ))
                 });
                 let Some(c) = row.filter(|_| ok) else {
                     return reply(409, "refused: no such change to forget here");
                 };
+                // Its range, closed, serves again, as before the change: what
+                // the map gives this shard of it, asked now.
+                let (ranges, _) = ranges_in(env)?;
+                let closed = |r: &Range| r.lo == c.lo && r.state == State::Closed;
+                let says = match how {
+                    Adopt::Forget if ranges.iter().any(closed) => Some(ask(env, c.lo, c.hi)?),
+                    _ => None,
+                };
+                if matches!(says, Some(Says::Unknown | Says::Pending { .. })) {
+                    return reply(503, NO_KEEPER);
+                }
                 transaction(env, false, |db| {
-                    if how == Adopt::ForgetAside {
+                    match &says {
                         // The map does not name this shard for it: never
-                        // served again, kept.
-                        let n = db
-                            .exec(
-                                "UPDATE wasmkeep_shard_ranges SET state = 'aside', held = 0 WHERE lo = ?1 AND hi IS ?2 AND state IN ('serving', 'closed')",
-                                &[pt(c.lo), opt_pt(c.hi)],
-                            )
-                            .map_err(sql)?;
-                        if n != 1 {
-                            return Err(corrupt());
+                        // served again, kept. Cleaned, an empty range says
+                        // what it had.
+                        None if how == Adopt::ForgetAside => {
+                            lay(db, c.lo, c.hi, To::Aside, 0)?;
                         }
-                    } else {
-                        // Its range serves again, as before the change; the
-                        // next round sees what the other shards hold of it.
-                        db.exec(
-                            "UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0 WHERE lo = ?1 AND state = 'closed'",
-                            &[pt(c.lo)],
-                        )
-                        .map_err(sql)?;
+                        Some(Says::Mine(by)) => {
+                            lay(db, c.lo, c.hi, To::Served { by, held: false }, 0)?;
+                        }
+                        Some(Says::Part(s) | Says::Others(s)) => {
+                            lay(db, c.lo, c.hi, To::Shared(s), 0)?;
+                        }
+                        _ => {}
                     }
                     db.exec("DELETE FROM wasmkeep_shard_delta", &[])
                         .map_err(sql)?;
@@ -949,7 +1249,7 @@ mod node_side {
                         // (the guard) never reopens the range.
                         c.sealed = c.round;
                     }
-                    Adopt::Cancel => cancel_now(env, &mut c, now, "repair")?,
+                    Adopt::Cancel => cancel_closed(env, &mut c, now, "repair")?,
                     _ => return reply(409, "refused: that change cannot be taken over so"),
                 }
                 c.kind = Some(Kind::Move);
@@ -967,7 +1267,16 @@ mod node_side {
 /// What a repair's loop reaches: `check`, a step's call, and a wait.
 pub(crate) trait RepairIo {
     fn report(&mut self) -> Result<Report, Error>;
-    fn apply(&mut self, step: &RepairStep) -> Result<(), Error>;
+    /// `of`: the incarnation of the step's shard that the plan has read.
+    fn apply(&mut self, step: &RepairStep, of: Option<&str>) -> Result<(), Error>;
+    /// The keeper keeps what the operator accepted.
+    fn accept(&mut self, _: &[newer::Newer]) -> Result<(), Error> {
+        Ok(())
+    }
+    /// The rows that the map leaves behind, as the shards say now.
+    fn newer(&mut self, _: &Report, _: &[RepairStep]) -> Result<Vec<newer::Newer>, Error> {
+        Ok(Vec::new())
+    }
     /// Waits a little; `false` once the repair's time is out.
     fn wait(&mut self) -> bool;
     /// The plan of a report: [`plan`] (a test replaces it).
@@ -984,19 +1293,97 @@ fn repairing(report: &Report) -> bool {
             .is_some_and(|c| c.source && c.kind == "move")
     })
 }
+/// Whether the keeper grants a change that this plan does not end: it starts
+/// no move then.
+fn busy(report: &Report, steps: &[RepairStep]) -> bool {
+    let granted = report.keeper.as_ref().is_some_and(|k| k.current.is_some());
+    let ended = |s: &RepairStep| matches!(s, RepairStep::Abandon { .. });
+    granted && !steps.iter().any(ended)
+}
+/// Whether a repair would do more now than raise the keeper's counters.
+pub(crate) fn acts(report: &Report, steps: &[RepairStep]) -> bool {
+    let busy = busy(report, steps);
+    steps.iter().any(|s| match s {
+        // It confirms a keeper that was put back.
+        RepairStep::Raise { .. } => {
+            report.keeper.as_ref().is_some_and(|k| k.unconfirmed)
+                || report.lines.iter().any(|l| matches!(l, Line::Noted { .. }))
+        }
+        RepairStep::Move { .. } => !busy,
+        _ => true,
+    })
+}
 /// The repair's loop (ADR 0049, section 9): `check`, the plan, its steps
 /// (one move at a time, waited for), then `check` again, until the report
 /// is clean with nothing to end (#835) or a plan repeats (what is left is
 /// the operator's). Returns the last report; [`Error::NotBuilt`] when its
 /// time ran out while a move was running.
-pub(crate) fn run(names: &Names, io: &mut impl RepairIo) -> Result<Report, Error> {
+///
+/// Before its first step, before each later plan and at its end it asks which rows
+/// the map leaves behind: what `accepted` does not speak of ends it.
+pub(crate) fn run(
+    names: &Names,
+    io: &mut impl RepairIo,
+    accepted: &[newer::Newer],
+) -> Result<Report, Error> {
+    // The one way out: however the loop ends, clean or not, held or not, what the
+    // map leaves behind is told. The loop answers nobody but this.
+    let report = rounds(names, io, accepted)?;
+    told(names, io.newer(&report, &[])?, &report, accepted)?;
+    Ok(report)
+}
+/// Ends a repair with those of a list that nobody has accepted yet, if any.
+fn told(
+    names: &Names,
+    list: Vec<newer::Newer>,
+    report: &Report,
+    accepted: &[newer::Newer],
+) -> Result<(), Error> {
+    let before = report.keeper.as_ref().map_or(&[][..], |k| &k.accepted);
+    let new = |n: &newer::Newer| !newer::covered(accepted, n) && !newer::covered(before, n);
+    let list: Vec<_> = list.into_iter().filter(new).collect();
+    if list.is_empty() {
+        Ok(())
+    } else {
+        let first = super::advice::before_a_repair(names, report);
+        let said: Vec<_> = first
+            .into_iter()
+            .chain(newer::not_compared(names, report))
+            .collect();
+        Err(Error::Newer(
+            list,
+            (!said.is_empty()).then(|| said.join(" ")),
+        ))
+    }
+}
+/// The rounds of [`run`]: report, plan, steps. Its report is not the answer yet.
+fn rounds(
+    names: &Names,
+    io: &mut impl RepairIo,
+    accepted: &[newer::Newer],
+) -> Result<Report, Error> {
     let mut last: Option<Vec<RepairStep>> = None;
+    let mut kept = accepted.is_empty();
     loop {
         let report = io.report()?;
-        if repairing(&report) {
+        // A move is waited for only while nothing in the report says that no
+        // wait brings it on: rows aside in its way are the operator's to clear;
+        // a range lost or stale is refused by the plan, which says what mends
+        // it; and a keeper that is not confirmed comes first.
+        let confirmed = !report.keeper.as_ref().is_some_and(|k| k.unconfirmed);
+        let has = |f: fn(&Line) -> bool| report.lines.iter().any(f);
+        let hopeless = has(|l| matches!(l, Line::Lost { .. } | Line::Stale { .. }));
+        if confirmed && repairing(&report) && has(|l| matches!(l, Line::Blocked { .. })) {
+            return Ok(report);
+        }
+        if confirmed && !hopeless && repairing(&report) {
             if !io.wait() {
                 return Err(Error::NotBuilt(
-                    "repair is moving a range: keep the map held, and run repair again".into(),
+                    match super::restore::older(names, &report) {
+                        Some(why) => format!("repair is moving a range, and cannot end: {why}"),
+                        None => "repair is moving a range: keep the map held, and run repair again"
+                            .into(),
+                    },
                 ));
             }
             continue;
@@ -1009,30 +1396,48 @@ pub(crate) fn run(names: &Names, io: &mut impl RepairIo) -> Result<Report, Error
         // error is raised (#850).
         let steps = if report.clean() {
             match io.plan(names, &report) {
-                Ok(s) if s.iter().any(|s| !matches!(s, RepairStep::Raise { .. })) => s,
+                Ok(s) if acts(&report, &s) => s,
+                // Nothing to do, or the hold was lifted under it, or never set.
                 Ok(_) | Err(Error::Refused(_)) => return Ok(report),
                 Err(e) => return Err(e),
             }
         } else {
             io.plan(names, &report)?
         };
+        told(names, io.newer(&report, &steps)?, &report, accepted)?;
+        if !kept {
+            io.accept(accepted)?;
+            kept = true;
+        }
         if last.as_ref() == Some(&steps) {
             return Ok(report);
         }
-        let busy = report.keeper.as_ref().is_some_and(|k| k.current.is_some())
-            && !steps
-                .iter()
-                .any(|s| matches!(s, RepairStep::Abandon { .. }));
+        let busy = busy(&report, &steps);
+        let mut again = false;
         for step in &steps {
+            let read = step_shard(step).and_then(|n| report.shards.get(n as usize));
+            let of = read
+                .and_then(|v| v.as_ref())
+                .and_then(|v| v.incarnation.as_deref());
             if let RepairStep::Move { .. } = step {
                 if busy {
                     continue;
                 }
-                io.apply(step)?;
+                match io.apply(step, of) {
+                    Err(e) if e.to_string().contains(PUT_BACK) => again = true,
+                    r => r?,
+                }
                 break;
             }
-            io.apply(step)?;
+            match io.apply(step, of) {
+                // The plan was for another one: read again, and plan again.
+                Err(e) if e.to_string().contains(PUT_BACK) => {
+                    again = true;
+                    break;
+                }
+                r => r?,
+            }
         }
-        last = Some(steps);
+        last = (!again).then_some(steps);
     }
 }

@@ -156,6 +156,20 @@ impl Store for KvStore {
         Ok((out, more))
     }
 
+    fn version(&self, row: &Row) -> Option<u64> {
+        decode_data(&row.data).ok().map(|d| d.1)
+    }
+
+    fn content(&self, row: &Row) -> Vec<u8> {
+        decode_data(&row.data)
+            .map(|(value, _, expires)| encode_data(&value, 0, expires))
+            .unwrap_or_default()
+    }
+
+    fn expired(&self, row: &Row, now: u64) -> bool {
+        decode_data(&row.data).is_ok_and(|d| d.2.is_some_and(|at| at <= now))
+    }
+
     fn row(&self, db: &mut dyn Db, key: &[u8]) -> Result<Option<Row>, crate::shard::Error> {
         let rows = db
             .query(
@@ -233,6 +247,21 @@ impl Store for KvStore {
             int(r.and_then(|r| r.first())).unwrap_or(0),
             int(r.and_then(|r| r.get(1))).unwrap_or(0),
         )))
+    }
+
+    fn latest(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+    ) -> Result<Option<u64>, crate::shard::Error> {
+        let rows = db
+            .query(
+                &format!("SELECT max(version) FROM {KV} NOT INDEXED WHERE {RANGE}"),
+                &[pt(lo), opt_pt(hi)],
+            )
+            .map_err(sql)?;
+        Ok(int(rows.first().and_then(|r| r.first())))
     }
 
     fn middle(
@@ -380,6 +409,11 @@ pub mod mapped {
         init_with(&mut Host)
     }
 
+    /// The answer of a shard that cannot say yet what it may serve: ask again.
+    fn not_yet(e: &crate::shard::Error) -> (u16, Vec<u8>) {
+        (503, format!("{e}\n").into_bytes())
+    }
+
     fn live(db: &mut dyn Db, key: &[u8], now: u64) -> Result<Option<Entry>, crate::shard::Error> {
         let rows = db
             .query(
@@ -475,7 +509,10 @@ pub mod mapped {
             return Ok(node::held_answer());
         }
         let point = directory::point(key);
-        let answer = node::admit_in(env, point).map_err(store_error)?;
+        let answer = match node::admit_in(env, point) {
+            Ok(answer) => answer,
+            Err(e) => return Ok(not_yet(&e)),
+        };
         if let Some(refusal) = node::refuse_in(env, answer, point, hint).map_err(store_error)? {
             return Ok(refusal);
         }
@@ -527,7 +564,10 @@ pub mod mapped {
         if node::held_in(env) {
             return Ok(node::held_answer());
         }
-        let serving = node::serving_in(env).map_err(store_error)?;
+        let serving = match node::serving_in(env) {
+            Ok(serving) => serving,
+            Err(e) => return Ok(not_yet(&e)),
+        };
         let now = env.now_ms();
         let (filter, mut params) = shard::in_ranges(&serving, 6);
         let len = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
@@ -618,6 +658,12 @@ pub mod mapped {
             ));
             return Ok(());
         }
+        // Not known who this is: nothing is purged either.
+        if let Err(e) = crate::shard::life::present(env) {
+            let now = env.now_ms();
+            env.set_alarm(Some(now.saturating_add(1_000)));
+            return Err(store_error(e));
+        }
         let change = node::on_alarm_with(env, &KvStore, config).map_err(store_error);
         let serving = node::serving_in(env).map_err(store_error)?;
         let now = env.now_ms();
@@ -693,6 +739,15 @@ pub mod mapped {
         );
     }
 
+    /// What the host says of the two actors of a call: their incarnations.
+    fn said_of(request: &IncomingRequest) -> crate::shard::Incarnations {
+        let headers = wire::request_headers(request);
+        crate::shard::Incarnations::of_caller(wire::header(
+            &headers,
+            crate::shard::CALLER_INCARNATION_HEADER,
+        ))
+    }
+
     /// The answer, and for a key request this shard served, the version of
     /// the range that served it ([`crate::shard::VERSION_HEADER`]).
     fn serve(
@@ -713,8 +768,16 @@ pub mod mapped {
                 let Some(body) = http::read_body(request, 64 * 1024) else {
                     return (413, b"body too large\n".to_vec(), None);
                 };
-                let (status, body) = node::serve_keeper(caller, rest, &body)
-                    .unwrap_or_else(|| (404, b"not a keeper call\n".to_vec()));
+                let from = said_of(request);
+                let (status, body) = node::serve_keeper_from(
+                    &mut Host,
+                    &mut node::HostDir,
+                    caller,
+                    &from,
+                    rest,
+                    &body,
+                )
+                .unwrap_or_else(|| (404, b"not a keeper call\n".to_vec()));
                 (status, body, None)
             }
             Ok(crate::shard::Role::Shard { .. }) => {
@@ -805,7 +868,10 @@ pub mod mapped {
             let Some(body) = http::read_body(request, MAX_BODY + 64 * 1024) else {
                 return Ok((413, b"body too large\n".to_vec()));
             };
-            if let Some(r) = node::serve_with(&mut Host, &KvStore, config, caller, rest, &body) {
+            let from = said_of(request);
+            if let Some(r) =
+                node::serve_from(&mut Host, &KvStore, config, caller, &from, rest, &body)
+            {
                 return Ok(r);
             }
         }

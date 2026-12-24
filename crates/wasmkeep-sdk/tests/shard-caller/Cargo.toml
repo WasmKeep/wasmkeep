@@ -1,0 +1,13 @@
+# Calls a sharded map as an app does. Its SDK is this one here, and a released one
+# in scripts/released-sdk.sh, which changes the last line: so it uses nothing that
+# 0.17 does not have.
+[package]
+name = "shard-caller"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[workspace]
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+wasmkeep-sdk = { path = "../.." }

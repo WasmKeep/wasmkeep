@@ -103,6 +103,14 @@
       ]
     },
     {
+      "pattern": "shard.life", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_shard_life", "columns": [["id", "INTEGER"], ["own", "TEXT"], ["confirmed", "INTEGER"], ["map", "INTEGER"], ["directory", "TEXT"], ["back", "INTEGER"]] },
+        { "table": "wasmkeep_shard_grant_life", "columns": [["op", "INTEGER"], ["life", "TEXT"], ["gone", "INTEGER"]] },
+        { "table": "wasmkeep_shard_accepted", "columns": [["id", "INTEGER"], ["list", "BLOB"]] }
+      ]
+    },
+    {
       "pattern": "shard.kv", "version": 1, "sdks": ["rust", "typescript"],
       "tables": [
         { "table": "wasmkeep_shard_kv", "columns": [["key", "BLOB"], ["point", "BLOB"], ["value", "BLOB"], ["version", "INTEGER"], ["expires_at", "INTEGER"]] },

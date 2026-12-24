@@ -61,9 +61,15 @@ filter = 'binary(=actor_restore_large) | binary(=sealed_backup)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
+# Walks through the restores of a sharded map: some 30 s each, a few a minute, more
+# on a loaded machine.
+filter = 'package(wasmkeep-sdk) & test(/shard::model/)'
+slow-timeout = { period = "60s", terminate-after = 7 }
+
+[[profile.default.overrides]]
 # Two such nodes, and two waits of 30 s that the rules it checks ask for: about
 # 150 s, more on a loaded machine.
-filter = 'binary(=actor_restore_map)'
+filter = 'binary(=actor_restore_map) | binary(=shard_restored)'
 slow-timeout = { period = "60s", terminate-after = 7 }
 
 [[profile.default.overrides]]
@@ -249,3 +255,11 @@ slow-timeout = { period = "90s", terminate-after = 2 }
 
 [profile.macos.junit]
 path = "junit.xml"
+
+# The nightly's longer walks through the restores of a sharded map.
+[profile.walks]
+fail-fast = false
+
+[[profile.walks.overrides]]
+filter = 'test(/shard::model::/)'
+slow-timeout = { period = "300s", terminate-after = 24 }

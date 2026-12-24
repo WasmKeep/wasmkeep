@@ -62,6 +62,11 @@ pub trait Env: Db {
     fn alarm(&mut self) -> Option<u64>;
     fn set_alarm(&mut self, at: Option<u64>);
     fn me(&self) -> Me;
+    /// This actor's own incarnation, as the host says it in every
+    /// event. `None`: not known.
+    fn incarnation(&mut self) -> Option<String> {
+        self.var("WASMKEEP_HOST_INCARNATION")
+    }
     /// `POST /wasmkeep-shard/v1/<op>` to `class/name`.
     fn call(&mut self, to: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String>;
     /// The class's configuration value `name` (`env.get`), read for the
@@ -81,38 +86,47 @@ pub trait Dir {
     /// directory from before the note does not know the question: `NotFound`.
     /// So do the defaults here: an implementation that leaves one out stands
     /// still, and does not pass for "no change runs" (ADR 0058).
-    fn named(&mut self, directory: &str) -> Result<(Map, Note, Option<String>), directory::Error> {
-        let _ = directory;
+    fn named(&mut self, _directory: &str) -> Result<(Map, Note, Option<String>), directory::Error> {
         Err(directory::Error::NotFound)
     }
     /// Notes for its last change, `op`, that it runs, or (`None`) has ended:
     /// one that code from before the note made. Repeated, the same.
     fn note(
         &mut self,
-        directory: &str,
-        op: u64,
-        open: Option<&Open>,
+        _directory: &str,
+        _op: &str,
+        _open: Option<&Open>,
     ) -> Result<(), directory::Error> {
-        let _ = (directory, op, open);
         Err(directory::Error::NotFound)
     }
     /// Takes the note of `op` out: it has ended. Repeated, nothing.
-    fn settle(&mut self, directory: &str, op: u64) -> Result<(), directory::Error> {
-        let _ = (directory, op);
+    fn settle(&mut self, _directory: &str, _op: u64) -> Result<(), directory::Error> {
+        Err(directory::Error::NotFound)
+    }
+    /// Shuts out the change `op`, asked at version `expect`, however late it comes:
+    /// whether it was made before, and the map's version now. Repeated, the same.
+    fn fence(
+        &mut self,
+        _directory: &str,
+        _op: u64,
+        _expect: u64,
+    ) -> Result<(bool, u64), directory::Error> {
         Err(directory::Error::NotFound)
     }
 }
 /// What the map notes of its last change. A missing note is not "no change".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Note {
     /// No change of the map runs.
+    #[default]
     Ended,
     /// This one does.
     Open(Open),
-    /// Nothing is noted of the last one, `op`: code from before the note made
-    /// it. `None`: its id is not a number, so no keeper made it, and no keeper
-    /// can say that it has ended.
-    Unknown { op: Option<u64> },
+    /// The last one was made by code from before the note, or by another owner of
+    /// the map: `op` is its number, `None` if its `name` is not one.
+    Unknown { op: Option<u64>, name: String },
+    /// The directory is from before the note.
+    Older,
 }
 /// A change that the map holds and that has not ended: the range that it gave,
 /// and its two shards.
@@ -153,9 +167,9 @@ pub trait Store {
     /// Writes `rows` and removes `absent`, inside the caller's transaction.
     fn apply(&self, db: &mut dyn Db, rows: &[Row], absent: &[Vec<u8>]) -> Result<(), Error>;
     /// Deletes up to `limit` rows of `[lo, hi)`; returns how many. A
-    /// target's reset (section 9's guard) calls it inside a transaction
-    /// that also saves the emptied copy's new round: a custom store must
-    /// not open (or commit) a transaction of its own here.
+    /// target's `drop` and `reset` call it inside a transaction that also
+    /// saves what the deletion means for the copy: a custom store must not
+    /// open (or commit) a transaction of its own here.
     fn delete_range(
         &self,
         db: &mut dyn Db,
@@ -172,6 +186,30 @@ pub trait Store {
     fn size(&self, db: &mut dyn Db, lo: u64, hi: Option<u64>) -> Result<Option<(u64, u64)>, Error> {
         let _ = (db, lo, hi);
         Ok(None)
+    }
+    /// The highest version of a row of `[lo, hi)`, for `check` to say
+    /// which of two copies took the later write (0.19); `None` (the
+    /// default) if the store has no versions, or no row there.
+    fn latest(&self, db: &mut dyn Db, lo: u64, hi: Option<u64>) -> Result<Option<u64>, Error> {
+        let _ = (db, lo, hi);
+        Ok(None)
+    }
+    /// The version that a row's data carries, by which `repair` compares the
+    /// copies of two shards; `None` (the default) if the store has none, and
+    /// then a row counts as another if its data differ.
+    fn version(&self, row: &Row) -> Option<u64> {
+        let _ = row;
+        None
+    }
+    /// What a row holds, without its version: the same value under two versions
+    /// is one value. By default all of its data.
+    fn content(&self, row: &Row) -> Vec<u8> {
+        row.data.clone()
+    }
+    /// Whether the row's time to live has passed: it is gone, whoever keeps it.
+    fn expired(&self, row: &Row, now: u64) -> bool {
+        let _ = (row, now);
+        false
     }
     /// The point that splits `[lo, hi)` at the middle of its bytes, for a
     /// map with a policy (ADR 0049, amendment of 2026-12-18, A3):
@@ -299,20 +337,34 @@ impl Dir for HostDir {
     fn note(
         &mut self,
         directory: &str,
-        op: u64,
+        op: &str,
         open: Option<&Open>,
     ) -> Result<(), directory::Error> {
-        let open = open.map(|o| directory::Open {
-            op: o.op.to_string(),
-            lo: o.lo,
-            hi: o.hi,
-            source: o.source.clone(),
-            target: o.target.clone(),
-        });
-        directory::Client::new(directory).note(&op.to_string(), open.as_ref())
+        let open = open.map(Open::at_the_directory);
+        directory::Client::new(directory).note(op, open.as_ref())
     }
     fn settle(&mut self, directory: &str, op: u64) -> Result<(), directory::Error> {
         directory::Client::new(directory).settle(&op.to_string())
+    }
+    fn fence(
+        &mut self,
+        directory: &str,
+        op: u64,
+        expect: u64,
+    ) -> Result<(bool, u64), directory::Error> {
+        directory::Client::new(directory).fence(&op.to_string(), expect)
+    }
+}
+impl Open {
+    /// As the directory keeps it, whose op ids are texts.
+    pub(crate) fn at_the_directory(&self) -> directory::Open {
+        directory::Open {
+            op: self.op.to_string(),
+            lo: self.lo,
+            hi: self.hi,
+            source: self.source.clone(),
+            target: self.target.clone(),
+        }
     }
 }
 impl Note {
@@ -323,9 +375,15 @@ impl Note {
         let number = |op: &str| op.parse::<u64>().ok().filter(|n| n.to_string() == op);
         match note {
             directory::Note::Ended => Self::Ended,
-            directory::Note::Unknown { op } => Self::Unknown { op: number(&op) },
+            directory::Note::Unknown { op } => Self::Unknown {
+                op: number(&op),
+                name: op,
+            },
             directory::Note::Open(o) => match number(&o.op) {
-                None => Self::Unknown { op: None },
+                None => Self::Unknown {
+                    op: None,
+                    name: o.op,
+                },
                 Some(op) => Self::Open(Open {
                     op,
                     lo: o.lo,
@@ -506,6 +564,7 @@ pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
     for t in PATTERN.tables {
         env.exec(t.ddl, &[]).map_err(sql)?;
     }
+    super::life::init(env)?;
     let me = env.me();
     if matches!(Role::parse(&me.name)?, Role::Shard { .. }) {
         super::auto::init(env)?;
@@ -521,6 +580,9 @@ pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
         }
     };
     let now = env.now_ms();
+    // Born closed: it asks the keeper in its first event. In `on-init` a host
+    // does not say yet who the actor is.
+    let (state, version) = ("closed", 0);
     transaction(env, false, |db| {
         let first = number == Some(0);
         let born = db
@@ -531,8 +593,8 @@ pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
             .map_err(sql)?;
         if born == 1 && first {
             db.exec(
-                "INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, NULL, 'serving', 1)",
-                &[pt(0)],
+                "INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, NULL, ?2, ?3)",
+                &[pt(0), Value::Text(state.into()), i(version)],
             )
             .map_err(sql)?;
         }
@@ -546,6 +608,15 @@ pub fn init() -> Result<(), Error> {
 
 /// The shard's ranges and map version, from its database.
 pub fn ranges_in(db: &mut dyn Db) -> Result<(Vec<Range>, u64), Error> {
+    let ranges = ranges_alone(db)?;
+    let meta = db
+        .query("SELECT version FROM wasmkeep_shard_meta WHERE id = 1", &[])
+        .map_err(sql)?;
+    let version = int(meta.first().and_then(|r| r.first())).ok_or_else(corrupt)?;
+    Ok((ranges, version))
+}
+/// [`ranges_in`], without the map's version.
+pub(crate) fn ranges_alone(db: &mut dyn Db) -> Result<Vec<Range>, Error> {
     let rows = db
         .query(
             "SELECT lo, hi, state, version, held FROM wasmkeep_shard_ranges ORDER BY lo",
@@ -565,11 +636,7 @@ pub fn ranges_in(db: &mut dyn Db) -> Result<(Vec<Range>, u64), Error> {
             held: int(r.get(4)).ok_or_else(corrupt)? != 0,
         });
     }
-    let meta = db
-        .query("SELECT version FROM wasmkeep_shard_meta WHERE id = 1", &[])
-        .map_err(sql)?;
-    let version = int(meta.first().and_then(|r| r.first())).ok_or_else(corrupt)?;
-    Ok((ranges, version))
+    Ok(ranges)
 }
 /// The map version of the range that serves `point` now (sent as
 /// [`VERSION_HEADER`]), or `None` when this shard does not serve it (a
@@ -578,7 +645,9 @@ pub fn served_version_in(env: &mut impl Env, point: u64) -> Result<Option<u64>, 
     if held_in(env) {
         return Ok(None);
     }
-    let (ranges, version) = ranges_in(env)?;
+    let Ok((ranges, version)) = super::life::settled(env) else {
+        return Ok(None);
+    };
     Ok(match check(&ranges, version, point) {
         Answer::Serve => ranges.iter().find(|r| r.contains(point)).map(|r| r.version),
         _ => None,
@@ -589,9 +658,15 @@ pub fn ranges() -> Result<(Vec<Range>, u64), Error> {
     ranges_in(&mut Host)
 }
 /// The check for one key's point, read from the database now: call it in
-/// the event that serves the request, before reading or writing the key.
-pub fn admit_in(db: &mut dyn Db, point: u64) -> Result<Answer, Error> {
-    let (ranges, version) = ranges_in(db)?;
+/// the event that serves the request, before reading or writing the key. A
+/// shard that was put back by a restore finds that out here, and asks the map
+/// what it may serve (ADR 0058).
+///
+/// # Errors
+/// It cannot be known yet whether this shard may serve anything: answer `503`,
+/// the client asks again.
+pub fn admit_in(env: &mut impl Env, point: u64) -> Result<Answer, Error> {
+    let (ranges, version) = super::life::settled(env)?;
     Ok(check(&ranges, version, point))
 }
 /// [`admit_in`] on the host.
@@ -600,8 +675,11 @@ pub fn admit(point: u64) -> Result<Answer, Error> {
 }
 /// The ranges this shard serves now, for a listing (a held range is not
 /// served).
-pub fn serving_in(db: &mut dyn Db) -> Result<Vec<(u64, Option<u64>)>, Error> {
-    Ok(ranges_in(db)?
+///
+/// # Errors
+/// As [`admit_in`]: answer `503`, never an empty listing.
+pub fn serving_in(env: &mut impl Env) -> Result<Vec<(u64, Option<u64>)>, Error> {
+    Ok(super::life::settled(env)?
         .0
         .into_iter()
         .filter(|r| r.state == State::Serving && !r.held)
@@ -699,12 +777,25 @@ pub fn on_alarm_with<E: Env, S: Store>(
     store: &S,
     config: &Config,
 ) -> Result<Option<u64>, Error> {
+    super::life::present(env)?;
+    if !super::life::rejoin(env)? {
+        return Ok(Some(env.now_ms().saturating_add(1_000)));
+    }
+    if env.incarnation().is_some()
+        && let Some(at) = change::partner(env)?
+    {
+        return Ok(Some(at));
+    }
     change::drive(env, store, config)
 }
 /// The shard's protocol calls that are not a store's: `start`, `cancel` and
 /// `status` (from an operator or the app) and `page`, `progress`, `open`,
 /// `drop`, `done` (from the source of a change). `caller` is the host's
 /// `x-wasmkeep-caller`. `None` if `op` is not one of them.
+#[deprecated(
+    since = "0.18.0",
+    note = "a target called through it keeps no copy after a restore of its source: use `serve_from`"
+)]
 pub fn serve_with<E: Env, S: Store>(
     env: &mut E,
     store: &S,
@@ -713,7 +804,66 @@ pub fn serve_with<E: Env, S: Store>(
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
-    change::serve(env, store, config, caller, op, body)
+    let none = Incarnations::default();
+    serve_from(env, store, config, caller, &none, op, body)
+}
+/// The shard's protocol calls that are not a store's: `start`, `cancel` and
+/// `status` (from an operator or the app) and `page`, `progress`, `open`,
+/// `drop`, `done` (from the source of a change). `caller` is the host's
+/// `x-wasmkeep-caller`, `incarnations` what it says of the caller's
+/// (`x-wasmkeep-caller-incarnation`, [`Incarnations::of_caller`]). `None`
+/// if `op` is not one of them.
+///
+/// Without the incarnation a target cannot tell a source put back by `actor restore`
+/// from the one that began its copy, and deletes at the word of either.
+pub fn serve_from<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    config: &Config,
+    caller: &str,
+    incarnations: &Incarnations,
+    op: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    // Asked by a keeper that is being set up, before this shard asks anything of
+    // that keeper itself.
+    if op == "lived" {
+        return Some(match super::life::lived(env) {
+            Ok(yes) => (200, u64::from(yes).to_be_bytes().to_vec()),
+            Err(e) => (500, format!("{e}\n").into_bytes()),
+        });
+    }
+    match super::life::present(env).and_then(|()| super::life::rejoin(env)) {
+        Ok(true) => {}
+        // Not known yet whom the map names, or the keeper itself is asking, which
+        // cannot be asked back: its ranges stay closed, and it asks by itself.
+        Ok(false) => {
+            let soon = env.now_ms().saturating_add(1_000);
+            if env.alarm().is_none_or(|at| at > soon) {
+                env.set_alarm(Some(soon));
+            }
+        }
+        Err(e) => return Some((503, format!("{e}\n").into_bytes())),
+    }
+    if matches!(op, "beside" | "have") {
+        let r = if op == "beside" {
+            super::newer::beside(env, store, body)
+        } else {
+            super::newer::have(env, store, body)
+        };
+        return Some(r.unwrap_or_else(|e| (500, format!("{e}\n").into_bytes())));
+    }
+    let r = change::serve(env, store, config, (caller, incarnations), op, body);
+    // A target looks after its change if its source falls silent.
+    if env.incarnation().is_some() {
+        let soon = env.now_ms().saturating_add(60_000);
+        let target = change::load(env).ok().flatten();
+        let target = target.is_some_and(|c| c.side == change::Side::Target);
+        if target && env.alarm().is_none_or(|at| at > soon) {
+            env.set_alarm(Some(soon));
+        }
+    }
+    r
 }
 /// The keeper's calls (`setup`, `begin`, `commit`, `end`, `status`), from an
 /// actor of the map whose name is the map's. `None` if `op` is not one.
@@ -724,7 +874,23 @@ pub fn serve_keeper_with<E: Env, D: Dir>(
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
-    super::keeper::serve(env, dir, caller, op, body)
+    serve_keeper_from(env, dir, caller, &Incarnations::default(), op, body)
+}
+/// [`serve_keeper_with`], with what the host said of the caller: by it the
+/// keeper knows a source that was put back since its change was granted (ADR
+/// 0058). Without it a change whose source was put back waits for a repair.
+pub fn serve_keeper_from<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    caller: &str,
+    from: &Incarnations,
+    op: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    if let Err(e) = super::life::present(env) {
+        return Some((503, format!("{e}\n").into_bytes()));
+    }
+    super::keeper::serve(env, dir, (caller, from), op, body)
 }
 /// The keeper's alarm: its policy's reading and decision (ADR 0049,
 /// amendment of 2026-12-18). Returns when it wants the alarm next.
@@ -733,6 +899,15 @@ pub fn keeper_alarm_with<E: Env, D: Dir>(
     dir: &mut D,
     config: &Config,
 ) -> Result<Option<u64>, Error> {
+    // As in every event. Put back, it remembers a policy and a map of another
+    // time: it is not confirmed, as with a directory that was put back, and
+    // looks again until a repair has said so. A node that does not say who it
+    // is may be upgraded meanwhile.
+    let known = super::life::present(env).is_ok() && super::keeper::trusted(env, dir)?;
+    if !known {
+        let again = env.now_ms().saturating_add(60_000);
+        return Ok(super::auto::is_on(env)?.then_some(again));
+    }
     super::auto::alarm(env, dir, config)
 }
 /// [`serve_keeper_with`] on the host.
@@ -773,28 +948,4 @@ pub(crate) fn coalesce(db: &mut dyn Db) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-/// Clears every held mark once the bucket holds what set it: the reopening
-/// or the cancel serves its range only from then on. `Ok(false)` while the
-/// flush is still uploading.
-pub(crate) fn release_held(db: &mut dyn Db) -> Result<bool, Error> {
-    let held = db
-        .query(
-            "SELECT count(*) FROM wasmkeep_shard_ranges WHERE held = 1",
-            &[],
-        )
-        .map_err(sql)?;
-    if int(held.first().and_then(|r| r.first())).unwrap_or(0) == 0 {
-        return Ok(true);
-    }
-    if !flush(db)? {
-        return Ok(false);
-    }
-    // Not coalesced here: a split's cut stays until its change ends.
-    db.exec(
-        "UPDATE wasmkeep_shard_ranges SET held = 0 WHERE held = 1",
-        &[],
-    )
-    .map_err(sql)?;
-    Ok(true)
 }

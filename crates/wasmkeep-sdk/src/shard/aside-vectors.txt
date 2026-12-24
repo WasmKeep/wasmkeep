@@ -1,0 +1,66 @@
+# What `Admin::clear_aside` sends for a range kept aside, or why it refuses:
+# decided from a report of `check` alone. It lets an operator delete rows, or
+# serve them again.
+# highest|shards|map|HOW SHARD LO|answer. Shards and map as in
+# advice-vectors.txt; "silent": a shard that did not answer. The answer: the call
+# with the rows counted and the end of the range, or "refused: " and why.
+#
+# drop: a clean map, the range served by the shard that the map names
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.19 8000000000000000-max:serving:2:4:44|0-8000000000000000:0,8000000000000000-max:1|drop 0 8000000000000000|drop 9 to max
+# ... with no count of the rows
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:-:-;held 0.19 8000000000000000-max:serving:2:4:44|0-8000000000000000:0,8000000000000000-max:1|drop 0 8000000000000000|refused: the store does not count the range's rows
+# ... nothing is aside there
+1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:serving:2:4:44|0-8000000000000000:0,8000000000000000-max:1|drop 0 8000000000000000|refused: check finds no such aside range
+# the only copy: no shard serves the range
+1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# the rows keep out a change that brings the range: its source has the range
+# whole, as of its own last restore, until it cleans. What the rows have beyond
+# that is in the operator's export, and refused, the change would wait for ever
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:serving:1:9:40 copying:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39|0-max:0|drop 1 8000000000000000|drop 4 to max
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 closed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39|0-max:0|drop 1 8000000000000000|drop 4 to max
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 sealed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39|0-max:0|drop 1 8000000000000000|drop 4 to max
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|drop 4 to max
+# ... past `committed`, it may have deleted some
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 cleaning:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+1|held 0.19 0-8000000000000000:serving:2:5:40 finishing:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... it covers only a part of the rows: the rest is nowhere else
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-c000000000000000:closed:1:9:40 committed:3:8000000000000000-c000000000000000:1;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... or a part, and a third shard serves the rest, as the map says
+2|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-c000000000000000:closed:1:9:40 committed:3:8000000000000000-c000000000000000:1;held 0.19 8000000000000000-max:aside:1:4:39;held 0.19 c000000000000000-max:serving:2:3:41|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:2|drop 1 8000000000000000|drop 4 to max
+# ... or a part, and the source still serves the rest, which the map gives away
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-c000000000000000:closed:1:6:40,c000000000000000-max:serving:1:3:40 committed:3:8000000000000000-c000000000000000:1;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... or a part, and a second change, not granted, brings the rest to another shard
+3|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-c000000000000000:closed:1:6:40 committed:3:8000000000000000-c000000000000000:1;held 0.19 8000000000000000-max:aside:1:4:39;held 0.19 c000000000000000-max:closed:1:3:40 committed:4:c000000000000000-max:3;held 0.19 -|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:3|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... it brings the range to another shard
+2|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:2;held 0.19 8000000000000000-max:aside:1:4:39;held 0.19 -|0-8000000000000000:0,8000000000000000-max:2|drop 1 8000000000000000|refused: another shard does not serve all of the range
+# ... another shard serves the range too
+2|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39;held 0.19 8000000000000000-max:serving:1:4:38|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... the report is not complete: a shard did not answer, or none was counted
+2|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39;silent|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+-|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# a copy that was never opened (version 0), beside a shard that serves all of the
+# range though the map does not name it: the copy goes, and a repair moves it
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:serving:1:9:40;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|drop 4 to max
+# ... one that was opened once stays
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:serving:1:9:40;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... that shard serves only a part of it
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-c000000000000000:serving:1:9:40;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... two shards serve a part each: none could give it all
+2|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-c000000000000000:serving:1:6:40;held 0.19 8000000000000000-max:aside:0:4:39;held 0.19 c000000000000000-max:serving:1:3:40|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+# ... a shard did not answer
+2|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:serving:1:9:40;held 0.19 8000000000000000-max:aside:0:4:39;silent|0-8000000000000000:0,8000000000000000-max:1|drop 1 8000000000000000|refused: check is not clean: drop an aside range only from a clean map
+#
+# reopen: the map names the shard, and nobody else serves the range
+1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|reopen 1 8000000000000000|reopen to max
+# ... the map names another, whose copy was never opened, or which has none
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|reopen 0 8000000000000000|reopen to max
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.19 -|0-8000000000000000:0,8000000000000000-max:1|reopen 0 8000000000000000|reopen to max
+# ... the map names another, whose copy was open once
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.19 8000000000000000-max:aside:1:4:39|0-8000000000000000:0,8000000000000000-max:1|reopen 0 8000000000000000|refused: the map does not name that shard for all of the range
+# ... never opened, while another shard has a copy; then alone
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|reopen 1 8000000000000000|refused: the range was never opened on kv/m.1, and kv/m.0 holds a range over it: reopen or export that copy first
+1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|reopen 1 8000000000000000|reopen to max
+# ... another shard serves some of the range
+2|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:aside:1:4:39;held 0.19 c000000000000000-max:serving:1:4:38|0-8000000000000000:0,8000000000000000-max:1|reopen 1 8000000000000000|refused: another shard already serves part of the range
+# ... a shard did not answer
+2|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:aside:1:4:39;silent|0-8000000000000000:0,8000000000000000-max:1|reopen 1 8000000000000000|refused: check is not complete (silent 2): reopening needs every shard, the keeper and the map

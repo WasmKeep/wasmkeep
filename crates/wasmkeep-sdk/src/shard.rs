@@ -64,6 +64,10 @@ const CLOSED: &[u8] = b"closed";
 /// never writes the hint: a caller of an SDK before 0.16 reads any byte
 /// after the version as a malformed refusal.
 pub const HINT_HEADER: &str = "x-wasmkeep-shard-hint";
+/// The request header in which the host says which incarnation of the
+/// calling actor made the call (ADR 0049, amendment of 2026-12-22): it
+/// changes when the caller is put back by `actor restore`.
+pub const CALLER_INCARNATION_HEADER: &str = "x-wasmkeep-caller-incarnation";
 /// The response header with which a shard names, on every key request it
 /// served (never on a refusal), the map version of the range that served
 /// it: the version of that range's last change, read from the shard's own
@@ -92,6 +96,12 @@ pub enum Error {
     Invalid(String),
     Storage(String),
     Call(String),
+    /// `repair` did nothing yet, or no more: these shards have rows that the map
+    /// leaves behind. Export them, then run it with this list. The text, if any, is
+    /// for the operator to read first: the map is older than the shards, and what
+    /// brings it forward again loses nothing.
+    #[cfg(feature = "actor")]
+    Newer(Vec<Newer>, Option<String>),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -586,13 +596,7 @@ impl Admin {
     pub fn setup(&self, n: u64) -> Result<u64, Error> {
         self.names.validate()?;
         check_shape(n)?;
-        let mut w = Writer::default();
-        w.u64(n).bytes(self.names.directory_class.as_bytes());
-        let (status, body) = self.call(&self.names.keeper(), "setup", w.finish())?;
-        let count = match status {
-            200 => Reader::new(&body).u64().ok_or_else(invalid)?,
-            s => return Err(answer_error(s, &body)),
-        };
+        let count = set_up(&self.names, n, |to, op, body| self.call(to, op, body))?;
         let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
         let mut count = count;
         while count < n {
@@ -704,7 +708,11 @@ impl Admin {
     }
     #[cfg(feature = "actor")]
     fn keeper_status(&self) -> Result<KeeperStatus, Error> {
-        let (status, body) = self.call(&self.names.keeper(), "status", vec![])?;
+        let (status, body) = self.call(
+            &self.names.keeper(),
+            "status",
+            keeper::STATUS_MORE.to_be_bytes().to_vec(),
+        )?;
         if status != 200 {
             return Err(answer_error(status, &body));
         }
@@ -807,7 +815,11 @@ impl Admin {
     /// shard for all of it, or deletes its rows when the map names other
     /// shards for all of it and `check` finds each part served once. A copy
     /// never opened (a target's, set aside with its change) is not reopened
-    /// while another shard holds a range over it (#835). Runs
+    /// while another shard holds a range over it (#835). When both copies of
+    /// a change are aside and the map names the target (0.19), the source's
+    /// range can be reopened, then the target's copy dropped; a
+    /// [`Admin::repair`] after it moves the range to the target.
+    /// [`Admin::advice`] writes these calls out. Runs
     /// `check` first (with the bucket's highest shard number, as
     /// [`Admin::repair`]). Deleting is the one deletion outside a change:
     /// the rows of an `aside` range set aside because two shards took writes
@@ -826,7 +838,13 @@ impl Admin {
         let report = self.check(Some(highest))?;
         let (hi, how) = aside_decision(&self.names, &report, shard, lo, how)?;
         let me = self.names.shard(shard);
-        let body = auto::encode_aside(lo, hi, how);
+        let body = auto::encode_aside(
+            lo,
+            hi,
+            &how,
+            highest,
+            &auto::servers(&report, shard, lo, hi),
+        );
         let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
         loop {
             let (status, answer) = self.call(&me, "aside", body.clone())?;
@@ -842,6 +860,15 @@ impl Admin {
                 ));
             }
         }
+    }
+    /// What to do about a report of [`Admin::check`] or [`Admin::repair`],
+    /// in words, for the lines whose way out is a sequence of calls (0.19):
+    /// a copy a target keeps, a range two shards hold and none serves, and
+    /// what to do once the report is clean. Empty when there is nothing to
+    /// add to the lines.
+    #[cfg(feature = "actor")]
+    pub fn advice(&self, report: &Report) -> Vec<String> {
+        advice::advice(&self.names, report)
     }
     /// [`Admin::summary`] and the source's view of the change in progress
     /// (its step, closed time, reopenings, `delta`, `stalled`, pages): one
@@ -963,13 +990,20 @@ impl Admin {
     /// call's time (run it again).
     #[cfg(feature = "actor")]
     pub fn repair(&self, highest: u64) -> Result<Report, Error> {
+        self.repair_accepting(highest, &[])
+    }
+    /// [`Admin::repair`], once the rows that [`Error::Newer`] lists have been
+    /// exported and compared: it goes on although the map leaves them behind,
+    /// aside. A list that no longer speaks of what is there stops it again.
+    #[cfg(feature = "actor")]
+    pub fn repair_accepting(&self, highest: u64, accepted: &[Newer]) -> Result<Report, Error> {
         self.names.validate()?;
         let mut io = LiveRepair {
             admin: self,
             highest,
             deadline: crate::now_ms().saturating_add(SETUP_FOR_MS),
         };
-        repair::run(&self.names, &mut io)
+        repair::run(&self.names, &mut io, accepted)
     }
     /// Moves the boundary at the end of the entry at `lo` to `at`: a split
     /// and a merge, one after the other (`lo < at`, and `at` at most the next
@@ -1081,6 +1115,17 @@ pub(crate) fn aside_decision(
         }
         at >= end(b)
     };
+    // Version 0: a target's incoming copy, set aside before it was opened.
+    let never_opened = report
+        .shards
+        .get(shard as usize)
+        .and_then(Option::as_ref)
+        .and_then(|v| {
+            v.ranges
+                .iter()
+                .find(|r| r.state == State::Aside && r.lo == lo)
+        })
+        .is_some_and(|r| r.version == 0);
     let how = match how {
         auto::AsideHow::Reopen => {
             // The rules below look for other copies of the range: a shard
@@ -1090,11 +1135,6 @@ pub(crate) fn aside_decision(
                     "check is not complete ({l}): reopening needs every shard, \
                      the keeper and the map"
                 )));
-            }
-            if !over.iter().all(|e| e.target == me) {
-                return Err(Error::Refused(
-                    "the map does not name that shard for all of the range".into(),
-                ));
             }
             // Nobody else serves any of it: reopened, it is served once.
             let elsewhere = report.shards.iter().enumerate().any(|(n, v)| {
@@ -1115,16 +1155,6 @@ pub(crate) fn aside_decision(
             // while another shard holds a range over it, in any state, it
             // would serve without rows only that one holds. It may be
             // reopened once it is the only copy.
-            let never_opened = report
-                .shards
-                .get(shard as usize)
-                .and_then(Option::as_ref)
-                .and_then(|v| {
-                    v.ranges
-                        .iter()
-                        .find(|r| r.state == State::Aside && r.lo == lo)
-                })
-                .is_some_and(|r| r.version == 0);
             let other = report.shards.iter().enumerate().find(|(n, v)| {
                 *n as u64 != shard
                     && v.as_ref()
@@ -1137,12 +1167,84 @@ pub(crate) fn aside_decision(
                     names.shard(n as u64)
                 )));
             }
+            // The map gives the range to a shard that holds nothing of it, or
+            // a copy that was never opened: that copy is not complete, this
+            // one is (as of this shard's restore point). Reopened here and the
+            // other dropped, a repair moves the range to where the map says
+            // (0.19).
+            let named = over.iter().all(|e| e.target == me);
+            let only_unopened = report.shards.iter().enumerate().all(|(n, v)| {
+                n as u64 == shard
+                    || v.as_ref().is_some_and(|v| {
+                        v.ranges
+                            .iter()
+                            .filter(|r| overlaps(r.lo, r.hi))
+                            .all(|r| r.state == State::Aside && r.version == 0)
+                    })
+            });
+            if !named && !only_unopened {
+                return Err(Error::Refused(
+                    "the map does not name that shard for all of the range".into(),
+                ));
+            }
             auto::AsideHow::Reopen
         }
-        auto::AsideHow::Drop { rows: seen } => {
-            // No line that blocks, and every part of the range served
-            // by the shard the map names there.
-            if !report.clean() {
+        auto::AsideHow::Drop { rows: seen, of } => {
+            // The rows that the operator saw, on the shard that had them.
+            let view = report.shards.get(shard as usize).and_then(Option::as_ref);
+            let now = view.and_then(|v| v.incarnation.clone());
+            if now.as_ref().is_some_and(|now| *now != of) {
+                return Err(Error::Refused(format!(
+                    "{me} was put back since its rows were read ({of:?} then, {} now): \
+                     look at them and export them again",
+                    now.unwrap_or_default(),
+                )));
+            }
+
+            // A copy never opened, beside another shard that serves all of
+            // the range though the map does not name it (reopened above):
+            // the one line that blocks is that one.
+            let beside = never_opened
+                && repair::incomplete(report).is_none()
+                && report
+                    .lines
+                    .iter()
+                    .filter(|l| l.blocks())
+                    .all(|l| matches!(l, Line::Unnamed { lo, hi, .. } if overlaps(*lo, *hi)))
+                && (0..report.shards.len() as u64).any(|n| n != shard && serves(n, lo, hi));
+            // Otherwise no line that blocks, and every part of the range
+            // served by the shard the map names there. Or the rows keep out a
+            // change that brings the range here: its source has it whole, as
+            // of its own last restore, until the change has opened. What the
+            // rows here have beyond that is in the operator's export, as for
+            // any range dropped. Nothing else blocks then, but that this
+            // source still serves the range while it copies.
+            let brings = |v: &restore::ShardView, a: u64, b: Option<u64>| {
+                v.change.as_ref().is_some_and(|c| {
+                    c.source
+                        && c.peer == me
+                        && matches!(&*c.step, "copying" | "closed" | "sealed" | "committed")
+                        && c.lo <= a
+                        && end(b) <= end(c.hi)
+                })
+            };
+            let brought = |a: u64, b: Option<u64>| {
+                let mut views = report.shards.iter().flatten();
+                views.any(|v| brings(v, a, b))
+            };
+            let kept_out = |l: &Line| matches!(l, Line::Blocked { shard: s, .. } if *s == shard);
+            let its_source = |l: &Line| match l {
+                Line::Unnamed { shard, lo, hi, .. } => {
+                    let view = report.shards.get(*shard as usize);
+                    let view = view.and_then(Option::as_ref);
+                    view.is_some_and(|v| brings(v, *lo, *hi))
+                }
+                _ => false,
+            };
+            let mut blocks = report.lines.iter().filter(|l| l.blocks());
+            let only_out =
+                report.lines.iter().any(kept_out) && blocks.all(|l| kept_out(l) || its_source(l));
+            if !beside && !only_out && !report.clean() {
                 return Err(Error::Refused(
                     "check is not clean: drop an aside range only from a clean map".into(),
                 ));
@@ -1154,12 +1256,11 @@ pub(crate) fn aside_decision(
                     (x, None) => x,
                     (None, y) => y,
                 };
-                e.target != me
-                    && names
-                        .shard_number(&e.target)
-                        .is_some_and(|n| serves(n, a, b))
+                let named = names.shard_number(&e.target);
+                let served = e.target != me && named.is_some_and(|n| serves(n, a, b));
+                served || (only_out && brought(a, b))
             });
-            if over.is_empty() || !covered {
+            if !beside && (over.is_empty() || !covered) {
                 return Err(Error::Refused(
                     "another shard does not serve all of the range".into(),
                 ));
@@ -1175,24 +1276,34 @@ pub(crate) fn aside_decision(
             }
             // What `check` counted just now: the shard refuses rows that
             // came since.
-            auto::AsideHow::Drop { rows: now }
+            auto::AsideHow::Drop { rows: now, of }
         }
     };
     Ok((hi, how))
 }
 
 #[cfg(feature = "actor")]
+mod advice;
+#[cfg(feature = "actor")]
 pub mod auto;
 #[cfg(feature = "actor")]
 mod change;
 #[cfg(feature = "actor")]
+mod incarnation;
+#[cfg(feature = "actor")]
 mod keeper;
+#[cfg(feature = "actor")]
+pub(crate) mod life;
+#[cfg(feature = "actor")]
+mod newer;
 #[cfg(feature = "actor")]
 pub mod node;
 #[cfg(feature = "actor")]
 mod repair;
 #[cfg(feature = "actor")]
 mod restore;
+#[cfg(feature = "actor")]
+mod serve;
 #[cfg(feature = "actor")]
 pub use repair::{RepairStep, plan as repair_plan};
 /// [`Admin::repair`]'s loop on the host.
@@ -1207,13 +1318,16 @@ impl repair::RepairIo for LiveRepair<'_> {
     fn report(&mut self) -> Result<Report, Error> {
         self.admin.check(Some(self.highest))
     }
-    fn apply(&mut self, step: &RepairStep) -> Result<(), Error> {
+    fn apply(&mut self, step: &RepairStep, of: Option<&str>) -> Result<(), Error> {
         let names = &self.admin.names;
         let (to, op, body) = match step {
-            RepairStep::Raise { op, shard } => {
-                let mut w = Writer::default();
-                w.u64(*op).u64(*shard);
-                (names.keeper(), "raise", w.finish())
+            RepairStep::Raise { op, shard, read } => {
+                let raise = repair::Raise {
+                    op: *op,
+                    shard: *shard,
+                    read: read.clone(),
+                };
+                (names.keeper(), "raise", raise.encode())
             }
             RepairStep::Abandon { op } => {
                 let mut w = Writer::default();
@@ -1223,7 +1337,7 @@ impl repair::RepairIo for LiveRepair<'_> {
             s => (
                 names.shard(repair::step_shard(s).ok_or_else(invalid)?),
                 "repair",
-                repair::encode_step(s).ok_or_else(invalid)?,
+                repair::encode_step_of(s, of).ok_or_else(invalid)?,
             ),
         };
         let (status, body) = self.admin.call(&to, op, body)?;
@@ -1232,6 +1346,29 @@ impl repair::RepairIo for LiveRepair<'_> {
         } else {
             Err(answer_error(status, &body))
         }
+    }
+    fn accept(&mut self, list: &[Newer]) -> Result<(), Error> {
+        let mut w = Writer::default();
+        newer::put(&mut w, list);
+        let keeper = self.admin.names.keeper();
+        match self.admin.call(&keeper, "accept", w.finish())? {
+            // A keeper before 0.19 keeps no list: the next repair shows it again.
+            (200 | 404, _) => Ok(()),
+            (s, answer) => Err(answer_error(s, &answer)),
+        }
+    }
+    fn newer(&mut self, report: &Report, steps: &[RepairStep]) -> Result<Vec<Newer>, Error> {
+        let admin = self.admin;
+        let deadline = self.deadline;
+        newer::list(&admin.names, report, steps, &mut |to, op, body| {
+            loop {
+                match admin.call(to, op, body.clone())? {
+                    (200, answer) => return Ok(answer),
+                    (503, _) if crate::now_ms() < deadline => pause(50),
+                    (s, answer) => return Err(answer_error(s, &answer)),
+                }
+            }
+        })
     }
     fn wait(&mut self) -> bool {
         pause(50);
@@ -1249,11 +1386,17 @@ pub use change::{
     PAGE_GAP_MAX_MS, PAGE_GAP_MIN_MS, PAGE_ROWS, Page, PageDecision, Progress, ShardStatus, Side,
     Step, WALKED, next_action, older_round, page_decision, page_gap, retry,
 };
+#[cfg(feature = "actor")]
+pub(crate) use incarnation::{CopyMark, Heard};
+#[cfg(feature = "actor")]
+pub use incarnation::{Incarnation, Incarnations};
 /// The keeper's tables' form, for the schema module's tests.
 #[cfg(all(test, feature = "actor"))]
 pub(crate) use keeper::PATTERN as KEEPER_PATTERN;
 #[cfg(feature = "actor")]
 pub use keeper::{Granted, KeeperStatus};
+#[cfg(feature = "actor")]
+pub use newer::{How, KEYS, Key, Newer};
 #[cfg(feature = "actor")]
 pub use restore::{ChangeView, Line, RangeView, Report, ShardView, analyze};
 
@@ -1371,6 +1514,39 @@ pub fn boundary_step(
 #[cfg(feature = "actor")]
 fn pause(ms: u64) {
     crate::wasi::clocks::monotonic_clock::subscribe_duration(ms.saturating_mul(1_000_000)).block();
+}
+/// Has the keeper set the map up, and answers its entry count. A keeper that has
+/// no map yet, over one that looks new, wants to know from the first shard
+/// whether it has lived (ADR 0058, section 4): asked from here, since the keeper
+/// and that shard would wait for each other.
+#[cfg(feature = "actor")]
+fn set_up(
+    names: &Names,
+    n: u64,
+    mut call: impl FnMut(&str, &str, Vec<u8>) -> Result<(u16, Vec<u8>), Error>,
+) -> Result<u64, Error> {
+    let body = |lived: Option<bool>| {
+        let mut w = Writer::default();
+        w.u64(n).bytes(names.directory_class.as_bytes());
+        if let Some(lived) = lived {
+            w.u64(u64::from(lived));
+        }
+        w.finish()
+    };
+    let mut answer = call(&names.keeper(), "setup", body(None))?;
+    if answer.0 == 409 && answer.1.starts_with(keeper::ASK_FIRST_SHARD.as_bytes()) {
+        let lived = match call(&names.shard(0), "lived", Vec::new())? {
+            (200, said) => Reader::new(&said).u64().ok_or_else(invalid)? != 0,
+            // One of code from before the question: not known.
+            (404, _) => true,
+            (s, said) => return Err(answer_error(s, &said)),
+        };
+        answer = call(&names.keeper(), "setup", body(Some(lived)))?;
+    }
+    match answer {
+        (200, body) => Reader::new(&body).u64().ok_or_else(invalid),
+        (s, body) => Err(answer_error(s, &body)),
+    }
 }
 fn answer_error(status: u16, body: &[u8]) -> Error {
     let text = String::from_utf8_lossy(body).trim().to_owned();

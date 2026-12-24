@@ -5,6 +5,7 @@
 //! refuses any older one, so a `begin` that runs late never takes the lock.
 use super::change::{Ask, Kind, end};
 use super::node::{Db, Dir, Env, blob, corrupt, flush, i, int, sql, text, transaction};
+use super::node::{Note, Open};
 use super::*;
 use crate::Value;
 
@@ -178,7 +179,7 @@ fn encode_change(c: &directory::Change) -> Vec<u8> {
     }
     w.finish()
 }
-fn decode_change(b: &[u8]) -> Result<directory::Change, Error> {
+pub(super) fn decode_change(b: &[u8]) -> Result<directory::Change, Error> {
     let mut r = Reader::new(b);
     let n = |r: &mut Reader<'_>| r.u64().ok_or_else(corrupt);
     let s = |r: &mut Reader<'_>| {
@@ -227,7 +228,7 @@ fn flushed(db: &mut dyn Db, answer: (u16, Vec<u8>)) -> Result<(u16, Vec<u8>), Er
 pub(crate) fn serve<E: Env, D: Dir>(
     env: &mut E,
     dir: &mut D,
-    caller: &str,
+    (caller, from): (&str, &Incarnations),
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
@@ -241,14 +242,35 @@ pub(crate) fn serve<E: Env, D: Dir>(
         .strip_prefix(&format!("{}/", me.tenant))
         .unwrap_or("")
         .to_owned();
+    // One that was put back, or whose directory was, answers for
+    // nothing until a repair has confirmed it.
+    if matches!(op, "begin" | "commit" | "end" | "named" | "fate") {
+        match trusted(env, dir) {
+            Ok(true) => {}
+            Ok(false) => return Some(reply(503, "not confirmed: hold the map and repair it")),
+            Err(e) => return Some(reply(500, &e.to_string())),
+        }
+    }
+    // Not answered at all before that is settled: the source would act on it.
+    if let Err(e) = hears(env, dir, (&local, from)) {
+        return Some(reply(503, &e.to_string()));
+    }
     let result = match op {
         "setup" => setup(env, dir, &names, body),
-        "begin" => begin(env, dir, &names, &local, body),
+        "begin" => begin(env, dir, &names, (&local, from), body),
         "commit" => commit(env, dir, &local, body),
-        "end" => end_grant(env, &local, body),
-        "status" => status(env),
-        "raise" => held(env, &map).and_then(|()| raise(env, body)),
-        "abandon" => held(env, &map).and_then(|()| abandon(env, body)),
+        "end" => end_grant(env, dir, &local, body),
+        "named" => named(env, dir, body),
+        "fate" => fate(env, dir, body),
+        // All of it only to a caller that asks for it: one from before 0.16 refuses
+        // any byte after the fields that it knows.
+        "status" => status_with(env, dir).map(|s| {
+            let more = Reader::new(body).u64() == Some(STATUS_MORE);
+            (200, if more { s.encode() } else { s.encode_v1() })
+        }),
+        "raise" => held(env, &map).and_then(|()| raise(env, dir, body)),
+        "abandon" => held(env, &map).and_then(|()| abandon(env, dir, body)),
+        "accept" => held(env, &map).and_then(|()| accept(env, body)),
         "auto" => super::auto::auto(env, dir, body),
         "policy" => super::auto::policy(env),
         _ => return None,
@@ -263,6 +285,28 @@ pub(crate) fn serve<E: Env, D: Dir>(
         Err(Error::Refused(m)) => reply(409, &format!("refused: {m}")),
         Err(e) => reply(500, &e.to_string()),
     })
+}
+/// Whether this keeper may answer for the map, as the directory gives it now.
+pub(crate) fn trusted<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<bool, Error> {
+    match load(env)?.map(|k| known(dir, &k.directory)) {
+        None => super::life::confirmed(env, 0, None),
+        Some(Err(_)) => Ok(false),
+        Some(Ok((map, life))) => {
+            super::life::confirmed(env, map.version, life.as_ref().map(|l| l.as_deref()))
+        }
+    }
+}
+/// The map, and the incarnation of the directory that gives it: `None` from one
+/// before the question.
+#[allow(clippy::type_complexity, reason = "one answer")]
+fn known<D: Dir>(
+    dir: &mut D,
+    directory: &str,
+) -> Result<(Map, Option<Option<String>>), directory::Error> {
+    match dir.named(directory) {
+        Err(directory::Error::NotFound) => Ok((dir.entries(directory)?, None)),
+        r => r.map(|(map, _, life)| (map, Some(life))),
+    }
 }
 /// A repair's calls are served only while the hold names the map.
 fn held<E: Env>(env: &mut E, map: &str) -> Result<(), Error> {
@@ -280,21 +324,112 @@ fn held<E: Env>(env: &mut E, map: &str) -> Result<(), Error> {
 /// A repair's first step (ADR 0049, section 9): the counters raised past
 /// every `op` the shards have seen and every shard number the bucket
 /// holds, so that a keeper put back by a restore never issues one twice.
-fn raise<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
-    let mut r = Reader::new(body);
-    let (op, shard) = (r.u64().ok_or_else(invalid)?, r.u64().ok_or_else(invalid)?);
-    end(&r);
+fn raise<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let raise = super::repair::Raise::decode(body).ok_or_else(invalid)?;
     let Some(mut k) = load(env)? else {
         return Ok(reply(409, "refused: the map is not set up"));
     };
-    k.next_op = k.next_op.max(op.saturating_add(1));
-    k.next_shard = k.next_shard.max(shard);
-    save(env, &k)?;
+    // The directory first, each call one that may be made again.
+    let confirmed = match &raise.read {
+        // From before the confirmation: the counters, and nothing else.
+        None => None,
+        Some(read) => {
+            let (map, note, life) = match dir.named(&k.directory) {
+                Err(directory::Error::NotFound)
+                    if matches!(dir.entries(&k.directory), Err(directory::Error::NotFound)) =>
+                {
+                    return Ok(reply(
+                        409,
+                        "refused: the directory has no map: set the map up, then repair again",
+                    ));
+                }
+                Err(directory::Error::NotFound) => {
+                    return Ok(reply(
+                        409,
+                        "refused: the directory still runs the version before; repair again once the deploy has reached it",
+                    ));
+                }
+                Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+                Ok(m) => m,
+            };
+            if read.map != map.version {
+                return Ok(reply(409, "refused: the map is not the one that was read"));
+            }
+            // Put back since the shards were read: the plan was for another map.
+            let Some(life) = life else {
+                return Ok(reply(503, super::life::NO_WORD));
+            };
+            if read.keeper.is_some() && read.keeper != env.incarnation() {
+                return Ok(reply(
+                    409,
+                    "refused: the keeper was put back since it was read",
+                ));
+            }
+            if read.directory.as_ref() != Some(&life) {
+                return Ok(reply(
+                    409,
+                    "refused: the directory was put back since it was read",
+                ));
+            }
+            // What a shard is in still runs. Another one has ended, and nobody
+            // is left to say so.
+            let runs = |op: u64| read.runs.as_ref().filter(|o| o.op == op);
+            let said = match &note {
+                Note::Open(o) if runs(o.op).is_none() => settle(dir, &k.directory, o.op),
+                // No shard is in a change of another owner.
+                Note::Unknown { op, name } => dir.note(&k.directory, name, op.and_then(runs)),
+                _ => Ok(()),
+            };
+            if let Err(e) = said {
+                return Ok(reply(503, &format!("the directory did not answer: {e}")));
+            }
+            Some((map.version, life))
+        }
+    };
+    // Past every number that is known, and past the clock: one that was given
+    // before can have been put back out of every actor's mind, and come again
+    // with a later restore of one of them.
+    k.next_op = k.next_op.max(raise.op.saturating_add(1));
+    if raise.read.is_some() {
+        k.next_op = k.next_op.max(env.now_ms());
+    }
+    k.next_shard = k.next_shard.max(raise.shard);
+    transaction(env, false, |db| {
+        save(db, &k)?;
+        confirmed.map_or(Ok(()), |(v, d)| super::life::confirm(db, v, &d))
+    })?;
     flushed(env, reply(200, "raised"))
+}
+/// What an operator accepted of a list of newer rows: kept until one of the two
+/// shards is another incarnation, which nothing here has to look at: a list that
+/// names another one does not match.
+fn accept<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let new = super::newer::get(&mut Reader::new(body)).ok_or_else(invalid)?;
+    let mut all = accepted(env)?;
+    all.retain(|a| !super::newer::covered(&new, a));
+    all.extend(new);
+    let from = all.len().saturating_sub(200);
+    let mut w = Writer::default();
+    super::newer::put(&mut w, &all[from..]);
+    env.exec(
+        "INSERT OR REPLACE INTO wasmkeep_shard_accepted (id, list) VALUES (1, ?1)",
+        &[Value::Blob(w.finish())],
+    )
+    .map_err(sql)?;
+    flushed(env, reply(200, "accepted"))
+}
+fn accepted(db: &mut dyn Db) -> Result<Vec<super::newer::Newer>, Error> {
+    let rows = db
+        .query("SELECT list FROM wasmkeep_shard_accepted WHERE id = 1", &[])
+        .map_err(sql)?;
+    let list = rows.first().and_then(|r| super::node::blob(r.first()));
+    Ok(list
+        .and_then(|b| super::newer::get(&mut Reader::new(&b)))
+        .unwrap_or_default())
 }
 /// A repair's step: ends the grant whose source has no change (the source
 /// was put back before it), as its `end` would.
-fn abandon<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+fn abandon<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let op = op_body(body)?;
     let Some(mut k) = load(env)? else {
         return Ok(reply(409, "refused: the map is not set up"));
@@ -305,6 +440,23 @@ fn abandon<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     };
     match current {
         Some(g) if g.op == Some(op) => {
+            // As in [`hears`]: a call for its commit can still come. One to a
+            // directory from before 0.19 does not under the hold: it would be older
+            // than the 31 s that an operator waits. The map may hold the change
+            // already (a source put back past its commit): then its note goes, or
+            // the map would say for ever that it runs.
+            let settled = if g.state == "committed" {
+                Ok(())
+            } else {
+                match fence(env, dir, &k.directory, &g) {
+                    Err(directory::Error::NotFound) => Ok(()),
+                    r => r.map(drop),
+                }
+            };
+            let settled = settled.and_then(|()| settle(dir, &k.directory, op));
+            if let Err(e) = settled {
+                return Ok(reply(503, &format!("the directory did not answer: {e}")));
+            }
             let now = env.now_ms();
             k.current = None;
             k.last_ended = k.last_ended.max(op);
@@ -323,6 +475,9 @@ fn abandon<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
         _ => Ok(reply(409, "stale: the keeper never issued that op")),
     }
 }
+/// The answer to a `setup` over a map that looks new, by a keeper that has none:
+/// nothing is stored yet.
+pub(crate) const ASK_FIRST_SHARD: &str = "ask the first shard whether the map has lived, then set up again with its answer: an SDK from 0.19 does so by itself";
 /// Creates the map naming shard `0` (repeated, it changes nothing) and
 /// records the directory's class; answers the entry count.
 fn setup<E: Env, D: Dir>(
@@ -331,7 +486,7 @@ fn setup<E: Env, D: Dir>(
     names: &Names,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
-    let (n, directory_class) = decode_setup(body)?;
+    let (n, directory_class, lived) = decode_setup(body)?;
     check_shape(n)?;
     let names = names.clone().with_directory_class(&directory_class);
     names.validate()?;
@@ -349,6 +504,24 @@ fn setup<E: Env, D: Dir>(
         Err(e) => return Err(e.into()),
     };
     if load(env)?.is_none() {
+        // Version 1 with one entry is also a map in which every change was
+        // cancelled, and one set up again after its directory was deleted. The
+        // first shard knows better, and whoever sets the map up asks it: in its
+        // first event that shard asks this keeper, and the two would wait for
+        // each other.
+        let new = map.version == 1 && map.entries.len() == 1;
+        let virgin = match lived {
+            _ if !new => false,
+            None => return Ok(reply(409, ASK_FIRST_SHARD)),
+            Some(lived) => !lived,
+        };
+        // Unconfirmed first, then the keeper itself: the two are two commits, and
+        // an upload can fall between them. One that died there, the other way
+        // round, would come back set up and trusted, and count from 1.
+        let doubt = !virgin;
+        if doubt {
+            super::life::unconfirm(env)?;
+        }
         save(
             env,
             &Keeper {
@@ -468,7 +641,7 @@ fn begin<E: Env, D: Dir>(
     env: &mut E,
     dir: &mut D,
     names: &Names,
-    caller: &str,
+    (caller, from): (&str, &Incarnations),
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let mut r = Reader::new(body);
@@ -606,6 +779,12 @@ fn begin<E: Env, D: Dir>(
             return flushed(env, (409, answer));
         }
     };
+    if let Err(e) = dir.named(&k.directory) {
+        return Ok(reply(
+            503,
+            &format!("the directory cannot note a change: {e}"),
+        ));
+    }
     let op = k.next_op;
     if let Some(directory::Change::Split { op: o, .. } | directory::Change::Merge { op: o, .. }) =
         &mut change
@@ -628,19 +807,31 @@ fn begin<E: Env, D: Dir>(
             Some((change.as_ref(), &target)),
         )?;
         k.current = Some(seq);
+        // Durable with the grant, or a later life would pass for this one.
+        if let Some(life) = from.caller.as_ref().map(ToString::to_string) {
+            let q = "INSERT OR REPLACE INTO wasmkeep_shard_grant_life (op, life) VALUES (?1, ?2)";
+            db.exec(q, &[i(op), Value::Text(life)]).map_err(sql)?;
+        }
         super::auto::on_begin(db, caller, mark, Some(op), now)?;
         save(db, &k)
     })?;
     flushed(env, (200, answer))
 }
-/// `setup`'s request: the shard count and the directory's class.
-pub(crate) fn decode_setup(body: &[u8]) -> Result<(u64, String), Error> {
+/// `setup`'s request: the shard count, the directory's class, and, if it was
+/// asked for, whether the first shard says that the map has lived.
+pub(crate) fn decode_setup(body: &[u8]) -> Result<(u64, String, Option<bool>), Error> {
     let mut r = Reader::new(body);
     let n = r.u64().ok_or_else(invalid)?;
     let directory_class =
         String::from_utf8(r.bytes().ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())?;
+    // From 0.19. Anything else after the class is nothing that is known here.
+    let lived = match r.u64() {
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        _ => None,
+    };
     end(&r);
-    Ok((n, directory_class))
+    Ok((n, directory_class, lived))
 }
 fn op_body(body: &[u8]) -> Result<u64, Error> {
     let mut r = Reader::new(body);
@@ -669,14 +860,12 @@ fn commit<E: Env, D: Dir>(
     if g.caller != caller {
         return Ok(reply(409, "stale: not the change's source"));
     }
-    match g.state.as_str() {
-        "committed" => {
-            return flushed(env, version_answer(g.version.ok_or_else(corrupt)?));
-        }
+    let answered = match g.state.as_str() {
+        "granted" => None,
+        "committed" => Some(version_answer(g.version.ok_or_else(corrupt)?)),
         "failed" => return flushed(env, reply(409, "failed")),
-        "granted" => {}
         _ => return Ok(reply(409, "stale: the change has ended")),
-    }
+    };
     let Some(k) = load(env)? else {
         return Err(corrupt());
     };
@@ -684,6 +873,40 @@ fn commit<E: Env, D: Dir>(
         return Ok(reply(409, "stale: not the change in progress"));
     }
     let change = g.change.ok_or_else(corrupt)?;
+    // Answered before: the same, as long as the map holds the change. A
+    // directory put back since has forgotten it, and the target would serve
+    // what the map gives to the source: made again (0.19).
+    if let Some(answer) = answered {
+        let target = g.target.as_deref().unwrap_or_default();
+        match dir.entries(&k.directory) {
+            Ok(map) if !holds(&map, &change, target) => {}
+            Ok(_) => return flushed(env, answer),
+            Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+        }
+    }
+    // The version alone does not say that this is the map the change was made
+    // for: put back, a map comes to the same number again by other changes.
+    // Not made yet, it is made only if the map gives the source, now, the very
+    // entry that it asked for, and a merge the same neighbour.
+    let map = match dir.entries(&k.directory) {
+        Ok(map) => map,
+        Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+    };
+    let target = g.target.clone().unwrap_or_default();
+    if !holds(&map, &change, &target) {
+        let names = Names::new(&env.me().class, &env.me().name);
+        let ask = Ask::decode(&mut Reader::new(&g.args))?;
+        let same = plan(&names, &map, caller, &ask, 0)
+            .is_ok_and(|p| matches!(ask.kind, Kind::Split { .. }) || p.1 == target);
+        if !same {
+            env.exec(
+                "UPDATE wasmkeep_shard_grants SET state = 'failed' WHERE seq = ?1",
+                &[i(g.seq)],
+            )
+            .map_err(sql)?;
+            return flushed(env, reply(409, "failed"));
+        }
+    }
     let (state, version, answer) = match dir.change(&k.directory, &change) {
         // The map the directory answers must hold the change: a directory
         // put back by a restore can remember this `op` from a change a
@@ -704,7 +927,323 @@ fn commit<E: Env, D: Dir>(
         ],
     )
     .map_err(sql)?;
+    // The version that it made is one it has seen, and in the
+    // bucket before the source hears of it: a target opens only after that,
+    // so a directory put back behind it is always found out.
+    if let Some(version) = version {
+        super::life::saw(env, version)?;
+    }
     flushed(env, answer)
+}
+/// Which shards the map names for a range, now (0.19): the map's version,
+/// then each entry over the range, cut to it. Reads only. A source asks
+/// before it gives its range up, or deletes it: a map put back can name it
+/// again.
+fn named<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let (lo, hi) = Named::ask_of(body).ok_or_else(invalid)?;
+    let Some(k) = load(env)? else {
+        return Ok(reply(409, "no: this keeper has no map"));
+    };
+    let (map, note) = match asked(env, dir, &k) {
+        Ok(m) => m,
+        Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+    };
+    let pending = match note {
+        Note::Ended => Pending::Ended,
+        Note::Open(o) => Pending::Open(o.op, o.lo, o.hi),
+        Note::Unknown { .. } | Note::Older => Pending::Unknown,
+    };
+    let entries = map.entries.iter().filter_map(|e| {
+        let from = e.lo.max(lo);
+        let to = match (e.hi, hi) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        to.is_none_or(|t| from < t)
+            .then(|| (from, to, e.target.clone()))
+    });
+    let entries = entries.collect();
+    let version = map.version;
+    let named = Named {
+        version,
+        entries,
+        pending,
+    };
+    // What `hears` ended may be only here: a shard gives its change up on this
+    // word, and a keeper that lost it would hold a grant that nobody drives.
+    flushed(env, (200, named.encode()))
+}
+/// What `named` says of the map's last change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pending {
+    Ended,
+    Open(u64, u64, Option<u64>),
+    /// Not known. A shard keeps closed, as if one ran.
+    Unknown,
+}
+/// Has the directory shut out the change of a grant that ends without it: whether it
+/// was made before. A move of a `repair` changes no map: there is nothing that could
+/// come late, and nothing to ask.
+fn fence<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    directory: &str,
+    g: &Grant,
+) -> Result<bool, directory::Error> {
+    let (Some(op), Some(change)) = (g.op, &g.change) else {
+        return Ok(false);
+    };
+    let (directory::Change::Split { expect, .. } | directory::Change::Merge { expect, .. }) =
+        change;
+    let (made, version) = dir.fence(directory, op, *expect)?;
+    super::life::saw(env, version).map_err(|e| directory::Error::Call(e.to_string()))?;
+    Ok(made)
+}
+/// Takes the note of an ended change out. A directory from before the note has
+/// none, and says that it does not know the question.
+fn settle<D: Dir>(dir: &mut D, directory: &str, op: u64) -> Result<(), directory::Error> {
+    match dir.settle(directory, op) {
+        Err(directory::Error::NotFound) => Ok(()),
+        r => r,
+    }
+}
+/// The map and its note, and what this keeper can add to it. It granted every
+/// change; one that was put back is not asked before a repair has confirmed it,
+/// and none is confirmed at a directory from before the note ([`raise`]).
+fn asked<D: Dir>(
+    db: &mut dyn Db,
+    dir: &mut D,
+    k: &Keeper,
+) -> Result<(Map, Note), directory::Error> {
+    let call = |e: Error| directory::Error::Call(e.to_string());
+    let mine = |db: &mut dyn Db, map: &Map| -> Result<Option<(Open, bool)>, Error> {
+        let Some(seq) = k.current else {
+            return Ok(None);
+        };
+        let g = grant_where(db, "seq = ?1", &[i(seq)])?;
+        Ok(g.and_then(|g| {
+            let (op, change, target) = (g.op?, g.change?, g.target?);
+            let made = g.state == "committed" || holds(map, &change, &target);
+            let (lo, hi) = gave(map, &change);
+            let source = g.caller;
+            Some((
+                Open {
+                    op,
+                    lo,
+                    hi,
+                    source,
+                    target,
+                },
+                made,
+            ))
+        }))
+    };
+    let (map, note) = match dir.named(&k.directory) {
+        Err(directory::Error::NotFound) => {
+            let map = dir.entries(&k.directory)?;
+            // No change begins there; one that ran before is the keeper's to
+            // tell, by the map.
+            let open = mine(db, &map).map_err(call)?.filter(|m| m.1);
+            return Ok((map, open.map_or(Note::Ended, |(o, _)| Note::Open(o))));
+        }
+        r => r.map(|(map, note, _)| (map, note))?,
+    };
+    match note {
+        // Not a number: no change that a keeper gave. Whether it has ended is for a
+        // repair to say, which reads every shard.
+        Note::Unknown { op: None, .. } => Ok((map, note)),
+        Note::Unknown { op, name } => {
+            let op = op.unwrap_or(0);
+            let open = mine(db, &map)
+                .map_err(call)?
+                .map(|m| m.0)
+                .filter(|o| o.op == op);
+            if open.is_none() && op > k.last_ended {
+                return Ok((map, Note::Unknown { op: Some(op), name }));
+            }
+            dir.note(&k.directory, &name, open.as_ref())?;
+            Ok((map, open.map_or(Note::Ended, Note::Open)))
+        }
+        // It ended, as this keeper knows: a map of this very version, put back
+        // to before the end was noted.
+        Note::Open(o) if o.op <= k.last_ended => {
+            settle(dir, &k.directory, o.op)?;
+            Ok((map, Note::Ended))
+        }
+        n => Ok((map, n)),
+    }
+}
+fn runs(note: &Note, op: u64) -> bool {
+    matches!(note, Note::Open(o) if o.op == op)
+}
+fn gave(map: &Map, change: &directory::Change) -> (u64, Option<u64>) {
+    match change {
+        directory::Change::Split { at, .. } => (*at, map.lookup(*at).and_then(|e| e.hi)),
+        directory::Change::Merge {
+            lo,
+            keep: directory::Keep::Left,
+            ..
+        } => (*lo, map.lookup(*lo).and_then(|e| e.hi)),
+        directory::Change::Merge { lo, .. } => (map.lookup(*lo).map_or(0, |e| e.lo), Some(*lo)),
+    }
+}
+/// A call from the source of the grant in progress, in another life
+/// than the one that asked for it: it was put back, and is in no change. Not
+/// committed, the grant ends, since the map never changed. Committed, the
+/// target is told that it is alone with it ([`fate`]).
+fn hears<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    (caller, from): (&str, &Incarnations),
+) -> Result<(), Error> {
+    let Some(life) = from.caller.as_ref().map(ToString::to_string) else {
+        return Ok(());
+    };
+    let Some(mut k) = load(env)? else {
+        return Ok(());
+    };
+    let Some(g) = k.current.map(|seq| grant_where(env, "seq = ?1", &[i(seq)])) else {
+        return Ok(());
+    };
+    let Some(g) = g? else {
+        return Ok(());
+    };
+    let Some(op) = g.op.filter(|_| g.caller == caller) else {
+        return Ok(());
+    };
+    let q = "SELECT life FROM wasmkeep_shard_grant_life WHERE op = ?1";
+    let rows = env.query(q, &[i(op)]).map_err(sql)?;
+    let Some(began) = rows.first().and_then(|r| text(r.first())) else {
+        env.exec(
+            "INSERT OR REPLACE INTO wasmkeep_shard_grant_life (op, life) VALUES (?1, ?2)",
+            &[i(op), Value::Text(life)],
+        )
+        .map_err(sql)?;
+        return Ok(());
+    };
+    if began == life {
+        return Ok(());
+    }
+    // Not committed as this keeper knows: but its own call to the directory can
+    // still be on its way, from an event that died with its node, and would make
+    // the change after the source serves again. So the grant ends only once the
+    // directory has shut that change out. One from before 0.19 cannot: nothing
+    // ends, and the source hears nothing, until a repair under the hold.
+    let made = g.state == "committed"
+        || fence(env, dir, &k.directory, &g).map_err(|e| Error::Call(e.to_string()))?;
+    if made {
+        env.exec(
+            "UPDATE wasmkeep_shard_grant_life SET gone = 1 WHERE op = ?1",
+            &[i(op)],
+        )
+        .map_err(sql)?;
+        return Ok(());
+    }
+    let now = env.now_ms();
+    k.current = None;
+    k.last_ended = k.last_ended.max(op);
+    transaction(env, false, |db| {
+        db.exec(
+            "UPDATE wasmkeep_shard_grants SET state = 'ended', ended = ?1 WHERE seq = ?2",
+            &[i(now), i(g.seq)],
+        )
+        .map_err(sql)?;
+        super::auto::on_end(db, op, false, "its source was put back", now)?;
+        save(db, &k)
+    })
+}
+fn gone(db: &mut dyn Db, op: u64) -> Result<bool, Error> {
+    let q = "SELECT gone FROM wasmkeep_shard_grant_life WHERE op = ?1";
+    let rows = db.query(q, &[i(op)]).map_err(sql)?;
+    Ok(int(rows.first().and_then(|r| r.first())) == Some(1))
+}
+/// What became of a change: 0 it has ended, 1 granted, 2 committed,
+/// 3 committed and its source put back since.
+fn fate<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let op = op_body(body)?;
+    let Some(k) = load(env)? else {
+        return Ok(reply(409, "no: this keeper has no map"));
+    };
+    let current = match k.current {
+        Some(seq) => grant_where(env, "seq = ?1", &[i(seq)])?,
+        None => None,
+    };
+    let there = match asked(env, dir, &k) {
+        Ok((_, note)) => runs(&note, op),
+        Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+    };
+    let fate = match current {
+        _ if there => 2 + u64::from(gone(env, op)?),
+        Some(g) if g.op == Some(op) => match g.state.as_str() {
+            "committed" if gone(env, op)? => 3,
+            "committed" => 2,
+            _ => 1,
+        },
+        _ if op > 0 && op < k.next_op => 0,
+        _ => return Ok(reply(409, "stale: the keeper never issued that op")),
+    };
+    let mut w = Writer::default();
+    w.u64(fate);
+    flushed(env, (200, w.finish()))
+}
+/// `named`'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub version: u64,
+    pub entries: Vec<(u64, Option<u64>, String)>,
+    /// A change that the map holds and that has not ended.
+    pub pending: Pending,
+}
+impl Named {
+    /// The question: a range, its end `0` for the last point.
+    pub(crate) fn ask(lo: u64, hi: Option<u64>) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(lo).u64(hi.unwrap_or(0));
+        w.finish()
+    }
+    fn ask_of(body: &[u8]) -> Option<(u64, Option<u64>)> {
+        let mut r = Reader::new(body);
+        let (lo, hi) = (r.u64()?, r.u64()?);
+        let hi = (hi > 0).then_some(hi);
+        hi.is_none_or(|h| lo < h).then_some((lo, hi))
+    }
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.version).u64(self.entries.len() as u64);
+        for (lo, hi, target) in &self.entries {
+            w.u64(*lo).u64(hi.unwrap_or(0)).bytes(target.as_bytes());
+        }
+        match self.pending {
+            Pending::Ended => w.u64(1),
+            Pending::Open(op, lo, hi) => w.u64(2).u64(op).u64(lo).u64(hi.unwrap_or(0)),
+            Pending::Unknown => w.u64(3),
+        };
+        w.finish()
+    }
+    pub(crate) fn decode(body: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(body);
+        let (version, n) = (r.u64()?, r.u64()?);
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            let (lo, hi) = (r.u64()?, r.u64()?);
+            let target = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+            entries.push((lo, (hi > 0).then_some(hi), target));
+        }
+        // An answer that says nothing of it does not say that none runs.
+        let pending = match r.u64() {
+            Some(1) => Pending::Ended,
+            Some(2) => {
+                let (op, lo, hi) = (r.u64()?, r.u64()?, r.u64()?);
+                Pending::Open(op, lo, (hi > 0).then_some(hi))
+            }
+            _ => Pending::Unknown,
+        };
+        Some(Self {
+            version,
+            entries,
+            pending,
+        })
+    }
 }
 /// Whether `map` holds `change`: a split's new entry; a merge's entry gone
 /// and its range given to the change's `target` (#686: a map without the
@@ -785,7 +1324,12 @@ mod holds_tests {
 }
 /// Releases the grant once committed, failed, or cancelled before any
 /// commit. Any other `op` the keeper issued has ended already: `ok`.
-fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+fn end_grant<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
     let op = op_body(body)?;
     // After the op: an automatic change's outcome, for the stop's line.
     let outcome = {
@@ -804,8 +1348,12 @@ fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec
     };
     match current {
         Some(g) if g.op == Some(op) => {
-            if g.caller != caller {
+            let alone = g.target.as_deref() == Some(caller) && gone(env, op)?;
+            if g.caller != caller && !alone {
                 return Ok(reply(409, "stale: not the change's source"));
+            }
+            if let Err(e) = settle(dir, &k.directory, op) {
+                return Ok(reply(503, &format!("the directory did not answer: {e}")));
             }
             let committed = g.state == "committed";
             let now = env.now_ms();
@@ -822,7 +1370,13 @@ fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec
             })?;
             flushed(env, reply(200, "ended"))
         }
-        _ if op > 0 && op < k.next_op => flushed(env, reply(200, "ended")),
+        _ if op > 0 && op < k.next_op => {
+            // One that this keeper forgot: the map may know it.
+            if let Err(e) = settle(dir, &k.directory, op) {
+                return Ok(reply(503, &format!("the directory did not answer: {e}")));
+            }
+            flushed(env, reply(200, "ended"))
+        }
         _ => Ok(reply(409, "stale: the keeper never issued that op")),
     }
 }
@@ -844,6 +1398,16 @@ pub struct KeeperStatus {
     pub current: Option<Granted>,
     pub last_ended: u64,
     pub changes: Vec<Granted>,
+    /// The incarnation of the directory, which `raise` names again.
+    pub directory: Option<String>,
+    /// The keeper's own.
+    pub incarnation: Option<String>,
+    /// The lists of newer rows that an operator has accepted.
+    pub accepted: Vec<super::newer::Newer>,
+    /// Put back, or its directory was: a repair confirms it.
+    pub unconfirmed: bool,
+    /// What the map notes of its last change.
+    pub note: Note,
 }
 fn put_granted(w: &mut Writer, g: &Granted) {
     w.u64(g.op)
@@ -866,8 +1430,16 @@ fn get_granted(r: &mut Reader<'_>) -> Result<Granted, Error> {
         ended: r.u64().ok_or_else(invalid)?.checked_sub(1),
     })
 }
+/// The body of a `status` that asks a keeper for all that 0.19 says. One before it
+/// reads no body there.
+pub(crate) const STATUS_MORE: u64 = 19;
 impl KeeperStatus {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    /// Whether a keeper of 0.19 goes by a directory that knows no note.
+    pub(crate) fn old_directory(&self) -> bool {
+        self.incarnation.is_some() && self.note == Note::Older
+    }
+    /// As every SDK reads it (`wire-vectors.txt`).
+    pub(crate) fn encode_v1(&self) -> Vec<u8> {
         let mut w = Writer::default();
         match &self.current {
             None => {
@@ -885,6 +1457,21 @@ impl KeeperStatus {
         }
         w.finish()
     }
+    /// And what a keeper of 0.19 says besides (`wire-019-vectors.txt`).
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(u64::from(self.unconfirmed));
+        match &self.note {
+            Note::Ended => w.u64(1),
+            Note::Open(o) => o.put(w.u64(2)),
+            Note::Unknown { op, .. } => w.u64(3).u64(op.unwrap_or(0)),
+            Note::Older => w.u64(4),
+        };
+        w.bytes(self.directory.as_deref().unwrap_or_default().as_bytes());
+        w.bytes(self.incarnation.as_deref().unwrap_or_default().as_bytes());
+        super::newer::put(&mut w, &self.accepted);
+        [self.encode_v1(), w.finish()].concat()
+    }
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
         let current = match r.u64().ok_or_else(invalid)? {
@@ -897,16 +1484,77 @@ impl KeeperStatus {
         for _ in 0..n.min(LISTED) {
             changes.push(get_granted(&mut r)?);
         }
-        end(&r);
         Ok(Self {
             current,
             last_ended,
             changes,
+            unconfirmed: r.u64() == Some(1),
+            note: match r.u64() {
+                Some(1) => Note::Ended,
+                Some(2) => Note::Open(Open::get(&mut r).ok_or_else(invalid)?),
+                Some(3) => Note::Unknown {
+                    op: Some(r.u64().ok_or_else(invalid)?).filter(|op| *op > 0),
+                    name: String::new(),
+                },
+                // A keeper from before it says nothing of a note.
+                _ => Note::Older,
+            },
+            directory: r
+                .bytes()
+                .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                .filter(|d| !d.is_empty()),
+            incarnation: r
+                .bytes()
+                .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                .filter(|d| !d.is_empty()),
+            accepted: super::newer::get(&mut r).unwrap_or_default(),
         })
     }
 }
-fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
-    Ok((200, status_of(env)?.encode()))
+impl Open {
+    pub(crate) fn put<'w>(&self, w: &'w mut Writer) -> &'w mut Writer {
+        w.u64(self.op).u64(self.lo).u64(self.hi.unwrap_or(0));
+        w.bytes(self.source.as_bytes())
+            .bytes(self.target.as_bytes())
+    }
+    pub(crate) fn get(r: &mut Reader<'_>) -> Option<Self> {
+        let (op, lo, hi) = (r.u64()?, r.u64()?, r.u64()?);
+        let name = |r: &mut Reader<'_>| String::from_utf8(r.bytes()?.to_vec()).ok();
+        Some(Self {
+            op,
+            lo,
+            hi: (hi > 0).then_some(hi),
+            source: name(r)?,
+            target: name(r)?,
+        })
+    }
+}
+/// [`status_of`], with what the map notes and whether this keeper is confirmed:
+/// for `check`, and for the policy's own.
+pub(crate) fn status_with<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<KeeperStatus, Error> {
+    let mut s = status_of(env)?;
+    if let Some(k) = load(env)?
+        && let Ok((map, life)) = known(dir, &k.directory)
+    {
+        let says = life.as_ref().map(|l| l.as_deref());
+        s.unconfirmed = !super::life::confirmed(env, map.version, says)?;
+        s.directory = life.flatten();
+        s.incarnation = env.incarnation();
+        s.accepted = accepted(env)?;
+        s.note = match dir.named(&k.directory) {
+            // One that a keeper of before ended: it could not take the note
+            // out. The next question to this keeper does.
+            Ok((_, Note::Open(o), _)) if !s.unconfirmed && o.op <= k.last_ended => Note::Ended,
+            Ok((_, note, _)) => note,
+            Err(directory::Error::NotFound) => Note::Older,
+            // Asked again by the next `check`.
+            Err(_) => Note::Unknown {
+                op: None,
+                name: String::new(),
+            },
+        };
+    }
+    Ok(s)
 }
 /// The keeper's status, as `status` answers it.
 pub(crate) fn status_of(env: &mut dyn Db) -> Result<KeeperStatus, Error> {
@@ -940,5 +1588,10 @@ pub(crate) fn status_of(env: &mut dyn Db) -> Result<KeeperStatus, Error> {
         current,
         last_ended: k.map_or(0, |k| k.last_ended),
         changes,
+        unconfirmed: false,
+        directory: None,
+        incarnation: None,
+        accepted: Vec::new(),
+        note: Note::Older,
     })
 }

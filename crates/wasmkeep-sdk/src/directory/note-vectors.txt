@@ -1,5 +1,5 @@
-# ADR 0058, section 2: the three questions of `wasmkeep-directory/v1/` that a
-# map's owner alone may ask, `named`, `note` and `settle`.
+# ADR 0058, section 2: the four questions of `wasmkeep-directory/v1/` that a
+# map's owner alone may ask, `named`, `note`, `settle` and `fence`.
 # message|body hex|what it says ("invalid": refused)
 #
 # Integers are 8 bytes, big-endian; a text is its length in 4 bytes, then its
@@ -13,6 +13,11 @@
 # note: the body of `note`: an op id, and its OPEN if it runs. `settle` has the
 # op id alone. Both are answered with `200` and no body, also for another change
 # than the last, where they change nothing.
+#
+# fence: the body of `fence`: the op id of a change that its owner ends without
+# knowing whether it was made, and the version of the map that it was asked at. The
+# answer is 1 if it was made before, else 0, then the version now: one more than the
+# version asked, if that was the map's, so that the change never lands.
 #
 # `403`: not the owner. `404`: no map, or an SDK before 0.19.
 named|00000000000000010000000000000001000000000000000000000000000000000000000000000000000000076b762f6d2e7330000000000000000100000000000000000000000100000012336639613163306535623764326134342e32|1: 0 end kv/m.s0; ended; 3f9a1c0e5b7d2a44.2
@@ -29,3 +34,6 @@ note|000000013800000000000000008000000000000000000000076b762f6d2e7330000000076b7
 note|00000000|invalid
 note|000000013780000000000000000000000000000000000000046d2e7330000000076b762f6d2e7331|invalid
 note|000000013780000000000000000000000000000000000000076b762f6d2e7330000000076b762f6d2e733100|invalid
+fence|00000001370000000000000003|7 at 3
+fence|000000000000000000000003|invalid
+fence|0000000137000000000000000300|invalid

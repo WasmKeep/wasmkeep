@@ -134,6 +134,12 @@ impl From<crate::SqlError> for Error {
 fn invalid() -> Error {
     Error::Invalid("invalid directory request or reply".into())
 }
+/// The map's next version.
+#[cfg(any(feature = "actor", test))]
+fn after(version: u64) -> Result<u64, Error> {
+    let next = version.checked_add(1);
+    next.filter(|v| *v <= i64::MAX as u64).ok_or_else(invalid)
+}
 fn target_meta(target: &str, meta: &[u8]) -> Result<(), Error> {
     let Some((class, name)) = target.split_once('/') else {
         return Err(invalid());
@@ -234,6 +240,24 @@ impl State {
         next.open = next.open.filter(|o| o.op != op);
         Ok(next)
     }
+    /// Shuts out the change `op`, which was asked at version `expect`: `true` if it
+    /// was made before. Otherwise the map has another version from here on, with the
+    /// same entries, so that change meets a conflict however late it comes. One
+    /// answer to both: asked first, it could be made before it is shut out.
+    pub(crate) fn fenced(
+        &self,
+        caller: &str,
+        op: &str,
+        expect: u64,
+    ) -> Result<(Self, bool), Error> {
+        self.of(caller)?;
+        let mut next = self.clone();
+        let made = self.last_op.as_deref() == Some(op);
+        if !made && self.map.version == expect {
+            next.map.version = after(expect)?;
+        }
+        Ok((next, made))
+    }
     pub(crate) fn change(&self, caller: &str, change: &Change) -> Result<Self, Error> {
         if caller != self.owner {
             return Err(Error::Forbidden);
@@ -248,12 +272,7 @@ impl State {
         if expect != self.map.version {
             return Err(Error::Conflict(self.map.version));
         }
-        let version = self
-            .map
-            .version
-            .checked_add(1)
-            .filter(|v| *v <= i64::MAX as u64)
-            .ok_or_else(invalid)?;
+        let version = after(self.map.version)?;
         let mut next = self.clone();
         let entries = &mut next.map.entries;
         // The range given, and from which target to which.
@@ -421,6 +440,22 @@ fn encode_note(op: &str, open: Option<&Open>) -> Vec<u8> {
         encode_open(&mut w, open);
     }
     w.finish()
+}
+fn encode_fence(op: &str, expect: u64) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(op.as_bytes()).u64(expect);
+    w.finish()
+}
+#[cfg(any(feature = "actor", test))]
+fn decode_fence(body: &[u8]) -> Result<(String, u64), Error> {
+    let mut r = Reader::new(body);
+    let op = r.bytes().and_then(|b| std::str::from_utf8(b).ok());
+    let op = op
+        .filter(|op| !op.is_empty())
+        .ok_or_else(invalid)?
+        .to_owned();
+    let expect = r.u64().filter(|_| r.is_empty()).ok_or_else(invalid)?;
+    Ok((op, expect))
 }
 #[cfg(any(feature = "actor", test))]
 fn decode_note(body: &[u8]) -> Result<(String, Option<Open>), Error> {
@@ -619,6 +654,21 @@ impl Client {
     pub fn settle(&self, op: &str) -> Result<(), Error> {
         self.call("settle", encode_note(op, None))?;
         Ok(())
+    }
+    /// Shuts out a change that its owner ends without knowing whether it was made:
+    /// `op`, asked at the map's version `expect`. Answers whether it was made
+    /// before, and the map's version now. If not, it never is, however late it
+    /// comes: the version has moved on, and nothing else has.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`]: no map, or an SDK before 0.19 in the directory.
+    pub fn fence(&self, op: &str, expect: u64) -> Result<(bool, u64), Error> {
+        let answer = self.call("fence", encode_fence(op, expect))?;
+        let mut r = Reader::new(&answer);
+        match (r.u64(), r.u64(), r.is_empty()) {
+            (Some(made @ (0 | 1)), Some(version), true) => Ok((made == 1, version)),
+            _ => Err(invalid()),
+        }
     }
     /// The owner hands the map to `owner`; repeated, it changes nothing.
     pub fn transfer(&self, owner: &str) -> Result<(), Error> {
@@ -1004,6 +1054,17 @@ pub mod handler {
                     };
                     save_note(Some(&before), &after)?;
                     Ok(vec![])
+                })
+            }
+            "fence" => {
+                let (op, expect) = decode_fence(body)?;
+                transaction(|| {
+                    let before = load()?;
+                    let (after, made) = before.fenced(caller, &op, expect)?;
+                    save(Some(&before), &after)?;
+                    let mut w = Writer::default();
+                    w.u64(u64::from(made)).u64(after.map.version);
+                    Ok(w.finish())
                 })
             }
             "delete" => {

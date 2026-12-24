@@ -121,6 +121,8 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 		switch l.Kind {
 		case NoNumber, NoMap, NoKeeper, Silent, Beyond:
 			return nil, errorOf(Refused, "check is not complete ("+l.String()+"): repair needs every shard, the keeper and the map")
+		case Unconfirmed:
+			return nil, errorOf(Refused, "the keeper or its directory was put back (unconfirmed), and this SDK's repair does not confirm it: run the repair of the Rust or the TypeScript SDK")
 		}
 	}
 	for _, l := range report.Lines {

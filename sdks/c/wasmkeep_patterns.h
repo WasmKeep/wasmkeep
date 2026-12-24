@@ -433,6 +433,9 @@ typedef struct wk_shard_keeper_status {
   wk_shard_granted *changes;
   size_t change_count;
   void *mem_;
+  /* A keeper of 0.19 was put back, or its directory was, and begins no change
+   * until a repair confirms it (ADR 0058). */
+  bool unconfirmed;
 } wk_shard_keeper_status;
 void wk_shard_keeper_status_free(wk_shard_keeper_status *s);
 
@@ -532,6 +535,8 @@ typedef enum wk_shard_line_kind {
   WK_SHARD_LINE_NOT_HELD,      /* the hold does not name `shard` (not unclean) */
   WK_SHARD_LINE_LOST,          /* `span`, which `shard`'s change `op` moved past its commit, is served by none */
   WK_SHARD_LINE_STALE,         /* `span`, past `shard`'s change `op`'s seal, served by its target from before it */
+  WK_SHARD_LINE_UNCONFIRMED,   /* the keeper of 0.19 or its directory was put back: the repair of the Rust or the
+                                  TypeScript SDK confirms it, this one does not */
 } wk_shard_line_kind;
 
 /* One line of a check's report; the fields its kind names are set. */

@@ -246,7 +246,29 @@ fn a_change_made_without_the_note_is_not_known_until_its_owner_says() {
     }
 }
 
-/// The bytes of the three questions, both ways (`note-vectors.txt`).
+/// A change shut out before it came is never made, and one that was made before is
+/// told. Nothing but the version moves, and only once.
+#[test]
+fn a_change_shut_out_is_never_made_however_late() {
+    let late = split(0, 100, 1, "7");
+    let a = initial();
+    let (b, made) = a.fenced(ME, "7", 1).unwrap();
+    assert!(!made);
+    assert_eq!((b.map.version, &b.map.entries), (2, &a.map.entries));
+    assert_eq!(b.note(ME), Ok(Note::Ended));
+    assert_eq!(b.change(ME, &late), Err(Error::Conflict(2)));
+    assert_eq!(b.fenced(ME, "7", 1), Ok((b.clone(), false)), "again");
+    // The next one goes on from there.
+    let c = b.change(ME, &split(0, 100, 2, "8")).unwrap();
+    assert_eq!(c.fenced(ME, "7", 1), Ok((c.clone(), false)), "overtaken");
+    // Made before: told, and nothing moves.
+    let made = a.change(ME, &late).unwrap();
+    assert_eq!(made.fenced(ME, "7", 1), Ok((made.clone(), true)));
+    let other = a.fenced("app/other", "7", 1).map(drop);
+    assert_eq!(other, Err(Error::Forbidden));
+}
+
+/// The bytes of the four questions, both ways (`note-vectors.txt`).
 #[test]
 fn shared_note_vectors() {
     let hex = |s: &str| crate::wire::unhex(s).unwrap();
@@ -282,6 +304,10 @@ fn shared_note_vectors() {
                 assert_eq!(encode_note(&op, open.as_ref()), body, "{line}");
                 open.map_or(format!("{op} ended"), |o| said(&o))
             }),
+            "fence" => decode_fence(&body).ok().map(|(op, expect)| {
+                assert_eq!(encode_fence(&op, expect), body, "{line}");
+                format!("{op} at {expect}")
+            }),
             other => panic!("{other}"),
         };
         assert_eq!(read.as_deref().unwrap_or("invalid"), f[2], "{line}");
@@ -293,6 +319,7 @@ fn shared_note_vectors() {
             let cut = &body[..end];
             match f[0] {
                 "named" => assert!(decode_named(cut).is_none(), "{line} at {end}"),
+                "fence" => assert!(decode_fence(cut).is_err(), "{line} at {end}"),
                 _ => {
                     if let Ok((op, open)) = decode_note(cut) {
                         assert_eq!(encode_note(&op, open.as_ref()), cut, "{line} at {end}");

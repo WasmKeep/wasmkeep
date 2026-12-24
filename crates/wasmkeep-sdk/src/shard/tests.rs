@@ -1,6 +1,6 @@
 use super::*;
 use crate::directory::Entry;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 fn lines(s: &str) -> impl Iterator<Item = &str> {
     s.lines().filter(|s| !s.is_empty() && !s.starts_with('#'))
@@ -638,9 +638,21 @@ fn a_page_and_its_answer_carry_the_round_after_the_fields_of_016() {
         rows: Vec::new(),
         absent: vec![b"k".to_vec()],
         round: Some(2),
+        prev: None,
     };
     let body = page.encode();
     assert_eq!(Page::decode(&body).unwrap(), page);
+    // From 0.19 the id of the page before it, after the round.
+    for prev in [vec![], vec![9; 16]] {
+        let named = Page {
+            prev: Some(prev.clone()),
+            ..page.clone()
+        };
+        let mut w = Writer::default();
+        w.bytes(&prev);
+        assert_eq!(named.encode(), [&body[..], &w.finish()].concat());
+        assert_eq!(Page::decode(&named.encode()).unwrap(), named);
+    }
     let old = Page {
         round: None,
         ..page.clone()
@@ -694,6 +706,7 @@ fn step_vectors() {
         }
         let f: Vec<_> = p[0].split(',').collect();
         let row = ChangeRow {
+            copy: CopyMark::default(),
             side: Side::Source,
             op: Some(1),
             request: vec![0; 16],
@@ -738,6 +751,7 @@ fn step_vectors() {
 #[test]
 fn retries_double_to_their_bound() {
     let mut row = ChangeRow {
+        copy: CopyMark::default(),
         side: Side::Source,
         op: Some(1),
         request: vec![],
@@ -844,8 +858,11 @@ fn decoded(message: &str, body: &[u8]) -> Result<String, Error> {
         // 200 (`Admin::setup`): one number.
         "version" => Reader::new(body).u64().ok_or_else(invalid)?.to_string(),
         "keeper-setup" => {
-            let (n, class) = keeper::decode_setup(body)?;
-            format!("{n},{class}")
+            let (n, class, lived) = keeper::decode_setup(body)?;
+            match lived {
+                None => format!("{n},{class}"),
+                Some(lived) => format!("{n},{class},{}", if lived { "lived" } else { "new" }),
+            }
         }
         "ask" => {
             let a = Ask::decode(&mut Reader::new(body))?;
@@ -876,6 +893,27 @@ fn decoded(message: &str, body: &[u8]) -> Result<String, Error> {
                 k.current.as_ref().map_or("-".into(), granted),
                 k.last_ended,
                 k.changes.iter().map(granted).collect::<Vec<_>>().join(";")
+            )
+        }
+        "keeper-status-0.19" => {
+            let k = KeeperStatus::decode(body)?;
+            let note = match &k.note {
+                node::Note::Ended => "ended".to_owned(),
+                node::Note::Open(o) => {
+                    let of = range(o.lo, o.hi);
+                    format!("open {} {of} {} {}", o.op, o.source, o.target)
+                }
+                node::Note::Unknown { op, .. } => {
+                    format!("unknown {}", op.map_or("-".into(), |o| o.to_string()))
+                }
+                node::Note::Older => "older".to_owned(),
+            };
+            let of = |s: &Option<String>| s.clone().unwrap_or_else(|| "-".into());
+            format!(
+                "unconfirmed={};note={note};directory={};keeper={}",
+                u8::from(k.unconfirmed),
+                of(&k.directory),
+                of(&k.incarnation)
             )
         }
         "shard-status" => {
@@ -999,6 +1037,25 @@ fn first_bytes(message: &str) -> Vec<u8> {
         "cancel" => {
             w.u64(3).bytes(b"");
         }
+        "keeper-status-0.19" => {
+            return KeeperStatus {
+                unconfirmed: true,
+                directory: Some("3f9a1c0e5b7d2a44.1".into()),
+                incarnation: Some("0123456789abcdef.0".into()),
+                accepted: Vec::new(),
+                note: node::Note::Open(node::Open {
+                    op: 2,
+                    lo: 1 << 63,
+                    hi: None,
+                    source: "kv/users.0".into(),
+                    target: "kv/users.1".into(),
+                }),
+                current: None,
+                last_ended: 1,
+                changes: Vec::new(),
+            }
+            .encode();
+        }
         "keeper-status" => {
             let g = |op, state: &str, begun, ended| Granted {
                 op,
@@ -1009,11 +1066,16 @@ fn first_bytes(message: &str) -> Vec<u8> {
                 ended,
             };
             return KeeperStatus {
+                unconfirmed: false,
+                directory: None,
+                incarnation: None,
+                accepted: Vec::new(),
+                note: node::Note::Ended,
                 current: Some(g(2, "granted", 100, None)),
                 last_ended: 1,
                 changes: vec![g(1, "ended", 10, Some(20))],
             }
-            .encode();
+            .encode_v1();
         }
         "shard-status" => {
             return ShardStatus {
@@ -1050,12 +1112,15 @@ fn first_bytes(message: &str) -> Vec<u8> {
         }
         "inspect" => {
             return ShardView {
+                marks: false,
+                incarnation: None,
                 held: true,
                 version: 2,
                 seen: 4,
                 ended: 3,
                 ranges: vec![
                     RangeView {
+                        latest: None,
                         lo: 0,
                         hi: Some(1 << 63),
                         state: State::Serving,
@@ -1065,6 +1130,7 @@ fn first_bytes(message: &str) -> Vec<u8> {
                         bytes: Some(120),
                     },
                     RangeView {
+                        latest: None,
                         lo: 1 << 63,
                         hi: None,
                         state: State::Closed,
@@ -1095,7 +1161,8 @@ fn first_bytes(message: &str) -> Vec<u8> {
 #[test]
 fn wire_vectors() {
     let mut first = std::collections::BTreeSet::new();
-    for line in vector_lines(include_str!("wire-vectors.txt")) {
+    let of_019 = vector_lines(include_str!("wire-019-vectors.txt"));
+    for line in vector_lines(include_str!("wire-vectors.txt")).chain(of_019) {
         let p: Vec<_> = line.split('|').collect();
         let body = wire::unhex(p[1]).unwrap();
         match decoded(p[0], &body) {
@@ -1127,6 +1194,7 @@ fn client_vectors() {
         match p[0] {
             "admin" => {
                 let kind = match answer_error(p[1].parse().unwrap(), p[2].as_bytes()) {
+                    Error::Newer(..) => "newer",
                     Error::Closed => "closed",
                     Error::NotBuilt(_) => "not-built",
                     Error::Busy(_) => "busy",
@@ -1382,6 +1450,7 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
                 let (span, state) = r.split_once(':').unwrap();
                 let (lo, hi) = span_of(span);
                 RangeView {
+                    latest: None,
                     lo,
                     hi,
                     state: State::parse(state).unwrap_or(State::Serving),
@@ -1420,6 +1489,8 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
         }
     });
     Some(ShardView {
+        marks: false,
+        incarnation: None,
         held,
         version: 1,
         seen: 0,
@@ -1461,6 +1532,11 @@ fn report_vectors() {
         let keeper = (p[3] != "!").then(|| {
             let (grant, ended) = p[3].split_once('/').unwrap();
             KeeperStatus {
+                unconfirmed: false,
+                directory: None,
+                incarnation: None,
+                accepted: Vec::new(),
+                note: node::Note::Ended,
                 current: grant.split_once(':').map(|(op, n)| Granted {
                     op: op.parse().unwrap(),
                     source: names.shard(n.parse().unwrap()),
@@ -1611,6 +1687,11 @@ fn repair_report(names: &Names, p: &[&str]) -> Report {
     let keeper = (p[3] != "!").then(|| {
         let (grant, ended) = p[3].split_once('/').unwrap();
         KeeperStatus {
+            unconfirmed: false,
+            directory: None,
+            incarnation: None,
+            accepted: Vec::new(),
+            note: node::Note::Ended,
             // "op:source", or "op:source:target".
             current: grant.split_once(':').map(|(op, rest)| {
                 let (n, t) = rest.split_once(':').unwrap_or((rest, ""));
@@ -1641,11 +1722,19 @@ fn repair_report(names: &Names, p: &[&str]) -> Report {
 fn repair_vectors() {
     let names = Names::new("kv", "m");
     let mut seen = 0;
-    for line in lines(include_str!("repair-vectors.txt")) {
+    // The first as the shards of any SDK before 0.19 say it, too.
+    let all = [
+        (false, include_str!("repair-vectors.txt")),
+        (true, include_str!("repair-019-vectors.txt")),
+    ];
+    let all = all
+        .into_iter()
+        .flat_map(|(marks, s)| lines(s).map(move |l| (marks, l)));
+    for (marks, line) in all {
         let p: Vec<_> = line.split('|').collect();
         assert_eq!(p.len(), 5, "{line}");
-        let report = repair_report(&names, &p);
-        let got = match repair_plan(&names, &report) {
+        let mut report = repair_report(&names, &p);
+        let planned = |report: &Report| match repair_plan(&names, report) {
             Ok(steps) => steps
                 .iter()
                 .map(ToString::to_string)
@@ -1654,10 +1743,27 @@ fn repair_vectors() {
             Err(Error::Refused(_)) => "refused".into(),
             Err(e) => panic!("{line}: {e}"),
         };
-        assert_eq!(got, p[4], "{line}");
+        if marks {
+            // An SDK before 0.19 forgets no change past its seal.
+            let refuses = |s: &RepairStep| {
+                let RepairStep::Adopt { shard, how, .. } = s else {
+                    return false;
+                };
+                let of = report.shards[*shard as usize].as_ref().unwrap();
+                let step = &*of.change.as_ref().unwrap().step;
+                *how == repair::Adopt::ForgetAside
+                    && matches!(step, "committed" | "cleaning" | "finishing" | "cancelling")
+            };
+            let steps = repair_plan(&names, &report).unwrap_or_default();
+            assert!(!steps.iter().any(refuses), "{line}: {steps:?}");
+            for v in report.shards.iter_mut().flatten() {
+                v.marks = true;
+            }
+        }
+        assert_eq!(planned(&report), p[4], "{line}");
         seen += 1;
     }
-    assert!(seen >= 15, "{seen}");
+    assert_eq!(seen, 60);
 }
 
 /// A repair's loop over reports given in turn, its steps recorded, its plan
@@ -1671,7 +1777,7 @@ impl repair::RepairIo for FakeRepair {
     fn report(&mut self) -> Result<Report, Error> {
         Ok(self.reports.pop_front().expect("a report too many"))
     }
-    fn apply(&mut self, step: &RepairStep) -> Result<(), Error> {
+    fn apply(&mut self, step: &RepairStep, _: Option<&str>) -> Result<(), Error> {
         self.applied.push(step.to_string());
         Ok(())
     }
@@ -1707,7 +1813,7 @@ fn repair_loop_on_a_clean_report() {
     }
     // An acting plan is applied, then the next report, raise only, returned.
     let mut io = fake(&[CLEAN_ACTING, CLEAN_RAISE], None);
-    let last = repair::run(&names, &mut io).unwrap();
+    let last = repair::run(&names, &mut io, &[]).unwrap();
     assert_eq!(
         io.applied,
         [
@@ -1720,11 +1826,11 @@ fn repair_loop_on_a_clean_report() {
     assert!(io.reports.is_empty());
     // Raise only: returned, nothing applied.
     let mut io = fake(&[CLEAN_RAISE], None);
-    repair::run(&names, &mut io).unwrap();
+    repair::run(&names, &mut io, &[]).unwrap();
     assert!(io.applied.is_empty());
     // A refused plan: returned, nothing applied.
     let mut io = fake(&[CLEAN_REFUSED], None);
-    let last = repair::run(&names, &mut io).unwrap();
+    let last = repair::run(&names, &mut io, &[]).unwrap();
     assert_eq!(last.shards, report(CLEAN_REFUSED).shards);
     assert!(io.applied.is_empty());
     // Any other plan error is raised (#850), not taken for a clean map.
@@ -1734,7 +1840,7 @@ fn repair_loop_on_a_clean_report() {
     ] {
         let want = e.to_string();
         let mut io = fake(&[CLEAN_RAISE], Some(e));
-        match repair::run(&names, &mut io) {
+        match repair::run(&names, &mut io, &[]) {
             Err(got) => assert_eq!(got.to_string(), want),
             Ok(_) => panic!("{want} swallowed on a clean report"),
         }
@@ -1744,7 +1850,7 @@ fn repair_loop_on_a_clean_report() {
     let unclean = "-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1";
     let mut io = fake(&[unclean], None);
     assert!(matches!(
-        repair::run(&names, &mut io),
+        repair::run(&names, &mut io, &[]),
         Err(Error::Refused(_))
     ));
 }
@@ -1975,10 +2081,13 @@ fn a_change_of_another_owner_is_not_known_to_a_keeper() {
     };
     let unknown = |op: &str| directory::Note::Unknown { op: op.into() };
     for op in ["", "s-1", "+7", "07", "18446744073709551616"] {
-        assert_eq!(Note::of(open(op)), Note::Unknown { op: None }, "{op:?}");
-        assert_eq!(Note::of(unknown(op)), Note::Unknown { op: None }, "{op:?}");
+        for note in [open(op), unknown(op)] {
+            let name = op.to_owned();
+            assert_eq!(Note::of(note), Note::Unknown { op: None, name }, "{op:?}");
+        }
     }
-    assert_eq!(Note::of(unknown("7")), Note::Unknown { op: Some(7) });
+    let (op, name) = (Some(7), "7".to_owned());
+    assert_eq!(Note::of(unknown("7")), Note::Unknown { op, name });
     assert_eq!(
         Note::of(open("7")),
         Note::Open(Open {
@@ -1990,4 +2099,406 @@ fn a_change_of_another_owner_is_not_known_to_a_keeper() {
         })
     );
     assert_eq!(Note::of(directory::Note::Ended), Note::Ended);
+}
+
+fn mark_of(p: &[&str]) -> CopyMark {
+    CopyMark {
+        emptying: p[0] == "1",
+        heard: (p[1] != "-").then(|| Incarnation::parse(p[1]).unwrap()),
+        token: bytes_of(p[2]),
+    }
+}
+fn bytes_of(hex: &str) -> Vec<u8> {
+    if hex == "-" {
+        Vec::new()
+    } else {
+        crate::wire::unhex(hex).unwrap()
+    }
+}
+
+#[test]
+fn incarnation_vectors() {
+    use super::incarnation::{Dropped, EMPTYING_COPY, HELD, Reset, STALE, asked_token, token_with};
+    let mut seen = BTreeMap::<&str, u32>::new();
+    for line in lines(include_str!("incarnation-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        *seen.entry(p[0]).or_default() += 1;
+        match p[0] {
+            "parse" => {
+                let got = Incarnation::parse(p[1]);
+                let want = got.as_ref().map(|i| format!("{} {}", i.scope, i.n));
+                assert_eq!(want.unwrap_or("bad".into()), p[2], "{line}");
+                assert!(got.is_none_or(|i| i.to_string() == p[1]), "{line}");
+                assert_eq!(
+                    Incarnations::of_caller(Some(p[1])).caller.is_some(),
+                    p[2] != "bad"
+                );
+            }
+            "mark" => {
+                let mark = mark_of(&p[1..4]);
+                assert_eq!(mark.encode(), bytes_of(p[4]), "{line}");
+                assert_eq!(CopyMark::decode(&bytes_of(p[4])).unwrap(), mark, "{line}");
+            }
+            "asked" => {
+                let token = asked_token(p[1].as_bytes());
+                let got = token.map_or("no".into(), |t| crate::wire::hex(&t));
+                assert_eq!(got, p[2], "{line}");
+            }
+            "unmark" => {
+                let got = CopyMark::decode(&bytes_of(p[1]));
+                if p[2] == "bad" {
+                    assert!(got.is_err(), "{line}");
+                } else {
+                    assert_eq!(got.unwrap(), mark_of(&p[2..5]), "{line}");
+                }
+            }
+            "hear" => {
+                let mut mark = mark_of(&p[1..4]);
+                let caller = Incarnations::of_caller(Some(p[4]).filter(|s| *s != "-")).caller;
+                let heard = mark.hear(caller.as_ref());
+                let heard = match heard {
+                    Heard::Stale => "stale",
+                    Heard::Same => "same",
+                    Heard::Raised => "raised",
+                };
+                assert_eq!((heard, mark), (p[5], mark_of(&p[6..9])), "{line}");
+            }
+            "reset" => {
+                let reset = Reset {
+                    op: p[1].parse().unwrap(),
+                    round: p[2].parse().unwrap(),
+                    token: (p[3] != "none").then(|| bytes_of(p[3])),
+                    held: p[4] == "1",
+                };
+                assert_eq!(reset.encode(), bytes_of(p[5]), "{line}");
+                assert_eq!(Reset::decode(&bytes_of(p[5])).unwrap(), reset, "{line}");
+            }
+            "drop" => {
+                let held = (p[2] != "none").then(|| p[2] == "1");
+                let op = p[1].parse().unwrap();
+                let asked = Dropped { op, held };
+                assert_eq!(asked.encode(), bytes_of(p[3]), "{line}");
+                assert_eq!(Dropped::decode(&bytes_of(p[3])).unwrap(), asked, "{line}");
+                assert_eq!(asked.done(false), bytes_of(p[4]), "{line}");
+                assert_eq!(asked.done(true), bytes_of(p[5]), "{line}");
+            }
+            "answer" => {
+                let (status, text) = match p[1] {
+                    "token" => (409, token_with(&bytes_of(&p[3][6..38]))),
+                    "stale" => (409, STALE.to_owned()),
+                    "emptying" => (409, EMPTYING_COPY.to_owned()),
+                    "held" => (503, HELD.to_owned()),
+                    other => panic!("{other}"),
+                };
+                assert_eq!((status.to_string().as_str(), text.as_str()), (p[2], p[3]));
+            }
+            "inspect" => {
+                let view = ShardView::decode(&bytes_of(p[1])).unwrap();
+                let latest = view.ranges.iter().map(|r| r.latest);
+                let latest: Vec<_> = latest
+                    .map(|v| v.map_or("-".to_owned(), |v| v.to_string()))
+                    .collect();
+                assert!(view.marks);
+                assert_eq!(latest.join(","), p[2], "{line}");
+                assert_eq!(view.encode(), bytes_of(p[1]), "{line}");
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!(seen.len(), 9, "{seen:?}");
+    // A copy once emptied belongs to the source last heard, by another token.
+    let one = "00112233445566aa.0";
+    let mut mark = mark_of(&["1", one, "0011"]);
+    mark.emptied([255; 16]);
+    assert_eq!(mark, mark_of(&["0", one, &"ff".repeat(16)]));
+}
+
+/// A report of `check`, from the highest number, the shards and the map, as
+/// `advice-vectors.txt` and `aside-vectors.txt` write them.
+fn report_of(names: &Names, highest: &str, shards: &str, map: &str) -> Report {
+    let opt = |s: &str| (s != "-").then(|| s.parse::<u64>().unwrap());
+    let view = |s: &str| {
+        let mut p = s.split(' ');
+        let (held, marks) = (p.next() == Some("held"), p.next() == Some("0.19"));
+        let ranges = p.next().unwrap().split(',').filter(|r| *r != "-");
+        let ranges = ranges.map(|r| {
+            let f: Vec<_> = r.split(':').collect();
+            let (lo, hi) = span_of(f[0]);
+            RangeView {
+                lo,
+                hi,
+                state: State::parse(f[1]).unwrap(),
+                held: false,
+                version: f[2].parse().unwrap(),
+                rows: opt(f[3]),
+                bytes: opt(f[3]),
+                latest: opt(f[4]),
+            }
+        });
+        let ranges = ranges.collect();
+        let change = p.next().map(|c| {
+            let f: Vec<_> = c.split(':').collect();
+            let (lo, hi) = span_of(f[2]);
+            ChangeView {
+                source: matches!(
+                    f[0],
+                    "copying"
+                        | "closed"
+                        | "sealed"
+                        | "committed"
+                        | "cancelling"
+                        | "cleaning"
+                        | "finishing"
+                ),
+                op: f[1].parse().ok(),
+                step: f[0].into(),
+                kind: String::new(),
+                lo,
+                hi,
+                peer: names.shard(f[3].parse().unwrap()),
+                round: 1,
+                sealed: 0,
+            }
+        });
+        let view = ShardView {
+            held,
+            version: 2,
+            seen: 3,
+            ended: 0,
+            ranges,
+            change,
+            marks,
+            incarnation: None,
+        };
+        // Through the wire, as `check` reads it: 0.17 says none of it.
+        ShardView::decode(&view.encode()).unwrap()
+    };
+    let shards: Vec<_> = shards
+        .split(';')
+        .map(|s| (s != "silent").then(|| view(s)))
+        .collect();
+    let (map, mut keeper) = (entries_of(names, map), KeeperStatus::default());
+    keeper.current = shards.iter().enumerate().find_map(|(n, v)| {
+        let c = v.as_ref()?.change.as_ref().filter(|c| c.source)?;
+        Some(Granted {
+            op: c.op?,
+            source: names.shard(n as u64),
+            target: c.peer.clone(),
+            state: "granted".into(),
+            begun: 0,
+            ended: None,
+        })
+    });
+    let highest = highest.parse().ok();
+    let lines = analyze(names, highest, &shards, Some(&keeper), Some(&map));
+    Report {
+        highest,
+        lines,
+        shards,
+        keeper: Some(keeper),
+        map: Some(map),
+    }
+}
+/// What [`Admin::clear_aside`] sends or refuses: it lets an operator delete
+/// rows, so each condition is pinned, and its words.
+#[test]
+fn aside_vectors() {
+    let names = Names::new("kv", "m");
+    let mut seen = [0, 0];
+    for line in lines(include_str!("aside-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        assert_eq!(p.len(), 5, "{line}");
+        let report = report_of(&names, p[0], p[1], p[2]);
+        let call: Vec<_> = p[3].split(' ').collect();
+        // As the operator read them: the rows of the range, on that very shard.
+        let (at, from) = (call[1].parse::<usize>().unwrap(), hex_point(call[2]));
+        let view = report.shards.get(at).and_then(Option::as_ref);
+        let there = view.and_then(|v| v.ranges.iter().find(|r| r.lo == from));
+        let how = match call[0] {
+            "reopen" => AsideHow::Reopen,
+            "drop" => AsideHow::Drop {
+                rows: there.and_then(|r| r.rows).unwrap_or_default(),
+                of: view.and_then(|v| v.incarnation.clone()).unwrap_or_default(),
+            },
+            other => panic!("{other}"),
+        };
+        let (shard, lo) = (call[1].parse().unwrap(), hex_point(call[2]));
+        let hi = |h: Option<u64>| h.map_or("max".to_owned(), |h| format!("{h:016x}"));
+        let got = match crate::shard::aside_decision(&names, &report, shard, lo, how) {
+            Ok((h, AsideHow::Reopen)) => format!("reopen to {}", hi(h)),
+            Ok((h, AsideHow::Drop { rows, .. })) => format!("drop {rows} to {}", hi(h)),
+            Err(Error::Refused(why)) => format!("refused: {why}"),
+            Err(e) => panic!("{line}: {e}"),
+        };
+        assert_eq!(got, p[4], "{line}");
+        seen[usize::from(got.starts_with("refused"))] += 1;
+    }
+    assert_eq!(seen, [11, 20]);
+}
+
+/// The text of [`Admin::advice`], from what `check` reads: the calls it
+/// names are the way out, so they are pinned.
+#[test]
+fn advice_vectors() {
+    let names = Names::new("kv", "m");
+    let mut seen = 0;
+    let mut texts = lines(include_str!("advice-vectors.txt")).peekable();
+    while let Some(line) = texts.next() {
+        let p: Vec<_> = line.split('|').collect();
+        assert_eq!(p.len(), 3, "{line}");
+        let report = report_of(&names, p[0], p[1], p[2]);
+        let mut want = Vec::new();
+        while let Some(t) = texts.next_if(|t| t.starts_with("-> ")) {
+            want.push(t[3..].to_owned());
+        }
+        assert_eq!(
+            crate::shard::advice::advice(&names, &report),
+            want,
+            "{line}"
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 20);
+}
+
+/// The map is older than its shards: the command puts the directory forward to 31 s
+/// after the last change that has ended, and not once the map names them again, nor
+/// while a change runs, nor if the last change took the range from that shard.
+#[test]
+fn an_older_map_is_put_forward() {
+    let names = Names::new("kv", "m");
+    let ended = |op, source, target, at| keeper::Granted {
+        op,
+        source: names.shard(source),
+        target: names.shard(target),
+        state: "ended".into(),
+        begun: at - 500,
+        ended: Some(at),
+    };
+    let shards = "held 0.19 0-8000000000000000:serving:2:5:40;\
+                  held 0.19 8000000000000000-max:serving:2:4:41";
+    let said = |map: &str, changes: Vec<keeper::Granted>, runs: Option<keeper::Granted>| {
+        let mut report = report_of(&names, "1", shards, map);
+        let mut k = report.keeper.take().unwrap_or_default();
+        (k.changes, k.current) = (changes, runs);
+        report.keeper = Some(k);
+        crate::shard::advice::before_a_repair(&names, &report)
+    };
+    // 2024-02-29T23:59:29.001Z.
+    let at = 1_709_251_169_001;
+    let split = || vec![ended(1, 0, 1, at)];
+    let text = said("0-max:0", split(), None).unwrap();
+    let command = "wasmkeep actor restore directory/shard:m --app TENANT/APP --bucket BUCKET \
+                   --at 2024-03-01T00:00:00.001Z. ";
+    assert!(text.contains(command), "{text}");
+    assert!(
+        text.contains("8000000000000000-max of kv/m.1 serve now"),
+        "{text}"
+    );
+    let whole = "0-8000000000000000:0,8000000000000000-max:1";
+    assert_eq!(said(whole, split(), None), None);
+    assert_eq!(said("0-max:0", split(), Some(ended(2, 1, 0, at))), None);
+    let back = vec![ended(1, 0, 1, at), ended(2, 1, 0, at + 9)];
+    assert_eq!(said("0-max:0", back, None), None);
+    assert_eq!(said("0-max:0", Vec::new(), None), None);
+}
+
+/// The keeper's answer to who the map names for a range, byte for byte.
+#[test]
+fn the_shards_the_map_names_on_the_wire() {
+    let bytes = |more: &[u64]| {
+        let mut w = Writer::default();
+        w.u64(7).u64(2);
+        w.u64(4).u64(8).bytes(b"kv/m.1");
+        w.u64(8).u64(0).bytes(b"kv/m.2");
+        for n in more {
+            w.u64(*n);
+        }
+        w.finish()
+    };
+    let read = |more: &[u64]| {
+        let named = keeper::Named::decode(&bytes(more)).unwrap();
+        let entries = vec![(4, Some(8), "kv/m.1".into()), (8, None, "kv/m.2".into())];
+        assert_eq!((named.version, named.entries), (7, entries));
+        named.pending
+    };
+    // After the shards, the change that the map holds. Not told is not ended.
+    use keeper::Pending::{Ended, Open, Unknown};
+    assert_eq!(read(&[1]), Ended);
+    assert_eq!(read(&[2, 9, 4, 8]), Open(9, 4, Some(8)));
+    assert_eq!(read(&[2, 9, 8, 0]), Open(9, 8, None));
+    for more in [&[][..], &[3], &[4]] {
+        assert_eq!(read(more), Unknown, "{more:?}");
+    }
+    assert_eq!(keeper::Named::decode(&bytes(&[2, 9])), None);
+    let short = bytes(&[]);
+    assert_eq!(keeper::Named::decode(&short[..short.len() - 1]), None);
+    let named = keeper::Named {
+        version: 7,
+        entries: vec![(4, Some(8), "kv/m.1".into()), (8, None, "kv/m.2".into())],
+        pending: Open(9, 4, Some(8)),
+    };
+    assert_eq!(named.encode(), bytes(&[2, 9, 4, 8]));
+}
+/// What is said when the map is older than its shards (`older-map-vectors.txt`,
+/// shared with TypeScript): a wrong word here takes healthy ranges out of service.
+#[test]
+fn older_map_vectors() {
+    let names = Names::new("kv", "m");
+    let mut seen = [0, 0];
+    let mut texts = lines(include_str!("older-map-vectors.txt")).peekable();
+    while let Some(line) = texts.next() {
+        let p: Vec<_> = line.split('|').collect();
+        assert_eq!(p.len(), 4, "{line}");
+        let of = |s: &str| {
+            s.split_once(" @")
+                .map(|(_, n)| format!("00000000000000aa.{n}"))
+        };
+        let shards: Vec<_> = p[1]
+            .split(';')
+            .map(|s| s.split(" @").next().unwrap())
+            .collect();
+        let mut report = report_of(&names, p[0], &shards.join(";"), p[2]);
+        for (view, s) in report.shards.iter_mut().zip(p[1].split(';')) {
+            view.as_mut().unwrap().incarnation = of(s);
+        }
+        let (word, changes) = p[3].split_once(' ').unwrap_or((p[3], ""));
+        let keeper = report.keeper.as_mut().unwrap();
+        keeper.unconfirmed = word == "unconfirmed";
+        if word == "old-directory" {
+            (keeper.incarnation, keeper.note) =
+                (Some("00000000000000bb.0".into()), node::Note::Older);
+        }
+        for c in changes.split(',').filter(|c| !c.is_empty()) {
+            let f: Vec<_> = c.split([':', '>']).collect();
+            let shard = |n: &str| names.shard(n.parse().unwrap());
+            let ended = f[3].parse().ok();
+            let change = keeper::Granted {
+                op: f[0].parse().unwrap(),
+                source: shard(f[1]),
+                target: shard(f[2]),
+                state: if ended.is_some() { "ended" } else { "granted" }.into(),
+                begun: 0,
+                ended,
+            };
+            if ended.is_none() {
+                keeper.current = Some(change.clone());
+            }
+            keeper.changes.push(change);
+        }
+        let highest = report.highest;
+        let (keeper, map) = (report.keeper.as_ref(), report.map.as_ref());
+        report.lines = analyze(&names, highest, &report.shards, keeper, map);
+        let mut want = Vec::new();
+        while let Some(t) = texts.next_if(|t| t.starts_with("-> ") || t.starts_with("=> ")) {
+            want.push(t.to_owned());
+        }
+        let said = crate::shard::advice::advice(&names, &report);
+        let before = crate::shard::advice::before_a_repair(&names, &report);
+        seen[usize::from(before.is_some())] += 1;
+        let mut got: Vec<_> = said.iter().map(|t| format!("-> {t}")).collect();
+        got.extend(before.map(|t| format!("=> {t}")));
+        assert_eq!(got, want, "{line}");
+    }
+    assert_eq!(seen, [8, 4]);
 }

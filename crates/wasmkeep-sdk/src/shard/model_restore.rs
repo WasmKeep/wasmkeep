@@ -5,7 +5,79 @@ use super::*;
 impl World {
     /// Puts an actor back at an earlier copy of its bucket, as a restore
     /// does: its database and its bucket become that copy.
+    /// What the first event after a restore does before anything else.
+    pub(super) fn wakes(&self, name: &str) {
+        // The code of before looks at nothing.
+        if self.lives.get() && !released(name) {
+            // It can ask the keeper, and that call can fail: it answers nobody
+            // until one is answered, so that is when it counts.
+            // Put back in the middle of an event of the keeper: here that one ends
+            // only after this, so the shard sleeps on. Its next event asks again.
+            let busy = Cell::new(false);
+            let there = |_| {
+                let r = super::super::life::present(&mut self.ctx(name, true));
+                let died = self.actors[name].borrow().dead;
+                assert!(
+                    died || matches!(r, Ok(()) | Err(Error::Call(_))),
+                    "{name}: {r:?}"
+                );
+                self.finish(name);
+                busy.set(matches!(&r, Err(Error::Call(e)) if e == "reentrant"));
+                r.is_ok() && !died || busy.get()
+            };
+            assert!((0..200).any(there), "{name} never woke");
+        }
+    }
+    /// A restore waits until no call that its actor sent can still start:
+    /// each has arrived by then, or never does.
+    fn waits_out(&self, name: &str) {
+        let mut late = std::mem::take(&mut *self.late.borrow_mut());
+        let own: Vec<_> = late.extract_if(.., |c| c.0 == name).collect();
+        self.late.borrow_mut().extend(late);
+        for (from, to, op, body, by) in own {
+            let arrives = self.f.borrow_mut().rng.chance(0.5);
+            if arrives {
+                let _ = self.deliver_as(&by, &from, &to, &op, &body);
+            }
+        }
+        if name == KEEPER {
+            let late = std::mem::take(&mut *self.dir_late.borrow_mut());
+            for c in late {
+                let arrives = self.f.borrow_mut().rng.chance(0.5);
+                if arrives {
+                    self.late_dir(&c);
+                }
+            }
+        }
+    }
     pub(super) fn put_back(&self, name: &str, copy: &Snapshot) {
+        if self.lives.get() {
+            self.waits_out(name);
+        }
+        if self.audit.borrow().is_some() && name != KEEPER {
+            let held = self.held_by(name);
+            self.before_restore.borrow_mut().insert(name.into(), held);
+        }
+        {
+            let mut a = self.actors[name].borrow_mut();
+            a.conn = restore(copy);
+            a.bucket = copy.clone();
+            a.restarts += 1;
+            a.restores += 1;
+            a.alarm = Some(self.now.get());
+            a.owes = WHOLE.with_borrow(|w| {
+                let of = w.as_ref().and_then(|w| w.get(&mark_of_copy(name, copy)));
+                of.cloned().unwrap_or_default()
+            });
+        }
+        mapped::init_with(&mut self.ctx(name, true)).unwrap();
+        self.wakes(name);
+    }
+    /// An actor as an earlier copy of it, though nobody restored it: what a
+    /// restore under a version before this rule left behind, which a deploy of
+    /// this one can meet. It does not know, and goes on with what it finds.
+    pub(super) fn left_as(&self, name: &str, copy: &Snapshot) {
+        self.unaware.set(true);
         {
             let mut a = self.actors[name].borrow_mut();
             a.conn = restore(copy);
@@ -14,6 +86,39 @@ impl World {
             a.alarm = Some(self.now.get());
         }
         mapped::init_with(&mut self.ctx(name, true)).unwrap();
+        self.wakes(name);
+    }
+    /// As [`Self::left_as`], for a shard that a counted restore has met before: it
+    /// takes itself for the one that its host now says. `another`: its host says
+    /// yet another one to those it calls, and its SDK does not look.
+    pub(super) fn left_as_now(&self, name: &str, copy: &Snapshot, another: bool) {
+        self.unaware.set(true);
+        {
+            let mut a = self.actors[name].borrow_mut();
+            a.restores += u64::from(another);
+            let own = format!("{:016x}.{}", a.scope, a.restores);
+            let conn = restore(copy);
+            let q = "UPDATE wasmkeep_shard_life SET own = ?1";
+            let _ = conn.execute(q, [&own]);
+            a.bucket = snapshot(&conn);
+        }
+        let copy = self.bucket_of(name);
+        self.left_as(name, &copy);
+    }
+    /// The highest shard that the bucket lists: one that was ever in a
+    /// change, or put back. The number that an operator gives.
+    pub(super) fn highest(&self) -> u64 {
+        let there = |n: &u64| {
+            let name = shard(*n);
+            *n > 0 && *n == self.listed.get()
+                || self.actors[&name].borrow().restores > 0
+                || self.change_row(&name).is_some()
+                // Emptied since: the bucket lists it all the same.
+                || change::meta(&mut self.ctx(&name, true)).unwrap() != (0, 0)
+                || !self.held_by(&name).is_empty()
+                || !live_ranges(&self.actors[&name].borrow().conn).is_empty()
+        };
+        (0..SHARDS).rev().find(there).unwrap_or(0)
     }
     pub(super) fn bucket_of(&self, name: &str) -> Snapshot {
         self.actors[name].borrow().bucket.clone()
@@ -31,22 +136,30 @@ impl World {
                 .deliver(DRIVER, &shard(n), "inspect", &[])
                 .ok()
                 .filter(|r| r.0 == 200)
-                .map(|r| ShardView::decode(&r.1).unwrap());
+                .map(|r| ShardView::decode(&r.1).unwrap())
+                .filter(|_| SILENT.with(Cell::get) != Some(n));
             shards.push(view);
         }
         let keeper = self
-            .deliver(DRIVER, KEEPER, "status", &[])
+            .deliver(
+                DRIVER,
+                KEEPER,
+                "status",
+                &crate::shard::keeper::STATUS_MORE.to_be_bytes(),
+            )
             .ok()
             .map(|r| KeeperStatus::decode(&r.1).unwrap());
         let map = Some(self.map());
         let lines = analyze(&names, highest, &shards, keeper.as_ref(), map.as_ref());
-        Report {
+        let report = Report {
             highest,
             lines,
             shards,
             keeper,
             map,
-        }
+        };
+        self.promised(&report);
+        report
     }
 }
 
@@ -123,7 +236,7 @@ fn the_hold_refuses_keys_and_stops_every_step() {
 
 /// Section 9: after a restore that leaves both shards serving one range
 /// (the source put back before its fence, the target after its
-/// activation), `check` names the range, served by two, and the shard the
+/// activation, and an SDK before 0.19, which does not find that out), `check` names the range, served by two, and the shard the
 /// map does not name; it is clean before the restore and never clean
 /// without its number or with a shard silent.
 #[test]
@@ -136,7 +249,7 @@ fn check_names_a_range_two_shards_serve_after_a_restore() {
     let clean = r.w.report(Some(SHARDS - 1));
     assert!(clean.clean(), "{:?}", clean.lines);
     assert!(!r.w.report(None).clean());
-    r.w.put_back(&shard(0), &before_fence);
+    r.w.left_as(&shard(0), &before_fence);
     let report = r.w.report(Some(SHARDS - 1));
     assert!(!report.clean());
     assert!(
@@ -171,4 +284,119 @@ fn check_names_a_range_two_shards_serve_after_a_restore() {
     );
     assert!(silent.lines.contains(&Line::Silent(3)));
     assert!(!silent.clean());
+}
+
+impl World {
+    /// What `check` promises when it says clean, in every walk that asks it:
+    ///
+    /// Every range is served by the shard that the map names, and by no other, or
+    /// moves in a change that a line names; and wherever another shard has a newer
+    /// row, a line names that shard and the range. Nothing is half done that no
+    /// line names: a range that is not served, a note of a change.
+    ///
+    /// It says nothing of rows that only a history holds.
+    fn promised(&self, report: &Report) {
+        if !report.clean() || !self.lives.get() || self.unaware.get() || PROMISE.with(Cell::get) {
+            return;
+        }
+        let Some(map) = &report.map else { return };
+        let within = |p: u64, lo: u64, hi: Option<u64>| lo <= p && hi.is_none_or(|h| p < h);
+        let views: Vec<_> = report.shards.iter().flatten().collect();
+        // A change that a line names: its source's row, and its range.
+        let moves = |p: u64| {
+            report.lines.iter().any(|l| {
+                let Line::Change { shard, .. } = l else {
+                    return false;
+                };
+                let c = views[*shard as usize].change.as_ref().unwrap();
+                within(p, c.lo, c.hi)
+            })
+        };
+        let mut points = vec![0, u64::MAX];
+        for v in &views {
+            for r in &v.ranges {
+                points.extend([r.lo, r.hi.map_or(u64::MAX, |h| h - 1)]);
+            }
+        }
+        points.extend(map.entries.iter().map(|e| e.lo));
+        for p in points {
+            let named = &map.lookup(p).unwrap().target;
+            let serves = |v: &&ShardView| {
+                let mut r = v.ranges.iter();
+                r.any(|r| r.state == State::Serving && within(p, r.lo, r.hi))
+            };
+            let who: Vec<_> = (0..)
+                .zip(&views)
+                .filter(|(_, v)| serves(v))
+                .map(|(n, _)| shard(n))
+                .collect();
+            assert!(
+                who.len() <= 1,
+                "PROMISE: clean, and {p:x} served by {who:?}"
+            );
+            assert!(
+                who.first() == Some(named) || moves(p),
+                "PROMISE: clean, and {p:x} of {named} served by {who:?}: {:?}",
+                report.lines
+            );
+        }
+        for (n, v) in (0u64..).zip(&views) {
+            for r in v.ranges.iter().filter(|r| r.state != State::Serving) {
+                let named = report.lines.iter().any(|l| match l {
+                    Line::Aside { shard, lo, .. } | Line::Waits { shard, lo, .. } => {
+                        *shard == n && *lo == r.lo
+                    }
+                    _ => false,
+                });
+                assert!(
+                    named || moves(r.lo),
+                    "PROMISE: clean, and shard {n} has {:x}- {:?}, which no line names: {:?}",
+                    r.lo,
+                    r.state,
+                    report.lines
+                );
+            }
+        }
+        if let Some(node::Note::Open(o)) = report.keeper.as_ref().map(|k| &k.note) {
+            let there = |v: &&ShardView| v.change.as_ref().is_some_and(|c| c.op == Some(o.op));
+            assert!(
+                views.iter().copied().any(|v| there(&v)),
+                "PROMISE: clean, and the map notes change {} that no shard is in",
+                o.op
+            );
+        }
+        let rows: Vec<_> = (0..views.len() as u64)
+            .map(|n| versions_of(&self.actors[&shard(n)].borrow().conn))
+            .collect();
+        let deleted = self.deletes.borrow();
+        for (n, all) in (0u64..).zip(&rows) {
+            for (k, v) in all {
+                let p = directory::point(k);
+                let named = Names::new("kv", "m")
+                    .shard_number(&map.lookup(p).unwrap().target)
+                    .unwrap();
+                if named == n || rows[named as usize].get(k).is_some_and(|m| m >= v) {
+                    continue;
+                }
+                if deleted
+                    .get(k)
+                    .is_some_and(|d| i64::try_from(*d).unwrap() >= *v)
+                {
+                    continue;
+                }
+                let told = report.lines.iter().any(|l| match l {
+                    Line::Aside { shard, lo, hi, .. } | Line::Waits { shard, lo, hi } => {
+                        *shard == n && within(p, *lo, *hi)
+                    }
+                    _ => false,
+                });
+                assert!(
+                    told || moves(p),
+                    "PROMISE: clean, and shard {n} has a newer row of {} at {p:x}, which no line names: {:?}",
+                    shard(named),
+                    report.lines
+                );
+            }
+        }
+    }
 }

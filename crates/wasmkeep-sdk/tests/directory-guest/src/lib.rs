@@ -112,8 +112,24 @@ fn check() -> Result<(), Error> {
     assert_eq!(c.named()?.note, Note::Open(runs));
     assert_eq!(c.change(&merge)?, merged);
     assert_eq!(c.lookup(0)?.0.meta, b"right");
-    assert!(matches!(c.delete(2), Err(Error::Conflict(3))));
-    c.delete(3)?;
+    // A change that its owner gives up without knowing whether it was made.
+    let now = c.named()?.map;
+    assert_eq!(c.fence("merge-1", now.version - 1)?, (true, now.version));
+    let next = now.version + 1;
+    assert_eq!(c.fence("late", now.version)?, (false, next));
+    assert_eq!(c.fence("late", now.version)?, (false, next));
+    let late = Change::Split {
+        lo: 0,
+        at: 5,
+        target: "edge/c".into(),
+        meta: vec![],
+        expect: now.version,
+        op: "late".into(),
+    };
+    assert_eq!(c.change(&late), Err(Error::Conflict(next)));
+    assert_eq!(c.named()?.map.entries, now.entries);
+    assert!(matches!(c.delete(2), Err(Error::Conflict(4))));
+    c.delete(4)?;
     assert!(matches!(c.entries(), Err(Error::NotFound)));
     Ok(())
 }

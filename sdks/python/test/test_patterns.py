@@ -360,6 +360,55 @@ class Shard(unittest.TestCase):
             self.assertEqual(got, f[3], f"shape {f[1]}")
         self.assertTrue(routes and shapes)
 
+    def test_a_keeper_put_back_is_told_and_repair_refuses(self):
+        # ADR 0058: only the repair of the Rust or the TypeScript SDK confirms it.
+        seen = 0
+        names = shard.Names("kv", "users", "directory")
+        m = directory.Map(1, [directory.Entry(0, None, "kv/users.0", 1)])
+        for line in vectors("shard/wire-019-vectors.txt"):
+            message, body, want = line.split("|")
+            if message != "keeper-status-0.19":
+                continue
+            seen += 1
+            keeper = shard.decode_keeper_status(bytes.fromhex(body))
+            back = want.startswith("unconfirmed=1")
+            self.assertEqual(keeper.unconfirmed, back, line)
+            view = shard.ShardView(True, 1, 1, 1, [shard.RangeView(0, None, "serving", False, 1, 1, 1)], None)
+            lines = shard.analyze(names, 0, [view], keeper, m)
+            self.assertEqual([str(x) for x in lines if x.blocks()], ["unconfirmed"] if back else [], line)
+            report = shard.Report(0, lines, [view], keeper, m)
+            if back:
+                with self.assertRaisesRegex(shard.ShardError, "the Rust or the TypeScript SDK") as cm:
+                    shard.repair_plan(names, report)
+                self.assertEqual(cm.exception.kind, "refused")
+            else:
+                shard.repair_plan(names, report)
+        self.assertGreater(seen, 1)
+
+    def test_setup_brings_the_first_shards_word_where_it_is_asked_for(self):
+        # ADR 0058, section 4: a keeper that is set up asks for nothing more.
+        plain = Writer().u64(1).bytes(b"directory").finish()
+        for first, word in ((None, None), ((200, 0), 0), ((200, 1), 1), ((404, None), 1)):
+            def answer(address, r, n):
+                if r.path.endswith("/lived"):
+                    self.assertEqual(address, "kv/m.0")
+                    return Response(first[0], b"" if first[1] is None else Writer().u64(first[1]).finish())
+                self.assertEqual(address, "kv/m")
+                if first is not None and r.body == plain:
+                    return Response(409, b"ask the first shard whether the map has lived, then set up again\n")
+                return Response(200, Writer().u64(1).finish())
+
+            calls = host(answer)
+            self.assertEqual(shard.Admin("kv", "m", io=FakeIo().io()).setup(1), 1)
+            sent = [c[4] for c in calls if c[2].endswith("/setup")]
+            want = [plain] if word is None else [plain, plain + Writer().u64(word).finish()]
+            self.assertEqual(sent, want, first)
+        # Any other answer of it ends the setup, and nothing is sent after it.
+        calls = host(lambda a, r, n: Response(503, b"later") if r.path.endswith("/lived") else Response(409, b"ask the first shard whether the map has lived"))
+        with self.assertRaises(shard.ShardError):
+            shard.Admin("kv", "m", io=FakeIo().io()).setup(1)
+        self.assertEqual(len(calls), 2)
+
     def test_check_vectors_as_refusals(self):
         # The nodes' decision; a caller reads its outcome as a refusal.
         seen = 0
