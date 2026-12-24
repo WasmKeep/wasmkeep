@@ -504,6 +504,78 @@ fn both_serving_leaves_one_serving_and_one_aside() {
     lifted(&w, &c, "both serving");
 }
 
+/// The operator's drop of an `aside` range holds to the count they looked
+/// at: with more rows by now it is refused and nothing is deleted; with
+/// fewer, as a drop that stopped after its first page leaves, the same call
+/// finishes it.
+#[test]
+fn an_aside_range_is_dropped_only_up_to_the_count_the_operator_saw() {
+    use crate::shard::auto::{self, AsideHow};
+    let (f, c) = frames(60, false);
+    let w = restored(60, f.last().unwrap(), &[(&shard(0), &f[0])]);
+    let (report, _) = repair_held(&w, &c);
+    let names = Names::new("kv", "m");
+    let count = |report: &Report| {
+        report.lines.iter().find_map(|l| match l {
+            Line::Aside { shard: 0, rows, .. } => *rows,
+            _ => None,
+        })
+    };
+    // What `Admin::clear_aside` does: `check`, the decision, then its call.
+    let send = |seen: u64| {
+        let how = AsideHow::Drop { rows: seen };
+        let report = w.report(Some(SHARDS - 1));
+        let (hi, how) = crate::shard::aside_decision(&names, &report, 0, HALF, how)?;
+        let body = auto::encode_aside(HALF, hi, how);
+        let (status, answer) = w.deliver(DRIVER, &shard(0), "aside", &body).unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
+        Ok::<_, Error>(Reader::new(&answer).u64() == Some(1))
+    };
+    let seen = count(&report).expect("counted");
+    assert!(seen > 4, "more than a page: {seen}");
+    // One more row between the look and the call.
+    {
+        let mut ctx = w.ctx(&shard(0), true);
+        let n = ctx
+            .exec(
+                "INSERT INTO wasmkeep_shard_kv (key, point, value, version, expires_at) \
+                 SELECT CAST(key || '+' AS BLOB), point, value, version, expires_at \
+                 FROM wasmkeep_shard_kv WHERE point >= ?1 LIMIT 1",
+                &[node::pt(HALF)],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        ctx.flush().unwrap();
+    }
+    let held = w.rows();
+    let refused = send(seen);
+    assert!(
+        matches!(&refused, Err(Error::Refused(m))
+            if m.contains(&format!("holds {} rows", seen + 1))
+                && m.contains(&format!("the {seen} given"))
+                && m.contains("export them again")),
+        "{refused:?}"
+    );
+    assert_eq!(w.rows(), held, "refused, yet rows are gone");
+    // The new count: the first page goes, and its answer is lost.
+    assert!(!send(seen + 1).unwrap(), "one page is not all of it");
+    let left = count(&w.report(Some(SHARDS - 1))).unwrap();
+    assert!(left > 0 && left < seen, "{left} of {seen}");
+    // The same call again finds fewer and finishes.
+    let mut calls = 0;
+    while !send(seen + 1).unwrap() {
+        calls += 1;
+        assert!(calls < 1_000);
+    }
+    let after = w.report(Some(SHARDS - 1));
+    assert!(
+        after.clean() && count(&after).is_none(),
+        "{:?}",
+        after.lines
+    );
+    lifted(&w, &c, "after the drop");
+}
+
 /// Section 9: rows split between a target ahead of its source (put back
 /// sealed, before its activation) and a source that no longer has them
 /// (after its cleaning). The incoming range is not dropped: sealed and
