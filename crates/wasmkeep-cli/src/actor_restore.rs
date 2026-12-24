@@ -53,7 +53,7 @@ pub(crate) struct RestoreArgs {
     /// Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range.
     #[arg(long)]
     accept_lost_writes: bool,
-    /// Restore a shard of a sharded map, or its directory, to a moment before a split or a merge that moved the shard's rows, or changed the map: the shard then serves the rows of that moment instead of the newer ones, and nothing in the map can tell; an older directory gives the ranges of healthy shards to others.
+    /// Restore a shard or the directory of a sharded map to a moment before a split or a merge it was in: old rows are then served instead of newer ones, or healthy shards lose their ranges, and nothing in the map can tell.
     #[arg(long)]
     accept_old_rows: bool,
     #[command(flatten)]

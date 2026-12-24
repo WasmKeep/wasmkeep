@@ -578,7 +578,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--wait <WAIT>` | `120` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
 | `--accept-lost-writes` |  | Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range |
-| `--accept-old-rows` |  | Restore a shard of a sharded map, or its directory, to a moment before a split or a merge that moved the shard's rows, or changed the map: the shard then serves the rows of that moment instead of the newer ones, and nothing in the map can tell; an older directory gives the ranges of healthy shards to others |
+| `--accept-old-rows` |  | Restore a shard or the directory of a sharded map to a moment before a split or a merge it was in: old rows are then served instead of newer ones, or healthy shards lose their ranges, and nothing in the map can tell |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 | `--from-secrets-key <FILE>` |  | With --from: the secrets key file that the backup's app had, when it is not the live one's. |
 
