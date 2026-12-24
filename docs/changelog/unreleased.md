@@ -25,3 +25,8 @@
   In `wasmkeep_expiry_kept_total`, the directory of a sharded map now counts as
   `directory`, no longer as `sharded_map`
   ([what does not expire](../cluster-operations.md#idle-expiry)).
+- **`wasmkeep feed compact` works on an app whose actors have names such as
+  `bg:lobby`.** It failed with `Query returned no rows` on any name with a capital
+  letter, a `:`, a space or another byte outside `a-z 0-9 _ - .`, as most directories
+  have. After a poll that was interrupted at the wrong moment, every later poll ended
+  with status 2 too, for such a name: the next poll puts that right by itself.

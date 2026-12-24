@@ -52,10 +52,7 @@ pub(super) fn compact(
     for path in parquet_files(&out.join("_wk_states"))? {
         for row in reader(&path)?.get_row_iter(None)? {
             let row = row?;
-            let key = (
-                row.get_string(2)?.clone(),
-                encode_segment(row.get_string(3)?),
-            );
+            let key = (row.get_string(2)?.clone(), as_listed(row.get_string(3)?));
             latest.insert(key, row);
         }
     }
