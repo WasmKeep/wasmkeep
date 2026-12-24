@@ -8,7 +8,7 @@ use object_store::{ObjectStore, ObjectStoreExt as _};
 use wasmkeep_cluster::app_format::floor;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
-use wasmkeep_server::sealed::{Form, ObjectName, peek, seal};
+use wasmkeep_server::sealed::{Accept, DataKey, ObjectName, Opened, open, seal};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{Current, StateKeys, Use};
 
@@ -38,26 +38,38 @@ pub async fn seal_app(
         used,
     });
     app.advance(keys, from, to).await.unwrap();
+    seal_history(store, root, &[], &data_key).await;
+    app
+}
 
+/// Seals every object of the app's history under `to` that is plain, or sealed
+/// under one of `from`.
+#[allow(dead_code)] // not every test crate
+pub async fn seal_history(
+    store: &Arc<dyn ObjectStore>,
+    root: &StateRoot,
+    from: &[DataKey],
+    to: &DataKey,
+) {
     let base = format!("{}/", root.bucket_base(Family::History));
     let folder = object_store::path::Path::from(base.trim_end_matches('/'));
     let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
     for one in listed {
         let body = store.get(&one.location).await.unwrap();
         let body = body.bytes().await.unwrap().to_vec();
-        if peek(&body) != Ok(Form::Plain) {
-            continue;
-        }
         let tail = one.location.as_ref().strip_prefix(&base).unwrap();
         let mut parts = tail.splitn(3, '/');
         let [class, actor, object] = [(); 3].map(|()| parts.next().unwrap());
         // A listing encodes an encoded name again.
         let actor = actor.replace("%7E", "~").replace("%25", "%");
         let name = ObjectName::history(root, class, &actor, object);
-        let sealed = seal(&data_key, &name, body).unwrap();
+        let ltx = match open(from, &name, body, u64::MAX, Accept::PlainToo) {
+            Ok(Opened::Plain(ltx) | Opened::Sealed { ltx, .. }) => ltx,
+            Err(_) => continue,
+        };
+        let sealed = seal(to, &name, ltx).unwrap();
         store.put(&one.location, sealed.into()).await.unwrap();
     }
-    app
 }
 
 /// A new secrets key, and its file in `dir`.

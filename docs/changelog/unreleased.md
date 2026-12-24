@@ -131,6 +131,10 @@
 
 ### Fixed
 
+- **A node that starts removes the database that a restore cut short by a crash left
+  on its disk.** `wasmkeep actor restore`, and the delete of an actor, build a database
+  in the node's data directory first; a node killed at that moment left it there for
+  good.
 - **A node lets go of an actor, or of its alarm, only on the other node's own
   word.** An answer from an app, or from anything else at that node's address, no
   longer counts as "held" or "armed"

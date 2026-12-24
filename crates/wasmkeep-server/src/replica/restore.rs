@@ -1618,7 +1618,7 @@ impl From<NotOpened> for ReplicaError {
         match e {
             // As an LTX file whose checksum is wrong: never "no object".
             NotOpened::Corrupt(why) => Self::Restore(why),
-            NotOpened::Refused(why) => Self::Keys(why),
+            NotOpened::NoKey(why) | NotOpened::Refused(why) => Self::Keys(why),
             NotOpened::Bucket(why) => Self::Bucket(why),
         }
     }

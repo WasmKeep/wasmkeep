@@ -194,36 +194,28 @@ pub(super) fn empty_database_snapshot(
     replacement: &str,
     incarnation: &str,
 ) -> Result<wasmkeep_storage::wal::Changes, String> {
-    // Unique per call in this process (two actors may be deleted at the
-    // same instant), and per process.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let scratch = storage
-        .scratch_dir()
-        .join(format!("{}-{n}", std::process::id()));
-    let result = (|| {
-        let fresh = Storage::new(
-            wasmkeep_storage::StorageConfig {
-                data_dir: scratch.clone(),
-                ..storage.config().clone()
-            },
-            storage.state().clone(),
-        );
-        let mut db = fresh
-            .open(address.class(), address.name())
-            .map_err(|e| format!("{e:#}"))?;
-        mark_deleted(
-            &mut db,
-            operator_delete,
-            operator_restore,
-            replacement,
-            incarnation,
-        )?;
-        db.start_capture().map_err(|e| e.to_string())?;
-        db.snapshot().map_err(|e| e.to_string())
-    })();
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
+    // Declared first: removed once the database is closed.
+    let scratch = crate::scratch::Scratch::new(&storage.scratch_dir())
+        .map_err(|e| format!("a scratch directory: {e}"))?;
+    let fresh = Storage::new(
+        wasmkeep_storage::StorageConfig {
+            data_dir: scratch.path().to_owned(),
+            ..storage.config().clone()
+        },
+        storage.state().clone(),
+    );
+    let mut db = fresh
+        .open(address.class(), address.name())
+        .map_err(|e| format!("{e:#}"))?;
+    mark_deleted(
+        &mut db,
+        operator_delete,
+        operator_restore,
+        replacement,
+        incarnation,
+    )?;
+    db.start_capture().map_err(|e| e.to_string())?;
+    db.snapshot().map_err(|e| e.to_string())
 }
 
 /// Writes the operator delete marker (ADR 0028) and the new blob

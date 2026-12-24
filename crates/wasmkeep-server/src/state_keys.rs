@@ -318,7 +318,7 @@ impl StateKeyError {
     /// work); of those too, nothing says that an object is absent. Every
     /// variant is named, so that a new one does not compile before somebody has
     /// said which it is.
-    const fn is_no_answer(&self) -> bool {
+    pub(crate) const fn is_no_answer(&self) -> bool {
         match self {
             Self::Bucket(_) | Self::Unsafe(_) | Self::Stopped { .. } => true,
             Self::Corrupt(_)

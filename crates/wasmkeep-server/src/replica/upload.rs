@@ -144,6 +144,21 @@ impl UploadTarget {
         if !matches!(sent, Err(ReplicaError::Exists)) || self.sealing.number().is_none() {
             return sent;
         }
+        if self.holds(&key, held).await? {
+            tracing::info!(object = %location, "a segment of the tail was in the bucket already, sealed otherwise");
+            return self.acknowledged(None);
+        }
+        sent
+    }
+
+    /// Whether the object `key` in the bucket holds the same file as `held`, its
+    /// witness's copy, and the app takes it there.
+    ///
+    /// # Errors
+    /// The app takes the one in the bucket no more, or one of them does not open.
+    pub(super) async fn holds(&self, key: &str, held: bytes::Bytes) -> Result<bool, ReplicaError> {
+        let location = StorePath::from(format!("{}{key}", self.prefix));
+        let name = || self.name(key);
         // One may be sealed and the other not.
         let most = (held.len() + sealed::OVERHEAD) as u64;
         let head = tokio::time::timeout(self.upload_idle, self.store.head(&location));
@@ -153,20 +168,16 @@ impl UploadTarget {
             Err(_) => return Err(ReplicaError::Bucket(format!("{location}: no answer"))),
         };
         if size > most {
-            return sent;
+            return Ok(false);
         }
         let there = get_expected(&self.store, &location, size).await?;
-        // From the bucket: by the bucket's rules, whatever was looked at before.
+        // By the bucket's rules, whatever was looked at before.
         let there = self
             .sealing
             .open_stored(name, &location, there, most)
             .await?;
         let ours = self.sealing.open_held(name, &location, held).await?;
-        if there == ours {
-            tracing::info!(object = %location, "a segment of the tail was in the bucket already, sealed otherwise");
-            return self.acknowledged(None);
-        }
-        sent
+        Ok(there == ours)
     }
 
     fn name(&self, key: &str) -> sealed::ObjectName {

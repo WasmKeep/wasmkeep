@@ -1272,7 +1272,7 @@ async fn an_older_key_that_does_not_open_stops_only_who_needs_it() {
     node.gate(1).await.unwrap();
     assert_eq!(app.open(&node, 1, &newer).await.unwrap(), PLAIN_FILE);
     let opened = app.open(&node, 1, &object).await;
-    assert!(matches!(&opened, Err(NotOpened::Refused(why)) if why.contains(other.id())));
+    assert!(matches!(&opened, Err(NotOpened::NoKey(why)) if why.contains(other.id())));
     assert!(!node.blocked());
     app.fault(Some(Fault::Hangs));
     let opened = app.open(&node, 1, &object).await;
@@ -1388,6 +1388,96 @@ async fn a_tail_above_the_line_is_not_opened() {
     assert!(node.blocked());
     // The right line may say that nobody takes it.
     assert!(!node.counts(&first));
+}
+
+impl App {
+    /// Opens `object` as what `actor restore` staged at `path`.
+    async fn staged(
+        &self,
+        node: &Sealing,
+        (path, object): &(StorePath, Vec<u8>),
+    ) -> Result<bytes::Bytes, NotOpened> {
+        let name = || self.name(path.filename().unwrap());
+        node.open_staged(1, name, path, object.clone().into(), LIMIT)
+            .await
+    }
+}
+
+/// A staged object that is not opened because the node may not serve the app is
+/// not refused for good, also when that trouble has passed by the time it is
+/// asked; and one that no node will open is.
+#[tokio::test]
+async fn whether_a_staged_object_is_refused_for_good_is_said_by_its_error() {
+    let app = App::sealed(Use::Sealed).await;
+    let before = app.object("current").await;
+    app.keys.rotate(app.secrets(), 0).await.unwrap();
+    let after = app.object("current").await;
+    let staged = app.seal(1, "a.ltx").await;
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    app.put("current", before).await;
+    again(&node, 1).await;
+    assert!(node.blocked());
+    let not = app.staged(&node, &staged).await.unwrap_err();
+    app.put("current", after).await;
+    again(&node, 1).await;
+    assert!(!node.blocked());
+    assert_eq!(not.for_good(), None);
+    assert_eq!(app.staged(&node, &staged).await.unwrap(), PLAIN_FILE);
+
+    // Data key 0 was never read by this one, and may not be: another's may be.
+    let old = app.seal(0, "b.ltx").await;
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    app.fault(Some(Fault::Denied));
+    let not = app.staged(&node, &old).await.unwrap_err();
+    assert!(
+        matches!(&not, NotOpened::Refused(why) if why.contains("data key 0")),
+        "{not:?}"
+    );
+    assert_eq!(not.for_good(), None);
+    app.fault(None);
+    // Its copy does not open.
+    let mut copy = app.object(&app.copy(0)).await;
+    *copy.last_mut().unwrap() ^= 1;
+    app.put(&app.copy(0), copy).await;
+    let not = app.staged(&node, &old).await.unwrap_err();
+    assert!(not.for_good().is_some());
+    assert!(!node.blocked());
+}
+
+/// A sealed object that was staged in an app without data keys ends its request.
+/// The app is served as before, unlike beside such an object in its history.
+#[tokio::test]
+async fn a_staged_object_says_nothing_of_the_app() {
+    let app = App::sealed(Use::Sealed).await;
+    let object = app.seal(0, "a.ltx").await;
+    let off = SealingConfig {
+        on: false,
+        ..SealingConfig::default()
+    };
+    // The app's own keys do: a node that did not look yet refuses it from then on.
+    let node = app.node_as(off.clone());
+    let not = app.staged(&node, &object).await.unwrap_err();
+    assert_eq!(not.for_good(), None);
+    refused(node.gate(1).await);
+    for name in ["current", "0000000000000000.id", &app.copy(0)] {
+        app.delete(name).await;
+    }
+    app.unmark().await;
+    for (node, on) in [(app.node(), true), (app.node_as(off), false)] {
+        node.gate(1).await.unwrap();
+        let not = app.staged(&node, &object).await.unwrap_err();
+        let why = not.for_good().unwrap();
+        assert!(why.contains("and acme/shop is not"), "{why}");
+        assert!(!node.blocked());
+        assert_eq!(node.said().1.is_some(), on);
+        node.gate(1).await.unwrap();
+    }
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    app.open(&node, 1, &object).await.unwrap_err();
+    assert!(node.blocked());
 }
 
 /// What a restore takes is counted in the LTX file, sealed or not.

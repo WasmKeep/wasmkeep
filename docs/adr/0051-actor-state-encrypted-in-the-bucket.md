@@ -887,9 +887,21 @@ up elsewhere.
 `actor restore --from` an archive opens the archive's objects in the same way,
 and `actor restore` seals what it stages under the live app's current number,
 as the object it is staged as. It refuses to stage an actor of a sealed run in
-an app that is not sealed: that would write in the clear what was not. A node
-opens a staged object once it reads sealed history at all; one that does not
-refuses the request, and applies nothing.
+an app that is not sealed: that would write in the clear what was not.
+
+The node that holds the actor opens the staged object as the one that the
+request names, so an object copied from another request or actor does not open.
+That, an object that was altered, a plain one once the app takes sealed objects
+only, and one under a data key that this node lacks alone, end the request as
+`refused`, with the reason. So does a sealed one in an app that is not sealed,
+and the app is served as before: what is staged says nothing of the app, unlike
+an object of its history. While the node may not serve the app at all, or may
+not read its data keys, or the bucket does not say how the app stands, nothing
+is applied and the request stays, for that node or another, until it expires.
+The database is made in the node's scratch space first, in the clear like every
+local database; a node that starts empties what a killed process left there. The
+reset that puts the restored database in the actor's place is sealed as any
+write is (section 5), under the number in use by then.
 
 **A restore that may not read `state-keys/`** follows the rule of the nodes that
 may not (section 9). An app that was never sealed is restored as before, with a

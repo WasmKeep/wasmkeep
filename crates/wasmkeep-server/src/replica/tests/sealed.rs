@@ -497,10 +497,16 @@ async fn a_tail_in_the_bucket_under_a_number_nobody_takes_has_not_landed() {
     let ended = line(1, 1, Use::Sealed);
     keys.advance(line(1, 0, Use::Sealed), ended).await;
     keys.epoch(2).await;
-    let sent = target.put_tail("wal/x".into(), held).await;
+    // Two places say so, one after the other, each in its own words.
+    let sent = target.put_tail("wal/x".into(), held.clone()).await;
     assert!(
-        sent.is_err(),
-        "acknowledged by an object that no reader takes"
+        matches!(&sent, Err(ReplicaError::Bucket(why)) if why.contains("takes no more")),
+        "{sent:?}"
+    );
+    let same = target.holds("wal/x", held.into()).await;
+    assert!(
+        matches!(&same, Err(ReplicaError::Restore(why)) if why.contains("takes none below 1")),
+        "{same:?}"
     );
     assert_eq!(objects(&store.inner, &r).await, before);
 }

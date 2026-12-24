@@ -247,10 +247,36 @@ enum Verdict {
 pub(crate) enum NotOpened {
     /// That object is wrong, whoever reads it.
     Corrupt(String),
-    /// This node cannot run the actor now.
+    /// The data key of that object alone does not open: its copies are damaged, or
+    /// are under secrets keys that this node was not given.
+    NoKey(String),
+    /// This node may not serve the app now, or not read its data keys.
     Refused(String),
     /// The bucket did not say.
     Bucket(String),
+}
+
+impl NotOpened {
+    /// Why nobody will open that object, as far as this node can tell; `None`: the
+    /// trouble is this node's or the bucket's, and passes. Said by the error alone:
+    /// how the app stands may have changed since.
+    pub(crate) fn for_good(self) -> Option<String> {
+        match self {
+            Self::Corrupt(why) | Self::NoKey(why) => Some(why),
+            Self::Refused(_) | Self::Bucket(_) => None,
+        }
+    }
+}
+
+/// Where an object was read, for what it proves of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// An actor's history. A sealed object there says that the app is sealed,
+    /// whatever else does: nothing may be written in the clear beside it.
+    History,
+    /// What `actor restore` staged. It is the request's, and says nothing of the
+    /// app.
+    Staged,
 }
 
 /// How to open one object that was read: [`Sealing::prepare`] asked the bucket
@@ -434,7 +460,40 @@ impl Sealing {
         limit: u64,
     ) -> Result<bytes::Bytes, NotOpened> {
         let epoch = self.known().epoch.unwrap_or_default();
-        let opening = self.prepare(epoch, name, path, &object, limit).await?;
+        self.open_as(Of::History, epoch, name, path, object, limit)
+            .await
+    }
+
+    /// The LTX file in `object`, which `actor restore` staged as `name` at `path`,
+    /// in lease epoch `epoch`. A sealed one in an app that is not sealed is refused,
+    /// and the app is served as before.
+    ///
+    /// # Errors
+    /// As [`Self::open_stored`].
+    pub(crate) async fn open_staged(
+        &self,
+        epoch: u64,
+        name: impl FnOnce() -> ObjectName,
+        path: &StorePath,
+        object: bytes::Bytes,
+        limit: u64,
+    ) -> Result<bytes::Bytes, NotOpened> {
+        self.open_as(Of::Staged, epoch, name, path, object, limit)
+            .await
+    }
+
+    async fn open_as(
+        &self,
+        of: Of,
+        epoch: u64,
+        name: impl FnOnce() -> ObjectName,
+        path: &StorePath,
+        object: bytes::Bytes,
+        limit: u64,
+    ) -> Result<bytes::Bytes, NotOpened> {
+        let opening = self
+            .prepare_as(of, epoch, name, path, &object, limit)
+            .await?;
         let number = opening.number();
         match open_aside(opening, object).await? {
             (ltx, false) => Ok(ltx),
@@ -1054,6 +1113,19 @@ impl Sealing {
         object: &[u8],
         limit: u64,
     ) -> Result<Opening, NotOpened> {
+        self.prepare_as(Of::History, epoch, name, path, object, limit)
+            .await
+    }
+
+    async fn prepare_as(
+        &self,
+        of: Of,
+        epoch: u64,
+        name: impl FnOnce() -> ObjectName,
+        path: &StorePath,
+        object: &[u8],
+        limit: u64,
+    ) -> Result<Opening, NotOpened> {
         let (number, id) = match sealed::peek(object) {
             Ok(Form::Sealed { number, id }) => (number, id),
             Err(e @ (SealedError::LaterForm(_) | SealedError::CutShort(_))) => {
@@ -1078,12 +1150,19 @@ impl Sealing {
                 return Ok(Opening::AsItIs);
             }
         };
-        self.on.store(true, Ordering::Release);
+        if of == Of::History {
+            self.on.store(true, Ordering::Release);
+        }
         // One drawn, or an app sealed, since the last read.
         let mut learned = true;
         if self.current().is_none_or(|line| number > line.number) {
             let read = self.read(epoch, Need::Whole).await;
             learned = read.map_err(NotOpened::Bucket)?;
+            // The app's own keys say it now, not the object.
+            let says = self.current().is_some() || self.known().block.is_some();
+            if says {
+                self.on.store(true, Ordering::Release);
+            }
         }
         if let Some(why) = self.refusal() {
             return Err(NotOpened::Refused(why));
@@ -1097,6 +1176,14 @@ impl Sealing {
             return Err(NotOpened::Bucket(self.unread(why)));
         }
         let Some(line) = self.current() else {
+            if of == Of::Staged {
+                let why = format!(
+                    "it is encrypted (data key {number}), and {} is not: it was made for \
+                     another app, or before this app's data keys were lost",
+                    self.app
+                );
+                return Err(corrupt(path, why));
+            }
             let why = format!(
                 "{} is not served: {path} is encrypted (data key {number}, id {id}), and nothing \
                  says that the app is: {folder}current is absent, `none` or `unused`. Nothing of \
@@ -1145,7 +1232,6 @@ impl Sealing {
         let secrets = &self.config.secrets;
         let read = self.keys.read(secrets, number);
         let read = within(self.attempt, secrets.len() + 2, read).await;
-        let refused = |why: String| Err(NotOpened::Refused(why));
         let key = match read {
             Ok(key) => Arc::new(key),
             Err(StateKeyError::Bucket(NoAnswer::Failed(why))) => {
@@ -1153,7 +1239,8 @@ impl Sealing {
             }
             // This actor's alone: the app's current data key opens.
             Err(StateKeyError::OtherSecretsKeys { number, under }) => {
-                return refused(format!("{path}: {}", self.lacks(number, &under)));
+                let why = format!("{path}: {}", self.lacks(number, &under));
+                return Err(NotOpened::NoKey(why));
             }
             // Nothing was ever sealed under it: the number is altered.
             Err(e @ StateKeyError::Missing(_)) => {
@@ -1163,11 +1250,17 @@ impl Sealing {
                 return Err(corrupt(path, format!("altered, or {e}")));
             }
             Err(e) => {
-                return refused(format!(
+                let why = format!(
                     "{path} is sealed under data key {number}, which this node cannot read ({}): \
                      {e}",
                     self.folder
-                ));
+                );
+                // Denied, say: this node's trouble, and perhaps not another's.
+                return Err(if e.is_no_answer() {
+                    NotOpened::Refused(why)
+                } else {
+                    NotOpened::NoKey(why)
+                });
             }
         };
         let mut known = self.known();
