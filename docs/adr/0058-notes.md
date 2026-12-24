@@ -556,6 +556,26 @@ a line `aside`, and the advice for every range aside says: versions do not say w
 compare before the hold is lifted. And rows aside are in the way of a later change that brings the range back: an
 automatic merge stops there until somebody clears them.
 
+### A source whose target has ended the change
+
+A target takes no page of a change that it has ended. `repair` can leave a source beside one: it ends the
+copy at the target first, then the change at the source, and it can be cut off between the two. Then:
+
+- A source that still copies, or is closed without a seal of that round, **cancels its change** when it hears
+  that. Nothing was committed, and it asks the map before a closed range serves again.
+- `repair`, run again, cancels a change that still copies beside such a target. That also ends it for a class in
+  TypeScript or of an SDK before 0.19.
+
+Without this the source tried again until it gave up: after an hour by default, never with `give_up_after_ms`
+at 0. It served all along and no row was lost, but no other change of the map could begin. A longer run of the
+random histories found it (seed 7600377, now always run).
+
+**Rows aside in the way of a change that a repair has taken on.** The keeper can be put back to before it
+granted that change. `check` then says `blocked` and `ungranted`, and `repair` stops at once, since it cannot
+bring the change on. `advice` named a repair all the same, and `clear_aside` refused to delete the rows, so
+nothing ended. Now `clear_aside` takes them, and `advice` says so: the source has the range whole until the
+change has opened, and once taken on it needs no grant. Of a change not taken on, a repair still comes first.
+
 ## 4. A keeper or a directory that was put back
 
 - **The keeper compares its incarnation too.** Put back, it is **not confirmed**: `begin`,

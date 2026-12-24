@@ -159,7 +159,7 @@ test('shared shard repair vectors: the plan of a repair', () => {
         assert.equal(got, p[4], line);
         seen++;
     }
-    assert.equal(seen, 60);
+    assert.equal(seen, 62);
 });
 /** Clean: a copy in progress, the keeper granting, its target holding a
  * copy (#835); its plan acts. */

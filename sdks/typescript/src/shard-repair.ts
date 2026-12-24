@@ -340,7 +340,9 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 // find that copy ahead of it once the hold is lifted, and the
                 // guard would empty it. Cancelled under the hold, the copy set
                 // aside first. One whose target holds nothing is left alone.
-                how = opened || serves ? forget : ungranted || copy ? 'cancel' : undefined;
+                // One whose target has ended the change copies to nobody: a
+                // repair was cut off between the two.
+                how = opened || serves ? forget : ungranted || copy || (ended && !knows) ? 'cancel' : undefined;
                 break;
         }
         const serving = (o: ShardView, parts: Span[]): Span[] => o.ranges.filter(r => r.state === 'serving').flatMap(r => parts.map(p => meet([r.lo, r.hi], p)).filter((m): m is Span => !!m));

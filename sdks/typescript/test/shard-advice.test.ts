@@ -24,8 +24,9 @@ function view(text: string): ShardView | undefined {
     const ranges = rs.split(',').filter(r => r !== '-').map(r => { const f = r.split(':'), [lo, hi] = spanOf(f[0]); return { lo, hi, state: f[1] as State, held: false, version: BigInt(f[2]), rows: opt(f[3]), bytes: opt(f[3]), latest: opt(f[4]) }; });
     let change: ShardView['change'];
     if (cs) {
-        const f = cs.split(':'), [lo, hi] = spanOf(f[2]);
-        change = { source: f[0] !== 'open' && f[0] !== 'incoming', op: /^[0-9]+$/.test(f[1]) ? BigInt(f[1]) : undefined, step: f[0], kind: '', lo, hi, peer: names.shard(BigInt(f[3])), round: 1n, sealed: 0n };
+        const f = cs.split(':'), [lo, hi] = spanOf(f[2]), taken = /[!+]$/.test(f[0]);
+        f[0] = f[0].replace(/[!+?]$/, '');
+        change = { source: f[0] !== 'open' && f[0] !== 'incoming', op: /^[0-9]+$/.test(f[1]) ? BigInt(f[1]) : undefined, step: f[0], kind: taken ? 'move' : '', lo, hi, peer: names.shard(BigInt(f[3])), round: 1n, sealed: 0n };
     }
     // Through the wire, as `check` reads it.
     return decodeShardView(encodeShardView({ held: held === 'held', version: 2n, seen: 3n, ended: 0n, ranges, change, marks: sdk === '0.19', incarnation: times === undefined ? undefined : `00000000000000aa.${times}` }));
@@ -34,7 +35,7 @@ function reportOf(highest: string, shardSpec: string, mapSpec: string, keeper?: 
     const shards = shardSpec.split(';').map(view);
     const map: Map = { version: 1n, entries: mapSpec.split(',').map(e => { const [s, n] = e.split(':'), [lo, hi] = spanOf(s); return { lo, hi, target: names.shard(BigInt(n)), version: 1n, meta: new Uint8Array() }; }) };
     const n = shards.findIndex(v => v?.change?.source && v.change.op !== undefined), c = shards[n]?.change;
-    const k: KeeperStatus = keeper ?? { lastEnded: 0n, changes: [], note: { kind: 'ended' }, current: c && { op: c.op!, source: names.shard(BigInt(n)), target: c.peer, state: 'granted', begun: 0n } };
+    const k: KeeperStatus = keeper ?? { lastEnded: 0n, changes: [], note: { kind: 'ended' }, current: shardSpec.includes('+') ? { op: 1n, source: names.shard(1n), target: names.shard(0n), state: 'granted', begun: 0n } : /[!?]/.test(shardSpec) ? undefined : c && { op: c.op!, source: names.shard(BigInt(n)), target: c.peer, state: 'granted', begun: 0n } };
     const h = opt(highest);
     return { highest: h, shards, map, keeper: k, lines: analyze(names, h, shards, k, map) };
 }
@@ -60,7 +61,7 @@ test('shared advice vectors: what an operator does next', () => {
         assert.deepEqual(advice(names, reportOf(highest, shards, map)).map(t => `-> ${t}`), want, line);
         seen++;
     }
-    assert.equal(seen, 20);
+    assert.equal(seen, 21);
 });
 test('shared older-map vectors: the way without a loss comes first', () => {
     let seen = 0;
@@ -92,7 +93,7 @@ test('shared aside vectors: what clearAside sends, or why not', () => {
         assert.equal(got, p[4], line);
         seen++;
     }
-    assert.equal(seen, 31);
+    assert.equal(seen, 35);
 });
 test('an aside range is dropped as it was read, on the shard that it was read on', () => {
     const report = reportOf('1', 'held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40 @1;held 0.19 8000000000000000-max:serving:2:4:44 @0', '0-8000000000000000:0,8000000000000000-max:1');

@@ -1568,10 +1568,12 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
             # back inside its copy, the keeper still granting, would find
             # that copy ahead of it once the hold is lifted, and the guard
             # would empty it. Cancelled under the hold, the copy set aside
-            # first. One whose target holds nothing is left alone.
+            # first. One whose target holds nothing is left alone. One whose
+            # target has ended the change copies to nobody: a repair was cut
+            # off between the two.
             if opened or serves:
                 how = forget
-            elif ungranted or copied:
+            elif ungranted or copied or (ended and not knows):
                 how = "cancel"
         # A cancel drops the target's copy, which may hold rows newer than
         # what the source serves (#830): a source put back, even inside its

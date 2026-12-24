@@ -1763,7 +1763,7 @@ fn repair_vectors() {
         assert_eq!(planned(&report), p[4], "{line}");
         seen += 1;
     }
-    assert_eq!(seen, 60);
+    assert_eq!(seen, 62);
 }
 
 /// A repair's loop over reports given in turn, its steps recorded, its plan
@@ -2239,6 +2239,8 @@ fn report_of(names: &Names, highest: &str, shards: &str, map: &str) -> Report {
         let change = p.next().map(|c| {
             let f: Vec<_> = c.split(':').collect();
             let (lo, hi) = span_of(f[2]);
+            let taken = f[0].ends_with(['!', '+']);
+            let f = [&[f[0].trim_end_matches(['!', '+', '?'])], &f[1..]].concat();
             ChangeView {
                 source: matches!(
                     f[0],
@@ -2252,7 +2254,7 @@ fn report_of(names: &Names, highest: &str, shards: &str, map: &str) -> Report {
                 ),
                 op: f[1].parse().ok(),
                 step: f[0].into(),
-                kind: String::new(),
+                kind: if taken { "move" } else { "" }.into(),
                 lo,
                 hi,
                 peer: names.shard(f[3].parse().unwrap()),
@@ -2273,12 +2275,24 @@ fn report_of(names: &Names, highest: &str, shards: &str, map: &str) -> Report {
         // Through the wire, as `check` reads it: 0.17 says none of it.
         ShardView::decode(&view.encode()).unwrap()
     };
+    let forgot = shards.contains(['!', '+', '?']);
+    let older = shards.contains('+');
     let shards: Vec<_> = shards
         .split(';')
         .map(|s| (s != "silent").then(|| view(s)))
         .collect();
     let (map, mut keeper) = (entries_of(names, map), KeeperStatus::default());
     keeper.current = shards.iter().enumerate().find_map(|(n, v)| {
+        if forgot {
+            return (older && n == 1).then(|| Granted {
+                op: 1,
+                source: names.shard(1),
+                target: names.shard(0),
+                state: "granted".into(),
+                begun: 0,
+                ended: None,
+            });
+        }
         let c = v.as_ref()?.change.as_ref().filter(|c| c.source)?;
         Some(Granted {
             op: c.op?,
@@ -2333,7 +2347,7 @@ fn aside_vectors() {
         assert_eq!(got, p[4], "{line}");
         seen[usize::from(got.starts_with("refused"))] += 1;
     }
-    assert_eq!(seen, [11, 20]);
+    assert_eq!(seen, [14, 21]);
 }
 
 /// The text of [`Admin::advice`], from what `check` reads: the calls it
@@ -2358,7 +2372,7 @@ fn advice_vectors() {
         );
         seen += 1;
     }
-    assert_eq!(seen, 20);
+    assert_eq!(seen, 21);
 }
 
 /// The map is older than its shards: the command puts the directory forward to 31 s

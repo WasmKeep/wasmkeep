@@ -322,6 +322,10 @@
   at the wrong moment could leave one. Once the actor's record was gone too, it
   was tried every five minutes for ever, each time with a write to the bucket
   ([#1005](https://github.com/WasmKeep/wasmkeep/pull/1005)).
+- **A split or a merge no longer goes on after `Admin::repair` was cut off in the middle of
+  ending it.** The shard tried again for an hour, or for ever with `give_up_after_ms` at 0, and
+  the map could start no other change. It served all along, and no row was lost. The shard
+  now cancels the change itself (Rust), and `repair` run again ends it (every SDK that has it).
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a
   merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
   offered only the moment before, and refused the one after as too close to a

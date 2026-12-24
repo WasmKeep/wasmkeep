@@ -77,7 +77,11 @@ export function asideDecision(names: Names, report: Checked, shard: bigint, lo: 
         return !!c && c.source && c.peer === me && ['copying', 'closed', 'sealed', 'committed'].includes(c.step) && c.lo <= a && end(b) <= end(c.hi);
     };
     const keptOut = (l: Line) => l.kind === 'blocked' && l.shard === shard;
-    const onlyOut = blocking.some(keptOut) && blocking.every(l => keptOut(l) || l.kind === 'unnamed' && brings(report.shards[Number(l.shard)], l.lo, l.hi));
+    // Taken on by a repair for a keeper that does not know it, a change goes on
+    // without a grant once the rows have gone: no repair can end it until then.
+    // It ends a grant that nobody is in only after that.
+    const takenOn = (v: ShardView | undefined) => v?.change?.kind === 'move' && brings(v, lo, hi);
+    const onlyOut = blocking.some(keptOut) && blocking.every(l => keptOut(l) || l.kind === 'unnamed' && brings(report.shards[Number(l.shard)], l.lo, l.hi) || l.kind === 'ungranted' && takenOn(report.shards[Number(l.shard)]) || l.kind === 'grant' && report.shards.some(takenOn));
     if (!beside && !onlyOut && !reportClean(report))
         refused('check is not clean: drop an aside range only from a clean map');
     const covered = over.every(e => {

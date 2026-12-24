@@ -2461,9 +2461,10 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
        * inside its copy, the keeper still granting, would find that copy
        * ahead of it once the hold is lifted, and the guard would empty it.
        * Cancelled under the hold, the copy set aside first. One whose
-       * target holds nothing is left alone. */
+       * target holds nothing is left alone. One whose target has ended the
+       * change copies to nobody: a repair was cut off between the two. */
       if (opened || serves) how = forget;
-      else if (ungranted || copied) how = "cancel";
+      else if (ungranted || copied || (ended && !knows)) how = "cancel";
     }
     /* A cancel drops the target's copy, which may hold rows newer than what
      * the source serves (#830): a source put back, even inside its round,

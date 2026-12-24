@@ -4,7 +4,8 @@
 # separated: held or free, the SDK (0.19, or 0.18 for any before it),
 # ranges ("," separated, lo-hi:state:version:rows:latest, "-" not known),
 # and a change "WHAT:op:lo-hi:peer": open
-# (a target), copying, cancelling or cleaning (a source).
+# (a target), copying, cancelling or cleaning (a source); "!" after WHAT: taken
+# on by a repair, "?" not, and the keeper does not know it.
 #
 # nothing to add: a clean map that is not held
 1|free 0.19 0-8000000000000000:serving:2:5:40;free 0.19 8000000000000000-max:serving:2:4:41|0-8000000000000000:0,8000000000000000-max:1
@@ -74,6 +75,11 @@
 -> kv/m.0 is at `copying` in change 3, which goes on by itself, but not while the map is held. Next: lift the hold, then run check again.
 # rows aside keep out a change: they may go while its source has the range whole
 1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1
+-> kv/m.1 keeps 4 rows of 8000000000000000-max aside (latest version 39), which it does not serve. They can hold writes that no shard serves. Versions do not say which write came last: export them and compare before the hold is lifted.
+-> Change 3 brings kv/m.1 a range over which it keeps rows aside, and waits for them to go. Those rows can hold writes that kv/m.0, which brings the range, does not have, if a restore took them from it. Next: export kv/m.1 (wasmkeep actor export), and keep the export. Then Admin::clear_aside(1, 1, 9223372036854775808, AsideHow::Drop { rows: 4, of: "".into() }), which deletes them; lift the hold, and run check again. Once the change has ended, compare, and write again through the map each key that the export holds later.
+# ... a repair has taken it on, and the keeper does not know it: no repair ends
+# it while the rows are there, so none is named
+1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 sealed!:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1
 -> kv/m.1 keeps 4 rows of 8000000000000000-max aside (latest version 39), which it does not serve. They can hold writes that no shard serves. Versions do not say which write came last: export them and compare before the hold is lifted.
 -> Change 3 brings kv/m.1 a range over which it keeps rows aside, and waits for them to go. Those rows can hold writes that kv/m.0, which brings the range, does not have, if a restore took them from it. Next: export kv/m.1 (wasmkeep actor export), and keep the export. Then Admin::clear_aside(1, 1, 9223372036854775808, AsideHow::Drop { rows: 4, of: "".into() }), which deletes them; lift the hold, and run check again. Once the change has ended, compare, and write again through the map each key that the export holds later.
 # ... and not once it cleans: it may have deleted some

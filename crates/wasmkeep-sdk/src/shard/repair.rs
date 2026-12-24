@@ -468,7 +468,9 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             // that copy ahead of it once the hold is lifted, and the guard
             // would empty it. Cancelled under the hold, the copy set aside
             // first (below). One whose target holds nothing is left alone.
-            "copying" if ungranted || copy => Some(Adopt::Cancel),
+            // One whose target has ended the change copies to nobody: a
+            // repair was cut off between the two.
+            "copying" if ungranted || copy || (ended && !knows) => Some(Adopt::Cancel),
             _ => None,
         };
         // A closed range that serves again, beside another shard that serves

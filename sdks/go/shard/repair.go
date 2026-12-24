@@ -337,8 +337,10 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 			// back inside its copy, the keeper still granting, would find
 			// that copy ahead of it once the hold is lifted, and the guard
 			// would empty it. Cancelled under the hold, the copy set aside
-			// first. One whose target holds nothing is left alone.
-			case ungranted || copied:
+			// first. One whose target holds nothing is left alone. One
+			// whose target has ended the change copies to nobody: a repair
+			// was cut off between the two.
+			case ungranted || copied || (ended && !knows):
 				how = "cancel"
 			}
 		}
