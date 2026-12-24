@@ -551,6 +551,58 @@ fn names_reserved(sql: &str) -> bool {
     identifiers_starting(sql, RESERVED_PREFIX).next().is_some()
 }
 
+/// The longest text read as a [`is_rollback`]: room for the comment that a
+/// library adds to each statement.
+const ROLLBACK_BYTES: usize = 256;
+
+/// Whether `sql` is a `ROLLBACK` of the whole transaction, `TRANSACTION` and
+/// its name after it or not. Read from the text: once an event's transaction
+/// is lost, none of the guest's SQL is prepared any more. This runs under none
+/// of the guest's limits, so a text that is long, or has a quoted name, is
+/// not one: it gets the answer of any other statement then.
+fn is_rollback(sql: &str) -> bool {
+    if sql.len() > ROLLBACK_BYTES {
+        return false;
+    }
+    let mut rest = sql;
+    if !next_word(&mut rest).eq_ignore_ascii_case("ROLLBACK") {
+        return false;
+    }
+    let mut word = next_word(&mut rest);
+    if word.eq_ignore_ascii_case("TRANSACTION") {
+        word = next_word(&mut rest);
+        let is_name = word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        if is_name && !word.eq_ignore_ascii_case("TO") {
+            word = next_word(&mut rest);
+        }
+    }
+    if word == ";" {
+        word = next_word(&mut rest);
+    }
+    word.is_empty()
+}
+
+/// Takes the next word of `sql`, or sign, past white space and comments; an
+/// empty one at its end.
+fn next_word<'a>(sql: &mut &'a str) -> &'a str {
+    loop {
+        *sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{FEFF}');
+        if let Some(comment) = sql.strip_prefix("--") {
+            *sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            *sql = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else {
+            break;
+        }
+    }
+    let end = sql.find(|c: char| !c.is_ascii() || !ascii_identifier(c as u8));
+    // A sign is a word of its own.
+    let sign = sql.chars().next().map_or(0, char::len_utf8);
+    let (word, rest) = sql.split_at(end.map_or(sql.len(), |end| end.max(sign)));
+    *sql = rest;
+    word
+}
+
 /// Whether `sql` may rename something onto [`RESERVED_BARE`] itself. Only a
 /// rename is read from the text: the authorizer sees the name an object is
 /// created under, and text such as a column's default may hold the word.
@@ -1514,7 +1566,7 @@ impl ActorDb {
         // After a transaction an error rolled back, the guest's own
         // `ROLLBACK` (from an error handler, say) is what already happened:
         // a no-op, so the handler keeps the original error to report.
-        if self.transaction_aborted && self.is_rollback(sql) {
+        if self.transaction_aborted && is_rollback(sql) {
             return Ok(0);
         }
         let wal = self.wal_limit();
@@ -1572,13 +1624,6 @@ impl ActorDb {
             ));
         }
         Ok(())
-    }
-
-    /// Whether `sql` is a `ROLLBACK` of the whole transaction (prepared,
-    /// not run).
-    fn is_rollback(&self, sql: &str) -> bool {
-        self.rollback_seen.store(false, Ordering::Relaxed);
-        self.conn.prepare(sql).is_ok() && self.rollback_seen.load(Ordering::Relaxed)
     }
 
     /// Why the WAL would be full, for the error.
@@ -2687,6 +2732,33 @@ mod tests {
 
     use super::*;
 
+    /// Once its transaction is lost, an event's SQL is not prepared any more:
+    /// that would be under none of its limits.
+    #[test]
+    fn nothing_is_prepared_after_a_transaction_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        db.exec("CREATE TABLE t (a PRIMARY KEY)", &[]).unwrap();
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        db.exec("INSERT OR ROLLBACK INTO t VALUES (1)", &[])
+            .unwrap_err();
+        // The authorizer notes the one kind, as SQLite prepares it.
+        db.ddl_seen.store(false, Ordering::Relaxed);
+        for sql in [
+            "CREATE TABLE u (a)",
+            "/* ROLLBACK */ CREATE TABLE u (a)",
+            "ROLLBACK; CREATE TABLE u (a)",
+        ] {
+            let err = db.exec(sql, &[]).unwrap_err();
+            assert_eq!(err.kind, crate::SqlErrorKind::NotAllowed, "{sql}: {err:?}");
+            assert!(!db.ddl_seen.load(Ordering::Relaxed), "{sql}: prepared");
+        }
+        assert_eq!(db.exec("ROLLBACK", &[]).unwrap(), 0, "what happened");
+        db.end_event().unwrap();
+        db.exec("CREATE TABLE u (a)", &[]).unwrap();
+    }
+
     #[test]
     fn a_build_with_another_sqlite_is_refused() {
         let built = check_sqlite().unwrap();
@@ -3223,6 +3295,49 @@ mod tests {
             )
         });
         assert!(answer.unwrap_err().message.contains("interrupted"));
+    }
+
+    #[test]
+    fn a_rollback_is_read_from_its_text() {
+        for sql in [
+            "ROLLBACK",
+            " rollback ;",
+            "Rollback Transaction",
+            "/* of: x */ ROLLBACK -- done",
+            "-- a\n--b\n rollback/**/transaction;",
+            "\u{FEFF}ROLLBACK\n;\n",
+            "ROLLBACK TRANSACTION t1",
+            "rollback transaction _name; -- done",
+        ] {
+            assert!(is_rollback(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            ";",
+            "ROLLBACK TO s",
+            "ROLLBACK TRANSACTION TO s",
+            "ROLLBACK TRANSACTION TO",
+            "ROLLBACK TRANSACTION a b",
+            "ROLLBACK TRANSACTION 1",
+            "ROLLBACK t1",
+            "ROLLBACK2",
+            "ROLLBACK; SELECT 1",
+            "ROLLBACK;;",
+            "COMMIT",
+            "SELECT 'ROLLBACK'",
+            "'ROLLBACK'",
+            "ROLLBACK é",
+            "é",
+            "-- ROLLBACK",
+            "/* ROLLBACK",
+            "ROLLBACKS",
+        ] {
+            assert!(!is_rollback(sql), "{sql}");
+        }
+        // No more of a text is read than this.
+        let padded = |n: usize| format!("ROLLBACK{}", " ".repeat(n - 8));
+        assert!(is_rollback(&padded(ROLLBACK_BYTES)));
+        assert!(!is_rollback(&padded(ROLLBACK_BYTES + 1)));
     }
 
     #[test]
