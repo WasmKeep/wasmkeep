@@ -212,10 +212,13 @@ of the same branch.
   npm refuses the version while crates.io and PyPI take it.
 - `docs.yml` publishes the patch's docs as the site, since the site shows
   the latest release.
-- Afterwards, forward-port to `main` the pin it adds to
+- Right after the tag, forward-port to `main` the pin it adds to
   `scripts/mixed-version.sh`, its page `docs/changelog/X.Y.Z.md`, its line in
   `docs/SUMMARY.md` and its entry in `CHANGELOG.md`, below the versions with a
-  higher number. A branch cut from 0.17.6 or earlier has the earlier layout,
+  higher number. Take what it shipped out of `docs/changelog/unreleased.md`.
+  If it is the newest release, `main` also takes its version, as
+  `scripts/release_bump.py` writes it, and `ROADMAP.md` and
+  `docs/limitations.md` name it. A branch cut from 0.17.6 or earlier has the earlier layout,
   one section in its `CHANGELOG.md`: copy the text to a page of that form.
 
 ## The changelog

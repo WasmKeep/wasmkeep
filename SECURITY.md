@@ -9,7 +9,8 @@ reporting), not in a public issue or pull request.
 Include what you can: the affected version or commit, how to reproduce,
 and the impact you see.
 
-WasmKeep is an experimental, pre-alpha project, not ready for production.
+WasmKeep is a pre-alpha project
+([what it is good for today](README.md#what-it-is-good-for-today)).
 Reports are handled on a best-effort basis: we address them as fast as we
 can, but there is no guaranteed response or fix time. We disclose in
 coordination with you and credit you unless you prefer otherwise.

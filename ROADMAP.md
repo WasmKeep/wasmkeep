@@ -1,8 +1,9 @@
 # Roadmap
 
 What is released, what is being worked on, and what still needs a design
-or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
-projects and staging, not production use. The latest
+or evidence. WasmKeep is **pre-alpha**: releases suit side projects,
+internal tools and staging
+([what it is good for today](README.md#what-it-is-good-for-today)). The latest
 published release is [0.18.2](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.2).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
@@ -49,6 +50,16 @@ and published tag are the release record.
 0.18 fixes that: its shards behave as those of 0.17. Follow the
 [hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 [Current limits](docs/limitations.md) lists what else remains.
+
+## From pre-alpha to 1.0
+
+Each step is earned by what is on its line, not by a date:
+
+| Step | What it tells you | What has to be true first |
+| --- | --- | --- |
+| **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published |
+| **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed; SQL limits hold inside one row and one sort; the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
+| **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
 ## Next
 
