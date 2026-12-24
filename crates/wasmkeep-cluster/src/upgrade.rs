@@ -873,6 +873,9 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["recorded-head"]),
         "the_setting_is_absent_exact_or_refused",
     ),
+    // With one exception to the frozen body: the line of an encrypted app (ADR
+    // 0051, section 9), written only above the floor of every version that does
+    // not read it.
     row(
         "wasmkeep-floor 1",
         m(0, 8),
@@ -1194,29 +1197,37 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "a_reclaim_root_of_a_later_form_is_refused",
     ),
-    // A history object sealed for an app that opted in (ADR 0051): read and
-    // written by `wasmkeep-server`'s `sealed`, which nothing calls yet, so
-    // nothing asks this row's gate either. Two things change before anything
-    // does: the word `sealed-state` joins the row with the node that
-    // announces it, and `since` is the minor whose `.0` holds every reader
-    // and writer of the form, a later one than this if they are not all in
-    // 0.19.0.
+    // A history object sealed for an app that opted in (ADR 0051): opened by
+    // a node's restore and by the CLI, and sealed by no node yet. `since` is
+    // the minor whose `.0` holds every reader and writer of the form, a later
+    // one than this if they are not all in 0.19.0. The word also covers a node
+    // that has no secrets key: it announces it at no version.
     row(
         "wasmkeep-sealed 1",
         m(0, 19),
-        Rule::Gate(&[]),
+        Rule::Gate(&[crate::sealed_state::WORD]),
         "a_sealed_object_of_a_later_form_is_refused",
     ),
     // An app's data key, wrapped, with its reservation and `current` beside
     // it under `formats/<tenant>/<app>/state-keys/` (ADR 0051): written by
     // `wasmkeep-server`'s `state_keys`, whose `operate` asks this row and the
-    // one above, and refuses until [`STATE_SEALING_BUILT`]. The word and
-    // `since` change as the row above says.
+    // one above, and refuses until [`STATE_SEALING_BUILT`]. `since`
+    // changes as the row above says.
     row(
         "wasmkeep-state-key 1",
         m(0, 19),
-        Rule::Gate(&[]),
+        Rule::Gate(&[crate::sealed_state::WORD]),
         "a_wrapped_key_of_a_later_form_is_refused",
+    ),
+    // The furthest `state-keys/current` this node saw of an encrypted app, in
+    // its data directory (ADR 0051, section 8). An older binary does not read
+    // it; one that a node cannot read refuses the app until the operator
+    // removes the file.
+    row(
+        "wasmkeep-state-seen 1",
+        m(0, 19),
+        Rule::Local,
+        "a_seen_line_of_a_later_form_refuses_the_app",
     ),
 ];
 

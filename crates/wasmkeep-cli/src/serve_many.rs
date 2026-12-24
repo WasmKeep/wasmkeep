@@ -335,6 +335,8 @@ async fn start_runtime(
         });
     }
     let mut follow_secrets = None;
+    // The same keys open the app's encrypted state (ADR 0051).
+    let mut state_secrets = Vec::new();
     if !args.no_secrets {
         let keys = args
             .secrets_keys
@@ -363,6 +365,7 @@ async fn start_runtime(
         if let Some((_, set)) = &opened {
             config.secrets = set.clone();
         }
+        state_secrets.clone_from(&keys);
         follow_secrets = Some((secrets, keys, opened.map(|(seq, _)| seq)));
     }
     // Compiled on a blocking thread: the other apps of this process serve
@@ -444,6 +447,7 @@ async fn start_runtime(
     cluster.failover_wait_max = shared.max_connections / 4;
     cluster.follows_app = true;
     cluster.reads_secrets = !args.no_secrets;
+    cluster.sealing.secrets = state_secrets;
     cluster.placement = !args.no_placement;
     cluster.wasi3 = args.experimental_wasi_0_3;
     cluster.rebalance = !args.no_rebalance;

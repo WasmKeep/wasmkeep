@@ -112,6 +112,11 @@ impl ActorService {
             })
             .transpose()?;
         let root = cluster.as_ref().map_or(root, |c| c.state_root().clone());
+        if let Some(cluster) = &cluster {
+            let data_dir = &config.storage.data_dir;
+            let folder = data_dir.join(root.local_root(wasmkeep_storage::encode_segment));
+            cluster.sealing().keep_in(data_dir, &root, &folder);
+        }
         // Log lines name this tenant's actors as this app's.
         crate::logging::register(root.tenant(), root.app());
         // What this node's metrics page names: the app it serves, as

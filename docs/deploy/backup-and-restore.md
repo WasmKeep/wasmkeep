@@ -1436,7 +1436,11 @@ also delete it. Start the nodes again when the check has passed.
    above 0, as after any removal of an ended actor, such a file is set
    aside as `<name>.db.replaced` instead).
 4. **Start the nodes** with `--bucket` naming the restored prefix, and
-   with the same node ids as before.
+   with the same node ids as before. Not before the copy is complete: until
+   `formats/` is there, nothing says that an app is encrypted. For such an
+   app, a data directory that was kept also remembers how far its encryption
+   went: if the copy is older than that, the node refuses the app, and its log
+   names the file to remove.
 5. **Check**: `wasmkeep cluster status` lists every node live, and the
    deployed version and `seq` of the backup. Request a few actors you
    know.

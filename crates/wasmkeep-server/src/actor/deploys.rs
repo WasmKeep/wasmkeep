@@ -695,6 +695,11 @@ impl ActorService {
         }
     }
 
+    /// This node's cluster, if it is in one.
+    pub(crate) fn cluster(&self) -> Option<Arc<crate::cluster::Cluster>> {
+        self.inner.cluster.clone()
+    }
+
     /// Notified when an actor needs a newer deploy than this node runs.
     pub fn deploy_wakeup(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.inner.deploy_wakeup)

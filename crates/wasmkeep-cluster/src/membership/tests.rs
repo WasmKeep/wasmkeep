@@ -201,6 +201,8 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -275,6 +277,8 @@ fn tls_node() -> NodeInfo {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -566,6 +570,8 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -1178,6 +1184,8 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -1228,6 +1236,8 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         ..loaded_node()
     };
@@ -1271,6 +1281,8 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         can_trace: true,
         ..loaded_node()
@@ -1543,4 +1555,56 @@ fn an_0_11_heartbeat_reader_ignores_the_appended_store_key() {
         NodeInfo::decode(bad.as_bytes()).unwrap().witness_store,
         None
     );
+}
+
+/// ADR 0051, section 9: the word and the line of an encrypted app read back; a
+/// reader of 0.18, which takes the load from the line after the capability words
+/// and stops, reads the rest of the heartbeat as before, with or without a load.
+/// A node that says nothing of it writes the heartbeat it always did.
+#[test]
+fn an_0_18_heartbeat_reader_passes_over_what_a_node_says_of_an_encrypted_app() {
+    let sealed = SealedState {
+        secrets: vec!["00112233445566aa".into()],
+        keys: vec![0, 1],
+        ..SealedState::default()
+    };
+    // Frozen 0.18 payload reader, of the words that existed by then.
+    let old = |bytes: &[u8]| {
+        let tail = std::str::from_utf8(crate::node_lease::tail(bytes)).unwrap();
+        let mut lines = tail.lines();
+        let fields: Vec<String> = lines.by_ref().take(8).map(str::to_owned).collect();
+        let words = lines.next().unwrap().split_whitespace();
+        let words: Vec<String> = words
+            .filter(|word| *word != "sealed-state")
+            .map(str::to_owned)
+            .collect();
+        (fields, words, lines.next().and_then(Load::parse))
+    };
+    for load in [None, Some(Load::default())] {
+        let mut node = tls_node();
+        node.load = load;
+        let before = format3(&node, NodeState::Live, "beef");
+        node.can_sealed_state = true;
+        node.sealed_state = Some(sealed.clone());
+        let body = format3(&node, NodeState::Live, "beef");
+        assert_eq!(old(&body), old(&before));
+        let read = NodeInfo::decode(&body).unwrap();
+        assert!(read.announces("sealed-state"));
+        assert_eq!((read.load, read.sealed_state), (load, Some(sealed.clone())));
+        let read = NodeInfo::decode(&before).unwrap();
+        assert_eq!((read.can_sealed_state, read.sealed_state), (false, None));
+        // A line that is not one says nothing, and spoils nothing.
+        let bad = String::from_utf8(body)
+            .unwrap()
+            .replace("keys=0,1", "keys=x");
+        let read = NodeInfo::decode(bad.as_bytes()).unwrap();
+        assert_eq!((read.load, read.sealed_state), (load, None));
+    }
+
+    let mem = Mem::default();
+    let t = Cell::new(1_000);
+    let a = Membership::new(&mem, At(&t), "a", "x:1", 3_000, 0).unwrap();
+    let before = a.lease_payload();
+    a.set_sealed_source(Box::new(|| (false, None)));
+    assert_eq!(a.lease_payload(), before);
 }

@@ -179,6 +179,7 @@ same words.
 | `disk almost full` | Less than 1 GiB free (or 5% of a smaller disk) where `--data-dir` is | Free space or grow the disk. The node is ready again at the next sample. |
 | `cannot apply the deployed version` | See [Deploy behind](#deploy-behind) | |
 | `cannot open the app's secrets` | The node holds no key that opens the app's current secrets | Give `--secrets-key` the right key ([Secrets in the bucket](cluster-deploying.md#secrets-in-the-bucket)). It refuses the app's events and hands its actors over meanwhile. |
+| `cannot serve the app's encrypted state` | The app's state is encrypted in the bucket, and this node cannot open its current data key, or may not read it, or its version cannot write it, or what the bucket says of it is wrong | `wasmkeep cluster status` says which, with the id of the secrets key or the permission that is missing; the node's log has the whole reason and what to do. It refuses the app's events and hands its actors over meanwhile. |
 
 On a process serving several apps, readiness is asked with an app's hostname and reports that
 app's runtime ([Monitoring](monitoring.md#a-process-serving-several-apps)).

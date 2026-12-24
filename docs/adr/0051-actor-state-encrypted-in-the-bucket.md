@@ -6,7 +6,9 @@
   readers without a lease (section 4, "Commands that read without a lease";
   `cluster verify`, `backup create` and `backup verify`), backups that can be
   restored and `actor restore`'s command (section 7) are in the sources. No
-  command seals an app that is not, and no node reads one yet.
+  command seals an app that is not. A node knows how an app stands and opens
+  its history (sections 4, 8 and 9), and seals nothing yet, so it serves no
+  sealed app.
 - Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
   The [roadmap](../../ROADMAP.md) says which release builds it; this
   record calls it "the release that builds it".
@@ -206,12 +208,16 @@ formats/<tenant>/<app>/state-keys-retired/<secrets key id>     # that secrets ke
   `current` moves with If-Match, as secrets' `current` does. Nodes seal new
   objects under the key it names; they open an object under whichever data key
   its header names. They read it at start; **at each lease epoch, before
-  anything is sealed in it** (section 8); and together with the app's six
-  other keys, when the app's change marker (`apps/<tenant>/<app>/changed`)
-  changed and once a minute whatever the marker says. Every writer of
-  `current` rewrites the marker after it, as the writers of the six do. No
-  command counts on a delay: one that needs every node to have seen a change
-  waits until each live node says so in its heartbeat (section 9).
+  anything is sealed in it** (section 8); and when the app's change marker
+  (`apps/<tenant>/<app>/changed`) changed. Of a sealed app they also read it,
+  and the key it names, together with the app's six other keys, once a minute
+  whatever the marker says. Of an app that is not sealed they do not, so that
+  it pays nothing at rest: a marker that was lost then only delays the command
+  that seals the app, which waits for the nodes and writes the marker again
+  while it does. Every writer of `current` rewrites the marker after it, as the
+  writers of the six do. No command counts on a delay: one that needs every
+  node to have seen a change waits until each live node says so in its
+  heartbeat (section 9).
 
 A data key is only ever input to HKDF, each use with a label of its own: no
 cipher and no other hash is given it.
@@ -285,7 +291,7 @@ not moved, to a number whose copies were proven.
 | The bucket is lost, and its backup has no keys | A run of a sealed app carries every wrapped key (section 7, run format 3) |
 | The bucket is copied with another tool while a key is rotated | An object sealed under `n` was written after key `n` was: copy `formats/` last, or stop the cluster, as the backup page says already |
 | The prefix changes | The copies do not open under it. They do as those of the prefix they come from, which a restore is given (section 7) |
-| Somebody, or a rule of the bucket, deletes under `formats/` | **Not covered.** The deploy docs must say that no expiry rule may match `formats/`, and that versioning is what brings such an object back |
+| Somebody, or a rule of the bucket, deletes under `formats/` | **Not covered**, but noticed if all of `state-keys/` went and the app's floor is left: its line `state-sealed` (section 9) has a node that starts refuse the app, not serve it in the clear. The deploy docs must say that no expiry rule may match `formats/`, and that versioning is what brings such an object back |
 
 ### 3. The sealed object
 
@@ -931,14 +937,15 @@ it seals a run again.
 
 ### 8. Opting in, converting, and turning it off
 
-- **`wasmkeep state seal --app T/A --key-is-backed-up`**:
+- **`wasmkeep state seal --app T/A --key-is-backed-up --backups-are-upgraded`**:
   1. refuses unless the gate is open (section 9: the floor and the word
      `sealed-state`) and every live node of the app announces the secrets
      key id;
   2. creates `state-keys/current` as `none`, draws data key 0 (section 2)
      and names it in `current` as `unused`;
   3. waits until every live node says in its heartbeat that it opened key 0;
-  4. checks everything of step 1 again, then moves `current` to `sealed`.
+  4. marks the app's upgrade floor (section 9), checks everything of step 1
+     again, then moves `current` to `sealed`.
      This check is the one that counts: a node of an earlier version, or
      one without the word, reads nothing under `state-keys/`, which harms
      nothing up to here and would write plain history from here on. The
@@ -946,7 +953,7 @@ it seals a run again.
   5. waits until every live node says that it seals the app under key 0, and
      records that moment plus `LATE_WRITES` (40 s) as **T**.
 
-  Each step is one write on the version read before, so there is no state
+  Each write is made on the version read before, so there is no state
   between two of them. Up to step 4 the app goes on in the clear, whatever
   becomes of the command; from step 4 it is sealed, and refuses to go back.
   Run again, the command goes on from the line it finds.
@@ -1001,8 +1008,18 @@ it seals a run again.
 - **Failing closed.** A node of a sealed app with no secrets key, with
   `--no-secrets`, or without a key that opens the current data key:
   refuses the app's events with 503, stops claiming its actors as a
-  draining node does, and reports not ready, naming the key id it lacks.
-  It never writes a plain object for a sealed app.
+  draining node does, and reports not ready. Its log and its heartbeat
+  (`cluster status`) name the key id it lacks; the 503 does not. It never
+  writes a plain object for a sealed app. A version that opens sealed history
+  and does not seal what it writes yet is refused the same way, whatever key it
+  has.
+
+  A read that the credentials are denied says nothing of what is there: S3
+  answers so for an absent object too, to whoever may not list. The node then
+  asks the app's upgrade floor, which it can read, whether the app was ever
+  sealed ([below](#nodes-that-may-not-read-the-keys)). A node that knows the app
+  as sealed refuses it after 30 s of denied reads, and at once at a lease epoch.
+  A bucket that does not answer refuses only what is being acquired.
 
 - **Files.** `state seal` refuses an app whose deployed version uses files
   unless it is given `--files-stay-plain`, and says what that means.
@@ -1045,7 +1062,8 @@ it seals a run again.
     is further on than what was written, it refuses the app when it starts
     (rule 2 below), naming both lines and the mark's file. The operator who
     is sure of the line that was written removes that one file while the node
-    is stopped; nothing else clears a mark. The command says so beforehand.
+    is stopped; but for a restore of the whole app (rule 2), nothing else
+    clears a mark. The command says so beforehand.
 
   A heartbeat is an object of the bucket too. Whoever can write there can add
   a report that makes the command write a stricter line than there was. Taking
@@ -1078,6 +1096,17 @@ requests that build the parts they concern:
    absent included. It refuses it also when `current` is absent and anything
    else is under `state-keys/`.
 
+   The mark is `state-keys-seen/<tenant>/<app>` at the top of the data
+   directory, not in the app's folder there, which `deploy --recreate` has a
+   node remove. It names the bucket prefix and the restore of the whole app
+   (the marker `restored`) that it was made under. Once another restore's
+   marker is there it counts no more: a run of before a rotation, restored where
+   the app was lost, starts from an older line, and that is right. No marker, as
+   after `app delete`, changes nothing, since the data keys and `current` outlive
+   the app: created again, it is still sealed, and its nodes still need the
+   secrets key. So whoever can write both an older `current`
+   and that marker gets past the mark, as they do with a fresh node.
+
    A node that never saw the app cannot tell. So whoever meets a **sealed
    object while `current` is absent, `none` or `unused`** treats the app as
    broken, not that object alone: it refuses the app, names the object, says
@@ -1085,7 +1114,11 @@ requests that build the parts they concern:
    under `formats/<tenant>/<app>/state-keys/`, and that a backup carries
    them. It has read the object's first bytes anyway. One sealed object put
    into an app that was never sealed therefore stops that app: accepted,
-   since the error names the object and the refusal ends once it is gone.
+   since the error names the object and the refusal ends once it is gone. No
+   command of ours leaves one there when it is stopped: a restore writes the
+   keys and `current` before any history, and neither an undo nor an abort
+   takes them back. Another tool that copies the bucket does, until it has
+   copied `formats/`: no node may start on the copy before it is complete.
 3. **These records are as strong as the bucket's permissions, and little
    more.** The MAC keeps a bucket writer from making a line; it does not keep
    them from putting an old one back, or from deleting it, which rule 2
@@ -1127,8 +1160,11 @@ Three rows in the gate table (ADR 0043, section 2):
   word with the first node that announces it.
 - **The heartbeat** gains appended lines, under the table's "extend"
   rule (no gate): the secrets key ids this node holds (ids only), and per
-  app the data key number it seals under and the furthest `current` it saw
-  (its number, oldest number and use). ADR 0016 had no such line; the
+  app the data key numbers it opened, the furthest `current` it saw (its
+  number, oldest number and use), and, if it refuses the app, why and which
+  secrets key it lacks. The number it seals under joins them with the writers.
+  A node writes the line, and the word, only once its version seals state, or
+  after it met a sealed object. ADR 0016 had no such line; the
   commands of sections 7 and 8 need it to refuse instead of turning a
   node into a 503.
 - **Before opt-in**, nothing differs: a mixed cluster across the release
@@ -1140,6 +1176,92 @@ Three rows in the gate table (ADR 0043, section 2):
 - **The next minor version** reads `WKSEAL\x00\x01` and `current` for
   as long as 0.x promises N-1 compatibility; a later sealed form gets a
   new magic and its own row.
+
+#### Nodes that may not read the keys
+
+Until this release a node needed nothing under `state-keys/`, so credentials
+limited by key may not reach it. To refuse every app there would stop apps that
+were never sealed; to serve them all, with a warning, would let such a node write
+a new actor in the clear into a sealed app. Two rules, one for each side of the
+moment an app is sealed:
+
+- **Before: such a node does not announce `sealed-state`**, and says `unread=denied`
+  in its heartbeat. `state seal` asks for the word from every live node, so it
+  refuses, and names the node and the missing permission. A node that has not
+  read yet does not announce the word either.
+- **After: the record of the app's upgrade floor says that the app is sealed.**
+  Its third line, `state-sealed`, is written before any line of `current` that
+  says `sealed` or `sealed-only`, by every command that writes one: `state seal`,
+  `state rotate-key`, `--rewrite-current` and `backup restore`. Nothing removes
+  it. [ADR 0043](0043-rolling-upgrades.md#3-the-floor-record) froze that record's
+  body, and names this exception: why no node or writer of an older version ever
+  meets it, and what its commands that only read say of it.
+
+| The read of `state-keys/` is denied, and the floor | The node |
+|---|---|
+| has no such line, or there is no floor | serves the app as one that is not sealed: a warning, the metric `wasmkeep_state_keys_denied`, and no word |
+| has the line | refuses the app, at once, also one that it was serving in the clear |
+| may not be read, or is of a later form | as if it knew nothing: refused at a lease epoch |
+| does not answer | knows nothing yet, and asks again |
+
+What the node saw itself (rule 2 of section 8) goes before a floor that says
+nothing. So does a line that it read and could not check, for want of its key: the
+app stays refused through reads that are denied after it. A sealed object that it meets is not explained by such a floor: the
+actor is not opened. The floor is asked only when a read is denied: at a lease
+epoch, when the change marker moved, and once a minute. An app whose keys can be
+read costs no request more.
+
+**No node falls between the two.** A node writes its lease, and reads the floor
+after it. `state seal` checks the nodes, draws the key, writes the line in the
+floor, **lists the nodes again**, and only then moves `current` to `sealed`. So a
+node that starts meanwhile finds the line, or is found by the second listing.
+
+If that second listing stops the command, the line stays on an app that is not
+sealed. It harms only nodes that may not read `state-keys/`, which refuse the app
+from then on; every other node reads `unused` there and serves it. The command
+says so, and goes on from there when it is run again. No command takes the line
+off: whether `current` says `unused` and whether another `state seal` is about to
+change that cannot be tested together, on two objects.
+
+**A line that is lost is put back** by `state seal` on an app that is sealed
+already, by an authentic `current`. It asks no node first: the one that needs the
+line, since it may not read `current` and serves the app in the clear, would stop
+its own repair. Without a floor there is nothing to put it in, and the command
+says so: it never makes one up.
+
+**Backups made by an older `wasmkeep`.** Its `backup` reads the floor, refuses the
+record, and completes no run for any app it covers (ADR 0043). That is noticed
+late, so `state seal` refuses without `--backups-are-upgraded`, by which the
+operator says that every machine that makes the backups of the bucket is at the
+release that encrypts, or later. The command cannot look: nothing in the cluster
+says where its backups go. `wasmkeep backup list` shows the version that wrote each
+run of one archive, which helps and proves nothing of a machine that writes to
+another, or has not run since. Of an older version's other commands that only read, `cluster verify`
+and `cluster upgrade status` report the app's floor as unreadable and end with an
+error, `cluster upgrade finalize` refuses that app and goes on with the others,
+`cluster status` warns, and `actor where` goes on without a word. The feed, the
+inspector and `actor export`, `sql` and `history` do not read the floor. A
+restore of an encrypted run marks the floor of its target too, and says there
+what it means for that bucket's backups.
+
+**All of `state-keys/` gone.** A node reads the floor at its start in any case. If
+the line is there and nothing is under `state-keys/`, it refuses the app: an
+expiry rule deleted the keys, or a copy of the bucket is not complete. This holds
+in a build that seals nothing too.
+
+**What stays open:**
+
+| Left by, or made by | A node that never saw the app sealed |
+|---|---|
+| The line beside `current` at `none` or `unused`: a command that died, or somebody who put an old `current` back | serves the app as one that is not sealed. Nothing in the bucket tells the two apart |
+| A line of `current` that says `unused` and names a key that the node does not have: anybody can write one, since only that key checks its MAC | serves it too |
+
+**Against whom.** Whoever can delete the line can as a rule write under
+`state-keys/` too, and gains nothing by it. Credentials that may write the floor
+and not `state-keys/`, as those that only finalize upgrades, could take it off; that
+deceives only a node that is itself denied, on an empty data directory. Adding
+the line stops the same nodes, as anything unreadable written there stops all of
+them.
 
 ### 10. What stays visible
 
@@ -1193,7 +1315,8 @@ name. They can:
   in the same way.
 
 **What stays open** when an authentic `unused` line is put back, or all of
-`state-keys/` is deleted: a node that never saw the app sealed serves it as
+`state-keys/` is deleted and the line `state-sealed` taken out of the app's floor
+with it (section 9): a node that never saw the app sealed serves it as
 one that is not, writes new actors and their history in the clear, and
 acknowledges them, until it meets a first sealed object. Every fresh node is
 such a node: a new machine, or one whose data directory is new.
@@ -1211,9 +1334,9 @@ does not add.
 
 | Case | What happens |
 |---|---|
-| `state seal` dies while its key is drawn, or before `sealed` | The app is not sealed and goes on in the clear: `current` is absent, `none` or `unused`. No object was sealed. Run again, the command goes on |
+| `state seal` dies while its key is drawn, or before `sealed` | The app is not sealed and goes on in the clear: `current` is absent, `none` or `unused`. No object was sealed. Run again, the command goes on. If the app's floor was marked already, only a node that may not read `state-keys/` refuses the app (section 9) |
 | `state seal` dies after `sealed` | The app is sealed, works, and does not go back. `state status` says that the conversion is not finished |
-| All of `state-keys/` is gone, or an older `current` was put back | A node that saw a later one refuses the app. A new one does once it meets a sealed object, naming what is missing and where a copy is (rule 2 of section 8) |
+| All of `state-keys/` is gone, or an older `current` was put back | A node that saw a later one refuses the app, and so does any that starts, if all is gone and the app's floor still says that it is sealed. Otherwise a new one does once it meets a sealed object, naming what is missing and where a copy is (rule 2 of section 8) |
 | `state-keys/current` was altered | Its MAC is wrong: the app is refused by everyone who holds its key |
 | `state-keys/current` is lost, or an older one was put back, and a live node saw a later line | `--rewrite-current` writes what the live nodes report; every other command refuses to carry the older line on |
 | `state-keys/current` is lost, no node is live, and the operator lacks a higher key | `--rewrite-current` refuses, naming the secrets key id |

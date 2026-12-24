@@ -46,6 +46,7 @@ use object_store::{
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce};
 use ring::hmac;
 use ring::rand::{SecureRandom as _, SystemRandom};
+use wasmkeep_cluster::app_format::floor;
 use wasmkeep_cluster::bucket_check::{CheckError, check_conditional_writes};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use zeroize::Zeroizing;
@@ -138,6 +139,31 @@ impl<T: Into<String>> From<T> for NoAnswer {
     fn from(why: T) -> Self {
         Self::Failed(why.into())
     }
+}
+
+/// What a node says while its credentials may not read how `app`
+/// (`tenant/app`) is encrypted, `why` being the bucket's answer, and the app's
+/// upgrade floor does not say that it ever was: it is served all the same.
+#[must_use]
+pub fn denied_warning(app: &str, why: &NoAnswer) -> String {
+    format!(
+        "this node cannot check whether {app} is encrypted in the bucket: {why}. The app was never \
+         encrypted, so it is served as before. But `wasmkeep state seal` refuses while this node \
+         runs, and once the app is encrypted this node refuses it"
+    )
+}
+
+/// What the record of the app's upgrade floor says of its encryption, for a
+/// node that may not read `state-keys/` ([`StateKeys::marked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Marked {
+    /// The app is encrypted, or a command was about to encrypt it.
+    Sealed,
+    /// It never was.
+    Never,
+    /// That record may not be read either, or is not one that this version
+    /// reads.
+    Unclear,
 }
 
 /// Why a data key could not be drawn, wrapped or read. Never holds a key.
@@ -316,6 +342,18 @@ impl StateKeyError {
             | Self::Cipher => false,
         }
     }
+}
+
+/// What `asking` answers within `attempt` for each of its `requests`, one after
+/// the other.
+pub(crate) async fn within<T>(
+    attempt: Duration,
+    requests: usize,
+    asking: impl Future<Output = Result<T, StateKeyError>>,
+) -> Result<T, StateKeyError> {
+    let requests = u32::try_from(requests).unwrap_or(u32::MAX);
+    let answered = tokio::time::timeout(attempt.saturating_mul(requests), asking).await;
+    answered.unwrap_or_else(|_| Err(StateKeyError::Bucket("no answer".into())))
 }
 
 /// What a read found, good or bad, with `?` for a bucket that did not say.
@@ -546,7 +584,7 @@ pub enum Use {
 impl Use {
     const ALL: [Self; 3] = [Self::Unused, Self::Sealed, Self::SealedOnly];
 
-    const fn word(self) -> &'static str {
+    pub(crate) const fn word(self) -> &'static str {
         match self {
             Self::Unused => "unused",
             Self::Sealed => "sealed",
@@ -579,6 +617,26 @@ impl Current {
     #[must_use]
     pub fn is_behind(&self, seen: &Self) -> bool {
         self.number < seen.number || self.oldest < seen.oldest || self.used < seen.used
+    }
+
+    /// The line without its MAC.
+    pub(crate) fn shown(self) -> String {
+        self.text()
+    }
+
+    /// Reads [`Self::shown`].
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split(' ');
+        let current = Self {
+            number: parse_object_name(words.next()?)?,
+            oldest: parse_object_name(words.next()?)?,
+            used: {
+                let word = words.next()?;
+                Use::ALL.into_iter().find(|used| used.word() == word)?
+            },
+        };
+        let whole = words.next().is_none() && current.oldest <= current.number;
+        whole.then_some(current)
     }
 
     fn text(self) -> String {
@@ -627,18 +685,11 @@ impl Line {
 
     fn decode(body: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(body).ok()?.strip_suffix('\n')?;
-        let mut words = text.split(' ');
-        let current = Current {
-            number: parse_object_name(words.next()?)?,
-            oldest: parse_object_name(words.next()?)?,
-            used: {
-                let word = words.next()?;
-                Use::ALL.into_iter().find(|used| used.word() == word)?
-            },
-        };
-        let mac = unhex(words.next()?)?;
-        let whole = words.next().is_none() && current.oldest <= current.number;
-        whole.then_some(Self { current, mac })
+        let (current, mac) = text.rsplit_once(' ')?;
+        Some(Self {
+            current: Current::parse(current)?,
+            mac: unhex(mac)?,
+        })
     }
 
     fn check(&self, key: &DataKey, place: &Place<'_>) -> Result<(), StateKeyError> {
@@ -694,6 +745,10 @@ pub enum Glance {
     /// How the app stands, as written.
     Stands(Current),
 }
+
+/// How an app stands, and the data key that its line names, or why that does
+/// not open: see [`StateKeys::stand`].
+pub(crate) type Stand = (Current, Result<DataKey, StateKeyError>);
 
 /// An app's data keys in the bucket.
 #[derive(Debug, Clone)]
@@ -768,11 +823,115 @@ impl StateKeys {
         })
     }
 
+    /// What the record of the app's upgrade floor says of its encryption
+    /// ([`Self::mark`]).
+    ///
+    /// # Errors
+    /// [`StateKeyError::Bucket`]: no answer.
+    pub(crate) async fn marked(&self) -> Result<Marked, StateKeyError> {
+        let key = self.under_prefix(&floor::relative_key(&self.tenant, &self.app));
+        let failed = bucket("read", key.as_ref());
+        let body = match self.store.get(&key).await {
+            Ok(found) => crate::apps::bounded_bytes(found, MAX_OBJECT)
+                .await
+                .map_err(&failed)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(Marked::Never),
+            Err(e) => match failed(e) {
+                StateKeyError::Bucket(NoAnswer::Denied { .. }) => return Ok(Marked::Unclear),
+                e => return Err(e),
+            },
+        };
+        // `None`: longer than any.
+        let record = body.map(|body| floor::decode_record(Some(&body)));
+        Ok(match record {
+            Some(Ok(Some(record))) if record.sealed => Marked::Sealed,
+            Some(Ok(_)) => Marked::Never,
+            Some(Err(_)) | None => Marked::Unclear,
+        })
+    }
+
+    /// Says in the record of the app's upgrade floor that the app is encrypted.
+    /// Every line that says `sealed` comes after it, so a node that may not read
+    /// that line, and reads the floor, never takes the app for one that is not
+    /// encrypted. It stays for good, and the floor as it is.
+    async fn mark(&self) -> Result<(), StateKeyError> {
+        let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        let key = floor::relative_key(&self.tenant, &self.app);
+        match floor::mark(&bucket, &key).await {
+            Ok(true) => Ok(()),
+            // Every command asked for a floor before it got here.
+            Ok(false) => Err(StateKeyError::Bucket(
+                format!(
+                    "the app has no upgrade floor any more ({}): nothing written",
+                    self.under_prefix(&key)
+                )
+                .into(),
+            )),
+            Err(e) => Err(StateKeyError::Bucket(e.to_string().into())),
+        }
+    }
+
+    /// The record that every app has by the time a command seals it, as of one
+    /// that never had any.
+    #[cfg(test)]
+    pub(crate) async fn with_floor(self) -> Self {
+        let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        let key = floor::relative_key(&self.tenant, &self.app);
+        let raised = floor::raise(&bucket, &key, floor::ABSENT).await;
+        assert!(raised.is_ok(), "{raised:?}");
+        self
+    }
+
+    /// How the app stands for a node, and the data key that `current` names,
+    /// which proves it; or why that does not open. `None`: the app has no data
+    /// key. `whole` is [`Self::current`]'s read, and without it
+    /// [`Self::glance`]'s: an absent line is then `None`, whatever is beside it.
+    /// It has `attempt` for each request that it makes; most answers take one or
+    /// three.
+    ///
+    /// # Errors
+    /// The bucket's, and what is wrong with the line alone.
+    pub(crate) async fn stand(
+        &self,
+        keys: &[SecretsKey],
+        whole: bool,
+        attempt: Duration,
+    ) -> Result<Option<Stand>, StateKeyError> {
+        let found = within(attempt, 1, self.fetch(CURRENT)).await?;
+        let line = match found {
+            Some((body, _)) => decode_current(&body)?,
+            // The folder, and the line once more.
+            None if whole => within(attempt, 2, self.beside(None)).await?.0,
+            None => None,
+        };
+        let Some(line) = line else {
+            return Ok(None);
+        };
+        // Who has no key has nothing to ask for an app that is not sealed.
+        let key = if keys.is_empty() && line.current.used == Use::Unused {
+            Err(StateKeyError::NoSecretsKey)
+        } else {
+            // A copy for each secrets key, the reservation, and the listing that
+            // says under which keys there is one.
+            answered(within(attempt, keys.len() + 2, self.check(keys, &line)).await)?
+        };
+        Ok(Some((line.current, key)))
+    }
+
     /// [`Self::current`], and the version of the object, if it is there.
     async fn current_version(
         &self,
     ) -> Result<(Option<Line>, Option<UpdateVersion>), StateKeyError> {
-        let mut found = self.fetch(CURRENT).await?;
+        let found = self.fetch(CURRENT).await?;
+        self.beside(found).await
+    }
+
+    /// The line and its version, `found` being what one read of it gave: absent,
+    /// it is so only with nothing beside it.
+    async fn beside(
+        &self,
+        mut found: Option<(Vec<u8>, UpdateVersion)>,
+    ) -> Result<(Option<Line>, Option<UpdateVersion>), StateKeyError> {
         if found.is_none() {
             let folder = StorePath::from(self.base());
             let beside = self.store.list(Some(&folder)).try_next().await;
@@ -1146,13 +1305,17 @@ impl StateKeys {
         self.announce().await
     }
 
-    /// Writes `next` in place of `before`, as read in `version`.
+    /// Writes `next` in place of `before`, as read in `version`; the
+    /// [mark](Self::mark) first, if it says `sealed`.
     async fn replace_current(
         &self,
         before: Option<Line>,
         version: UpdateVersion,
         next: Line,
     ) -> Result<(), StateKeyError> {
+        if next.current.used > Use::Unused {
+            self.mark().await?;
+        }
         let mut last = None;
         for sent in 0..SENDS {
             tokio::time::sleep(PAUSE * sent).await;

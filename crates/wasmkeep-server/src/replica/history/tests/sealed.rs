@@ -147,7 +147,7 @@ impl App {
         Self {
             f,
             key: SecretsKey::generate().unwrap(),
-            keys,
+            keys: keys.with_floor().await,
         }
     }
 

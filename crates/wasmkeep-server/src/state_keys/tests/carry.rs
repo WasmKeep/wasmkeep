@@ -9,6 +9,7 @@ fn needs(numbers: &[u64]) -> BTreeSet<u64> {
 /// drawn under `keys`, `count` of them, and which stands as `used`.
 async fn app_of(prefix: &str, keys: &[SecretsKey], count: u64, used: Use) -> StateKeys {
     let app = StateKeys::new(Arc::new(InMemory::new()), prefix, "acme", "shop");
+    let app = app.with_floor().await;
     app.first(keys).await.unwrap();
     let unused = current(0, 0, Use::Unused);
     if used != Use::Unused {
@@ -171,6 +172,7 @@ async fn no_failure_leaves_a_target_half_keyed() {
                     let line = current(0, 0, Use::Sealed);
                     let key = app.read(&keys, 0).await.unwrap();
                     let line = line.sign(&key, &place()).unwrap().encode();
+                    app.mark().await.unwrap();
                     put_raw(&app, CURRENT, &line).await;
                 }
                 let mut given = theirs.clone();

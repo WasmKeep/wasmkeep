@@ -1105,6 +1105,12 @@ pub(super) fn render_page(
             &m.placement_apart,
         ),
         (
+            "wasmkeep_state_keys_denied",
+            "gauge",
+            "1 while this node may not read how an app is encrypted in the bucket (ADR 0051), by tenant and app.",
+            &m.state_keys_denied,
+        ),
+        (
             "wasmkeep_placement_spread_total",
             "counter",
             "Wake-ups of a big room's edge spread over the live nodes (ADR 0040), by tenant, app and outcome.",

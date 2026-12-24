@@ -1127,7 +1127,7 @@ async fn a_request_that_fails_leaves_a_restore_to_resume() {
         let mut args = app.args(&case.run, case.before.is_some());
         args.bucket = case.bucket.into();
         let mut failed = 0;
-        let some = one_in(52);
+        let some = one_in(38);
         let each = |n| [(n, false), (n + some / 2, true)];
         for (nth, lost) in (0..600).step_by(some).flat_map(each) {
             let at = format!("{}, request {nth} failed, lost {lost}", case.name);

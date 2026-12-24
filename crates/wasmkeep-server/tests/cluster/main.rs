@@ -163,6 +163,11 @@ mod restore_wait;
 mod room;
 #[path = "routing.rs"]
 mod routing;
+// Seals an app's history as the CLI's tests do.
+#[path = "../../../wasmkeep-cli/tests/support/sealed_app.rs"]
+mod sealed_app;
+#[path = "sealed_state.rs"]
+mod sealed_state;
 #[path = "shard_target.rs"]
 mod shard_target;
 #[path = "signed_calls.rs"]

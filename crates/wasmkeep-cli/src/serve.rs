@@ -803,6 +803,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     }
     let mut follow = None;
     let mut follow_secrets = None;
+    // The same keys open the app's encrypted state (ADR 0051).
+    let mut state_secrets = Vec::new();
     if !args.actors.is_empty() || args.app.is_some() {
         let mut classes = Vec::new();
         for (class, path) in &args.actors {
@@ -941,6 +943,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                     tracing::info!(seq, "secrets opened");
                     config.secrets = set.clone();
                 }
+                state_secrets.clone_from(&keys);
                 follow_secrets = Some((secrets, keys, opened.map(|(seq, _)| seq)));
             }
             for (class, wasm) in deployed.classes {
@@ -1016,6 +1019,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             // (ADR 0028).
             cluster.follows_app = args.app.is_some();
             cluster.reads_secrets = !args.no_secrets;
+            cluster.sealing.secrets.clone_from(&state_secrets);
             cluster.placement = !args.no_placement;
             cluster.wasi3 = args.experimental_wasi_0_3;
             cluster.rebalance = !args.no_rebalance;

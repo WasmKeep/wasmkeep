@@ -42,6 +42,7 @@ mod placing;
 pub(crate) mod pool_claims;
 mod process;
 pub(crate) mod removing;
+pub(crate) mod sealing;
 mod signing;
 mod view;
 pub(crate) mod witness;
@@ -247,6 +248,9 @@ pub struct ClusterConfig {
     /// This node reads the app's secrets from the bucket (heartbeat line
     /// 10, ADR 0016); `false` with `--no-secrets`.
     pub reads_secrets: bool,
+    /// What an app whose state is encrypted in the bucket asks of this node
+    /// (ADR 0051): its secrets keys.
+    pub sealing: sealing::SealingConfig,
     /// The WasmKeep version this node announces and judges other nodes'
     /// versions and the app's upgrade floor by (ADR 0043): `None` for
     /// this build's ([`crate::VERSION`]). Tests set it to stand for a node
@@ -413,6 +417,7 @@ impl ClusterConfig {
             snapshot_retry_min: crate::replica::SNAPSHOT_RETRY_MIN,
             restore_budget: crate::replica::RESTORE_BUDGET,
             reads_secrets: true,
+            sealing: sealing::SealingConfig::default(),
             version: None,
             failover_wait: None,
             failover_wait_max: crate::http::ServeLimits::default().max_connections / 4,
@@ -763,6 +768,8 @@ pub(crate) struct Cluster {
     no_alarm_peers: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// See [`Cluster::secrets_blocked`].
     secrets_blocked: std::sync::atomic::AtomicBool,
+    /// How the app's state is encrypted in the bucket (ADR 0051).
+    sealing: Arc<sealing::Sealing>,
     /// See [`Cluster::stopping`].
     stopping: std::sync::atomic::AtomicBool,
     /// Placement at wake-up is on ([`ClusterConfig::placement`]).
@@ -1245,6 +1252,14 @@ impl Cluster {
         if !config.withhold_witness && transport.tls.is_some() {
             membership.set_witness_enabled(true);
         }
+        let sealing = Arc::new(sealing::Sealing::new(
+            &store,
+            &StateRoot::new(&config.prefix, root.tenant(), root.app()),
+            config.sealing.clone(),
+            lease_attempt(&config.lease),
+        ));
+        let said = Arc::clone(&sealing);
+        membership.set_sealed_source(Box::new(move || said.said()));
         let skew = config.lease.max_skew_ms();
         let cluster = Arc::new(Self {
             serves: serves.to_owned(),
@@ -1350,6 +1365,7 @@ impl Cluster {
             suspects: Mutex::new(HashMap::new()),
             no_alarm_peers: Mutex::new(HashMap::new()),
             secrets_blocked: std::sync::atomic::AtomicBool::new(false),
+            sealing,
             stopping: std::sync::atomic::AtomicBool::new(false),
             lease_config: config.lease,
             lease_every: lease_every(config.heartbeat, &config.lease),
@@ -1776,7 +1792,7 @@ impl Cluster {
             .collect();
         // This node, unless it drains; and always if no other node is
         // left, so no entry is nobody's shard.
-        if (delivers(&self.node_id, None) && !self.secrets_blocked()) || nodes.is_empty() {
+        if (delivers(&self.node_id, None) && !self.refuses_app()) || nodes.is_empty() {
             nodes.push(self.node_id.clone());
         }
         nodes.sort_unstable();

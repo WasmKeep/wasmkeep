@@ -96,6 +96,10 @@ pub(crate) enum ReplicaError {
     /// (503).
     #[error("the actor waits for its witness: {0}")]
     Witness(String),
+    /// This node cannot open the actor's encrypted history now, or refuses the
+    /// app (ADR 0051): nothing activated (503).
+    #[error("encrypted history: {0}")]
+    Keys(String),
 }
 
 /// `d` plus a uniform 0 to 20 percent (ADR 0035, section 3).

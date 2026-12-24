@@ -1764,6 +1764,14 @@ impl ActorService {
         if inner.secrets_blocked.load(Ordering::Acquire) {
             return Some("cannot open the app's secrets");
         }
+        // The log and `cluster status` say why, with the secrets key it lacks.
+        if inner
+            .cluster
+            .as_ref()
+            .is_some_and(|c| c.sealing().blocked())
+        {
+            return Some("cannot serve the app's encrypted state");
+        }
         None
     }
 }
