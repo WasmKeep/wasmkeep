@@ -276,7 +276,9 @@ time. In the two-hour kill test of 0.18.2 the median restore took about 6 s.
   Nothing is written to the disk.
 - **Bounds.** 64 MiB on a node and 8 MiB for an actor. 16 actors and 16 requests
   at once on a node, listings included, which wait while restores use more than
-  half of their reads. Without room left on the node nothing is begun. The
+  half of their reads. Without room left on the node nothing is begun, and nothing
+  is read of an actor whose listing shows more than 4,096 objects, nor of an object
+  without an `ETag`. An object keeps its room until the restore applied it. The
   objects go after 45 s, and an actor is read early once in ten minutes, unless
   the node restored it since. Each surviving node may read the same actor, and
   one of them does so for nothing.

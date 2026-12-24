@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.18.3](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.3).
+published release is [0.18.4](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.4).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
@@ -17,7 +17,7 @@ a guarantee that every item will ship in the next version.
 **0.18 is the current line; 0.19 is being built.** 0.18.0 brought restores that
 check first and limits that hold, with no new storage format:
 [upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says what can stop a node or
-an app that worked on 0.17. Three patches followed, all worth having soon:
+an app that worked on 0.17. Four patches followed, all worth having soon:
 
 - **[0.18.1](docs/changelog/0.18.1.md):** a write with `RETURNING` that answered an
   error could be there all the same, and a group of writes under a `SAVEPOINT`
@@ -28,6 +28,10 @@ an app that worked on 0.17. Three patches followed, all worth having soon:
 - **[0.18.3](docs/changelog/0.18.3.md):** an idle limit no longer deletes the parts
   of a sharded map; if you set `expire-after-idle` on one, take it off first.
   `actor restore --from` finds every actor of a backup.
+- **[0.18.4](docs/changelog/0.18.4.md):** an idle limit no longer deletes the parts of
+  an aggregation tree or of a large room, `actor delete` can no longer delete an actor
+  created after it answered, and the snapshot script of our guide for a single server
+  copies the databases: until now its copies held no data. Build C and D actors again.
 
 What 0.18.0 itself changed:
 

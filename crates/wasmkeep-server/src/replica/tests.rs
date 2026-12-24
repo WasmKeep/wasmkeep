@@ -163,7 +163,7 @@ async fn changes_that_do_not_follow_the_head_are_refused_for_good() {
 struct LapseOnWrite {
     inner: InMemory,
     validity: Arc<crate::cluster::NodeValidity>,
-    /// Lapse at the first batch of deletes instead (an idle pass).
+    /// Lapse at the first answered delete instead (an idle pass).
     on_delete: bool,
 }
 
@@ -213,10 +213,16 @@ impl ObjectStore for LapseOnWrite {
         &self,
         locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
-        if self.on_delete {
-            self.validity.invalidate();
-        }
-        self.inner.delete_stream(locations)
+        use futures_util::StreamExt as _;
+        let lapses = self.on_delete.then(|| Arc::clone(&self.validity));
+        let deleted = self.inner.delete_stream(locations);
+        deleted
+            .inspect(move |_| {
+                if let Some(validity) = &lapses {
+                    validity.invalidate();
+                }
+            })
+            .boxed()
     }
 
     fn list(
@@ -614,8 +620,9 @@ async fn a_create_refused_with_nothing_there_is_sent_again() {
 /// `idle_collectable` gives for the released generation, below the
 /// newest snapshot of that generation with its segment, and keeps
 /// that snapshot, its segment and every later generation's object.
-/// The lease is checked before each batch: one that lapses during the
-/// first stops the deletes there. With no snapshot of the generation,
+/// The lease is checked before each batch, and while one is under way: one
+/// that lapses during the first stops the deletes there, inside that batch
+/// (its client may send it again long after). With no snapshot of the generation,
 /// nothing is deleted.
 #[tokio::test]
 async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_lapse() {
@@ -698,8 +705,8 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
         }
     ));
     assert_eq!(count().await, 253);
-    // 249 segments and one snapshot below 250: three batches, of
-    // which the first runs and lapses the lease.
+    // 249 segments and one snapshot below 250: three batches, of which the
+    // first lapses the lease at its first answer.
     let done = collector
         .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false)
         .await
@@ -711,13 +718,14 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
                 generation: 2,
                 txid: 250
             },
-            deleted: COLLECT_BATCH,
+            deleted: 1,
             kept: 0,
-            left: 250 - COLLECT_BATCH,
+            left: 249,
             stopped: false,
         }
     );
-    assert_eq!(count().await, 253 - COLLECT_BATCH);
+    let gone = 253 - count().await;
+    assert!((1..COLLECT_BATCH).contains(&gone), "{gone} deleted");
     assert!(matches!(
         collector
             .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false)
@@ -744,7 +752,7 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
                 txid: 250
             },
             deleted: 0,
-            kept: 250 - COLLECT_BATCH,
+            kept: 250 - gone,
             left: 0,
             stopped: false,
         }

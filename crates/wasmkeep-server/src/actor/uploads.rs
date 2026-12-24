@@ -1005,8 +1005,9 @@ impl ActorState {
             (enabled, self.cluster.clone(), self.batched_replica())
         {
             let mut replica = slot.lock().await;
+            let epoch = replica.lease_epoch();
             replica.set_alarm_index(
-                crate::replica::AlarmIndex::of(cluster, self.address.clone()),
+                crate::replica::AlarmIndex::of(cluster, self.address.clone(), epoch),
                 named,
             );
             // A failed snapshot's wait a restore set aside, the hold due

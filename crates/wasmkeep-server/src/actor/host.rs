@@ -305,7 +305,8 @@ impl ActorHost {
             self.with_db(move |db| db.set_meta(ALARM_INDEXED_KEY, &value))
                 .await?
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
-            retired = indexed.map(|p| (cluster, address, p, generation));
+            let epoch = replica.lease_epoch();
+            retired = indexed.map(|p| (cluster, address, p, generation, epoch));
         }
         let captured = self.take_changes_retrying().await?;
         let shipped = match captured {
@@ -326,11 +327,11 @@ impl ActorHost {
         // (R2), unless a newer owner wrote it (R3). Acknowledged on a
         // witness (ADR 0046), the bucket may not have it yet: the entry
         // stays, as one whose removal failed does.
-        if let Some((cluster, address, previous, generation)) = retired
+        if let Some((cluster, address, previous, generation, epoch)) = retired
             && replica.backlog_empty()
             && alarm_index::may_delete(&previous, generation)
         {
-            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous]).await;
+            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous], epoch).await;
         }
         Ok(Ok(changed))
     }
@@ -407,7 +408,8 @@ impl ActorHost {
             self.with_db(move |db| db.set_meta(ALARM_INDEXED_KEY, &value))
                 .await?
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
-            retired = indexed.map(|p| (cluster, address, p, generation));
+            let epoch = replica.lease_epoch();
+            retired = indexed.map(|p| (cluster, address, p, generation, epoch));
         }
         let captured = self.take_changes_retrying().await?;
         let shipped = match captured {
@@ -426,10 +428,10 @@ impl ActorHost {
         if let Err(e) = replica.drain_backlog(None).await {
             return Ok(Err(stopped(&e)));
         }
-        if let Some((cluster, address, previous, generation)) = retired
+        if let Some((cluster, address, previous, generation, epoch)) = retired
             && alarm_index::may_delete(&previous, generation)
         {
-            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous]).await;
+            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous], epoch).await;
         }
         Ok(Ok(()))
     }

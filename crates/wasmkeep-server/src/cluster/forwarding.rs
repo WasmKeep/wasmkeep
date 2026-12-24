@@ -585,6 +585,8 @@ impl Cluster {
         // below hashes every header of the client's, this one included.
         // Changed after, the proof would fail at the owner.
         let hop = crate::traces::hop(kind, &self.node_id, owner, req);
+        // Before the proof, which is of one moment.
+        self.before_a_forward(owner, &base).await;
         if self.sign_admission(owner, &path, req).await.is_err() {
             return Err(Box::new(unavailable(
                 "cannot authenticate ingress admission; retry\n",
@@ -649,6 +651,9 @@ impl Cluster {
                 // later for this node's actors may be kept (`keep`). This
                 // one is answered as ever.
                 self.failover.connect_failed(owner, &e);
+                if never_read_by_peer(&base, &e) {
+                    self.distrusted_by(owner);
+                }
                 tracing::warn!(owner, error = %e, "forwarding failed");
                 failed_forward(&base, &e)
             }

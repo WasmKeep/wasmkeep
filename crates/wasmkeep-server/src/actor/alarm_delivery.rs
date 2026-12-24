@@ -424,6 +424,16 @@ impl ActorState {
         self.held.as_ref().and_then(|h| h.lease().generation())
     }
 
+    /// The epoch of this node's lease that this actor is held in; without a
+    /// hold, the lease's as of now.
+    pub(super) fn hold_epoch(&self) -> u64 {
+        match (&self.held, &self.cluster) {
+            (Some(held), _) => held.lease().view().epoch(),
+            (None, Some(cluster)) => cluster.lease_epoch(),
+            (None, None) => 0,
+        }
+    }
+
     /// Whether this node may write the actor's alarm index entries: it
     /// holds a valid lease and replication is healthy (so everything the
     /// actor's database records is in the bucket). Returns the lease
@@ -523,11 +533,14 @@ impl ActorState {
         if !cluster.no_history(&self.address).await {
             return false;
         }
-        if settled
-            && self
-                .remove_leftovers(&cluster, hint, record.generation)
-                .await
-        {
+        let removed = settled
+            && tokio::time::timeout(
+                LEFTOVERS_WITHIN,
+                self.remove_leftovers(&cluster, hint, record.generation),
+            )
+            .await
+            .unwrap_or(false);
+        if removed {
             self.alarms.clear(self.address.clone());
         } else {
             self.pause_sweeps();
@@ -536,14 +549,19 @@ impl ActorState {
     }
 
     /// Removes the entries due at `hint` of holds up to `generation`, which
-    /// nothing names ([`Self::nothing_left`]). `false`: some stay.
+    /// nothing names ([`Self::nothing_left`]), [`ENTRIES_AT_ONCE`] at most:
+    /// what is left after them is still due, and the next sweep delivers it
+    /// again. `false`: some of these stay.
     async fn remove_leftovers(
         &mut self,
         cluster: &Arc<Cluster>,
         hint: u64,
         generation: u64,
     ) -> bool {
-        let Ok(entries) = cluster.alarm_entries_at(&self.address, hint).await else {
+        // Nothing is held here: the lease as of now, before any is chosen.
+        let epoch = cluster.lease_epoch();
+        let entries = cluster.alarm_entries_at(&self.address, hint, ENTRIES_AT_ONCE);
+        let Ok(entries) = entries.await else {
             return false;
         };
         if entries.is_empty() {
@@ -563,7 +581,10 @@ impl ActorState {
                 all = false;
                 continue;
             }
-            match cluster.delete_alarm_entry(&self.address, entry).await {
+            match cluster
+                .delete_alarm_entry(&self.address, entry, epoch)
+                .await
+            {
                 Ok(()) => {
                     tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), ?entry, "removed an alarm entry of an actor with nothing left");
                 }
@@ -898,7 +919,7 @@ impl ActorState {
     /// finishes behind it ([`delete_behind`]).
     pub(super) async fn retire_alarm_entry(&mut self, stale: Option<Entry>) {
         if let Some((cluster, stale)) = self.retirable(stale).await {
-            delete_behind(&cluster, &self.address, vec![stale]).await;
+            delete_behind(&cluster, &self.address, vec![stale], self.hold_epoch()).await;
         }
     }
 
@@ -907,7 +928,7 @@ impl ActorState {
     /// actor up or answers an operator next.
     pub(super) async fn retire_alarm_entry_now(&mut self, stale: Option<Entry>) {
         if let Some((cluster, stale)) = self.retirable(stale).await {
-            delete_entry(&cluster, &self.address, &stale).await;
+            delete_entry(&cluster, &self.address, &stale, self.hold_epoch()).await;
         }
     }
 
@@ -996,7 +1017,9 @@ impl ActorState {
         let Some((cluster, generation)) = self.may_index().await else {
             return true;
         };
-        let listed = match cluster.alarm_entries_at(&self.address, hint).await {
+        // What a page leaves is still due: the next sweep delivers it again.
+        let listed = cluster.alarm_entries_at(&self.address, hint, ENTRIES_AT_ONCE);
+        let listed = match listed.await {
             Ok(listed) => listed,
             Err(e) => {
                 tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "listing stale alarm entries failed");
@@ -1013,8 +1036,9 @@ impl ActorState {
             alarm_index::entries_to_clear(hint, &listed, indexed.as_ref(), generation)
                 .into_iter()
                 .partition(|e| e.tag.is_none());
-        delete_behind(&cluster, &self.address, legacy).await;
-        delete_behind(&cluster, &self.address, stale).await;
+        let epoch = self.hold_epoch();
+        delete_behind(&cluster, &self.address, legacy, epoch).await;
+        delete_behind(&cluster, &self.address, stale, epoch).await;
         true
     }
 
@@ -1163,8 +1187,8 @@ impl ActorState {
 
 /// Removes `entry` of `address` from the index; one that stays costs one
 /// wake-up when it comes due.
-async fn delete_entry(cluster: &Cluster, address: &ActorAddress, entry: &Entry) {
-    if let Err(e) = cluster.delete_alarm_entry(address, entry).await {
+async fn delete_entry(cluster: &Cluster, address: &ActorAddress, entry: &Entry, epoch: u64) {
+    if let Err(e) = cluster.delete_alarm_entry(address, entry, epoch).await {
         tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), error = %e, "removing a stale alarm entry failed");
     }
 }
@@ -1172,7 +1196,11 @@ async fn delete_entry(cluster: &Cluster, address: &ActorAddress, entry: &Entry) 
 /// Removes `entries`, which no state in the bucket names any more, without
 /// their actor waiting for the DELETEs (ADR 0009, amendment of 2026-12-23; as
 /// a batched hold's do on their upload task, ADR 0034, section 9). A late one
-/// removes nothing newer: a tagged key is never written again (R1). Waited
+/// removes nothing newer: no actor writes a tagged key again (R1), and a
+/// restore of the whole app, which does, waits for what was sent under this
+/// node's lease; none is sent after the lease of `epoch`, the hold's that chose
+/// them, whatever lease this node has by then
+/// ([`Cluster::delete_alarm_entry`]). Waited
 /// for when one is a legacy key, which a node of an older version may write
 /// again, and when [`crate::cluster::ALARM_DELETES`] such calls of this app
 /// are under way on this node: a bucket that answers none slows the actors
@@ -1182,6 +1210,7 @@ pub(super) async fn delete_behind(
     cluster: &Arc<Cluster>,
     address: &ActorAddress,
     entries: Vec<Entry>,
+    epoch: u64,
 ) {
     if entries.is_empty() {
         return;
@@ -1190,7 +1219,7 @@ pub(super) async fn delete_behind(
     let room = Arc::clone(&cluster.alarm_deletes).try_acquire_owned();
     let Some(room) = room.ok().filter(|_| !legacy) else {
         for entry in &entries {
-            delete_entry(cluster, address, entry).await;
+            delete_entry(cluster, address, entry, epoch).await;
         }
         return;
     };
@@ -1198,7 +1227,7 @@ pub(super) async fn delete_behind(
     let context = crate::traces::current();
     tokio::spawn(crate::traces::scope(context, async move {
         for entry in &entries {
-            delete_entry(&cluster, &address, entry).await;
+            delete_entry(&cluster, &address, entry, epoch).await;
         }
         drop(room);
     }));
@@ -1224,6 +1253,16 @@ pub(super) fn retry_at(limits: &EventLimits, failures: u32) -> u64 {
         .min(limits.retry_max);
     now_ms().saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
 }
+
+/// Most entries of one actor due at one time that a delivery lists and
+/// removes. One is the rule; each first upload that failed leaves one more,
+/// and a delivery holds one of the node's few slots meanwhile.
+pub(super) const ENTRIES_AT_ONCE: usize = 32;
+
+/// How long a delivery that finds nothing of its actor may spend on the
+/// entries left ([`ActorState::nothing_left`]); past it, they are tried again
+/// after a pause.
+const LEFTOVERS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Most alarms one sweep delivers on a node, and most index entries it
 /// reads; the next sweep resumes where this one stopped, so entries no node

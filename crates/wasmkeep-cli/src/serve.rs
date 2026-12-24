@@ -828,13 +828,14 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             config.blob_epoch = blob_epoch;
             config.witness_epoch = Some(witness_epoch);
             // Once per process (ADR 0030, section 4).
-            config.blob_links.presigner = rt.block_on(wasmkeep_cli::blob_links::presigner(
+            config.blob_links.presigner = wasmkeep_cli::blob_links::presigner(
+                rt.handle(),
                 args.blob_links,
                 bucket,
                 args.blob_link_endpoint.as_deref(),
                 &app_store,
                 &prefix,
-            ))?;
+            )?;
             // Before the first deploy: wait for one, as a running node
             // waits for the next (nothing below can start without it).
             let Some((current, deployed)) = rt.block_on(async {

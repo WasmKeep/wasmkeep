@@ -1690,6 +1690,30 @@ async fn a_clean_stop_waits_for_the_replaced_alarm_entries_to_go() {
     assert_eq!(index_entries_for_x(&flaky.inner).await.len(), 1);
 }
 
+/// A DELETE the bucket has not taken when the app stops here ends with the
+/// node's lease, though the process goes on (it may serve other apps): a restore
+/// of the whole app writes the entry again under the same key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_alarm_entrys_delete_does_not_outlive_the_nodes_lease() {
+    let (a, flaky, _data) = node_with_an_alarm().await;
+    let before = index_entries_for_x(&flaky.inner).await;
+    flaky.block_alarm_deletes.send_replace(true);
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=90000000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("the DELETE is sent", async || {
+        flaky.alarm_deletes_sent.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // As for a restore's fence.
+    a.service.stop_for_deleted_app().await;
+    // The restore wrote it again, and the bucket takes DELETEs again.
+    assert!(index_entries_for_x(&flaky.inner).await.contains(&before[0]));
+    flaky.block_alarm_deletes.send_replace(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let left = index_entries_for_x(&flaky.inner).await;
+    assert!(left.contains(&before[0]), "deleted late: {left:?}");
+}
+
 /// An entry goes only once what replaced it is in the bucket: with the
 /// event's segment held, its new entry is listed and the old one stays; a
 /// failed upload gives the actor up and leaves both.
@@ -1827,6 +1851,54 @@ async fn a_leftover_entry_of_an_erased_actor_goes_with_one_write_of_its_record()
     super::removal::within("erased again", Duration::from_secs(40), gone).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(gone().await, "written again after its removal");
+}
+
+/// Many entries of one actor for one time, each DELETE slow: a delivery
+/// removes some, and gives the actor and its slot back before the others, which
+/// the next ones remove.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_row_of_leftover_entries_goes_in_several_deliveries() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&shared, "default", "default").await;
+    let flaky = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    flaky.delay_alarm_deletes_ms.store(50, Ordering::SeqCst);
+    let seen: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: None,
+        generation: 1_000,
+        recorded: None,
+    };
+    let due = epoch_ms() - 10_000;
+    for name in ["row", "asked"] {
+        let key = object_store::path::Path::from(test_key(Family::Owners, &format!("t/{name}")));
+        shared.put(&key, record.encode().into()).await.unwrap();
+        let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        for generation in 1..=120 {
+            let entry = format!("{due:015}/t.t/{hex}/{generation:020}-ab");
+            let entry = object_store::path::Path::from(test_key(Family::Alarms, &entry));
+            let empty = object_store::PutPayload::new();
+            shared.put(&entry, empty).await.unwrap();
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    let a = sweeping("a", data.path(), &seen).await;
+    let left = async |name| index_entries_for(&shared, name).await.len();
+    super::removal::within("the first go", Duration::from_secs(20), async || {
+        left("asked").await < 120
+    })
+    .await;
+    // Whoever asks for the actor waits for one delivery's share, not for all.
+    let asked = std::time::Instant::now();
+    let r = send(a.addr, "GET", "/actor/t/asked/fired", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "0"));
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+    super::removal::within("all go", Duration::from_secs(60), async || {
+        left("row").await + left("asked").await == 0
+    })
+    .await;
+    assert!(actor_keys(&shared, "row").await.is_empty());
 }
 
 /// The same entry while a first upload of its hold may still be on its way:

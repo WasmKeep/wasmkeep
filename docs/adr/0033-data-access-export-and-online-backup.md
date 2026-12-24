@@ -779,8 +779,9 @@ have no tombstone. Then, in this order:
    database names. For each actor whose database holds an alarm at `a`:
    create the entry its `alarm_indexed` names, exactly that key (a
    tagged key with its generation and nonce, or a legacy key as a
-   legacy key); and if that entry's time is not `a`, or there is none,
-   also create a fresh tagged entry at `a`, generation 0, new nonce.
+   legacy key), and always a fresh tagged entry at `a`, generation 0, with
+   the restore's nonce (until 2026-12-24, only if the named entry's time was
+   not `a`, or there was none).
    ADR 0009 documents states whose named entry is at another time than
    the committed alarm (a new entry written but not yet named when the
    event was replicated): rebuilding the named entry alone would leave
@@ -788,7 +789,17 @@ have no tombstone. Then, in this order:
    Writing an entry the history once named, a key an earlier request may
    have deleted, would break R1 in a live root. Here it is safe: the root
    is empty or cleared, and no writer of that root is live (step 0, and
-   `LATE_WRITES` in place). Both entries' generations are at or below the
+   `LATE_WRITES` in place). In place, that rests on no node sending a DELETE
+   after its lease. Nodes of 0.18 and before do: the DELETE of a replaced entry
+   went on behind a batched actor, sent again after each error for minutes, in
+   a process that outlives the app's stop. The fresh entry is a key nobody ever
+   deleted, so the alarm is listed whatever becomes of the named one. It costs
+   one PUT, and one wake-up after the alarm fired. **The history has no second
+   key:** it is written under the names it had, and a node of 0.18 or before may
+   still delete one of them, from a collection's batch that the bucket answered
+   with errors (ADR 0012). So an in-place restore is safe from a late DELETE
+   only once every node of the app runs 0.19 since before the restore; with
+   older ones, stop their processes first. Both entries' generations are at or below the
    marker's seed, so any holder to come may retire them (R3). An entry
    whose alarm has moved since is delivered to an actor without that
    alarm, which runs nothing (ADR 0028's `er04`).
@@ -935,6 +946,38 @@ outcome written) deletes the request and its staged object, rewrites
 would expire, exactly as `end_delete_request` does for deletes, so that
 other nodes stop acting on their copies within a period.
 
+**Amendment (2026-12-24): a request that ended restores nothing.** A node
+writes the outcome, then deletes the request. One that died between the two
+left a request that said `<id>.absent` or `<id>.refused` to its operator and
+that the next node still carried out, over whatever the actor had written
+since. So the job lists the request's folder under the hold it restores with:
+in step 2, before any fence, which would be a write for nothing, and once
+more right before the upload of step 7, since reading, building and waiting for
+the sockets take time enough for the command to take its request back and say
+that nothing was restored. An outcome beside the request, or no request, and
+nothing is restored; what is left of the request is deleted. A listing without
+an answer is retried like any failure. A restore whose `<id>.done` was written is
+found by its marker in step 2 first, as before. Two LISTs more for a restore.
+
+And **every outcome is written in the job**, under the hold that decided it, as
+`<id>.done` was: sent only while the lease of that hold is valid, for one
+heartbeat read attempt; the request stays if it did not land. A refusal used to
+be written after the job had returned, with minutes of resends by the bucket's
+client: it could land after another node had taken the actor and restored it,
+and the operator read "refused" of an actor that was restored. What is left is
+one request already sent, held by the network until then. A word that was
+decided and did not land is kept by the node: its next rounds write it, and do
+not judge the request again, which would close the actor's sockets each time.
+Another node judges for itself. So a request that ended `<id>.refused` and
+whose key was left can gain `<id>.absent` or `<id>.conflict` beside it: each of
+them, and any such pair, means that nothing was restored.
+
+Two requests that no later pass can carry out are refused at once, not tried
+until they expire: one whose staged database is not there (the request landed
+after its command had looked for it, found none and deleted the database), and
+one for a held map while the app's `current` is not one that a deploy writes. A
+bucket that does not answer still leaves the request.
+
 **Amendment (2026-11-17):** Steps 3–5 validate before disruption and preserve
 exact `--if-head` comparison through socket draining and retries.
 
@@ -1003,9 +1046,10 @@ exact `--if-head` comparison through socket draining and retries.
    is no movement: the node compares the head, writes the fence once the staged
    object is validated, and keeps the head that it leaves, in each pass that finds
    the actor under a new hold. Before, a conditional restore of an actor whose node
-   was gone always ended as a conflict. Two ends still give one though nobody else
-   wrote: a fence that landed while its answer was lost, and a node lost after its
-   fence. Nothing is replaced then. The cure is to ask again with the head that the
+   was gone always ended as a conflict. Three ends still give one though no client
+   wrote: a fence that landed while its answer was lost, a node lost after its
+   fence, and an alarm delivered between two passes under a hold that had written
+   nothing, since that delivery writes the fence itself. Nothing is replaced then. The cure is to ask again with the head that the
    conflict names, once you have seen that the actor has not changed.
 6. **Build the replacement**, in scratch space beside the database (as
    `delete-self-durable` builds its empty database). The staged database, with its host meta
@@ -1187,7 +1231,7 @@ bounds: against 0.4.2's floor these tools weigh more.
 | `backup create`, later run, `head` | ⌈K/1000⌉ + 1 | per moved actor: new objects of its plan (publication refused if a prune ran meanwhile) | the same, + C + 4 | 0 |
 | `backup create`, `all` | ⌈K/1000⌉ | one per object written since the last run | the same | 0 |
 | `backup verify` | 0 (manifest) | Σ (2 + s) in the destination, or for the sample | 1 | 0 |
-| `backup restore` | 2 (nodes, empty check); in place, + a backup run's and ⌈old keys/1000⌉ per listing until empty | Σ (2 + s) from the destination; in place, + one record read per old actor | Σ (2 + s) + one marker per actor + one or two per alarm + deploy + `restoring` and `restored` | 1 (`restoring`); in place, + every old key |
+| `backup restore` | 2 (nodes, empty check); in place, + a backup run's and ⌈old keys/1000⌉ per listing until empty | Σ (2 + s) from the destination; in place, + one record read per old actor | Σ (2 + s) + one marker per actor + two per alarm (one if its database names none) + deploy + `restoring` and `restored` | 1 (`restoring`); in place, + every old key |
 | `actor restore`, the command | export's | export's + one per second waited | staged (1, or its parts) + request + `control/changed` | 1 (outcome) |
 | `actor restore`, the nodes | 1 per node per `control/changed` change, and 1 per node per 60 s at rest for the prefix; the owner's restore listing | acquire and restore as usual, + staged object | entry, replacement, outcome, `control/changed`, release, snapshot | old entry, request, staged |
 | change feed, per poll | ⌈K/1000⌉ | one per new segment | 0 in the bucket | 0 |

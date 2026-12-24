@@ -2051,6 +2051,8 @@ async fn restore_preserves_named_alarm_and_adds_committed_time() {
     for entry in [
         wasmkeep_cluster::alarm_index::Entry::legacy(111),
         wasmkeep_cluster::alarm_index::Entry::owned(111, 1, "abc").unwrap(),
+        // At the committed time itself: a key a node may still delete late.
+        wasmkeep_cluster::alarm_index::Entry::owned(123456, 1, "abc").unwrap(),
     ] {
         let mut f = Fixture::new().await;
         f.db.set_meta(
@@ -2081,11 +2083,8 @@ async fn restore_preserves_named_alarm_and_adds_committed_time() {
             ))
         );
         assert!(alarms.keys().any(|k| {
-            wasmkeep_cluster::alarm_index::parse_listed(k)
-                .unwrap()
-                .entry
-                .at
-                == 123456
+            let listed = wasmkeep_cluster::alarm_index::parse_listed(k).unwrap();
+            listed.entry.at == 123456 && listed.entry != entry
         }));
     }
 }

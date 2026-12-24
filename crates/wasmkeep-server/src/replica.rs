@@ -252,6 +252,11 @@ impl Replica {
         self.generation
     }
 
+    /// The epoch of this node's lease that this replica's hold is of.
+    pub(crate) fn lease_epoch(&self) -> u64 {
+        self.lease.epoch()
+    }
+
     /// The generation of the upload the history ends in, as this replica
     /// knows it: the restored head until this owner uploads.
     pub(crate) fn head_generation(&self) -> u64 {

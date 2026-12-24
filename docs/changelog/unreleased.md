@@ -81,6 +81,15 @@
 
 ### Changed
 
+- **A restarted node of a cluster over TLS is ready about 6 s sooner:** 10.2 s before,
+  4.3 s now, with a bucket 90 ms away
+  ([measured](../benchmarks.md#restarting-a-node-of-three)). It asks its peers whether
+  they trust its new certificate instead of waiting 4.5 s, the start check no longer
+  sleeps with nothing to wait for, and the check of download links runs beside the
+  start. Beside a live peer that does not answer, the wait is as before. Started again
+  within 15 s of its stop, a node still waits for its earlier lease.
+- When every other node of the app stopped within a day, a starting node waits one
+  heartbeat period (3 s) before it is ready.
 - `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy
   that holds the map.
 - A database that a restore sets aside is named `<name>.db.replaced.<n>`, `n` being the
@@ -166,6 +175,24 @@
 
 ### Fixed
 
+- **`wasmkeep actor restore` that answered "refused" or "absent" can no longer restore the
+  actor later.** If the node that answered died just then, before it removed the request,
+  another node could still carry it out within 50 minutes and replace what the actor had
+  written since.
+- **`wasmkeep actor restore` no longer says "refused" of an actor that another node
+  restored,** nor restores one after the command gave up and took its request back.
+- **An actor restore that cannot be carried out any more is refused at once,** not tried
+  again for 50 minutes: its staged database is gone, or the app's current version cannot
+  be told.
+- **Many leftover entries of one alarm no longer hold up the other alarms of a node.**
+  They are removed 32 at a time.
+- **A whole-app restore in place can no longer lose an alarm, or part of a restored
+  history, to a late delete,** once every node of the app runs 0.19. It took a node that
+  serves several apps, and a bucket that answered a delete with errors from before the
+  restore until after it. A node of 0.18 can still remove objects of the restored history
+  that way: stop the older nodes before you restore. An alarm is safe from them too.
+- A client's request that a node forwards to one that is just starting no longer fails
+  with a `503` because that node does not trust its certificate yet: it waits for it.
 - **`wasmkeep actor restore` is refused, or changes nothing, in more cases where it could
   have taken newer writes with it:**
   - With `--from RUN --at T` and a time after the backup, it is judged as of the backup,
@@ -199,39 +226,9 @@
   seconds for ever** on a node with `--idle-timeout-secs` under 5 (the default is 30).
   It cost requests to the bucket, and no data. Build the class that runs the pusher
   again, with the Rust or the TypeScript SDK of this release, to get the fix.
-- **`wasmkeep actor delete` can no longer delete an actor created after it answered
-  "nothing was deleted".** If the actor was just being removed when you asked, and a
-  client used the same name again at once, a second node could still carry the delete
-  out, and writes already acknowledged were lost. In every version since 0.15; during an
-  upgrade, until every node runs this one.
-- **Build your C and D actors again.** The build command given for C since 0.1.0, in the
-  C SDK's archive too, and the one for D let a call stack that overflows run over the
-  actor's own static data without an error, with wasi-sdk 29 and other linkers that put
-  the stack above the data. Use the command of this release, or add
-  `-Wl,--stack-first -Wl,-z,stack-size=1048576` to yours: an overflow then ends the
-  event with a 500, and the stack is 1 MiB instead of 64 KiB. To see whether a component
-  has the fault: `python3 -I scripts/check-call-stack.py actor.wasm`. Only that actor's
-  memory was ever at risk, not another actor's nor the node's. Actors in Rust and Zig
-  need nothing.
 - **After an error rolled an event's transaction back, its next statements are refused at
   once.** Before, SQLite prepared each of them first, and the time it took did not count
   in the event's SQL CPU budget.
-- **The snapshot script of "One server" stops with an error** when it finds no database or
-  cannot copy one, and copies the actors' files too.
-- **An idle limit no longer deletes the parts of an aggregation tree or of a large
-  room.** If a class of one has `expire-after-idle`, **first take the limit off with a
-  deploy**, then upgrade. Before, a leaf that expired lost everything added to it
-  afterwards, each add answered as done, and a root that expired lost the totals. A
-  large room lost its directory, even while people were connected, and nobody could
-  join any more. What does not expire is listed under
-  [idle expiry](../cluster-operations.md#idle-expiry). In
-  `wasmkeep_expiry_kept_total` the directory of a sharded map now counts as
-  `directory`, no longer as `sharded_map`.
-- **A feed of an app whose actors have names such as `bg:lobby` can be compacted.**
-  `feed compact` failed with "Query returned no rows" on any actor name with a byte
-  outside `a-z 0-9 _ - .`, a directory's among them. After a poll that was
-  interrupted at the wrong moment, every later poll ended with status 2 as well:
-  the next one puts that right by itself.
 - **`wasmkeep new` writes a counter that keeps what it acknowledges:** its `POST`
   answers once the write is durable. Before, the last count could be lost with the
   node. In a project you already have, use `exec_durable` for the writes your callers
@@ -240,23 +237,10 @@
   killed node.
 - The chat rooms in Rust, C and D answer 500, and show the message to nobody, when it
   could not be stored. They answered `sent`.
-- **A node that starts removes the database that a restore cut short by a crash left
-  on its disk.** `wasmkeep actor restore`, and the delete of an actor, build a database
-  in the node's data directory first; a node killed at that moment left it there for
-  good.
 - **A node lets go of an actor, or of its alarm, only on the other node's own
   word.** An answer from an app, or from anything else at that node's address, no
   longer counts as "held" or "armed"
   ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)).
-- **If you back up a single server with the script from our guide, your copies hold no
-  data.** From 0.4.0 (2026-11-14) to 0.18, the snapshot script in
-  [One server (VPS)](../deploy/single-node.md#4-back-up-the-data) looked in the
-  folder `actors`. Databases are under `state` since 0.4.0, so it copied none, and at
-  most said that `actors` does not exist. What such a backup holds is from before your
-  upgrade to 0.4.0, or nothing. Take the script from the guide again, run it, and see
-  that the `state` folder of your backup has your `.db` files. The databases
-  themselves are not touched. Copies made in a bucket (`--bucket`,
-  `wasmkeep backup`) are not concerned.
 - **An alarm entry left behind by a deleted actor is now removed.** A node killed
   at the wrong moment could leave one. Once the actor's record was gone too, it
   was tried every five minutes for ever, each time with a write to the bucket

@@ -569,6 +569,11 @@ another size, type or key than the app allowed, or overwrite a confirmed
 file: the proof is what lets a node trust links at all. `cluster
 diagnose` runs the same cases (section 10).
 
+Amendment of 2026-12-24: with `auto` the proof no longer holds the start up (about
+0.8 s on a real bucket). It runs beside the rest, and a download link asked for before
+its result waits for it, so no link is ever signed on trust. With `presigned` the start
+still waits, since a failed proof ends it.
+
 ### 5. Lifecycle
 
 **An actor's files end with the actor.** ADR 0028's delete routine

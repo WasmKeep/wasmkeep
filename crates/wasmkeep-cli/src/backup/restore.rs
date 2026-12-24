@@ -747,7 +747,12 @@ async fn copy_history(
     Ok(())
 }
 
-/// The alarm index entries of one actor, from its verified database.
+/// The alarm index entries of one actor, from its verified database: the one it
+/// names, and always one of this restore's own at the committed time. The first
+/// is a key some node wrote before, and may still have a DELETE under way for
+/// (a node of 0.18 or before sends one again for minutes): gone, nothing would
+/// wake the actor for its alarm. The second costs one PUT, and one wake-up once
+/// the alarm fired.
 async fn write_alarms(
     actor: &Value,
     original: Option<&(String, String)>,
@@ -765,15 +770,12 @@ async fn write_alarms(
         .and_then(wasmkeep_cluster::alarm_index::parse_meta);
     let (class, decoded) = original.context("missing alarm address")?;
     let mut entries = Vec::new();
-    if let Some(entry) = indexed.clone() {
+    if let Some(entry) = indexed {
         entries.push(entry);
     }
-    if indexed.as_ref().is_none_or(|entry| entry.at != at) {
-        entries.push(
-            wasmkeep_cluster::alarm_index::Entry::owned(at, 0, nonce)
-                .context("invalid alarm nonce")?,
-        );
-    }
+    entries.push(
+        wasmkeep_cluster::alarm_index::Entry::owned(at, 0, nonce).context("invalid alarm nonce")?,
+    );
     for entry in entries {
         let tail = wasmkeep_cluster::alarm_index::key_tail(class, decoded, &entry);
         let path = key(state, &format!("alarms/{tail}"));

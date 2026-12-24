@@ -625,14 +625,22 @@ struct Claimed {
     size: u64,
 }
 
+/// An object of a restore, in the order they are applied.
+enum Next {
+    /// Its read in flight.
+    Asked(Reading),
+    /// Read early, with its room until it was applied.
+    Kept(String, super::early::Kept),
+}
+
 /// A restore's read in flight.
 struct Reading {
     key: String,
     /// Its listed size.
     size: u64,
     /// Whether it has its place under the node's limits on reads
-    /// ([`Turn`]). `None`: it needs none, its bytes were read early.
-    has_turn: Option<tokio::sync::watch::Receiver<bool>>,
+    /// ([`Turn`]).
+    has_turn: tokio::sync::watch::Receiver<bool>,
     /// Its time, as the read counts it.
     time: Arc<ReadTime>,
     task: AbortOnDrop<Result<bytes::Bytes, ReplicaError>>,
@@ -910,12 +918,22 @@ pub(crate) async fn list_listed(
     prefix: &str,
     idle: Option<std::time::Duration>,
 ) -> Result<Vec<(String, object_store::ObjectMeta)>, ReplicaError> {
+    list_at_most(store, prefix, idle, None).await
+}
+
+/// [`list_listed`], refused past `max` objects.
+pub(super) async fn list_at_most(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    idle: Option<std::time::Duration>,
+    max: Option<usize>,
+) -> Result<Vec<(String, object_store::ObjectMeta)>, ReplicaError> {
     if prefix.trim_end_matches('/').is_empty() {
         return Ok(Vec::new());
     }
     let limits = bucket::ListLimits {
         idle,
-        max: None,
+        max,
         log: true,
     };
     bucket::list(store.as_ref(), prefix, limits)
@@ -1504,7 +1522,7 @@ impl Replica {
             Reading {
                 key,
                 size,
-                has_turn: Some(has_turn),
+                has_turn,
                 time,
                 task: AbortOnDrop(task),
             }
@@ -1512,22 +1530,25 @@ impl Replica {
         // The last segment of a chain is never one read early: no checksum
         // after it would tell that it is another one from the same state. It is
         // asked for now, while the early objects are applied.
+        // It counts among the reads ahead from here on.
         let mut last = None;
+        let mut ahead = 0u64;
+        // Those of `reading`, and `last`, that are read from the bucket: what was
+        // read early is counted where it is kept.
+        let mut asked = 0usize;
         if let Some(early) = early.as_mut()
             && !plan.segments.is_empty()
             && let Some(key) = keys.last()
         {
             early.leave(key);
-            last = Some(ask(key.clone(), sizes.get(key).copied().unwrap_or(0)));
+            ahead = sizes.get(key).copied().unwrap_or(0);
+            asked = 1;
+            last = Some(ask(key.clone(), ahead));
         }
         // Reads on tasks of their own, so they go on while an object is
         // applied; aborted if the restore ends early.
         let mut pending = keys.into_iter().peekable();
-        let mut reading: std::collections::VecDeque<Reading> = std::collections::VecDeque::new();
-        let mut ahead = 0u64;
-        // Those of `reading` that are read from the bucket: what was read
-        // early takes nothing of the read-ahead.
-        let mut asked = 0usize;
+        let mut reading: std::collections::VecDeque<Next> = std::collections::VecDeque::new();
         let mut proof = None;
         loop {
             while let Some(key) = pending.peek() {
@@ -1535,26 +1556,20 @@ impl Replica {
                 let size = listed.unwrap_or(0);
                 if let Some(asked_first) = last.take_if(|last| last.key == *key) {
                     pending.next();
-                    ahead = ahead.saturating_add(size);
-                    asked += 1;
-                    reading.push_back(asked_first);
+                    reading.push_back(Next::Asked(asked_first));
                     continue;
                 }
                 let there = metas
                     .get(key.as_str())
                     .filter(|meta| meta.size <= max_object)
                     .and_then(|meta| early.as_mut()?.take(key, meta));
-                if let Some(bytes) = there {
-                    reading.push_back(Reading {
-                        key: pending.next().unwrap_or_default(),
-                        size: 0,
-                        has_turn: None,
-                        time: Arc::new(ReadTime::new(size, None)),
-                        task: AbortOnDrop(tokio::spawn(async move { Ok(bytes) })),
-                    });
+                if let Some(kept) = there {
+                    reading.push_back(Next::Kept(pending.next().unwrap_or_default(), kept));
                     continue;
                 }
+                // Always at least one, whatever its size and the last one's.
                 if asked > 0
+                    && !reading.is_empty()
                     && (asked >= READ_AHEAD || ahead.saturating_add(size) > READ_AHEAD_BYTES)
                 {
                     break;
@@ -1562,12 +1577,20 @@ impl Replica {
                 let key = pending.next().unwrap_or_default();
                 ahead = ahead.saturating_add(size);
                 asked += 1;
-                reading.push_back(ask(key, ahead));
+                reading.push_back(Next::Asked(ask(key, ahead)));
             }
             // Once every read of the history is asked for: it takes no place
-            // before one of them.
+            // before one of them, and is one of the reads ahead too. The last
+            // turn of this loop has none under way, so it is always begun.
+            // Only an app that may be encrypted has the object read whole.
+            let whole = cluster.sealing().on();
+            let room = |claimed: &mut Claimed| {
+                let bytes = if whole { claimed.size } else { 0 };
+                let ahead = ahead.saturating_add(bytes);
+                asked == 0 || (asked < READ_AHEAD && ahead <= READ_AHEAD_BYTES)
+            };
             if pending.peek().is_none()
-                && let Some(claimed) = below.take()
+                && let Some(claimed) = below.take_if(room)
             {
                 let at = claimed.at;
                 let (has, _) = tokio::sync::watch::channel(false);
@@ -1589,79 +1612,75 @@ impl Replica {
                 );
                 proof = Some((at, AbortOnDrop(tokio::spawn(read))));
             }
-            let Some(Reading {
-                key,
-                size,
-                mut has_turn,
-                time,
-                mut task,
-            }) = reading.pop_front()
-            else {
-                break;
+            let (key, bytes, kept) = match reading.pop_front() {
+                None => break,
+                Some(Next::Kept(key, mut kept)) => (key, kept.bytes(), Some(kept)),
+                Some(Next::Asked(read)) => {
+                    let Reading {
+                        key,
+                        size,
+                        mut has_turn,
+                        time,
+                        mut task,
+                    } = read;
+                    // What it waits for this object, its read having its place.
+                    let mut waited = std::time::Duration::ZERO;
+                    asked = asked.saturating_sub(1);
+                    // The read ended, or is about to: its place says no more.
+                    let mut ended = false;
+                    let read = loop {
+                        // Waiting for the node's limit on reads is not the
+                        // restore's time ([`RESTORE_BUDGET`]): before the read is
+                        // asked for, or again after the pause before a resend
+                        // ([`Turn`]). An error means the task ended, which the
+                        // wait below reports.
+                        if !ended {
+                            let queued = tokio::time::Instant::now();
+                            ended = has_turn.wait_for(|has| *has).await.is_err();
+                            deadline += queued.elapsed();
+                        }
+                        // The deadline is looked at here only, waiting for the
+                        // bucket: never while an object is applied or the file
+                        // put in place (whose time is not counted either, below).
+                        // What other restores' bytes have added to this read's
+                        // limits does not count: looked at again when the time is
+                        // up, as it grows while the read lasts. The reads still
+                        // under way are aborted as `reading` is dropped.
+                        let since = tokio::time::Instant::now();
+                        let until = deadline + time.lifted();
+                        let lost = async { has_turn.wait_for(|has| !*has).await.is_err() };
+                        let read = tokio::select! {
+                            biased;
+                            read = &mut task.0 => Some(read),
+                            over = lost, if !ended => {
+                                ended = over;
+                                None
+                            }
+                            () = tokio::time::sleep_until(until) => None,
+                        };
+                        waited = waited.saturating_add(since.elapsed());
+                        if let Some(read) = read {
+                            break read;
+                        }
+                        if deadline + time.lifted() <= tokio::time::Instant::now() {
+                            let lifted = lifted.saturating_add(time.lifted());
+                            tracing::warn!(prefix = %crate::logging::text(&self.prefix), object = %key, ?allowed, ?lifted, objects, "a restore ran out of time");
+                            return Err(ReplicaError::Bucket(format!(
+                                "{}: the restore ran out of time ({allowed:?} for {objects} objects, {lifted:?} for other restores' reads) reading {key}",
+                                self.prefix
+                            )));
+                        }
+                    };
+                    // Never more than it waited for this object: a read that
+                    // was quick leaves nothing for the next ones.
+                    let lift = time.lifted().min(waited);
+                    deadline += lift;
+                    lifted = lifted.saturating_add(lift);
+                    let bytes = read.map_err(|e| ReplicaError::Local(e.to_string()))??;
+                    ahead = ahead.saturating_sub(size);
+                    (key, bytes, None)
+                }
             };
-            // What it waits for this object, its read having its place.
-            let mut waited = std::time::Duration::ZERO;
-            if has_turn.is_some() {
-                asked = asked.saturating_sub(1);
-            }
-            // The read ended, or is about to: its place says no more. So
-            // from the start for one that needs none.
-            let mut ended = has_turn.is_none();
-            let read = loop {
-                // Waiting for the node's limit on reads is not the
-                // restore's time ([`RESTORE_BUDGET`]): before the read is
-                // asked for, or again after the pause before a resend
-                // ([`Turn`]). An error means the task ended, which the
-                // wait below reports.
-                if let Some(has_turn) = has_turn.as_mut().filter(|_| !ended) {
-                    let queued = tokio::time::Instant::now();
-                    ended = has_turn.wait_for(|has| *has).await.is_err();
-                    deadline += queued.elapsed();
-                }
-                // The deadline is looked at here only, waiting for the
-                // bucket: never while an object is applied or the file
-                // put in place (whose time is not counted either, below).
-                // What other restores' bytes have added to this read's
-                // limits does not count: looked at again when the time is
-                // up, as it grows while the read lasts. The reads still
-                // under way are aborted as `reading` is dropped.
-                let since = tokio::time::Instant::now();
-                let until = deadline + time.lifted();
-                let lost = async {
-                    match has_turn.as_mut() {
-                        Some(has_turn) => has_turn.wait_for(|has| !*has).await.is_err(),
-                        None => std::future::pending().await,
-                    }
-                };
-                let read = tokio::select! {
-                    biased;
-                    read = &mut task.0 => Some(read),
-                    over = lost, if !ended => {
-                        ended = over;
-                        None
-                    }
-                    () = tokio::time::sleep_until(until) => None,
-                };
-                waited = waited.saturating_add(since.elapsed());
-                if let Some(read) = read {
-                    break read;
-                }
-                if deadline + time.lifted() <= tokio::time::Instant::now() {
-                    let lifted = lifted.saturating_add(time.lifted());
-                    tracing::warn!(prefix = %crate::logging::text(&self.prefix), object = %key, ?allowed, ?lifted, objects, "a restore ran out of time");
-                    return Err(ReplicaError::Bucket(format!(
-                        "{}: the restore ran out of time ({allowed:?} for {objects} objects, {lifted:?} for other restores' reads) reading {key}",
-                        self.prefix
-                    )));
-                }
-            };
-            // Never more than it waited for this object: a read that
-            // was quick leaves nothing for the next ones.
-            let lift = time.lifted().min(waited);
-            deadline += lift;
-            lifted = lifted.saturating_add(lift);
-            let bytes = read.map_err(|e| ReplicaError::Local(e.to_string()))??;
-            ahead = ahead.saturating_sub(size);
             let applying = tokio::time::Instant::now();
             // Opened as the object this actor's plan asks for, whatever answered
             // (ADR 0051). Only a sealed object may have to wait for the bucket
@@ -1695,6 +1714,8 @@ impl Replica {
             }
             applied_objects += 1;
             deadline += applying.elapsed();
+            // Its bytes are in the file: now its room is free.
+            drop(kept);
         }
         // Proven before anything is installed: a replay that does not
         // reach the floor is discarded.

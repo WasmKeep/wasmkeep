@@ -86,8 +86,9 @@ struct Current {
     actor: String,
     /// `/<class>.t/<name as hex>`, as those do.
     alarms: String,
-    /// `/deletes/<class>/<name as hex>`, the requests to delete it.
-    deletes: String,
+    /// `/deletes/<class>/<name as hex>`, the requests to delete it, and
+    /// `/restores/...`, those to restore it.
+    requests: [String; 2],
 }
 
 #[derive(Debug)]
@@ -117,7 +118,7 @@ impl Log {
             traced == Some(c.trace)
                 || of_actor(key, &c.actor)
                 || of_actor(key, &c.alarms)
-                || of_actor(key, &c.deletes)
+                || c.requests.iter().any(|folder| of_actor(key, folder))
         });
         let turn = if own && matches!(self.pace, Pace::Turns) {
             let mut arrived = lock(&self.arrived);
@@ -530,10 +531,10 @@ impl Bed {
                 "/{class}.t/{}",
                 wasmkeep_cluster::alarm_index::encode_name(name)
             ),
-            deletes: format!(
-                "/deletes/{class}/{}",
-                wasmkeep_cluster::alarm_index::encode_name(name)
-            ),
+            requests: ["deletes", "restores"].map(|of| {
+                let name = wasmkeep_cluster::alarm_index::encode_name(name);
+                format!("/{of}/{class}/{name}")
+            }),
         });
         let started = Instant::now();
         let answer = run(trace).await;
@@ -686,6 +687,8 @@ async fn node(
     cluster.lease = settings.lease;
     cluster.heartbeat = settings.heartbeat;
     cluster.placement = settings.placement;
+    // An actor restore starts without the wait after a node's start.
+    cluster.incarnations_settle = Some(Duration::ZERO);
     config.cluster = Some(cluster);
     let service = ActorService::new(runtime, config, classes).unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -984,17 +987,93 @@ pub(crate) async fn deleted(bed: &Bed, name: &str) -> Observed {
         .await;
         bed.log.over(Instant::now()).await;
     };
-    let (mut seen, ()) = bed.observe(DELETE, actor, run).await;
-    // Under keys that do not name the actor: the other nodes told that the
-    // request ended, and its files' sweep.
-    for request in ["PUT control", "PUT blobs", "LIST blobs"] {
-        if let Some(n) = seen.background.remove(request) {
-            seen.waited.insert(request.to_owned(), n);
+    let (seen, ()) = bed.observe(DELETE, actor, run).await;
+    // Beside it, its files' sweep.
+    asked_by_operator(seen, &["PUT control", "PUT blobs", "LIST blobs"])
+}
+
+/// `seen` with those of `requests` that are its own under keys that do not name
+/// the actor: the other nodes told that the request ended, and so on.
+fn asked_by_operator(mut seen: Observed, requests: &[&str]) -> Observed {
+    for request in requests {
+        if let Some(n) = seen.background.remove(*request) {
+            seen.waited.insert((*request).to_owned(), n);
         }
     }
     // The app's floor, which the node reads again now and then.
     seen.background.remove("GET formats");
     seen
+}
+
+/// The operation [`restored`] runs.
+pub(crate) const RESTORE: &str = "restore, asked by an operator, resident";
+
+/// An operator's restore (ADR 0033, section 6) of an actor awake on node a, to
+/// the state it has, from the request, which is not in it, to the last that
+/// follows. As for [`deleted`], nobody waits for an answer, and b is cut off.
+pub(crate) async fn restored(bed: &Bed, name: &str) -> Observed {
+    use wasmkeep_cluster::{actor_restore, control};
+    let actor = (STRICT, name);
+    send(&bed.a, actor, WRITE_DURABLY.0, WRITE_DURABLY.1, None).await;
+    bed.b.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(OVER).await;
+    let root = StateRoot::new("", "default", "default");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(dir.path()),
+        wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "default".into(),
+        },
+    );
+    let path = storage.db_path(STRICT, name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let address = wasmkeep_runtime::ActorAddress::new("default", STRICT, name).unwrap();
+    let head = wasmkeep_server::history::Point::Head;
+    let export =
+        wasmkeep_server::history::export_raw(&bed.store, &root, &address, head, &path, 1 << 20)
+            .await
+            .unwrap();
+    let mut db = storage.open(STRICT, name).unwrap();
+    db.start_capture().unwrap();
+    let all = db.snapshot().unwrap();
+    let staged = all.to_ltx(1, export.position.txid, export.timestamp_ms);
+    let staged = staged.unwrap();
+    let request = actor_restore::Request {
+        source: "the ledger".into(),
+        size: staged.len() as u64,
+        page_size: all.page_size,
+        checksum: all.post_apply.value(),
+        if_head: None,
+        hold: None,
+    };
+    let id = control::new_request_id();
+    let key = control::checked_restore_key(&root, STRICT, name, &id).unwrap();
+    let staged_at = Path::from(format!("{key}.ltx"));
+    bed.store.put(&staged_at, staged.into()).await.unwrap();
+    let run = async |_| {
+        let request = request.encode().into();
+        bed.store.put(&Path::from(key), request).await.unwrap();
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(bed.store.clone(), "");
+        control::announce(&keys, &id).await.unwrap();
+        until("the request went", async || {
+            bed.store.head(&staged_at).await.is_err()
+        })
+        .await;
+        // Last, a second after the actor's release or so: whether the ended
+        // index has an entry of it to clear.
+        until("a looked in the ended index", async || {
+            let sent = lock(&bed.log.sent);
+            sent.iter()
+                .any(|s| s.own && bucket_family_for_tests(&s.key) == "ended" && s.ended.is_some())
+        })
+        .await;
+        bed.log.over(Instant::now()).await;
+    };
+    let (seen, ()) = bed.observe(RESTORE, actor, run).await;
+    // The nodes' capabilities and the app's fences, read before it.
+    asked_by_operator(seen, &["PUT control", "HEAD apps"])
 }
 
 /// The operation [`takeovers`] runs.

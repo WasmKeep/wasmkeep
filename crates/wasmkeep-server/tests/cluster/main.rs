@@ -155,6 +155,8 @@ mod prefixed;
 mod project_file;
 #[path = "readiness.rs"]
 mod readiness;
+#[path = "ready_early.rs"]
+mod ready_early;
 #[path = "recorded_head.rs"]
 mod recorded_head;
 #[path = "removal.rs"]
@@ -1269,6 +1271,30 @@ struct HeldListing {
     release: oneshot::Receiver<()>,
 }
 
+/// One request of an exact key, held until released.
+#[derive(Debug)]
+struct HeldRequest {
+    key: String,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+/// Holds the request in `slot` if it is of `location`; it goes on once
+/// released, whatever became of its node's bucket meanwhile.
+async fn hold_request(
+    slot: &std::sync::Mutex<Option<HeldRequest>>,
+    location: &object_store::path::Path,
+) {
+    let held = {
+        let mut slot = slot.lock().unwrap();
+        slot.take_if(|held| held.key == location.as_ref())
+    };
+    if let Some(held) = held {
+        let _ = held.entered.send(());
+        let _ = held.release.await;
+    }
+}
+
 #[derive(Debug)]
 struct HeldAlarmDelete {
     entered: oneshot::Sender<object_store::path::Path>,
@@ -1367,6 +1393,9 @@ struct Flaky {
     fail_next_list_of: Arc<std::sync::Mutex<Option<String>>>,
     /// Hold one exact listing, before the bucket sees it or its answer.
     hold_next_list_of: std::sync::Mutex<Option<HeldListing>>,
+    /// Hold one read, or one write, of an exact key.
+    hold_next_get_of: std::sync::Mutex<Option<HeldRequest>>,
+    hold_next_put_of: std::sync::Mutex<Option<HeldRequest>>,
     /// Fail membership reads without disrupting lease renewal or actor writes.
     fail_node_list: Arc<AtomicBool>,
     /// Every read of a lease object waits this many ms first.
@@ -1468,6 +1497,8 @@ impl Flaky {
             fail_control_list: Arc::default(),
             fail_next_list_of: Arc::default(),
             hold_next_list_of: std::sync::Mutex::new(None),
+            hold_next_get_of: std::sync::Mutex::new(None),
+            hold_next_put_of: std::sync::Mutex::new(None),
             fail_node_list: Arc::default(),
             delay_lease_get_ms: Arc::default(),
             delay_node_gets_ms: Arc::default(),
@@ -1702,6 +1733,7 @@ impl ObjectStore for Flaky {
                 source: "write refused".into(),
             });
         }
+        hold_request(&self.hold_next_put_of, location).await;
         if self.fail_puts_of.lock().unwrap().as_deref() == Some(location.as_ref()) {
             return Err(object_store::Error::Generic {
                 store: "flaky",
@@ -2003,6 +2035,7 @@ impl ObjectStore for Flaky {
                 self.lease_held.store(false, Ordering::SeqCst);
             }
         }
+        hold_request(&self.hold_next_get_of, location).await;
         self.inner.get_opts(location, options).await
     }
 

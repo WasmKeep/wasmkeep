@@ -515,6 +515,19 @@ impl AnnouncedSince {
     }
 }
 
+/// How the hold of a map stands, that a restore was asked for under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldNow {
+    /// Under the deploy it was made under, or the restore needs none.
+    Stands,
+    /// Another deploy is current, or none.
+    Lifted,
+    /// What says which is current is not one: no later read tells either.
+    Broken,
+    /// It could not be read now.
+    Unread,
+}
+
 /// [`Cluster::incarnations_settle`] for these timings.
 fn settle_after(heartbeat_horizon_ms: u64, lease: &LeaseConfig) -> Duration {
     Duration::from_millis(heartbeat_horizon_ms.saturating_add(lease.max_skew_ms()))
@@ -666,6 +679,8 @@ pub(crate) struct Cluster {
     /// When this node's identity first reached the bucket in a heartbeat
     /// (ms; 0: not yet): for readiness.
     published_ms: std::sync::atomic::AtomicU64,
+    /// Which peers trust that identity ([`Self::peers_know`]).
+    known: hello::Known,
     /// How long a heartbeat stays live (ms; its ttl plus the clock skew
     /// allowed): pins are trusted no longer than this after their
     /// heartbeat was written.
@@ -1195,6 +1210,7 @@ impl Cluster {
         let store = crate::counted_store::counted(Arc::clone(&config.store));
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (known, questions) = hello::Known::new();
         let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone());
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
@@ -1337,6 +1353,7 @@ impl Cluster {
             transport,
             joined,
             published_ms: std::sync::atomic::AtomicU64::new(0),
+            known,
             secret: tokio::sync::OnceCell::new(),
             ttl: Duration::from_millis(config.lease.ttl_ms()),
             store,
@@ -1485,6 +1502,7 @@ impl Cluster {
         tokio::spawn(control_loop(Arc::downgrade(&cluster), config.heartbeat));
         tokio::spawn(listing_loop(Arc::downgrade(&cluster), config.heartbeat));
         tokio::spawn(join_read_loop(Arc::downgrade(&cluster), reads_wanted_rx));
+        tokio::spawn(hello::ask_loop(Arc::downgrade(&cluster), questions));
         tokio::spawn(fence_loop(Arc::downgrade(&cluster), fences_due_rx));
         tokio::spawn(lease_removal_task::lease_removal_loop(Arc::downgrade(
             &cluster,
@@ -1682,14 +1700,26 @@ impl Cluster {
     /// Removes exactly `entry` of `address` from the index (absent is fine).
     /// Callers check the rules first: it is no longer named by the actor's
     /// replicated state (R2), and not from a newer owner (R3).
+    ///
+    /// Sent, and sent again by the client, only while the lease of `epoch` is
+    /// valid, the one the entry was chosen under: no actor writes a tagged key
+    /// twice (R1), but a restore of the whole app does
+    /// ([`NodeValidity::while_valid`]).
     pub(crate) async fn delete_alarm_entry(
         &self,
         address: &ActorAddress,
         entry: &Entry,
+        epoch: u64,
     ) -> Result<(), object_store::Error> {
-        match self.store.delete(&self.alarm_key(address, entry)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e),
+        let key = self.alarm_key(address, entry);
+        let deleted = self.validity.while_valid(epoch, self.store.delete(&key));
+        match deleted.await {
+            Some(Ok(()) | Err(object_store::Error::NotFound { .. })) => Ok(()),
+            Some(Err(e)) => Err(e),
+            None => Err(object_store::Error::Generic {
+                store: "wasmkeep",
+                source: "this node's lease ended before the entry was deleted".into(),
+            }),
         }
     }
 
@@ -1742,17 +1772,20 @@ impl Cluster {
         ))
     }
 
-    /// `address`'s tagged entries due at `at`, as listed now (the legacy
-    /// entry is elsewhere: [`alarm_index::entries_to_clear`] adds it).
+    /// `address`'s tagged entries due at `at`, as listed now, the first
+    /// `most` of them (the legacy entry is elsewhere:
+    /// [`alarm_index::entries_to_clear`] adds it).
     pub(crate) async fn alarm_entries_at(
         &self,
         address: &ActorAddress,
         at: u64,
+        most: usize,
     ) -> Result<Vec<Entry>, object_store::Error> {
-        use futures_util::TryStreamExt as _;
+        use futures_util::{StreamExt as _, TryStreamExt as _};
         let base = self.alarm_entries_base(address, at);
         let strip = format!("{}/", base.as_ref());
-        let listed: Vec<_> = self.store.list(Some(&base)).try_collect().await?;
+        let listed = self.store.list(Some(&base)).take(most);
+        let listed: Vec<_> = listed.try_collect().await?;
         Ok(listed
             .iter()
             .filter_map(|meta| meta.location.as_ref().strip_prefix(strip.as_str()))
@@ -1992,6 +2025,7 @@ impl Cluster {
                 // within two periods.
                 Ok(Err(e)) if first && never_read_by_peer(&base, &e) => {
                     first = false;
+                    self.distrusted_by(owner);
                     tracing::info!(
                         owner,
                         "the owner did not read an upgrade (it refused the handshake, or the \
@@ -2257,20 +2291,27 @@ impl Cluster {
             }
             _ => return Some("the app was deleted"),
         }
-        // Peers refuse this node's handshakes until they have listed its
-        // pin: give them a heartbeat period (ADR 0011), and half of one more
-        // for their listing's own latency.
+        // Peers refuse this node's handshakes until they have read its pin:
+        // until each took a hello, or for a heartbeat period (ADR 0011), and
+        // half of one more for their listing's own latency.
         if self.transport.tls.is_some() {
             let published = self.published_ms.load(std::sync::atomic::Ordering::Relaxed);
-            let period = u64::try_from(self.heartbeat_every.as_millis())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(3)
-                / 2;
-            if published == 0 || now_ms().saturating_sub(published) < period {
+            let waited =
+                published != 0 && now_ms().saturating_sub(published) >= self.identity_wait_ms();
+            if !waited && !self.peers_know() {
                 return Some("cluster identity not published for a heartbeat period yet");
             }
         }
         None
+    }
+
+    /// How long after its identity was published a node takes its peers to have
+    /// read it, whether or not they said so (ms): a period and a half.
+    fn identity_wait_ms(&self) -> u64 {
+        u64::try_from(self.heartbeat_every.as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(3)
+            / 2
     }
 
     /// Records a heartbeat that reached the bucket at `now`. Its identity
@@ -2491,7 +2532,10 @@ impl Cluster {
             // Never read by the peer, so sent again once this node's
             // heartbeat is live there: a refused handshake, or a TLS
             // connection the refusal closed before the request was written.
-            Ok(Err(e)) if never_read_by_peer(&base, &e) => Err(CallFailure::HandshakeRefused),
+            Ok(Err(e)) if never_read_by_peer(&base, &e) => {
+                self.distrusted_by(owner);
+                Err(CallFailure::HandshakeRefused)
+            }
             Ok(Err(e)) => {
                 self.failover.connect_failed(owner, &e);
                 Err(CallFailure::Other(format!("node {owner}: {e}")))
@@ -2919,6 +2963,12 @@ impl Cluster {
     /// request left behind is listed again and found done). Nothing is
     /// deleted if the outcome could not be written: the next pass tries
     /// again. Whether the outcome (if any) was written and the key deleted.
+    ///
+    /// The outcome is given one heartbeat read attempt, not the client's
+    /// minutes of resends. `Done` and `Superseded` rest on marks the bucket
+    /// keeps, so any later holder finds the same; `Absent` is written with
+    /// nothing held, and must not land long after another node carried the
+    /// request out (ADR 0028, amendment of 2026-12-24).
     pub(crate) async fn end_delete_request(
         &self,
         intent: &wasmkeep_cluster::control::DeleteIntent,
@@ -2927,7 +2977,7 @@ impl Cluster {
         use wasmkeep_cluster::control::Keys as _;
         let key = intent.key();
         if let Some(outcome) = outcome
-            && let Err(e) = self.control_keys.put_empty(&outcome.key(&key)).await
+            && let Err(e) = self.bounded_control().put_empty(&outcome.key(&key)).await
         {
             tracing::debug!(error = %e, "recording a delete request's outcome failed");
             return false;
@@ -2999,39 +3049,42 @@ impl Cluster {
             .collect()
     }
 
+    /// Writes the outcome `suffix` of a restore request beside it: whether the
+    /// bucket has it. Called with the actor held, in the lease of `epoch`, and
+    /// sent only while that lease is valid, within one heartbeat read attempt:
+    /// a refusal that landed once another node holds the actor would be read
+    /// of a restore that node carried out.
     pub(crate) async fn restore_outcome(
         &self,
+        epoch: u64,
         intent: &control::RestoreIntent,
         suffix: &str,
         body: &str,
     ) -> bool {
         use control::Keys as _;
-        self.control_keys
-            .put_body(
-                &format!("{}.{suffix}", intent.key()),
-                body.as_bytes().to_vec(),
-            )
-            .await
-            .is_ok()
+        let key = format!("{}.{suffix}", intent.key());
+        let keys = self.bounded_control();
+        let written = keys.put_body(&key, body.as_bytes().to_vec());
+        matches!(
+            self.validity.while_valid(epoch, written).await,
+            Some(Ok(()))
+        )
     }
 
-    /// Finish only after the durable outcome is published. Suppress stale listings.
-    pub(crate) async fn end_restore_request(
-        &self,
-        intent: &control::RestoreIntent,
-        suffix: &str,
-        body: String,
-    ) -> bool {
+    /// Whether the restore request at `key` (an intent's key) has ended
+    /// ([`control::restore_request_ended`]), within one heartbeat read
+    /// attempt: it is asked with the actor held.
+    pub(crate) async fn restore_request_ended(&self, key: &str) -> Result<bool, String> {
+        control::restore_request_ended(&self.bounded_control(), key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes a restore request that has ended, and its staged database,
+    /// forgets it here and tells the other nodes.
+    pub(crate) async fn drop_restore_request(&self, intent: &control::RestoreIntent) {
         use control::Keys as _;
         let key = intent.key();
-        if self
-            .control_keys
-            .put_body(&format!("{key}.{suffix}"), body.into_bytes())
-            .await
-            .is_err()
-        {
-            return false;
-        }
         // Delete the request before its data: a crash cannot leave an executable
         // request with missing data unless its durable marker already exists.
         if self.control_keys.delete(&key).await.is_ok() {
@@ -3047,7 +3100,6 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner())
             .push(intent.clone());
         let _ = control::announce(&self.control_keys, &self.change_token()).await;
-        true
     }
 
     /// Fail closed on an app tombstone, whole-app restore, or unreadable gate.
@@ -3088,10 +3140,10 @@ impl Cluster {
     }
 
     /// Whether the deploy with this `seq`, under which a map was held for a
-    /// restore, is still the current one. `Err`: it could not be read.
-    pub(crate) async fn hold_stands(&self, hold: Option<u64>) -> Result<bool, ()> {
+    /// restore, is still the current one.
+    pub(crate) async fn hold_stands(&self, hold: Option<u64>) -> HoldNow {
         let Some(seq) = hold else {
-            return Ok(true);
+            return HoldNow::Stands;
         };
         let app = crate::apps::AppRef::new(
             Arc::clone(&self.store),
@@ -3100,19 +3152,30 @@ impl Cluster {
             self.root.app(),
         );
         match tokio::time::timeout(Duration::from_secs(10), app.current()).await {
-            Ok(Ok(current)) => Ok(current.is_some_and(|current| current.seq == seq)),
-            Ok(Err(_)) | Err(_) => Err(()),
+            Ok(Ok(Some(current))) if current.seq == seq => HoldNow::Stands,
+            Ok(Ok(_)) => HoldNow::Lifted,
+            Ok(Err(crate::apps::DeployError::Corrupt(_))) => HoldNow::Broken,
+            Ok(Err(_)) | Err(_) => HoldNow::Unread,
         }
     }
 
     /// Bounded request/staged object read, including the streaming body.
-    pub(crate) async fn restore_object(&self, key: &str, cap: u64) -> Result<Vec<u8>, String> {
+    /// `None`: the bucket has no such object.
+    pub(crate) async fn restore_object(
+        &self,
+        key: &str,
+        cap: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
         use futures_util::StreamExt as _;
         let path = self.location(key);
         tokio::time::timeout(
             Duration::from_secs(30) + Duration::from_secs(cap / (1024 * 1024)),
             async {
-                let got = self.store.get(&path).await.map_err(|e| e.to_string())?;
+                let got = match self.store.get(&path).await {
+                    Ok(got) => got,
+                    Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                    Err(e) => return Err(e.to_string()),
+                };
                 if got.meta.size > cap {
                     return Err("restore object exceeds limit".into());
                 }
@@ -3125,7 +3188,7 @@ impl Cluster {
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                Ok(bytes)
+                Ok(Some(bytes))
             },
         )
         .await

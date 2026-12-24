@@ -754,6 +754,29 @@ counts until each has run `on-alarm` once (it includes the scan).
   in 3.4 s, of which 1.1 s is the scan): each one wakes its actor, runs
   the event, and the actor stays resident until the pool needs room.
 
+### Restarting a node of three
+
+[`bench/restart.py`](../bench/restart.py), 2026-12-24, from
+[`bench/results/2026-12-24-33288611-restart.csv`](../bench/results/2026-12-24-33288611-restart.csv):
+three nodes over mutual TLS on the same workstation, other work running, against a
+local S3 server with 90 ms added to every request. One node is stopped cleanly and
+started again 16 s later, ten times. Its peers are asked for an actor it holds for a
+second from the moment it says it is ready.
+
+| | Start to ready, median | Range | Requests through its peers refused |
+| --- | --- | --- | --- |
+| Before (`d9d6bbf8`), all three nodes | 10.2 s | 10.1-10.5 s | 0 of 43,596 |
+| After (`33288611`), all three nodes | 4.3 s | 4.2-4.5 s | 0 of 50,472 |
+| After, beside two nodes of 0.18.3 | 4.4 s | 4.3-4.7 s | 0 of 29,941 |
+
+- A node used to wait 4.5 s for its peers to read its new certificate. It now asks
+  them, and is ready once each has it
+  ([ADR 0011](adr/0011-node-to-node-mtls.md), amendment of 2026-12-24). The start
+  check also slept 1.5 s with nothing to wait for.
+- **Started again sooner than 15 s after its stop, a node still waits** until its
+  earlier lease is 15 s old, and that wait is most of its start.
+- Beside a live peer that does not answer, the 4.5 s remain.
+
 ### Alarm recovery after a node dies
 
 [`benches/alarm_recovery.rs`](../crates/wasmkeep-server/benches/alarm_recovery.rs):

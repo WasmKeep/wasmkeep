@@ -20,6 +20,11 @@ and in-place option. Its existing journal and
 exclusive-lock recovery rules still apply: stop the previous CLI and allow
 its outstanding bucket requests to expire before clearing an abandoned lock.
 
+The head that a finished actor restore names can be a later one when you ask
+again: if the node that restored the actor was lost before it had cleaned up, the
+next one writes the outcome once more, with the head as of then. It is the same
+restore, carried out once.
+
 Actor outcomes remain beside their request keys for as long as a request may
 wait (one hour for a delete, 50 minutes for a restore), then the node expires them. Reading an outcome does not consume it. After
 expiry, an ID is unknown and nothing is filed. Unknown IDs never imply success
