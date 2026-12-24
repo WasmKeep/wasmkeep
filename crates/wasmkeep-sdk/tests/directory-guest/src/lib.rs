@@ -1,4 +1,4 @@
-use wasmkeep_sdk::directory::{self, Change, Client, Error, Keep};
+use wasmkeep_sdk::directory::{self, Change, Client, Error, Keep, Note, Open};
 use wasmkeep_sdk::{Actor, actors, calls, http};
 struct TestDirectory;
 impl Actor for TestDirectory {
@@ -12,6 +12,12 @@ fn check() -> Result<(), Error> {
     let original = c.create("edge/a", b"left")?;
     assert_eq!(original.version, 1);
     assert_eq!(c.create("edge/ignored", b"")?, original);
+    // What is noted of the last change (ADR 0058), with the incarnation that
+    // the directory's own host gives it.
+    let fresh = c.named()?;
+    assert_eq!((fresh.map, fresh.note), (original.clone(), Note::Ended));
+    let life = fresh.incarnation.unwrap();
+    assert!(life.ends_with(".0"), "{life}");
     let split = Change::Split {
         lo: 0,
         at: 1 << 63,
@@ -57,6 +63,27 @@ fn check() -> Result<(), Error> {
     assert_eq!(b.version, 2);
     assert_eq!(b.entries.len(), 2);
     assert_eq!(c.lookup(u64::MAX)?.0.target, "edge/b");
+    let runs = Open {
+        op: "split-1".into(),
+        lo: 1 << 63,
+        hi: None,
+        source: "edge/a".into(),
+        target: "edge/b".into(),
+    };
+    let named = c.named()?;
+    assert_eq!((named.map, named.note), (b, Note::Open(runs.clone())));
+    assert_eq!(named.incarnation, Some(life));
+    c.settle("another")?;
+    assert_eq!(c.named()?.note, Note::Open(runs.clone()));
+    c.settle("split-1")?;
+    c.settle("split-1")?;
+    assert_eq!(c.named()?.note, Note::Ended);
+    // As the owner says of a change that code without the note made.
+    c.note("split-1", Some(&runs))?;
+    c.note("another", None)?;
+    assert_eq!(c.named()?.note, Note::Open(runs));
+    c.note("split-1", None)?;
+    assert_eq!(c.named()?.note, Note::Ended);
     assert!(matches!(
         c.change(&Change::Merge {
             lo: 1 << 63,
@@ -75,6 +102,14 @@ fn check() -> Result<(), Error> {
     let merged = c.change(&merge)?;
     assert_eq!(merged.entries.len(), 1);
     assert_eq!(merged.entries[0].target, "edge/b");
+    let runs = Open {
+        op: "merge-1".into(),
+        lo: 0,
+        hi: Some(1 << 63),
+        source: "edge/a".into(),
+        target: "edge/b".into(),
+    };
+    assert_eq!(c.named()?.note, Note::Open(runs));
     assert_eq!(c.change(&merge)?, merged);
     assert_eq!(c.lookup(0)?.0.meta, b"right");
     assert!(matches!(c.delete(2), Err(Error::Conflict(3))));
@@ -82,9 +117,40 @@ fn check() -> Result<(), Error> {
     assert!(matches!(c.entries(), Err(Error::NotFound)));
     Ok(())
 }
+/// One step on the map `t/map`, as its owner: what it answered, in words.
+fn step(what: &str) -> Result<String, Error> {
+    let c = Client::new("t/map");
+    let map = match what {
+        "create" => c.create("edge/a", b"")?,
+        "split" => c.change(&Change::Split {
+            lo: 0,
+            at: 100,
+            target: "edge/b".into(),
+            meta: vec![],
+            expect: 1,
+            op: "7".into(),
+        })?,
+        _ => {
+            let n = c.named()?;
+            let note = match n.note {
+                Note::Ended => "ended".into(),
+                Note::Open(o) => format!("open {}", o.op),
+                Note::Unknown { op } => format!("unknown {op}"),
+            };
+            return Ok(format!("{} {note}", n.map.version));
+        }
+    };
+    Ok(map.version.to_string())
+}
 impl http::Guest for TestDirectory {
     fn handle(req: http::IncomingRequest, out: http::ResponseOutparam) {
-        if req.path_with_query().as_deref() == Some("/test") {
+        let path = req.path_with_query().unwrap_or_default();
+        if let Some(what) = path.strip_prefix("/step/") {
+            match step(what) {
+                Ok(said) => http::respond(out, 200, "text/plain", said.as_bytes()),
+                Err(e) => http::respond(out, 500, "text/plain", e.to_string().as_bytes()),
+            }
+        } else if path == "/test" {
             match check() {
                 Ok(()) => http::respond(out, 200, "text/plain", b"ok"),
                 Err(e) => http::respond(out, 500, "text/plain", e.to_string().as_bytes()),

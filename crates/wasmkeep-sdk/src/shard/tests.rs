@@ -1958,3 +1958,36 @@ fn a_policy_that_could_flap_is_refused() {
     assert_eq!(small.check_shape(), Ok(()));
     assert!(small.check().is_err());
 }
+
+/// ADR 0058: a change whose id is no keeper's number is not known to a keeper,
+/// and has no number that could pass for one that ended.
+#[test]
+fn a_change_of_another_owner_is_not_known_to_a_keeper() {
+    use super::node::{Note, Open};
+    let open = |op: &str| {
+        directory::Note::Open(directory::Open {
+            op: op.into(),
+            lo: 0,
+            hi: Some(9),
+            source: "kv/m.s0".into(),
+            target: "kv/m.s1".into(),
+        })
+    };
+    let unknown = |op: &str| directory::Note::Unknown { op: op.into() };
+    for op in ["", "s-1", "+7", "07", "18446744073709551616"] {
+        assert_eq!(Note::of(open(op)), Note::Unknown { op: None }, "{op:?}");
+        assert_eq!(Note::of(unknown(op)), Note::Unknown { op: None }, "{op:?}");
+    }
+    assert_eq!(Note::of(unknown("7")), Note::Unknown { op: Some(7) });
+    assert_eq!(
+        Note::of(open("7")),
+        Note::Open(Open {
+            op: 7,
+            lo: 0,
+            hi: Some(9),
+            source: "kv/m.s0".into(),
+            target: "kv/m.s1".into(),
+        })
+    );
+    assert_eq!(Note::of(directory::Note::Ended), Note::Ended);
+}

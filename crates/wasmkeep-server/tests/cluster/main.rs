@@ -102,6 +102,8 @@ mod connect;
 mod deletes;
 #[path = "deploys.rs"]
 mod deploys;
+#[path = "directory_note.rs"]
+mod directory_note;
 #[path = "drain_waits.rs"]
 mod drain_waits;
 #[path = "draining.rs"]

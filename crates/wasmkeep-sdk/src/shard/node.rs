@@ -76,6 +76,53 @@ pub trait Dir {
     fn create(&mut self, directory: &str, target: &str) -> Result<Map, directory::Error>;
     fn entries(&mut self, directory: &str) -> Result<Map, directory::Error>;
     fn change(&mut self, directory: &str, c: &directory::Change) -> Result<Map, directory::Error>;
+    /// The map, what it notes of its last change, and the incarnation that the
+    /// directory runs as (`None`: its host does not say), in one answer. A
+    /// directory from before the note does not know the question: `NotFound`.
+    /// So do the defaults here: an implementation that leaves one out stands
+    /// still, and does not pass for "no change runs" (ADR 0058).
+    fn named(&mut self, directory: &str) -> Result<(Map, Note, Option<String>), directory::Error> {
+        let _ = directory;
+        Err(directory::Error::NotFound)
+    }
+    /// Notes for its last change, `op`, that it runs, or (`None`) has ended:
+    /// one that code from before the note made. Repeated, the same.
+    fn note(
+        &mut self,
+        directory: &str,
+        op: u64,
+        open: Option<&Open>,
+    ) -> Result<(), directory::Error> {
+        let _ = (directory, op, open);
+        Err(directory::Error::NotFound)
+    }
+    /// Takes the note of `op` out: it has ended. Repeated, nothing.
+    fn settle(&mut self, directory: &str, op: u64) -> Result<(), directory::Error> {
+        let _ = (directory, op);
+        Err(directory::Error::NotFound)
+    }
+}
+/// What the map notes of its last change. A missing note is not "no change".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    /// No change of the map runs.
+    Ended,
+    /// This one does.
+    Open(Open),
+    /// Nothing is noted of the last one, `op`: code from before the note made
+    /// it. `None`: its id is not a number, so no keeper made it, and no keeper
+    /// can say that it has ended.
+    Unknown { op: Option<u64> },
+}
+/// A change that the map holds and that has not ended: the range that it gave,
+/// and its two shards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    pub op: u64,
+    pub lo: u64,
+    pub hi: Option<u64>,
+    pub source: String,
+    pub target: String,
 }
 /// One row of the app, as it travels: its point, its key and what the store
 /// keeps of it.
@@ -244,6 +291,50 @@ impl Dir for HostDir {
     }
     fn change(&mut self, directory: &str, c: &directory::Change) -> Result<Map, directory::Error> {
         directory::Client::new(directory).change(c)
+    }
+    fn named(&mut self, directory: &str) -> Result<(Map, Note, Option<String>), directory::Error> {
+        let n = directory::Client::new(directory).named()?;
+        Ok((n.map, Note::of(n.note), n.incarnation))
+    }
+    fn note(
+        &mut self,
+        directory: &str,
+        op: u64,
+        open: Option<&Open>,
+    ) -> Result<(), directory::Error> {
+        let open = open.map(|o| directory::Open {
+            op: o.op.to_string(),
+            lo: o.lo,
+            hi: o.hi,
+            source: o.source.clone(),
+            target: o.target.clone(),
+        });
+        directory::Client::new(directory).note(&op.to_string(), open.as_ref())
+    }
+    fn settle(&mut self, directory: &str, op: u64) -> Result<(), directory::Error> {
+        directory::Client::new(directory).settle(&op.to_string())
+    }
+}
+impl Note {
+    /// The directory's note, with the op as a keeper counts it. Another owner's
+    /// ids may be any text: a change of such a one is not known here, running
+    /// or not, and never one that has ended.
+    pub(crate) fn of(note: directory::Note) -> Self {
+        let number = |op: &str| op.parse::<u64>().ok().filter(|n| n.to_string() == op);
+        match note {
+            directory::Note::Ended => Self::Ended,
+            directory::Note::Unknown { op } => Self::Unknown { op: number(&op) },
+            directory::Note::Open(o) => match number(&o.op) {
+                None => Self::Unknown { op: None },
+                Some(op) => Self::Open(Open {
+                    op,
+                    lo: o.lo,
+                    hi: o.hi,
+                    source: o.source,
+                    target: o.target,
+                }),
+            },
+        }
     }
 }
 

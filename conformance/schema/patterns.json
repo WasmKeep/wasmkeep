@@ -26,6 +26,12 @@
       ]
     },
     {
+      "pattern": "directory.note", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_directory_note", "columns": [["id", "INTEGER"], ["noted", "TEXT"], ["op", "TEXT"], ["lo", "BLOB"], ["hi", "BLOB"], ["source", "TEXT"], ["target", "TEXT"]] }
+      ]
+    },
+    {
       "pattern": "kv", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_kv", "columns": [["key", "BLOB"], ["value", "BLOB"], ["version", "INTEGER"], ["expires_at", "INTEGER"]] },

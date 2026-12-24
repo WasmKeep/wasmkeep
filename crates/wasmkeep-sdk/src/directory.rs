@@ -6,6 +6,12 @@
 //! SQLite's positive signed integer range. Only the creator may mutate a map.
 //! The latest split/merge op id is retained: owners keep one pending operation
 //! and retry it before submitting the next. Reusing an older id is not a replay.
+//!
+//! With each change the directory notes that it runs: its op id, the range that
+//! it gave and between which two targets, in the change's own transaction. The
+//! owner has the note taken out once the change has ended ([`Client::settle`])
+//! and reads it with the map ([`Client::named`]). An owner put back by a restore
+//! can so tell a change that runs from one that is over (ADR 0058).
 use crate::wire::{self, Reader, Writer};
 #[cfg(feature = "actor")]
 use crate::{Value, params, storage};
@@ -40,6 +46,36 @@ impl Map {
             .iter()
             .find(|e| e.lo <= point && e.hi.is_none_or(|hi| point < hi))
     }
+}
+/// A change that the map holds and that its owner has not ended: the range that
+/// it gave, `[lo, hi)`, from which target to which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    pub op: String,
+    pub lo: u64,
+    pub hi: Option<u64>,
+    pub source: String,
+    pub target: String,
+}
+/// What the directory notes of the map's last change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    /// No change runs.
+    Ended,
+    /// This one does.
+    Open(Open),
+    /// The last one, `op`, was made by code that writes no note: nothing says
+    /// whether it runs.
+    Unknown { op: String },
+}
+/// The answer to [`Client::named`], from one event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub map: Map,
+    pub note: Note,
+    /// The incarnation that the directory runs as
+    /// (`WASMKEEP_HOST_INCARNATION`); `None` if its node does not say.
+    pub incarnation: Option<String>,
 }
 /// Which adjacent entry supplies the merged target and metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +167,11 @@ pub(crate) struct State {
     pub(crate) map: Map,
     pub(crate) last_op: Option<String>,
     pub(crate) last_result: Option<Vec<u8>>,
+    /// The change that has not ended, written with the change itself.
+    pub(crate) open: Option<Open>,
+    /// The last change whose note was written. If it is not `last_op`, code
+    /// that writes no note made that one, and `open` says nothing of it.
+    pub(crate) noted: Option<String>,
 }
 #[cfg(any(feature = "actor", test))]
 impl State {
@@ -150,7 +191,48 @@ impl State {
             },
             last_op: None,
             last_result: None,
+            open: None,
+            noted: None,
         })
+    }
+    fn of(&self, caller: &str) -> Result<(), Error> {
+        if caller == self.owner {
+            Ok(())
+        } else {
+            Err(Error::Forbidden)
+        }
+    }
+    /// What is noted of the last change. Its owner's to ask.
+    pub(crate) fn note(&self, caller: &str) -> Result<Note, Error> {
+        self.of(caller)?;
+        Ok(match (&self.last_op, &self.open) {
+            (Some(op), _) if self.noted.as_ref() != Some(op) => Note::Unknown { op: op.clone() },
+            (_, Some(open)) => Note::Open(open.clone()),
+            (_, None) => Note::Ended,
+        })
+    }
+    /// Writes the note of the last change, if that is `op`: it runs as `open`
+    /// says, or it has ended. Of any other change: nothing.
+    pub(crate) fn noting(
+        &self,
+        caller: &str,
+        op: &str,
+        open: Option<&Open>,
+    ) -> Result<Self, Error> {
+        self.of(caller)?;
+        let mut next = self.clone();
+        if self.last_op.as_deref() == Some(op) {
+            next.noted.clone_from(&self.last_op);
+            next.open = open.cloned();
+        }
+        Ok(next)
+    }
+    /// Takes the note of `op` out: it has ended. Another change's note stays.
+    pub(crate) fn settled(&self, caller: &str, op: &str) -> Result<Self, Error> {
+        self.of(caller)?;
+        let mut next = self.clone();
+        next.open = next.open.filter(|o| o.op != op);
+        Ok(next)
     }
     pub(crate) fn change(&self, caller: &str, change: &Change) -> Result<Self, Error> {
         if caller != self.owner {
@@ -174,7 +256,8 @@ impl State {
             .ok_or_else(invalid)?;
         let mut next = self.clone();
         let entries = &mut next.map.entries;
-        match change {
+        // The range given, and from which target to which.
+        let (lo, hi, source, given) = match change {
             Change::Split {
                 lo,
                 at,
@@ -194,6 +277,7 @@ impl State {
                     return Err(invalid());
                 }
                 let hi = entries[i].hi;
+                let source = entries[i].target.clone();
                 entries[i].hi = Some(*at);
                 entries[i].version = version;
                 entries.insert(
@@ -206,6 +290,7 @@ impl State {
                         version,
                     },
                 );
+                (*at, hi, source, target.clone())
             }
             Change::Merge { lo, keep, .. } => {
                 let i = entries
@@ -214,16 +299,29 @@ impl State {
                     .filter(|i| *i > 0)
                     .ok_or_else(invalid)?;
                 let right = entries.remove(i);
-                entries[i - 1].hi = right.hi;
-                entries[i - 1].version = version;
-                if *keep == Keep::Right {
-                    entries[i - 1].target = right.target;
-                    entries[i - 1].meta = right.meta;
+                let left = &mut entries[i - 1];
+                left.hi = right.hi;
+                left.version = version;
+                match keep {
+                    Keep::Left => (right.lo, right.hi, right.target, left.target.clone()),
+                    Keep::Right => {
+                        left.meta = right.meta;
+                        let source = std::mem::replace(&mut left.target, right.target.clone());
+                        (left.lo, Some(right.lo), source, right.target)
+                    }
                 }
             }
-        }
+        };
         next.map.version = version;
         next.last_op = Some(op.into());
+        next.noted = Some(op.into());
+        next.open = Some(Open {
+            op: op.into(),
+            lo,
+            hi,
+            source,
+            target: given,
+        });
         next.last_result = Some(encode_map(&next.map));
         Ok(next)
     }
@@ -269,6 +367,10 @@ fn encode_map(map: &Map) -> Vec<u8> {
 }
 fn decode_map(body: &[u8]) -> Option<Map> {
     let mut r = Reader::new(body);
+    let map = read_map(&mut r)?;
+    r.is_empty().then_some(map)
+}
+fn read_map(r: &mut Reader<'_>) -> Option<Map> {
     let version = r.u64()?;
     let count = r.u64()?;
     if count == 0 || count > MAX_ENTRIES as u64 || version == 0 || version > i64::MAX as u64 {
@@ -276,10 +378,9 @@ fn decode_map(body: &[u8]) -> Option<Map> {
     }
     let mut entries = Vec::new();
     for _ in 0..count {
-        entries.push(decode_entry(&mut r)?);
+        entries.push(decode_entry(r)?);
     }
-    if !r.is_empty()
-        || entries[0].lo != 0
+    if entries[0].lo != 0
         || entries.last()?.hi.is_some()
         || entries
             .iter()
@@ -289,6 +390,92 @@ fn decode_map(body: &[u8]) -> Option<Map> {
         return None;
     }
     Some(Map { version, entries })
+}
+/// `lo`, `hi` (0: the last point), the source and the target.
+fn encode_open(w: &mut Writer, o: &Open) {
+    w.u64(o.lo)
+        .u64(o.hi.unwrap_or(0))
+        .bytes(o.source.as_bytes())
+        .bytes(o.target.as_bytes());
+}
+fn decode_open(op: String, r: &mut Reader<'_>) -> Option<Open> {
+    let lo = r.u64()?;
+    let hi = Some(r.u64()?).filter(|hi| *hi != 0);
+    let source = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+    let target = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+    target_meta(&source, &[]).ok()?;
+    target_meta(&target, &[]).ok()?;
+    (!op.is_empty() && op.len() <= 1024 && hi.is_none_or(|hi| lo < hi)).then_some(Open {
+        op,
+        lo,
+        hi,
+        source,
+        target,
+    })
+}
+/// The body of `note`: the op id, then nothing if it has ended.
+fn encode_note(op: &str, open: Option<&Open>) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(op.as_bytes());
+    if let Some(open) = open {
+        encode_open(&mut w, open);
+    }
+    w.finish()
+}
+#[cfg(any(feature = "actor", test))]
+fn decode_note(body: &[u8]) -> Result<(String, Option<Open>), Error> {
+    let mut r = Reader::new(body);
+    let op = text(&mut r)?;
+    let open = if r.is_empty() {
+        None
+    } else {
+        Some(decode_open(op.clone(), &mut r).ok_or_else(invalid)?)
+    };
+    if op.is_empty() || !r.is_empty() {
+        return Err(invalid());
+    }
+    Ok((op, open))
+}
+/// The map as `entries` answers it; then 1, no change runs; 2, the op id of the
+/// one that does and what it gave; or 3 and an op id: not known; then the
+/// directory's incarnation, empty if its node does not say.
+#[cfg(any(feature = "actor", test))]
+fn encode_named(n: &Named) -> Vec<u8> {
+    let mut w = Writer(encode_map(&n.map));
+    match &n.note {
+        Note::Ended => {
+            w.u64(1);
+        }
+        Note::Open(open) => {
+            w.u64(2).bytes(open.op.as_bytes());
+            encode_open(&mut w, open);
+        }
+        Note::Unknown { op } => {
+            w.u64(3).bytes(op.as_bytes());
+        }
+    }
+    w.bytes(n.incarnation.as_deref().unwrap_or_default().as_bytes());
+    w.finish()
+}
+fn decode_named(body: &[u8]) -> Option<Named> {
+    let text = |r: &mut Reader<'_>| String::from_utf8(r.bytes()?.to_vec()).ok();
+    let mut r = Reader::new(body);
+    let map = read_map(&mut r)?;
+    let note = match r.u64()? {
+        1 => Note::Ended,
+        2 => {
+            let op = text(&mut r)?;
+            Note::Open(decode_open(op, &mut r)?)
+        }
+        3 => Note::Unknown { op: text(&mut r)? },
+        _ => return None,
+    };
+    let incarnation = Some(text(&mut r)?).filter(|i| !i.is_empty());
+    r.is_empty().then_some(Named {
+        map,
+        note,
+        incarnation,
+    })
 }
 fn encode_change(c: &Change) -> (&'static str, Vec<u8>) {
     let mut w = Writer::default();
@@ -414,6 +601,25 @@ impl Client {
         let (op, body) = encode_change(change);
         decode_map(&self.call(op, body)?).ok_or_else(invalid)
     }
+    /// The map, what is noted of its last change, and the incarnation that the
+    /// directory runs as. The owner's to ask. A directory built with an SDK
+    /// before 0.19 answers [`Error::NotFound`], as one without a map does.
+    pub fn named(&self) -> Result<Named, Error> {
+        decode_named(&self.call("named", vec![])?).ok_or_else(invalid)
+    }
+    /// Notes of the last change, if it is `op`, that it runs as `open` says, or
+    /// (`None`) that it has ended: for a change that code without the note
+    /// made. The owner's to say; repeated, or for another change, nothing.
+    pub fn note(&self, op: &str, open: Option<&Open>) -> Result<(), Error> {
+        self.call("note", encode_note(op, open))?;
+        Ok(())
+    }
+    /// Takes the note of `op` out: that change has ended. The owner's to say;
+    /// repeated, or for another change, nothing. The map's version stays.
+    pub fn settle(&self, op: &str) -> Result<(), Error> {
+        self.call("settle", encode_note(op, None))?;
+        Ok(())
+    }
     /// The owner hands the map to `owner`; repeated, it changes nothing.
     pub fn transfer(&self, owner: &str) -> Result<(), Error> {
         let mut w = Writer::default();
@@ -476,14 +682,89 @@ pub mod handler {
             },
         ],
     };
-    /// Initializes the two tables. There is no map until an inside caller
+    /// The note of the last change (ADR 0058), apart from the map's own form:
+    /// an SDK before 0.19 opens a map that has it, and leaves it as it is.
+    pub(crate) const NOTE_PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+        name: "directory.note",
+        version: 1,
+        tables: &[crate::schema::Table {
+            name: "wasmkeep_directory_note",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_directory_note (id INTEGER PRIMARY KEY CHECK(id=1), noted TEXT NOT NULL, op TEXT, lo BLOB, hi BLOB, source TEXT, target TEXT)",
+            columns: &[
+                ("id", "INTEGER"),
+                ("noted", "TEXT"),
+                ("op", "TEXT"),
+                ("lo", "BLOB"),
+                ("hi", "BLOB"),
+                ("source", "TEXT"),
+                ("target", "TEXT"),
+            ],
+        }],
+    };
+    /// Initializes the tables. There is no map until an inside caller
     /// creates it. Fails when they are in a form this SDK does not read
     /// (`wasmkeep_schema`).
     pub fn init() -> Result<(), Error> {
-        crate::schema::ensure(&mut crate::schema::Host, &PATTERN).map_err(Error::Storage)?;
-        for t in PATTERN.tables {
-            storage::exec(t.ddl, &[])?;
+        for pattern in [&PATTERN, &NOTE_PATTERN] {
+            crate::schema::ensure(&mut crate::schema::Host, pattern).map_err(Error::Storage)?;
+            for t in pattern.tables {
+                storage::exec(t.ddl, &[])?;
+            }
         }
+        Ok(())
+    }
+    /// The change that runs, and the last one noted.
+    fn load_note() -> Result<(Option<Open>, Option<String>), Error> {
+        let rows = storage::query(
+            "SELECT noted, op, lo, hi, source, target FROM wasmkeep_directory_note WHERE id=1",
+            &[],
+        )?;
+        let corrupt = || Error::Storage("invalid directory note".into());
+        let text = |column: &str| {
+            rows.get(0, column)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let point = |column: &str| {
+            rows.get(0, column)
+                .and_then(Value::as_bytes)
+                .map(|b| b.try_into().map(u64::from_be_bytes).map_err(|_| corrupt()))
+                .transpose()
+        };
+        if rows.is_empty() {
+            return Ok((None, None));
+        }
+        let open = match text("op") {
+            None => None,
+            Some(op) => Some(Open {
+                op,
+                lo: point("lo")?.ok_or_else(corrupt)?,
+                hi: point("hi")?,
+                source: text("source").ok_or_else(corrupt)?,
+                target: text("target").ok_or_else(corrupt)?,
+            }),
+        };
+        Ok((open, Some(text("noted").ok_or_else(corrupt)?)))
+    }
+    fn save_note(before: Option<&State>, after: &State) -> Result<(), Error> {
+        let Some(noted) = &after.noted else {
+            return Ok(());
+        };
+        if before.is_some_and(|b| b.noted == after.noted && b.open == after.open) {
+            return Ok(());
+        }
+        let open = after.open.as_ref();
+        storage::exec(
+            "INSERT OR REPLACE INTO wasmkeep_directory_note (id,noted,op,lo,hi,source,target) VALUES (1,?1,?2,?3,?4,?5,?6)",
+            &params![
+                noted.clone(),
+                open.map(|o| o.op.clone()),
+                open.map(|o| o.lo.to_be_bytes().to_vec()),
+                open.and_then(|o| o.hi).map(|hi| hi.to_be_bytes().to_vec()),
+                open.map(|o| o.source.clone()),
+                open.map(|o| o.target.clone())
+            ],
+        )?;
         Ok(())
     }
     fn load() -> Result<State, Error> {
@@ -549,11 +830,14 @@ pub mod handler {
         for i in 1..entries.len() {
             entries[i - 1].hi = Some(entries[i].lo);
         }
+        let (open, noted) = load_note()?;
         Ok(State {
             owner,
             map: Map { version, entries },
             last_op,
             last_result,
+            open,
+            noted,
         })
     }
     // Persist only changed boundaries, not the whole map. All checks and
@@ -602,7 +886,7 @@ pub mod handler {
                 after.last_result.clone()
             ],
         )?;
-        Ok(())
+        save_note(before, after)
     }
     fn transaction(f: impl FnOnce() -> Result<Vec<u8>, Error>) -> Result<Vec<u8>, Error> {
         storage::exec("BEGIN", &[])?;
@@ -687,6 +971,40 @@ pub mod handler {
                 w.u64(state.map.version);
                 encode_entry(&mut w, e);
                 Ok(w.finish())
+            }
+            "named" => {
+                if !r.is_empty() {
+                    return Err(invalid());
+                }
+                let state = load()?;
+                let note = state.note(caller)?;
+                // Shards serve on this answer: nothing in it that the bucket
+                // does not hold yet, and that this actor could come back
+                // without.
+                storage::flush()?;
+                Ok(encode_named(&Named {
+                    map: state.map,
+                    note,
+                    incarnation: crate::env::get("WASMKEEP_HOST_INCARNATION"),
+                }))
+            }
+            // Committed durably though nothing changes: an earlier try may have
+            // changed it and not reached the bucket.
+            "note" | "settle" => {
+                let (op, open) = decode_note(body)?;
+                if operation == "settle" && open.is_some() {
+                    return Err(invalid());
+                }
+                transaction(|| {
+                    let before = load()?;
+                    let after = if operation == "note" {
+                        before.noting(caller, &op, open.as_ref())?
+                    } else {
+                        before.settled(caller, &op)?
+                    };
+                    save_note(Some(&before), &after)?;
+                    Ok(vec![])
+                })
             }
             "delete" => {
                 let expect = number(&mut r)?;
