@@ -35,8 +35,8 @@ Run `./scripts/check.sh` before committing:
   under Node against `sdks/test/fake-http.mjs`), plus the Rust suite, since
   the examples build on it. A missing toolchain (no `go`, no `wit-bindgen`,
   no MoonBit core bundled, or no `node_modules` until `npm ci`) is skipped
-  with a note. The Blood SDK (`sdks/blood`) is tested by the nightly only;
-  its README says how to run those tests. The Zig SDK (`sdks/zig`) wraps the C SDK;
+  with a note. The Blood and Goose SDKs (`sdks/blood`, `sdks/goose`) are
+  tested by the nightly only; their READMEs say how to run those tests. The Zig SDK (`sdks/zig`) wraps the C SDK;
   `sdks/zig/test/run.sh` runs its clients over the C SDK natively (with
   Zig 0.17, on a change to either).
 

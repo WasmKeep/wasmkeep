@@ -89,7 +89,7 @@ Next: [Concepts](concepts.md) for how actors behave, or
 - **Languages**: toolchains that build WASI 0.2 components implementing
   WasmKeep's interfaces. SDK capabilities and runtime tradeoffs vary. Rust,
   TypeScript, Python, C, Zig and Go (TinyGo and standard Go) have SDKs and
-  pass the same tests; D, MoonBit and Blood are experimental,
+  pass the same tests; D, MoonBit, Blood and Goose are experimental,
   and C# builds a counter (see [languages](languages.md) and the
   [language support policy](language-support.md)).
 - **Storage**: SQLite in WAL mode, one file per actor, sandboxed (no `ATTACH`,
