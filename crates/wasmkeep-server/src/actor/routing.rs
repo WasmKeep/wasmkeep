@@ -467,11 +467,12 @@ impl ServiceInner {
         sent_ms: u64,
         response: &Response<B>,
     ) {
-        if response
+        let ran = response
             .headers()
             .get(SERVED_BY)
-            .is_none_or(|by| by.as_bytes() != node.as_bytes())
-        {
+            .is_some_and(|by| by.as_bytes() == node.as_bytes());
+        // Restored, and waiting: that node acquired it to say so.
+        if !ran && !waits_there(response) {
             return;
         }
         let until = sent_ms.saturating_add(HINT_MS);
@@ -862,11 +863,25 @@ fn copy_request(
 /// Whether a peer's answer to an event sent to it (by a drain, or kept
 /// apart) says the event did not run there: a host's `503` before the
 /// actor, neither answered by it (`x-wasmkeep-node`) nor of unknown outcome
-/// (a draining peer, no slot, ownership changing).
+/// (a draining peer, no slot, ownership changing). Not that of an actor
+/// that waits there after a restore ([`waits_there`]): it would here too.
 pub(super) fn not_run_by_peer<B>(response: &Response<B>) -> bool {
     response.status() == StatusCode::SERVICE_UNAVAILABLE
         && !response.headers().contains_key(SERVED_BY)
         && !response.headers().contains_key(crate::cluster::OUTCOME)
+        && !waits_there(response)
+}
+
+/// Whether a peer refused an event because the actor, which it holds, was
+/// restored and must wait before it runs again (ADR 0058, section 1.2): what
+/// is remembered of the owner is right, and there is nothing to send again,
+/// here or there, before the time it names. The one `503` to a request or a
+/// call that carries [`crate::cluster::ACTOR_BUSY`]; an upgrade's can also
+/// come from an actor whose queue was full.
+pub(super) fn waits_there<B>(response: &Response<B>) -> bool {
+    response.status() == StatusCode::SERVICE_UNAVAILABLE
+        && !response.headers().contains_key(SERVED_BY)
+        && response.headers().contains_key(crate::cluster::ACTOR_BUSY)
 }
 
 /// Whether a peer refused an event because the actor's record names another
@@ -1240,6 +1255,12 @@ mod peer_answer_tests {
             &[("retry-after", "1"), ("x-wasmkeep-actor-busy", "1")],
         );
         assert!(!peer_failed(&busy));
+        // A restored actor that waits: held there, so neither sent again nor
+        // run here, and its node is not suspected.
+        assert!(waits_there(&busy) && !not_run_by_peer(&busy) && !owned_elsewhere(&busy));
+        for other in [&host, &actor, &seen] {
+            assert!(!waits_there(other));
+        }
         let trap = answer(StatusCode::INTERNAL_SERVER_ERROR, &[]);
         assert!(!not_run_by_peer(&trap) && !peer_failed(&trap));
         let late = answer(
@@ -1372,6 +1393,18 @@ mod owner_hint_tests {
         inner.remember_owner(&x, "a");
         inner.owner_answered(&x, "a", now_ms() - HINT_MS, &answer("a"));
         assert_eq!(inner.answering_owner(&x), None);
+
+        // Restored, and waiting: that node holds it.
+        inner.remember_owner(&x, "a");
+        let mut waits = Response::new(());
+        *waits.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        inner.owner_answered(&x, "a", now_ms(), &waits);
+        assert_eq!(inner.answering_owner(&x), None, "any other 503");
+        let mark = hyper::header::HeaderValue::from_static("1");
+        waits.headers_mut().insert(crate::cluster::ACTOR_BUSY, mark);
+        inner.owner_answered(&x, "a", now_ms(), &waits);
+        assert_eq!(inner.answering_owner(&x), named("a"));
+        inner.forget_owner(&x);
 
         // Another owner learned meanwhile is newer.
         inner.remember_owner(&x, "b");

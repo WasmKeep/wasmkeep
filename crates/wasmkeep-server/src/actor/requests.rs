@@ -78,11 +78,13 @@ pub(super) fn never_ran(e: &MailboxError) -> bool {
     )
 }
 
-/// Whether a peer's refusal says that it does hold the actor, busy or waiting
-/// after a restore ([`crate::cluster::ACTOR_BUSY`]): what this node remembers
-/// of the owner is right, and the next request reads no record for it.
-fn owner_is_right<B>(response: &Response<B>) -> bool {
-    response.headers().contains_key(crate::cluster::ACTOR_BUSY)
+/// An owner's answer to a request this node sent it, for the client: without
+/// the mark of an actor that waits after a restore
+/// ([`crate::cluster::ACTOR_BUSY`]), read already. No other mark is touched:
+/// the answer can be this node's own, to another node.
+fn to_client(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
+    response.headers_mut().remove(crate::cluster::ACTOR_BUSY);
+    response
 }
 
 /// Whether an outside request may be placed (ADR 0041, section 1): it
@@ -422,19 +424,21 @@ impl ActorService {
                                 )
                                 .await;
                         }
-                        if response.status().is_server_error() {
+                        if response.status().is_server_error()
+                            && !super::routing::waits_there(&response)
+                        {
                             if elsewhere && sent && super::routing::peer_failed(&response) {
                                 // Down, unreachable, or draining itself: not
                                 // chosen again for a while (ADR 0014).
                                 cluster.suspect(&node);
-                            } else if !elsewhere && !owner_is_right(&response) {
+                            } else if !elsewhere {
                                 self.inner.forget_owner(&address);
                             }
                         } else if !elsewhere {
                             self.inner
                                 .owner_answered(&address, &node, sent_ms, &response);
                         }
-                        super::upgrade::relayed(response)
+                        to_client(response)
                     }
                     None => text_response(StatusCode::INTERNAL_SERVER_ERROR, "actor error\n"),
                 };
@@ -610,7 +614,7 @@ impl ActorService {
                 {
                     self.inner.remember_owner(address, &node);
                 }
-                super::upgrade::relayed(response)
+                to_client(response)
             }
             Hop::Refused | Hop::Unsent | Hop::Apart => {
                 // The receiver holds the actor's companion: no backoff.
@@ -728,10 +732,11 @@ impl ActorService {
                 routed = Some(self.inner.reread_route(address).await);
                 req = Request::from_parts(parts.clone(), full(&body));
                 continue;
-            } else if response.status().is_server_error() && !owner_is_right(&response) {
+            } else if response.status().is_server_error() && !super::routing::waits_there(&response)
+            {
                 self.inner.forget_owner(address);
             }
-            return super::upgrade::relayed(response);
+            return to_client(response);
         }
     }
 

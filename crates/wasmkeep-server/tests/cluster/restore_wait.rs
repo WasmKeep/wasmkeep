@@ -508,10 +508,12 @@ async fn a_node_forgets_the_wait_of_an_actor_deleted_elsewhere() {
     }
 }
 
-/// A node that forwards to an actor that waits was right about its owner:
-/// it does not read the actor's record again for each refusal.
+/// A node that forwards to an actor that waits was right about its owner. Its
+/// 503 is an answer of the node that holds it: it keeps the owner's name
+/// remembered as any answer does, and nothing is sent a second time, to that
+/// node or by the record, be it a request without a body or a call.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refusal_while_the_actor_waits_forgets_no_owner() {
+async fn the_refusal_of_an_actor_that_waits_is_its_owners_answer() {
     let store: Store = Arc::new(InMemory::new());
     let seen_by_b = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -523,19 +525,36 @@ async fn a_refusal_while_the_actor_waits_forgets_no_owner() {
     let b = waits_with("b", dirs.1.path(), &b_store, long).await;
     settle().await;
     write(a.addr).await;
+    super::deletes::write(b.addr, "far", 1).await;
     let stage = actor_restore_stage(&store, "x").await;
     restore(&store, "x", 1, &stage).await;
     refused(a.addr, ASK).await;
     refused(b.addr, ASK).await;
-    let before = seen_by_b.lease_gets.load(Ordering::SeqCst);
+    // Every refusal is counted once, where the actor is.
+    let refusals = async || {
+        let (_, page) = metrics_page(&a).await;
+        let name = "wasmkeep_admission_unavailable_total{cause=\"restored\"} ";
+        let line = page.lines().find_map(|l| l.strip_prefix(name));
+        line.unwrap().parse::<u32>().unwrap()
+    };
+    let (before, reads) = (
+        refusals().await,
+        seen_by_b.lease_gets.load(Ordering::SeqCst),
+    );
     let started = std::time::Instant::now();
-    for _ in 0..20 {
+    let mut sent = 0;
+    // Three seconds: a name that is only read lasts one.
+    while started.elapsed() < Duration::from_secs(3) {
         assert!(is_waiting(&send(b.addr, "GET", ASK, "").await));
+        let call = "/actor/t/far/call?to=t/x&path=%2Fdurable";
+        let r = send(b.addr, "POST", call, "").await;
+        assert!(r.body.starts_with("503:actor restored;"), "{}", r.body);
+        sent += 2;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // One read a second, as for an owner that answers.
-    let allowed = 2 + u32::try_from(started.elapsed().as_secs()).unwrap();
-    let reads = seen_by_b.lease_gets.load(Ordering::SeqCst) - before;
-    assert!(reads <= allowed, "{reads} record reads for 20 refusals");
+    let reads = seen_by_b.lease_gets.load(Ordering::SeqCst) - reads;
+    assert!(reads <= 1, "{reads} record reads for {sent} refusals");
+    assert_eq!(refusals().await - before, sent, "something was sent twice");
 }
 
 /// A batched class: what the first event after the wait keeps is in its

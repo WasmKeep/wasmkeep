@@ -490,7 +490,7 @@ impl ServiceInner {
             .await;
         // Restored, and it must wait: an answer before the 101, with when to
         // come back.
-        if matches!(result, Ok(Err(_)))
+        if matches!(result, Ok(Err(OpenFailure::NotNow(_))))
             && let Some(left) = self.restore_waits.left(&address)
         {
             return Err(crate::websocket::OpenError::Restored(left));

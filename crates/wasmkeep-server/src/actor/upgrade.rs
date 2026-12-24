@@ -6,10 +6,10 @@ use super::requests::Held;
 use super::sockets::Refused;
 use super::*;
 
-/// An owner's answer to a relayed upgrade or request, as the client gets it: without
+/// An owner's answer to a relayed upgrade, as the client gets it: without
 /// the node-to-node marks ([`crate::cluster::ACTOR_BUSY`],
 /// [`crate::cluster::OWNER_SEEN`]), read already.
-pub(super) fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
+fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
     for mark in [crate::cluster::ACTOR_BUSY, crate::cluster::OWNER_SEEN] {
         response.headers_mut().remove(mark);
     }
