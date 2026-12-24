@@ -2605,6 +2605,19 @@ async fn node_app_leased(
     follow: Duration,
     lease: LeaseConfig,
 ) -> (Node, ActorService) {
+    node_app_adjusted(id, data, store, idle, follow, lease, |_| {}).await
+}
+
+/// [`node_app_leased`], with `adjust` applied to its configuration last.
+async fn node_app_adjusted(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    idle: Duration,
+    follow: Duration,
+    lease: LeaseConfig,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> (Node, ActorService) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
@@ -2635,6 +2648,7 @@ async fn node_app_leased(
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
     config.cluster = Some(cluster);
+    adjust(&mut config);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(runtime, config, classes).unwrap();
