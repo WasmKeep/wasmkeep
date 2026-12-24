@@ -272,7 +272,7 @@ async fn execute(
                 continue;
             };
             let then = read_at(&scratch, &store, &opener, &address, Point::At(ms), of()).await;
-            if !matches!(then, Ok(Some(m)) if !m.changing) {
+            if !matches!(then, Ok(Some(m)) if !moment.changing(&m)) {
                 *other = None;
             }
         }

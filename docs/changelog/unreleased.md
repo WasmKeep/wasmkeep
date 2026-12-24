@@ -60,6 +60,11 @@
 - **`wasmkeep backup create --cache` creates its directory for your account
   alone.** Its files already were
   ([#1001](https://github.com/WasmKeep/wasmkeep/pull/1001)).
+- **`wasmkeep actor restore` of a shard offers the moment after a split or a
+  merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
+  offered only the moment before, and refused the one after as too close to a
+  split ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [#1007](https://github.com/WasmKeep/wasmkeep/pull/1007)).
 - **A late delete of an old version can no longer break the version an app runs.**
   `wasmkeep deploy` removes versions beyond the five kept. If one of its deletes
   landed after six rollbacks in a row, or after the app was deleted and created
