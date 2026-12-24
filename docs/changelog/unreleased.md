@@ -30,3 +30,12 @@
   letter, a `:`, a space or another byte outside `a-z 0-9 _ - .`, as most directories
   have. After a poll that was interrupted at the wrong moment, every later poll ended
   with status 2 too, for such a name: the next poll puts that right by itself.
+- **If you back up a single server with the script from our guide, your copies hold no
+  data.** From 0.4.0 (2026-11-14) to 0.18.3, the snapshot script in
+  [One server (VPS)](../deploy/single-node.md#4-back-up-the-data) looked in the
+  folder `actors`. Databases are under `state` since 0.4.0, so it copied none, and at
+  most said that `actors` does not exist. What such a backup holds is from before your
+  upgrade to 0.4.0, or nothing. Take the script from the guide again, run it, and see
+  that the `state` folder of your backup has your `.db` files. The new one fails if it
+  finds no database. The databases themselves are not touched. Copies made in a bucket
+  (`--bucket`, `wasmkeep backup`) are not concerned.
