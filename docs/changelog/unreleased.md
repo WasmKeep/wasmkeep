@@ -59,6 +59,12 @@
 
 ### Changed
 
+- **Actors come back sooner after a busy node dies.** The surviving nodes read the
+  history of the actors they are asked for while they wait for the dead node's
+  lease to run out, instead of after it. With 40 actors at once and a bucket 90 ms
+  away, an actor took a write again after 16 s instead of 20 s
+  ([measured](../benchmarks.md#a-nodes-death-under-many-actors-before-and-after-reading-during-the-wait)).
+  New metric: `wasmkeep_early_objects_total`.
 - **Deleting an actor no longer makes a second node load it.** After
   `wasmkeep actor delete`, another node often took the actor for a moment to find
   the delete done. That cost requests to the bucket, and the actor's next life could
