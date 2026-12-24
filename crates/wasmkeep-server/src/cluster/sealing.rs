@@ -610,7 +610,8 @@ impl Sealing {
         self.known.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn on(&self) -> bool {
+    /// Whether an object of the app may be sealed, as far as this node knows.
+    pub(crate) fn on(&self) -> bool {
         self.on.load(Ordering::Acquire)
     }
 

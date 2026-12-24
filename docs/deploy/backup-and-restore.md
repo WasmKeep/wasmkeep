@@ -1417,10 +1417,9 @@ also delete it. Start the nodes again when the check has passed.
    write the secrets again with `wasmkeep secrets reset`.
 3. **Move each node's data directory aside** (`--data-dir`), or decide to
    keep it knowingly. A node replaces a local database that is not at the
-   bucket's head, keeping the old file as `<name>.db.replaced` (a later
-   copy never replaces it: it is kept as `<name>.db.replaced.1`, then
-   `.2` and on, each with its `-wal`, until the actor is deleted or you
-   remove them); a file that
+   bucket's head, keeping the old file as `<name>.db.replaced.<n>` (`n` is
+   the time in milliseconds; a copy never replaces another, and each stays
+   until the actor is deleted or you remove it); a file that
    is an exact copy of a point of the restored history is removed
    instead, since the bucket holds all of it. But for
    an actor the bucket knows nothing about, the local database becomes
@@ -1428,7 +1427,7 @@ also delete it. Start the nodes again when the check has passed.
    after the backup come back from disk, on whichever node has their
    file (once the app is finalized at 0.15 and its generation floor is
    above 0, as after any removal of an ended actor, such a file is set
-   aside as `<name>.db.replaced` instead).
+   aside as `<name>.db.replaced.<n>` instead).
 4. **Start the nodes** with `--bucket` naming the restored prefix, and
    with the same node ids as before. Not before the copy is complete: until
    `formats/` is there, nothing says that an app is encrypted. For such an

@@ -540,7 +540,7 @@ async fn slow_reads_that_add_up_past_the_deadline_end_a_restore() {
 
 /// A restore that fails once its database is complete, while putting it
 /// in place, is the one failure that changes the node's files: the file
-/// that was there has been set aside (`<db>.replaced`) and its sidecar
+/// that was there has been set aside (`<db>.replaced.<n>`) and its sidecar
 /// removed. Here the sidecar of the new file cannot be written, which
 /// happens before the new file is renamed in: no file is left in place,
 /// so the next restore reads the history again and serves every write,
@@ -556,11 +556,19 @@ async fn a_restore_that_fails_putting_its_file_in_place_is_redone_from_the_bucke
     std::fs::write(file(""), b"what was there").unwrap();
     std::fs::create_dir(file(".replica.tmp")).unwrap();
 
+    let set_aside = || {
+        let copies = wasmkeep_storage::ActorFiles::new(file(""))
+            .copies()
+            .unwrap();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        std::fs::read(file(&copies[0].1)).unwrap()
+    };
+
     let (r, _) = answer_behind_the_restore(&b, path, &flaky_b).await;
     assert_ne!(r.status, 200, "{}", r.body);
     assert!(super::snapshots::counter("wasmkeep_restore_failures_total").await >= 1);
     assert_eq!(
-        std::fs::read(file(".replaced")).unwrap(),
+        set_aside(),
         b"what was there",
         "the file that was there is set aside"
     );
@@ -576,11 +584,7 @@ async fn a_restore_that_fails_putting_its_file_in_place_is_redone_from_the_bucke
     std::fs::remove_dir(file(".replica.tmp")).unwrap();
     restores_cleanly(&b, path, 5).await;
     assert!(file(".replica").exists());
-    assert_eq!(
-        std::fs::read(file(".replaced")).unwrap(),
-        b"what was there",
-        "the copy set aside is kept"
-    );
+    assert_eq!(set_aside(), b"what was there", "the copy set aside is kept");
 }
 
 /// `actors` actors that a wrote about 0.86 MiB of incompressible data

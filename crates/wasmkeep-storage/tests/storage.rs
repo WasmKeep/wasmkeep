@@ -1168,6 +1168,21 @@ fn a_sidecar_is_written_whole_in_the_format_nodes_read() {
     );
 }
 
+/// The one copy set aside beside `files`' database that is not
+/// `.replaced`: its suffix, numbered by the time.
+fn copy_of(files: &ActorFiles) -> String {
+    let copies: Vec<_> = files.copies().unwrap();
+    let mut numbered = copies.into_iter().filter(|(n, _)| *n > 0);
+    let (n, suffix) = numbered.next().expect("a copy");
+    assert!(numbered.next().is_none(), "one copy");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    assert!(u128::from(n).abs_diff(now) < 60_000, "{n} is not the time");
+    suffix
+}
+
 /// A database whose sidecar vouches for it, `checksum` (the file's own
 /// unless given), at generation 2, txid 7.
 fn vouched_database(dir: &tempfile::TempDir, checksum: Option<u64>) -> ActorFiles {
@@ -1235,20 +1250,21 @@ fn making_way_removes_only_an_exact_copy_the_history_has_passed() {
         b"an older copy",
         "a copy never replaces another"
     );
-    assert!(files.with(".replaced.1").exists());
+    copy_of(&files);
 
     // A file changed since its sidecar: set aside, whatever the position.
     let dir = tempfile::tempdir().unwrap();
     let files = vouched_database(&dir, Some(1));
     assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
-    assert!(files.with(".replaced").exists() && !files.db().exists());
+    copy_of(&files);
+    assert!(!files.db().exists());
 
     // No sidecar (data from before a cluster): set aside.
     let dir = tempfile::tempdir().unwrap();
     let files = vouched_database(&dir, None);
     std::fs::remove_file(files.with(".replica")).unwrap();
     assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
-    assert!(files.with(".replaced.1").exists());
+    copy_of(&files);
 }
 
 /// Opening an actor's first database creates its class directory (and
@@ -1315,7 +1331,7 @@ fn an_unreadable_wal_is_not_an_absent_one() {
         "not reused"
     );
     assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
-    assert!(files.with(".replaced").exists());
+    copy_of(&files);
 }
 
 /// With no database to set aside (a crash after the copy was made, before
@@ -1358,8 +1374,9 @@ fn setting_aside_nothing_keeps_the_copy_and_its_wal() {
     assert!(files.with("-wal").exists() && files.with(".replaced-wal").exists());
 }
 
-/// A copy set aside never replaces an earlier one, its WAL included: the
-/// next is numbered. The actor's delete removes them all.
+/// A copy set aside never replaces an earlier one, its WAL included, two in
+/// one millisecond or after the clock was put back: the next free number is
+/// taken. The actor's delete removes them all.
 #[test]
 fn a_copy_set_aside_never_replaces_another() {
     let dir = tempfile::tempdir().unwrap();
@@ -1368,25 +1385,35 @@ fn a_copy_set_aside_never_replaces_another() {
     std::fs::write(files.with(".replaced-wal"), "first's writes").unwrap();
     std::fs::write(files.db(), "second").unwrap();
     std::fs::write(files.with("-wal"), "second's writes").unwrap();
-    files.set_aside().unwrap();
+    files.set_aside_from(7).unwrap();
     let read = |s: &str| std::fs::read_to_string(files.with(s)).unwrap();
     assert_eq!(read(".replaced"), "first");
     assert_eq!(read(".replaced-wal"), "first's writes");
-    assert_eq!(read(".replaced.1"), "second");
-    assert_eq!(read(".replaced.1-wal"), "second's writes");
+    assert_eq!(read(".replaced.7"), "second");
+    assert_eq!(read(".replaced.7-wal"), "second's writes");
+    assert!(!files.db().exists() && !files.with("-wal").exists());
     std::fs::write(files.db(), "third").unwrap();
-    files.set_aside().unwrap();
-    assert_eq!(read(".replaced.2"), "third");
+    files.set_aside_from(7).unwrap();
+    assert_eq!(read(".replaced.8"), "third");
+    // A number of which only a WAL is left is not free.
+    std::fs::write(files.with(".replaced.9-wal"), "another's writes").unwrap();
+    std::fs::write(files.db(), "fourth").unwrap();
+    files.set_aside_from(6).unwrap();
+    std::fs::write(files.db(), "fifth").unwrap();
+    files.set_aside_from(6).unwrap();
+    assert_eq!(read(".replaced.6"), "fourth");
+    assert_eq!(read(".replaced.10"), "fifth");
+    assert!(!files.with(".replaced.10-wal").exists());
     let numbers: Vec<u64> = files
         .copies()
         .unwrap()
         .into_iter()
         .map(|(n, _)| n)
         .collect();
-    assert_eq!(numbers, [0, 1, 2]);
+    assert_eq!(numbers, [0, 6, 7, 8, 9, 10]);
     // Another actor's file is never taken for a copy.
     std::fs::write(dir.path().join("a.db.replaced.1.db"), "another actor").unwrap();
-    assert_eq!(files.copies().unwrap().len(), 3);
+    assert_eq!(files.copies().unwrap().len(), 6);
     files.delete(true).unwrap();
     let mut left: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -1394,6 +1421,147 @@ fn a_copy_set_aside_never_replaces_another() {
         .collect();
     left.sort();
     assert_eq!(left, ["a.db.replaced.1.db"]);
+}
+
+/// The names beside `a.db` in `dir`, sorted, the database's own included.
+#[cfg(feature = "fault-injection")]
+fn names_in(dir: &tempfile::TempDir) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A set-aside cut short after any step leaves the database and its WAL
+/// together under one name or the other, and the next one ends it: one copy,
+/// whole, whatever a start did meanwhile.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_set_aside_cut_short_leaves_the_database_with_its_wal() {
+    use wasmkeep_storage::faults;
+    for cut in ["sidecar", "database_linked", "linked", "unlinked"] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ActorFiles::new(dir.path().join("a.db"));
+        std::fs::write(files.db(), "database").unwrap();
+        std::fs::write(files.with("-wal"), "wal").unwrap();
+        std::fs::write(files.with(".replica"), "1 2 3").unwrap();
+        faults::fail_next(&format!("set_aside:{cut}"));
+        files.set_aside_from(5).unwrap_err();
+        let read = |s: &str| std::fs::read_to_string(files.with(s)).ok();
+        assert_eq!(read(".replica"), None, "{cut}: no restore uses it");
+        let whole = |db: &str, wal: &str| {
+            read(db).as_deref() == Some("database") && read(wal).as_deref() == Some("wal")
+        };
+        assert!(
+            whole("", "-wal") || whole(".replaced.5", ".replaced.5-wal"),
+            "{cut}: {:?}",
+            names_in(&dir)
+        );
+        assert!(
+            read("").is_none() || whole("", "-wal"),
+            "{cut}: a start would open the database without its WAL"
+        );
+        files.set_aside_from(9).unwrap();
+        let n = if cut == "sidecar" { 9 } else { 5 };
+        assert_eq!(
+            names_in(&dir),
+            [
+                format!("a.db.replaced.{n}"),
+                format!("a.db.replaced.{n}-wal")
+            ],
+            "{cut}"
+        );
+        assert!(whole(
+            &format!(".replaced.{n}"),
+            &format!(".replaced.{n}-wal")
+        ));
+    }
+}
+
+/// Cut short with both names there, the database is opened by the node's
+/// start: its WAL goes into it, under both names. The copy's WAL is then an
+/// older one, and is not kept beside it, nor is a new WAL lost for it.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_wal_linked_before_the_database_was_opened_again_is_not_the_copys() {
+    use wasmkeep_storage::faults;
+    for new_wal in [None, Some("new wal")] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ActorFiles::new(dir.path().join("a.db"));
+        std::fs::write(files.db(), "database").unwrap();
+        std::fs::write(files.with("-wal"), "old wal").unwrap();
+        faults::fail_next("set_aside:linked");
+        files.set_aside_from(5).unwrap_err();
+        std::fs::remove_file(files.with("-wal")).unwrap();
+        if let Some(wal) = new_wal {
+            std::fs::write(files.with("-wal"), wal).unwrap();
+        }
+        files.set_aside_from(9).unwrap();
+        assert!(files.with(".replaced.5").exists() && !files.db().exists());
+        assert!(!files.with("-wal").exists());
+        assert_eq!(
+            std::fs::read_to_string(files.with(".replaced.5-wal"))
+                .ok()
+                .as_deref(),
+            new_wal
+        );
+    }
+}
+
+/// A backup made with hard links gives the database a second name that is
+/// not a copy's: it is set aside under a new one.
+#[test]
+fn a_second_name_elsewhere_is_not_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    std::fs::write(files.db(), "database").unwrap();
+    std::fs::write(files.with(".replaced"), "older").unwrap();
+    std::fs::hard_link(files.db(), dir.path().join("backup")).unwrap();
+    files.set_aside_from(5).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced.5")).unwrap(),
+        "database"
+    );
+    assert!(!files.db().exists() && dir.path().join("backup").exists());
+}
+
+/// On a file system that makes no hard link, the database and its WAL are
+/// renamed to the number after the last one, whichever link is refused.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn without_hard_links_a_copy_is_made_by_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    let read = |s: &str| std::fs::read_to_string(files.with(s)).unwrap();
+    std::fs::write(files.with(".replaced.3"), "older").unwrap();
+    std::fs::write(files.db(), "database").unwrap();
+    std::fs::write(files.with("-wal"), "wal").unwrap();
+    wasmkeep_storage::faults::fail_next("hard_link");
+    files.set_aside_from(9).unwrap();
+    assert_eq!(
+        (read(".replaced.4"), read(".replaced.4-wal")),
+        ("database".to_owned(), "wal".to_owned())
+    );
+    assert_eq!(read(".replaced.3"), "older");
+    assert_eq!(names_in(&dir).len(), 3, "{:?}", names_in(&dir));
+}
+
+/// The removal of an exact copy cut short, its database gone and its sidecar
+/// not: nothing is set aside, then or later.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_removal_cut_short_leaves_nothing_to_set_aside() {
+    use wasmkeep_storage::files::MadeWay;
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    wasmkeep_storage::faults::fail_next("set_aside:removed");
+    files.make_way(|_| true).unwrap_err();
+    assert!(!files.db().exists() && files.with(".replica").exists());
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::Nothing);
+    assert!(!files.with(".replica").exists());
+    assert_eq!(files.copies().unwrap().len(), 1, "the older copy only");
 }
 
 /// A directory synced only part of the way (its parent synced, the next

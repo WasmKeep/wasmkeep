@@ -6855,10 +6855,12 @@ async fn a_conflicting_local_file_is_set_aside_and_downloaded() {
     .await
     .expect("set aside and downloaded, not refused");
     assert_eq!(restored.verified_head(), h);
-    assert!(
+    assert_eq!(
         wasmkeep_storage::ActorFiles::new(&path)
-            .with(wasmkeep_storage::files::REPLACED)
-            .exists(),
+            .copies()
+            .unwrap()
+            .len(),
+        1,
         "a file changed outside replication is kept aside"
     );
 }
@@ -6866,12 +6868,59 @@ async fn a_conflicting_local_file_is_set_aside_and_downloaded() {
 /// A node that held an actor earlier keeps its file when the actor moves
 /// on. When the actor comes back to it, the restore removes that file (an
 /// exact copy of a position of the history it replays) instead of keeping
-/// a stale copy as `<db>.replaced`.
+/// a stale copy beside it.
 #[tokio::test]
 async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
+    assert_eq!(copies_of_an_earlier_holder(Since::Written).await, 0);
+}
+
+/// The same once the actor slept elsewhere, with a snapshot at its head: the
+/// file's position is below all that the restore replays, still listed, and
+/// the snapshot links back to it.
+#[tokio::test]
+async fn an_earlier_holders_file_below_the_snapshot_is_removed() {
+    assert_eq!(copies_of_an_earlier_holder(Since::Snapshot).await, 0);
+}
+
+/// A file at a position the bucket holds with another content (a bucket put
+/// back to an earlier point, which wrote on under the same numbers) is
+/// where writes may be left that the bucket does not have.
+#[tokio::test]
+async fn a_file_that_differs_from_the_bucket_at_its_position_is_set_aside() {
+    assert_eq!(copies_of_an_earlier_holder(Since::OtherContent).await, 1);
+}
+
+/// So is a file at a position that is listed but that the history was not
+/// built on: an upload that landed after its hold ended.
+#[tokio::test]
+async fn a_file_at_a_listed_position_off_the_chain_is_set_aside() {
+    assert_eq!(copies_of_an_earlier_holder(Since::OffTheChain).await, 1);
+}
+
+/// One whose object was collected is set aside too: nothing says that the
+/// bucket held it.
+#[tokio::test]
+async fn a_file_whose_position_was_collected_is_set_aside() {
+    assert_eq!(copies_of_an_earlier_holder(Since::Collected).await, 1);
+}
+
+/// What happened to an actor after its earlier holder let it go.
+#[derive(Clone, Copy, PartialEq)]
+enum Since {
+    /// Another node wrote to it.
+    Written,
+    /// And left a snapshot at its head, as in the cases below.
+    Snapshot,
+    OtherContent,
+    OffTheChain,
+    Collected,
+}
+
+/// How many copies the restore on the earlier holder sets aside.
+async fn copies_of_an_earlier_holder(since: Since) -> usize {
     use crate::replica::{Replica, SnapshotKind};
     use wasmkeep_cluster::app_format;
-    use wasmkeep_storage::files::{REPLACED, sidecar};
+    use wasmkeep_storage::files::sidecar;
     use wasmkeep_storage::{ActorFiles, Storage, StorageConfig};
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     store
@@ -6941,11 +6990,58 @@ async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
         .ship(&db.take_changes().unwrap().unwrap())
         .await
         .unwrap();
+    if since != Since::Written {
+        replica
+            .ship_snapshot(&db.snapshot().unwrap(), SnapshotKind::Periodic)
+            .await
+            .unwrap();
+    }
     drop((db, replica));
     assert_eq!(hold.release().await, LeaseReturn::Released);
+    let at = sidecar::read(&files).unwrap();
+    assert_eq!((at.generation, at.txid), (1, 2));
+    let key = |generation: u64| {
+        let id = wasmkeep_cluster::replication::SegmentId {
+            generation,
+            txid: 2,
+        };
+        let segment =
+            wasmkeep_cluster::replication::segment_key(&wasmkeep_cluster::replication::Segment {
+                id,
+                parent_generation: 1,
+            });
+        StorePath::from(format!("{}/{segment}", a.history_key(&x)))
+    };
+    match since {
+        Since::Written | Since::Snapshot => {}
+        Since::OtherContent => {
+            let mut db = earlier.open("c", "x").unwrap();
+            db.exec("UPDATE t SET v = 'other'", &[]).unwrap();
+            drop(db);
+            let sum = wasmkeep_storage::wal::WalCapture::start(files.db(), 4096)
+                .unwrap()
+                .checksum();
+            let at = sidecar::Sidecar {
+                checksum: sum.value(),
+                ..at
+            };
+            sidecar::write(&files, at, true).unwrap();
+            assert_eq!(wasmkeep_storage::claimed(&files), Some(at));
+        }
+        Since::OffTheChain => {
+            let object = store.get(&key(1)).await.unwrap().bytes().await.unwrap();
+            store.put(&key(2), object.into()).await.unwrap();
+            let at = sidecar::Sidecar {
+                generation: 2,
+                ..at
+            };
+            sidecar::write(&files, at, true).unwrap();
+        }
+        Since::Collected => store.delete(&key(1)).await.unwrap(),
+    }
 
-    // Back on the earlier holder: its file is removed, not kept aside,
-    // and the new file's sidecar is fsynced before it is put in place.
+    // Back on the earlier holder: the new file's sidecar is fsynced before
+    // it is put in place.
     let syncs = wasmkeep_storage::faults::sidecar_syncs();
     let (hold, replica) = restore(&earlier).await;
     assert!(
@@ -6957,10 +7053,6 @@ async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
         "installed from a chain replayed from the bucket"
     );
     drop(replica);
-    assert!(
-        !files.with(REPLACED).exists(),
-        "a stale copy of the history was kept aside"
-    );
     let mut db = earlier.open("c", "x").unwrap();
     let rows = db.query("SELECT count(*) FROM t", &[]).unwrap();
     assert_eq!(
@@ -6969,6 +7061,7 @@ async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
     );
     drop(db);
     assert_eq!(hold.release().await, LeaseReturn::Released);
+    files.copies().unwrap().len()
 }
 
 /// ADR 0035 follow-up S6: with a recorded floor to reach, a missing link

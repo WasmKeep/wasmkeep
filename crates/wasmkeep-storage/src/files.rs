@@ -24,7 +24,8 @@ pub const SHM: &str = "-shm";
 pub const SIDECAR: &str = ".replica";
 /// The sidecar's temporary file, renamed over [`SIDECAR`].
 pub const SIDECAR_TMP: &str = ".replica.tmp";
-/// The copy of a database a restore replaced.
+/// The copy of a database a restore replaced; later ones have a number
+/// after it ([`ActorFiles::copies`]).
 pub const REPLACED: &str = ".replaced";
 /// The WAL of [`REPLACED`].
 pub const REPLACED_WAL: &str = ".replaced-wal";
@@ -79,8 +80,60 @@ pub enum MadeWay {
     Nothing,
     /// A copy of the bucket's history the bucket has passed: removed.
     Removed,
-    /// Set aside as [`REPLACED`].
+    /// Set aside as a copy ([`ActorFiles::set_aside`]).
     SetAside,
+}
+
+fn present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Gives the file `from` the second name `to`, which must be free.
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    if crate::faults::take("hard_link") {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    std::fs::hard_link(from, to)
+}
+
+/// Whether `path` has more than one name.
+#[cfg(unix)]
+fn has_two_names(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(std::fs::symlink_metadata(path)?.nlink() > 1)
+}
+/// Whether `path` has more than one name: not told here, so it may.
+#[cfg(not(unix))]
+fn has_two_names(_: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// Whether `a` and `b` are two names of one file.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (a, b) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+/// Whether `a` and `b` are two names of one file: not told here, so no.
+#[cfg(not(unix))]
+fn same_file(_: &Path, _: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Where a test cuts [`ActorFiles::set_aside`] short, after a step.
+#[cfg_attr(not(feature = "fault-injection"), allow(clippy::unnecessary_wraps))]
+fn step(_name: &str) -> std::io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    if crate::faults::take(&format!("set_aside:{_name}")) {
+        return Err(std::io::Error::other("injected"));
+    }
+    Ok(())
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -231,12 +284,12 @@ impl ActorFiles {
     /// A database that is exactly a copy of a position of the bucket's
     /// history (its sidecar parses, its WAL is known to be empty or absent
     /// and its checksum is the one the sidecar records), a position the
-    /// history the restore replayed holds with that same checksum
+    /// history the restore replayed from holds with that same checksum
     /// (`on_history`, given the sidecar, says so), is removed with its
     /// WAL, shared memory and sidecar: the bucket holds everything it
     /// holds. Any other database (no sidecar, a file changed since its
     /// sidecar was written, a WAL that is not known to be empty, a
-    /// position the replayed history does not hold) may hold data found
+    /// position that history does not hold) may hold data found
     /// nowhere else, and is set aside ([`Self::set_aside`]). The database
     /// must not be open. A copy set aside before is kept when the database
     /// is removed, and when there is no database to set aside.
@@ -249,10 +302,15 @@ impl ActorFiles {
             return Ok(MadeWay::Nothing);
         }
         if crate::local::exact_copy(self, on_history).is_some() {
-            // The sidecar goes before the file it vouches for.
-            for suffix in [SIDECAR, WAL, SHM, ""] {
+            // The sidecar last: cut short, this leaves the exact copy it
+            // vouches for, never a database that nothing tells is a copy,
+            // which the next restore would set aside for good.
+            for suffix in [WAL, SHM, ""] {
                 remove_if_present(&self.with(suffix))?;
             }
+            self.sync_own_dir()?;
+            step("removed")?;
+            remove_if_present(&self.with(SIDECAR))?;
             return Ok(MadeWay::Removed);
         }
         self.set_aside()?;
@@ -364,59 +422,168 @@ impl ActorFiles {
 
     /// Moves the database out of the way as a copy instead of deleting it:
     /// it may hold data found nowhere else (from before the node joined a
-    /// cluster, or a history the bucket no longer has). The first copy is
-    /// [`REPLACED`] (its WAL [`REPLACED_WAL`]); a copy never replaces
-    /// another, so later ones are `.replaced.1`, `.replaced.2` and on
-    /// (`.replaced.<n>-wal` beside each), until the actor is deleted or an
-    /// operator removes them. The database's shared memory and sidecar are
-    /// removed. Absent files are not an error.
+    /// cluster, or a history the bucket no longer has). The copy is
+    /// `.replaced.<n>` (its WAL `.replaced.<n>-wal`), `n` being the time in
+    /// milliseconds, or the next number not taken: a copy never replaces
+    /// another, and no folder is listed to find its name. Copies stay until
+    /// the actor is deleted or an operator removes them. The database's
+    /// shared memory and sidecar are removed. Absent files are not an error.
     ///
-    /// Each step is fsynced into the directory before the next, so a crash
-    /// leaves a state the next call finishes. With no database (a crash
-    /// moved it already, or there never was one) no copy is touched. A WAL
-    /// left without its database (a crash between the two renames) belongs
-    /// to the newest copy and joins it; beside that copy's own WAL it is an
-    /// error, so that neither is lost.
+    /// The steps, each fsynced into the directory before the next:
+    /// 1. the sidecar goes: no restore uses the file from then on, so nothing
+    ///    writes to it while it has two names;
+    /// 2. the database, then its WAL, are linked under the copy's names;
+    /// 3. the database's own name goes;
+    /// 4. the WAL's own name goes.
+    ///
+    /// So a crash leaves the database and its WAL together under one name or
+    /// the other. A file with a second link says that a run was cut short:
+    /// the next one looks for the other name, listing the folder in that case
+    /// only, and goes on with it.
+    ///
+    /// Where a link cannot be made (a file system without hard links), the
+    /// copy is made by renames, its number found by a listing. Older versions
+    /// always did that, and a crash of one between its two renames leaves a
+    /// WAL alone, which belongs to the newest copy and joins it; beside that
+    /// copy's own WAL it is an error, so that neither is lost.
     pub fn set_aside(&self) -> std::io::Result<()> {
-        let dir = match self.db.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
-            _ => PathBuf::from("."),
-        };
-        let exists = |path: &Path| -> std::io::Result<bool> {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.set_aside_from(now.max(1))
+    }
+
+    /// [`Self::set_aside`], the copy numbered from `number` on.
+    #[doc(hidden)]
+    pub fn set_aside_from(&self, number: u64) -> std::io::Result<()> {
+        if present(&self.db)? {
+            if present(&self.with(SIDECAR))? {
+                remove_if_present(&self.with(SIDECAR))?;
+                self.sync_own_dir()?;
             }
-        };
-        if exists(&self.db)? {
-            let next = self.copies()?.last().map_or(0, |(n, _)| n + 1);
-            let copy = self.with(&copy_suffix(next));
-            std::fs::rename(&self.db, &copy)?;
-            sync_dir(&dir)?;
-            if next > 0 {
-                tracing::warn!(path = %copy.display(), "a restore kept another copy of a local database beside the earlier ones");
+            step("sidecar")?;
+            match self.link_copy(number)? {
+                Some(copy) => {
+                    self.sync_own_dir()?;
+                    step("linked")?;
+                    remove_if_present(&self.db)?;
+                    self.sync_own_dir()?;
+                    step("unlinked")?;
+                    if present(&self.with(WAL))? {
+                        remove_if_present(&self.with(WAL))?;
+                        self.sync_own_dir()?;
+                    }
+                    tracing::info!(path = %copy.display(), "a local database was set aside as a copy");
+                }
+                None => {
+                    let next = self.copies()?.last().map_or(0, |(n, _)| n + 1);
+                    let copy = self.with(&copy_suffix(next));
+                    std::fs::rename(&self.db, &copy)?;
+                    self.sync_own_dir()?;
+                    tracing::info!(path = %copy.display(), "a local database was set aside as a copy, by a rename: its file system makes no hard link");
+                    self.wal_joins_newest_copy()?;
+                }
             }
-        }
-        if exists(&self.with(WAL))? {
-            let newest = self
-                .copies()?
-                .last()
-                .map_or_else(|| REPLACED.to_owned(), |(_, s)| s.clone());
-            let target = with_suffix(&self.with(&newest), WAL);
-            if exists(&target)? {
-                return Err(std::io::Error::other(format!(
-                    "{} has no database, beside the WAL of the copy set aside before; both kept",
-                    self.with(WAL).display()
-                )));
+        } else if present(&self.with(WAL))? {
+            if self.other_name(WAL)?.is_some() {
+                // Cut between steps 3 and 4: the copy has it.
+                remove_if_present(&self.with(WAL))?;
+                self.sync_own_dir()?;
+            } else {
+                self.wal_joins_newest_copy()?;
             }
-            std::fs::rename(self.with(WAL), target)?;
-            sync_dir(&dir)?;
         }
         for gone in [SHM, SIDECAR] {
             remove_if_present(&self.with(gone))?;
         }
         Ok(())
+    }
+
+    /// Links the database and its WAL under a copy's names: the ones a run
+    /// cut short gave them, else the first free number from `number` on. The
+    /// copy; `None`, with no link left, if one could not be made.
+    fn link_copy(&self, number: u64) -> std::io::Result<Option<PathBuf>> {
+        let has_wal = present(&self.with(WAL))?;
+        let copy = match self.other_name("")? {
+            Some(n) => self.with(&copy_suffix(n)),
+            None => {
+                let mut n = number;
+                loop {
+                    let copy = self.with(&copy_suffix(n));
+                    // A WAL there is another copy's, whose database is gone.
+                    if !present(&with_suffix(&copy, WAL))? {
+                        match hard_link(&self.db, &copy) {
+                            Ok(()) => break copy,
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => {
+                                tracing::debug!(error = %e, path = %copy.display(), "no hard link to set a database aside");
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    n = n
+                        .checked_add(1)
+                        .ok_or_else(|| std::io::Error::other("no number left for a copy"))?;
+                }
+            }
+        };
+        step("database_linked")?;
+        let target = with_suffix(&copy, WAL);
+        // Linked by the run cut short, and not the database's any more: a
+        // start opened the database since, which checkpointed that WAL.
+        if present(&target)? && !(has_wal && same_file(&self.with(WAL), &target)?) {
+            remove_if_present(&target)?;
+            self.sync_own_dir()?;
+        }
+        if has_wal
+            && !present(&target)?
+            && let Err(e) = hard_link(&self.with(WAL), &target)
+        {
+            tracing::debug!(error = %e, path = %target.display(), "no hard link to set a WAL aside");
+            // The database still has its own name.
+            remove_if_present(&copy)?;
+            self.sync_own_dir()?;
+            return Ok(None);
+        }
+        Ok(Some(copy))
+    }
+
+    /// The number of the copy that is the same file as this set's `suffix`
+    /// (the database, or its WAL), if a run of [`Self::set_aside`] linked it
+    /// already. The folder is listed only for a file with a second link,
+    /// which may also be a backup's: then there is none.
+    fn other_name(&self, suffix: &str) -> std::io::Result<Option<u64>> {
+        let own = self.with(suffix);
+        if !has_two_names(&own)? {
+            return Ok(None);
+        }
+        for (n, copy) in self.copies()? {
+            let copy = with_suffix(&self.with(&copy), suffix);
+            if present(&copy)? && same_file(&own, &copy)? {
+                return Ok(Some(n));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Renames a WAL left without its database to the newest copy's.
+    fn wal_joins_newest_copy(&self) -> std::io::Result<()> {
+        if !present(&self.with(WAL))? {
+            return Ok(());
+        }
+        let newest = self
+            .copies()?
+            .last()
+            .map_or_else(|| REPLACED.to_owned(), |(_, s)| s.clone());
+        let target = with_suffix(&self.with(&newest), WAL);
+        if present(&target)? {
+            return Err(std::io::Error::other(format!(
+                "{} has no database, beside the WAL of the copy set aside before; both kept",
+                self.with(WAL).display()
+            )));
+        }
+        std::fs::rename(self.with(WAL), target)?;
+        self.sync_own_dir()
     }
 
     /// Removes every file of the set, in [`DELETE_ORDER`]; an absent file

@@ -469,6 +469,11 @@ pub(super) fn restore_time(
         .saturating_add(RESTORE_PER_AHEAD.saturating_mul(rounds))
 }
 
+/// How much longer than its history's reads a restore waits for the bucket
+/// to say whether it holds the file being replaced
+/// ([`Replica::checksum_after`]). Past it, the file is set aside.
+const PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long discovery of a recorded head may take, all listings and
 /// back-offs included (ADR 0035, section 3).
 const DISCOVERY: std::time::Duration = std::time::Duration::from_secs(15);
@@ -598,6 +603,26 @@ impl Drop for RemoveOnDrop {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// The largest object read whole for that answer, in an app that may be
+/// encrypted: one that takes longer than [`PROOF_WAIT`] is downloaded for
+/// nothing, at every return.
+const PROOF_WHOLE_MAX: u64 = 8 << 20;
+
+/// Whether the bucket is asked for the checksum an object of `size` bytes
+/// ends with: `whole`, only if it is small enough to be read whole.
+pub(super) fn worth_asking(whole: bool, size: u64) -> bool {
+    !whole || size <= PROOF_WHOLE_MAX
+}
+
+/// The object at the position the file a restore replaces claims to be at
+/// ([`Replica::claimed_below`]).
+struct Claimed {
+    at: SegmentId,
+    key: String,
+    /// Its listed size.
+    size: u64,
 }
 
 /// A restore's read in flight.
@@ -918,14 +943,14 @@ impl Replica {
     /// local file and its sidecar as they were, and removes what it was
     /// building. A complete one is put in place in three local steps: the
     /// file that was there is cleared away with its sidecar (removed if it
-    /// is an exact copy of a position of the history just replayed, such
+    /// is an exact copy of a position of the history it replays from, such
     /// as an earlier holder's file of an actor that moved on, and set
-    /// aside as `<db>.replaced` otherwise: [`on_history`],
+    /// aside as `<db>.replaced.<n>` otherwise: [`on_history`],
     /// [`wasmkeep_storage::ActorFiles::make_way`]), the new file's sidecar
     /// is written, the new file is renamed in and the directory fsynced. A
     /// restore that fails in one of these (a local disk error) has
     /// changed the local files: the old file is gone or at
-    /// `<db>.replaced`, and either no file is in place (a sidecar alone
+    /// `<db>.replaced.<n>`, and either no file is in place (a sidecar alone
     /// vouches for nothing) or the new one is, complete and vouched for by
     /// its sidecar, as after a restore that succeeded. The next restore
     /// starts again from a fresh listing and trusts a local file only as
@@ -1200,15 +1225,16 @@ impl Replica {
                 return Ok(replica);
             }
         }
+        let below = replica.claimed_below(&plan, &listing, &sizes).await;
         replica.checksum = replica
-            .download(&plan, &keys, &sizes, &listed, cluster, floor)
+            .download(&plan, &keys, &sizes, &listed, cluster, floor, below)
             .await?;
         Ok(replica)
     }
 
     /// Over an empty history, with the app's upgrade floor at 0.15 or
     /// later (ADR 0054, section 4): any local database of the actor is set
-    /// aside as a copy (`<name>.db.replaced`), so a node that held the
+    /// aside as a copy (`<name>.db.replaced.<n>`), so a node that held the
     /// actor before its delete never publishes its old file again after
     /// the record and history were removed. The floor is read only when a
     /// file is there; without an answer nothing is adopted or moved, and
@@ -1260,6 +1286,95 @@ impl Replica {
         .flatten()
     }
 
+    /// The position the local file claims, if this restore replays nothing
+    /// of it although the history was built on it: it is below the snapshot
+    /// the plan starts from, still listed, and the snapshot links back to it.
+    /// That is where the file of nearly every actor that comes back is: one
+    /// that slept after a write elsewhere has a snapshot at its head (ADR
+    /// 0042). With the key of its object, which says the checksum the file
+    /// must have. `None` too if that object is not [`worth_asking`].
+    async fn claimed_below(
+        &self,
+        plan: &Plan,
+        listing: &Listing,
+        sizes: &std::collections::HashMap<String, u64>,
+    ) -> Option<Claimed> {
+        let base = plan.snapshot?;
+        let path = self.db_path.clone();
+        let at = tokio::task::spawn_blocking(move || {
+            wasmkeep_storage::claimed(&wasmkeep_storage::ActorFiles::new(path))
+        })
+        .await
+        .ok()??;
+        let at = SegmentId {
+            generation: at.generation,
+            txid: at.txid,
+        };
+        if at.txid >= base.txid || !wasmkeep_cluster::local_heads::descends(base, at, listing) {
+            return None;
+        }
+        // The first upload is a snapshot, with no segment.
+        let key = match listing.segments.iter().find(|s| s.id == at) {
+            Some(segment) => wasmkeep_cluster::replication::segment_key(segment),
+            None if listing.snapshots.contains(&at) => snapshot_key(at),
+            None => return None,
+        };
+        let size = *sizes.get(&key)?;
+        worth_asking(self.sealing.on(), size).then_some(Claimed { at, key, size })
+    }
+
+    /// The database checksum after the object at `location`, as the object
+    /// says it: its last bytes, or the whole object in an app that may be
+    /// encrypted.
+    async fn checksum_after(
+        store: Arc<dyn ObjectStore>,
+        (sealing, epoch): (Arc<crate::cluster::sealing::Sealing>, u64),
+        address: ActorAddress,
+        Claimed { at, key, size }: Claimed,
+        location: StorePath,
+        max_object: u64,
+        mut turn: Turn,
+    ) -> Result<u64, ReplicaError> {
+        if !sealing.on() {
+            let trailer = wasmkeep_storage::ltx::TRAILER_SIZE as u64;
+            let range = size.saturating_sub(trailer)..size;
+            let last = store
+                .get_range(&location, range)
+                .await
+                .map_err(|e| ReplicaError::Bucket(e.to_string()))?;
+            return last
+                .first_chunk::<8>()
+                .map(|post_apply| u64::from_be_bytes(*post_apply))
+                .ok_or_else(|| ReplicaError::Restore(format!("{key}: cut short")));
+        }
+        turn.take().await?;
+        let limit = max_object.saturating_add(crate::sealed::OVERHEAD as u64);
+        let time = ReadTime::new(size, None);
+        let bytes = bounded_get(
+            &store,
+            &location,
+            limit,
+            max_object,
+            Some(size),
+            &time,
+            Some(&mut turn),
+        )
+        .await?;
+        let name = || sealing.name_of(&address, &key);
+        let opening = sealing
+            .prepare(epoch, name, &location, &bytes, max_object)
+            .await?;
+        let snapshot = key.starts_with("snapshot/");
+        tokio::task::spawn_blocking(move || {
+            let (ltx, _) = opening.open(bytes)?;
+            history::check_object(&ltx, at, snapshot)
+                .map(|(_, after)| after)
+                .map_err(|e| ReplicaError::Restore(format!("{key}: {e}")))
+        })
+        .await
+        .map_err(|e| ReplicaError::Local(e.to_string()))?
+    }
+
     // Keys from `list` are in the store's encoding and go through
     // `StorePath::from` again here, which is only right because segment and
     // snapshot keys contain nothing it escapes (`[0-9a-f-./]`).
@@ -1273,6 +1388,10 @@ impl Replica {
     //
     // `listed` is the listing the plan was made from: the segment keys come
     // from it, not from a second listing.
+    //
+    // `below`: what the file this restore replaces claims to be
+    // ([`Self::claimed_below`]), read alongside the last objects.
+    #[allow(clippy::too_many_arguments)]
     async fn download(
         &mut self,
         plan: &Plan,
@@ -1281,6 +1400,7 @@ impl Replica {
         metas: &[(String, object_store::ObjectMeta)],
         cluster: &Cluster,
         floor: Option<&Requirement>,
+        mut below: Option<Claimed>,
     ) -> Result<DbChecksum, ReplicaError> {
         // Each object's position, and the database checksum after it once
         // applied: the replay's proof of an exact floor (ADR 0035).
@@ -1408,6 +1528,7 @@ impl Replica {
         // Those of `reading` that are read from the bucket: what was read
         // early takes nothing of the read-ahead.
         let mut asked = 0usize;
+        let mut proof = None;
         loop {
             while let Some(key) = pending.peek() {
                 let listed = sizes.get(key).copied();
@@ -1442,6 +1563,31 @@ impl Replica {
                 ahead = ahead.saturating_add(size);
                 asked += 1;
                 reading.push_back(ask(key, ahead));
+            }
+            // Once every read of the history is asked for: it takes no place
+            // before one of them.
+            if pending.peek().is_none()
+                && let Some(claimed) = below.take()
+            {
+                let at = claimed.at;
+                let (has, _) = tokio::sync::watch::channel(false);
+                let turn = Turn::new(
+                    claimed.size,
+                    Arc::clone(&in_flight),
+                    has,
+                    Arc::clone(&self.app),
+                );
+                let location = StorePath::from(format!("{}{}", self.prefix, claimed.key));
+                let read = Self::checksum_after(
+                    Arc::clone(&self.store),
+                    (Arc::clone(cluster.sealing()), cluster.lease_epoch()),
+                    self.address.clone(),
+                    claimed,
+                    location,
+                    max_object,
+                    turn,
+                );
+                proof = Some((at, AbortOnDrop(tokio::spawn(read))));
             }
             let Some(Reading {
                 key,
@@ -1565,6 +1711,18 @@ impl Replica {
                 ));
             }
         }
+        // Of the replaced file only: without an answer it is set aside.
+        if let Some((at, mut read)) = proof {
+            match tokio::time::timeout(PROOF_WAIT, &mut read.0).await {
+                Ok(Ok(Ok(sum))) => chain.push((at, Some(sum))),
+                Ok(Ok(Err(e))) => {
+                    tracing::info!(prefix = %crate::logging::text(&self.prefix), ?at, error = %e, "the bucket did not say whether it holds the local file being replaced")
+                }
+                Ok(Err(_)) | Err(_) => {
+                    tracing::info!(prefix = %crate::logging::text(&self.prefix), ?at, "the bucket did not say in time whether it holds the local file being replaced")
+                }
+            }
+        }
         let head = plan.head();
         let (sum, made_way) = tokio::task::spawn_blocking(move || {
             let sum = restorer
@@ -1592,7 +1750,7 @@ impl Replica {
                 tracing::info!(prefix = %crate::logging::text(&self.prefix), "removed an earlier copy of the bucket's history from local disk")
             }
             MadeWay::SetAside => {
-                tracing::info!(prefix = %crate::logging::text(&self.prefix), file = %self.db_path.display(), "set aside the local database it replaced, as it may hold data the bucket does not: beside it, its name ending in .replaced")
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), file = %self.db_path.display(), "set aside the local database it replaced, as it may hold data the bucket does not: beside it, its name ending in .replaced and a number")
             }
         }
         tracing::info!(prefix = %crate::logging::text(&self.prefix), head = ?plan.head(), segments = plan.segments.len(), "restored from the bucket");
@@ -1600,11 +1758,12 @@ impl Replica {
     }
 }
 
-/// Whether the bucket's history, replayed as `chain` (each object's
-/// position and the database checksum after it), holds the position a
-/// local file's sidecar records, with the same checksum: the file then
-/// holds nothing the bucket does not hold, so a restore removes it rather
-/// than setting it aside. A position below the chain proves nothing (a
+/// Whether the bucket's history, as `chain` (the position of each object
+/// replayed, and of the one [`Replica::claimed_below`] found below them, and
+/// the database checksum after it), holds the position a local file's
+/// sidecar records, with the same checksum: the file then holds nothing the
+/// bucket does not hold, so a restore removes it rather than setting it
+/// aside. A position that is only lower than the chain's proves nothing (a
 /// bucket restored from an earlier point has another history below its
 /// start), so such a file is set aside, as is any other.
 pub(super) fn on_history(chain: &[(SegmentId, Option<u64>)], at: &Sidecar) -> bool {

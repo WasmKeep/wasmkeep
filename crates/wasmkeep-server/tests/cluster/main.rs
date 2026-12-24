@@ -141,6 +141,8 @@ mod legacy_layout;
 mod listings;
 #[path = "load_moves.rs"]
 mod load_moves;
+#[path = "local_copies.rs"]
+mod local_copies;
 #[path = "node_leases.rs"]
 mod node_leases;
 #[path = "placement.rs"]

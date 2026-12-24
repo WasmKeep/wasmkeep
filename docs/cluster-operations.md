@@ -842,9 +842,9 @@ that node starts:
    without those writes, and only its application knows what they mean now.
 
 Once the node runs, the actor may come back to it. Its restore then sets the old
-file aside, whole, as `NAME.db.replaced` (`.replaced.1` and so on if there is one
-already), and logs `set aside the local database it replaced` with the file's path.
-That line is not proof of a loss: an ordinary return leaves such copies too. Keep
+file aside, whole, as `NAME.db.replaced.N` (`N` is the time in milliseconds), and
+logs `set aside the local database it replaced` with the file's path.
+That line is not proof of a loss: an actor back after a long time leaves such copies too. Keep
 one of an actor whose loss was accepted until it was looked at.
 
 ### A tenure that gets its level back

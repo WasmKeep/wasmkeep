@@ -502,7 +502,7 @@ Each actor's database follows it from node to node (ADR 0007):
   database is complete changes nothing on the node: the database is built
   beside the local file and put in its place only when complete. If
   putting it in place fails (an error of the local disk), the file that
-  was there has already been removed or moved to `<name>.db.replaced`
+  was there has already been removed or moved to `<name>.db.replaced.<n>`
   (see below), and the node
   is left with no file for the actor or with the new one unmarked. Either
   way the next restore starts again from a fresh listing and reads the
@@ -531,25 +531,34 @@ Each actor's database follows it from node to node (ADR 0007):
   overdue by more than a lease period plus grace, so an alarm whose node
   died still fires ([ADR 0009](adr/0009-alarms-in-a-cluster.md)).
 - When a node rebuilds a database from the bucket, the local file it
-  replaces is kept as `<name>.db.replaced` rather than deleted, unless
-  it is exactly a copy the node made of a point of the history it just
-  replayed (an earlier holder's file of an actor that moved on): such a
-  file holds nothing the bucket does not hold, and is removed. A file
+  replaces is kept as `<name>.db.replaced.<n>` rather than deleted (`n` is
+  the time in milliseconds), unless the bucket holds exactly that point of
+  the actor's history, with the same checksum (an earlier holder's file of
+  an actor that moved on): such a file holds nothing the bucket does not
+  hold, and is removed. The bucket is asked with one small read. A file
   with no record of its bucket position, one changed since, or one at a
-  position the replayed history does not hold is kept. A copy never
-  replaces another: a later one is kept as `<name>.db.replaced.1`,
-  then `.replaced.2` and on (each with its `-wal`), and the node logs a
-  warning naming it. They stay until the actor is deleted, which removes
-  them all with a warning naming each, or until an operator removes
-  them.
+  position the bucket no longer lists or never built on is kept. A copy
+  never replaces another, and the node logs its path. They stay until the
+  actor is deleted, which removes them all with a warning naming each, or
+  until an operator removes them.
 
 ### Copies a restore set aside
 
 A `<name>.db.replaced` or `<name>.db.replaced.<n>` in a node's data
 directory is an older database of that actor, whole. No node reads it again.
-Most come from actors that left the node and came back, as in a rolling
-upgrade: each return can leave one, the size of the database. They are kept
-because the node cannot always tell that the bucket has all of it.
+Most come from actors that left the node and came back. In 0.18 and before,
+each return could leave one, the size of the database, as in every rolling
+upgrade. From 0.19, only an actor back after the bucket's
+[history retention](#history-in-the-bucket) (one hour by default) leaves
+one: the node can no longer tell that the bucket had all of it. The copies
+already there stay. In an encrypted app, a copy is also left if the bucket's
+object at that point is larger than 8 MiB.
+
+If a copy has no `-wal`, look at the copy with the next number too before you
+recover data from it. A node that stopped while it set a file aside, and was
+then put back on 0.18, can leave two: the first is the database without its
+latest writes, the second, with a `-wal` beside it, has them all. Take the one
+with the `-wal`.
 
 See how many there are, and how much they take, on each node:
 

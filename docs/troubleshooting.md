@@ -241,7 +241,7 @@ restored under another actor's name`.
   attempt.
 - **Do:** remove the copied objects from Y's prefix in the bucket. Once Y's hold has ended (it
   hibernates once idle, or drain the node), the next restore finds an empty history: it sets the
-  node's local copy aside, as `Y.db.replaced`, and Y serves again, empty. Do not remove the files
+  node's local copy aside, as `Y.db.replaced.<n>`, and Y serves again, empty. Do not remove the files
   named `Y.db.replaced*` without a look: they may hold data found nowhere else.
 
 ## Signature refusals

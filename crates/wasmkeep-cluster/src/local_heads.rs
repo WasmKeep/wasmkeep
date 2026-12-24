@@ -210,12 +210,24 @@ pub fn linked_back(
     if !listed {
         return false;
     }
-    let parents: std::collections::BTreeMap<SegmentId, SegmentId> = listing
+    descends(base, target, listing)
+}
+
+/// Whether the history at `from` was built on `target`: listed segments lead
+/// from it back to `target`, each naming its parent. A position that is
+/// merely listed is not enough: an upload that landed after its hold ended
+/// stays listed, off the chain, until a later snapshot passes it.
+pub fn descends(
+    from: crate::replication::SegmentId,
+    target: crate::replication::SegmentId,
+    listing: &crate::replication::Listing,
+) -> bool {
+    let parents: std::collections::BTreeMap<_, _> = listing
         .segments
         .iter()
         .map(|s| (s.id, s.parent()))
         .collect();
-    let mut at = base;
+    let mut at = from;
     // Each step lowers the txid: at most one step per transaction.
     while at.txid > target.txid {
         let Some(&parent) = parents.get(&at) else {
