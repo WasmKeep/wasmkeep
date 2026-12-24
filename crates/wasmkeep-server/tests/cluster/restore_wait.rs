@@ -465,15 +465,20 @@ async fn an_actor_deleted_while_it_waits_begins_at_once() {
 }
 
 /// Deleted while it waits by another node than the first that had it wait:
-/// once that node has the actor back, a new life, it remembers no wait of it.
-/// Whether the new life began on the other node, or begins here.
+/// once that node has the actor back, a new life, it remembers no wait of it,
+/// and the new life waits for nothing. Whether the new life begins on the
+/// other node, here while the other still runs, or here once it stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_forgets_the_wait_of_an_actor_deleted_elsewhere() {
-    for begun_elsewhere in [true, false] {
+    for begun in ["on b", "on a", "on a, b stopped"] {
         let store: Store = Arc::new(InMemory::new());
         let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // The node that is asked takes an actor nobody has: with placement, it
+        // may have the other one take it.
         let long = |config: &mut ActorConfig| {
-            config.cluster.as_mut().unwrap().restore_wait = Some(Duration::from_secs(60));
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.restore_wait = Some(Duration::from_secs(60));
+            cluster.placement = false;
         };
         let a = waits_with("a", dirs.0.path(), &store, long).await;
         let b = waits_with("b", dirs.1.path(), &store, long).await;
@@ -493,18 +498,32 @@ async fn a_node_forgets_the_wait_of_an_actor_deleted_elsewhere() {
         eventually("the delete", async || {
             let replaced = actor_restore_meta(&store, "x", "replaced").await;
             replaced.is_some_and(|r| r.starts_with("delete "))
+                && holder(&store, "t", "x").await.is_none()
         })
         .await;
-        if begun_elsewhere {
+        if begun == "on b" {
             first_answer(b.addr, &old).await;
             write(b.addr).await;
+            assert_eq!(holder(&store, "t", "x").await.as_deref(), Some("b"));
+        } else if begun == "on a" {
+            // It remembers for a second that b had the actor, and would ask b.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
-        assert_eq!(b.service.gauges().restored_waiting, 0);
+        assert_eq!(b.service.gauges().restored_waiting, 0, "{begun}");
         assert_eq!(a.service.gauges().restored_waiting, 1, "not a's to know");
-        stop_listening(b).await;
+        let b = if begun == "on a" {
+            Some(b)
+        } else {
+            stop_listening(b).await;
+            None
+        };
+        // Within 20 s, of a wait of 60.
         let (new, _) = first_answer(a.addr, &old).await;
-        assert_ne!(scope(&new), scope(&old));
-        assert_eq!(a.service.gauges().restored_waiting, 0, "{begun_elsewhere}");
+        assert_eq!(holder(&store, "t", "x").await.as_deref(), Some("a"));
+        assert_ne!(scope(&new), scope(&old), "{begun}");
+        assert_eq!(count(&new), 0, "{begun}");
+        assert_eq!(a.service.gauges().restored_waiting, 0, "{begun}");
+        drop(b);
     }
 }
 
