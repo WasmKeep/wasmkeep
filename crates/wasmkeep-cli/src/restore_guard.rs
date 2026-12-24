@@ -807,7 +807,7 @@ pub(crate) struct Asked<'a> {
 impl Asked<'_> {
     /// What comes of a directory that is put back to an older map than its shards
     /// have.
-    const OLDER_MAP: &str = "The directory put back alone names the shards of that moment, and \
+    const OLDER_MAP: &'static str = "The directory put back alone names the shards of that moment, and \
          the shards do not go back with it: each still serves what a later map gave it, the older \
          one gives that to others, and repair then takes healthy ranges out of service.";
     /// Why this actor cannot go back to the moment alone: `last` moved rows of
