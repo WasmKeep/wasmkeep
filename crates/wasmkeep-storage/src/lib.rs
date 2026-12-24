@@ -25,7 +25,8 @@ pub mod wal;
 pub use db::{
     ActorDb, CaptureHold, DB_FORMAT, DB_FORMAT_KEY, DEFAULT_MAX_CALL_BYTES,
     DEFAULT_SQLITE_HEAP_BYTES, DataRoot, MIN_SQLITE_HEAP_BYTES, PendingAlarms, ReservedObject,
-    ReservedUse, StateDir, StatementCut, Storage, StorageConfig, call_bytes, prepare_data_root,
+    ReservedUse, StateDir, StatementCut, Storage, StorageConfig, call_bytes, check_sqlite,
+    prepare_data_root,
 };
 pub use error::{SqlError, SqlErrorKind, StorageError};
 pub use files::ActorFiles;

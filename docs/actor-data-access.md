@@ -178,8 +178,7 @@ may still be visible through eponymous virtual tables; hiding is a convenience,
 **not a security boundary**.
 
 Queries are limited to 10,000 rows, 16 MiB of retained results, 1 MiB per
-value/SQL statement and 256 columns. Execution stops after five seconds or
-ten million SQLite VM instructions. Exceeding a limit fails with a nonzero
+value/SQL statement and 256 columns. Execution stops after five seconds. Exceeding a limit fails with a nonzero
 exit code; add `LIMIT` or narrow the query. Values over 1 MiB fail with an error;
 they are not truncated. SQL errors also exit nonzero.
 

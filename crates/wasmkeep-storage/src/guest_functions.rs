@@ -52,6 +52,9 @@ pub(crate) struct GuestStops {
     pub(crate) rollback: AtomicBool,
     /// SQLite rolled back all that was open since the guest's call began.
     pub(crate) rolled_back: AtomicBool,
+    /// The running statement was told to stop, and is told so until it ends:
+    /// some of SQLite drops an error and goes on, and might commit.
+    pub(crate) stopping: AtomicBool,
     /// The open transaction must not commit: it is still to be rolled back.
     pub(crate) stuck: AtomicBool,
 }
@@ -113,6 +116,48 @@ impl Budget {
     }
 }
 
+/// How often the budget is checked: most looks only read the clock, and the
+/// system calls of a check are paid once in this while.
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// A place that SQLite asks whether to go on: its progress handler, and its
+/// authorizer as it prepares a statement.
+pub(crate) struct Look {
+    budget: Budget,
+    checked: std::time::Instant,
+}
+
+impl Look {
+    pub(crate) fn new(budget: &Budget) -> Self {
+        Self {
+            budget: budget.clone(),
+            checked: std::time::Instant::now(),
+        }
+    }
+
+    /// Whether the running statement is to stop: past its budget, or for what
+    /// `also` says. Once it is, it stays so until it ends.
+    pub(crate) fn stops(&mut self, also: impl FnOnce(&GuestStops) -> bool) -> bool {
+        let guest = &self.budget.guest;
+        if guest.off() {
+            return false;
+        }
+        if guest.stopping.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now.duration_since(self.checked) < CHECK_EVERY {
+            return false;
+        }
+        self.checked = now;
+        let stops = self.budget.spent() || also(guest);
+        if stops {
+            guest.stopping.store(true, Ordering::Relaxed);
+        }
+        stops
+    }
+}
+
 /// Counts work and checks the budget every [`WORK_PER_CHECK`] units.
 struct Meter<'a> {
     budget: &'a Budget,
@@ -125,6 +170,7 @@ impl Meter<'_> {
         if self.work >= WORK_PER_CHECK {
             self.work = 0;
             if self.budget.spent() {
+                self.budget.guest.stopping.store(true, Ordering::Relaxed);
                 // The message is what the caller recognises as a stop.
                 return Err(Error::UserFunctionError(
                     "interrupted: the statement reached its time or CPU budget".into(),
@@ -789,6 +835,24 @@ pub(crate) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop in one of the host's functions lasts too.
+    #[test]
+    fn a_functions_stop_lasts() {
+        let budget = Budget::default();
+        // The clock starts at its first reading.
+        crate::db::clock_ms();
+        budget.deadline.store(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let mut meter = Meter {
+            budget: &budget,
+            work: 0,
+        };
+        meter
+            .charge(usize::try_from(WORK_PER_CHECK).unwrap())
+            .unwrap_err();
+        assert!(budget.guest.stopping.load(Ordering::Relaxed));
+    }
 
     /// Reading a long set of characters to skip, for one of ASCII or not,
     /// counts against the budgets.

@@ -9,7 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rusqlite::{Connection, ErrorCode};
 
@@ -118,6 +118,10 @@ struct Db {
     c: Connection,
     /// Looks before the one that stops, or [`NEVER`] or [`STOPPED`].
     left: Arc<AtomicU64>,
+    /// Only that look stops, and those after it do not.
+    once: Arc<AtomicBool>,
+    /// Whether one did.
+    hit: Arc<AtomicBool>,
 }
 
 const NEVER: u64 = u64::MAX;
@@ -134,13 +138,17 @@ fn open() -> Db {
     c.execute_batch(SETUP).unwrap();
     let left = Arc::new(AtomicU64::new(NEVER));
     let l = Arc::clone(&left);
+    let [once, hit] = [false, false].map(|no| Arc::new(AtomicBool::new(no)));
+    let (only, was_hit) = (Arc::clone(&once), Arc::clone(&hit));
     c.progress_handler(
         1,
         Some(move || match l.load(Ordering::Relaxed) {
             NEVER => false,
             // This one stops, and every one after it.
             0 | STOPPED => {
-                l.store(STOPPED, Ordering::Relaxed);
+                let once = only.load(Ordering::Relaxed);
+                l.store(if once { NEVER } else { STOPPED }, Ordering::Relaxed);
+                was_hit.store(true, Ordering::Relaxed);
                 true
             }
             n => {
@@ -150,7 +158,13 @@ fn open() -> Db {
         }),
     )
     .unwrap();
-    Db { dir, c, left }
+    Db {
+        dir,
+        c,
+        left,
+        once,
+        hit,
+    }
 }
 
 /// Runs `sql` to its end or to look `at`: whether it was stopped.
@@ -241,6 +255,90 @@ fn a_statement_stopped_anywhere_leaves_what_an_interrupt_leaves() {
     }
     assert!(stops > 1000, "{stops} stops");
     println!("{stops} stops");
+}
+
+/// A handler that says "stop" once, and "go on" after it: whatever in SQLite
+/// drops that one error, the statement has done all of its work or none.
+/// (The host's says it until the statement ends.)
+#[test]
+fn a_stop_that_is_said_once_leaves_all_or_nothing() {
+    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+        return;
+    }
+    let every = std::env::var_os("WASMKEEP_EVERY_STOP").is_some();
+    let run = |db: &Db, sql: &str| -> rusqlite::Result<()> {
+        let mut statement = db.c.prepare(sql)?;
+        let mut rows = statement.query([])?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    };
+    let mut wrong = Vec::new();
+    let mut dropped = 0;
+    for &sql in STATEMENTS {
+        let mut db = open();
+        let before = dump(&db.c);
+        let many = 1 << 40;
+        db.left.store(many, Ordering::Relaxed);
+        run(&db, sql).unwrap();
+        let looks = many - db.left.swap(NEVER, Ordering::Relaxed);
+        let after = dump(&db.c);
+        db = open();
+        let step = if every { 1 } else { (looks / 25).max(1) };
+        for at in (0..looks).filter(|&at| at % step == 0 || at < 4 || at + 12 >= looks) {
+            db.once.store(true, Ordering::Relaxed);
+            db.hit.store(false, Ordering::Relaxed);
+            db.left.store(at, Ordering::Relaxed);
+            let ran = run(&db, sql);
+            db.left.store(NEVER, Ordering::Relaxed);
+            let hit = db.hit.load(Ordering::Relaxed);
+            let now = dump(&db.c);
+            let whole: String =
+                db.c.query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                    .unwrap();
+            let want = if ran.is_ok() { &after } else { &before };
+            if now != *want || whole != "ok" || !db.c.is_autocommit() {
+                wrong.push(format!("{sql}: look {at} of {looks}: {ran:?}, {whole}"));
+            }
+            dropped += usize::from(hit && ran.is_ok());
+            if now != before {
+                db = open();
+            }
+        }
+    }
+    println!("{dropped} stops were dropped");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Told to stop as a query is expanded, SQLite answers that, and does not go
+/// on to another error, which would be answered in its place.
+#[test]
+fn a_stop_as_a_query_is_expanded_is_the_answer() {
+    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+        return;
+    }
+    let mut c = Connection::open_in_memory().unwrap();
+    let asked = Arc::new(AtomicU64::new(0));
+    let (mut told, mut at) = (0, 0);
+    loop {
+        // One look later each time, until none is left.
+        let n = Arc::clone(&asked);
+        n.store(0, Ordering::Relaxed);
+        c.progress_handler(1, Some(move || n.fetch_add(1, Ordering::Relaxed) >= at))
+            .unwrap();
+        let err = c.prepare("SELECT * FROM missing").unwrap_err();
+        if asked.load(Ordering::Relaxed) <= at {
+            assert!(err.to_string().contains("no such table"), "{err}");
+            break;
+        }
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::OperationInterrupted),
+            "look {at}: {err}"
+        );
+        told += 1;
+        at += 1;
+    }
+    assert!(told > 0);
 }
 
 /// How often SQLite looks, in places other than between two opcodes (whose
@@ -354,18 +452,12 @@ fn each_place_looks() {
             format!("SELECT json_remove(a, {}) FROM j", many("'$.z'", 999)),
             60,
         ),
-        // Views folded in, one look each; expanded, one in 10 selects.
-        (
-            "flattening views",
-            billion,
-            "SELECT a FROM v5 LIMIT 1".to_owned(),
-            20,
-        ),
+        // One look in 10 selects.
         (
             "expanding views",
             10,
             "SELECT a FROM v9 LIMIT 1".to_owned(),
-            700,
+            500,
         ),
         // Few opcodes, each on 1 MB: counted by bytes, a look each 65 MB.
         (

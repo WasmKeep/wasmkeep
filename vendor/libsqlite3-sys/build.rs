@@ -82,6 +82,14 @@ fn main() {
     }
 
     println!("cargo:rerun-if-env-changed=LIBSQLITE3_SYS_USE_PKG_CONFIG");
+    // WasmKeep: the system's SQLite does not have the changes, and nothing
+    // else would tell.
+    assert!(
+        unchanged() || env::var_os("LIBSQLITE3_SYS_USE_PKG_CONFIG").is_none_or(|s| s == "0"),
+        "LIBSQLITE3_SYS_USE_PKG_CONFIG would link the system's SQLite, without the changes of \
+         vendor/libsqlite3-sys/stops.rs: unset it, or set WASMKEEP_UPSTREAM_SQLITE=1 to build \
+         without them on purpose"
+    );
     if env::var_os("LIBSQLITE3_SYS_USE_PKG_CONFIG").is_some_and(|s| s != "0")
         || cfg!(feature = "loadable_extension")
     {
@@ -167,14 +175,16 @@ mod build_bundled {
         }
         println!("cargo:include={}", include_dir.display());
         println!("cargo:rerun-if-changed={}", source.display());
-        println!("cargo:rerun-if-changed=sqlite3/wasm32-wasi-vfs.c");
+        // WasmKeep: that file is not here, and one that is missing has Cargo
+        // build SQLite again each time.
+        if cfg!(feature = "wasm32-wasi-vfs") {
+            println!("cargo:rerun-if-changed=sqlite3/wasm32-wasi-vfs.c");
+        }
         let mut cfg = cc::Build::new();
         // WasmKeep: upstream's source, changed as `stops.rs` says.
         // With `WASMKEEP_UPSTREAM_SQLITE=1`, as it is: to see whether
         // something comes from the changes, or to ship without them.
-        println!("cargo:rerun-if-env-changed=WASMKEEP_UPSTREAM_SQLITE");
-        let unchanged = env::var_os("WASMKEEP_UPSTREAM_SQLITE").is_some_and(|v| v == "1");
-        cfg.file(if unchanged {
+        cfg.file(if super::unchanged() {
             source
         } else {
             super::patched(&source.to_string_lossy(), Path::new(out_dir))

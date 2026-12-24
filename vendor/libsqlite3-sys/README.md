@@ -10,7 +10,7 @@ the published crate (`[patch.crates-io]`).
 | --- | --- |
 | `sqlite3/`, `src/`, `Cargo.toml`, `LICENSE`, `wrapper*.h` | upstream's, byte for byte; `UPSTREAM.sha256` has their digests |
 | `stops.rs` | our changes to `sqlite3.c`: each is a text found exactly once and what takes its place, with the reason above it |
-| `build.rs` | upstream's, with two places marked `WasmKeep:` that apply `stops.rs` |
+| `build.rs` | upstream's, with the places marked `WasmKeep:`: they apply `stops.rs`, refuse the system's SQLite, and name no file that is not here |
 | `../upstream/` | the published crate's name and version, for the security advisories only |
 
 Left out of upstream's crate: SQLCipher, the WebAssembly VFS, the bindings of
@@ -34,7 +34,8 @@ end. The changes add a look:
   fts5's `highlight` and `snippet`;
 - in those that read a large value once for each argument: `max`, `min`,
   `json_extract`, `json_set` and its like, `json_remove`;
-- while a query is prepared, where views are copied into it.
+- while a query is prepared, where views are copied into it. (Where one is folded
+  into the query, SQLite asks the host's authorizer, which looks.)
 
 ## Update SQLite
 
@@ -44,7 +45,7 @@ for the rest, see [In a hurry](#in-a-hurry).
 1. **Take the new files.** Set `rusqlite` in the workspace's `Cargo.toml`. Get the
    `.crate` file of the `libsqlite3-sys` it needs, and replace the files of the
    table's first row with the ones in it. Take the new `build.rs` too, and put the
-   two marked places back: `git diff` shows them.
+   marked places back: `git diff` shows them.
 2. **Name the version once more.** Set it in `../upstream/Cargo.toml`, then:
 
    ```sh

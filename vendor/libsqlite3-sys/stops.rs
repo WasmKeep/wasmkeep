@@ -7,7 +7,8 @@
 // where a loop turns and where a row is returned. Here before an opcode,
 // every `nProgressOps` of them whichever they are; in the sort of a list in
 // memory (the only one with `temp_store = MEMORY`); for each page of a
-// `count(*)`; where a view's text is copied into a query being prepared; in
+// `count(*)`; where a view's text is copied into a query being prepared (as
+// one is folded into the query, the host's authorizer is asked, and looks); in
 // the calls whose time grows with the square of their input (`json_patch`,
 // fts5's `highlight` and `snippet`); and in those that go through a large
 // value once for each argument (`max`, `json_extract` and its like).
@@ -18,6 +19,11 @@
 /// the new one here.
 const SOURCE_ID: &str =
     "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
+
+/// What the last four digits of the source id become, as SQLite asks of an
+/// edited copy. The host checks it as it starts (`wasmkeep_storage::check_sqlite`):
+/// a build with another SQLite is not to go unnoticed.
+const MARK: &str = "alt1";
 
 const STOPS: &[(&str, &str)] = &[
     // Whether the running statement must stop.
@@ -243,23 +249,13 @@ sort_stopped:
   }
 ",
         "  p->selFlags |= SF_Expanded;
-  if( !IN_RENAME_OBJECT ) sqlite3ProgressCheck(pParse);
-  if( db->mallocFailed || pParse->nErr ){
+  if( db->mallocFailed  ){
     return WRC_Abort;
   }
-",
-    ),
-    // sqlite3Select: a subquery (a view) folded into the query, which walks
-    // all of it again.
-    (
-        "    if( flattenSubquery(pParse, p, i, isAgg) ){
-",
-        "    if( sqlite3Stopped(db) ){
-      pParse->nErr++;
-      pParse->rc = SQLITE_INTERRUPT;
-      goto select_end;
-    }
-    if( flattenSubquery(pParse, p, i, isAgg) ){
+  if( !IN_RENAME_OBJECT ){
+    sqlite3ProgressCheck(pParse);
+    if( pParse->rc==SQLITE_INTERRUPT ) return WRC_Abort;
+  }
 ",
     ),
     // Calls with many arguments, each a turn over the first or over itself:
@@ -355,6 +351,12 @@ sort_stopped:
     ),
 ];
 
+/// Whether SQLite is built as published.
+fn unchanged() -> bool {
+    println!("cargo:rerun-if-env-changed=WASMKEEP_UPSTREAM_SQLITE");
+    std::env::var_os("WASMKEEP_UPSTREAM_SQLITE").is_some_and(|v| v == "1")
+}
+
 /// Upstream's source with [`STOPS`], written to `out`.
 fn patched(upstream: &str, out: &std::path::Path) -> std::path::PathBuf {
     println!("cargo:rerun-if-changed=stops.rs");
@@ -371,6 +373,10 @@ fn patched(upstream: &str, out: &std::path::Path) -> std::path::PathBuf {
         );
         source = source.replacen(find, put, 1);
     }
+    let define = format!("#define SQLITE_SOURCE_ID      \"{SOURCE_ID}\"");
+    assert_eq!(source.matches(&define).count(), 1, "one source id");
+    let marked = format!("{}{MARK}\"", &define[..define.len() - MARK.len() - 1]);
+    source = source.replacen(&define, &marked, 1);
     let path = out.join("sqlite3.c");
     std::fs::write(&path, source).expect("the patched sqlite3.c");
     path
