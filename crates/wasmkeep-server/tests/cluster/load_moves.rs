@@ -45,7 +45,20 @@ async fn configured(
     by_load: bool,
     adjust: impl FnOnce(&mut ActorConfig),
 ) -> Node {
-    node_configured(
+    pooled(id, data, store, by_load, adjust, 16).await
+}
+
+/// [`configured`], with an instance pool of `instances`: the residents a
+/// node allows are never more.
+async fn pooled(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    by_load: bool,
+    adjust: impl FnOnce(&mut ActorConfig),
+    instances: u32,
+) -> Node {
+    start_node_pooled(
         id,
         data,
         store,
@@ -61,8 +74,11 @@ async fn configured(
             cluster.load_move_settings = Some(settings());
             adjust(config);
         },
+        false,
+        instances,
     )
     .await
+    .0
 }
 
 /// One durable write to `t/<name>` through `via`: the count it answers,
@@ -878,4 +894,159 @@ async fn load_rule_socket_budget_and_reconnect() {
         ping
     );
     assert_eq!(b.service.websockets(), 1);
+}
+
+/// Clients of the rooms of [`load_rule_moves_share_one_socket_budget`]: each
+/// keeps a socket to its room, opened again once a `1012` closed it.
+#[derive(Default)]
+struct Clients {
+    /// Closes with `1012` each client saw.
+    closed: Vec<AtomicUsize>,
+    /// Clients with an open socket.
+    open: AtomicUsize,
+}
+
+/// Opens a socket to `t/<name>` through `via`, again while it is refused.
+async fn connect_until_open(via: SocketAddr, name: &str) -> Socket {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let url = format!("ws://{via}/actor/t/{name}");
+        match tokio_tungstenite::connect_async(url).await {
+            Ok((socket, _)) => return socket,
+            Err(e) => assert!(
+                tokio::time::Instant::now() < deadline,
+                "{name}: never open: {e}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Client `i`, of room `name`, until its test ends.
+async fn client(clients: Arc<Clients>, i: usize, via: SocketAddr, name: String) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        let mut socket = connect_until_open(via, &name).await;
+        clients.open.fetch_add(1, Ordering::SeqCst);
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(Some(close)))) => {
+                    assert_eq!(u16::from(close.code), 1012, "{name}: {close:?}");
+                    clients.closed[i].fetch_add(1, Ordering::SeqCst);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            }
+        }
+        clients.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The moves of one period share one socket budget (ADR 0057, section 4;
+/// issue #799). Seven rooms, five of 90 sockets and two of 100, may leave a,
+/// whose budget of 500 is not refilled: six go, one after another, and
+/// close 550 sockets, the sixth taking the budget below zero, and the
+/// seventh stays, for want of sockets alone. The refill carries the
+/// deficit, and the last room goes. Each client is closed once, with
+/// `1012`, and is connected again, to the room's new node.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_moves_share_one_socket_budget() {
+    const SOCKETS: [usize; 7] = [90, 90, 90, 90, 90, 100, 100];
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Room for 24 each: a, with 22, stays above b's fill until the last
+    // room has left, and each move fits b.
+    let room = |config: &mut ActorConfig| config.mailbox.max_resident = 2 * ROOM;
+    let hot = |config: &mut ActorConfig| {
+        long_rest(config);
+        room(config);
+    };
+    let a = pooled("a", da.path(), &store, true, hot, 32).await;
+    let resting_ones = 15;
+    fill(&a, "a", &names("z", resting_ones)).await;
+    resting(&a, resting_ones).await;
+    let total: usize = SOCKETS.iter().sum();
+    let clients = Arc::new(Clients {
+        closed: (0..total).map(|_| AtomicUsize::new(0)).collect(),
+        open: AtomicUsize::new(0),
+    });
+    let mut tasks = JoinSet::new();
+    for (k, n) in SOCKETS.into_iter().enumerate() {
+        for _ in 0..n {
+            let (clients, i) = (Arc::clone(&clients), tasks.len());
+            tasks.spawn(client(clients, i, a.addr, format!("x{k}")));
+        }
+    }
+    within("every client connected", async || {
+        clients.open.load(Ordering::SeqCst) == total
+    })
+    .await;
+    assert_eq!(a.service.websockets(), total);
+    assert_eq!(a.service.resident(), resting_ones + SOCKETS.len());
+    assert_eq!(a.service.move_sockets_left_for_tests(), 500);
+    a.service.hold_socket_refills_for_tests(true);
+
+    let b = pooled("b", db.path(), &store, true, room, 32).await;
+    let closed =
+        || metric(r#"wasmkeep_load_moves_sockets_closed_total{tenant="default",app="default"}"#);
+    within("six rooms moved", async || moved_total() == 6).await;
+    assert_eq!((starts(&[&a]), closed()), (6, 550));
+    assert_eq!(a.service.move_sockets_left_for_tests(), -50);
+    // The seventh is held back by the budget, pass after pass, and by
+    // nothing else.
+    let kept_before = kept("sockets");
+    within("passes held back by the budget", async || {
+        kept("sockets") >= kept_before + 10
+    })
+    .await;
+    assert_eq!((starts(&[&a]), closed()), (6, 550));
+    assert_eq!(lease_holder(&store, "x6").await.as_deref(), Some("a"));
+
+    a.service.hold_socket_refills_for_tests(false);
+    within("the last room moved", async || moved_total() == 7).await;
+    assert_eq!((starts(&[&a]), closed()), (7, 650));
+    for k in 0..SOCKETS.len() {
+        let name = format!("x{k}");
+        assert_eq!(
+            lease_holder(&store, &name).await.as_deref(),
+            Some("b"),
+            "{name}"
+        );
+    }
+    within("every client connected again", async || {
+        clients.open.load(Ordering::SeqCst) == total && b.service.websockets() == total
+    })
+    .await;
+    let twice = clients
+        .closed
+        .iter()
+        .filter(|n| n.load(Ordering::SeqCst) != 1)
+        .count();
+    assert_eq!(twice, 0, "clients not closed exactly once");
+    assert!(tasks.try_join_next().is_none(), "a client ended");
+}
+
+/// [`eventually`], for 60 s: hundreds of sockets closed and opened again on
+/// a loaded machine.
+async fn within(what: &str, mut cond: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !cond().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never: {what}: {}",
+            load_moves_page()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What this process's metrics say of moves by load, for a failure.
+fn load_moves_page() -> String {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    let lines: Vec<&str> = page
+        .lines()
+        .filter(|l| l.starts_with("wasmkeep_load_moves") && !l.ends_with(" 0"))
+        .collect();
+    lines.join("; ")
 }
