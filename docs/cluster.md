@@ -553,6 +553,48 @@ Each actor's database follows it from node to node (ADR 0007):
   them all with a warning naming each, or until an operator removes
   them.
 
+### Copies a restore set aside
+
+A `<name>.db.replaced` or `<name>.db.replaced.<n>` in a node's data
+directory is an older database of that actor, whole. No node reads it again.
+Most come from actors that left the node and came back, as in a rolling
+upgrade: each return can leave one, the size of the database. They are kept
+because the node cannot always tell that the bucket has all of it.
+
+See how many there are, and how much they take, on each node:
+
+```bash
+find "$DATA_DIR/state" -type f -regextype posix-extended \
+  -regex '.*\.db\.replaced(\.[0-9]+)?(-wal|-shm)?' -printf '%s\n' |
+  awk '{ n++; b += $1 } END { print n+0, "files,", b+0, "bytes" }'
+```
+
+**Keep a copy, or move it out of the data directory, if one of these is
+true.** It may then be the only place some writes exist:
+
+- `wasmkeep actor accept-loss` was run for the actor
+  ([an actor that waits for its witness](cluster-operations.md#an-actor-that-waits-for-its-witness));
+- the bucket was restored, rolled back or replaced since the copy was last
+  written, or the node was given another bucket or prefix;
+- the database is from before the node joined the cluster, or was changed
+  by something other than WasmKeep;
+- the actor misses data that it should have.
+
+**Otherwise it is not needed.** To make sure for one actor, compare a table
+that only grows with what the actor has now: `sqlite3 -readonly` opens the
+copy, and [`wasmkeep actor sql`](reference/cli.md#wasmkeep-actor-sql)
+reads the actor from the bucket.
+
+Removing copies is safe while the node runs. This removes those last written
+more than 30 days ago, with their `-wal` and `-shm`, and nothing else (a
+plain `*.db.replaced*` could match the live database of an actor with such a
+name):
+
+```bash
+find "$DATA_DIR/state" -type f -regextype posix-extended \
+  -regex '.*\.db\.replaced(\.[0-9]+)?(-wal|-shm)?' -mtime +30 -print -delete
+```
+
 **Joining a cluster with existing data:** the first node to touch an actor
 decides its history when the bucket is empty. Start the node that holds the
 existing databases first, and let it serve each actor once, before adding
