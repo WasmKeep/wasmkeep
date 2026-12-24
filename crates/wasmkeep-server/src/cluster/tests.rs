@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)] // test code
 
+use super::hello::HELLO_ANSWER;
 use super::*;
 
 /// The default lease, for the heartbeat rounds the tests feed by hand
@@ -1519,6 +1520,115 @@ async fn only_every_live_peers_answer_since_the_publication_counts() {
     publish("d", "t/default", "one").await;
     a.refresh_view(true).await;
     assert!(a.peers_know());
+}
+
+/// A node `a` over TLS, its identity published and its secret loaded, whose view
+/// holds a live `b` at `address` (with a cluster listener there if `tls`). Its
+/// periods are an hour, so nothing ends by itself.
+async fn beside_b(address: &str, tls: bool) -> (Arc<dyn ObjectStore>, Arc<Cluster>) {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let secret = "ab".repeat(32).into_bytes();
+    let put = |key: &str, body: Vec<u8>| {
+        let (store, key) = (Arc::clone(&store), StorePath::from(key));
+        async move { store.put(&key, body.into()).await.unwrap() }
+    };
+    put(SECRET_KEY, secret).await;
+    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.load_secret().await;
+    a.heartbeat_reached_bucket(now_ms());
+    let listener = if tls {
+        format!("https://{address}\n{}\n", "01".repeat(32))
+    } else {
+        "\n\n".to_owned()
+    };
+    let body = format!(
+        "wasmkeep-node 3\nlive one\n{}\nb\nhttp://{address}\n0\nt/default\n{listener}",
+        now_ms(),
+    );
+    put("nodes/b", body.into_bytes()).await;
+    assert!(a.refresh_view(true).await);
+    assert!(a.address_of("b").is_some());
+    (store, a)
+}
+
+/// A peer that takes connections and says nothing holds a forward up for a second,
+/// once, not for as long as one that refuses: the forward has its own limits for it.
+/// What is remembered of it goes with its lease.
+#[tokio::test]
+async fn a_silent_peer_holds_a_forward_up_for_a_second_once() {
+    // Never accepted from: the kernel takes the connection.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = silent.local_addr().unwrap().to_string();
+    let (store, a) = beside_b(&address, true).await;
+    let base = a.address_of("b").unwrap();
+    let began = std::time::Instant::now();
+    let forwards = (0..5).map(|_| a.before_a_forward("b", &base));
+    futures_util::future::join_all(forwards).await;
+    let took = began.elapsed();
+    assert!(took >= HELLO_ANSWER, "{took:?}");
+    assert!(took < HELLO_ANSWER * 3, "held up for {took:?}");
+    let began = std::time::Instant::now();
+    a.before_a_forward("b", &base).await;
+    assert!(began.elapsed() < HELLO_ANSWER / 2, "asked twice");
+    assert!(a.asked_or_ask("b", &base), "a placement may take it again");
+
+    assert_eq!(a.known.remembered(), 1);
+    store.delete(&StorePath::from("nodes/b")).await.unwrap();
+    assert!(a.refresh_view(true).await);
+    assert_eq!(a.known.remembered(), 0);
+}
+
+/// A placement never waits: a peer that was not asked is asked, and passed over until
+/// it answered or did not. One that refuses a later connection is asked again.
+#[tokio::test]
+async fn a_placement_passes_over_a_peer_that_is_still_asked() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = silent.local_addr().unwrap().to_string();
+    let (_store, a) = beside_b(&address, true).await;
+    let base = a.address_of("b").unwrap();
+    assert!(!a.asked_or_ask("b", &base));
+    let began = std::time::Instant::now();
+    while !a.asked_or_ask("b", &base) {
+        assert!(began.elapsed() < Duration::from_secs(10), "never asked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_store, a) = beside_b(&address, true).await;
+    a.trusted_by("b", Some("one".to_owned()), a.publication());
+    assert!(a.asked_or_ask("b", &base));
+    a.distrusted_by("b");
+    assert!(!a.asked_or_ask("b", &base));
+}
+
+/// Over TLS, a peer without a cluster listener gets one hello in the first round, at
+/// once, so that it reads this node; its answer does not make the node ready.
+#[tokio::test]
+async fn a_peer_without_a_cluster_listener_gets_one_hello() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = plain.local_addr().unwrap().to_string();
+    let hellos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&hellos);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = plain.accept().await.unwrap();
+            let mut head = [0; 4096];
+            let n = socket.read(&mut head).await.unwrap();
+            assert!(head[..n].starts_with(b"POST /_wasmkeep/hello "));
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            socket.write_all(ok).await.unwrap();
+        }
+    });
+    let (_store, a) = beside_b(&address, false).await;
+    let round = Cluster::hello_until_known(Arc::downgrade(&a), Arc::default());
+    let ended = tokio::time::timeout(Duration::from_millis(1_500), round).await;
+    assert!(ended.is_err(), "the round goes on until the wait is over");
+    assert_eq!(hellos.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!a.peers_know());
 }
 
 #[tokio::test]

@@ -426,22 +426,26 @@ whoever made them: with a first listing that failed it shows no peer at all.
   heartbeat after that listing, so after this node's own had landed. Its first listing
   finds this node, and it can call it. The other way round there is a gap: its port is
   open while that listing runs, or for longer if it fails, and it refuses this node's
-  calls until then. Two things cover it: the floor and the question below.
+  calls until then. The question below covers it for forwarded requests. The floor
+  adds to it only where no peer is live; beside a live one, with another still
+  starting, there is only the question.
 - **A peer that is paused, cut off or slow**, but still live by its lease: it does
   not take the hello, and the limit holds. If its lease runs out first it leaves the
   view, and is waited for no more.
 - **A peer with no cluster listener**: its answer over plain HTTP proves nothing
-  about a pin, and does not count. The limit holds.
+  about a pin, and does not count. The limit holds. It gets one hello all the same, so
+  that it reads this node at once.
 - **No other live node**, by such a listing: ready at once if no other node wrote a
   lease for this app within a day. If one did, stopped or not, the whole cluster may be
   starting, and one heartbeat period (3 s) is kept as a floor. A cluster of one node
-  pays nothing; the very first start of a new cluster has no such lease and is left to
+  pays nothing, if its node id is always the same (a new id at each start leaves the lease of
+  the one before it, and pays the floor); the very first start of a new cluster has no such lease and is left to
   the question below.
 - **A node of 0.18.3** makes the same three checks and answers in the same way. It
   counts as any other. Its own readiness waits as it did.
 
-A hello that was refused is sent again after 0.1 s, then twice as long each time, up
-to a second, until the limit. The first refusal is what makes the peer read: by key
+A hello that was not taken, whatever came of it, is sent again after 0.1 s, then twice
+as long each time, up to a second, until the limit. The first refusal is what makes the peer read: by key
 if the certificate names the node, else by a listing. Once ready by this rule, a
 node does not go back when another peer appears. After an outage long enough for its
 peers to have dropped its pin, no hello is sent again: beside a live peer the period
@@ -450,12 +454,23 @@ and a half counts anew, as before.
 ### Before the first forward to a peer
 
 A client's request that met a refused handshake was answered 503: its body streams, so
-it cannot be sent twice. (`actors.call` and WebSocket upgrades are already sent again.)
-Now, before the first request to a process of a peer that never took a hello from this
-one, the node says hello and waits for it to be taken, for as long as the peer refuses
-the handshake and a period and a half at most. Then the request goes as before, whatever
-came out. One question per process of a peer, shared by all the requests that wait; the
-hello that made the node ready already counts.
+it cannot be sent twice. Now, before the first request to a process of a peer that never
+took a hello from this one, the node says hello and waits for it to be taken. It waits
+only while the peer refuses it (the handshake, or a new TLS connection closed before the
+hello was written), a period and a half at most. A peer that gives no answer within a
+second, or fails in another way, is not waited for: the request goes and meets it
+itself, a second later than it did, once. One question per process of a peer and
+publication of this node's identity, shared by the requests that wait. The hello that
+made the node ready already counts, a peer that refuses a later connection is asked
+again, and a node that receives a hello asks its sender at once, so that a request
+seldom has to.
+
+- **A placement does not wait** (ADR 0041): a node that was not asked yet is asked, and
+  another one taken.
+- **`actors.call` and a WebSocket upgrade** do not ask. Refused, they are sent once more,
+  as before: after this node's next heartbeat landed, and two periods more. The peer
+  reads that heartbeat in one of those periods, unless its bucket fails it; then the
+  second try fails too, and the caller is told.
 
 ### What a stranger gains
 
