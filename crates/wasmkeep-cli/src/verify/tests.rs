@@ -509,11 +509,23 @@ async fn a_recorded_head_is_proven_as_a_restore_proves_it() {
         assert!(report.whole(), "{}", report.to_text());
         assert_eq!(report.apps[0].past_recorded_head, 1);
     }
-    // Those links cut: not proven.
+    // Those links cut: the snapshot is of the generation that recorded the
+    // head, which built it on that head.
     store
         .delete(&Key::from(format!("{actor}/{}", wal(2))))
         .await
         .unwrap();
+    assert!(check(&store, false).await.whole());
+    // Recorded by a later generation, it says nothing: not proven.
+    let later = OwnerRecord {
+        holder: None,
+        generation: 2,
+        recorded: Some(RecordedHead {
+            set_at: 2,
+            ..complete(2, 2)
+        }),
+    };
+    put(&store, &owner, later.encode()).await;
     assert_eq!(
         only(&check(&store, false).await),
         (owner.as_str(), "recorded-head")
@@ -1281,4 +1293,50 @@ async fn an_actor_that_waits_for_its_witness_is_not_called_whole() {
     }
     assert_eq!(all.to_json()["whole"], true);
     assert_eq!(one.to_json()["whole"], false);
+}
+
+/// An actor whose recorded head its own holder collected, and whose node is gone:
+/// said to be served by a node of 0.18.5 or later only. With its witness's tail to
+/// come as well. And one whose head the bucket does not show at all: served by
+/// none before the witness answers.
+#[tokio::test]
+async fn a_recorded_head_is_judged_as_a_node_would() {
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let root = root();
+    let owner = root.bucket_key(Family::Owners, "c/a");
+    let actor = root.bucket_key(Family::History, "c/a");
+    let store = whole_bucket().await;
+    let format = app_format::key_of(&root);
+    put(&store, &format, app_format::ENABLED_BODY.to_vec()).await;
+    // Its holder went on after transaction 1, and collected below its snapshot.
+    put(&store, &format!("{actor}/{}", snap(2)), snapshot(2, 2)).await;
+    for gone in [snap(1), wal(1)] {
+        let gone = Key::from(format!("{actor}/{gone}"));
+        store.delete(&gone).await.unwrap();
+    }
+    let recorded = |txid, tail: bool| RecordedHead {
+        completeness: Completeness::LowerBound,
+        tail: tail.then(|| Tail {
+            node: NodeName::new("n1").unwrap(),
+            store: StoreId([7; 16]),
+            generation: 1,
+        }),
+        ..complete(txid, 1)
+    };
+    for tail in [false, true] {
+        put(&store, &owner, released(Some(recorded(1, tail)))).await;
+        let report = check(&store, true).await;
+        let text = report.to_text();
+        assert_eq!(report.exit_code(), 0, "{text}");
+        assert!(text.contains("0.18.5 or later serves this actor"), "{text}");
+    }
+    put(&store, &owner, released(Some(recorded(9, true)))).await;
+    let report = check(&store, true).await;
+    let text = report.to_text();
+    assert_eq!(report.exit_code(), 0, "{text}");
+    assert!(text.contains("before its witness has given"), "{text}");
+    // Without a witness to wait for, it is a problem, as before.
+    put(&store, &owner, released(Some(recorded(9, false)))).await;
+    let report = check(&store, true).await;
+    assert_eq!(report.exit_code(), 1, "{}", report.to_text());
 }
