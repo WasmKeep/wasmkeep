@@ -1180,7 +1180,9 @@ async fn delete_entry(cluster: &Cluster, address: &ActorAddress, entry: &Entry) 
 /// Removes `entries`, which no state in the bucket names any more, without
 /// their actor waiting for the DELETEs (ADR 0009, amendment of 2026-12-23; as
 /// a batched hold's do on their upload task, ADR 0034, section 9). A late one
-/// removes nothing newer: a tagged key is never written again (R1). Waited
+/// removes nothing newer: no actor writes a tagged key again (R1), and a
+/// restore of the whole app, which does, waits for what was sent under this
+/// node's lease; none is sent after it ([`Cluster::delete_alarm_entry`]). Waited
 /// for when one is a legacy key, which a node of an older version may write
 /// again, and when [`crate::cluster::ALARM_DELETES`] such calls of this app
 /// are under way on this node: a bucket that answers none slows the actors

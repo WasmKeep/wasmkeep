@@ -1690,6 +1690,30 @@ async fn a_clean_stop_waits_for_the_replaced_alarm_entries_to_go() {
     assert_eq!(index_entries_for_x(&flaky.inner).await.len(), 1);
 }
 
+/// A DELETE the bucket has not taken when the app stops here ends with the
+/// node's lease, though the process goes on (it may serve other apps): a restore
+/// of the whole app writes the entry again under the same key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_alarm_entrys_delete_does_not_outlive_the_nodes_lease() {
+    let (a, flaky, _data) = node_with_an_alarm().await;
+    let before = index_entries_for_x(&flaky.inner).await;
+    flaky.block_alarm_deletes.send_replace(true);
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=90000000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("the DELETE is sent", async || {
+        flaky.alarm_deletes_sent.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // As for a restore's fence.
+    a.service.stop_for_deleted_app().await;
+    // The restore wrote it again, and the bucket takes DELETEs again.
+    assert!(index_entries_for_x(&flaky.inner).await.contains(&before[0]));
+    flaky.block_alarm_deletes.send_replace(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let left = index_entries_for_x(&flaky.inner).await;
+    assert!(left.contains(&before[0]), "deleted late: {left:?}");
+}
+
 /// An entry goes only once what replaced it is in the bucket: with the
 /// event's segment held, its new entry is listed and the old one stays; a
 /// failed upload gives the actor up and leaves both.

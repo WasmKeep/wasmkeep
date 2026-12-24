@@ -755,6 +755,10 @@ async fn an_actors_entries_at_one_time_are_listed_and_deleted_exactly() {
         .unwrap();
     assert_eq!(due.len(), 5, "{due:?}");
 
+    // Not without a lease: a restore may be writing the app's state.
+    let refused = cluster.delete_alarm_entry(&x, &first).await;
+    assert!(refused.is_err());
+    cluster.validity.publish(Some(now_ms() + 60_000));
     cluster.delete_alarm_entry(&x, &first).await.unwrap();
     cluster
         .delete_alarm_entry(&x, &Entry::legacy(50))

@@ -869,7 +869,8 @@ impl ActorService {
             );
         }
         if let Some(cluster) = &self.inner.cluster {
-            // No actor runs any more: no DELETE is added to these.
+            // No actor runs any more: no DELETE is added to these. What is
+            // left ends with the node lease, released below.
             if !cluster.alarm_deletes_done(deadline).await {
                 tracing::warn!(
                     "shutdown: some replaced alarm entries were not deleted in time; each \

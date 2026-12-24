@@ -779,8 +779,9 @@ have no tombstone. Then, in this order:
    database names. For each actor whose database holds an alarm at `a`:
    create the entry its `alarm_indexed` names, exactly that key (a
    tagged key with its generation and nonce, or a legacy key as a
-   legacy key); and if that entry's time is not `a`, or there is none,
-   also create a fresh tagged entry at `a`, generation 0, new nonce.
+   legacy key), and always a fresh tagged entry at `a`, generation 0, with
+   the restore's nonce (until 2026-12-24, only if the named entry's time was
+   not `a`, or there was none).
    ADR 0009 documents states whose named entry is at another time than
    the committed alarm (a new entry written but not yet named when the
    event was replicated): rebuilding the named entry alone would leave
@@ -788,7 +789,12 @@ have no tombstone. Then, in this order:
    Writing an entry the history once named, a key an earlier request may
    have deleted, would break R1 in a live root. Here it is safe: the root
    is empty or cleared, and no writer of that root is live (step 0, and
-   `LATE_WRITES` in place). Both entries' generations are at or below the
+   `LATE_WRITES` in place). In place, that rests on no node sending a DELETE
+   after its lease. Nodes of 0.18 and before do: the DELETE of a replaced entry
+   went on behind a batched actor, sent again after each error for minutes, in
+   a process that outlives the app's stop. The fresh entry is a key nobody ever
+   deleted, so the alarm is listed whatever becomes of the named one. It costs
+   one PUT, and one wake-up after the alarm fired. Both entries' generations are at or below the
    marker's seed, so any holder to come may retire them (R3). An entry
    whose alarm has moved since is delivered to an actor without that
    alarm, which runs nothing (ADR 0028's `er04`).
@@ -1197,7 +1203,7 @@ bounds: against 0.4.2's floor these tools weigh more.
 | `backup create`, later run, `head` | ⌈K/1000⌉ + 1 | per moved actor: new objects of its plan (publication refused if a prune ran meanwhile) | the same, + C + 4 | 0 |
 | `backup create`, `all` | ⌈K/1000⌉ | one per object written since the last run | the same | 0 |
 | `backup verify` | 0 (manifest) | Σ (2 + s) in the destination, or for the sample | 1 | 0 |
-| `backup restore` | 2 (nodes, empty check); in place, + a backup run's and ⌈old keys/1000⌉ per listing until empty | Σ (2 + s) from the destination; in place, + one record read per old actor | Σ (2 + s) + one marker per actor + one or two per alarm + deploy + `restoring` and `restored` | 1 (`restoring`); in place, + every old key |
+| `backup restore` | 2 (nodes, empty check); in place, + a backup run's and ⌈old keys/1000⌉ per listing until empty | Σ (2 + s) from the destination; in place, + one record read per old actor | Σ (2 + s) + one marker per actor + two per alarm (one if its database names none) + deploy + `restoring` and `restored` | 1 (`restoring`); in place, + every old key |
 | `actor restore`, the command | export's | export's + one per second waited | staged (1, or its parts) + request + `control/changed` | 1 (outcome) |
 | `actor restore`, the nodes | 1 per node per `control/changed` change, and 1 per node per 60 s at rest for the prefix; the owner's restore listing | acquire and restore as usual, + staged object | entry, replacement, outcome, `control/changed`, release, snapshot | old entry, request, staged |
 | change feed, per poll | ⌈K/1000⌉ | one per new segment | 0 in the bucket | 0 |

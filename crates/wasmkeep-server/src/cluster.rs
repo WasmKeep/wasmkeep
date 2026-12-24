@@ -1687,14 +1687,23 @@ impl Cluster {
     /// Removes exactly `entry` of `address` from the index (absent is fine).
     /// Callers check the rules first: it is no longer named by the actor's
     /// replicated state (R2), and not from a newer owner (R3).
+    ///
+    /// Sent, and sent again by the client, only while this node's lease is
+    /// valid: no actor writes a tagged key twice (R1), but a restore of the
+    /// whole app does ([`NodeValidity::while_valid`]).
     pub(crate) async fn delete_alarm_entry(
         &self,
         address: &ActorAddress,
         entry: &Entry,
     ) -> Result<(), object_store::Error> {
-        match self.store.delete(&self.alarm_key(address, entry)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e),
+        let key = self.alarm_key(address, entry);
+        match self.validity.while_valid(self.store.delete(&key)).await {
+            Some(Ok(()) | Err(object_store::Error::NotFound { .. })) => Ok(()),
+            Some(Err(e)) => Err(e),
+            None => Err(object_store::Error::Generic {
+                store: "wasmkeep",
+                source: "this node's lease ended before the entry was deleted".into(),
+            }),
         }
     }
 

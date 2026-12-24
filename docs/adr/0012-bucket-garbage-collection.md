@@ -68,7 +68,9 @@ An owner with lease generation `h` collects an actor's history only:
    `Exists`, not `Late`;
 2. with `S`'s generation equal to `h` (the snapshot is at a segment this
    owner wrote, never at the previous owner's head);
-3. while its lease is valid, checked again before each batch of deletes.
+3. while its lease is valid, checked again before each batch of deletes; a
+   batch under way, which the bucket's client may send again, is given up as
+   the lease ends (since 2026-12-24).
 
 Condition 2 is what makes the rule safe; condition 1 keeps it simple.
 Without condition 2 a restore can break (found by the review): `m`'s

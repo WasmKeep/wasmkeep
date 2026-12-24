@@ -676,7 +676,7 @@ section 9: it runs on the segment's upload task.
   nothing (R1). Then the actor goes on. At an event's end, in `exec-durable`
   and in `flush`; the DELETEs of the stale-hint clear go the same way now,
   within the same bound.
-- **A late DELETE is nothing new.** A tagged key is never written again (R1),
+- **A late DELETE is nothing new.** No actor writes a tagged key again (R1),
   so it can remove no entry but the one it was sent for, however late it
   lands and whoever owns the actor by then; a request that timed out could
   already land late. The stale-hint clear has sent its DELETEs this way since
@@ -689,6 +689,17 @@ section 9: it runs on the segment's upload task.
 - **Bounded.** At most 64 such DELETEs of an app are under way on a node. Past that an
   actor waits for its own, as before: a bucket that answers none slows the
   actors down instead of piling requests up.
+- **No DELETE outlives the node's lease** (2026-12-24). An in-place restore of
+  the whole app does write a tagged key again: the entry that the archived
+  database names. It waits 40 s after the nodes' leases for what they sent; but
+  the bucket's client sends a DELETE again after each error, for up to three
+  minutes, and a process that serves other apps goes on after this one's stop.
+  So the client's work is dropped the moment the lease is not valid, which a
+  stop makes it before it writes `released`; the entry stays. The same holds for
+  a collection's DELETEs ([ADR 0012](0012-bucket-garbage-collection.md)), whose keys
+  such a restore writes again too. The restore lists each alarm under a key of
+  its own as well ([ADR 0033](0033-data-access-export-and-online-backup.md),
+  section 5).
 - **What a stop leaves.** A clean stop waits for the DELETEs under way, within
   its limit. A process that is killed drops them, as it did a batched class's.
   Each leaves an entry no state names. It costs one wake-up when it comes due,

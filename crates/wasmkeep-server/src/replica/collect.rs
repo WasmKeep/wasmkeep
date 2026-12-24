@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// Deletes per batch in a collection pass; the lease is checked before each.
+/// Deletes per batch in a collection pass; the lease is checked before each,
+/// and one under way is given up as it ends.
 pub(crate) const COLLECT_BATCH: usize = 100;
 
 /// Garbage collection of one actor's history by its owner (ADR 0012),
@@ -166,7 +167,7 @@ impl Collector {
             }
         }
         let (mut deleted, mut stopped) = (0, false);
-        for batch in doomed.chunks(batch.max(1)) {
+        'batches: for batch in doomed.chunks(batch.max(1)) {
             // ADR 0012, condition 3.
             if !self.lease.is_valid() {
                 break;
@@ -181,7 +182,16 @@ impl Collector {
             // Each result taken as the stream yields it: a pass cut short
             // (a caller's budget) still counts what was deleted before.
             let mut results = self.store.delete_stream(locations);
-            while let Some(r) = results.next().await {
+            loop {
+                // The client sends a batch again after an error, for minutes:
+                // never past the lease, when a restore of the whole app may
+                // write these keys again.
+                let Some(result) = self.lease.while_valid(results.next()).await else {
+                    break 'batches;
+                };
+                let Some(r) = result else {
+                    break;
+                };
                 match r {
                     Ok(_) | Err(object_store::Error::NotFound { .. }) => {
                         deleted += 1;
