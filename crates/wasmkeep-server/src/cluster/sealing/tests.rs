@@ -13,11 +13,20 @@ const STALE: Duration = Duration::from_millis(300);
 #[derive(Debug, Clone, Copy)]
 enum Fault {
     Denied,
+    /// Nothing under `state-keys/` may be read, and all the rest may.
+    NoRights,
     Down,
     Hangs,
+    /// The folder may not be listed, and an absent object is said to be absent.
+    NoList,
+    /// Nothing there may be read, and nothing else answers.
+    FloorDown,
     /// Answers each request, late: in under an attempt.
     Slow,
 }
+
+/// The record of the app's upgrade floor.
+const FLOOR: &str = "p/formats/acme/shop/floor";
 
 /// The bucket, what a node asked of it, and the faults it is given.
 #[derive(Debug)]
@@ -29,6 +38,7 @@ struct Bucket {
 
 impl Bucket {
     async fn ask(&self, what: &str, key: &str) -> object_store::Result<()> {
+        let theirs = key.contains("/state-keys");
         let key = key.rsplit_once("state-keys").map_or(key, |(_, tail)| {
             if tail.is_empty() { "folder" } else { tail }
         });
@@ -41,15 +51,23 @@ impl Bucket {
         let fault = *self.fault.lock().unwrap();
         match fault {
             None => Ok(()),
+            Some(Fault::NoRights) if !theirs => Ok(()),
+            Some(Fault::NoList) if what != "LIST" => Ok(()),
             Some(Fault::Hangs) => std::future::pending().await,
             Some(Fault::Slow) => {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 Ok(())
             }
-            Some(Fault::Denied) => Err(object_store::Error::PermissionDenied {
-                path: key,
-                source: "403".into(),
+            Some(Fault::FloorDown) if !theirs => Err(object_store::Error::Generic {
+                store: "test",
+                source: "down".into(),
             }),
+            Some(Fault::Denied | Fault::NoRights | Fault::NoList | Fault::FloorDown) => {
+                Err(object_store::Error::PermissionDenied {
+                    path: key,
+                    source: "403".into(),
+                })
+            }
             Some(Fault::Down) => Err(object_store::Error::Generic {
                 store: "test",
                 source: "down".into(),
@@ -209,6 +227,14 @@ impl App {
 
     fn at(&self, name: &str) -> StorePath {
         StorePath::from(format!("p/formats/acme/shop/state-keys/{name}"))
+    }
+
+    /// Writes the record of the app's floor as it was before the app was sealed.
+    async fn unmark(&self) {
+        let floor = wasmkeep_cluster::app_format::floor::ABSENT;
+        let body = wasmkeep_cluster::app_format::floor::encode(floor);
+        let at = StorePath::from(FLOOR);
+        self.inner.put(&at, body.into()).await.unwrap();
     }
 
     async fn object(&self, name: &str) -> Vec<u8> {
@@ -502,6 +528,187 @@ async fn a_denied_read_is_not_an_absent_line() {
         assert_eq!(node.blocked(), sealed, "sealed: {sealed}");
         refused(node.gate(2).await);
     }
+}
+
+/// Credentials that may not read `state-keys/`, as those of before there was one:
+/// an app that was never sealed is served as before, at the cost of one more GET,
+/// and the node says so and does not announce the word.
+#[tokio::test]
+async fn a_node_without_the_rights_serves_an_app_that_was_never_sealed() {
+    let floor = format!("GET {FLOOR}");
+    for record in [false, true] {
+        let app = App::new();
+        if record {
+            app.unmark().await;
+        }
+        app.fault(Some(Fault::NoRights));
+        let node = app.node();
+        assert!(!node.said().0, "not before it read");
+        for epoch in 1..3 {
+            node.gate(epoch).await.unwrap();
+            assert_eq!(app.asked(), ["GET /current", &floor]);
+            node.gate(epoch).await.unwrap();
+            assert_eq!(app.asked(), Vec::<String>::new());
+            let (announces, line) = node.said();
+            assert!(!announces);
+            assert_eq!(line.unwrap().unread.as_deref(), Some("denied"));
+            assert_eq!(word(&node), None);
+        }
+        // However long that lasts.
+        tokio::time::sleep(STALE).await;
+        again(&node, 2).await;
+        node.gate(2).await.unwrap();
+        // Its rights are given: it says the word.
+        app.fault(None);
+        again(&node, 2).await;
+        let (announces, line) = node.said();
+        assert!(announces && line.unwrap().unread.is_none());
+    }
+}
+
+/// The same node, and an app that was sealed: it is refused at a new epoch, and
+/// in one that began before, by the mark in the floor alone. So is one that the
+/// command was about to seal.
+#[tokio::test]
+async fn a_node_without_the_rights_refuses_an_app_that_the_floor_says_is_sealed() {
+    let app = App::new();
+    app.fault(Some(Fault::NoRights));
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    app.keys.first(app.secrets()).await.unwrap();
+    again(&node, 1).await;
+    assert!(!node.blocked(), "a key that is drawn seals nothing");
+    app.advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
+        .await;
+    again(&node, 1).await;
+    for node in [node, app.node()] {
+        let why = refused(node.gate(1).await);
+        for named in ["GET and LIST", "state-keys/", "upgrade floor"] {
+            assert!(why.contains(named), "{named}: {why}");
+        }
+        let said = node.said().1.unwrap();
+        assert_eq!(said.refused.as_deref(), Some("denied"));
+        assert_eq!(said.unread.as_deref(), Some("denied"));
+        // Found once, the mark is not asked for again: it stays.
+        app.asked();
+        again(&node, 1).await;
+        assert_eq!(app.asked(), ["GET /current"]);
+    }
+    let unused = App::sealed(Use::Unused).await;
+    let before = unused.object("current").await;
+    unused
+        .advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
+        .await;
+    unused.put("current", before).await;
+    unused.node().gate(1).await.unwrap();
+    unused.fault(Some(Fault::NoRights));
+    refused(unused.node().gate(1).await);
+}
+
+/// The floor says nothing, and this node saw the app sealed: what it saw counts.
+/// While it runs, it is refused only if the denial lasts.
+#[tokio::test]
+async fn a_floor_that_says_nothing_does_not_undo_what_the_node_saw() {
+    let app = App::sealed(Use::Sealed).await;
+    app.unmark().await;
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    app.fault(Some(Fault::NoRights));
+    again(&node, 1).await;
+    assert!(!node.blocked());
+    tokio::time::sleep(STALE).await;
+    again(&node, 1).await;
+    assert_eq!(word(&node).as_deref(), Some("denied"));
+    refused(app.node().gate(1).await);
+    // Nor does a floor that cannot be read say "never".
+    std::fs::remove_file(app.seen_file()).unwrap();
+    let at = StorePath::from(FLOOR);
+    let later = PutPayload::from_static(b"wasmkeep-floor 2\n0.99\n");
+    app.inner.put(&at, later).await.unwrap();
+    refused(app.node().gate(1).await);
+}
+
+/// An app that is served though its read is denied: a sealed object says that
+/// the floor is wrong. It is not explained, and nothing is concluded from it.
+#[tokio::test]
+async fn a_sealed_object_is_not_explained_by_the_floor() {
+    let app = App::sealed(Use::Sealed).await;
+    let object = app.seal(0, "wal").await;
+    app.unmark().await;
+    app.fault(Some(Fault::NoRights));
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    let opened = app.open(&node, 1, &object).await;
+    assert!(matches!(&opened, Err(NotOpened::Bucket(why)) if why.contains("denied")));
+}
+
+/// The floor as the node read it at its start says that the app is sealed, and
+/// nothing is under `state-keys/`: an expiry rule, or a copy that is not whole.
+/// The app is refused until they are back, by a build that seals nothing too.
+/// `none`, which a command that died leaves, is not that.
+#[tokio::test]
+async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
+    let app = App::sealed(Use::Sealed).await;
+    let names = ["current", "0000000000000000.id", &app.copy(0)];
+    let mut kept = Vec::new();
+    for name in names {
+        kept.push((name, app.object(name).await));
+        app.delete(name).await;
+    }
+    let as_built = || {
+        app.node_as(SealingConfig {
+            secrets: vec![app.secret.clone()],
+            ..SealingConfig::default()
+        })
+    };
+    let nodes = [app.node(), as_built()];
+    for node in &nodes {
+        node.marked_in_floor();
+        let why = refused(node.gate(1).await);
+        assert!(why.contains("p/formats/acme/shop/state-keys/"), "{why}");
+        again(node, 1).await;
+        assert_eq!(word(node).as_deref(), Some("keys-gone"));
+    }
+    assert!(!nodes[1].said().0);
+    for (name, body) in kept {
+        app.put(name, body).await;
+    }
+    again(&nodes[0], 1).await;
+    assert!(!nodes[0].blocked());
+
+    let none = App::new();
+    none.put("current", b"none\n".to_vec()).await;
+    let node = none.node();
+    node.marked_in_floor();
+    node.gate(1).await.unwrap();
+}
+
+/// Without LIST alone, on a bucket that says all the same that `current` is
+/// absent: whether the app is sealed is as unknown, at every read.
+#[tokio::test]
+async fn a_node_that_may_not_list_does_not_learn_from_an_absent_line() {
+    let app = App::new();
+    app.fault(Some(Fault::NoList));
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    for _ in 0..3 {
+        let (announces, line) = node.said();
+        assert!(!announces);
+        assert_eq!(line.unwrap().unread.as_deref(), Some("denied"));
+        again(&node, 1).await;
+    }
+}
+
+/// A floor that does not answer, asked because `state-keys/` is denied, says
+/// nothing: what is acquired waits.
+#[tokio::test]
+async fn a_floor_without_an_answer_is_asked_again() {
+    let app = App::new();
+    app.fault(Some(Fault::FloorDown));
+    let node = app.node();
+    unavailable(node.gate(1).await);
+    app.fault(Some(Fault::NoRights));
+    node.gate(1).await.unwrap();
 }
 
 /// `current` names a key that is not there: the node goes on for the stale

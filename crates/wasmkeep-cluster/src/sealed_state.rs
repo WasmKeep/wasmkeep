@@ -3,7 +3,7 @@
 //! encrypted app writes.
 //!
 //! ```text
-//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> lacks=<id>,<id> refused=<word>
+//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> lacks=<id>,<id> refused=<word> unread=<word>
 //! ```
 //!
 //! Ids and numbers only, never a key. Like the rest of a heartbeat's own
@@ -48,6 +48,10 @@ pub struct SealedState {
     pub lacks: Vec<String>,
     /// Why it refuses the app, in one word; `None`: it does not.
     pub refused: Option<String>,
+    /// Why it cannot tell how the app is encrypted, in one word (`denied`: its
+    /// credentials may not read `state-keys/`); `None`: it can. It does not
+    /// announce [`WORD`] then, whether it serves the app or not.
+    pub unread: Option<String>,
 }
 
 impl SealedState {
@@ -70,6 +74,7 @@ impl SealedState {
             ),
             ("lacks", ids(&self.lacks)),
             ("refused", self.refused.clone().unwrap_or_default()),
+            ("unread", self.unread.clone().unwrap_or_default()),
         ] {
             if !value.is_empty() {
                 let _ = write!(line, " {name}={value}");
@@ -95,6 +100,7 @@ impl SealedState {
                 "seen" => out.seen = Some(seen(value)?),
                 "lacks" => out.lacks = ids(value)?,
                 "refused" => out.refused = Some(word(value)?),
+                "unread" => out.unread = Some(word(value)?),
                 _ => continue,
             }
             if known.contains(&name) {
@@ -152,13 +158,14 @@ mod tests {
             }),
             lacks: vec!["0123456789abcdef".into()],
             refused: Some("no-key".into()),
+            unread: Some("denied".into()),
         }
     }
 
     #[test]
     fn a_line_reads_back_and_later_fields_are_passed_over() {
         let line = "sealed-state secrets=00112233445566aa,ffeeddccbbaa9988 keys=0,3 \
-                    seen=3:1:sealed-only lacks=0123456789abcdef refused=no-key";
+                    seen=3:1:sealed-only lacks=0123456789abcdef refused=no-key unread=denied";
         assert_eq!(whole().line(), line);
         assert_eq!(SealedState::parse(line), Some(whole()));
         assert_eq!(

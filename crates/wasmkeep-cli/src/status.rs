@@ -835,10 +835,21 @@ impl Report {
             let Some(sealed) = &n.info.sealed_state else {
                 continue;
             };
+            let folder = format!("formats/{}/state-keys/", n.info.app);
             let Some(why) = &sealed.refused else {
+                if sealed.unread.is_some() {
+                    out.push(format!(
+                        "{} may not read whether {} is encrypted in the bucket: give its \
+                         credentials GET and LIST on {folder}. It serves the app, which was never \
+                         encrypted, and `wasmkeep state seal` refuses while it runs",
+                        n.info.id, n.info.app
+                    ));
+                }
                 continue;
             };
-            let what = if sealed.lacks.is_empty() {
+            let what = if sealed.unread.is_some() {
+                format!("its credentials need GET and LIST on {folder}")
+            } else if sealed.lacks.is_empty() {
                 format!("its log says what is wrong ({why})")
             } else {
                 format!("it lacks secrets key {}", sealed.lacks.join(" or "))
@@ -1041,6 +1052,7 @@ impl Report {
                             "use": seen.used,
                         })),
                         "refused": s.refused,
+                        "unread": s.unread,
                         "lacks_secrets_key": s.lacks,
                     })),
                 })
@@ -1228,7 +1240,13 @@ impl Report {
                         },
                     ),
                     s.refused.as_deref().map_or_else(
-                        || "yes".to_owned(),
+                        || {
+                            let unread = s.unread.as_ref();
+                            unread.map_or_else(
+                                || "yes".to_owned(),
+                                |why| format!("yes, but may not read its keys ({why})"),
+                            )
+                        },
                         |why| {
                             let lacks = if s.lacks.is_empty() {
                                 String::new()
@@ -2239,6 +2257,7 @@ mod tests {
             put(&store, "demo/nodes/b", &good).await;
             let bad = line("c", "lacks=00112233445566aa refused=no-key");
             put(&store, "demo/nodes/c", &bad).await;
+            put(&store, "demo/nodes/d", &line("d", "unread=denied")).await;
         });
         let r = report(store);
         let nodes = &r.to_json()["nodes"];
@@ -2252,6 +2271,10 @@ mod tests {
             text.contains("no (no-key, lacks secrets key 00112233445566aa)"),
             "{text}"
         );
+        assert!(text.contains("yes, but may not read its keys"), "{text}");
+        assert_eq!(nodes[3]["sealed_state"]["unread"], "denied");
+        let denied = r.warnings().into_iter().find(|w| w.starts_with("d may"));
+        assert!(denied.unwrap().contains("formats/acme/shop/state-keys/"));
         let warned = r
             .warnings()
             .into_iter()

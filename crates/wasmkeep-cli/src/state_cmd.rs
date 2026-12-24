@@ -84,6 +84,13 @@ pub(crate) struct SealArgs {
     )]
     #[allow(clippy::option_option)] // absent, alone, with a file
     key_is_backed_up: Option<Option<PathBuf>>,
+    /// Say that every machine that runs `wasmkeep backup` for this bucket has a
+    /// version that can encrypt state. Required: an older one refuses an app that
+    /// is encrypted, and then completes no backup of any app it covers. This
+    /// command cannot check it: neither the cluster nor a backup says which
+    /// version makes the backups.
+    #[arg(long, conflicts_with = "rewrite_current")]
+    backups_are_upgraded: bool,
     /// Write `state-keys/current` again, once lost or damaged. Refused while it
     /// is there and authentic, and when a higher data key than those that open
     /// was in use. Without `--oldest` it only shows what there is.
@@ -197,6 +204,7 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
         "{}",
         key_is_backed_up(&secrets, &args.secrets_keys, backed_up)?
     );
+    backups_are_upgraded(&args.of.bucket, args.backups_are_upgraded)?;
     let done = runtime()?.block_on(operator.seal(&secrets))?;
     if done.already {
         println!("{tenant}/{app}: already sealed; nothing changed.");
@@ -306,6 +314,22 @@ fn key_is_backed_up(
     Ok(said)
 }
 
+/// What `--backups-are-upgraded` says: refused without it, before anything is
+/// written. A backup that stops is noticed late, so a page is not enough.
+fn backups_are_upgraded(bucket: &str, said: bool) -> anyhow::Result<()> {
+    let release = wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
+    anyhow::ensure!(
+        said,
+        "a `wasmkeep backup` older than {release} refuses an encrypted app, and then completes no \
+         backup of ANY app it covers, from the next run on. This command cannot see which version \
+         makes the backups of {bucket}: look on every machine that does (`wasmkeep --version`), \
+         upgrade those below {release}, then pass --backups-are-upgraded, which says that every \
+         machine that runs `wasmkeep backup` for this bucket is at {release} or later. Nothing \
+         written"
+    );
+    Ok(())
+}
+
 /// Whether two paths lead to one file, through links of either kind.
 fn same_file(one: &Path, other: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
@@ -368,6 +392,8 @@ mod tests {
             (&["--rewrite-current"], true),
             (&["--rewrite-current", "--oldest", "2"], true),
             (&["--rewrite-current", "--key-is-backed-up"], false),
+            (&["--key-is-backed-up", "--backups-are-upgraded"], true),
+            (&["--rewrite-current", "--backups-are-upgraded"], false),
             (&["--oldest", "2"], false),
             (&["--rewrite-current", "--give-up-older-objects"], false),
             (&["--rewrite-current", "--sealed-only"], false),
@@ -380,6 +406,25 @@ mod tests {
         }
         assert!(parse(&["seal"]).is_err(), "no secrets key");
         assert!(parse(&["status"]).is_ok(), "status needs none");
+    }
+
+    /// The operator says that no older version makes the backups, having read
+    /// what one would do.
+    #[test]
+    fn the_version_that_makes_the_backups_is_asked_for() {
+        let refused = backups_are_upgraded("s3://b/p", false).unwrap_err();
+        let refused = refused.to_string();
+        let release = wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
+        for part in [
+            "--backups-are-upgraded",
+            "ANY app",
+            "s3://b/p",
+            &format!("at {release} or later"),
+            "Nothing written",
+        ] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        backups_are_upgraded("s3://b/p", true).unwrap();
     }
 
     /// The operator says that the key is backed up, having read what losing it

@@ -74,7 +74,8 @@ struct Plan {
 
 /// A bucket that fails as told, and notes what no command may do to a data
 /// key: a delete, a copy, a write without a condition, or a replacement of
-/// anything but `current`. The probe and the change marker are aside.
+/// anything but `current` and the app's floor. The probe and the change marker
+/// are aside.
 #[derive(Debug, Default)]
 struct Bucket {
     inner: Arc<InMemory>,
@@ -86,6 +87,9 @@ struct Bucket {
     /// Once an object of this name is written, another command writes these.
     follows: Mutex<Option<(String, Vec<Raw>)>>,
 }
+
+/// The record of the app's upgrade floor.
+const FLOOR: &str = "prod/formats/acme/shop/floor";
 
 /// An object's name and body.
 type Raw = (String, Vec<u8>);
@@ -145,7 +149,9 @@ impl ObjectStore for Bucket {
         let allowed = match options.mode {
             PutMode::Create => true,
             PutMode::Update(_) => {
-                at.as_ref().starts_with("prod/probe/") || at.as_ref() == format!("{FOLDER}/current")
+                at.as_ref().starts_with("prod/probe/")
+                    || at.as_ref() == format!("{FOLDER}/current")
+                    || at.as_ref() == FLOOR
             }
             PutMode::Overwrite => at.as_ref() == "prod/apps/acme/shop/changed",
         };
@@ -184,7 +190,7 @@ impl ObjectStore for Bucket {
             };
             for (name, body) in follows.into_iter().flat_map(|(_, raw)| raw) {
                 // A whole key, for one beside the folder.
-                let name = match name.starts_with(FOLDER) {
+                let name = match name.starts_with("prod/") {
                     true => StorePath::from(name),
                     false => StorePath::from(format!("{FOLDER}/{name}")),
                 };
@@ -293,6 +299,11 @@ async fn body_of(app: &StateKeys, name: &str) -> Option<Vec<u8>> {
 /// and nothing was deleted or written over.
 async fn check(bucket: &Bucket, keys: &[SecretsKey], given: &[(u64, Plain)], when: &str) {
     let app = app_in(bucket.inner.clone());
+    if let Ok(Glance::Stands(line)) = app.glance().await
+        && line.used > Use::Unused
+    {
+        assert_eq!(app.marked().await, Ok(Marked::Sealed), "{when}");
+    }
     for (number, listed) in app.list().await.unwrap() {
         let mut copies = Vec::new();
         for id in &listed.under {

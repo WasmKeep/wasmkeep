@@ -873,6 +873,9 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["recorded-head"]),
         "the_setting_is_absent_exact_or_refused",
     ),
+    // With one exception to the frozen body: the line of an encrypted app (ADR
+    // 0051, section 9), written only above the floor of every version that does
+    // not read it.
     row(
         "wasmkeep-floor 1",
         m(0, 8),

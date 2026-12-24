@@ -46,7 +46,7 @@ async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
 /// a `wasmkeep` of that release.
 async fn next_release() -> (Arc<Bucket>, StateKeys, Operator) {
     let (bucket, app) = new_app();
-    put_at(&app, "prod/formats/acme/shop/floor", &floor::encode(NEXT)).await;
+    put_at(&app, FLOOR, &floor::encode(NEXT)).await;
     let operator = Operator::new(bucket.clone(), "/prod/", "acme", "shop").with_built(NEXT);
     (bucket, app, operator)
 }
@@ -1597,12 +1597,17 @@ async fn live_node(app: &StateKeys, id: &str, version: &str) {
 }
 
 async fn live_node_saying(app: &StateKeys, id: &str, version: &str, words: &str) {
+    let body = node_saying(id, version, words);
+    put_at(app, &format!("prod/nodes/{id}"), &body).await;
+}
+
+fn node_saying(id: &str, version: &str, words: &str) -> Vec<u8> {
     let now = crate::alarm::now_ms();
-    let body = format!(
+    format!(
         "wasmkeep-node 3\nlive test\n{now}\n{id}\nhttp://10.0.0.9:8080\n{version}\nacme/shop\n\n\n\
          serving\nsecrets\n{words}\n"
-    );
-    put_at(app, &format!("prod/nodes/{id}"), body.as_bytes()).await;
+    )
+    .into_bytes()
 }
 
 /// `state seal` as the release that has it will run it: one line, forward, and
@@ -1666,6 +1671,70 @@ async fn an_app_is_sealed_once_and_for_good() {
     assert_eq!((done.current, done.already), (sealed, true));
     bucket.broken.lock().unwrap().clear(); // the objects this test placed
     check(&bucket, &keys, &[], "sealed").await;
+}
+
+/// The mark is in the app's floor before the line says `sealed`, and the nodes
+/// are listed after it: one that came meanwhile, and may not read the line,
+/// stops the command. It says which node, what it lacks and what the mark does,
+/// and it goes on from there when it is run again.
+#[tokio::test]
+async fn the_floor_is_marked_before_the_nodes_are_asked_again() {
+    let (bucket, app, operator) = next_release().await;
+    let keys = two_keys();
+    // The node's lease, right after the mark is written.
+    let words = "take\nload actors=0 sockets=0\nsealed-state unread=denied";
+    let body = node_saying("n1", &format!("{NEXT}.0"), words);
+    let node = "prod/nodes/n1".to_owned();
+    *bucket.follows.lock().unwrap() = Some(("floor".into(), vec![(node.clone(), body)]));
+    let stopped = operator.seal(&keys).await.unwrap_err();
+    assert!(matches!(&stopped, OperateError::Marked { .. }), "{stopped}");
+    let said = stopped.to_string();
+    for named in [
+        "n1",
+        "GET and LIST on prod/formats/acme/shop/state-keys/",
+        FLOOR,
+        "`wasmkeep state seal` again",
+    ] {
+        assert!(said.contains(named), "{named}: {said}");
+    }
+    assert!(!said.contains("othing written"), "{said}");
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+    let line = app.read_current(&keys).await.unwrap().unwrap().0;
+    assert_eq!(line, current(0, 0, Use::Unused));
+
+    // Before it marks anything, it says the same without the rest.
+    let again = operator.seal(&keys).await.unwrap_err();
+    assert!(matches!(&again, OperateError::NodesDenied { nodes, .. } if nodes == &["n1"]));
+    app.store.delete(&StorePath::from(node)).await.unwrap();
+    let done = operator.seal(&keys).await.unwrap();
+    assert_eq!(done.current, current(0, 0, Use::Sealed));
+    // The floor itself is as it was, and a mark that is lost is put back.
+    let marked = app.store.get(&StorePath::from(FLOOR)).await.unwrap();
+    let marked = marked.bytes().await.unwrap();
+    assert_eq!(floor::decode(Some(&marked)), Ok(Some(NEXT)));
+    put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    assert_eq!(app.marked().await, Ok(Marked::Never));
+    assert!(operator.seal(&keys).await.unwrap().already);
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+}
+
+/// Nothing says `sealed` while the floor cannot be marked: a record that this
+/// version does not read is left alone.
+#[tokio::test]
+async fn no_line_says_sealed_without_the_mark() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let later = b"wasmkeep-floor 2\n0.99\n";
+    put_at(&app, FLOOR, later).await;
+    let (unused, sealed) = (current(0, 0, Use::Unused), current(0, 0, Use::Sealed));
+    let refused = app.advance(&keys, unused, sealed).await.unwrap_err();
+    assert!(refused.to_string().contains("unreadable"), "{refused}");
+    let line = app.read_current(&keys).await.unwrap().unwrap().0;
+    assert_eq!(line, unused);
+    assert_eq!(app.marked().await, Ok(Marked::Unclear));
+    let floor = app.store.get(&StorePath::from(FLOOR)).await.unwrap();
+    assert_eq!(floor.bytes().await.unwrap().as_ref(), later);
 }
 
 /// A command that died after it drew the first key: the next goes on with it.
@@ -1772,6 +1841,7 @@ async fn a_lost_line_is_written_again_as_the_operator_says() {
     for body in DAMAGES.into_iter().chain([Some(&too_long[..])]) {
         let (bucket, app, operator, keys) = worn().await;
         damage(&app, body).await;
+        put_at(&app, FLOOR, &floor::encode(NEXT)).await;
         let before = all(&app).await;
         let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
         assert_eq!((plan.number, plan.never_used.len()), (2, 0));
@@ -1804,6 +1874,7 @@ async fn a_lost_line_is_written_again_as_the_operator_says() {
             .unwrap();
         // `sealed`, though it was sealed-only: the command cannot know.
         assert_eq!(line, current(2, 1, Use::Sealed));
+        assert_eq!(app.marked().await, Ok(Marked::Sealed));
         for key in &keys {
             let key = std::slice::from_ref(key);
             assert_eq!(app.read_current(key).await.unwrap().unwrap().0, line);

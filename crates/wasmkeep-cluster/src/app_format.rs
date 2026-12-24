@@ -65,17 +65,39 @@ pub fn decode(body: Option<&[u8]>) -> Result<AppFormat, Unknown> {
 /// stops the start, a missing record starts as before, and
 /// a body this version cannot read refuses to start (as an unreadable
 /// format setting refuses service). Nothing writes it before 0.9.0. From
-/// then on [`floor::raise`] is its only writer ([ADR 0043], section 3):
+/// then on [`floor::raise`] is what raises it ([ADR 0043], section 3):
 /// `wasmkeep cluster upgrade finalize` calls it once every live node runs
 /// the new minor version, so a node of an older version that was offline
 /// meanwhile cannot come back, and so does the first writer into an app
 /// that holds nothing ([`crate::upgrade::born_finalized`]).
 ///
+/// **One more line, `state-sealed\n`,** says that the app's state is, or is
+/// about to be, encrypted in the bucket ([ADR 0051], section 9). [`floor::mark`]
+/// writes it, before `state-keys/current` says so, and nothing takes it away. A
+/// node whose credentials may not read `state-keys/` tells by it an app that was
+/// never encrypted from one that it must not serve. A version that does not know
+/// the line reads the record as unreadable and refuses the app. Its nodes and
+/// writers never meet one, since no app is encrypted before its floor is above
+/// every such version; its backups do, and end there.
+///
 /// [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
 /// [ADR 0043]: ../../../docs/adr/0043-rolling-upgrades.md
+/// [ADR 0051]: ../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 pub mod floor {
     /// The record's first line.
     pub const HEADER: &str = "wasmkeep-floor 1";
+    /// Its last line, of an app that was ever encrypted.
+    const SEALED: &str = "state-sealed\n";
+
+    /// What the record says.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Record {
+        /// The lowest minor version allowed to serve the app.
+        pub floor: Minor,
+        /// The app's state is encrypted in the bucket, or a command was about
+        /// to encrypt it: see [`mark`].
+        pub sealed: bool,
+    }
 
     /// A minor version, `major.minor`, ordered.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -180,11 +202,11 @@ pub mod floor {
         Bucket(String),
     }
 
-    /// Raises the floor at `key` to `to`: the record's only writer (ADR
-    /// 0043, section 3). By conditional writes only (create when absent,
-    /// replace only the version read) and only upward: a record at or
-    /// above `to` is kept, and nothing lowers or deletes one. A lost race
-    /// is read again.
+    /// Raises the floor at `key` to `to` (ADR 0043, section 3), and keeps
+    /// whatever else the record says. By conditional writes only (create when
+    /// absent, replace only the version read) and only upward: a record at or
+    /// above `to` is kept, and nothing lowers or deletes one. A lost race is
+    /// read again, and so is a write without an answer.
     ///
     /// # Errors
     /// The record is unreadable (fail closed), or the bucket did not
@@ -194,32 +216,102 @@ pub mod floor {
         key: &str,
         to: Minor,
     ) -> Result<Raised, RaiseError> {
+        let raised = change(bucket, key, |found| match found {
+            Some(record) if record.floor >= to => None,
+            Some(record) => Some(Record {
+                floor: to,
+                ..record
+            }),
+            None => Some(Record {
+                floor: to,
+                sealed: false,
+            }),
+        });
+        Ok(match raised.await? {
+            Changed::Kept(record) => Raised::Kept(record.map_or(ABSENT, |record| record.floor)),
+            Changed::From(None) => Raised::Created,
+            Changed::From(Some(record)) => Raised::Replaced(record.floor),
+        })
+    }
+
+    /// Says in the record at `key` that the app's state is encrypted, for good,
+    /// and leaves the floor as it is: called before anything else says so, so
+    /// that no node takes the app for one that never was. The caller has checked
+    /// the app's floor; `absent` is the one to write if there is no record. It
+    /// writes as [`raise`] does.
+    ///
+    /// # Errors
+    /// Those of [`raise`]: whether it is written is then not known.
+    pub async fn mark<B: crate::lease::Bucket>(
+        bucket: &B,
+        key: &str,
+        absent: Minor,
+    ) -> Result<(), RaiseError> {
+        let marked = change(bucket, key, |found| match found {
+            Some(record) if record.sealed => None,
+            found => Some(Record {
+                floor: found.map_or(absent, |record| record.floor),
+                sealed: true,
+            }),
+        });
+        marked.await.map(drop)
+    }
+
+    /// What [`change`] did.
+    enum Changed {
+        /// Nothing: the record as found.
+        Kept(Option<Record>),
+        /// Replaced this one.
+        From(Option<Record>),
+    }
+
+    /// Replaces the record at `key` by what `next` makes of it (`None`: nothing
+    /// to do), for every writer of a record that may be there. By conditional
+    /// writes only: create when absent, replace only the version that `next` was
+    /// given. So of two writers at once neither drops what the other wrote: the
+    /// one that loses reads again. So does one whose write got no answer, since
+    /// it may have landed: it is sent again only over what is there then.
+    async fn change<B: crate::lease::Bucket>(
+        bucket: &B,
+        key: &str,
+        next: impl Fn(Option<Record>) -> Option<Record>,
+    ) -> Result<Changed, RaiseError> {
         use crate::lease::BucketError;
         let failed = |e: BucketError| RaiseError::Bucket(e.to_string());
+        // The write that got no answer: what it replaced, and what it wrote.
+        let mut unanswered = None;
+        let mut patience = 3;
         // Every lost race means another writer landed: a few are plenty.
         for _ in 0..8 {
             let read = bucket.get(key).await.map_err(failed)?;
-            let found = decode(read.as_ref().map(|(body, _)| body.as_slice())).map_err(|e| {
-                RaiseError::Unreadable {
-                    key: key.to_owned(),
-                    len: e.len,
-                }
+            let body = read.as_ref().map(|(body, _)| body.as_slice());
+            let found = decode_record(body).map_err(|e| RaiseError::Unreadable {
+                key: key.to_owned(),
+                len: e.len,
             })?;
-            let written = match (found, &read) {
-                (Some(floor), _) if floor >= to => return Ok(Raised::Kept(floor)),
-                (Some(floor), Some((_, version))) => bucket
-                    .replace(key, encode(to), version)
-                    .await
-                    .map(|_| Raised::Replaced(floor)),
-                _ => bucket
-                    .create(key, encode(to))
-                    .await
-                    .map(|_| Raised::Created),
+            if let Some((before, sent)) = unanswered.take()
+                && found == Some(sent)
+            {
+                return Ok(Changed::From(before));
+            }
+            let Some(record) = next(found) else {
+                return Ok(Changed::Kept(found));
+            };
+            let body = encode_record(record);
+            let written = match &read {
+                Some((_, version)) => bucket.replace(key, body, version).await,
+                None => bucket.create(key, body).await,
             };
             match written {
-                Ok(raised) => return Ok(raised),
+                Ok(_) => return Ok(Changed::From(found)),
                 Err(BucketError::Conflict) => {}
-                Err(e) => return Err(failed(e)),
+                Err(e) => {
+                    patience -= 1;
+                    if patience == 0 {
+                        return Err(failed(e));
+                    }
+                    unanswered = Some((found, record));
+                }
             }
         }
         Err(RaiseError::Bucket(
@@ -246,9 +338,18 @@ pub mod floor {
         key(root.prefix(), root.tenant(), root.app())
     }
 
-    /// The record's body for `floor`.
+    /// The record's body for `floor`, of an app that was never encrypted.
     pub fn encode(floor: Minor) -> Vec<u8> {
-        format!("{HEADER}\n{floor}\n").into_bytes()
+        encode_record(Record {
+            floor,
+            sealed: false,
+        })
+    }
+
+    /// The record's body.
+    pub fn encode_record(record: Record) -> Vec<u8> {
+        let sealed = if record.sealed { SEALED } else { "" };
+        format!("{HEADER}\n{}\n{sealed}", record.floor).into_bytes()
     }
 
     /// The record holds something this version cannot read.
@@ -260,31 +361,34 @@ pub mod floor {
     }
 
     /// The floor a read of the record gives (`None`: absent, no floor).
-    /// Only the exact form [`encode`] writes is read.
+    /// Only the exact forms [`encode_record`] writes are read.
     pub fn decode(body: Option<&[u8]>) -> Result<Option<Minor>, Unknown> {
+        Ok(decode_record(body)?.map(|record| record.floor))
+    }
+
+    /// [`decode`], with all that the record says.
+    pub fn decode_record(body: Option<&[u8]>) -> Result<Option<Record>, Unknown> {
         let Some(body) = body else {
             return Ok(None);
         };
-        let unknown = Unknown { len: body.len() };
-        let floor = std::str::from_utf8(body)
-            .ok()
-            .and_then(|t| {
-                t.strip_prefix(HEADER)?
-                    .strip_prefix('\n')?
-                    .strip_suffix('\n')
+        let record = std::str::from_utf8(body).ok().and_then(|text| {
+            let rest = text.strip_prefix(HEADER)?.strip_prefix('\n')?;
+            let (floor, sealed) = rest.split_once('\n')?;
+            let (major, minor) = floor.split_once('.')?;
+            let floor = Minor {
+                major: number(major)?,
+                minor: number(minor)?,
+            };
+            Some(Record {
+                floor,
+                sealed: !sealed.is_empty(),
             })
-            .and_then(|v| {
-                let (major, minor) = v.split_once('.')?;
-                Some(Minor {
-                    major: number(major)?,
-                    minor: number(minor)?,
-                })
-            })
-            .ok_or_else(|| unknown.clone())?;
-        if encode(floor) != body {
-            return Err(unknown);
+        });
+        // Nothing but what is written: another last line is a later form.
+        match record.filter(|record| encode_record(*record) == body) {
+            None => Err(Unknown { len: body.len() }),
+            found => Ok(found),
         }
-        Ok(Some(floor))
     }
 
     /// Whether a binary of minor version `this` may start under `floor`:
@@ -328,6 +432,11 @@ mod tests {
             b"wasmkeep-floor 1\n0.9 \n",
             b"wasmkeep-floor 1\n0.99999999999\n",
             b" wasmkeep-floor 1\n0.9\n",
+            b"wasmkeep-floor 1\n0.9\nstate-sealed",
+            b"wasmkeep-floor 1\n0.9\nstate-sealed\n\n",
+            b"wasmkeep-floor 1\n0.9\nstate-sealed\nstate-sealed\n",
+            b"wasmkeep-floor 1\n0.9\nstate-sealed-only\n",
+            b"wasmkeep-floor 1\nstate-sealed\n0.9\n",
         ] {
             assert_eq!(
                 decode(Some(bad)),
@@ -336,6 +445,19 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    fn the_floor_of_an_encrypted_app_has_one_more_line() {
+        use floor::{decode, decode_record, encode, encode_record};
+        let marked = record(19, true);
+        let body = b"wasmkeep-floor 1\n0.19\nstate-sealed\n";
+        assert_eq!(encode_record(marked), body);
+        assert_eq!(decode_record(Some(body)), Ok(Some(marked)));
+        assert_eq!(decode(Some(body)), Ok(Some(marked.floor)));
+        let body = encode(marked.floor);
+        assert_eq!(decode_record(Some(&body)), Ok(Some(record(19, false))));
+        assert_eq!(decode_record(None), Ok(None));
     }
 
     #[test]
@@ -467,6 +589,163 @@ mod tests {
             assert_eq!(raise(&bucket, "k", m(0, 9)).await, Ok(want));
             assert_eq!(bucket.body.lock().unwrap().0, floor::encode(m(0, 9)));
         }
+    }
+
+    /// One object. Right before its first conditional write, `rival` writes;
+    /// and as many writes as `lost` has entries get no answer, after they landed
+    /// (`true`) or without.
+    #[derive(Debug, Default)]
+    struct Contended {
+        body: std::sync::Mutex<Option<(Vec<u8>, u64)>>,
+        rival: std::sync::Mutex<Option<Vec<u8>>>,
+        lost: std::sync::Mutex<Vec<bool>>,
+        writes: std::sync::atomic::AtomicU32,
+    }
+
+    impl Contended {
+        fn new(body: Option<Vec<u8>>, rival: Option<Vec<u8>>, lost: Vec<bool>) -> Self {
+            Self {
+                body: std::sync::Mutex::new(body.map(|body| (body, 1))),
+                rival: std::sync::Mutex::new(rival),
+                lost: std::sync::Mutex::new(lost),
+                ..Self::default()
+            }
+        }
+
+        fn write(
+            &self,
+            body: Vec<u8>,
+            expected: Option<&crate::lease::Version>,
+        ) -> Result<crate::lease::Version, crate::lease::BucketError> {
+            use crate::lease::{BucketError, Version};
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut held = self.body.lock().unwrap();
+            let after = |held: &Option<(Vec<u8>, u64)>| held.as_ref().map_or(1, |(_, n)| n + 1);
+            if let Some(rival) = self.rival.lock().unwrap().take() {
+                *held = Some((rival, after(&held)));
+            }
+            let no_answer = || Err(BucketError::Unavailable("no answer".into()));
+            let lost = self.lost.lock().unwrap().pop();
+            if lost == Some(false) {
+                return no_answer();
+            }
+            let now = held.as_ref().map(|(_, n)| Version(n.to_string()));
+            if now.as_ref() != expected {
+                return Err(BucketError::Conflict);
+            }
+            let next = after(&held);
+            *held = Some((body, next));
+            if lost.is_some() {
+                return no_answer();
+            }
+            Ok(Version(next.to_string()))
+        }
+
+        fn record(&self) -> Option<floor::Record> {
+            let held = self.body.lock().unwrap();
+            floor::decode_record(held.as_ref().map(|(body, _)| body.as_slice())).unwrap()
+        }
+
+        fn writes(&self) -> u32 {
+            self.writes.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl crate::lease::Bucket for Contended {
+        async fn get(
+            &self,
+            _: &str,
+        ) -> Result<Option<(Vec<u8>, crate::lease::Version)>, crate::lease::BucketError> {
+            let held = self.body.lock().unwrap().clone();
+            Ok(held.map(|(body, n)| (body, crate::lease::Version(n.to_string()))))
+        }
+        async fn create(
+            &self,
+            _: &str,
+            body: Vec<u8>,
+        ) -> Result<crate::lease::Version, crate::lease::BucketError> {
+            self.write(body, None)
+        }
+        async fn replace(
+            &self,
+            _: &str,
+            body: Vec<u8>,
+            expected: &crate::lease::Version,
+        ) -> Result<crate::lease::Version, crate::lease::BucketError> {
+            self.write(body, Some(expected))
+        }
+    }
+
+    const fn record(minor: u32, sealed: bool) -> floor::Record {
+        floor::Record {
+            floor: floor::Minor { major: 0, minor },
+            sealed,
+        }
+    }
+
+    /// A `finalize` and a `state seal` at once: whichever writes between the
+    /// read and the write of the other, both stay.
+    #[tokio::test]
+    async fn a_raise_and_a_mark_at_once_both_stay() {
+        use floor::{Raised, encode_record, mark, raise};
+        let m = |minor| floor::Minor { major: 0, minor };
+        // The mark lands between the read and the write of a raise.
+        let marked = encode_record(record(19, true));
+        let bucket = Contended::new(Some(floor::encode(m(19))), Some(marked), vec![]);
+        let raised = raise(&bucket, "k", m(20)).await;
+        assert_eq!(raised, Ok(Raised::Replaced(m(19))));
+        assert_eq!(bucket.record(), Some(record(20, true)));
+        assert_eq!(bucket.writes(), 2);
+        // The raise, between those of a mark.
+        let raised = floor::encode(m(20));
+        let bucket = Contended::new(Some(floor::encode(m(19))), Some(raised), vec![]);
+        mark(&bucket, "k", m(19)).await.unwrap();
+        assert_eq!(bucket.record(), Some(record(20, true)));
+        // Two marks, over a record or none.
+        for before in [None, Some(floor::encode(m(19)))] {
+            let marked = encode_record(record(19, true));
+            let bucket = Contended::new(before, Some(marked), vec![]);
+            mark(&bucket, "k", m(18)).await.unwrap();
+            assert_eq!(bucket.record(), Some(record(19, true)));
+            assert_eq!(bucket.writes(), 1);
+        }
+        // A later raise keeps it, and so does one that has nothing to do.
+        let bucket = Contended::new(Some(encode_record(record(19, true))), None, vec![]);
+        assert_eq!(raise(&bucket, "k", m(19)).await, Ok(Raised::Kept(m(19))));
+        let raised = raise(&bucket, "k", m(21)).await;
+        assert_eq!(raised, Ok(Raised::Replaced(m(19))));
+        assert_eq!(bucket.record(), Some(record(21, true)));
+    }
+
+    /// A write without an answer is looked for, not sent again blind.
+    #[tokio::test]
+    async fn a_floor_written_without_an_answer_is_read_back() {
+        use floor::{RaiseError, Raised, mark, raise};
+        let m = |minor| floor::Minor { major: 0, minor };
+        let old = || Some(floor::encode(m(19)));
+        for (landed, writes) in [(true, 1), (false, 2)] {
+            let bucket = Contended::new(old(), None, vec![landed]);
+            let raised = raise(&bucket, "k", m(20)).await;
+            assert_eq!(raised, Ok(Raised::Replaced(m(19))), "landed: {landed}");
+            assert_eq!(bucket.record(), Some(record(20, false)));
+            assert_eq!(bucket.writes(), writes);
+            let bucket = Contended::new(old(), None, vec![landed]);
+            mark(&bucket, "k", m(19)).await.unwrap();
+            assert_eq!(bucket.record(), Some(record(19, true)));
+            assert_eq!(bucket.writes(), writes);
+        }
+        // Not landed, and another wrote meanwhile: over what is there now.
+        let marked = floor::encode_record(record(19, true));
+        let bucket = Contended::new(old(), Some(marked), vec![false]);
+        raise(&bucket, "k", m(20)).await.unwrap();
+        assert_eq!(bucket.record(), Some(record(20, true)));
+        // A bucket that takes nothing is given up.
+        let bucket = Contended::new(old(), None, vec![false; 9]);
+        let gave_up = mark(&bucket, "k", m(19)).await;
+        assert!(matches!(gave_up, Err(RaiseError::Bucket(_))));
+        assert_eq!(bucket.record(), Some(record(19, false)));
+        assert_eq!(bucket.writes(), 3);
     }
 
     /// A node's version line (ADR 0043, section 5): three numbers, then

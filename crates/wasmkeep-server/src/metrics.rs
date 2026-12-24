@@ -549,6 +549,8 @@ pub(crate) struct Metrics {
     /// Wake-ups of an actor kept apart from a companion held here (ADR
     /// 0041, amendment of 2026-11-22), by `outcome`.
     pub(crate) placement_apart: Family<AtomicU64>,
+    /// 1 while this node may not read how an app is encrypted (ADR 0051).
+    pub(crate) state_keys_denied: Family<AtomicU64>,
     /// Wake-ups of a spread actor, a big room's edge (ADR 0040, amendment
     /// of 2026-11-22), by `outcome`.
     pub(crate) placement_spread: Family<AtomicU64>,
@@ -1717,6 +1719,12 @@ pub(crate) fn placement_kept(app: &str, reason: &str) {
 /// peer, or woken here, `alone`, with no peer to take it.
 pub(crate) fn placement_apart(app: &str, outcome: &str) {
     inc(&METRICS.placement_apart.get_in(app, &[("outcome", outcome)]));
+}
+/// Whether this node's credentials may not read how the app `app` names is
+/// encrypted in the bucket.
+pub(crate) fn state_keys_denied(app: &str, denied: bool) {
+    let gauge = METRICS.state_keys_denied.get_in(app, &[]);
+    gauge.store(u64::from(denied), Ordering::Relaxed);
 }
 /// A wake-up of a spread actor: `sent` to its node, or woken `here` (this
 /// node is the rendezvous choice, or no peer can take it).

@@ -171,6 +171,7 @@ async fn no_failure_leaves_a_target_half_keyed() {
                     let line = current(0, 0, Use::Sealed);
                     let key = app.read(&keys, 0).await.unwrap();
                     let line = line.sign(&key, &place()).unwrap().encode();
+                    app.mark().await.unwrap();
                     put_raw(&app, CURRENT, &line).await;
                 }
                 let mut given = theirs.clone();

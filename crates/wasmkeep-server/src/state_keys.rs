@@ -46,6 +46,7 @@ use object_store::{
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce};
 use ring::hmac;
 use ring::rand::{SecureRandom as _, SystemRandom};
+use wasmkeep_cluster::app_format::floor;
 use wasmkeep_cluster::bucket_check::{CheckError, check_conditional_writes};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use zeroize::Zeroizing;
@@ -138,6 +139,31 @@ impl<T: Into<String>> From<T> for NoAnswer {
     fn from(why: T) -> Self {
         Self::Failed(why.into())
     }
+}
+
+/// What a node says while its credentials may not read how `app`
+/// (`tenant/app`) is encrypted, `why` being the bucket's answer, and the app's
+/// upgrade floor does not say that it ever was: it is served all the same.
+#[must_use]
+pub fn denied_warning(app: &str, why: &NoAnswer) -> String {
+    format!(
+        "this node cannot check whether {app} is encrypted in the bucket: {why}. The app was never \
+         encrypted, so it is served as before. But `wasmkeep state seal` refuses while this node \
+         runs, and once the app is encrypted this node refuses it"
+    )
+}
+
+/// What the record of the app's upgrade floor says of its encryption, for a
+/// node that may not read `state-keys/` ([`StateKeys::marked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Marked {
+    /// The app is encrypted, or a command was about to encrypt it.
+    Sealed,
+    /// It never was.
+    Never,
+    /// That record may not be read either, or is not one that this version
+    /// reads.
+    Unclear,
 }
 
 /// Why a data key could not be drawn, wrapped or read. Never holds a key.
@@ -797,6 +823,49 @@ impl StateKeys {
         })
     }
 
+    /// What the record of the app's upgrade floor says of its encryption
+    /// ([`Self::mark`]).
+    ///
+    /// # Errors
+    /// [`StateKeyError::Bucket`]: no answer.
+    pub(crate) async fn marked(&self) -> Result<Marked, StateKeyError> {
+        let key = self.under_prefix(&floor::relative_key(&self.tenant, &self.app));
+        let failed = bucket("read", key.as_ref());
+        let body = match self.store.get(&key).await {
+            Ok(found) => crate::apps::bounded_bytes(found, MAX_OBJECT)
+                .await
+                .map_err(&failed)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(Marked::Never),
+            Err(e) => match failed(e) {
+                StateKeyError::Bucket(NoAnswer::Denied { .. }) => return Ok(Marked::Unclear),
+                e => return Err(e),
+            },
+        };
+        // `None`: longer than any.
+        let record = body.map(|body| floor::decode_record(Some(&body)));
+        Ok(match record {
+            Some(Ok(Some(record))) if record.sealed => Marked::Sealed,
+            Some(Ok(_)) => Marked::Never,
+            Some(Err(_)) | None => Marked::Unclear,
+        })
+    }
+
+    /// Says in the record of the app's upgrade floor that the app is encrypted.
+    /// Every line that says `sealed` comes after it, so a node that may not read
+    /// that line, and reads the floor, never takes the app for one that is not
+    /// encrypted. It stays for good, and the floor as it is.
+    async fn mark(&self) -> Result<(), StateKeyError> {
+        let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        let key = floor::relative_key(&self.tenant, &self.app);
+        // The gate asked for a floor: without one this is what the first writer
+        // of an app writes.
+        let absent = wasmkeep_cluster::upgrade::this_minor()
+            .map_err(|why| StateKeyError::Bucket(why.into()))?;
+        floor::mark(&bucket, &key, absent)
+            .await
+            .map_err(|e| StateKeyError::Bucket(e.to_string().into()))
+    }
+
     /// How the app stands for a node, and the data key that `current` names,
     /// which proves it; or why that does not open. `None`: the app has no data
     /// key. `whole` is [`Self::current`]'s read, and without it
@@ -1220,13 +1289,17 @@ impl StateKeys {
         self.announce().await
     }
 
-    /// Writes `next` in place of `before`, as read in `version`.
+    /// Writes `next` in place of `before`, as read in `version`; the
+    /// [mark](Self::mark) first, if it says `sealed`.
     async fn replace_current(
         &self,
         before: Option<Line>,
         version: UpdateVersion,
         next: Line,
     ) -> Result<(), StateKeyError> {
+        if next.current.used > Use::Unused {
+            self.mark().await?;
+        }
         let mut last = None;
         for sent in 0..SENDS {
             tokio::time::sleep(PAUSE * sent).await;

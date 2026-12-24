@@ -735,6 +735,7 @@ Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-ke
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--secrets-key <FILE>` |  | The secrets key file, which wraps the data key. |
 | `--key-is-backed-up [<FILE>]` |  | Say that the secrets key file is backed up, away from the nodes and from the bucket. |
+| `--backups-are-upgraded` |  | Say that every machine that runs `wasmkeep backup` for this bucket has a version that can encrypt state. |
 | `--rewrite-current` |  | Write `state-keys/current` again, once lost or damaged. |
 | `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
 | `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |

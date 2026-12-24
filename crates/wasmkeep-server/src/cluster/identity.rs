@@ -352,11 +352,17 @@ impl Cluster {
         })
         .await;
         match read {
-            Ok(Ok(body)) => match floor::decode(body.as_deref()) {
-                Ok(found) => match floor::allows(found, this) {
-                    Ok(()) => FloorRead::Allowed(found),
-                    Err(why) => FloorRead::Refused(why),
-                },
+            Ok(Ok(body)) => match floor::decode_record(body.as_deref()) {
+                Ok(record) => {
+                    if record.is_some_and(|record| record.sealed) {
+                        self.sealing.marked_in_floor();
+                    }
+                    let found = record.map(|record| record.floor);
+                    match floor::allows(found, this) {
+                        Ok(()) => FloorRead::Allowed(found),
+                        Err(why) => FloorRead::Refused(why),
+                    }
+                }
                 Err(e) => FloorRead::Refused(format!(
                     "the app's upgrade floor `{name}` is unreadable ({} bytes); refusing to start",
                     e.len

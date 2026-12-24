@@ -13,9 +13,16 @@
 //! **What refuses the app** is in [`Block`]. The node then hands its actors
 //! over and claims none, as one that cannot open the app's secrets does, and
 //! says why in its log and its heartbeat. A bucket that does not answer refuses
-//! nothing that runs: only what a node is about to acquire waits for it. One
-//! that denies the read says nothing of what is there, so it is never taken for
-//! "absent".
+//! nothing that runs: only what a node is about to acquire waits for it.
+//!
+//! **A read that is denied** says nothing of what is there, so it is never taken
+//! for "absent". The record of the app's upgrade floor then says whether the app
+//! was ever encrypted ([`Marked`]), since every node may read that one. If it was,
+//! the node refuses it. If it never was, the app is served as it always was, and
+//! the node says what it may not read, in its log, its metrics and its heartbeat;
+//! it does not announce the word there, so nobody encrypts the app meanwhile. A
+//! node reads that record at its start too, and refuses an app that it says is
+//! encrypted while nothing at all is under `state-keys/`.
 //!
 //! **An app that is not sealed pays nothing until the gate opens.** Until
 //! [`STATE_SEALING_BUILT`] no command seals an app, so nothing here asks the
@@ -32,7 +39,9 @@ use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use super::*;
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, SealedError};
 use crate::secrets::{SecretsKey, hex};
-use crate::state_keys::{Current, NoAnswer, Stand, StateKeyError, StateKeys, Use, within};
+use crate::state_keys::{
+    Current, Glance, Marked, NoAnswer, Stand, StateKeyError, StateKeys, Use, denied_warning, within,
+};
 
 /// Whether this version seals the history it writes: every writer of history
 /// on a node does, or none. Until then a sealed app is refused ([`Block`]):
@@ -48,6 +57,9 @@ const _: () = assert!(
 
 /// The least time between two reads for acquisitions of an app that is refused.
 const AGAIN: Duration = Duration::from_secs(3);
+/// The time between two reads that are denied, of an app that is served because
+/// it was never encrypted: but for the change marker, that costs it nothing more.
+const DENIED_AGAIN: Duration = Duration::from_secs(60);
 
 /// The folder of [`Sealing`]'s files, at the top of the data directory: not in
 /// the app's own, which a node removes when the app is created again.
@@ -152,6 +164,8 @@ struct Known {
     /// that was denied did not.
     whole: bool,
     learned: bool,
+    /// Whether that one was denied, and what the app's floor said then.
+    denied: Option<Marked>,
     /// When the last read without an answer ended, and what is known of why.
     failed: Option<(Instant, String)>,
 }
@@ -187,6 +201,9 @@ enum Verdict {
     RefuseIfItLasts(Block),
     /// Nothing changes.
     Keep,
+    /// The node may not read how the app stands, and it was never sealed: it is
+    /// served. Nothing was learned. With what the log says.
+    NeverSealed(String),
 }
 
 /// Why an object of the history was not opened.
@@ -253,6 +270,8 @@ fn corrupt(path: &StorePath, why: impl std::fmt::Display) -> NotOpened {
 /// See the module documentation.
 pub(crate) struct Sealing {
     app: String,
+    /// The app's labels on the metrics page.
+    labels: Arc<str>,
     prefix: String,
     /// The app's `state-keys/`, as messages name it.
     folder: String,
@@ -261,6 +280,9 @@ pub(crate) struct Sealing {
     config: SealingConfig,
     /// [`SealingConfig::on`], or a restore met a sealed object.
     on: AtomicBool,
+    /// The record of the app's upgrade floor says that it is, or was about to
+    /// be, sealed: that stays true.
+    marked: AtomicBool,
     /// Whether [`Known::block`] is set, for whoever asks often.
     blocked: AtomicBool,
     /// How long one request may take.
@@ -292,10 +314,12 @@ impl Sealing {
         Self {
             folder: format!("{}formats/{app}/state-keys/", root.prefix()),
             prefix: root.prefix().to_owned(),
+            labels: crate::metrics::app_labels(root.tenant(), root.app()),
             app,
             store: Arc::clone(store),
             keys: StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app()),
             on: AtomicBool::new(config.on),
+            marked: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
             attempt,
             seen: std::sync::OnceLock::new(),
@@ -324,6 +348,17 @@ impl Sealing {
         self.on.load(Ordering::Acquire)
     }
 
+    /// This node read in the app's upgrade floor that the app is, or was about
+    /// to be, sealed. Also in a build that lets no app be sealed: it then looks.
+    pub(super) fn marked_in_floor(&self) {
+        self.marked.store(true, Ordering::Release);
+        self.on.store(true, Ordering::Release);
+    }
+
+    fn marked(&self) -> bool {
+        self.marked.load(Ordering::Acquire)
+    }
+
     /// Whether the node refuses the app: cheap, for any caller.
     pub(crate) fn blocked(&self) -> bool {
         self.blocked.load(Ordering::Acquire)
@@ -343,8 +378,11 @@ impl Sealing {
         if !self.on() {
             return (false, None);
         }
-        let word = self.config.on && self.config.serves && !self.config.secrets.is_empty();
         let known = self.known();
+        // Not before it read, nor while it may not: it would not see the app
+        // sealed.
+        let reads = known.epoch.is_some() && known.denied.is_none();
+        let word = self.config.on && self.config.serves && !self.config.secrets.is_empty() && reads;
         let line = SealedState {
             secrets: self.ids(),
             keys: known.held.keys().copied().collect(),
@@ -359,6 +397,7 @@ impl Sealing {
                 .map(|block| block.lacks.clone())
                 .unwrap_or_default(),
             refused: known.block.as_ref().map(|block| block.word.into()),
+            unread: known.denied.map(|_| "denied".into()),
         };
         (word, Some(line))
     }
@@ -413,23 +452,28 @@ impl Sealing {
             let settled = known.epoch == Some(epoch)
                 && known.stands != Stands::Unread
                 && known.block.is_none()
-                && known.waiting.is_none();
+                && known.waiting.is_none()
+                && known.denied.is_none();
             let met = known.block.as_ref().and_then(|block| block.met.clone());
             (need == Need::Whole || !settled, met)
         };
         let began = Instant::now();
         if let Err(block) = self.read_seen().await {
-            self.settle(epoch, began, false, Verdict::Refuse(block), false);
+            let denied = self.known().denied;
+            self.settle(epoch, began, false, (Verdict::Refuse(block), denied), false);
             return Ok(true);
         }
         let secrets = &self.config.secrets;
         let found = self.keys.stand(secrets, whole, self.attempt).await;
-        if let Err(StateKeyError::Bucket(NoAnswer::Failed(why))) = &found {
-            let why = self.unread(why);
-            tracing::debug!(app = %crate::logging::named(&self.app), error = %why, "no answer");
-            self.known().failed = Some((Instant::now(), why.clone()));
-            return Err(why);
-        }
+        let floor = match &found {
+            Err(StateKeyError::Bucket(NoAnswer::Failed(why))) => return self.no_answer(why),
+            Err(StateKeyError::Bucket(_)) | Ok(None) => self.floor(found.is_ok()).await,
+            _ => Ok(None),
+        };
+        let floor = match floor {
+            Ok(floor) => floor,
+            Err(e) => return self.no_answer(e),
+        };
         let number = match &found {
             Ok(Some((line, _))) if line.used > Use::Unused => Some(line.number),
             _ => None,
@@ -443,12 +487,39 @@ impl Sealing {
             }
             _ => false,
         };
-        let verdict = self.judge(epoch, found);
+        let denied = floor.filter(|_| matches!(found, Err(StateKeyError::Bucket(_))));
+        let verdict = self.judge(epoch, found, floor);
         if let Verdict::Fine(_, Some((line, _))) = &verdict {
             self.write_seen(*line).await;
         }
-        self.settle(epoch, began, whole, verdict, there);
+        self.settle(epoch, began, whole, (verdict, denied), there);
         Ok(self.known().learned)
+    }
+
+    fn no_answer(&self, why: impl std::fmt::Display) -> Result<bool, String> {
+        let why = self.unread(why);
+        tracing::debug!(app = %crate::logging::named(&self.app), error = %why, "no answer");
+        self.known().failed = Some((Instant::now(), why.clone()));
+        Err(why)
+    }
+
+    /// What the app's upgrade floor says of an app that has no line (`absent`), or
+    /// whose line may not be read. `None`: nothing against the first.
+    async fn floor(&self, absent: bool) -> Result<Option<Marked>, StateKeyError> {
+        if absent {
+            // The mark comes after `none`, which a command that died leaves.
+            let gone = self.marked()
+                && within(self.attempt, 1, self.keys.glance()).await? == Glance::Absent;
+            return Ok(gone.then_some(Marked::Sealed));
+        }
+        if self.marked() {
+            return Ok(Some(Marked::Sealed));
+        }
+        let found = within(self.attempt, 1, self.keys.marked()).await?;
+        if found == Marked::Sealed {
+            self.marked_in_floor();
+        }
+        Ok(Some(found))
     }
 
     /// The reason of a read that said nothing.
@@ -456,8 +527,14 @@ impl Sealing {
         format!("reading how the app is encrypted ({}): {why}", self.folder)
     }
 
-    /// What an answer of the bucket means, given what is known.
-    fn judge(&self, epoch: u64, found: Result<Option<Stand>, StateKeyError>) -> Verdict {
+    /// What an answer of the bucket means, given what is known. `floor`: what
+    /// the app's upgrade floor says, if that was asked ([`Self::floor`]).
+    fn judge(
+        &self,
+        epoch: u64,
+        found: Result<Option<Stand>, StateKeyError>,
+        floor: Option<Marked>,
+    ) -> Verdict {
         let known = self.known();
         let (line, key) = match found {
             Ok(Some(found)) => found,
@@ -465,13 +542,31 @@ impl Sealing {
             Ok(None) => {
                 return match known.furthest {
                     Some(seen) => Verdict::Refuse(self.behind(None, seen)),
+                    None if floor == Some(Marked::Sealed) => Verdict::Refuse(self.gone()),
                     None => Verdict::Fine(Stands::Plain, None),
                 };
             }
-            Err(e @ StateKeyError::Bucket(_)) => {
+            Err(StateKeyError::Bucket(e)) => {
                 let block = Block::new("denied", format!("{} is not served: {e}", self.app));
-                let runs_plain =
-                    known.epoch == Some(epoch) && !matches!(known.stands, Stands::Sealed(_));
+                let seen = known.furthest.filter(|seen| seen.used > Use::Unused);
+                let sealed = matches!(known.stands, Stands::Sealed(_));
+                match floor {
+                    Some(Marked::Never) if seen.is_none() => {
+                        return Verdict::NeverSealed(denied_warning(&self.app, &e));
+                    }
+                    // Nothing more goes out in the clear from here.
+                    Some(Marked::Sealed) if !sealed => {
+                        return Verdict::Refuse(Block {
+                            why: format!(
+                                "{}. Its upgrade floor says that it is, or may be, encrypted there",
+                                block.why
+                            ),
+                            ..block
+                        });
+                    }
+                    _ => {}
+                }
+                let runs_plain = known.epoch == Some(epoch) && !sealed;
                 if runs_plain {
                     // Once, though it is asked again every period.
                     if known.learned {
@@ -531,13 +626,36 @@ impl Sealing {
 
     /// Records a verdict. `there`: the object that refused the app is still
     /// there, and nothing names its number.
-    fn settle(&self, epoch: u64, began: Instant, whole: bool, verdict: Verdict, there: bool) {
+    /// With the verdict: what the floor said, if the read was denied.
+    fn settle(
+        &self,
+        epoch: u64,
+        began: Instant,
+        whole: bool,
+        (verdict, denied): (Verdict, Option<Marked>),
+        there: bool,
+    ) {
         let mut known = self.known();
+        if known.denied.is_some() != denied.is_some() {
+            crate::metrics::state_keys_denied(&self.labels, denied.is_some());
+        }
+        let warned = std::mem::replace(&mut known.denied, denied);
         let fresh = known.epoch != Some(epoch);
         let before = known.block.clone();
         known.learned = matches!(verdict, Verdict::Fine(..) | Verdict::Refuse(_));
+        let there = there && before.as_ref().is_some_and(|block| block.met.is_some());
         match verdict {
             Verdict::Keep => {}
+            Verdict::NeverSealed(warning) => {
+                known.waiting = None;
+                known.stands = Stands::Plain;
+                if !there {
+                    known.block = None;
+                }
+                if warned != Some(Marked::Never) {
+                    tracing::warn!(app = %crate::logging::named(&self.app), "{}", crate::logging::text(&warning));
+                }
+            }
             Verdict::Fine(stands, checked) => {
                 known.waiting = None;
                 known.stands = stands;
@@ -545,7 +663,7 @@ impl Sealing {
                     known.furthest = Some(line);
                     known.held.insert(line.number, Arc::new(key));
                 }
-                if !(there && before.as_ref().is_some_and(|block| block.met.is_some())) {
+                if !there {
                     let unbuilt = matches!(stands, Stands::Sealed(_)) && !self.config.serves;
                     known.block = unbuilt.then(|| {
                         Block::new(
@@ -612,6 +730,21 @@ impl Sealing {
              {}; {given} (--secrets-key)",
             self.app,
             under.join(" or ")
+        )
+    }
+
+    /// The floor says that the app is encrypted, and its keys are not there.
+    fn gone(&self) -> Block {
+        Block::new(
+            "keys-gone",
+            format!(
+                "{} is not served: its upgrade floor says that it is encrypted in the bucket, and \
+                 nothing is under {}. Bring all of that folder back, from a backup or from \
+                 versions the bucket kept (a rule that expires objects there must go), or finish \
+                 the copy if the bucket is being copied. This node looks again every few seconds, \
+                 and goes on by itself",
+                self.app, self.folder
+            ),
         )
     }
 
@@ -977,7 +1110,8 @@ impl Cluster {
     /// command, and no node goes on in the clear unnoticed. Of a sealed one it
     /// reads the line and its key at each read of the app's keys as well, once
     /// a minute at the latest. A read that said nothing is made again every
-    /// period.
+    /// period; one that is denied, of an app that was never sealed, when the
+    /// marker moved and once a minute.
     pub(crate) async fn follow_state_keys(
         self: Arc<Self>,
         reads: Arc<crate::apps::AppReads>,
@@ -990,7 +1124,10 @@ impl Cluster {
                 let (sealed, unsettled) = {
                     let known = self.sealing.known();
                     let sealed = matches!(known.stands, Stands::Sealed(_));
-                    (sealed, known.block.is_some() || known.waiting.is_some())
+                    let denied = known.denied.is_some()
+                        && known.began.is_none_or(|at| at.elapsed() >= DENIED_AGAIN);
+                    let unsettled = known.block.is_some() || known.waiting.is_some();
+                    (sealed, unsettled || denied)
                 };
                 let due = unsettled
                     || settled.is_none_or(|(moves, _)| moves != at.0)
@@ -999,7 +1136,9 @@ impl Cluster {
                             || (reads.on_marker() && !reads.marker_read_within(period * 2))));
                 if due {
                     let read = self.sealing.read(self.validity.epoch(), Need::Since);
-                    if read.await == Ok(true) {
+                    let learned = read.await;
+                    let never = self.sealing.known().denied == Some(Marked::Never);
+                    if learned.is_ok_and(|learned| learned || never) {
                         settled = Some(at);
                     }
                 }

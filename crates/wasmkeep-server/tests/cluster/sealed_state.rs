@@ -221,26 +221,185 @@ async fn without_the_key(store: Arc<dyn ObjectStore>) {
 }
 
 /// This version opens and does not seal: it serves no sealed app, whatever key
-/// it has, and writes nothing of one.
+/// it has, and writes nothing of one. The app's floor tells it so at its start,
+/// before any object of the history does: a new actor is refused first.
 #[tokio::test(flavor = "multi_thread")]
 async fn this_version_writes_nothing_into_a_sealed_app() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (key, _) = sealed_history(&store, 2, Use::Sealed).await;
-    let before = history(&store).await;
+    let before = all_history(&store).await;
     let data = tempfile::tempdir().unwrap();
     let as_built = move |cluster: &mut ClusterConfig| cluster.sealing.secrets = vec![key];
     let node = node_that("now", &data, &store, as_built).await;
     settle().await;
-    assert_eq!(said(&store, "now").await, None, "as any node of today");
-    for _ in 0..2 {
-        let r = send(node.addr, "POST", "/actor/t/x/durable", "").await;
-        assert_eq!(r.status, 503, "{}", r.body);
-        let r = send(node.addr, "POST", "/actor/t/new/durable", "").await;
-        assert_eq!(r.status, 503, "{}", r.body);
+    for actor in ["new", "x", "new", "x"] {
+        let path = format!("/actor/t/{actor}/durable");
+        let r = send(node.addr, "POST", &path, "").await;
+        assert_eq!(r.status, 503, "{actor}: {}", r.body);
     }
     says(&store, "now", Some("version")).await;
     assert!(!info(&store, "now").await.can_sealed_state);
-    assert_eq!(history(&store).await, before);
+    assert_eq!(all_history(&store).await, before);
+}
+
+/// Every object of every actor's history.
+async fn all_history(store: &Arc<dyn ObjectStore>) -> Vec<StorePath> {
+    let base = root("default").bucket_base(Family::History);
+    let base = base.strip_prefix(&format!("{PREFIX}/")).unwrap().to_owned();
+    let folder = StorePath::from(base.trim_end_matches('/'));
+    let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
+    listed.into_iter().map(|one| one.location).collect()
+}
+
+/// A bucket whose credentials may not read `state-keys/`, and may the rest.
+#[derive(Debug)]
+struct NoRights(Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for NoRights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NoRights")
+    }
+}
+
+fn denied(at: &StorePath) -> object_store::Result<()> {
+    if at.as_ref().contains("/state-keys") {
+        return Err(object_store::Error::PermissionDenied {
+            path: at.to_string(),
+            source: "403".into(),
+        });
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for NoRights {
+    async fn put_opts(
+        &self,
+        at: &StorePath,
+        body: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        denied(at)?;
+        self.0.put_opts(at, body, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        denied(at)?;
+        self.0.get_opts(at, options).await
+    }
+    fn delete_stream(
+        &self,
+        at: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.0.delete_stream(at)
+    }
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        match prefix.map_or(Ok(()), denied) {
+            Ok(()) => self.0.list(prefix),
+            Err(e) => futures_util::stream::iter([Err(e)]).boxed(),
+        }
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// What such a node costs an app that was never sealed: at rest nothing, for a
+/// minute, and two reads when the change marker moves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_the_rights_asks_nothing_at_rest() {
+    let _on = wasmkeep_server::apps::change_marker_in_force("default/shop");
+    let _often =
+        wasmkeep_server::apps::change_marker_fallback("default/shop", Duration::from_millis(300));
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&bucket).await.unwrap();
+    let narrow: Arc<dyn ObjectStore> = Arc::new(NoRights(Arc::clone(&bucket)));
+    let (store, reads, _) = super::change_marker::Watched::over(&narrow);
+    let asked = || {
+        let reads = reads.lock().unwrap();
+        let of = |what: &str| {
+            let of = reads.iter().filter(|(key, _)| key.contains(what));
+            of.map(|(_, n)| n).sum::<usize>()
+        };
+        (of("state-keys"), of("shop/floor"))
+    };
+    let data = tempfile::tempdir().unwrap();
+    let node = app_node_adjusted("a", data.path(), &store, seals(&[])).await;
+    let (node, _follows) = node.unwrap();
+    let r = send_runnable(node.addr, "GET", "/actor/t/x/fired", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let at_start = asked();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(asked(), at_start);
+    let shop = AppRef::new(Arc::clone(&bucket), "", "default", "shop");
+    shop.announce_change().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(asked(), (at_start.0 + 1, at_start.1 + 1));
+}
+
+/// A node whose credentials are those of before there were data keys: it serves
+/// an app that was never sealed, and says what it may not read. Once the app is
+/// sealed, a fresh one writes nothing of it, not even a new actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_the_rights_serves_plain_apps_alone() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let narrow: Arc<dyn ObjectStore> = Arc::new(NoRights(Arc::clone(&store)));
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let data = tempfile::tempdir().unwrap();
+    let node = node_that("plain", &data, &narrow, seals(keys)).await;
+    settle().await;
+    let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    eventually("it says what it may not read", async || {
+        let said = said(&store, "plain").await;
+        said.is_some_and(|s| s.unread.as_deref() == Some("denied") && s.refused.is_none())
+    })
+    .await;
+    assert!(!info(&store, "plain").await.can_sealed_state);
+    assert_eq!(node.service.not_ready(), None);
+    drop(node);
+    after_stopped(data.path()).await;
+
+    seal_app(&whole(&store), &root("default"), &key, Use::Sealed).await;
+    let before = all_history(&store).await;
+    let data = tempfile::tempdir().unwrap();
+    let node = node_that("fresh", &data, &narrow, seals(keys)).await;
+    settle().await;
+    for actor in ["new", "x"] {
+        let path = format!("/actor/t/{actor}/durable");
+        let r = send(node.addr, "POST", &path, "").await;
+        assert_eq!(r.status, 503, "{actor}: {}", r.body);
+    }
+    says(&store, "fresh", Some("denied")).await;
+    assert_eq!(all_history(&store).await, before);
 }
 
 /// Once the app takes sealed objects only, a plain one put in the place of a
