@@ -127,3 +127,5 @@
 # the source would ask for a `done` that never comes, and the repair never end
 1|0-max:serving;@1 -/src:2:finishing:8000000000000000-max:0|0-max:0|2:1:0/1|refused
 1|0-max:serving;@1 -/src:2:finishing:8000000000000000-max:0|0-max:0|-/0|refused
+# the same, the target put back to before it had any range: lost
+1|-;@1 -/src:2:finishing:8000000000000000-max:0|0-max:0|-/0|refused

@@ -101,6 +101,11 @@
 # for a `done` that never comes)
 1|0-max:serving;@1 -/src:2:finishing:8000000000000000-max:0|0-max:0|2:1/1|unclean|stale 1 2 8000000000000000-max;change 1 2 finishing
 1|0-max:serving;@1 -/src:2:finishing:8000000000000000-max:0|0-max:0|-/0|unclean|stale 1 2 8000000000000000-max;ungranted 1 2
+# the keeper has released the grant already: nothing else was wrong
+1|0-max:serving;@1 -/src:2:finishing:8000000000000000-max:0|0-max:0|-/2|unclean|stale 1 2 8000000000000000-max;change 1 2 finishing
+# the target, put back to before it had any range, serves nothing: the changed
+# range is lost, and not only without a server
+1|-;@1 -/src:2:finishing:8000000000000000-max:0|0-max:0|2:1/1|unclean|none 0-8000000000000000;lost 1 2 8000000000000000-max;change 1 2 finishing
 # and with the target's upper part served by a third shard since: the change
 # begins inside no range, and ends inside one
 2|0-max:serving;@1 -/src:2:finishing:4000000000000000-8000000000000000:0;-|0-max:0|2:1/1|unclean|stale 1 2 4000000000000000-8000000000000000;change 1 2 finishing
