@@ -37,7 +37,9 @@ pub(crate) use batched::{
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};
 mod collect;
+mod early;
 mod peer;
+pub(crate) use early::EarlyReads;
 pub(crate) use peer::{
     FirstStep, Outcome, PeerLevel, Rewrite, Standing, TenureMark, Unopened, Why, WitnessCalls,
     backlog_gauges, tenure_gauges,

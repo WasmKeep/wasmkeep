@@ -258,8 +258,12 @@ fewer, and one whose quarter comes to zero keeps none (counted as
 caller before a request is kept, so anyone who can reach the node can
 fill the places for a dead node's actors; later callers then get the 503
 at once, as without the wait. A kept request holds its connection and its
-headers, nothing else: no actor is loaded for it, and no bucket request
-is made for it while the owner's heartbeat is only stale. While the owner
+headers, nothing else: no actor is loaded for it. The first request for an
+actor whose node looks dead, kept or refused, has this node read the actor's
+history into memory once (at most 8 MiB of it, and 64 MiB for the node), so that
+its restore is short if this node takes it over
+(`wasmkeep_early_objects_total`). Beyond that, no bucket request is made for a
+kept request while the owner's heartbeat is only stale. While the owner
 is suspected after a failed connection, or stopped and released, each
 kept request reads the actor's ownership record about once a second, as
 a client retrying every second would; once the actor looks free it asks

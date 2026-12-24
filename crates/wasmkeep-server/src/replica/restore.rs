@@ -30,6 +30,31 @@ pub(super) fn history_bytes(
         .fold(0, u64::saturating_add)
 }
 
+/// The keys of `plan`'s objects among those `listed`, in the order they are
+/// applied.
+pub(super) fn plan_keys(plan: &Plan, listed: &[String]) -> Result<Vec<String>, ReplicaError> {
+    let mut keys = Vec::with_capacity(plan.segments.len() + 1);
+    if let Some(id) = plan.snapshot {
+        keys.push(snapshot_key(id));
+    }
+    if !plan.segments.is_empty() {
+        let listed: std::collections::HashMap<SegmentId, &String> = listed
+            .iter()
+            .filter_map(|k| {
+                let l = Listing::from_keys([k.as_str()]);
+                l.segments.first().map(|s| (s.id, k))
+            })
+            .collect();
+        for id in &plan.segments {
+            let key = listed
+                .get(id)
+                .ok_or_else(|| ReplicaError::Restore(format!("segment {id:?} vanished")))?;
+            keys.push((*key).clone());
+        }
+    }
+    Ok(keys)
+}
+
 /// A restore's reads are bounded, so one request the bucket leaves hanging
 /// cannot hold a takeover (one held a restore for 19.8 s in the
 /// real-bucket soak, under the client's 30 s per-request timeout). A read
@@ -589,7 +614,8 @@ struct Reading {
 }
 
 /// A task aborted when dropped (a restore that ends early, or is cut).
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+#[derive(Debug)]
+pub(super) struct AbortOnDrop<T>(pub(super) tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -1016,8 +1042,8 @@ impl Replica {
         let listed = list_listed(&store, &prefix, Some(READ_IDLE)).await?;
         let keys: Vec<String> = listed.iter().map(|(k, _)| k.clone()).collect();
         let sizes: std::collections::HashMap<String, u64> = listed
-            .into_iter()
-            .map(|(key, meta)| (key, meta.size))
+            .iter()
+            .map(|(key, meta)| (key.clone(), meta.size))
             .collect();
         let listing = Listing::from_keys(keys.iter().map(String::as_str));
         let plan = plan_restore(&listing).map_err(|e| match e {
@@ -1138,7 +1164,7 @@ impl Replica {
             }
         }
         replica.checksum = replica
-            .download(&plan, &keys, &sizes, cluster, floor)
+            .download(&plan, &keys, &sizes, &listed, cluster, floor)
             .await?;
         Ok(replica)
     }
@@ -1215,10 +1241,10 @@ impl Replica {
         plan: &Plan,
         listed: &[String],
         sizes: &std::collections::HashMap<String, u64>,
+        metas: &[(String, object_store::ObjectMeta)],
         cluster: &Cluster,
         floor: Option<&Requirement>,
     ) -> Result<DbChecksum, ReplicaError> {
-        let mut keys = Vec::with_capacity(plan.segments.len() + 1);
         // Each object's position, and the database checksum after it once
         // applied: the replay's proof of an exact floor (ADR 0035).
         let mut chain: Vec<(SegmentId, Option<u64>)> = plan
@@ -1228,24 +1254,19 @@ impl Replica {
             .map(|id| (id, None))
             .collect();
         let mut applied_objects = 0usize;
-        if let Some(id) = plan.snapshot {
-            keys.push(snapshot_key(id));
-        }
-        if !plan.segments.is_empty() {
-            let listed: std::collections::HashMap<SegmentId, &String> = listed
+        let keys = plan_keys(plan, listed)?;
+        // What was read while the last owner was only suspected dead: each
+        // object stands in for its read if this listing shows the very same
+        // one, and decides nothing (ADR 0007, amendment of 2026-12-24).
+        let mut early = cluster.early_reads.take(&self.address);
+        let metas: std::collections::HashMap<&str, &object_store::ObjectMeta> = if early.is_some() {
+            metas
                 .iter()
-                .filter_map(|k| {
-                    let l = Listing::from_keys([k.as_str()]);
-                    l.segments.first().map(|s| (s.id, k))
-                })
-                .collect();
-            for id in &plan.segments {
-                let key = listed
-                    .get(id)
-                    .ok_or_else(|| ReplicaError::Restore(format!("segment {id:?} vanished")))?;
-                keys.push((*key).clone());
-            }
-        }
+                .map(|(key, meta)| (key.as_str(), meta))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
 
         // The time its reads are allowed; the deadline is moved back,
         // below, by what does not count against it ([`RESTORE_BUDGET`]).
@@ -1309,6 +1330,20 @@ impl Replica {
                 }
                 let key = pending.next().unwrap_or_default();
                 ahead = ahead.saturating_add(size);
+                let there = metas
+                    .get(key.as_str())
+                    .filter(|meta| meta.size <= max_object)
+                    .and_then(|meta| early.as_mut()?.take(&key, meta));
+                if let Some(bytes) = there {
+                    reading.push_back(Reading {
+                        key,
+                        size,
+                        has_turn: tokio::sync::watch::channel(true).1,
+                        time: Arc::new(ReadTime::new(ahead, None)),
+                        task: AbortOnDrop(tokio::spawn(async move { Ok(bytes) })),
+                    });
+                    continue;
+                }
                 let store = Arc::clone(&self.store);
                 let location = StorePath::from(format!("{}{key}", self.prefix));
                 // Its time counts every byte read alongside it.

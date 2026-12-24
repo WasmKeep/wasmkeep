@@ -770,3 +770,75 @@ async fn a_kept_requests_try_ends_with_the_node() {
 async fn a_kept_upgrades_try_ends_with_the_node() {
     a_kept_try_ends_with_the_node(true).await;
 }
+
+/// `wasmkeep_early_objects_total` for `outcome`, all nodes of this process.
+async fn early_objects(duo: &Duo, outcome: &str) -> u64 {
+    let page = get_raw(duo.metrics, "/metrics").await.1;
+    let series = format!("wasmkeep_early_objects_total{{outcome=\"{outcome}\"}} ");
+    let line = page.lines().find_map(|l| l.strip_prefix(&series));
+    line.unwrap().trim().parse().unwrap()
+}
+
+/// Five durable writes on a, which then dies; a write asked of b until it is
+/// acknowledged, though none is ever kept: `meanwhile` runs once b has read
+/// the whole history early (the snapshot and the segments).
+async fn written_after_the_death(duo: &mut Duo, meanwhile: impl AsyncFnOnce(&Duo)) {
+    let path = "/actor/t/early/durable";
+    for _ in 0..5 {
+        let r = send(duo.a(), "POST", path, "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let objects = actor_keys(&duo.shared, "early").await.len() as u64;
+    duo.kill_a().await;
+    let started = std::time::Instant::now();
+    let mut meanwhile = Some(meanwhile);
+    loop {
+        let r = send(duo.b.addr, "POST", path, "").await;
+        if r.status == 200 {
+            assert_eq!(r.body.trim(), "6", "a write was lost or made twice");
+            assert!(meanwhile.is_none(), "taken before it was read early");
+            return;
+        }
+        assert_eq!(r.status, 503, "{}", r.body);
+        if early_objects(duo, "read").await >= objects
+            && let Some(meanwhile) = meanwhile.take()
+        {
+            meanwhile(duo).await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "never taken");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A write is refused at once while its actor's node is suspected dead, and
+/// that alone has the history read: the restore then uses what was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_uses_the_history_read_while_its_owner_was_suspected() {
+    let lease = LeaseConfig::new(3_000, 500, 500, 100).unwrap();
+    let mut duo = duo_leased(KEPT, 100, "t", test_actor_wasm(), false, lease).await;
+    written_after_the_death(&mut duo, async |_| {}).await;
+    let (read, used) = (
+        early_objects(&duo, "read").await,
+        early_objects(&duo, "used").await,
+    );
+    assert_eq!(used, read, "of {read} objects read early");
+}
+
+/// Objects written again under their keys since they were read early: the
+/// listing of the restore shows it, and none of those read early is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_that_changed_since_it_was_read_early_is_read_again() {
+    use object_store::ObjectStoreExt as _;
+    let lease = LeaseConfig::new(3_000, 500, 500, 100).unwrap();
+    let mut duo = duo_leased(KEPT, 100, "t", test_actor_wasm(), false, lease).await;
+    written_after_the_death(&mut duo, async |duo| {
+        for key in actor_keys(&duo.shared, "early").await {
+            let key = object_store::path::Path::from(key);
+            let bytes = duo.shared.get(&key).await.unwrap().bytes().await.unwrap();
+            duo.shared.put(&key, bytes.into()).await.unwrap();
+        }
+    })
+    .await;
+    assert_eq!(early_objects(&duo, "used").await, 0);
+    assert!(early_objects(&duo, "dropped").await > 0);
+}

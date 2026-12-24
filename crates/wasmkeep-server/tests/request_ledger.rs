@@ -34,6 +34,7 @@ fn settings(idle: Duration) -> Settings {
         idle,
         lease: LeaseConfig::new(6_000, 500, 1_000, 100).unwrap(),
         heartbeat: Duration::from_millis(500),
+        placement: true,
     }
 }
 

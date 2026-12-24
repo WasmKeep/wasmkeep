@@ -844,6 +844,9 @@ pub(crate) struct Cluster {
     fences_due: tokio::sync::mpsc::UnboundedSender<Vec<FenceDue>>,
     /// Requests kept until a dead node's actor can be taken over.
     pub(crate) failover: FailoverWait,
+    /// Histories read while their owner is suspected dead
+    /// ([`Self::read_history_early`]).
+    pub(crate) early_reads: crate::replica::EarlyReads,
     /// How often the collecting node runs an idle-expiry pass (ADR 0028).
     pub(crate) expiry_every: Duration,
     /// What one idle-expiry pass may start (#521).
@@ -1414,6 +1417,7 @@ impl Cluster {
             )),
             fences_due,
             failover: FailoverWait::new(config),
+            early_reads: crate::replica::EarlyReads::default(),
             expiry_every: config.expiry_every,
             expiry_budget: config.expiry_budget,
             expiry_alarm_pages: config.expiry_alarm_pages.max(1),

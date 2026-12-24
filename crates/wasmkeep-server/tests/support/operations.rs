@@ -434,6 +434,8 @@ pub(crate) struct Settings {
     pub(crate) idle: Duration,
     pub(crate) lease: LeaseConfig,
     pub(crate) heartbeat: Duration,
+    /// Whether a wake may put an actor on the node with more room (ADR 0041).
+    pub(crate) placement: bool,
 }
 
 struct Node {
@@ -674,6 +676,7 @@ async fn node(
     let mut cluster = ClusterConfig::new(id, format!("http://{addr}"), Arc::new(watched));
     cluster.lease = settings.lease;
     cluster.heartbeat = settings.heartbeat;
+    cluster.placement = settings.placement;
     config.cluster = Some(cluster);
     let service = ActorService::new(runtime, config, classes).unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -966,4 +969,57 @@ pub(crate) async fn takeovers(bed: &Bed, names: &[String]) -> Vec<Observed> {
         seen.push(bed.request(TAKEOVER, to_b, (STRICT, name), READ).await);
     }
     seen
+}
+
+/// Node a dies under `actors` strict actors, each with `writes` segments after
+/// its snapshot, and a client an actor that writes to b every 100 ms until it
+/// is acknowledged. When b fenced a, and when each actor took a write again,
+/// both from the death. `ready` is called right before it.
+pub(crate) async fn die_under_load(
+    bed: &Bed,
+    actors: usize,
+    writes: usize,
+    ready: impl FnOnce(),
+) -> (Duration, Vec<Duration>) {
+    let names: Vec<String> = (0..actors).map(|n| format!("loaded{n}")).collect();
+    let (method, path) = WRITE_DURABLY;
+    futures_util::future::join_all(names.iter().map(async |name| {
+        for _ in 0..writes {
+            send(&bed.a, (STRICT, name), method, path, None).await;
+        }
+    }))
+    .await;
+    tokio::time::sleep(OVER).await;
+    ready();
+    let died = Instant::now();
+    let fenced = async {
+        bed.kill_a().await;
+        died.elapsed()
+    };
+    let writable = futures_util::future::join_all(names.iter().map(async |name| {
+        while !acknowledged(&bed.b, (STRICT, name), WRITE_DURABLY).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        died.elapsed()
+    }));
+    tokio::join!(fenced, writable)
+}
+
+/// Whether `node` answers 200 to one request of an actor, whatever goes wrong.
+async fn acknowledged(
+    node: &Node,
+    (class, name): (&str, &str),
+    (method, path): (&str, &str),
+) -> bool {
+    let request = format!(
+        "{method} /actor/{class}/{name}{path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let asked = async {
+        let mut stream = TcpStream::connect(node.addr).await.ok()?;
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.ok()?;
+        Some(reply.starts_with("HTTP/1.1 200"))
+    };
+    tokio::time::timeout(Duration::from_secs(60), asked).await == Ok(Some(true))
 }

@@ -608,6 +608,9 @@ pub(crate) struct Metrics {
     /// One object a restore read from the bucket (a segment or a
     /// snapshot), from its request to its last byte, resends included.
     pub(crate) restore_read_seconds: Histogram,
+    /// Objects read before their actor was taken over, by `outcome`: `read`,
+    /// then `used` by a restore or `dropped`.
+    pub(crate) early_objects: Family<AtomicU64>,
     /// Restores from the bucket that failed or ran out of time: the event
     /// that woke the actor was refused, and the next one restores again.
     pub(crate) restore_failures: AtomicU64,
@@ -1918,6 +1921,9 @@ impl Metrics {
                 m.failover_waits
                     .get(&[("kind", kind), ("outcome", outcome)]);
             }
+        }
+        for outcome in ["read", "used", "dropped"] {
+            m.early_objects.get(&[("outcome", outcome)]);
         }
         for outcome in ["ok", "error"] {
             m.trace_exports.get(&[("outcome", outcome)]);

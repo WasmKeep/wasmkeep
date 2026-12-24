@@ -837,6 +837,9 @@ impl ActorService {
         kind: crate::cluster::Kept,
     ) -> Held {
         use crate::cluster::{HandedBack, Waited};
+        if !elsewhere {
+            cluster.read_history_early(owner, address);
+        }
         let Some(deadline) = deadline else {
             return Held::Forward { kept: false };
         };

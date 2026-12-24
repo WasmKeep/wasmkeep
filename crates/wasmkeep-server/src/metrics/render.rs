@@ -499,6 +499,12 @@ pub(super) fn render_page(
         "Requests kept for an actor whose node was dead or stopping instead of a 503 at once, by kind and how the wait ended.",
         &m.failover_waits,
     );
+    family(
+        &mut out,
+        "wasmkeep_early_objects_total",
+        "Objects of an actor's history read while its node was suspected dead, and whether its restore used them.",
+        &m.early_objects,
+    );
     head(
         &mut out,
         "wasmkeep_durable_write_seconds",

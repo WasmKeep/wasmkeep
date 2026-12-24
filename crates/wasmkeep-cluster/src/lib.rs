@@ -55,6 +55,7 @@ pub mod backlog;
 pub mod blob_sweep;
 pub mod bucket_check;
 pub mod control;
+pub mod early_reads;
 pub mod expiry;
 pub mod failover;
 pub mod generation_floor;

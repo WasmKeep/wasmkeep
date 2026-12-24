@@ -1247,6 +1247,27 @@ From [`2026-12-24-b5cccf0-soak-ovh-bhs-3vps-2h-0.18.2.csv`](../bench/results/202
   upgrade or deploy during the run; no large room, file, queue, sharded map or
   connector.
 
+### A node's death under many actors, before and after reading during the wait
+
+Measured on one development machine that was busy with other builds, with two
+nodes in one process (2026-12-24,
+`cargo bench -p wasmkeep-server --bench takeover_load -- --delay 90`): 40 actors
+of a strict class with a snapshot and 37 segments each, on a node that dies. The
+bucket is in memory, and answers every request 90 ms later. A client an actor
+writes to the other node every 100 ms until it is acknowledged. Three runs each.
+
+| | Before (`4bb1f98c`) | A survivor reads during the wait (`042b2118`) |
+| --- | --- | --- |
+| Restore, median of 40 (each run) | 4.20, 4.23, 4.16 s | 0.10, 0.09, 0.10 s |
+| Restore, longest | 4.49, 4.56, 4.47 s | 0.10, 0.10, 0.10 s |
+| Actor takes a write again, median after the death | 20.2, 20.3, 20.1 s | 16.3, 16.0, 16.2 s |
+
+From [`2026-12-24-042b2118-takeover-load.csv`](../bench/results/2026-12-24-042b2118-takeover-load.csv)
+(the two commits were made one on the way to `main`). What is left of a restore
+here is one listing. A real bucket lists a long history in several pages and
+answers slower under load, so its restores will take longer than this: the kill
+test above has not been run again yet.
+
 ### A node coming back, with and without placement
 
 **Measured on `14f7ea2` (0.6.0).** Placement at wake-up

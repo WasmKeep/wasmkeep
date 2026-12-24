@@ -72,6 +72,7 @@ async fn measured(delay: Duration, repeats: usize) -> Vec<Observed> {
         idle: Duration::from_secs(idle),
         lease: LeaseConfig::default_safe(),
         heartbeat: DEFAULT_HEARTBEAT,
+        placement: true,
     };
     // Started together (each start waits a lease out), measured in turn.
     let (awake, asleep, dying) = tokio::join!(
