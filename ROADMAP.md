@@ -3,7 +3,7 @@
 What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
 projects and staging, not production use. The latest
-published release is [0.18.2](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.2).
+published release is [0.18.3](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.3).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
