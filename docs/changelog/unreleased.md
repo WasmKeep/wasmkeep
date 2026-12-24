@@ -67,7 +67,8 @@
     while that change still has a step to do. Once it has ended nothing can tell, and a
     clean `check` proves nothing: compare with an export from before the restore.
   - **Do not put one shard back to before the last split or merge that moved its rows**
-    ([the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+    ([the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+    [#1002](https://github.com/WasmKeep/wasmkeep/pull/1002)).
 
 - **With `--secrets-key`, the files of `wasmkeep feed` that hold an actor's data
   are private whatever the directory's default rights.** In 0.18.0 and 0.18.1
