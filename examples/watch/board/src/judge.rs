@@ -5,14 +5,17 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
-use wasmkeep_sdk::params;
+use wasmkeep_sdk::{Rows, params};
 use watch_checks::{
     Asked, Check, MAX_CLOCK_SKEW_MS, Outcome, PROBE_HEADER, Report, SIGNATURE_HEADER, TIME_HEADER,
     Work, is_sealed, minute, seal, turn,
 };
 
 use crate::access::Keys;
-use crate::{DAY_MS, HOUR_MS, JSON, TEXT, alerts, answer, exec, int, list, now, query, text};
+use crate::{
+    DAY_MS, HOUR_MS, JSON, STATEMENTS, TEXT, alerts, answer, exec, int, list, now, query, set,
+    setting, text,
+};
 
 /// A probe that sent nothing for this long is silent: its word no longer
 /// counts, and the others take its turns.
@@ -45,6 +48,7 @@ thread_local! {
 }
 
 pub(crate) fn probe(request: &IncomingRequest, out: ResponseOutparam, what: &str, keys: &Keys) {
+    STATEMENTS.set(0);
     let header = |name: &str| {
         let value = request.headers().get(name).into_iter().next()?;
         String::from_utf8(value).ok()
@@ -88,9 +92,8 @@ pub(crate) fn probe(request: &IncomingRequest, out: ResponseOutparam, what: &str
             work(name, keys).and_then(|w| serde_json::to_string(&w).map_err(|e| e.to_string()))
         }
         _ => match serde_json::from_slice::<Report>(&body) {
-            Ok(r) if is_ours(name, &r, keys) => {
-                take(name, time, &r, keys).map(|()| "{}".to_owned())
-            }
+            Ok(r) if is_ours(name, &r, keys) => take(name, time, &r, keys)
+                .map(|()| serde_json::json!({ "statements": STATEMENTS.get() }).to_string()),
             _ => return answer(out, 400, TEXT, &[], "not a report of a turn\n"),
         },
     };
@@ -201,12 +204,7 @@ fn take(name: &str, sent: u64, report: &Report, keys: &Keys) -> Result<(), Strin
                 "UPDATE probes SET turn = ?2 WHERE name = ?1",
                 &params![name, turn],
             )?;
-            // One word on each check, and only on those it was given.
-            for id in &report.given {
-                if let Some(outcome) = report.results.iter().find(|o| o.id == *id) {
-                    changed |= record(name, outcome, &awake)?;
-                }
-            }
+            changed |= record(name, report, &awake)?;
             Ok(changed)
         },
         |changed| *changed,
@@ -251,10 +249,10 @@ pub(crate) fn silence(keys: &Keys, news: Option<(&str, i64)>) -> Result<bool, St
             }
         }
         let minutes = (now - oldest) / 60_000;
-        alerts::add(
+        alerts::add_all(&[(
             "probe",
-            &format!("Watch itself was away for about {minutes} minutes."),
-        )?;
+            format!("Watch itself was away for about {minutes} minutes."),
+        )])?;
         changed = true;
     }
     for (name, _) in &keys.probes {
@@ -266,7 +264,7 @@ pub(crate) fn silence(keys: &Keys, news: Option<(&str, i64)>) -> Result<bool, St
                 &params![name.as_str(), sent, now],
             )?;
             if was.is_some_and(|(_, silent)| *silent) {
-                alerts::add("probe", &format!("Probe {name} reports again."))?;
+                alerts::add_all(&[("probe", format!("Probe {name} reports again."))])?;
                 changed = true;
             }
             continue;
@@ -285,10 +283,10 @@ pub(crate) fn silence(keys: &Keys, news: Option<(&str, i64)>) -> Result<bool, St
                     &params![name.as_str()],
                 )?;
                 let minutes = (now - last) / 60_000;
-                alerts::add(
+                alerts::add_all(&[(
                     "probe",
-                    &format!("No news from probe {name} for {minutes} minutes."),
-                )?;
+                    format!("No news from probe {name} for {minutes} minutes."),
+                )])?;
                 changed = true;
             }
             Some(_) => {}
@@ -323,33 +321,37 @@ pub(crate) fn state(before: &str, words: &Words, retries: u32) -> &'static str {
     }
 }
 
-fn words(check: &Check, awake: &[String]) -> Result<Words, String> {
-    let rows = query(
-        "SELECT probe, at, ok, fails FROM seen WHERE id = ?1",
-        &params![check.id.as_str()],
-    )?;
+/// One probe's last word on a check, as `seen` keeps it.
+struct Word {
+    probe: String,
+    at: i64,
+    ok: Option<i64>,
+    fails: i64,
+}
+
+fn words(check: &Check, said: &[Word], awake: &[String], now: i64) -> Words {
     // A word is good until its probe's turn has come twice again.
     let period = i64::try_from(check.every_s()).unwrap_or(0) * 1_000;
     let probes = i64::try_from(awake.len()).unwrap_or(1);
-    let since = now() - period * (probes + 1) - 120_000;
+    let since = now - period * (probes + 1) - 120_000;
     let mut words = Words {
         able: awake.len(),
         ..Words::default()
     };
-    for i in 0..rows.len() {
-        if !awake.contains(&text(&rows, i, "probe")) || int(&rows, i, "at").unwrap_or(0) < since {
+    for word in said {
+        if !awake.contains(&word.probe) || word.at < since {
             continue;
         }
-        match int(&rows, i, "ok") {
+        match word.ok {
             None => words.able -= 1,
             Some(1) => words.working += 1,
             Some(_) => {
                 words.failing += 1;
-                words.fails += u32::try_from(int(&rows, i, "fails").unwrap_or(0)).unwrap_or(0);
+                words.fails += u32::try_from(word.fails).unwrap_or(0);
             }
         }
     }
-    Ok(words)
+    words
 }
 
 /// A probe's text, on one line and short.
@@ -357,146 +359,335 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
-/// Records one result. True if the state of its check changed.
-fn record(probe: &str, outcome: &Outcome, awake: &[String]) -> Result<bool, String> {
-    let id = outcome.id.as_str();
-    let rows = query(
-        "SELECT json, state, since, cert_told, unable, unable_told FROM checks WHERE id = ?1",
-        &params![id],
-    )?;
-    let Some(check) = list::check(&rows, 0) else {
-        return Ok(false); // taken off the list meanwhile
-    };
-    let now = now();
-    let detail = clean(&outcome.detail);
-    exec(
-        "INSERT INTO seen (id, probe, at, ok, fails, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (id, probe) DO UPDATE SET at = ?3, ok = ?4, detail = ?6,
-         fails = CASE ?4 WHEN 0 THEN fails + 1 ELSE 0 END",
-        &params![
-            id,
-            probe,
-            now,
-            outcome.ok.map(i64::from),
-            i64::from(outcome.ok == Some(false)),
-            detail.as_str()
-        ],
-    )?;
-    let words = words(&check, awake)?;
-    if outcome.ok.is_none() {
-        // Nobody watches a check that no probe can make: say so, once.
-        let times = int(&rows, 0, "unable").unwrap_or(0) + 1;
-        let told = int(&rows, 0, "unable_told") == Some(1);
-        let tell = !told && words.able == 0 && times >= UNABLE;
-        exec(
-            "UPDATE checks SET unable = ?2, unable_told = max(unable_told, ?3),
-             detail = CASE WHEN ?4 = 0 THEN ?5 ELSE detail END WHERE id = ?1",
-            &params![
-                id,
-                times,
-                i64::from(tell),
-                i64::try_from(words.able).unwrap_or(0),
-                detail.as_str()
-            ],
-        )?;
-        if tell {
-            let name = &check.name;
-            alerts::add(
-                "unable",
-                &format!("NOT WATCHED: {name}: no probe can make this check: {detail}."),
-            )?;
-        }
-        return Ok(tell);
+/// Records what one report says: one word on each check, and only on those it
+/// was given. True if the state of any check changed.
+///
+/// When a machine falls, everything on it is down in the same report, and
+/// that one must not be the one that fails. So the work in the database does
+/// not grow with the report: what is needed is read at once, decided here,
+/// and written with one statement for each table.
+fn record(probe: &str, report: &Report, awake: &[String]) -> Result<bool, String> {
+    let results: HashMap<&str, &Outcome> = report
+        .results
+        .iter()
+        .rev() // the first word on a check is the one that stays
+        .map(|o| (o.id.as_str(), o))
+        .collect();
+    let given: Vec<&str> = report
+        .given
+        .iter()
+        .map(String::as_str)
+        .filter(|id| results.contains_key(id))
+        .collect();
+    if given.is_empty() {
+        return Ok(false);
     }
-    let before = text(&rows, 0, "state");
-    let after = state(&before, &words, check.retries);
-    let mut changed = after != before;
-    if changed {
+    let ids = serde_json::json!(given).to_string();
+    let mut said: HashMap<String, Vec<Word>> = HashMap::new();
+    let rows = query(
+        "SELECT id, probe, at, ok, fails FROM seen WHERE id IN (SELECT value FROM json_each(?1))",
+        &params![ids.as_str()],
+    )?;
+    for i in 0..rows.len() {
+        said.entry(text(&rows, i, "id")).or_default().push(Word {
+            probe: text(&rows, i, "probe"),
+            at: int(&rows, i, "at").unwrap_or(0),
+            ok: int(&rows, i, "ok"),
+            fails: int(&rows, i, "fails").unwrap_or(0),
+        });
+    }
+    // Taken off the list meanwhile: not in the rows, and so left out.
+    let rows = query(
+        "SELECT id, json, state, since, detail, ms, cert_until, cert_told, unable, unable_told
+         FROM checks WHERE id IN (SELECT value FROM json_each(?1))",
+        &params![ids.as_str()],
+    )?;
+    let now = now();
+    let mut done = Done::default();
+    for i in 0..rows.len() {
+        let id = text(&rows, i, "id");
+        if let (Some(check), Some(outcome)) = (list::check(&rows, i), results.get(id.as_str())) {
+            let said = said.entry(id).or_default();
+            done.judge(
+                probe,
+                &Before::read(&rows, i, check),
+                outcome,
+                said,
+                awake,
+                now,
+            );
+        }
+    }
+    done.write(probe, now)
+}
+
+/// A check before a word on it.
+struct Before {
+    check: Check,
+    state: String,
+    since: Option<i64>,
+    detail: String,
+    ms: Option<i64>,
+    cert_until: Option<i64>,
+    cert_told: Option<i64>,
+    unable: i64,
+    unable_told: bool,
+}
+
+impl Before {
+    fn read(rows: &Rows, i: usize, check: Check) -> Self {
+        Self {
+            check,
+            state: text(rows, i, "state"),
+            since: int(rows, i, "since"),
+            detail: text(rows, i, "detail"),
+            ms: int(rows, i, "ms"),
+            cert_until: int(rows, i, "cert_until"),
+            cert_told: int(rows, i, "cert_told"),
+            unable: int(rows, i, "unable").unwrap_or(0),
+            unable_told: int(rows, i, "unable_told") == Some(1),
+        }
+    }
+}
+
+/// What a report changes: the rows to write, each table's as SQL reads them
+/// from one JSON array.
+#[derive(Default)]
+struct Done {
+    seen: Vec<(String, Option<i64>, i64, String)>,
+    checks: Vec<Row>,
+    /// Check, new state, why.
+    events: Vec<(String, &'static str, String)>,
+    /// Check, and 1 if it is down.
+    history: Vec<(String, i64)>,
+    alerts: Vec<(&'static str, String)>,
+    changed: bool,
+}
+
+/// A row of `checks`, without what the list gives: id, state, since, detail,
+/// ms, cert_until, cert_told, unable, unable_told.
+type Row = (
+    String,
+    String,
+    Option<i64>,
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    i64,
+);
+
+impl Done {
+    /// Takes the word of `probe` on one check, and decides what follows.
+    fn judge(
+        &mut self,
+        probe: &str,
+        before: &Before,
+        outcome: &Outcome,
+        said: &mut Vec<Word>,
+        awake: &[String],
+        now: i64,
+    ) {
+        let Before { check, .. } = before;
+        let id = check.id.as_str();
+        let said_detail = clean(&outcome.detail);
+        let last = said.iter().position(|w| w.probe == probe);
+        let last = last.map(|i| said.swap_remove(i));
+        let fails = match outcome.ok {
+            Some(false) => last.map_or(0, |w| w.fails) + 1,
+            _ => 0,
+        };
+        let ok = outcome.ok.map(i64::from);
+        said.push(Word {
+            probe: probe.to_owned(),
+            at: now,
+            ok,
+            fails,
+        });
+        self.seen
+            .push((id.to_owned(), ok, fails, said_detail.clone()));
+        let words = words(check, said, awake, now);
+        let Before {
+            mut since,
+            mut ms,
+            mut cert_until,
+            mut cert_told,
+            ..
+        } = *before;
+        let mut after = before.state.as_str();
+        let mut detail = before.detail.as_str();
+        let (mut unable, mut unable_told) = (0, false);
+        if outcome.ok.is_none() {
+            // Nobody watches a check that no probe can make: say so, once.
+            unable = before.unable + 1;
+            let tell = !before.unable_told && words.able == 0 && unable >= UNABLE;
+            unable_told = before.unable_told || tell;
+            if words.able == 0 {
+                detail = &said_detail;
+            }
+            if tell {
+                let name = &check.name;
+                self.alerts.push((
+                    "unable",
+                    format!("NOT WATCHED: {name}: no probe can make this check: {said_detail}."),
+                ));
+                self.changed = true;
+            }
+        } else {
+            let new = state(&before.state, &words, check.retries);
+            after = new;
+            if new != before.state {
+                self.change(before, new, &said_detail, words.failing == 1, now);
+                since = Some(now);
+            }
+            ms = i64::try_from(outcome.ms).ok();
+            // The page shows why it fails while it fails; else, the last
+            // answer.
+            if outcome.ok == Some(false) || words.failing == 0 {
+                detail = &said_detail;
+            }
+            if let Some(until) = outcome.cert_until {
+                cert_until = Some(until);
+                let days = (until.saturating_mul(1_000) - now) / DAY_MS;
+                // Once a day until it is renewed. By time, not by
+                // certificate: two machines behind one name may show two.
+                let today = cert_told.is_some_and(|at| now - at < DAY_MS);
+                if days < i64::from(check.cert_days()) && !today {
+                    cert_told = Some(now);
+                    let name = &check.name;
+                    self.alerts.push((
+                        "certificate",
+                        format!("Certificate of {name}: {days} days left."),
+                    ));
+                    self.changed = true;
+                }
+            }
+            if after != "unknown" {
+                self.history
+                    .push((id.to_owned(), i64::from(after == "down")));
+            }
+        }
+        self.checks.push((
+            id.to_owned(),
+            after.to_owned(),
+            since,
+            detail.to_owned(),
+            ms,
+            cert_until,
+            cert_told,
+            unable,
+            i64::from(unable_told),
+        ));
+    }
+
+    /// Notes that a check changed its state, and tells who should know.
+    fn change(
+        &mut self,
+        before: &Before,
+        after: &'static str,
+        detail: &str,
+        alone: bool,
+        now: i64,
+    ) {
+        let check = &before.check;
         let label = if check.group.is_empty() {
             check.name.clone()
         } else {
             format!("{} ({})", check.name, check.group)
         };
-        let one = if words.failing == 1 {
+        let one = if alone {
             ". Seen by one place only"
         } else {
             ""
         };
-        exec(
-            "UPDATE checks SET state = ?2, since = ?3 WHERE id = ?1",
-            &params![id, after, now],
-        )?;
+        self.changed = true;
         // That a new check works is no news.
-        if (before.as_str(), after) != ("unknown", "up") {
-            let why = if after == "down" {
-                format!("{detail}{one}")
-            } else {
-                String::new()
-            };
-            exec(
-                "INSERT INTO events (at, id, state, detail) VALUES (?1, ?2, ?3, ?4)",
-                &params![now, id, after, why],
-            )?;
+        if (before.state.as_str(), after) == ("unknown", "up") {
+            return;
         }
-        exec(
-            "DELETE FROM events WHERE seq <= (SELECT max(seq) FROM events) - ?1",
-            &params![EVENTS],
-        )?;
-        match (before.as_str(), after) {
-            (_, "down") => alerts::add("down", &format!("DOWN: {label}: {detail}{one}."))?,
+        let why = if after == "down" {
+            format!("{detail}{one}")
+        } else {
+            String::new()
+        };
+        self.events.push((check.id.clone(), after, why));
+        match (before.state.as_str(), after) {
+            (_, "down") => self
+                .alerts
+                .push(("down", format!("DOWN: {label}: {detail}{one}."))),
             ("down", "up") => {
-                let minutes = int(&rows, 0, "since").map_or(0, |s| (now - s) / 60_000);
-                alerts::add("up", &format!("Up again: {label}, after {minutes} min."))?;
+                let minutes = before.since.map_or(0, |s| (now - s) / 60_000);
+                self.alerts
+                    .push(("up", format!("Up again: {label}, after {minutes} min.")));
             }
             _ => {}
         }
     }
-    // The page shows why it fails while it fails; else, the last answer.
-    exec(
-        "UPDATE checks SET unable = 0, unable_told = 0, ms = ?2, detail = CASE WHEN ?3 = 1 OR ?4 = 0 THEN ?5 ELSE detail END WHERE id = ?1",
-        &params![
-            id,
-            i64::try_from(outcome.ms).unwrap_or(0),
-            i64::from(outcome.ok == Some(false)),
-            i64::try_from(words.failing).unwrap_or(0),
-            detail.as_str()
-        ],
-    )?;
-    if let Some(until) = outcome.cert_until {
-        let days = (until * 1_000 - now) / DAY_MS;
-        // Once a day until it is renewed. By time, not by certificate: two
-        // machines behind one name may show two.
-        let today = int(&rows, 0, "cert_told").is_some_and(|at| now - at < DAY_MS);
-        let tell = days < i64::from(check.cert_days()) && !today;
+
+    /// Writes it all, one statement a table.
+    fn write(self, probe: &str, now: i64) -> Result<bool, String> {
         exec(
-            "UPDATE checks SET cert_until = ?2, cert_told = CASE ?3 WHEN 1 THEN ?4 ELSE cert_told END WHERE id = ?1",
-            &params![id, until, i64::from(tell), now],
+            "INSERT INTO seen (id, probe, at, ok, fails, detail)
+             SELECT value ->> 0, ?2, ?3, value ->> 1, value ->> 2, value ->> 3
+             FROM json_each(?1) WHERE true
+             ON CONFLICT (id, probe) DO UPDATE SET at = excluded.at, ok = excluded.ok,
+             fails = excluded.fails, detail = excluded.detail",
+            &params![json(&self.seen)?, probe, now],
         )?;
-        if tell {
-            let name = &check.name;
-            alerts::add(
-                "certificate",
-                &format!("Certificate of {name}: {days} days left."),
+        exec(
+            "UPDATE checks SET (state, since, detail, ms, cert_until, cert_told, unable, unable_told) =
+             (new.value ->> 1, new.value ->> 2, new.value ->> 3, new.value ->> 4, new.value ->> 5,
+              new.value ->> 6, new.value ->> 7, new.value ->> 8)
+             FROM json_each(?1) AS new WHERE checks.id = new.value ->> 0",
+            &params![json(&self.checks)?],
+        )?;
+        if !self.events.is_empty() {
+            exec(
+                "INSERT INTO events (at, id, state, detail)
+                 SELECT ?2, value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1)",
+                &params![json(&self.events)?, now],
             )?;
-            changed = true;
+            exec(
+                "DELETE FROM events WHERE seq <= (SELECT max(seq) FROM events) - ?1",
+                &params![EVENTS],
+            )?;
         }
+        alerts::add_all(&self.alerts)?;
+        if !self.history.is_empty() {
+            exec(
+                "INSERT INTO history (span, id, at, n, bad)
+                 SELECT s.value ->> 0, h.value ->> 0, s.value ->> 1, 1, h.value ->> 1
+                 FROM json_each(?1) AS h, json_each(?2) AS s WHERE true
+                 ON CONFLICT (span, id, at) DO UPDATE SET n = n + 1, bad = bad + excluded.bad",
+                &params![
+                    json(&self.history)?,
+                    serde_json::json!([["h", now / HOUR_MS], ["d", now / DAY_MS]]).to_string()
+                ],
+            )?;
+        }
+        forget(now)?;
+        Ok(self.changed)
     }
-    if after == "unknown" {
-        return Ok(changed);
+}
+
+fn json(rows: &impl serde::Serialize) -> Result<String, String> {
+    serde_json::to_string(rows).map_err(|e| e.to_string())
+}
+
+/// Deletes the hours and days that are too old, once an hour.
+fn forget(now: i64) -> Result<(), String> {
+    let hour = now / HOUR_MS;
+    if setting("forgot")? == hour {
+        return Ok(());
     }
-    for (span, length, keep) in [("h", HOUR_MS, HOURS), ("d", DAY_MS, DAYS)] {
-        let at = now / length;
+    for (span, oldest) in [("h", hour - HOURS), ("d", now / DAY_MS - DAYS)] {
         exec(
-            "INSERT INTO history (span, id, at, n, bad) VALUES (?1, ?2, ?3, 1, ?4)
-             ON CONFLICT (span, id, at) DO UPDATE SET n = n + 1, bad = bad + ?4",
-            &params![span, id, at, i64::from(after == "down")],
-        )?;
-        exec(
-            "DELETE FROM history WHERE span = ?1 AND id = ?2 AND at < ?3",
-            &params![span, id, at - keep],
+            "DELETE FROM history WHERE span = ?1 AND id IN (SELECT id FROM checks) AND at < ?2",
+            &params![span, oldest],
         )?;
     }
-    Ok(changed)
+    set("forgot", hour)
 }
 
 #[cfg(test)]

@@ -17,12 +17,20 @@ pub(crate) fn webhook() -> Option<String> {
     env::get("WEBHOOK_URL").filter(|u| u.starts_with("https://") || u.starts_with("http://"))
 }
 
-/// Keeps an alert, to send if there is a webhook now: one that is set later
-/// does not get the past.
-pub(crate) fn add(kind: &str, text: &str) -> Result<(), String> {
+/// Keeps alerts (kind and text), to send if there is a webhook now: one that
+/// is set later does not get the past.
+pub(crate) fn add_all(alerts: &[(&str, String)]) -> Result<(), String> {
+    if alerts.is_empty() {
+        return Ok(());
+    }
     exec(
-        "INSERT INTO alerts (at, kind, text, sent) VALUES (?1, ?2, ?3, ?4)",
-        &params![now(), kind, text, i64::from(webhook().is_none())],
+        "INSERT INTO alerts (at, kind, text, sent)
+         SELECT ?2, value ->> 0, value ->> 1, ?3 FROM json_each(?1)",
+        &params![
+            serde_json::json!(alerts).to_string(),
+            now(),
+            i64::from(webhook().is_none())
+        ],
     )?;
     exec(
         "DELETE FROM alerts WHERE seq <= (SELECT max(seq) FROM alerts) - ?1",

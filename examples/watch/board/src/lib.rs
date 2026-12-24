@@ -30,6 +30,8 @@ mod judge;
 mod list;
 mod status;
 
+use std::cell::Cell;
+
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
 use wasmkeep_sdk::{Actor, Rows, Value, actors, now_ms, params, storage};
 
@@ -42,11 +44,20 @@ pub(crate) fn now() -> i64 {
     i64::try_from(now_ms()).unwrap_or(i64::MAX)
 }
 
+thread_local! {
+    /// Statements run in this event. A report's answer says it, so that a
+    /// test can hold it down: each is a call to the host, and an event may
+    /// use only so much time.
+    pub(crate) static STATEMENTS: Cell<u32> = const { Cell::new(0) };
+}
+
 pub(crate) fn exec(sql: &str, params: &[Value]) -> Result<u64, String> {
+    STATEMENTS.set(STATEMENTS.get() + 1);
     storage::exec(sql, params).map_err(|e| e.message)
 }
 
 pub(crate) fn query(sql: &str, params: &[Value]) -> Result<Rows, String> {
+    STATEMENTS.set(STATEMENTS.get() + 1);
     storage::query(sql, params).map_err(|e| e.message)
 }
 
@@ -84,6 +95,7 @@ pub(crate) fn transaction<T>(
     exec("BEGIN", &[])?;
     let done = work().and_then(|value| {
         if durable(&value) {
+            STATEMENTS.set(STATEMENTS.get() + 1);
             storage::exec_durable("COMMIT", &[]).map_err(|e| e.message)?;
         } else {
             exec("COMMIT", &[])?;
