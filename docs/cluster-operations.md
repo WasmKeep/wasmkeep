@@ -763,7 +763,10 @@ Every node of the app reads the requests once per heartbeat (3 s):
   alarm go, the bucket records an empty database at the head of the
   actor's history, and its older history is erased. A request read twice
   (its key could not be deleted, or two nodes acted) is carried out once:
-  the empty database records the request.
+  the empty database records the request. One that has ended, for whatever
+  reason, deletes nothing any more. If the command answers "no such actor ...
+  nothing was deleted", that is true of what existed when you asked; an actor
+  created at that address while the command still waited may have been deleted.
 
 The next event to the address starts a new, empty actor; under `existing`
 it still counts as existing ([ADR 0010](adr/0010-who-may-create-an-actor.md))

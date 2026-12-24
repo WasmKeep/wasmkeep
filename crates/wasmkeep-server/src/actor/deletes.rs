@@ -16,8 +16,11 @@
 //! those: so a request found carried out whose outcome is already written,
 //! or whose key is gone, is dropped with no upload, since one above the
 //! delete's reset would keep the actor from ever being ended (ADR 0054,
-//! amendment 17). A request still pending with no outcome is fenced and
-//! ended as before. The node that ended a request keeps the actor while
+//! amendment 17). The job looks at the request again under its hold, before
+//! it deletes anything: a request that ended meanwhile deletes nothing, and
+//! one whose state cannot be read waits for a later pass. A request found
+//! carried out and still pending with no outcome is fenced and ended as
+//! before. The node that ended a request keeps the actor while
 //! its outcome or the key's delete fails, so its next pass ends it again
 //! under the same hold, with no upload.
 
@@ -48,8 +51,8 @@ pub(super) enum Deleted {
     /// The delete is in the bucket (now, or by an earlier run of this
     /// request or a later one).
     Done,
-    /// Carried out and already ended (its outcome written, or its key
-    /// gone): nothing written by this job.
+    /// Already ended (its outcome written, or its key gone), whatever
+    /// became of it: nothing written by this job.
     Ended,
     /// No such actor: nothing to delete, nothing created.
     NoSuchActor,
@@ -112,21 +115,26 @@ impl ActorState {
             Ok(read) => read,
             Err(e) => return Deleted::Refused(format!("reading the database: {e}")),
         };
+        // Looked at again now that this hold keeps every other node off the
+        // actor: since this node listed the request, or last looked, another
+        // may have ended it, and the actor been created again since. That
+        // life carries no mark of a request that found no actor, nor of one
+        // whose mark went with the record (ADR 0054), and whoever sent the
+        // request was told how it ended.
+        let ended = match &self.cluster {
+            Some(cluster) => cluster.delete_request_ended(&key).await,
+            None => Ok(false),
+        };
+        if matches!(ended, Ok(true)) {
+            // Nothing written, if it was carried out too: an upload here
+            // would be a write above the delete's reset, after which the
+            // actor is never ended (ADR 0054, section 2).
+            return Deleted::Ended;
+        }
         if carried_out(marker.as_deref(), at_ms, &id) {
-            // An outcome exists only once a hold's reset was acknowledged
-            // or a hold that found it carried out fenced: such a request
-            // (or one whose key is gone) needs no fence of this hold, and
-            // an upload here would be a write above the delete's reset,
-            // after which the actor is never ended (ADR 0054, section 2).
-            // Pending with no outcome, or no answer: fenced, as before.
-            if let Some(cluster) = &self.cluster {
-                match cluster.delete_request_ended(&key).await {
-                    Ok(true) => return Deleted::Ended,
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::debug!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), error = %e, "delete request: listing it failed; fenced as pending");
-                    }
-                }
+            // Pending with no outcome, or no answer: fenced.
+            if let Err(e) = &ended {
+                tracing::debug!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), error = %e, "delete request: listing it failed; fenced as pending");
             }
             // What was restored is the state only once this hold's own
             // upload ends the history: until then an earlier holder's
@@ -161,6 +169,10 @@ impl ActorState {
                 }
             }
             return Deleted::Done;
+        }
+        // Not known to be pending: nothing is deleted on a doubt.
+        if let Err(e) = ended {
+            return Deleted::Refused(format!("listing the request: {e}"));
         }
         // A replacement after submission makes this pending request stale.
         // Use bucket time for delete labels, as operator restores do.
@@ -387,7 +399,7 @@ async fn delete_one(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, intent: &
             }
         }
         Deleted::Ended => {
-            tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), request_ms = at, "delete request: carried out and ended already");
+            tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), request_ms = at, "delete request: ended already");
             // Its outcome is there (or it is gone): the key deleted, if
             // left behind, and forgotten; kept as for `Done` otherwise.
             if cluster.end_delete_request(intent, None).await {
