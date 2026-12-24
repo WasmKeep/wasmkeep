@@ -159,6 +159,13 @@ or mismatched head/checksum also causes verification to fail. `--run ID`
 selects an older run; `--sample N` checks a random subset and explicitly
 records partial verification (of files too, below). Use full verification before a restore drill.
 
+From 0.19, `backup list` and `backup verify` say which version of `wasmkeep` wrote
+the run (`written by 0.19.0`; an older one says nothing of itself). Look there
+before you encrypt an app: a backup job that runs an older version can no longer back
+it up. It is for you to read, and nothing is refused by it. It tells of the runs in
+this archive only, not of a job that writes to another, or has not run since. An
+older `wasmkeep` reads such a run as before.
+
 Threat model: verify detects corruption and inconsistent edits. Protected
 chunk and app records bind expected actor membership and copied/failed status.
 There is no key and no signature: an attacker who can rewrite the whole archive,

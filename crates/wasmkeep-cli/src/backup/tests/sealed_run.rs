@@ -95,6 +95,7 @@ async fn a_run_of_an_encrypted_app_is_format_3_and_any_other_stays_as_it_was() {
     let id = app.create(&[&app.file]).await.unwrap();
     let run = run_of(&app, &id).await;
     assert_eq!(run.complete["format"], 3);
+    assert_eq!(run.complete["written_by"], wasmkeep_cluster::VERSION);
     known(&run.apps[0], &["floor", "state_keys"]);
     let actor = disk_actor(&run.actors[0]).unwrap();
     object(&actor, &["sealed"]);

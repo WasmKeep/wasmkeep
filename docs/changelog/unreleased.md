@@ -38,9 +38,14 @@
   `--secrets-key`, and `--from-secrets-key` where the backup has another. It comes
   back encrypted. A backup of one carries its data keys, wrapped, and needs the
   secrets key alone. It is backup format 3, which a `wasmkeep` before 0.19 refuses;
-  every other backup is written as before
+  it reads every other backup as before
   ([restoring one](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
+- **A backup says which version wrote it:** `backup list` and `backup verify` show it.
+  Look there for a backup job that still runs an older version before you encrypt an
+  app. An older `wasmkeep` reads such a backup as before
+  ([more](../deploy/backup-and-restore.md#online-archives),
+  [#1013](https://github.com/WasmKeep/wasmkeep/pull/1013)).
 
 ### Changed
 
