@@ -789,3 +789,77 @@ async fn a_node_starts_no_call_sent_too_long_ago() {
         assert_eq!(r.body.trim(), count, "{what}");
     }
 }
+
+/// How often `t/x` has run an alarm, and when its next one is, by its database in
+/// the bucket: nobody asks the actor.
+async fn alarms_run(store: &Store) -> (i64, Option<u64>) {
+    let stage = actor_restore_stage(store, "x").await;
+    let (mut runs, mut next) = (-1, None);
+    super::incarnations::edited("x", &stage, |db| {
+        let rows = db.query("SELECT count(*) FROM attempts", &[]).unwrap();
+        if let Some(wasmkeep_storage::SqlValue::Integer(n)) = rows.values[0].first() {
+            runs = *n;
+        }
+        next = db.alarm().unwrap();
+    });
+    (runs, next)
+}
+
+/// A restored actor finds out in its first event that it was put back. A part of
+/// a sharded map is waited for by others, so the restore gives it one, whether
+/// the moment it was put back to has no alarm or one far off: after the wait,
+/// also when the node that did the restore died as soon as it was done. Any other
+/// actor keeps what it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_part_of_a_map_wakes_though_nobody_calls_it() {
+    for (part, far, node_goes) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let case = format!("part of a map: {part}, far alarm: {far}, its node goes: {node_goes}");
+        let store: Store = Arc::new(InMemory::new());
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+        let seen_by_a: Store = flaky.clone();
+        let a = waits("a", dirs.0.path(), &seen_by_a).await;
+        write(a.addr).await;
+        let mut stage = actor_restore_stage(&store, "x").await;
+        let later = far.then(|| now_ms() + 10 * 24 * 3_600_000);
+        if let Some(at) = later {
+            stage = super::incarnations::edited("x", &stage, |db| db.set_alarm(at).unwrap());
+        }
+        if part {
+            stage = super::incarnations::edited("x", &stage, |db| {
+                for sql in [
+                    "CREATE TABLE wasmkeep_shard_meta (id INTEGER)",
+                    "INSERT INTO wasmkeep_shard_meta VALUES (1)",
+                ] {
+                    db.exec(sql, &[]).unwrap();
+                }
+            });
+        }
+        restore(&store, "x", 1, &stage).await;
+        // Dead for everybody else: it writes nothing more, not even that it goes.
+        flaky.down.store(node_goes, Ordering::SeqCst);
+        assert_eq!(alarms_run(&store).await.0, 0, "{case}: too early");
+        let _b = if node_goes {
+            Some(waits("b", dirs.1.path(), &store).await)
+        } else {
+            None
+        };
+        if part {
+            let deadline = std::time::Instant::now() + Duration::from_secs(40);
+            while alarms_run(&store).await.0 == 0 {
+                assert!(std::time::Instant::now() < deadline, "{case}: never woke");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        } else {
+            tokio::time::sleep(WAIT + Duration::from_secs(3)).await;
+            assert_eq!(alarms_run(&store).await, (0, later), "{case}");
+        }
+    }
+}

@@ -2,7 +2,7 @@
 //! 2026-12-18): the keeper's policy over the same world as the changes'
 //! model, with its readings between every step of every change, faults,
 //! and restores of each actor.
-use super::repairs::{Frame, restored, restored_with};
+use super::repairs::{Frame, left, restored};
 use super::*;
 use crate::shard::auto::{self, AutoState, AutoStatus, Policy};
 use std::collections::BTreeSet;
@@ -456,20 +456,17 @@ fn a_policy_on_without_an_alarm_is_woken_by_any_keeper_event() {
 ///   give-up and its margin, it stops on it (`check`, line `grant`).
 /// - A keeper put back between the two changes is stopped by `rewound`.
 /// - A target put back behind a source past its commit (#786) is `check`'s
-///   line `lost` at the restore. The cases where it is the only line, that
-///   `check` read as clean before, are exactly the 8 of a split where the
-///   target goes back to each frame before it opened, from the base where
-///   the source is finishing (in the split's history, and in the split and
-///   merge's when a base falls there). (The others are a merge's target,
-///   shard 0, put back to before the merge, already unclean by
-///   `ungranted`.) A merge's target put back to before the split, serving
-///   the whole range from that point, is `stale`. None is left that `check`
-///   reads as clean: a map clean at the restore settles.
+///   line `lost` at the restore. A merge's target put back to before the
+///   split, serving the whole range from that point, is `stale`. None is left
+///   that `check` reads as clean: a map clean at the restore settles.
+/// - The directory put back: the keeper is not confirmed, and reads nothing
+///   until a repair (ADR 0058, section 4).
+///
+/// The actors put back do not know it, as under a version before ADR 0058.
 #[test]
 fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
     let mut total: BTreeMap<String, u64> = BTreeMap::new();
     let mut starts = 0;
-    let mut lost: Vec<String> = Vec::new();
     for (name, history) in [
         ("split", auto_frames(34, false)),
         ("split and merge", auto_frames(34, true)),
@@ -488,9 +485,6 @@ fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
                     let case = format!("{name}, base {base}, {who} put back to frame {t}");
                     let (what, started) = restore_case(&f[base], &c, &who, &f[t], &case);
                     starts += usize::from(started);
-                    if what.contains("lost alone") {
-                        lost.push(case.clone());
-                    }
                     *total.entry(what).or_default() += 1;
                 }
             }
@@ -499,21 +493,11 @@ fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
     eprintln!("restores ({starts} started from a clean map): {total:#?}");
     assert!(starts > 0, "no change started: {total:?}");
     assert!(total.keys().any(|k| k.contains("rewound")), "{total:?}");
+    assert!(total.keys().any(|k| k.contains("unconfirmed")), "{total:?}");
     assert!(total.keys().any(|k| k.contains("line grant")), "{total:?}");
-    // Each history's split, from the one base where its source is
-    // finishing: its target put back to each frame before it opened.
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for case in &lost {
-        let (at, frame) = case.rsplit_once(" put back to frame ").unwrap();
-        groups.entry(at.into()).or_default().push(frame.into());
-    }
-    assert!(!groups.is_empty(), "{total:?}");
-    for (at, frames) in &groups {
-        assert!(at.ends_with(&format!(", {}", shard(1))), "{at}: {lost:?}");
-        let expected: Vec<String> = (0..8).map(|t| t.to_string()).collect();
-        assert_eq!(frames, &expected, "{at}: {total:?}");
-    }
-    assert!(groups.keys().any(|k| k.starts_with("split, ")), "{lost:?}");
+    // A target put back behind a source past its commit: each frame of it is in
+    // `a_target_put_back_behind_a_committed_source_recovers_or_is_lost`.
+    assert!(total.keys().any(|k| k.contains("lost")), "{total:?}");
     for k in total.keys() {
         // A map `check` finds clean at the restore is stopped by:
         // - a keeper put back: a shard numbered past its `next_shard`
@@ -540,7 +524,7 @@ fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
 /// One restore: returns its outcome, and whether the policy started a
 /// change (from a clean map: anything else panics).
 fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) -> (String, bool) {
-    let w = restored(34, last, &[(who, back)]);
+    let w = left(34, last, &[(who, back)]);
     auto::replace_policy(
         &mut w.ctx(KEEPER, true),
         Policy {
@@ -629,6 +613,12 @@ fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) 
             w.keeper_busy()
         );
         what = "started, granted".into();
+    }
+    if what == "no change" && at_restore.iter().any(|l| l.starts_with("Unconfirmed")) {
+        // ADR 0058, section 4: the keeper goes by nothing until a repair has
+        // confirmed it. It looks again, and reads and starts nothing.
+        assert!(!w.keeper_busy() || busy, "{case}: {:?}", w.auto());
+        what = "unconfirmed".into();
     }
     if what == "no change" && !clean {
         // Neither stopped nor started over an unclean map: the keeper holds a
@@ -782,6 +772,7 @@ fn auto_frames(seed: u64, back: bool) -> (Vec<Frame>, Clients) {
 fn an_aside_range_is_reopened_or_dropped_only_under_the_hold() {
     let r = Run::new(35, small());
     let me = shard(0);
+    let who = || r.w.incarnation(&shard(0)).caller.unwrap().to_string();
     let (ranges, _) = node::ranges_in(&mut r.w.ctx(&me, true)).unwrap();
     let (lo, hi) = (ranges[0].lo, ranges[0].hi);
     let key = (0..)
@@ -813,8 +804,13 @@ fn an_aside_range_is_reopened_or_dropped_only_under_the_hold() {
         c.flush().unwrap();
     };
     let aside = |lo: u64, how: auto::AsideHow| {
-        r.w.deliver(DRIVER, &me, "aside", &auto::encode_aside(lo, hi, how))
-            .unwrap()
+        r.w.deliver(
+            DRIVER,
+            &me,
+            "aside",
+            &auto::encode_aside(lo, hi, &how, SHARDS - 1, &[]),
+        )
+        .unwrap()
     };
     let state = || node::ranges_in(&mut r.w.ctx(&me, true)).unwrap().0[0].state;
     set_aside();
@@ -834,11 +830,20 @@ fn an_aside_range_is_reopened_or_dropped_only_under_the_hold() {
     // Set aside again and dropped: fewer rows than it holds is refused.
     set_aside();
     r.w.set_hold(Some("m"));
-    assert_eq!(aside(lo, auto::AsideHow::Drop { rows: 0 }).0, 409);
+    assert_eq!(
+        aside(lo, auto::AsideHow::Drop { rows: 0, of: who() }).0,
+        409
+    );
     assert_eq!(state(), State::Aside);
     let mut calls = 0;
     loop {
-        let (s, b) = aside(lo, auto::AsideHow::Drop { rows: u64::MAX });
+        let (s, b) = aside(
+            lo,
+            auto::AsideHow::Drop {
+                rows: u64::MAX,
+                of: who(),
+            },
+        );
         assert_eq!(s, 200, "{}", String::from_utf8_lossy(&b));
         calls += 1;
         if Reader::new(&b).u64() == Some(1) {
@@ -849,7 +854,10 @@ fn an_aside_range_is_reopened_or_dropped_only_under_the_hold() {
     let (left, _) = node::ranges_in(&mut r.w.ctx(&me, true)).unwrap();
     assert!(left.iter().all(|x| x.lo != lo), "{left:?}");
     // Gone: a second drop finds no such range.
-    assert_eq!(aside(lo, auto::AsideHow::Drop { rows: 0 }).0, 409);
+    assert_eq!(
+        aside(lo, auto::AsideHow::Drop { rows: 0, of: who() }).0,
+        409
+    );
 }
 
 /// #850: a copy never opened (version 0, a target's copy set aside with
@@ -884,7 +892,7 @@ fn a_reopened_copy_never_opened_takes_the_maps_version() {
             DRIVER,
             &me,
             "aside",
-            &auto::encode_aside(lo, hi, auto::AsideHow::Reopen),
+            &auto::encode_aside(lo, hi, &auto::AsideHow::Reopen, SHARDS - 1, &[]),
         )
         .unwrap();
     assert_eq!((s, Reader::new(&b).u64()), (200, Some(1)));
@@ -1112,49 +1120,6 @@ fn a_keeper_behind_a_shard_stops_the_policy_rewound() {
     assert!(!r.w.any_change_row());
 }
 
-/// What each client key should read once a restored map has settled, with
-/// no write after the restore: the value of the shard that served its point
-/// at the restore (`serving`, or else a source's `closed` range), never a
-/// target's `incoming` copy. A key whose point no single shard serves is
-/// left out (`check` reports those).
-fn served_at_restore(w: &World, c: &Clients) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    for key in &c.keys {
-        let p = directory::point(key);
-        let holding = |state: State| -> Vec<u64> {
-            (0..SHARDS)
-                .filter(|n| {
-                    node::ranges_in(&mut w.ctx(&shard(*n), true))
-                        .unwrap()
-                        .0
-                        .iter()
-                        .any(|r| r.state == state && r.lo <= p && r.hi.is_none_or(|h| p < h))
-                })
-                .collect()
-        };
-        let serving = holding(State::Serving);
-        let one = match serving.as_slice() {
-            [n] => *n,
-            [] => match holding(State::Closed).as_slice() {
-                [n] => *n,
-                _ => continue,
-            },
-            _ => continue,
-        };
-        let rows = w
-            .ctx(&shard(one), true)
-            .query(
-                "SELECT value FROM wasmkeep_shard_kv WHERE key = ?1",
-                &[Value::Blob(key.clone())],
-            )
-            .unwrap();
-        out.insert(
-            key.clone(),
-            rows.first().and_then(|r| node::blob(r.first())),
-        );
-    }
-    out
-}
 fn short(v: &[u8]) -> String {
     String::from_utf8_lossy(&v[..v.len().min(8)]).into_owned()
 }
@@ -1188,248 +1153,6 @@ fn served_values(w: &World, expected: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Ve
         }
     }
     wrong
-}
-/// The round a target keeps for its change (`None`: no target row).
-fn target_round(w: &World, name: &str) -> Option<u64> {
-    w.change_row(name)
-        .filter(|r| r.side == change::Side::Target)
-        .map(|r| r.round)
-}
-
-/// Frames of one automatic split whose first seal reached the target but
-/// whose answer was lost, the target then unreachable until the source
-/// reopened its window: the target holds round 1's seal, then round 2's
-/// pages and seal (its first `open` calls lost), while the clients keep
-/// writing.
-fn reopened_frames(seed: u64) -> (Vec<Frame>, Clients) {
-    let mut r = Run::new(seed, small());
-    r.w.set_auto(Policy {
-        split_above: 200,
-        merge_below: 0,
-        max_shards: 2,
-        ..small_policy()
-    });
-    r.w.faults(true);
-    r.w.f.borrow_mut().script = Some(Box::new({
-        let mut seen_last = false;
-        let mut blocked = 0;
-        let mut opens = 0;
-        move |_, to, op, body| {
-            if op == "page" && !seen_last && Page::decode(body).is_ok_and(|p| p.last > 0) {
-                seen_last = true;
-                return Fate::LostAfter;
-            }
-            if seen_last && to == "kv/m.1" && blocked < 6 {
-                blocked += 1;
-                return Fate::LostBefore;
-            }
-            // The target then stays sealed in round 2 for a while.
-            if op == "open" && opens < 3 {
-                opens += 1;
-                return Fate::LostBefore;
-            }
-            Fate::Deliver
-        }
-    }));
-    let mut out = vec![r.w.frame()];
-    let mut started = false;
-    for _ in 0..5_000 {
-        let done = r.go(1, 1);
-        out.push(r.w.frame());
-        started |= r.w.any_change_row();
-        if started && done && r.w.quiescent() && r.w.map().entries.len() == 2 {
-            r.w.faults(false);
-            return (out, r.c);
-        }
-    }
-    panic!("the split did not end: {:?}", r.w.auto());
-}
-
-/// #686, item 1: a source put back to an older round of its change, while
-/// its target holds the copy (and seal) of a newer one. Each base is a frame
-/// of [`reopened_frames`] where the source is in round 2 and the target
-/// holds round 2's pages; the source is put back alone to every frame of
-/// round 1, with the policy off, and the world runs every alarm.
-///
-/// - The target never takes a page of a round older than one it holds: the
-///   round it keeps never goes down.
-/// - Once settled, every key reads what the shard serving it held at the
-///   restore: the restored source's rows, never the newer copy of a round
-///   the restore took back, nor a mix of the two.
-#[test]
-fn an_older_source_round_never_replaces_a_newer_copy() {
-    let seed = 36;
-    let (f, c) = reopened_frames(seed);
-    let (source, target) = (shard(0), shard(1));
-    // Each frame's source row and target row, as the bucket holds them.
-    let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
-        .iter()
-        .map(|fr| {
-            let w = restored(seed, fr, &[]);
-            (w.change_row(&source), w.change_row(&target))
-        })
-        .collect();
-    let round_of = |i: usize| rows[i].0.as_ref().map(|r| (r.step, r.round));
-    // The target's `have` at the reopening: round 2's pages come after it.
-    let first_two = (0..f.len())
-        .find(|i| round_of(*i).is_some_and(|(_, r)| r >= 2))
-        .expect("the source reopened");
-    let have_then = rows[first_two].1.as_ref().and_then(|r| r.have).unwrap_or(0);
-    let bases: Vec<usize> = (first_two..f.len())
-        .filter(|i| {
-            round_of(*i).is_some_and(|(s, r)| {
-                r >= 2
-                    && matches!(
-                        s,
-                        Step::Copying | Step::Closed | Step::Sealed | Step::Committed
-                    )
-            }) && rows[*i]
-                .1
-                .as_ref()
-                .is_some_and(|t| t.step == Step::Incoming && t.have.unwrap_or(0) > have_then)
-        })
-        .collect();
-    assert!(!bases.is_empty(), "no base holds round 2's pages");
-    // A few bases: the first with round 2's pages, the first sealed in
-    // round 2, and the last before the target opened (an opened target and
-    // a source put back before its fence are both serving: section 9's
-    // case for `repair`, not this one).
-    let sealed = bases
-        .iter()
-        .copied()
-        .find(|i| rows[*i].1.as_ref().is_some_and(|t| t.sealed >= 2));
-    let mut picked: BTreeSet<usize> = [bases[0], *bases.last().unwrap()].into();
-    picked.extend(sealed);
-    let olders: Vec<usize> = (0..first_two)
-        .filter(|i| {
-            round_of(*i).is_some_and(|(s, r)| r == 1 && matches!(s, Step::Copying | Step::Closed))
-                && rows[*i].0.as_ref().is_some_and(|r| r.op.is_some())
-        })
-        .collect();
-    assert!(!olders.is_empty());
-    let (cases, failures) = source_put_back(seed, &f, &c, &picked, &olders);
-    eprintln!("{cases} cases, bases {picked:?}, older frames {olders:?}");
-    assert!(
-        failures.is_empty(),
-        "{} of {cases} cases read a newer round's copy:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-}
-
-/// Each base of `f` with the source put back alone to each earlier frame of
-/// `olders`, the policy off and a source that never gives up (the restore
-/// comes a minute after the base, past the model's give-up, and a cancel
-/// would drop the target's copy before the source sent anything): every
-/// alarm runs, one server per point throughout, the target's round never
-/// goes down, and the map settles. Returns the number of cases and those
-/// where a key reads other than what the shard serving it held at the
-/// restore.
-fn source_put_back(
-    seed: u64,
-    f: &[Frame],
-    c: &Clients,
-    bases: &BTreeSet<usize>,
-    olders: &[usize],
-) -> (usize, Vec<String>) {
-    let (source, target) = (shard(0), shard(1));
-    let mut failures = Vec::new();
-    let mut cases = 0;
-    for &base in bases {
-        for &t in olders.iter().filter(|t| **t < base) {
-            let case = format!("base {base}, source put back to frame {t}");
-            let w = restored_with(
-                Config {
-                    give_up_after_ms: 0,
-                    ..small()
-                },
-                seed,
-                &f[base],
-                &[(&source, &f[t])],
-            );
-            let off = w.deliver(DRIVER, KEEPER, "auto", &auto::encode_auto(None));
-            assert_eq!(off.map(|a| a.0), Ok(200), "{case}");
-            let expected = served_at_restore(&w, c);
-            let mut kept = target_round(&w, &target).unwrap_or(0);
-            let mut n = 0;
-            while !w.quiescent() && n < 5_000 {
-                let Some((at, name)) = w.next_alarm() else {
-                    break;
-                };
-                w.now.set(w.now.get().max(at));
-                w.fire(&name);
-                one_server(&w, c, &case);
-                if let Some(r) = target_round(&w, &target) {
-                    assert!(
-                        r >= kept,
-                        "{case}: the target's round went from {kept} to {r}"
-                    );
-                    kept = r;
-                }
-                n += 1;
-            }
-            assert!(w.quiescent(), "{case}: not quiescent");
-            settled_after_restore(&w, c, &case);
-            let wrong = served_values(&w, &expected);
-            if !wrong.is_empty() {
-                failures.push(format!("{case}: {wrong:?}"));
-            }
-            cases += 1;
-        }
-    }
-    (cases, failures)
-}
-
-/// #686, item 1, in one round: a source put back inside its copy while its
-/// target took pages it sent later, in the same round. The round alone
-/// cannot tell these apart (a source put back to round 1 that reopens takes
-/// round 2 again); the source's mark of the pages it sent can. The bases
-/// are the frames of round 1 of [`reopened_frames`] where the source is past
-/// its grant and the target holds pages (its seal of round 1 included); the
-/// source is put back to every earlier frame of the change.
-#[test]
-fn a_source_put_back_inside_its_round_never_keeps_a_newer_copy() {
-    let seed = 36;
-    let (f, c) = reopened_frames(seed);
-    let (source, target) = (shard(0), shard(1));
-    let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
-        .iter()
-        .map(|fr| {
-            let w = restored(seed, fr, &[]);
-            (w.change_row(&source), w.change_row(&target))
-        })
-        .collect();
-    let granted = |i: usize| {
-        rows[i].0.as_ref().is_some_and(|r| {
-            r.op.is_some()
-                && r.round == 1
-                && matches!(
-                    r.step,
-                    Step::Copying | Step::Closed | Step::Sealed | Step::Committed
-                )
-        })
-    };
-    let bases: Vec<usize> = (0..f.len())
-        .filter(|i| {
-            granted(*i)
-                && rows[*i]
-                    .1
-                    .as_ref()
-                    .is_some_and(|t| t.step == Step::Incoming && t.have.unwrap_or(0) > 0)
-        })
-        .collect();
-    assert!(bases.len() > 2, "{bases:?}");
-    let picked: BTreeSet<usize> = bases.iter().copied().collect();
-    let olders: Vec<usize> = (0..f.len()).filter(|i| granted(*i)).collect();
-    let (cases, failures) = source_put_back(seed, &f, &c, &picked, &olders);
-    eprintln!("{cases} cases, bases {picked:?}");
-    assert!(cases > 10, "{cases} cases, bases {bases:?}");
-    assert!(
-        failures.is_empty(),
-        "{} of {cases} cases read a copy the restore took back:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
 }
 
 /// Frames of a split whose first `open` calls are lost (the target stays
@@ -1512,7 +1235,7 @@ fn a_target_put_back_behind_a_committed_source_recovers_or_is_lost() {
         let round = rows[base].0.as_ref().unwrap().round;
         for t in 0..base {
             let case = format!("{step:?} at {base}, target put back to frame {t}");
-            let w = restored(seed, &f[base], &[(&target, &f[t])]);
+            let w = left(seed, &f[base], &[(&target, &f[t])]);
             let tgt = w.change_row(&target);
             let opened = node::ranges_in(&mut w.ctx(&target, true))
                 .unwrap()
@@ -1622,248 +1345,4 @@ fn a_target_put_back_behind_a_committed_source_recovers_or_is_lost() {
     ] {
         assert!(seen.contains_key(k), "no case {k}: {seen:?}");
     }
-}
-
-/// Frames of an automatic split whose first `lost` attempts of a walk page
-/// (`walk: true`, a page past the first) or of a page of `delta` (`walk:
-/// false`) are lost before they reach the target, with clients writing
-/// between events: a retry of a page carries what the clients wrote since
-/// the lost attempt.
-fn lost_page_frames(seed: u64, walk: bool, lost: u32) -> (Vec<Frame>, Clients) {
-    let mut r = Run::new(seed, small());
-    r.w.set_auto(Policy {
-        split_above: 200,
-        merge_below: 0,
-        max_shards: 2,
-        ..small_policy()
-    });
-    r.w.faults(true);
-    r.w.f.borrow_mut().script = Some(Box::new({
-        let mut n = 0;
-        move |_, _, op, body| {
-            let hit = op == "page"
-                && Page::decode(body).is_ok_and(|p| {
-                    if walk {
-                        p.seq > 1 && p.after != change::WALKED
-                    } else {
-                        p.after == change::WALKED
-                    }
-                });
-            if hit && n < lost {
-                n += 1;
-                return Fate::LostBefore;
-            }
-            Fate::Deliver
-        }
-    }));
-    let mut out = vec![r.w.frame()];
-    let mut started = false;
-    for _ in 0..5_000 {
-        let done = r.go(1, 3);
-        out.push(r.w.frame());
-        started |= r.w.any_change_row();
-        if started && done && r.w.quiescent() && r.w.map().entries.len() == 2 {
-            r.w.faults(false);
-            return (out, r.c);
-        }
-    }
-    panic!("the split did not end: {:?}", r.w.auto());
-}
-
-/// #686, item 1, inside one page (the review of #801): a page lost before it
-/// reaches the target, a client write in its range, and the retry of the
-/// page, with the same `seq` and what the write left, applied. A source put
-/// back between the two attempts has the row as it was, and a mark of that
-/// `seq`: the target's `have` equals it, but its page is the other attempt.
-/// The bases are the frames where the target holds pages; the source is
-/// put back to every earlier frame of the change, for a walk page and for a
-/// page of `delta`, over several seeds.
-#[test]
-fn a_source_put_back_between_two_attempts_of_a_page_never_keeps_the_later_one() {
-    let (source, target) = (shard(0), shard(1));
-    let mut total = 0;
-    let mut failures = Vec::new();
-    for walk in [true, false] {
-        let seeds = if walk { 40..43 } else { 49..52 };
-        for seed in seeds {
-            let (f, c) = lost_page_frames(seed, walk, 4);
-            let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
-                .iter()
-                .map(|fr| {
-                    let w = restored(seed, fr, &[]);
-                    (w.change_row(&source), w.change_row(&target))
-                })
-                .collect();
-            let granted = |i: usize| {
-                rows[i].0.as_ref().is_some_and(|r| {
-                    r.op.is_some()
-                        && matches!(
-                            r.step,
-                            Step::Copying | Step::Closed | Step::Sealed | Step::Committed
-                        )
-                })
-            };
-            let bases: BTreeSet<usize> = (0..f.len())
-                .filter(|i| {
-                    granted(*i)
-                        && rows[*i]
-                            .1
-                            .as_ref()
-                            .is_some_and(|t| t.step == Step::Incoming && t.have.unwrap_or(0) > 1)
-                })
-                .collect();
-            // Three bases, spread over the copy.
-            let all: Vec<usize> = bases.into_iter().collect();
-            let bases: BTreeSet<usize> = [0, all.len() / 2, all.len().saturating_sub(1)]
-                .into_iter()
-                .filter_map(|i| all.get(i).copied())
-                .collect();
-            let olders: Vec<usize> = (0..f.len()).filter(|i| granted(*i)).collect();
-            let (cases, failed) = source_put_back(seed, &f, &c, &bases, &olders);
-            eprintln!(
-                "seed {seed} walk {walk}: {cases} cases, {} failed",
-                failed.len()
-            );
-            total += cases;
-            let what = if walk { "walk" } else { "delta" };
-            failures.extend(
-                failed
-                    .into_iter()
-                    .map(|e| format!("{what}, seed {seed}, {e}")),
-            );
-        }
-    }
-    assert!(total > 50, "{total} cases");
-    assert!(
-        failures.is_empty(),
-        "{} of {total} cases read a page the restore took back:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-}
-
-/// The frames of an automatic split whose source loses its first
-/// `progress` calls: it stays granted, with no page sent, for several
-/// alarms.
-fn lost_progress_frames(seed: u64, lost: u32) -> (Vec<Frame>, Clients) {
-    let mut r = Run::new(seed, small());
-    r.w.set_auto(Policy {
-        split_above: 200,
-        merge_below: 0,
-        max_shards: 2,
-        ..small_policy()
-    });
-    r.w.faults(true);
-    r.w.f.borrow_mut().script = Some(Box::new({
-        let mut n = 0;
-        move |_, _, op, _| {
-            if op == "progress" && n < lost {
-                n += 1;
-                return Fate::LostBefore;
-            }
-            Fate::Deliver
-        }
-    }));
-    let mut out = vec![r.w.frame()];
-    let mut started = false;
-    for _ in 0..5_000 {
-        let done = r.go(1, 3);
-        out.push(r.w.frame());
-        started |= r.w.any_change_row();
-        if started && done && r.w.quiescent() && r.w.map().entries.len() == 2 {
-            r.w.faults(false);
-            return (out, r.c);
-        }
-    }
-    panic!("the split did not end: {:?}", r.w.auto());
-}
-
-/// #686, item 1, before the first page (the second review of #801): a
-/// source put back to a frame where it has sent no page of the copy, asked
-/// (`start` flushes the row) or granted with its first `progress` calls
-/// lost, while the target holds pages of the same round. With no page
-/// sent, the source must not take the target's `have` and cursor as its
-/// own.
-#[test]
-fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
-    let (source, target) = (shard(0), shard(1));
-    let nothing_sent = [&b"wk-sent:"[..], &0u64.to_be_bytes()].concat();
-    let (mut total, mut asked) = (0, 0);
-    let mut failures = Vec::new();
-    // Each seed pairs about 130 pre-page frames with three target copies.
-    // Seed 42 has a short copy. Opt in to all six schedules and every frame.
-    let full = std::env::var_os("WASMKEEP_SHARD_SEEDS").is_some();
-    let seeds = if full { 40..46 } else { 42..43 };
-    for seed in seeds {
-        let (f, c) = lost_progress_frames(seed, 3);
-        let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
-            .iter()
-            .map(|fr| {
-                let w = restored(seed, fr, &[]);
-                (w.change_row(&source), w.change_row(&target))
-            })
-            .collect();
-        let granted = |r: &change::ChangeRow| {
-            r.op.is_some()
-                && matches!(
-                    r.step,
-                    Step::Copying | Step::Closed | Step::Sealed | Step::Committed
-                )
-        };
-        let all: Vec<usize> = (0..f.len())
-            .filter(|i| {
-                rows[*i].0.as_ref().is_some_and(granted)
-                    && rows[*i]
-                        .1
-                        .as_ref()
-                        .is_some_and(|t| t.step == Step::Incoming && t.have.unwrap_or(0) > 0)
-            })
-            .collect();
-        let bases: BTreeSet<usize> = [0, all.len() / 2, all.len().saturating_sub(1)]
-            .into_iter()
-            .filter_map(|i| all.get(i).copied())
-            .collect();
-        // Every frame of the source before its first page.
-        let mut olders: Vec<usize> = (0..f.len())
-            .filter(|i| {
-                rows[*i].0.as_ref().is_some_and(|r| {
-                    r.side == change::Side::Source
-                        && (r.step == Step::Asked || granted(r))
-                        && (r.last_id.is_empty() || r.last_id == nothing_sent)
-                })
-            })
-            .collect();
-        let is_asked = |i: usize| rows[i].0.as_ref().is_some_and(|r| r.step == Step::Asked);
-        if !full {
-            // Exercise both sides of the grant, including the last lost progress.
-            let asked_frame = olders.iter().copied().find(|&i| is_asked(i)).unwrap();
-            let mut grants = olders.iter().copied().filter(|&i| !is_asked(i));
-            olders = vec![
-                asked_frame,
-                grants.next().unwrap(),
-                grants.next_back().unwrap(),
-            ];
-        }
-        asked += olders.iter().filter(|&&i| is_asked(i)).count();
-        let (cases, failed) = source_put_back(seed, &f, &c, &bases, &olders);
-        eprintln!(
-            "seed {seed}: {} frames before the first page, {cases} cases, {} failed",
-            olders.len(),
-            failed.len()
-        );
-        total += cases;
-        failures.extend(failed.into_iter().map(|e| format!("seed {seed}, {e}")));
-    }
-    assert!(asked > 0, "no asked frame");
-    if full {
-        assert!(total > 100, "{total} cases");
-    } else {
-        assert_eq!(total, 9, "three source frames at each of three bases");
-    }
-    assert!(
-        failures.is_empty(),
-        "{} of {total} cases kept a copy the source never sent:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
 }

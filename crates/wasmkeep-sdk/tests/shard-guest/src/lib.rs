@@ -29,6 +29,14 @@ impl Actor for Guest {
         }
     }
     fn on_alarm() -> Result<(), String> {
+        // An event of another kind is then the first after a restore.
+        let there = storage::query(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'test_no_alarm'",
+            &[],
+        );
+        if there.is_ok_and(|r| !r.values.is_empty()) {
+            return Ok(());
+        }
         if actors::self_address().class == "kv" {
             kv::mapped::on_alarm_with(&mut matrix::Hook::new(), &matrix::config()).map_err(err)?;
         }
@@ -401,6 +409,12 @@ fn closed() -> Result<(), String> {
     )?;
     expect(r.status, 200)?;
     let (lo, hi) = (key(false, 0), key(true, 0));
+    // No change holds it and the map names this shard for it: it asks, and serves
+    // again (ADR 0058, section 2). An operator stops a shard by the hold.
+    expect(ask(1, &hi)?, "200")?;
+    // Its own change holds it: closed, until that change says otherwise.
+    let r = call("kv/users.1", "POST", "/test/fenced")?;
+    expect(r.status, 200)?;
     expect(ask(1, &hi)?, "closed 50")?;
     let c = map_client(Route::Shape(2)).retry_for(300);
     expect(c.get(&hi), Err::<Option<kv::Entry>, Error>(Error::Closed))?;
@@ -496,6 +510,23 @@ fn ttl() -> Result<(), String> {
 }
 
 /// A fixture on a shard: replaces its ranges and its map version.
+/// This shard as a source that has closed `[2^63, 2^64)` and asks its keeper next in
+/// an hour.
+fn fenced() -> Result<(), String> {
+    let half = (1u64 << 63).to_be_bytes().to_vec();
+    storage::exec(
+        "UPDATE wasmkeep_shard_ranges SET state = 'closed' WHERE lo = ?1",
+        &params![half.clone()],
+    )
+    .map_err(err)?;
+    let later = i64::try_from(wasmkeep_sdk::now_ms() + 3_600_000).map_err(err)?;
+    storage::exec_durable(
+        "INSERT INTO wasmkeep_shard_change (id, role, request, lo, hi, step, round, cursor, last_id, sealed, fence_after, fence_wait, retry_at, backoff, cancel, reopenings, pages, started, closed_ms) VALUES (1, 'source', x'00', ?1, NULL, 'closed', 1, x'', x'', 0, 0, 0, ?2, 0, 0, 0, 0, 0, 0)",
+        &params![half, later],
+    )
+    .map(drop)
+    .map_err(err)
+}
 fn set_ranges(spec: &str) -> Result<(), String> {
     let (version, ranges) = spec.split_once('/').ok_or("bad spec")?;
     let version: i64 = version.parse().map_err(err)?;
@@ -512,6 +543,7 @@ fn set_ranges(spec: &str) -> Result<(), String> {
     };
     storage::exec("BEGIN", &[]).map_err(err)?;
     storage::exec("DELETE FROM wasmkeep_shard_ranges", &[]).map_err(err)?;
+    storage::exec("DELETE FROM wasmkeep_shard_change", &[]).map_err(err)?;
     for r in ranges.split(';') {
         let p: Vec<_> = r.split(',').collect();
         storage::exec(
@@ -1050,6 +1082,7 @@ impl http::Guest for Guest {
             ("kv", Some(rest)) => match rest.strip_prefix("ranges/") {
                 Some(spec) => set_ranges(spec),
                 None if rest.starts_with("raw/") => put_raw(&rest[4..]),
+                None if rest == "fenced" => fenced(),
                 None if rest == "block" => storage::exec_durable(
                     "CREATE TABLE IF NOT EXISTS test_block (id INTEGER PRIMARY KEY)",
                     &[],
@@ -1085,6 +1118,7 @@ impl http::Guest for Guest {
             ("directory", _) => return directory::handler::handle(r, o),
             ("driver", Some(cmd)) => match cmd {
                 "born" => born(),
+                "set-up" => Admin::new("kv", "users").setup(1).map(drop).map_err(err),
                 "split" => split_under_writes(),
                 "start-merge" => start_merge(),
                 "await-merged" => await_merged(),
@@ -1105,6 +1139,24 @@ impl http::Guest for Guest {
                         Err(e) => (500, format!("error: {e}")),
                     };
                     return http::respond(o, status, "text/plain", body.as_bytes());
+                }
+                // `to/<actor of kv>/<METHOD>/<op>`: a call of the map's protocol
+                // to that very actor, its status and its body in hex.
+                cmd if cmd.starts_with("to/") => {
+                    let mut parts = cmd[3..].splitn(3, '/');
+                    let mut part = || parts.next().unwrap_or_default().to_owned();
+                    let (actor, method, op) = (part(), part(), part());
+                    let path = format!("/wasmkeep-shard/v1/{op}");
+                    let (status, body): (u16, String) =
+                        match call(&format!("kv/{actor}"), &method, &path) {
+                            Ok(r) => (
+                                r.status,
+                                r.body.iter().map(|b| format!("{b:02x}")).collect(),
+                            ),
+                            Err(e) => (503, hex_of(&e)),
+                        };
+                    let said = format!("{status} {body}");
+                    return http::respond(o, 200, "text/plain", said.as_bytes());
                 }
                 "answered-during-split" => answered_during_split(),
                 "hint-through-node" => hint_through_node(),

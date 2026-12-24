@@ -26,6 +26,12 @@
       ]
     },
     {
+      "pattern": "directory.note", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_directory_note", "columns": [["id", "INTEGER"], ["noted", "TEXT"], ["op", "TEXT"], ["lo", "BLOB"], ["hi", "BLOB"], ["source", "TEXT"], ["target", "TEXT"]] }
+      ]
+    },
+    {
       "pattern": "kv", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_kv", "columns": [["key", "BLOB"], ["value", "BLOB"], ["version", "INTEGER"], ["expires_at", "INTEGER"]] },
@@ -94,6 +100,14 @@
         { "table": "wasmkeep_shard_policy", "columns": [["id", "INTEGER"], ["policy", "BLOB"], ["state", "TEXT"], ["reason", "TEXT"], ["line", "TEXT"], ["stopped_at", "INTEGER"], ["last_at", "INTEGER"], ["found", "TEXT"], ["missed", "INTEGER"], ["refused", "INTEGER"], ["begun", "INTEGER"], ["pending", "TEXT"], ["counts", "BLOB"], ["counts_version", "INTEGER"], ["mark", "INTEGER"]] },
         { "table": "wasmkeep_shard_auto_ops", "columns": [["op", "INTEGER"], ["at", "INTEGER"], ["mark", "INTEGER"]] },
         { "table": "wasmkeep_shard_auto_change", "columns": [["request", "BLOB"], ["reopen_limit", "INTEGER"], ["mark", "INTEGER"], ["why", "TEXT"]] }
+      ]
+    },
+    {
+      "pattern": "shard.life", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_shard_life", "columns": [["id", "INTEGER"], ["own", "TEXT"], ["confirmed", "INTEGER"], ["map", "INTEGER"], ["directory", "TEXT"], ["back", "INTEGER"]] },
+        { "table": "wasmkeep_shard_grant_life", "columns": [["op", "INTEGER"], ["life", "TEXT"], ["gone", "INTEGER"]] },
+        { "table": "wasmkeep_shard_accepted", "columns": [["id", "INTEGER"], ["list", "BLOB"]] }
       ]
     },
     {

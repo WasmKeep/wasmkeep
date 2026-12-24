@@ -16,6 +16,7 @@ use super::change;
 use super::node::{
     Db, Dir, Env, Store, blob, coalesce, corrupt, flush, i, int, opt_pt, pt, sql, text, transaction,
 };
+use super::serve::{Says, To, ask, lay, operator};
 use super::*;
 use crate::Value;
 
@@ -658,6 +659,10 @@ fn stop(row: &mut Row, reason: &str, line: &str, now: u64) {
 // ---------------------------------------------------------------------
 // The keeper's side.
 
+/// Whether a policy is on, and wants its alarm.
+pub(crate) fn is_on<E: Env>(env: &mut E) -> Result<bool, Error> {
+    Ok(load(env)?.state == "on")
+}
 /// A3's rule: any event of the keeper that finds the policy `on` and no
 /// alarm pending sets the alarm to now, so a rollback across an alarm (a
 /// keeper of 0.16 clears it) or a lost alarm never leaves it on with no
@@ -1010,7 +1015,7 @@ pub(crate) fn alarm<E: Env, D: Dir>(
     };
     row.missed = 0;
     // 4. Check what was read.
-    let keeper = super::keeper::status_of(env)?;
+    let keeper = super::keeper::status_with(env, dir)?;
     if let Some(line) = finding(&names, &reading, &keeper, k.next_op) {
         stop(&mut row, "check", &line, now);
         save(env, &row)?;
@@ -1268,7 +1273,7 @@ pub fn middle_from(first: u64, last: u64, half_at: u64, lo: u64) -> Option<u64> 
 }
 
 /// How an operator clears an `aside` range (#686 item 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsideHow {
     /// Served again by this shard (the map names it for the range).
     Reopen,
@@ -1277,10 +1282,29 @@ pub enum AsideHow {
     /// reported when you looked at the rows and exported them. If the range
     /// holds more by now, the drop is refused and nothing is deleted. If it
     /// holds fewer, the drop goes on: one that stopped half way leaves fewer,
-    /// and the same call finishes it. So the count does not tell rows that
-    /// were replaced by as many others, or by fewer, as a restore of the
-    /// shard can do: after one, look and export again.
-    Drop { rows: u64 },
+    /// and the same call finishes it.
+    /// `of`: the incarnation that `check` read them from: a shard put back since
+    /// holds other rows, however many, and the drop is refused.
+    Drop { rows: u64, of: String },
+}
+/// The shards that serve some of a range, as they were read: a drop rests on
+/// them, and asks each of them again.
+pub(crate) fn servers(
+    report: &super::restore::Report,
+    not: u64,
+    lo: u64,
+    hi: Option<u64>,
+) -> Vec<(u64, String)> {
+    let views = (0u64..).zip(&report.shards).filter(|(n, _)| *n != not);
+    let serve = |v: &super::restore::ShardView| {
+        v.ranges.iter().any(|r| {
+            r.state == State::Serving && r.hi.is_none_or(|h| lo < h) && hi.is_none_or(|h| r.lo < h)
+        })
+    };
+    views
+        .filter_map(|(n, v)| Some((n, v.as_ref().filter(|v| serve(v))?)))
+        .map(|(n, v)| (n, v.incarnation.clone().unwrap_or_default()))
+        .collect()
 }
 /// Why a drop is refused: the range holds `now` rows, the operator saw
 /// `seen`.
@@ -1290,13 +1314,28 @@ pub(crate) fn more_rows(now: u64, seen: u64) -> String {
          look at its rows and export them again, then give the new count"
     )
 }
-pub(crate) fn encode_aside(lo: u64, hi: Option<u64>, how: AsideHow) -> Vec<u8> {
+/// `highest`: the highest shard number, for a reopening that the map does not
+/// name (0.19; before, nothing was sent and nothing asked).
+pub(crate) fn encode_aside(
+    lo: u64,
+    hi: Option<u64>,
+    how: &AsideHow,
+    highest: u64,
+    servers: &[(u64, String)],
+) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(lo);
     put_hi(&mut w, hi);
     match how {
-        AsideHow::Reopen => w.u64(0).u64(0),
-        AsideHow::Drop { rows } => w.u64(1).u64(rows),
+        AsideHow::Reopen => w.u64(0).u64(0).u64(highest),
+        AsideHow::Drop { rows, of } => {
+            w.u64(1).u64(*rows).bytes(of.as_bytes());
+            w.u64(servers.len() as u64);
+            for (n, of) in servers {
+                w.u64(*n).bytes(of.as_bytes());
+            }
+            &mut w
+        }
     };
     w.finish()
 }
@@ -1313,6 +1352,25 @@ pub(crate) fn aside<E: Env, S: Store>(
     let lo = r.u64().ok_or_else(invalid)?;
     let hi = get_hi(&mut r, lo).ok_or_else(invalid)?;
     let (how, rows) = (r.u64().ok_or_else(invalid)?, r.u64().ok_or_else(invalid)?);
+    // After a drop's rows, whose they were (0.19); after a reopening, the
+    // highest shard.
+    let of = (how == 1).then(|| r.bytes()).flatten();
+    let of = of.and_then(|b| String::from_utf8(b.to_vec()).ok());
+    let mut servers = Vec::new();
+    if how == 1 {
+        for _ in 0..r.u64().unwrap_or(0) {
+            let (n, of) = (r.u64().ok_or_else(invalid)?, r.bytes().ok_or_else(invalid)?);
+            servers.push((n, of.to_vec()));
+        }
+    }
+    let highest = r.u64();
+    let own = env.incarnation();
+    if how == 1 && own.is_some() && of != own {
+        return Ok((
+            409,
+            format!("refused: {}\n", super::repair::PUT_BACK).into_bytes(),
+        ));
+    }
     if !super::node::held_in(env) {
         return Ok((
             409,
@@ -1336,16 +1394,51 @@ pub(crate) fn aside<E: Env, S: Store>(
             // Served again under the map this shard knows: at its version,
             // or at least 1, so that a copy never opened (version 0) no
             // longer reads as never opened once it serves (#850).
+            let no = |status, why: &str| Ok((status, format!("{why}\n").into_bytes()));
+            let word = match ask(env, lo, hi)? {
+                Says::Mine(word) => word,
+                Says::Unknown | Says::Pending { .. } => {
+                    return no(503, "the keeper does not say whom the map names");
+                }
+                // The operator's explicit word, for lack of a complete copy
+                // where the map says: no other shard may serve any of it.
+                Says::Part(_) | Says::Others(_) => {
+                    let Some(highest) = highest else {
+                        return no(409, "refused: the map does not name this shard for it");
+                    };
+                    match operator(env, lo, hi, highest)? {
+                        None => return no(503, "a shard does not answer"),
+                        Some(Err(why)) => return no(409, &format!("refused: {why}")),
+                        Some(Ok(word)) => word,
+                    }
+                }
+            };
+            let (_, known) = super::node::ranges_in(env)?;
             transaction(env, false, |db| {
-                db.exec(
-                    "UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0, version = max(version, 1, coalesce((SELECT version FROM wasmkeep_shard_meta WHERE id = 1), 0)) WHERE lo = ?1 AND hi IS ?2 AND state = 'aside'",
-                    &[pt(lo), opt_pt(hi)],
-                )
-                .map_err(sql)?;
+                let to = To::Served {
+                    by: &word,
+                    held: false,
+                };
+                lay(db, lo, hi, to, known.max(word.version))?;
                 coalesce(db)
             })?;
         }
         1 => {
+            // Whoever serves the range is still the one that was read: put back
+            // since, it may lack what is deleted here.
+            if own.is_some() {
+                let (names, _) = super::change::names_of(env)?;
+                for (n, of) in &servers {
+                    let Ok((200, body)) = env.call(&names.shard(*n), "inspect", Vec::new()) else {
+                        return Ok((503, format!("shard {n} does not answer\n").into_bytes()));
+                    };
+                    let now = super::restore::ShardView::decode(&body)?.incarnation;
+                    // One of an SDK before 0.19 says neither time who it is.
+                    if now.unwrap_or_default().as_bytes() != of {
+                        return Ok((409, format!("refused: shard {n} serves the range, and was put back since it was read\n").into_bytes()));
+                    }
+                }
+            }
             let have = store.size(env, lo, hi)?.map(|s| s.0);
             // Counted again before each page: the rows are the ones the
             // operator saw, or fewer that an earlier call of this drop left.

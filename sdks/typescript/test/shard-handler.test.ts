@@ -162,3 +162,45 @@ test('mapped errors preserve Rust categories for directory failure and malformed
     assert.throws(() => Client.onMap('kv', 'm').route({ kind: 'shape', count: 1 }).get('k'), e => e instanceof KvError && e.kind === 'refused' && e.status === 200);
     assert.throws(() => Client.onMap('kv', 'INVALID').list('', undefined, 1), e => e instanceof KvError && e.kind === 'call');
 });
+/** Answers `calls` instead of the actors, in turn, and notes what was asked. */
+function scripted(calls: [string, number, Uint8Array][]): { asked: string[]; close: () => void } {
+    const asked: string[] = [], now = Date.now;
+    let at = now();
+    Date.now = () => at;
+    installSleep(ms => { at += ms; });
+    installHost((to, req) => {
+        asked.push(`${req.path.slice(PREFIX.length)} ${to} ${hex(req.body)}`);
+        const next = calls.shift();
+        assert(next && req.path === PREFIX + next[0], `asked ${asked.at(-1)}, expected ${next?.[0]}`);
+        return { status: next[1], headers: [], body: next[2] };
+    });
+    return { asked, close: () => { Date.now = now; } };
+}
+test('a map that looks new is set up only with its first shard\'s word (ADR 0058)', () => {
+    const u = (n: number) => new Writer().u64(n).finish(), text = (s: string) => toBytes(s + '\n');
+    const ask = text('ask the first shard whether the map has lived, then set up again with its answer: an SDK from 0.19 does so by itself');
+    const body = hex(new Writer().u64(1).bytes(toBytes('directory')).finish());
+    // What shard 0 says, and the word that the keeper then gets.
+    for (const [status, said, word] of [[200, u(0), 0], [200, u(1), 1], [404, new Uint8Array(), 1]] as [number, Uint8Array, number][]) {
+        const s = scripted([['setup', 409, ask], ['lived', status, said], ['setup', 200, u(1)]]);
+        try {
+            assert.equal(new Admin('kv', 'm').setup(1), 1n);
+            assert.deepEqual(s.asked, [`setup kv/m ${body}`, 'lived kv/m.0 ', `setup kv/m ${body}${hex(u(word))}`]);
+        }
+        finally { s.close(); }
+    }
+    // Set up already: nobody is asked, and an older keeper is sent nothing new.
+    let s = scripted([['setup', 200, u(1)]]);
+    try {
+        assert.equal(new Admin('kv', 'm').setup(1), 1n);
+        assert.deepEqual(s.asked, [`setup kv/m ${body}`]);
+    }
+    finally { s.close(); }
+    // Shard 0 does not answer: said so, and the keeper is not asked again.
+    s = scripted([['setup', 409, ask], ['lived', 503, text('not yet')]]);
+    try {
+        assert.throws(() => new Admin('kv', 'm').setup(1), e => e instanceof ShardError && e.kind === 'call');
+        assert.equal(s.asked.length, 2);
+    }
+    finally { s.close(); }
+});

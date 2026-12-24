@@ -17,6 +17,51 @@ shards' class and the directory's: such a node deletes a shard, the keeper or th
 directory that nobody used for that long, until the last of them is upgraded
 ([has it happened, and the way back](backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map)).
 
+## An app with a sharded map in Rust
+
+For an app that has [a store on a map](../kv-and-queues.md#a-store-on-a-map-preview), a
+preview. Nothing here applies while you upgrade nodes: it is for the first deploy of the
+app **built with the Rust SDK of 0.19**.
+
+1. **Upgrade every node first.** On a node before 0.19 such a shard answers `503`, says
+   why, and stores nothing. Deploying the version before undoes it.
+2. **Let no split or merge run.** Stop the policy, if there is one (`admin.auto_off()`), and
+   wait until the keeper's status shows no change in progress. Start none, not by hand either, until the
+   deploy is over.
+3. **Deploy the shards' class and the directory's together**, both built with the new SDK.
+4. **See that it is over.** `wasmkeep deploy` prints the version. Each node that serves the app logs
+   `now running the deployed version` with it, within seconds. Then run `Admin::check`
+   once: it asks the keeper, the directory and every shard, and each takes the new code
+   at that call. Once it is clean, turn the policy on again.
+
+**If a change runs during the deploy, no row is lost, but a range can be without a server.** A
+shard with the new code opens the range that it is given only on the word of the
+keeper, and a keeper with the old code does not know the question. Requests for those
+keys are refused until the keeper has the new code too, and the change then ends by itself.
+If the directory still has the old code, no change begins, and every range is served.
+
+**A new map is set up by an SDK of 0.19,** in any language, once its shards' class is built with the Rust SDK of
+0.19. An older caller of `setup` is refused with a sentence that says so, and nothing is stored. A map that
+is set up already is not affected, nor are any other calls.
+
+**Build the directory's class in Rust too.** With a directory written in TypeScript, or built with an SDK
+before 0.19, a keeper of 0.19 begins no split and no merge, asked for or by a policy, for as long as it stays so.
+Nothing else stops: every range is served. `check` says `old-directory`.
+
+**If `check` says `unconfirmed`**, the keeper or the directory was put back by a restore at some time
+before the upgrade, and nobody can say what came of it. The shards go on serving, except
+one that was put back too, and no split or merge runs. Hold the map, wait 31 s and run
+`Admin::repair` once ([how](backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+
+**A map whose classes are written in TypeScript is not covered.** Its shards do not notice that they
+were put back, in 0.19 as before: after a restore two of them can serve one range. Hold the map, restore, check and
+repair, as [the procedure](backup-and-restore.md#a-sharded-key-value-store-hold-then-check) says,
+and use the Rust classes where that matters: they serve clients in every language. The same holds
+for a map whose app you roll back to an SDK before 0.19.
+
+**With the Rust classes of 0.19, a whole app restored from a backup serves nothing from its maps** until each is held and
+repaired: every shard knows that it was put back, and waits for the map's word.
+
 ## A rollback ends on a new version id
 
 `wasmkeep deploy --rollback` used to make `current` name the previous version

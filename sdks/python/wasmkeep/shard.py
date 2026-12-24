@@ -67,6 +67,8 @@ malformed refusal)."""
 MAX_SHAPE = directory.MAX_ENTRIES
 RETRY_FOR_MS = 10_000
 MAX_CHECKED = 65535
+# How a keeper of 0.19 begins the answer with which it asks `setup` for more.
+_ASK_FIRST_SHARD = "ask the first shard whether the map has lived"
 _SETUP_FOR_MS = 20_000
 _I64_MAX = (1 << 63) - 1
 _MAP = re.compile(r"[a-z0-9_-]{1,48}", re.ASCII)
@@ -448,6 +450,9 @@ class KeeperStatus:
     current: Optional[Granted]
     last_ended: int
     changes: List[Granted]
+    # A keeper of 0.19 was put back, or its directory was, and begins no change
+    # until a repair confirms it (ADR 0058).
+    unconfirmed: bool = False
 
 
 def _granted(r: _R) -> Granted:
@@ -459,7 +464,9 @@ def decode_keeper_status(body: bytes) -> KeeperStatus:
     current = _granted(r) if r.num() != 0 else None
     last_ended, n = r.num(), r.num()
     # At most the 64 a keeper lists are read; any after them are trailing bytes.
-    return KeeperStatus(current, last_ended, [_granted(r) for _ in range(min(n, 64))])
+    changes = [_granted(r) for _ in range(min(n, 64))]
+    # A keeper before 0.19 ends here.
+    return KeeperStatus(current, last_ended, changes, r.r.u64() == 1)
 
 
 @dataclass
@@ -611,7 +618,7 @@ class Line:
 
     def __str__(self) -> str:
         k, sp = self.kind, span(self.lo, self.hi)
-        if k in ("no-number", "no-map", "no-keeper"):
+        if k in ("no-number", "no-map", "no-keeper", "unconfirmed"):
             return k
         if k in ("silent", "not-held"):
             return f"{k} {self.shard}"
@@ -696,6 +703,10 @@ def analyze(
         lines.append(Line("no-map"))
     if keeper is None:
         lines.append(Line("no-keeper"))
+    elif keeper.unconfirmed:
+        # No change begins until the repair of the Rust or the TypeScript SDK
+        # has confirmed it: this one does not.
+        lines.append(Line("unconfirmed"))
     count = len(shards) if highest is None else min(highest + 1, U64_MAX)
 
     def seen(n: int) -> Optional[ShardView]:
@@ -1083,7 +1094,9 @@ class Admin:
         return self.io.entries()
 
     def _keeper_status(self) -> KeeperStatus:
-        return decode_keeper_status(self._call(self.names.keeper(), "status"))
+        # The body asks a keeper of 0.19 for all that it says; one before it
+        # reads none.
+        return decode_keeper_status(self._call(self.names.keeper(), "status", Writer().u64(19).finish()))
 
     def _shard_status(self, address: str) -> ShardStatus:
         return decode_shard_status(self._call(address, "status"))
@@ -1330,6 +1343,32 @@ class Admin:
                 raise ShardError("call", "the change was not granted in time")
             self.io.sleep_ms(20)
 
+    def _set_up(self, n: int) -> bytes:
+        """The keeper's answer to `setup`. A keeper of 0.19 that has no map
+        yet, over one that looks new, stores nothing and wants to know first
+        whether the map has lived, which the first shard says (ADR 0058,
+        section 4). It is asked from here: the keeper and that shard would
+        wait for each other."""
+        keeper = self.names.keeper()
+
+        def body() -> Writer:
+            return Writer().u64(n).bytes(self.names.directory_class.encode())
+
+        try:
+            return self._call(keeper, "setup", body().finish())
+        except ShardError as e:
+            if e.kind != "refused" or not str(e).startswith(_ASK_FIRST_SHARD):
+                raise
+        try:
+            status, reply = call(self.names.shard(0), "POST", PREFIX + "lived", {}, b"")
+        except CallFailed as e:
+            raise ShardError("call", str(e)) from None
+        # One of code from before the question: not known, so it has.
+        if status not in (200, 404):
+            raise answer_error(status, reply)
+        lived = status == 404 or _R(reply).num() != 0
+        return self._call(keeper, "setup", body().u64(int(lived)).finish())
+
     def setup(self, n: int) -> int:
         """Sets the map up with `n` shards (1 to 4,096): the keeper writes the
         first entry, then setup splits the widest entry until the map has
@@ -1337,8 +1376,7 @@ class Admin:
         call's time (run it again, it goes on). Returns the entry count."""
         self.names.validate()
         count = check_shape(n)
-        r = _R(self._call(self.names.keeper(), "setup", Writer().u64(count).bytes(self.names.directory_class.encode()).finish()))
-        have = r.num()
+        have = _R(self._set_up(count)).num()
         deadline = self.io.now_ms() + _SETUP_FOR_MS
         while have < count:
             g = self._keeper_status().current
@@ -1414,6 +1452,8 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
     for line in report.lines:
         if line.kind in ("no-number", "no-map", "no-keeper", "silent", "beyond"):
             raise ShardError("refused", f"check is not complete ({line}): repair needs every shard, the keeper and the map")
+        if line.kind == "unconfirmed":
+            raise ShardError("refused", "the keeper or its directory was put back (unconfirmed), and this SDK's repair does not confirm it: run the repair of the Rust or the TypeScript SDK")
     for line in report.lines:
         if line.kind == "not-held":
             raise ShardError("refused", f"shard {line.shard} is not held: repair runs only while the hold names the map")

@@ -876,76 +876,118 @@ way. An alarm a request on that node sets is also left pending.
 
 ### A sharded key-value store: hold, then `check`
 
-A restore puts each actor back at its own moment. For a sharded map
-(`kv::Client::on_map`, preview) a split or a merge that was under way can
-come back with two shards serving one range, with a range nobody serves,
-or with a range's rows on a shard that no longer serves it
-([ADR 0049, section 9](../adr/0049-sharding-on-the-directory.md#9-a-restore-to-an-earlier-point)).
-The same holds for `actor restore` of one shard. Restoring to a point where
-no change was in progress avoids it: the keeper's `status` lists the begin
-and end times of its last 64 changes. Whatever the point, check the map
-before the app takes requests again.
+A sharded map (`kv::Client::on_map`, preview) is several actors: its shards, its keeper and its
+directory. A restore puts each back at its own moment, and a split or a merge moves rows between them.
+So after a restore, of one of them or of the whole app, an operator brings them together again. **What to do
+depends on the classes that the map's shards and directory are built with:**
 
-What follows is of a map whose app is built with the SDK of 0.17.6 or later.
+| The map's classes | |
+| --- | --- |
+| Rust, SDK of 0.19 or later | [the steps below](#with-the-rust-classes-of-019): a part that was put back knows it, and serves nothing until the map names it |
+| TypeScript, or Rust before 0.19 | [the older procedure](#with-classes-in-typescript-or-an-sdk-before-019): nothing but your care protects the rows |
 
-**A map with a policy (`Admin::auto`) is held before the restore,
-not after.** It starts changes by itself, so a change may be in flight
-that nobody started, and a restore of any of its actors, `actor restore`
-of one shard included, can put one side of it back. A source put
-back in the middle of a change can replace rows of the target's newer copy
-([#835](https://github.com/WasmKeep/wasmkeep/issues/835)). Hold the map
-first (step 1), then restore, then run `check` and `repair`. The policy
-stops on a `check` line when it can see one, but that is not the
-safeguard: the hold is, with the order below. Once the map is clean and the hold is
-lifted, call `Admin::auto` again: the policy stays stopped (`held`) until
-you do.
+The app that calls `Admin` needs an SDK of 0.19 too, Rust or TypeScript. The calls below are Rust's; in
+TypeScript they are `admin.check(7n)`, `admin.advice(report)`, `admin.repair(7n)`. The Go, Python, C and
+Zig SDKs have no `advice`, and their `repair` does not confirm a keeper of 0.19 that was put back: from 0.19
+their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two.
 
-**To restore one shard with `actor restore`, follow all of this, in this order.**
-Without this order, it can lose acknowledged writes, or a range's only copy, and
-`check` does not see every case
-([#835](https://github.com/WasmKeep/wasmkeep/issues/835) lists them; a later release
-is to fix them):
+#### With the Rust classes of 0.19
 
-- **Hold the map** (step 1).
-- **Wait 31 s.** A call already on its way can still arrive, and a held shard
-  obeys it.
-- **Restore to a moment when no split or merge was running,** at least 31 s away
-  from any begin or end in the keeper's `status`, which lists the last 64: a shard
-  finishes its part a little after the keeper has written the end. The hold alone does not protect a shard
-  put back in the middle of a change that its other side has finished: `check` is
-  then clean, and writes are lost once the hold is lifted.
-- **Do not put one shard back to before the last split or merge that moved its
-  rows.** It then serves, or gives away, the rows of that time, while the newer ones
-  are on another shard or deleted. `check` sees it only while that change still has a
-  step to do. Once it has ended, nothing in the map tells old rows from new ones:
-  `check` is clean, and serves them. `Admin::status` lists the begin and the end of the
-  last 64 changes: choose a moment after the last one that this shard was in. To go
-  back further, restore the whole map, or the app, to one moment. `actor restore`
-  refuses such a moment from 0.19; an earlier one does not.
-- **From 0.19, wait until the restored actor answers again,** about 31 s; the command
-  says so ([why](../actor-data-access.md#while-a-restored-actor-waits)). Until then
-  `check` reports it as `silent N`, `no-keeper` or `no-map`, and `repair` refuses and
-  changes nothing: run them again.
-- **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
-- **If `repair` stops before its end,** by an error, a time-out or your own hand,
-  keep the map held and run it again. Between two of its steps, two shards can
-  serve one range: only the hold keeps clients away from it.
-- **If three runs in a row say that `repair` is moving a range, and the lines of
-  `check` stay the same, it does not end.** That takes two or more actors put back
-  beside a split or merge that was running: their changes wait for each other. Do not
-  lift the hold to get out: it can serve old rows. Export the shards, then restore the
-  whole map to one moment when no split or merge was running.
-- **Only then lift the hold.** While `check` says `lost`, a shard may delete the
-  last copy as soon as the hold is gone. If `check` does not get clean, stay held:
-  export the shards it names, and restore again to another such moment.
-- **Run `check` once more after the lift.** After a restore of the directory, a
-  change that had one step left can end then, and leave a range that no shard
-  serves though `check` was clean: it now says `unnamed`. Nothing is lost. Hold
-  the map again, wait 31 s as above, and run `repair`.
+1. **Hold the map.** Deploy the shard class with the configuration value
+   `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
+   `*` for every map of the class), in the deployed configuration
+   (`wasmkeep deploy --config kv=hold.env`), never in one node's `--env`
+   file: a node without it would serve. While it is set, every shard of
+   the map answers `503` with a body starting `held` to requests for keys
+   and listings (a client reports it as refused, and does not wait it
+   out), refuses `start` and `cancel`, and its alarm takes no step of a
+   change and deletes nothing, but for a move `repair` started. `status`,
+   `check`, `repair` and the calls of a change between shards are still
+   served.
+   Wait 31 s after the deploy.
+2. **Restore,** one part or several, each to a moment after the last split or merge that it was in (the
+   keeper's `status` lists the last 64):
 
-**To restore several actors of one map, do it one at a time,** under the same
-hold: put one back, run `check` and `repair` until clean, **wait 31 s**, then the
-next. A call that `repair` gave up on can still arrive that late, and a held shard
+   ```bash
+   wasmkeep actor restore kv/users.3 --app acme/shop --bucket s3://live/prod --at 2026-12-24T11:30:00Z
+   ```
+
+   The command refuses a moment that would cost something, says what, and offers a better one
+   ([all its reasons](#when-actor-restore-refuses)). Deploy nothing until it says that it is done.
+3. **Find the highest shard number.** The restored directory and keeper can omit a shard
+   that still serves; the bucket cannot:
+
+   ```bash
+   wasmkeep actor list acme/shop kv --map users --bucket s3://live/prod
+   # kv/users.0 ... then: highest: 7
+   ```
+
+   It reads the bucket's listing of the class's histories and nothing else. A name it
+   cannot read back (one shortened with a hash) is an error, never skipped.
+4. **Run `Admin::check(Some(7))` and read `Admin::advice` of its report,** from the app, behind its own access
+   rule (the example's `POST admin/check?highest=7` prints both). The advice says what to do
+   next, as calls and commands to copy. For about 31 s a restored part answers nobody:
+   `check` says `silent 3`, `no-keeper` or `no-map`. Run it again.
+5. **Do what the advice says, and run `check` again, until it says "Clean. Next: lift the hold".**
+   Mostly that is one `Admin::repair(7)` (the example's `POST admin/repair?highest=7`), or nothing at all.
+6. **Lift the hold:** deploy without it. Run `check` once more, and turn the policy on again
+   (`Admin::auto`), if there is one: it stays stopped until you do.
+
+**What `check` says on the way:**
+
+| Put back | `check`, once it answers | What to do |
+| --- | --- | --- |
+| a shard, to after its last split or merge | clean | step 6 |
+| the keeper, or the directory to after the last split or merge | `unconfirmed` | `repair`, then clean |
+| the directory, to before a split or a merge | `unconfirmed`, `unnamed N RANGE` | **put it forward again.** The advice gives the command and the moment. Nothing is wrong with the shards, and a `repair` now takes their ranges out of service |
+| a shard, to before it was given a range | `none RANGE` or `lost ...`, and mostly `aside` | the shard's older rows are no use. The advice names the shard and the moment to put it back to |
+| a shard that was in a split or a merge then | `waits N RANGE`, `change ...`, `blocked ...` | the change ends by itself after the lift, or once the rows aside are cleared |
+
+**If `repair` stops with a list** (`Error::Newer`; in TypeScript a `shard.NewerError`), it has changed nothing. Those
+shards have rows that the map leaves behind: newer ones, or keys that a client has deleted since. Read its text
+first: it says so if putting the directory forward loses nothing. Otherwise export the shards that it names
+(`wasmkeep actor export`), and go on with that very list: `Admin::repair_accepting(7, &list)`.
+
+**`aside N RANGE`** are rows that a shard keeps and does not serve. They do not make the report unclean, but keep out
+a later merge. Export them and compare: versions do not say which write came last. Then
+`Admin::clear_aside`, as the advice writes it out, deletes them. Once the hold is lifted, write again
+through the map what only the export has.
+
+If `repair` stops before its end, by an error, a time-out or your own hand, keep the map held and
+run it again. Between two of its steps two shards can serve one range: only the hold keeps
+clients away from it.
+
+#### A whole app from a backup
+
+Put the hold into the configuration before the app serves again. **Every part of its maps knows that it was put
+back, so each map serves nothing until you have repaired it:** `check` says `unconfirmed`, and `none` and `waits` for
+the ranges. Then the same steps, from 3 on. A backup copies one actor after the other, so it can have the
+directory from just before a split and the shards from just after: `check` once more after the lift, and if it
+says `unnamed`, hold the map again, wait 31 s and run `repair`. Nothing is lost.
+
+#### With classes in TypeScript, or an SDK before 0.19
+
+Such a shard goes on as it was at that moment, and serves what another shard serves too. So `actor restore`
+asks for `--accept-old-rows` each time. **Follow all of this, in this order.** Otherwise the map can lose
+acknowledged writes, or a range's only copy, and `check` does not see every case
+([#835](https://github.com/WasmKeep/wasmkeep/issues/835)):
+
+1. **Hold the map, and wait 31 s,** as above, with a policy too: hold it before the restore, not after. A call
+   already on its way can still arrive, and a held shard obeys it.
+2. **Restore one actor, to a moment when no split or merge was running,** at least 31 s from any
+   begin or end in the keeper's `status`, **and after the last one that moved this shard's rows.** Put back to before
+   that, it serves old rows, and `check` is clean. To go back further, restore the whole map, or the
+   app, to one moment.
+3. **Wait until it answers again,** about 31 s on nodes of 0.19.
+4. **Run `check`, then `repair`,** even if `check` is clean, until it is clean after it. If three runs in a row say that `repair` is moving a
+   range, and the lines of `check` stay the same, it does not end: export the shards, and restore the whole map to
+   one moment when no split or merge was running.
+5. **Then the next actor,** if there is one, after another 31 s.
+6. **Only then lift the hold,** and run `check` once more. While it says `lost`, a shard may delete the last copy as
+   soon as the hold is gone. If it does not get clean, stay held: export the shards that it names, and restore again
+   to another such moment.
+
+**Why one at a time.** A call that `repair` gave up on can still arrive that late, and a held shard
 obeys it. Wait as long before you put the same actor back again. With
 several put back before one `repair`, an old copy on one shard can hide that
 another holds the only new one: `repair` deletes the new copy, and `check` is
@@ -976,6 +1018,8 @@ the map, even with a clean `check`:
 Do not put the shard back to before the `repair` instead: the next `repair`
 deletes the same rows again.
 
+#### When `actor restore` refuses
+
 From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
 of a map in these cases, says why, and writes nothing:
 
@@ -1002,6 +1046,21 @@ of a map in these cases, says why, and writes nothing:
   then takes healthy ranges out of service. A moment after the last change loses
   nothing and is not refused. That is also the way out if it was put back already:
   put it forward again.
+
+From 0.19 the command also asks for `--accept-old-rows` where the shard, the keeper
+or the directory is not known to follow the rules for a restore of one actor
+([ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md)). Without them two
+shards can serve one range afterwards, as in 0.18: hold the map, and run `check` and
+`repair` until it is clean before you lift the hold. There are two causes:
+
+- the map's classes do not have the rules: those in TypeScript, or built with an SDK
+  before 0.19;
+- the actor has not run since they were deployed. Run `Admin::check` once, and try
+  again.
+
+The flag does not stand for the hold: without it the command refuses all the same. After a
+rollback to an older SDK the command does not ask, though the rules are gone: the
+tables by which it knows them stay.
 
 From 0.19 an actor that is **named** like a shard or a directory (`users.3`,
 `shard:users`), and whose database could not be read to tell whether it is one, is
@@ -1047,111 +1106,87 @@ the map held are those of [what is left to you](#what-is-left-to-you).
 Rows lost this way stay in the history of the shard that had them, as long as it
 is retained: `wasmkeep actor export` reads an earlier moment.
 
-1. **Hold the map.** Deploy the shard class with the configuration value
-   `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
-   `*` for every map of the class), in the deployed configuration
-   (`wasmkeep deploy --config kv=hold.env`), never in one node's `--env`
-   file: a node without it would serve. While it is set, every shard of
-   the map answers `503` with a body starting `held` to requests for keys
-   and listings (a client reports it as refused, and does not wait it
-   out), refuses `start` and `cancel`, and its alarm takes no step of a
-   change and deletes nothing, but for a move `repair` started. `status`,
-   `check`, `repair` and the calls of a change between shards are still
-   served.
-2. **Count the shards in the bucket.** The restored directory and keeper
-   can omit a shard that still serves, the bucket cannot:
+#### What `check` reads, and what `repair` does
 
-   ```bash
-   wasmkeep actor list acme/shop kv --map users --bucket s3://live/prod
-   # kv/users.0 ... then: highest: 7
-   ```
+`Admin::check(Some(highest))` reads every
+shard from `0` to that number, the keeper and the directory, and reports
+each range served by two shards (`two`), by none (`none`), held
+`incoming` with no change bringing it (`incoming`), or served by a shard
+the directory does not name (`unnamed`); a range whose change was past
+its commit, its source's rows cleaned, that no shard serves because its
+target was put back to before it opened (`lost`), or that the
+target serves from a point before the change, its source holding the
+newer rows (`stale`); a keeper's grant whose source
+has no change (`grant`), a change the keeper does not hold (`ungranted`),
+a target's change no source names (`orphan`). It is never `clean`
+without the number, or when a shard, the keeper or the directory does
+not answer (`no-number`, `silent N`, `no-keeper`, `no-map`), or when the
+map names a shard above the number (`beyond`). A change in progress that
+every side agrees on (`change`) is resumed once the hold is lifted, and
+does not make the report unclean; nor does a range set `aside`. A shard
+number above the real highest is created as an empty actor by the
+visit.
 
-   It reads the bucket's listing of the class's histories and nothing
-   else. A name it cannot read back (one shortened with a hash) is an
-   error, never skipped.
-3. **Run `Admin::check(Some(highest))`** from the app, behind its own
-   access rule (the example's `POST admin/check?highest=7`). It reads every
-   shard from `0` to that number, the keeper and the directory, and reports
-   each range served by two shards (`two`), by none (`none`), held
-   `incoming` with no change bringing it (`incoming`), or served by a shard
-   the directory does not name (`unnamed`); a range whose change was past
-   its commit, its source's rows cleaned, that no shard serves because its
-   target was put back to before it opened (`lost`), or that the
-   target serves from a point before the change, its source holding the
-   newer rows (`stale`); a keeper's grant whose source
-   has no change (`grant`), a change the keeper does not hold (`ungranted`),
-   a target's change no source names (`orphan`). It is never `clean`
-   without the number, or when a shard, the keeper or the directory does
-   not answer (`no-number`, `silent N`, `no-keeper`, `no-map`), or when the
-   map names a shard above the number (`beyond`). A change in progress that
-   every side agrees on (`change`) is resumed once the hold is lifted, and
-   does not make the report unclean; nor does a range set `aside`. A shard
-   number above the real highest is created as an empty actor by the
-   visit.
-4. **Run `Admin::repair(highest)`** (the example's
-   `POST admin/repair?highest=7`), even when the report is clean: a
-   change in progress whose target holds a copy is still the repair's
-   (below). It applies one rule: the directory decides who serves, rows travel only by the
-   protocol, and nothing is deleted outside it.
-   - A shard serving a range the directory gives to another shard, which
-     holds nothing of it, becomes the source of a move of that range
-     there: a change without the directory's step, the only one that runs
-     while the map is held.
-   - Of two shards serving one range, the one the directory does not name
-     sets the range `aside`: refused, kept, never deleted by `repair`,
-     and listed by `check` for you to export (`wasmkeep actor export`).
-     No rule can choose between two copies that both took writes. Once
-     exported, `Admin::clear_aside` (map held) drops it if another
-     shard serves all of it, or reopens it on the shard the map names.
-     To drop, give the number of rows that `check` showed when you exported.
-     If the range holds more by now, nothing is deleted: export again, then
-     give the new number. (Up to 0.18.2 the number was ignored: run `check`
-     again just before you drop.) **If you restore the shard after the export, export
-     again before you drop:** the range can then hold other rows, but no more
-     of them, and the number does not show that.
-   - An `incoming` range no change brings is never dropped: it can be the
-     only copy left. Sealed by its last page and named by the directory,
-     it is opened; otherwise it is set aside.
-   - The keeper's grant whose source has no change is ended; a change the
-     keeper does not hold is cancelled, or, past its commit, finished; the
-     keeper's counters are raised past every operation and shard number
-     the shards and the bucket know.
-   - A change it cancels never drops its target's copy: the copy
-     the target has not opened is set `aside` first. If the source was
-     put back, that copy can hold writes newer than the source's restore
-     point, and `repair` cannot tell that from a keeper put back. Export
-     the aside rows and compare them with what the source serves; the
-     comparison is yours, no tool makes it. Rewrite through the map any
-     key the copy holds newer, then drop the copy with
-     `Admin::clear_aside`.
-   - A change still copying, or still asking for its grant, whose target
-     holds a copy of it is cancelled (or its ask forgotten) the same way,
-     the copy set aside first, though `check` reads it as a change in
-     progress. Once the hold was lifted, the source would find that
-     copy ahead of it and empty it. A change running when the map was
-     held, with nothing restored, is cancelled too: rerun it after the
-     repair.
-   - On a report `check` reads clean, two other changes in progress are
-     ended under the hold too: one still asking for its grant that
-     the keeper does not grant is forgotten, as a refusal would; and a
-     `sealed` source whose target opened the range, the directory naming
-     that target, is finished from its commit, as it would be once the
-     hold is lifted. Neither moves a row. A change it forgets is yours to
-     ask again.
-   - On a clean report with a shard not held, `repair` returns the report
-     and changes nothing; any other failure to plan is an error, never a
-     clean map.
+With the Rust classes of 0.19 there are four lines more. `unconfirmed`: the keeper or its directory was put back, and no
+split or merge runs until a `repair` has confirmed it. `noted OP`: the map still notes a change that no shard is in; `repair` takes the
+note out. `blocked N OP`: shard `N` keeps rows aside over a range that a change is to bring it, and the change waits for
+them to go. `waits N RANGE`: a restored shard waits for the map's word; this one does not make the report unclean.
 
-   It runs `check` again after its steps and returns the last report;
-   run it again, the map still held, if it says a move is still running
-   or stops on an error. The hold is lifted on a clean `check` only.
-5. **Deploy without the hold** once `check` is clean.
-6. **Run `check` once more,** after every restore, of the whole app too. Clean
-   under the hold is not the last word: a backup copies one actor after the
-   other, so it can have the directory from just before a split or a merge was
-   committed, and the shards from just after. Such a change ends once the hold is
-   gone, and can leave a range that no shard serves. `check` then says `unnamed`.
-   Nothing is lost: hold the map again, wait 31 s, and run `repair`.
+`Admin::repair(highest)` applies one rule: the directory decides who serves, rows travel only by the
+protocol, and nothing is deleted outside it.
+
+- A shard serving a range the directory gives to another shard, which
+  holds nothing of it, becomes the source of a move of that range
+  there: a change without the directory's step, the only one that runs
+  while the map is held.
+- Of two shards serving one range, the one the directory does not name
+  sets the range `aside`: refused, kept, never deleted by `repair`,
+  and listed by `check` for you to export (`wasmkeep actor export`).
+  No rule can choose between two copies that both took writes. Once
+  exported, `Admin::clear_aside` (map held) drops it if another
+  shard serves all of it, or reopens it on the shard the map names.
+  To drop, give the number of rows that `check` showed when you exported.
+  If the range holds more by now, nothing is deleted: export again, then
+  give the new number. (Up to 0.18.2 the number was ignored: run `check`
+  again just before you drop.) **If you restore the shard after the export, export
+  again before you drop:** the range can then hold other rows, but no more
+  of them, and the number does not show that.
+- An `incoming` range no change brings is never dropped: it can be the
+  only copy left. Sealed by its last page and named by the directory,
+  it is opened; otherwise it is set aside.
+- The keeper's grant whose source has no change is ended; a change the
+  keeper does not hold is cancelled, or, past its commit, finished; the
+  keeper's counters are raised past every operation and shard number
+  the shards and the bucket know.
+- A change it cancels never drops its target's copy: the copy
+  the target has not opened is set `aside` first. If the source was
+  put back, that copy can hold writes newer than the source's restore
+  point, and `repair` cannot tell that from a keeper put back. Export
+  the aside rows and compare them with what the source serves; the
+  comparison is yours, no tool makes it. Rewrite through the map any
+  key the copy holds newer, then drop the copy with
+  `Admin::clear_aside`.
+- A change still copying, or still asking for its grant, whose target
+  holds a copy of it is cancelled (or its ask forgotten) the same way,
+  the copy set aside first, though `check` reads it as a change in
+  progress. Once the hold was lifted, the source would find that
+  copy ahead of it and empty it. A change running when the map was
+  held, with nothing restored, is cancelled too: rerun it after the
+  repair.
+- On a report `check` reads clean, two other changes in progress are
+  ended under the hold too: one still asking for its grant that
+  the keeper does not grant is forgotten, as a refusal would; and a
+  `sealed` source whose target opened the range, the directory naming
+  that target, is finished from its commit, as it would be once the
+  hold is lifted. Neither moves a row. A change it forgets is yours to
+  ask again.
+- On a clean report with a shard not held, `repair` returns the report
+  and changes nothing; any other failure to plan is an error, never a
+  clean map.
+
+It runs `check` again after its steps and returns the last report;
+run it again, the map still held, if it says a move is still running
+or stops on an error. The hold is lifted on a clean `check` only.
 
 ### What is left to you
 

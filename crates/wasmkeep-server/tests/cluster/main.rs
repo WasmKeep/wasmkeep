@@ -102,6 +102,8 @@ mod connect;
 mod deletes;
 #[path = "deploys.rs"]
 mod deploys;
+#[path = "directory_note.rs"]
+mod directory_note;
 #[path = "drain_waits.rs"]
 mod drain_waits;
 #[path = "draining.rs"]
@@ -172,6 +174,8 @@ mod routing;
 mod sealed_app;
 #[path = "sealed_state.rs"]
 mod sealed_state;
+#[path = "shard_restored.rs"]
+mod shard_restored;
 #[path = "shard_target.rs"]
 mod shard_target;
 #[path = "signed_calls.rs"]

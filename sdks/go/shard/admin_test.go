@@ -1,6 +1,9 @@
 package shard
 
 import (
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/directory"
@@ -128,5 +131,90 @@ func TestAPolicyThatCouldFlapIsRefusedAndTheStatusDecodes(t *testing.T) {
 	}
 	if b := EncodeAuto(nil); len(b) != 8 {
 		t.Fatalf("off is one u64: %v", b)
+	}
+}
+
+// ADR 0058, section 4: a keeper that has no map yet may ask back whether the map
+// has lived, and one that is set up asks for nothing more.
+func TestSetupBringsTheFirstShardsWordWhereItIsAskedFor(t *testing.T) {
+	word := func(n uint64) []byte { return new(wire.Writer).U64(n).Finish() }
+	plain := string(new(wire.Writer).U64(1).Bytes([]byte("directory")).Finish())
+	for _, c := range []struct {
+		asks   bool
+		status uint16
+		says   []byte
+		want   string
+		fails  bool
+	}{
+		{asks: false},
+		{asks: true, status: 200, says: word(0), want: string(word(0))},
+		{asks: true, status: 200, says: word(1), want: string(word(1))},
+		// One of code from before the question: not known, so it has.
+		{asks: true, status: 404, want: string(word(1))},
+		{asks: true, status: 503, fails: true},
+	} {
+		var sent []string
+		a := NewAdmin("kv", "m", func(address, _, path string, _ [][2]string, body []byte) (uint16, []byte, error) {
+			switch address + " " + path[len(Prefix):] {
+			case "kv/m.0 lived":
+				return c.status, c.says, nil
+			case "kv/m setup":
+				sent = append(sent, string(body))
+				if c.asks && string(body) == plain {
+					return 409, []byte("ask the first shard whether the map has lived, then set up again\n"), nil
+				}
+				return 200, word(1), nil
+			}
+			t.Fatalf("unexpected call %s %s", address, path)
+			return 0, nil, nil
+		})
+		n, err := a.Setup(1)
+		if c.fails {
+			if err == nil || len(sent) != 1 {
+				t.Fatalf("%+v: %v after %d calls", c, err, len(sent))
+			}
+			continue
+		}
+		want := []string{plain}
+		if c.asks {
+			want = append(want, plain+c.want)
+		}
+		if err != nil || n != 1 || !slices.Equal(sent, want) {
+			t.Fatalf("%+v: %d %v, sent %q", c, n, err, sent)
+		}
+	}
+}
+
+// ADR 0058: only the repair of the Rust or the TypeScript SDK confirms a keeper that
+// was put back. This one says so, and does not call the map clean.
+func TestAKeeperPutBackIsToldAndRepairRefuses(t *testing.T) {
+	names := Names{Class: "kv", Map: "users", DirectoryClass: "directory"}
+	m := directory.Map{Version: 1, Entries: []directory.Entry{{Unbounded: true, Target: "kv/users.0", Version: 1}}}
+	view := ShardView{Held: true, Version: 1, Ranges: []RangeView{{Span: Span{}, State: "serving", Version: 1}}}
+	highest, seen := uint64(0), 0
+	for _, line := range vectors(t, "wire-019") {
+		f := strings.Split(line, "|")
+		if f[0] != "keeper-status-0.19" {
+			continue
+		}
+		seen++
+		k, err := DecodeKeeperStatus(unhex(t, f[1]))
+		back := strings.HasPrefix(f[2], "unconfirmed=1")
+		if err != nil || k.Unconfirmed != back {
+			t.Fatalf("%s: %+v %v", line, k, err)
+		}
+		r := Report{Highest: &highest, Shards: []*ShardView{&view}, Keeper: &k, Map: &m}
+		r.Lines = Analyze(names, &highest, r.Shards, &k, &m)
+		if told := slices.ContainsFunc(r.Lines, func(l Line) bool { return l.String() == "unconfirmed" && l.Blocks() }); told != back {
+			t.Fatalf("%s: %v", line, r.Lines)
+		}
+		_, err = RepairPlan(names, r)
+		var e *Error
+		if refused := errors.As(err, &e) && e.Kind == Refused && strings.Contains(e.Message, "the Rust or the TypeScript SDK"); refused != back {
+			t.Fatalf("%s: %v", line, err)
+		}
+	}
+	if seen < 2 {
+		t.Fatal("no vectors")
 	}
 }

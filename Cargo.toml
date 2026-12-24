@@ -94,7 +94,7 @@ parquet = { version = "=60.2.0", default-features = false }
 
 [workspace.lints.rust]
 # `madsim` is set only when running the madsim simulation (sim/).
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(madsim)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(madsim)", "cfg(wasmkeep_released)"] }
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

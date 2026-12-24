@@ -7,6 +7,7 @@ fn patterns() -> Vec<&'static Pattern> {
         &crate::aggregate::node::PATTERN,
         &crate::db::PATTERN,
         &crate::directory::handler::PATTERN,
+        &crate::directory::handler::NOTE_PATTERN,
         &crate::kv::shard::PATTERN,
         &crate::queue::store::PATTERN,
         &crate::broadcast::ROOM_PATTERN,
@@ -15,6 +16,7 @@ fn patterns() -> Vec<&'static Pattern> {
         &crate::shard::node::PATTERN,
         &crate::shard::KEEPER_PATTERN,
         &crate::shard::AUTO_PATTERN,
+        &crate::shard::life::PATTERN,
         &crate::kv::MAPPED_PATTERN,
         &crate::workflow::PATTERN,
     ]

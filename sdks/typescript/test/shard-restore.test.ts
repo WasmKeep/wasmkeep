@@ -125,9 +125,13 @@ test('a boundary moves by a split then a merge', () => {
 });
 /** What check read, as repair-vectors.txt writes it
  * (highest|shards|map|keeper), analyzed. */
-function repairReport(names: Names, p: string[]): Checked {
+function repairReport(names: Names, p: string[], marks = false): Checked {
     const highest = /^[0-9]+$/.test(p[0]) ? BigInt(p[0]) : undefined;
     const shards = p[1].split(';').map(s => shardView(names, s));
+    if (marks)
+        for (const v of shards)
+            if (v)
+                v.marks = true;
     const map = p[2] === '!' ? undefined : entriesOf(names, p[2]);
     let keeper: KeeperStatus | undefined;
     if (p[3] !== '!') {
@@ -139,10 +143,11 @@ function repairReport(names: Names, p: string[]): Checked {
 test('shared shard repair vectors: the plan of a repair', () => {
     const names = new Names('kv', 'm');
     let seen = 0;
-    for (const line of lines('repair')) {
+    // Those of 0.19 are of shards that know its steps.
+    for (const [line, marks] of [...lines('repair').map(l => [l, false] as const), ...lines('repair-019').map(l => [l, true] as const)]) {
         const p = line.split('|');
         assert.equal(p.length, 5, line);
-        const report = repairReport(names, p);
+        const report = repairReport(names, p, marks);
         let got: string;
         try {
             got = repairPlan(names, report).map(stepText).join(';');
@@ -154,7 +159,7 @@ test('shared shard repair vectors: the plan of a repair', () => {
         assert.equal(got, p[4], line);
         seen++;
     }
-    assert(seen >= 15, `${seen}`);
+    assert.equal(seen, 60);
 });
 /** Clean: a copy in progress, the keeper granting, its target holding a
  * copy (#835); its plan acts. */

@@ -2,6 +2,7 @@ package shard
 
 import (
 	"bytes"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -73,7 +74,8 @@ func (a *Admin) Entries() (directory.Map, error) {
 }
 
 func (a *Admin) keeperStatus() (KeeperStatus, error) {
-	b, err := a.do(a.names.Keeper(), "status", nil)
+	// The body asks a keeper of 0.19 for all that it says; one before it reads none.
+	b, err := a.do(a.names.Keeper(), "status", new(wire.Writer).U64(19).Finish())
 	if err != nil {
 		return KeeperStatus{}, err
 	}
@@ -338,6 +340,44 @@ func (a *Admin) waitWhile(op uint64, deadline uint64) error {
 	}
 }
 
+// askFirstShard begins the answer of a keeper of 0.19 that has no map yet, over
+// one that looks new (ADR 0058, section 4): nothing is stored.
+const askFirstShard = "ask the first shard whether the map has lived"
+
+// setUp has the keeper set the map up, and is its answer. The keeper may want to
+// know first whether the map has lived, which the first shard says. It is asked
+// from here: the keeper and that shard would wait for each other.
+func (a *Admin) setUp(n uint64) ([]byte, error) {
+	body := func() *wire.Writer {
+		return new(wire.Writer).U64(n).Bytes([]byte(a.names.DirectoryClass))
+	}
+	b, err := a.do(a.names.Keeper(), "setup", body().Finish())
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != Refused || !strings.HasPrefix(e.Message, askFirstShard) {
+		return b, err
+	}
+	status, reply, err := a.call(a.names.Shard(0), "POST", Prefix+"lived", [][2]string{}, []byte{})
+	if err != nil {
+		return nil, errorOf(Call, err.Error())
+	}
+	// One of code from before the question: not known, so it has.
+	lived := uint64(1)
+	switch status {
+	case 200:
+		r := newReader(reply)
+		if r.num() == 0 {
+			lived = 0
+		}
+		if r.bad {
+			return nil, invalid()
+		}
+	case 404:
+	default:
+		return nil, AnswerError(status, reply)
+	}
+	return a.do(a.names.Keeper(), "setup", body().U64(lived).Finish())
+}
+
 // Setup sets the map up with n shards (1 to [MaxShape]): the keeper
 // writes the first entry, then setup splits the widest entry until the map
 // has n. Waits for each split; [NotBuilt] if it did not finish in this
@@ -349,7 +389,7 @@ func (a *Admin) Setup(n uint64) (uint64, error) {
 	if err := CheckShape(n); err != nil {
 		return 0, err
 	}
-	b, err := a.do(a.names.Keeper(), "setup", new(wire.Writer).U64(n).Bytes([]byte(a.names.DirectoryClass)).Finish())
+	b, err := a.setUp(n)
 	if err != nil {
 		return 0, err
 	}

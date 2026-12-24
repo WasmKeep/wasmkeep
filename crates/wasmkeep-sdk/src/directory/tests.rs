@@ -157,3 +157,176 @@ fn untouched_versions_boundaries_and_old_operations() {
         assert!(decode_map(&encoded[..end]).is_none());
     }
 }
+
+fn merge(lo: u64, keep: Keep, expect: u64, op: &str) -> Change {
+    Change::Merge {
+        lo,
+        keep,
+        expect,
+        op: op.into(),
+    }
+}
+fn open(op: &str, lo: u64, hi: Option<u64>, source: &str, target: &str) -> Open {
+    Open {
+        op: op.into(),
+        lo,
+        hi,
+        source: source.into(),
+        target: target.into(),
+    }
+}
+const ME: &str = "app/owner";
+
+/// ADR 0058: each change notes the range that it gave, and between whom, for
+/// a split and for a merge to either side.
+#[test]
+fn a_change_notes_what_it_gave_and_between_whom() {
+    let a = initial();
+    assert_eq!(a.note(ME), Ok(Note::Ended));
+    let b = a.change(ME, &split(0, 100, 1, "s")).unwrap();
+    let s = open("s", 100, None, "edge/a", "edge/b");
+    assert_eq!(b.note(ME), Ok(Note::Open(s)));
+    let left = b.change(ME, &merge(100, Keep::Left, 2, "m")).unwrap();
+    let m = open("m", 100, None, "edge/b", "edge/a");
+    assert_eq!(left.note(ME), Ok(Note::Open(m)));
+    let right = b.change(ME, &merge(100, Keep::Right, 2, "m")).unwrap();
+    let m = open("m", 0, Some(100), "edge/a", "edge/b");
+    assert_eq!(right.note(ME), Ok(Note::Open(m)));
+    assert_eq!(right.map.entries[0].target, "edge/b");
+}
+
+/// The note goes with its own change only, a repeated change does not bring
+/// it back, and the map's version stays.
+#[test]
+fn a_note_is_taken_out_by_its_own_change_only() {
+    let b = initial().change(ME, &split(0, 100, 1, "s")).unwrap();
+    assert_eq!(b.settled(ME, "older").unwrap(), b);
+    let c = b.settled(ME, "s").unwrap();
+    assert_eq!(c.note(ME), Ok(Note::Ended));
+    assert_eq!(c.map, b.map);
+    assert_eq!(c.settled(ME, "s").unwrap(), c);
+    let again = c.change(ME, &split(0, 100, 1, "s")).unwrap();
+    assert_eq!(again.note(ME), Ok(Note::Ended), "sent again after its end");
+    for r in [
+        b.note("app/other").map(drop),
+        b.settled("app/other", "s").map(drop),
+        b.noting("app/other", "s", None).map(drop),
+    ] {
+        assert_eq!(r, Err(Error::Forbidden));
+    }
+}
+
+/// A change that code without the note made, before the note came or after a
+/// rollback, is not known, whatever the note says of an earlier one. Its owner
+/// says what became of it; of no other change.
+#[test]
+fn a_change_made_without_the_note_is_not_known_until_its_owner_says() {
+    let s = open("s", 100, None, "edge/a", "edge/b");
+    let b = initial().change(ME, &split(0, 100, 1, "s")).unwrap();
+    let mut before = b.clone();
+    (before.open, before.noted) = (None, None);
+    let mut after = b.change(ME, &split(0, 50, 2, "t")).unwrap();
+    (after.open, after.noted) = (b.open.clone(), b.noted.clone());
+    for (state, op) in [(before, "s"), (after, "t")] {
+        let unknown = Note::Unknown { op: op.into() };
+        assert_eq!(state.note(ME), Ok(unknown.clone()));
+        let other = state.noting(ME, "u", None).unwrap();
+        assert_eq!(other, state);
+        let settled = state.settled(ME, "s").unwrap();
+        assert_eq!(settled.note(ME), Ok(unknown), "nobody said how it ended");
+        let ended = state.noting(ME, op, None).unwrap();
+        assert_eq!(ended.note(ME), Ok(Note::Ended));
+        let runs = Open {
+            op: op.into(),
+            ..s.clone()
+        };
+        let running = state.noting(ME, op, Some(&runs)).unwrap();
+        assert_eq!(running.note(ME), Ok(Note::Open(runs)));
+        assert_eq!(running.map, state.map);
+    }
+}
+
+/// A change shut out before it came is never made, and one that was made before is
+/// told. Nothing but the version moves, and only once.
+#[test]
+fn a_change_shut_out_is_never_made_however_late() {
+    let late = split(0, 100, 1, "7");
+    let a = initial();
+    let (b, made) = a.fenced(ME, "7", 1).unwrap();
+    assert!(!made);
+    assert_eq!((b.map.version, &b.map.entries), (2, &a.map.entries));
+    assert_eq!(b.note(ME), Ok(Note::Ended));
+    assert_eq!(b.change(ME, &late), Err(Error::Conflict(2)));
+    assert_eq!(b.fenced(ME, "7", 1), Ok((b.clone(), false)), "again");
+    // The next one goes on from there.
+    let c = b.change(ME, &split(0, 100, 2, "8")).unwrap();
+    assert_eq!(c.fenced(ME, "7", 1), Ok((c.clone(), false)), "overtaken");
+    // Made before: told, and nothing moves.
+    let made = a.change(ME, &late).unwrap();
+    assert_eq!(made.fenced(ME, "7", 1), Ok((made.clone(), true)));
+    let other = a.fenced("app/other", "7", 1).map(drop);
+    assert_eq!(other, Err(Error::Forbidden));
+}
+
+/// The bytes of the four questions, both ways (`note-vectors.txt`).
+#[test]
+fn shared_note_vectors() {
+    let hex = |s: &str| crate::wire::unhex(s).unwrap();
+    let said = |o: &Open| {
+        let hi = o.hi.map_or("end".into(), |h| h.to_string());
+        format!("{} {} {hi} {} {}", o.op, o.lo, o.source, o.target)
+    };
+    let mut lines = 0;
+    for line in include_str!("note-vectors.txt").lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        lines += 1;
+        let f: Vec<&str> = line.split('|').collect();
+        let body = hex(f[1]);
+        let read = match f[0] {
+            "named" => decode_named(&body).map(|n| {
+                assert_eq!(encode_named(&n), body, "{line}");
+                let map = n.map.entries.iter().map(|e| {
+                    let hi = e.hi.map_or("end".into(), |h| h.to_string());
+                    format!("{} {hi} {}", e.lo, e.target)
+                });
+                let map = map.collect::<Vec<_>>().join(", ");
+                let note = match &n.note {
+                    Note::Ended => "ended".to_owned(),
+                    Note::Open(o) => format!("open {}", said(o)),
+                    Note::Unknown { op } => format!("unknown {op}"),
+                };
+                let life = n.incarnation.as_deref().unwrap_or("none");
+                format!("{}: {map}; {note}; {life}", n.map.version)
+            }),
+            "note" => decode_note(&body).ok().map(|(op, open)| {
+                assert_eq!(encode_note(&op, open.as_ref()), body, "{line}");
+                open.map_or(format!("{op} ended"), |o| said(&o))
+            }),
+            "fence" => decode_fence(&body).ok().map(|(op, expect)| {
+                assert_eq!(encode_fence(&op, expect), body, "{line}");
+                format!("{op} at {expect}")
+            }),
+            other => panic!("{other}"),
+        };
+        assert_eq!(read.as_deref().unwrap_or("invalid"), f[2], "{line}");
+        if f[2] == "invalid" {
+            continue;
+        }
+        // Cut anywhere, a body is refused, but where it ends as another.
+        for end in 0..body.len() {
+            let cut = &body[..end];
+            match f[0] {
+                "named" => assert!(decode_named(cut).is_none(), "{line} at {end}"),
+                "fence" => assert!(decode_fence(cut).is_err(), "{line} at {end}"),
+                _ => {
+                    if let Ok((op, open)) = decode_note(cut) {
+                        assert_eq!(encode_note(&op, open.as_ref()), cut, "{line} at {end}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(lines >= 12, "{lines}");
+}

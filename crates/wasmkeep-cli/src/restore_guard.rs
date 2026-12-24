@@ -630,6 +630,28 @@ fn rows(db: &mut ActorDb, table: &str, sql: &str) -> anyhow::Result<Vec<Vec<SqlV
     })
 }
 
+/// Whether a shard or a keeper follows the rules for a restore of one actor of a map
+/// (ADR 0058, sections 2 to 4), by its database as it is now: it has stored the
+/// incarnation that it runs as. The classes that do not know the rules, and one that
+/// has not run since they were deployed, have not. After a rollback to an older SDK
+/// the table stays, and this is wrong.
+pub(crate) fn follows(db: &mut ActorDb) -> anyhow::Result<bool> {
+    let own = rows(
+        db,
+        "wasmkeep_shard_life",
+        "SELECT own FROM wasmkeep_shard_life WHERE id = 1",
+    )?;
+    let own = own.first().and_then(|row| row.first());
+    Ok(own.is_some_and(|own| *own != SqlValue::Null))
+}
+
+/// The same of a directory: it has the table, with a row or not.
+pub(crate) fn takes_notes(db: &mut ActorDb) -> anyhow::Result<bool> {
+    let table =
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'wasmkeep_directory_note'";
+    Ok(!db.query(table, &[])?.values.is_empty())
+}
+
 /// `MAP.<n>`, `n` written without a leading zero.
 fn shard_name(name: &str) -> Option<&str> {
     let (map, n) = name.split_once('.')?;
@@ -803,6 +825,9 @@ pub(crate) struct Asked<'a> {
     pub(crate) accepts_old: bool,
     /// The actor is the map's directory.
     pub(crate) directory: bool,
+    /// Which of the actor and the map's keeper are not known to follow the rules for
+    /// a restore ([`follows`]).
+    pub(crate) lawless: Vec<String>,
 }
 impl Asked<'_> {
     /// What comes of a directory that is put back to an older map than its shards
@@ -979,6 +1004,31 @@ impl Asked<'_> {
                 restore into or beside a change: for that one, with the map held, this refusal is \
                 expected, and --accept-lost-writes is the way."
     }
+    /// That nothing keeps two shards from serving one range after this restore, if so.
+    fn no_rules(&self) -> Option<String> {
+        if self.lawless.is_empty() {
+            return None;
+        }
+        let text = format!(
+            "After this restore two shards can serve one range, and acknowledged writes be lost, \
+             as in 0.18: {} not known to follow the rules that prevent it. Either the map's \
+             classes do not have them (those in TypeScript, or built with an SDK before 0.19), \
+             or the actor has not run since they were deployed.",
+            match self.lawless.as_slice() {
+                [one] => format!("{one} is"),
+                all => format!("{} are", all.join(" and ")),
+            }
+        );
+        if self.accepts_old {
+            return Some(text);
+        }
+        Some(
+            text + " Run Admin::check once, and try again. If it says the same, only what is done \
+                    under the hold protects the map: hold it, restore, and run check and repair \
+                    until it is clean before you lift the hold. To accept that: \
+                    --accept-old-rows, which does not stand for the hold.",
+        )
+    }
     /// Whether what ran at the moment moved rows of this shard.
     fn no_way_before(&self) -> bool {
         let changes = self.moment.changes.as_ref();
@@ -1064,6 +1114,12 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
             margin()
         );
     }
+    let no_rules = asked.no_rules();
+    if let Some(no_rules) = no_rules.as_ref().filter(|_| asked.accepts_old) {
+        eprintln!("warning: {no_rules}");
+    }
+    // As for old rows: neither the hold nor `--accept-lost-writes` makes up for it.
+    let no_rules = no_rules.filter(|_| !asked.accepts_old);
     let list = format!(
         "wasmkeep actor list {} {class} --map {map} --bucket {}",
         asked.app_name, asked.bucket
@@ -1077,9 +1133,13 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
     let Some(why) = why else {
         if let Some(busy) = &busy {
             if !asked.accepted || refused.is_some() {
-                bail!("{what}, which is held. {busy} Nothing was changed.");
+                let also = no_rules.map_or(String::new(), |why| format!(" And: {why}"));
+                bail!("{what}, which is held. {busy}{also} Nothing was changed.");
             }
             eprintln!("warning: {busy}");
+        }
+        if let Some(why) = no_rules {
+            bail!("{what}, which is held. {why} Nothing was changed.");
         }
         // A call sent before the hold may still arrive: before 0.18 a held
         // shard obeys it.
@@ -1107,8 +1167,9 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
         );
         return Ok(true);
     };
-    if let Some(old) = refused.filter(|_| asked.accepted) {
-        bail!("{what}. {old} Nothing was changed.");
+    if asked.accepted && (refused.is_some() || no_rules.is_some()) {
+        let both: Vec<_> = refused.into_iter().chain(&no_rules).cloned().collect();
+        bail!("{what}. {} Nothing was changed.", both.join(" And: "));
     }
     if asked.accepted {
         eprintln!(
@@ -1133,8 +1194,15 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
          5. Lift the hold only once check is clean. If it does not get clean, stay held, \
          and see the guide.\n\
          The guide: docs/deploy/backup-and-restore.md, \"A sharded key-value store\". To restore \
-         without all this, and lose what it can lose: --accept-lost-writes{also}.",
-        also = refused.map_or("", |_| " and --accept-old-rows"),
+         without all this, and lose what it can lose: --accept-lost-writes{also}.{no_rules}",
+        no_rules = no_rules
+            .as_ref()
+            .map_or(String::new(), |why| format!("\nBesides: {why}")),
+        also = if refused.is_some() || no_rules.is_some() {
+            " and --accept-old-rows"
+        } else {
+            ""
+        },
         app = asked.app_name,
         bucket = asked.bucket,
         hold = with(value.as_deref(), map),
@@ -1944,6 +2012,35 @@ mod tests {
                 };
                 assert_eq!(moment.needs_old_rows(&shard), !last);
             }
+        }
+    }
+
+    /// The rules for a restore are followed by a shard or a keeper that has stored its
+    /// incarnation, and by a directory that has the table of its note. Without the
+    /// table, without a row, or with a null, it is not known.
+    #[test]
+    fn who_follows_the_rules_for_a_restore() {
+        let life = "CREATE TABLE wasmkeep_shard_life (id INTEGER PRIMARY KEY, own TEXT)";
+        let row = |own: &str| format!("INSERT INTO wasmkeep_shard_life VALUES (1, {own})");
+        for (sql, want) in [
+            (vec![], false),
+            (vec![life.to_owned()], false),
+            (vec![life.to_owned(), row("NULL")], false),
+            (vec![life.to_owned(), row("'a.0'")], true),
+        ] {
+            let sql: Vec<_> = sql.iter().map(String::as_str).collect();
+            let got = database("kv", "users.1", &sql, |db| follows(db).unwrap());
+            assert_eq!(got, want, "{sql:?}");
+        }
+        // One of the app's own of that name does not read.
+        let other = ["CREATE TABLE wasmkeep_shard_life (note TEXT)"];
+        assert!(database("kv", "users.1", &other, |db| follows(db).is_err()));
+        let note = "CREATE TABLE wasmkeep_directory_note (id INTEGER PRIMARY KEY)";
+        for (sql, want) in [(&[][..], false), (&[note][..], true)] {
+            let got = database("directory", "shard:users", sql, |db| {
+                takes_notes(db).unwrap()
+            });
+            assert_eq!(got, want);
         }
     }
 

@@ -8,6 +8,9 @@ import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
 import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
 import { repairRun, encodeStep, encodeRaise, stepShard } from './shard-repair';
+import { encodeAccepted, newerList, type Newer } from './shard-newer';
+import { asideDecision, encodeAside, type AsideHow } from './shard-aside';
+import { advice } from './shard-advice';
 import { autoOff, checkPolicy, decodeAutoStatus, encodeAuto, type AutoStatus, type Policy } from './shard-auto';
 import { putHi, Names, ShardError, invalid, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
 export interface Io {
@@ -205,21 +208,43 @@ export function answerError(status: number, body: Uint8Array): ShardError {
     const text = new TextDecoder().decode(body).trim();
     return new ShardError(status === 400 ? 'invalid' : status === 403 ? 'forbidden' : status === 409 ? text.startsWith('busy') ? 'busy' : text.startsWith('conflict') ? 'conflict' : 'refused' : 'call', text);
 }
+/** What a keeper that has no map yet says over one that looks new, before it
+ * stores anything (ADR 0058, section 4). */
+const ASK_FIRST_SHARD = 'ask the first shard whether the map has lived';
 /** Operator/app calls. Expose these only behind your application's access rule. */
 export class Admin {
     private names: Names;
     constructor(cls: string, map: string) { this.names = new Names(cls, map); }
     withDirectoryClass(cls: string): this { this.names = this.names.withDirectoryClass(cls); return this; }
-    private call(address: string, op: string, body: Uint8Array = new Uint8Array()): Uint8Array {
+    private ask(address: string, op: string, body: Uint8Array = new Uint8Array()): {
+        status: number;
+        body: Uint8Array;
+    } {
         const r = call(address, 'POST', PREFIX + op, [], body);
         if ('error' in r)
             throw new ShardError('call', r.error);
-        if (r.reply.status !== 200)
-            throw answerError(r.reply.status, r.reply.body);
-        return r.reply.body;
+        return r.reply;
+    }
+    private call(address: string, op: string, body: Uint8Array = new Uint8Array()): Uint8Array {
+        const r = this.ask(address, op, body);
+        if (r.status !== 200)
+            throw answerError(r.status, r.body);
+        return r.body;
+    }
+    /** The same, asked again while it answers `503`, until `deadline`. */
+    private callUntil(deadline: number, address: string, op: string, body: Uint8Array): Uint8Array {
+        for (;;) {
+            const r = this.ask(address, op, body);
+            if (r.status === 200)
+                return r.body;
+            if (r.status !== 503 || Date.now() >= deadline)
+                throw answerError(r.status, r.body);
+            pause(50);
+        }
     }
     entries(): Map { this.names.validate(); return directoryCall(() => new Directory(this.names.directory()).entries()); }
-    private keeperStatus(): KeeperStatus { return decodeKeeperStatus(this.call(this.names.keeper(), 'status')); }
+    /** The body asks a keeper of 0.19 for all that it says; one before it reads none. */
+    private keeperStatus(): KeeperStatus { return decodeKeeperStatus(this.call(this.names.keeper(), 'status', new Writer().u64(19).finish())); }
     private shardStatus(address: string): ShardStatus { return decodeShardStatus(this.call(address, 'status')); }
     private inspect(address: string): ShardView { return decodeShardView(this.call(address, 'inspect')); }
     /** What the keeper and the directory hold: the change in progress and
@@ -352,22 +377,62 @@ export class Admin {
      * cannot open. Returns the last report: what is left in it is the
      * operator's. Refused without a complete report or with a shard not
      * held; `not-built` when a move outlasts this call's time (run it
-     * again). */
-    repair(highest: bigint): Report {
+     * again).
+     *
+     * If shards have rows that the map leaves behind, it throws a `NewerError`
+     * before its first step (ADR 0058, section 5): export those shards, compare,
+     * and call it again with that error's `list` as `accepted`. It then goes on,
+     * and leaves those rows aside. */
+    repair(highest: bigint, accepted: Newer[] = []): Report {
         this.names.validate();
         const deadline = Date.now() + SETUP_FOR_MS, names = this.names;
         return repairRun(names, {
             report: () => this.check(highest),
-            apply: step => {
+            apply: (step, of) => {
                 if (step.kind === 'raise')
-                    this.call(names.keeper(), 'raise', encodeRaise(step.op, step.shard));
+                    this.call(names.keeper(), 'raise', encodeRaise(step.op, step.shard, step.read));
                 else if (step.kind === 'abandon')
                     this.call(names.keeper(), 'abandon', new Writer().u64(step.op).finish());
                 else
-                    this.call(names.shard(stepShard(step) ?? invalid()), 'repair', encodeStep(step) ?? invalid());
+                    this.call(names.shard(stepShard(step) ?? invalid()), 'repair', encodeStep(step, of) ?? invalid());
             },
             wait: () => { pause(50); return Date.now() < deadline; },
-        });
+            newer: (report, steps) => newerList(names, report, steps, (to, op, body) => this.callUntil(deadline, to, op, body)),
+            accept: list => {
+                const r = this.ask(names.keeper(), 'accept', encodeAccepted(list));
+                // A keeper before 0.19 keeps no list: the next repair shows it again.
+                if (r.status !== 200 && r.status !== 404)
+                    throw answerError(r.status, r.body);
+            },
+        }, accepted);
+    }
+    /** What to do about a report of `check` or `repair`, in words: what its
+     * lines do not say of the rows at stake, then one instruction. Empty when
+     * there is nothing to add. */
+    advice(report: Report): string[] { return advice(this.names, report); }
+    /** Clears the `aside` range of shard `shard` that starts at `lo` (#686), for
+     * a held map only: serves it again there, if no complete copy is elsewhere,
+     * or deletes its rows, if the map's shards serve all of it. Runs `check`
+     * first, with the highest shard number, as `repair`. Deleting is refused,
+     * with nothing deleted, when the range holds more rows than you say you have
+     * looked at, or its shard was put back since. If it stops before the end,
+     * make the same call again. `advice` writes these calls out. */
+    clearAside(highest: bigint, shard: bigint, lo: bigint, how: AsideHow): void {
+        const report = this.check(highest), [hi, call] = asideDecision(this.names, report, shard, lo, how);
+        const body = encodeAside(report, shard, lo, hi, call, highest), deadline = Date.now() + SETUP_FOR_MS;
+        for (;;) {
+            const r = this.ask(this.names.shard(shard), 'aside', body);
+            if (r.status === 200 && new Reader(r.body).u64() === 1n)
+                return;
+            if (r.status === 404)
+                throw new ShardError('refused', `${this.names.shard(shard)} cannot clear a range: its class is written in TypeScript, or built with an older Rust SDK`);
+            if (r.status === 503)
+                pause(50);
+            else if (r.status !== 200)
+                throw answerError(r.status, r.body);
+            if (Date.now() >= deadline)
+                throw new ShardError('not-built', 'the range still holds rows; run it again');
+        }
     }
     private waitUntil(op: bigint, deadline: number): void {
         for (;;) {
@@ -436,9 +501,27 @@ export class Admin {
             pause(20);
         }
     }
+    /** Has the keeper set the map up. A keeper that has no map yet, over one that
+     * looks new, wants to know from the first shard whether it has lived: asked
+     * from here, since the keeper and that shard would wait for each other. */
+    private setUp(count: bigint): Uint8Array {
+        const body = () => new Writer().u64(count).bytes(toBytes(this.names.directoryClass)), keeper = this.names.keeper();
+        let r = this.ask(keeper, 'setup', body().finish());
+        if (r.status === 409 && new TextDecoder().decode(r.body).startsWith(ASK_FIRST_SHARD)) {
+            const said = this.ask(this.names.shard(0n), 'lived');
+            // One of code from before the question: not known.
+            if (said.status !== 200 && said.status !== 404)
+                throw answerError(said.status, said.body);
+            const lived = said.status === 404 || num(new Reader(said.body)) !== 0n;
+            r = this.ask(keeper, 'setup', body().u64(lived ? 1 : 0).finish());
+        }
+        if (r.status !== 200)
+            throw answerError(r.status, r.body);
+        return r.body;
+    }
     setup(n: number | bigint): bigint {
         this.names.validate();
-        const count = checkShape(n), rd = new Reader(this.call(this.names.keeper(), 'setup', new Writer().u64(count).bytes(toBytes(this.names.directoryClass)).finish()));
+        const count = checkShape(n), rd = new Reader(this.setUp(count));
         let have = num(rd);
         end(rd);
         const deadline = Date.now() + 20000;

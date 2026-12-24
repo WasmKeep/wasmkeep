@@ -129,6 +129,9 @@ type KeeperStatus struct {
 	Current   *Granted
 	LastEnded uint64
 	Changes   []Granted
+	// Unconfirmed: a keeper of 0.19 was put back, or its directory was, and
+	// begins no change until a repair confirms it (ADR 0058).
+	Unconfirmed bool
 }
 
 func (r *reader) granted() Granted {
@@ -152,6 +155,8 @@ func DecodeKeeperStatus(body []byte) (KeeperStatus, error) {
 	if r.bad {
 		return KeeperStatus{}, invalid()
 	}
+	// A keeper before 0.19 ends here.
+	s.Unconfirmed = r.num() == 1 && !r.bad
 	return s, nil
 }
 

@@ -492,6 +492,33 @@ pub(super) async fn actor_restore_stage(
     store: &Arc<dyn ObjectStore>,
     name: &str,
 ) -> (Vec<u8>, wasmkeep_cluster::actor_restore::Request) {
+    actor_restore_stage_of(store, "t", name).await
+}
+
+/// [`actor_restore_stage`] of an actor of any class.
+pub(super) async fn actor_restore_stage_of(
+    store: &Arc<dyn ObjectStore>,
+    class: &str,
+    name: &str,
+) -> (Vec<u8>, wasmkeep_cluster::actor_restore::Request) {
+    let point = wasmkeep_server::history::Point::Head;
+    let (_, bytes, request, _) = actor_restore_stage_at(store, class, name, point).await;
+    (bytes, request)
+}
+
+/// [`actor_restore_stage_of`] at a point of its history: its transaction,
+/// the snapshot, the request, and the database, to look into.
+pub(super) async fn actor_restore_stage_at(
+    store: &Arc<dyn ObjectStore>,
+    class: &str,
+    name: &str,
+    point: wasmkeep_server::history::Point,
+) -> (
+    u64,
+    Vec<u8>,
+    wasmkeep_cluster::actor_restore::Request,
+    wasmkeep_storage::ActorDb,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let storage = wasmkeep_storage::Storage::new(
         wasmkeep_storage::StorageConfig::new(tmp.path()),
@@ -501,19 +528,19 @@ pub(super) async fn actor_restore_stage(
             tenant: "default".into(),
         },
     );
-    let path = storage.db_path("t", name);
+    let path = storage.db_path(class, name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let export = wasmkeep_server::history::export_raw(
         store,
         &StateRoot::new("", "default", "default"),
-        &wasmkeep_runtime::ActorAddress::new("default", "t", name).unwrap(),
-        wasmkeep_server::history::Point::Head,
+        &wasmkeep_runtime::ActorAddress::new("default", class, name).unwrap(),
+        point,
         &path,
         1 << 20,
     )
     .await
     .unwrap();
-    let mut db = storage.open("t", name).unwrap();
+    let mut db = storage.open(class, name).unwrap();
     db.start_capture().unwrap();
     let all = db.snapshot().unwrap();
     let bytes = all
@@ -527,7 +554,7 @@ pub(super) async fn actor_restore_stage(
         if_head: None,
         hold: None,
     };
-    (bytes, request)
+    (export.position.txid, bytes, request, db)
 }
 
 pub(super) async fn actor_restore_submit(
@@ -536,9 +563,20 @@ pub(super) async fn actor_restore_submit(
     id: &str,
     stage: &(Vec<u8>, wasmkeep_cluster::actor_restore::Request),
 ) -> String {
+    actor_restore_submit_of(store, "t", name, id, stage).await
+}
+
+/// [`actor_restore_submit`] for an actor of any class.
+pub(super) async fn actor_restore_submit_of(
+    store: &Arc<dyn ObjectStore>,
+    class: &str,
+    name: &str,
+    id: &str,
+    stage: &(Vec<u8>, wasmkeep_cluster::actor_restore::Request),
+) -> String {
     let key = wasmkeep_cluster::control::checked_restore_key(
         &StateRoot::new("", "default", "default"),
-        "t",
+        class,
         name,
         id,
     )

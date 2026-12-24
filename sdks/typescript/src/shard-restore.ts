@@ -24,6 +24,9 @@ export interface RangeView {
     /** The store's rows in the range and their bytes, if the store counts. */
     rows: bigint | undefined;
     bytes: bigint | undefined;
+    /** The highest version of a row in the range, from a shard of 0.19 while
+     * the map is held. */
+    latest?: bigint;
 }
 /** A shard's change row, as `inspect` shows it. */
 export interface ChangeView {
@@ -50,6 +53,12 @@ export interface ShardView {
     ended: bigint;
     ranges: RangeView[];
     change: ChangeView | undefined;
+    /** Whether the shard's SDK is of 0.19 or later, and follows the rules for
+     * a restore (ADR 0058). */
+    marks?: boolean;
+    /** The incarnation that answered: what is decided from this view is for
+     * that one alone. */
+    incarnation?: string;
 }
 const opt = (v: bigint | undefined): bigint => v === undefined ? 0n : v >= U64_MAX ? U64_MAX : v + 1n;
 const unopt = (n: bigint): bigint | undefined => n === 0n ? undefined : n - 1n;
@@ -63,6 +72,14 @@ export function encodeShardView(v: ShardView): Uint8Array {
         w.u64(0);
     else
         putHi(w.u64(1).u64(c.source ? 1 : 0).u64(opt(c.op)).bytes(toBytes(c.step)).bytes(toBytes(c.kind)).u64(c.lo), c.hi).bytes(toBytes(c.peer)).u64(c.round).u64(c.sealed);
+    // From 0.19; a reader before it ignores what follows the change.
+    if (v.marks) {
+        w.u64(1);
+        for (const r of v.ranges)
+            w.u64(opt(r.latest));
+        if (v.incarnation !== undefined)
+            w.bytes(toBytes(v.incarnation));
+    }
     return w.finish();
 }
 /** Reads `inspect`'s answer; bytes after the fields are ignored. */
@@ -84,7 +101,19 @@ export function decodeShardView(body: Uint8Array): ShardView {
     }
     else if (has !== 0n)
         invalid();
-    return { held, version, seen, ended, ranges, change };
+    const view: ShardView = { held, version, seen, ended, ranges, change };
+    if (r.u64() === 1n) {
+        view.marks = true;
+        for (const x of ranges) {
+            const latest = r.u64() ?? 0n;
+            if (latest > 0n)
+                x.latest = latest - 1n;
+        }
+        const own = r.bytes();
+        if (own && own.length)
+            view.incarnation = new TextDecoder().decode(own);
+    }
+    return view;
 }
 /** The store's rows and bytes over every range, if the store counts. */
 export function shardViewSize(v: ShardView): [
@@ -115,6 +144,17 @@ export type Line =
 /** The keeper did not answer. */
  | {
     kind: 'no-keeper';
+}
+/** The keeper or its directory was put back, and no change runs until a
+ * repair has confirmed it. Blocks. */
+ | {
+    kind: 'unconfirmed';
+}
+/** The directory's class runs an SDK before 0.19, or this one, and cannot note
+ * a change: a keeper of 0.19 begins none. Shards serve as before, so it does not
+ * block. */
+ | {
+    kind: 'old-directory';
 }
 /** A shard in `0..=highest` did not answer. */
  | {
@@ -201,9 +241,34 @@ export type Line =
     shard: bigint;
     op: bigint;
 }
+/** A shard that keeps rows aside over the range that change `op` is to bring
+ * it: it takes no page of it, and the change waits. Blocks until those rows
+ * are cleared. */
+ | {
+    kind: 'blocked';
+    shard: bigint;
+    op: bigint;
+}
+/** The map notes a change that no shard is in: one of its two was put back,
+ * and the other ended it with no keeper that knew it. Blocks until `repair`
+ * takes the note out. */
+ | {
+    kind: 'noted';
+    op: bigint;
+}
+/** A range closed by no change: its shard was put back, and waits for the
+ * map to say whose it is. Does not make the report unclean. */
+ | {
+    kind: 'waits';
+    shard: bigint;
+    lo: bigint;
+    hi: bigint | undefined;
+}
 /** A source put back into its closed window behind its change: its target
  * was activated, or the map names it, so a reopening would make two
- * servers. Blocks until `repair` takes it on from its commit. */
+ * servers. Or past its seal, for a target that has ended the change and holds
+ * nothing of it. Blocks until `repair` takes it on from its commit, or ends
+ * it. */
  | {
     kind: 'behind';
     shard: bigint;
@@ -232,14 +297,18 @@ export type Line =
     shard: bigint;
 };
 /** Whether the line makes the report unclean. */
-export function blocks(l: Line): boolean { return l.kind !== 'aside' && l.kind !== 'change' && l.kind !== 'not-held'; }
-const span = (lo: bigint, hi: bigint | undefined): string => `${lo.toString(16)}-${hi === undefined ? 'max' : hi.toString(16)}`;
+export function blocks(l: Line): boolean { return l.kind !== 'aside' && l.kind !== 'change' && l.kind !== 'not-held' && l.kind !== 'waits' && l.kind !== 'old-directory'; }
+export const span = (lo: bigint, hi: bigint | undefined): string => `${lo.toString(16)}-${hi === undefined ? 'max' : hi.toString(16)}`;
 /** The line as `report-vectors.txt` writes it (the Rust SDK's `Display`). */
 export function lineText(l: Line): string {
     switch (l.kind) {
         case 'no-number':
         case 'no-map':
-        case 'no-keeper': return l.kind;
+        case 'no-keeper':
+        case 'unconfirmed': case 'old-directory': return l.kind;
+        case 'noted': return `noted ${l.op}`;
+        case 'waits': return `waits ${l.shard} ${span(l.lo, l.hi)}`;
+        case 'blocked': return `blocked ${l.shard} ${l.op}`;
         case 'silent': return `silent ${l.shard}`;
         case 'beyond': return `beyond ${l.target}`;
         case 'two': return `two ${span(l.lo, l.hi)} ${l.shards.join(',')}`;
@@ -266,6 +335,29 @@ export function reportClean(r: {
 }): boolean { return r.highest !== undefined && r.lines.every(l => !blocks(l)); }
 
 const contains = (lo: bigint, hi: bigint | undefined, p: bigint): boolean => lo <= p && (hi === undefined || p < hi);
+const over = (a: {
+    lo: bigint;
+    hi?: bigint;
+}, b: {
+    lo: bigint;
+    hi?: bigint;
+}): boolean => (a.hi === undefined || b.lo < a.hi) && (b.hi === undefined || a.lo < b.hi);
+/** Whether a source past its seal, not cleaning yet, waits for a target that
+ * has ended its change and holds nothing of it: asked to open, that one says
+ * that the change has ended. */
+export function neverOpens(c: ChangeView, op: bigint, names: Names, shards: (ShardView | undefined)[]): boolean {
+    const n = names.shardNumber(c.peer), t = n === undefined ? undefined : shards[Number(n)];
+    return c.source && ['closed', 'sealed', 'committed'].includes(c.step) && c.sealed === c.round
+        && !!t && !!t.marks && t.ended >= op && !(t.change && !t.change.source && t.change.op === op) && !t.ranges.some(r => over(r, c));
+}
+/** The shards of an SDK before 0.19 beside others of 0.19 or later: a held
+ * target of 0.19 deletes nothing at their request, and `repair` waits for a
+ * change that never ends. */
+export function older(names: Names, shards: (ShardView | undefined)[]): string | undefined {
+    const by = (marks: boolean) => shards.flatMap((v, n) => v && !!v.marks === marks ? [names.shard(BigInt(n))] : []).join(', ');
+    const before = by(false), since = by(true);
+    return before && since ? `An SDK before 0.19 runs ${before}, one of 0.19 or later ${since}: while the map is held, the later ones delete nothing for the older ones, and a repair between them does not end. Finish the deployment of the class, so that every shard runs one version, then run repair again.` : undefined;
+}
 /** The analysis of `check` (ADR 0049, section 9): a pure function of what
  * it read. `shards[n]` is shard `n`'s view, `undefined` if it did not
  * answer; `highest` is the number the listing gave (`undefined`: no
@@ -278,6 +370,11 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         lines.push({ kind: 'no-map' });
     if (keeper === undefined)
         lines.push({ kind: 'no-keeper' });
+    if (keeper?.unconfirmed)
+        lines.push({ kind: 'unconfirmed' });
+    // The keeper begins no change then: a keeper before 0.19 says no incarnation.
+    if (keeper?.incarnation !== undefined && keeper.note?.kind === 'older')
+        lines.push({ kind: 'old-directory' });
     const count = highest === undefined ? BigInt(shards.length) : sat(highest + 1n);
     const seen = (n: bigint): ShardView | undefined => n < BigInt(shards.length) ? shards[Number(n)] : undefined;
     for (let n = 0n; n < count; n++)
@@ -319,12 +416,31 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
     // brought back with its shard.
     const newest = (all: [bigint, ChangeView][]) => all.reduce<[bigint, ChangeView] | undefined>((a, m) => !a || (m[1].op ?? 0n) > (a[1].op ?? 0n) ? m : a, undefined);
     const staleAt = (p: bigint, server: bigint) => newest(moving.filter(([, c]) => {
-        if (!contains(c.lo, c.hi, p) || !['sealed', 'committed', 'cleaning', 'finishing'].includes(c.step) || names.shardNumber(c.peer) !== server)
+        // Back at `closed` with its seal, a source sends the copy again (0.19).
+        const sealed = ['sealed', 'committed', 'cleaning', 'finishing'].includes(c.step) || c.step === 'closed' && c.sealed !== 0n && c.sealed === c.round;
+        if (!contains(c.lo, c.hi, p) || !sealed || names.shardNumber(c.peer) !== server)
             return false;
         const tv = seen(server);
         return !!tv && tv.ended < (c.op ?? 0n) && !(tv.change && !tv.change.source && tv.change.op === c.op);
     }));
     const lostAt = (p: bigint) => newest(moving.filter(([, c]) => contains(c.lo, c.hi, p) && (c.step === 'cleaning' || c.step === 'finishing') && !reopens(c)));
+    // The same, hidden: only a shard that the map does not name serves the
+    // point, put back to when it did, and the change that gave the point to
+    // the shard it names can never end: that one was put back to before it
+    // opened, and the source deletes for nobody else.
+    const hiddenAt = (p: bigint, server: bigint, named: string) => {
+        const to = names.shardNumber(named), at = lostAt(p);
+        if (!at || to === server || at[1].peer !== named || to === undefined)
+            return undefined;
+        const target = seen(to), op = at[1].op ?? 0n, tc = target?.change;
+        return target && target.ended < op && !(tc && !tc.source && tc.op === at[1].op && tc.step === 'open') ? at : undefined;
+    };
+    // The map's shard has opened this very change, or ended it, and its range
+    // waits for the map's word: put back to then, it is whole.
+    const waitsAt = (p: bigint, op: bigint, named: string): boolean => {
+        const n = names.shardNumber(named), v = n === undefined ? undefined : seen(n), tc = v?.change;
+        return !!v && (v.ended >= op || !!tc && !tc.source && tc.op === op && tc.step === 'open') && v.ranges.find(r => contains(r.lo, r.hi, p))?.state === 'closed';
+    };
     // The elementary segments: every boundary any shard or the map holds.
     const set = new Set<bigint>([0n]);
     for (let n = 0n; n < count; n++)
@@ -368,14 +484,18 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
             extend(two, { kind: 'two', lo, hi, shards: serving.slice() });
         else if (!serving.length) {
             const at = lostAt(lo);
-            if (at)
-                extend(lost, { kind: 'lost', shard: at[0], op: at[1].op ?? 0n, lo, hi });
+            if (at) {
+                if (!waitsAt(lo, at[1].op ?? 0n, named))
+                    extend(lost, { kind: 'lost', shard: at[0], op: at[1].op ?? 0n, lo, hi });
+            }
             else if (!inChange(lo))
                 extend(none, { kind: 'unserved', lo, hi });
         }
         else {
-            const at = staleAt(lo, serving[0]);
-            if (at)
+            const hidden = hiddenAt(lo, serving[0], named), at = staleAt(lo, serving[0]);
+            if (hidden)
+                extend(lost, { kind: 'lost', shard: hidden[0], op: hidden[1].op ?? 0n, lo, hi });
+            else if (at)
                 extend(stale, { kind: 'stale', shard: at[0], op: at[1].op ?? 0n, lo, hi });
         }
         if (map)
@@ -401,6 +521,8 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
             }
             else if (r.state === 'aside')
                 lines.push({ kind: 'aside', shard: n, lo: r.lo, hi: r.hi, rows: r.rows });
+            else if (r.state === 'closed' && !(v.change && over(v.change, r)))
+                lines.push({ kind: 'waits', shard: n, lo: r.lo, hi: r.hi });
         }
     }
     for (let n = 0n; n < count; n++) {
@@ -410,6 +532,13 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         const me = names.shard(n);
         if (!moving.some(([, s]) => s.op === c.op && s.peer === me) && !askedAgain(c.op ?? 0n, me))
             lines.push({ kind: 'orphan', shard: n, op: c.op ?? 0n });
+    }
+    for (const [, c] of moving) {
+        const t = names.shardNumber(c.peer), v = t === undefined ? undefined : seen(t);
+        if (c.op === undefined || t === undefined || !v || !['copying', 'closed', 'sealed', 'committed'].includes(c.step))
+            continue;
+        if ((!v.change || v.change.source || v.change.op !== c.op) && v.ranges.some(r => r.state === 'aside' && over(r, c)))
+            lines.push({ kind: 'blocked', shard: t, op: c.op });
     }
     // A change's target activated (an open change of that op, or the range
     // served there), or named by the map for all of the range.
@@ -429,17 +558,27 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         // Ending: the keeper has released the grant, the source finishes.
         const ending = (c.step === 'finishing' || c.step === 'cancelling') && op <= lastEnded;
         const granted = grant !== undefined && grant.op === op && grant.source === names.shard(n);
-        if (c.step === 'closed' && c.sealed !== c.round && activatedOrNamed(c, op))
+        if (c.step === 'closed' && c.sealed !== c.round && activatedOrNamed(c, op) || neverOpens(c, op, names, shards))
             lines.push({ kind: 'behind', shard: n, op });
         else if (keeper !== undefined && !granted && !ending)
             lines.push({ kind: 'ungranted', shard: n, op });
         else
             lines.push({ kind: 'change', shard: n, op, step: c.step });
     }
+    if (keeper?.note?.kind === 'open') {
+        const op = keeper.note.change.op, all: (ShardView | undefined)[] = [];
+        for (let n = 0n; n < count; n++)
+            all.push(seen(n));
+        // A shard that did not answer can be in it, and is reported as silent.
+        if (all.every(v => v && v.change?.op !== op))
+            lines.push({ kind: 'noted', op });
+    }
     if (grant) {
         const sn = names.shardNumber(grant.source);
         const source = sn === undefined ? undefined : seen(sn);
-        const held = !!source?.change && source.change.source && (source.change.op === undefined || source.change.op === grant.op);
+        const held = !!source?.change && source.change.source
+            // One that asks, and has ended this very change, asks for another.
+            && (source.change.op === undefined ? source.ended < grant.op : source.change.op === grant.op);
         // A silent source is reported as silent, not as an orphan.
         const silent = sn !== undefined && sn < count && seen(sn) === undefined;
         if (!held && !silent)

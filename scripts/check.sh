@@ -274,6 +274,9 @@ fi
 if $full || $rust || $simulation; then
   step fmt; cargo fmt --all --check
   step clippy; cargo clippy --workspace --all-targets --locked -- -D warnings
+  # As a front builds it: the workspace turns the feature on for every build.
+  step 'clippy (the SDK without its actor feature)'
+  cargo clippy -p wasmkeep-sdk --lib --no-default-features --locked -- -D warnings
 fi
 if $full || $rust; then
   step tests

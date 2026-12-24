@@ -1691,6 +1691,42 @@ static void test_report_vectors(void) {
   lines_free(&v);
 }
 
+/* ADR 0058: only the repair of the Rust or the TypeScript SDK confirms a keeper
+ * that was put back. This one says so, and does not call the map clean. */
+static void test_a_keeper_put_back_is_told(void) {
+  lines v = vectors("shard/wire-019-vectors.txt");
+  int seen = 0;
+  for (size_t i = 0; i < v.count; i++) {
+    char *f[3], *own;
+    split(v.at[i], '|', f, 3, &own);
+    if (strcmp(f[0], "keeper-status-0.19") == 0) {
+      seen++;
+      bool back = strncmp(f[2], "unconfirmed=1", 13) == 0;
+      size_t len;
+      uint8_t *body = unhex(f[1], &len);
+      wk_shard_keeper_status k;
+      CHECK_LINE(wk_shard_decode_keeper_status(body, len, &k) && k.unconfirmed == back, v.at[i]);
+      wk_shard_line line = {.kind = WK_SHARD_LINE_UNCONFIRMED};
+      char text[64];
+      CHECK_STR(wk_shard_line_format(&line, text, sizeof text), "unconfirmed", "line");
+      CHECK(wk_shard_line_blocks(&line));
+      wk_shard_report r = {0};
+      r.lines = &line;
+      r.line_count = 1;
+      wk_shard_step *steps = NULL;
+      size_t count = 0;
+      wk_shard_error err;
+      CHECK(!wk_shard_repair_plan(&M, &r, &steps, &count, &err) && err.kind == WK_SHARD_REFUSED &&
+            strstr(err.message, "the Rust or the TypeScript SDK") != NULL);
+      wk_shard_keeper_status_free(&k);
+      free(body);
+    }
+    free(own);
+  }
+  CHECK(seen > 1);
+  lines_free(&v);
+}
+
 static void test_repair_vectors(void) {
   lines v = vectors("shard/repair-vectors.txt");
   for (size_t i = 0; i < v.count; i++) {
@@ -2087,6 +2123,50 @@ static void test_admin_summary_and_status(void) {
 }
 
 
+/* ADR 0058, section 4: a keeper that has no map yet may ask back whether the
+ * map has lived, and one that is set up asks for nothing more. */
+typedef struct first_shard {
+  bool asks;
+  uint16_t status;
+  int says; /* -1: no body */
+} first_shard;
+
+static void setup_answer(int index, const call_seen *c, reply *r) {
+  const first_shard *f = fake.ctx;
+  (void)index;
+  if (strstr(c->path, "/lived")) {
+    CHECK_STR(c->address, "kv/m.0", "lived");
+    r->status = f->status;
+    if (f->says >= 0) wk_write_u64(&r->body, (uint64_t)f->says);
+    return;
+  }
+  CHECK_STR(c->address, "kv/m", "setup");
+  static const char ask[] = "ask the first shard whether the map has lived, then set up again\n";
+  size_t plain = 8 + 4 + strlen("directory");
+  if (f->asks && c->body.len == plain) {
+    r->status = 409;
+    text_body(r, ask);
+    return;
+  }
+  r->status = 200;
+  wk_write_u64(&r->body, 1);
+}
+
+static void test_setup_brings_the_first_shards_word(void) {
+  static first_shard cases[] = {{false, 0, -1}, {true, 200, 0}, {true, 200, 1}, {true, 404, -1}, {true, 503, -1}};
+  const int calls[] = {1, 3, 3, 3, 2}, word[] = {0, 0, 1, 1, 0};
+  wk_shard_admin a = wk_shard_admin_of("kv", "m");
+  for (int i = 0; i < 5; i++) {
+    wk_shard_error err = {0};
+    uint64_t have = 0;
+    fake_reset(setup_answer, &cases[i]);
+    bool ok = wk_shard_admin_setup(&a, 1, &have, &err);
+    CHECK(ok == (i != 4) && fake.count == calls[i]);
+    if (calls[i] == 3) CHECK(have == 1 && fake.calls[2].body.len == 29 && fake.calls[2].body.ptr[28] == word[i]);
+  }
+  fake_reset(NULL, NULL);
+}
+
 /* ------------------------------------------------ review fixes (0.17) */
 
 /* A report line is formatted inside its buffer, whatever its size (a
@@ -2338,12 +2418,14 @@ int main(void) {
   test_refusal_loop();
   test_mapped_list();
   test_report_vectors();
+  test_a_keeper_put_back_is_told();
   test_repair_vectors();
   test_repair_loop_on_a_clean_report();
   test_names_and_widest_cut();
   test_next_boundary_step();
   test_policy();
   test_admin_summary_and_status();
+  test_setup_brings_the_first_shards_word();
   test_line_format_bounds();
   test_policy_bounds();
   test_nul_hint();

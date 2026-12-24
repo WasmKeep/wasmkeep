@@ -1544,6 +1544,8 @@ bool wk_shard_decode_keeper_status(const void *p, size_t len, wk_shard_keeper_st
   }
   out->change_count = take;
   out->mem_ = mem;
+  /* A keeper before 0.19 ends here. */
+  out->unconfirmed = rd_num(&r) == 1 && !r.bad;
   return true;
 }
 
@@ -1753,6 +1755,7 @@ const char *wk_shard_line_format(const wk_shard_line *l, char *out, size_t size)
     case WK_SHARD_LINE_NO_NUMBER: snprintf(out, size, "no-number"); break;
     case WK_SHARD_LINE_NO_MAP: snprintf(out, size, "no-map"); break;
     case WK_SHARD_LINE_NO_KEEPER: snprintf(out, size, "no-keeper"); break;
+    case WK_SHARD_LINE_UNCONFIRMED: snprintf(out, size, "unconfirmed"); break;
     case WK_SHARD_LINE_SILENT: snprintf(out, size, "silent %" PRIu64, l->shard); break;
     case WK_SHARD_LINE_BEYOND: snprintf(out, size, "beyond %s", l->target); break;
     case WK_SHARD_LINE_TWO: {
@@ -1982,6 +1985,7 @@ void wk_shard_analyze(const wk_shard_names *names, wk_shard_report *r) {
   if (!r->has_highest) push_line(&lines, WK_SHARD_LINE_NO_NUMBER);
   if (!m) push_line(&lines, WK_SHARD_LINE_NO_MAP);
   if (!keeper) push_line(&lines, WK_SHARD_LINE_NO_KEEPER);
+  else if (keeper->unconfirmed) push_line(&lines, WK_SHARD_LINE_UNCONFIRMED);
   for (uint64_t n = 0; n < a.count; n++)
     if (!seen_view(&a, n)) push_line(&lines, WK_SHARD_LINE_SILENT)->shard = n;
   /* Each target the map names beyond the shards, once, in the map's order. */
@@ -2323,6 +2327,10 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
                wk_shard_line_format(&r->lines[i], line, sizeof line));
       return shard_fail(err, WK_SHARD_REFUSED, text);
     }
+    if (k == WK_SHARD_LINE_UNCONFIRMED)
+      return shard_fail(err, WK_SHARD_REFUSED,
+                        "the keeper or its directory was put back (unconfirmed), and this SDK's repair does not "
+                        "confirm it: run the repair of the Rust or the TypeScript SDK");
   }
   for (size_t i = 0; i < r->line_count; i++)
     if (r->lines[i].kind == WK_SHARD_LINE_NOT_HELD) {
@@ -2658,7 +2666,12 @@ static bool keeper_status(const wk_shard_admin *a, wk_shard_keeper_status *out, 
   memset(out, 0, sizeof *out);
   char keeper[WK_SHARD_ADDRESS_LEN];
   wk_call_response r;
-  if (!admin_do(wk_shard_keeper_address(&a->names, keeper), "status", NULL, &r, err)) return false;
+  /* The body asks a keeper of 0.19 for all that it says; one before it reads none. */
+  wk_writer more = {0};
+  wk_write_u64(&more, 19);
+  bool sent = admin_do(wk_shard_keeper_address(&a->names, keeper), "status", &more, &r, err);
+  free(more.ptr);
+  if (!sent) return false;
   bool ok = wk_shard_decode_keeper_status(r.body.ptr, r.body.len, out);
   wk_call_response_free(&r);
   return ok ? true : shard_invalid(err);
@@ -2899,20 +2912,55 @@ static bool wait_while(const wk_shard_admin *a, uint64_t op, uint64_t deadline, 
   }
 }
 
-bool wk_shard_admin_setup(const wk_shard_admin *a, uint64_t n, uint64_t *have_out, wk_shard_error *err) {
-  if (!wk_shard_names_valid(&a->names) || n < 1 || n > WK_SHARD_MAX_SHAPE) return shard_invalid(err);
-  io_t io = admin_io(a);
-  char keeper[WK_SHARD_ADDRESS_LEN];
+/* The keeper's answer to setup. A keeper of 0.19 that has no map yet, over one
+ * that looks new, stores nothing and wants to know first whether the map has
+ * lived, which the first shard says (ADR 0058, section 4). It is asked from
+ * here: the keeper and that shard would wait for each other. */
+static bool set_up(const wk_shard_admin *a, uint64_t n, wk_call_response *r, wk_shard_error *err) {
+  static const char ask[] = "ask the first shard whether the map has lived";
+  char keeper[WK_SHARD_ADDRESS_LEN], first[WK_SHARD_ADDRESS_LEN], failure[512];
+  wk_shard_keeper_address(&a->names, keeper);
   wk_writer w = {0};
   wk_write_u64(&w, n);
   wk_write_bytes(&w, a->names.directory_class, strlen(a->names.directory_class));
-  wk_call_response r;
-  bool ok = admin_do(wk_shard_keeper_address(&a->names, keeper), "setup", &w, &r, err);
+  if (!call(keeper, "POST", WK_SHARD_PREFIX "setup", NULL, 0, w.ptr, w.len, r, failure, sizeof failure)) {
+    free(w.ptr);
+    return shard_fail(err, WK_SHARD_CALL, failure);
+  }
+  if (r->status == 409 && r->body.len >= sizeof ask - 1 && memcmp(r->body.ptr, ask, sizeof ask - 1) == 0) {
+    wk_call_response_free(r);
+    if (!call(wk_shard_address(&a->names, 0, first), "POST", WK_SHARD_PREFIX "lived", NULL, 0, NULL, 0, r,
+              failure, sizeof failure)) {
+      free(w.ptr);
+      return shard_fail(err, WK_SHARD_CALL, failure);
+    }
+    /* One of code from before the question: not known, so it has. */
+    uint64_t lived = 1;
+    wk_reader rr = wk_reader_of(r->body.ptr, r->body.len);
+    bool ok = r->status == 404 || r->status == 200;
+    if (!ok) wk_shard_answer_error(r->status, r->body, err);
+    if (r->status == 200 && !wk_read_u64(&rr, &lived)) ok = shard_invalid(err);
+    wk_call_response_free(r);
+    wk_write_u64(&w, lived != 0);
+    ok = ok && admin_do(keeper, "setup", &w, r, err);
+    free(w.ptr);
+    return ok;
+  }
   free(w.ptr);
-  if (!ok) return false;
+  if (r->status == 200) return true;
+  wk_shard_answer_error(r->status, r->body, err);
+  wk_call_response_free(r);
+  return false;
+}
+
+bool wk_shard_admin_setup(const wk_shard_admin *a, uint64_t n, uint64_t *have_out, wk_shard_error *err) {
+  if (!wk_shard_names_valid(&a->names) || n < 1 || n > WK_SHARD_MAX_SHAPE) return shard_invalid(err);
+  io_t io = admin_io(a);
+  wk_call_response r;
+  if (!set_up(a, n, &r, err)) return false;
   wk_reader rr = wk_reader_of(r.body.ptr, r.body.len);
   uint64_t have;
-  ok = wk_read_u64(&rr, &have);
+  bool ok = wk_read_u64(&rr, &have);
   wk_call_response_free(&r);
   if (!ok) return shard_invalid(err);
   uint64_t deadline = io_now(io) + SETUP_FOR_MS;

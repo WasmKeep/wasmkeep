@@ -103,6 +103,10 @@ fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), S
                 };
                 let report = admin.check(highest).map_err(|e| e.to_string())?;
                 let mut out: String = report.lines.iter().map(|l| format!("{l}\n")).collect();
+                // What to do about it: one instruction, the last.
+                for text in admin.advice(&report) {
+                    out.push_str(&format!("-> {text}\n"));
+                }
                 out.push_str(if report.clean() {
                     "clean\n"
                 } else {
@@ -116,7 +120,17 @@ fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), S
                 else {
                     return Ok((400, b"give highest as a decimal u64\n".to_vec()));
                 };
-                let report = admin.repair(highest).map_err(|e| e.to_string())?;
+                let report = match admin.repair(highest) {
+                    // Nothing was changed. `Admin::repair_accepting` goes on with
+                    // this list, once those shards are exported.
+                    Err(wasmkeep_sdk::shard::Error::Newer(list, first)) => {
+                        let mut out: String = list.iter().map(|n| format!("{n}\n")).collect();
+                        out.extend(first.map(|text| format!("-> {text}\n")));
+                        out.push_str("not repaired\n");
+                        return Ok((409, out.into_bytes()));
+                    }
+                    r => r.map_err(|e| e.to_string())?,
+                };
                 let mut out: String = report.lines.iter().map(|l| format!("{l}\n")).collect();
                 out.push_str(if report.clean() {
                     "clean\n"

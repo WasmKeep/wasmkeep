@@ -50,6 +50,7 @@ read it (as the hint is), or once those SDKs are no longer supported.
 
 | File | What a line is |
 |---|---|
+| [`directory/note-vectors.txt`](../../crates/wasmkeep-sdk/src/directory/note-vectors.txt) | the note of a map's last change, as its owner reads and writes it (nodes only, from 0.19) |
 | [`aggregate/wire-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/wire-vectors.txt) | a message of the tree, its body, what a decoder reads from it |
 | [`aggregate/client-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/client-vectors.txt) | a call's outcome, the client's error, whether an add tries the next leaf; a route and a point, the next leaf |
 | [`aggregate/batch-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/batch-vectors.txt) | adds, then the sealed batch (nodes only) |

@@ -15,7 +15,7 @@ use crate::kv::{Expect, KvStore, PutOptions};
 use rusqlite::Connection;
 use rusqlite::types::Value as Sv;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const KEEPER: &str = "kv/m";
 const DRIVER: &str = "driver/main";
@@ -95,8 +95,9 @@ struct Faults {
     kills: u64,
     script: Option<Script>,
 }
-/// A call that timed out at its caller: `(from, to, op, body)`.
-type LateCall = (String, String, String, Vec<u8>);
+/// A call that timed out at its caller: `(from, to, op, body)`, and the
+/// caller's incarnation as it left.
+type LateCall = (String, String, String, Vec<u8>, Incarnations);
 type Snapshot = Vec<(String, Option<(String, Vec<Vec<Sv>>)>)>;
 struct Actor {
     conn: Connection,
@@ -107,6 +108,14 @@ struct Actor {
     restarts: u64,
     alarm: Option<u64>,
     dead: bool,
+    /// The host's: the app's epoch (its scope here) and the restores since.
+    scope: u64,
+    restores: u64,
+    /// Put back: what it has to hold of a range to serve it whole, each of
+    /// them the truth of some moment of its copy.
+    owes: Vec<Keys>,
+    /// Its ranges before the transaction that changes them.
+    ranges_before: Option<Vec<Range>>,
 }
 fn snapshot(conn: &Connection) -> Snapshot {
     let mut stmt = conn
@@ -170,9 +179,133 @@ fn from_sql(v: Sv) -> Value {
     }
 }
 
+// A shard that answers no report,
+// and the highest number that it is asked with.
+thread_local! {
+    pub(crate) static SILENT: Cell<Option<u64>> = const { Cell::new(None) };
+    pub(crate) static HIGHEST: Cell<Option<u64>> = const { Cell::new(None) };
+}
+// The directory, or everybody, runs the code of before.
+thread_local! {
+    pub(crate) static OLD_DIR: Cell<bool> = const { Cell::new(false) };
+}
+/// A released SDK beside this one, taken from its tag by scripts/released-sdk.sh,
+/// which sets this flag. Without it nobody runs the code of before.
+#[cfg(wasmkeep_released)]
+#[path = "model_released.rs"]
+mod beside;
+#[cfg(not(wasmkeep_released))]
+mod beside {
+    use super::*;
+    type Answer = Result<(u16, Vec<u8>), String>;
+    pub(super) fn released(_: &str) -> bool {
+        false
+    }
+    pub(super) fn init(_: &mut Ctx<'_>) {}
+    pub(super) fn serve(
+        _: &mut Ctx<'_>,
+        _: &Config,
+        _: &str,
+        _: &str,
+        _: &[u8],
+    ) -> Option<(u16, Vec<u8>)> {
+        None
+    }
+    pub(super) fn serve_keeper(
+        _: &mut Ctx<'_>,
+        _: &mut MDir<'_>,
+        _: &str,
+        _: &str,
+        _: &[u8],
+    ) -> Option<(u16, Vec<u8>)> {
+        None
+    }
+    pub(super) fn alarm(_: &mut Ctx<'_>, _: &mut MDir<'_>, _: &Config) -> Result<(), String> {
+        Ok(())
+    }
+    pub(super) fn key(_: &mut Ctx<'_>, _: &[u8], _: KeyOp) -> Answer {
+        Err("no released SDK".into())
+    }
+    pub(super) fn list(_: &mut Ctx<'_>) -> (u16, Vec<u8>) {
+        (404, Vec::new())
+    }
+}
+use beside::released;
+// Off: what `check` promises is not asserted. And what a repair of the model
+// does after each of its steps: an operator who does something else meanwhile.
+type Meanwhile = Box<dyn FnMut(&World)>;
+thread_local! {
+    static PROMISE: Cell<bool> = const { Cell::new(false) };
+    static MEANWHILE: RefCell<Option<Meanwhile>> = const { RefCell::new(None) };
+}
+// The highest version of the map in this history.
+thread_local! { pub(crate) static MAPS: Cell<u64> = const { Cell::new(0) }; }
+// A repair from before the confirmation.
+thread_local! { pub(crate) static OLDER_REPAIR: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    /// While set, what the bucket holds after each durable commit.
+    /// The same, of the actor that commits alone.
+    /// What the servers of the moment held, for each copy a bucket ever had:
+    /// a shard put back to it has the whole of what it served if it has all
+    /// of these. Several, where the copy stayed and the others went on.
+    static WHOLE: RefCell<Option<BTreeMap<u64, Vec<Keys>>>> = const { RefCell::new(None) };
+    /// While set, every call that an actor made, and when.
+    static CALLS: RefCell<Option<Vec<(u64, LateCall)>>> = const { RefCell::new(None) };
+    /// A repair is cut off after this many of its steps (0: not).
+    static CUT: Cell<usize> = const { Cell::new(0) };
+    static COMMITS: RefCell<Option<Vec<(String, Snapshot)>>> = const { RefCell::new(None) };
+    static FILM: RefCell<Option<Vec<repairs::Frame>>> = const { RefCell::new(None) };
+}
+/// The walks go through more than a pull request can wait for. Each takes one
+/// part of its cases: small enough to run always, and large enough to catch a
+/// fault that it is there for. That was tried once for each, and the fault stands
+/// beside the size. The nightly takes other and larger parts. From the
+/// environment, `WASMKEEP_SHARD_<name>`:
+///
+/// - `TIMES`: so many times the default size;
+/// - `PART`: which part, counted on past the last one;
+/// - `SEEDS` and `FROM`: how many random histories, and the first of them;
+/// - `PARTS`: into how many parts, for one walk run by itself;
+/// - and what a single walk varies.
+///
+/// Each prints what it took, so that a failure is run again as it was.
+fn set(name: &str) -> bool {
+    std::env::var(format!("WASMKEEP_SHARD_{name}")).is_ok()
+}
+fn num(name: &str, default: usize) -> usize {
+    let name = format!("WASMKEEP_SHARD_{name}");
+    std::env::var(&name).map_or(default, |v| {
+        v.parse().unwrap_or_else(|_| panic!("{name}={v}"))
+    })
+}
+/// `(parts, part)`. A prime number of parts: one that divides a walk's own steps
+/// meets the same kind of case again and again.
+fn part_of(parts: usize) -> (usize, usize) {
+    let prime = |n: &usize| {
+        *n == 1
+            || (2..*n)
+                .take_while(|d| d * d <= *n)
+                .all(|d| !n.is_multiple_of(d))
+    };
+    let fewer = parts.div_ceil(num("TIMES", 1).max(1));
+    let parts = num("PARTS", (fewer..).find(prime).unwrap_or(1)).max(1);
+    let part = num("PART", 0) % parts;
+    eprintln!("WASMKEEP_SHARD_PARTS={parts} WASMKEEP_SHARD_PART={part}");
+    (parts, part)
+}
 pub(super) struct World {
+    /// For each key a client deleted, the version of the row it took: what a
+    /// restore brings back at or below it, a repair may take again.
+    deletes: RefCell<BTreeMap<Vec<u8>, u64>>,
     actors: BTreeMap<String, RefCell<Actor>>,
     dir: RefCell<Option<directory::State>>,
+    /// The actors in an event now, each waiting for the next: a call back to one
+    /// of them is refused, as a node refuses it (`reentrant`).
+    running: RefCell<Vec<String>>,
+    /// How often the directory was put back.
+    dir_restores: Cell<u64>,
+    /// Which of its lives by that name: one more each time it is deleted.
+    dir_scope: Cell<u64>,
     now: Cell<u64>,
     f: RefCell<Faults>,
     late: RefCell<Vec<LateCall>>,
@@ -185,6 +318,37 @@ pub(super) struct World {
     calls: RefCell<BTreeMap<String, u64>>,
     /// The shard class's `WASMKEEP_SHARD_HOLD`, if set.
     hold: RefCell<Option<String>>,
+    /// Each shard's rows just before its last restore.
+    before_restore: RefCell<BTreeMap<String, Held>>,
+    /// The host says no incarnation (a node before 0.19).
+    no_header: Cell<bool>,
+    /// Shards whose SDK is before 0.19: they do not say that they are held.
+    older: RefCell<BTreeSet<String>>,
+    /// Calls refused for the incarnation of their caller.
+    refused: Cell<u64>,
+    /// Calls answered by a target whose copy names its source's incarnation.
+    heard: Cell<u64>,
+    /// Deletions that lose a row, and (`later`) those that are what the
+    /// same call would have done just before the restore.
+    audit: RefCell<Option<Audit>>,
+    /// An operator's `clear_aside` is being served.
+    operator: Cell<bool>,
+    /// The host says its incarnation to an actor in every event,
+    /// and a restore waits out the calls that its actor sent.
+    lives: Cell<bool>,
+    /// Some actor was put back and does not know it ([`World::left_as`]): two may
+    /// serve one range from before the repair, which must not add to that.
+    unaware: Cell<bool>,
+    /// The highest shard that was put back so: the bucket lists it, whatever its
+    /// database says.
+    listed: Cell<u64>,
+}
+/// A shard's rows: key, version and value.
+type Held = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
+#[derive(Debug, Default)]
+struct Audit {
+    lost: Vec<String>,
+    later: u64,
 }
 struct Ctx<'w> {
     w: &'w World,
@@ -192,7 +356,227 @@ struct Ctx<'w> {
     /// Reads of the checker and inits after a restart: no faults.
     quiet: bool,
 }
+type Keys = BTreeSet<Vec<u8>>;
+fn mark_of_copy(name: &str, copy: &Snapshot) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (name, format!("{copy:?}")).hash(&mut h);
+    h.finish()
+}
 impl World {
+    /// The keys that the shards serve now, and, where nobody serves, those that
+    /// a source holds whole behind its fence: past it, and not cleaning yet. No
+    /// flag of the protocol says whether a copy is whole: this does. `but`: not
+    /// that one's.
+    fn truth(&self, but: Option<&str>) -> Keys {
+        let within =
+            |all: &[Range], p: u64| all.iter().any(|r| r.lo <= p && r.hi.is_none_or(|h| p < h));
+        let (mut served, mut fenced) = (Vec::new(), Vec::new());
+        for (n, a) in &self.actors {
+            if n == KEEPER || Some(n.as_str()) == but {
+                continue;
+            }
+            let a = a.borrow();
+            let q = "SELECT count(*) FROM wasmkeep_shard_change WHERE role = 'source' AND step IN ('closed', 'sealed', 'committed')";
+            let whole = a.conn.query_row(q, [], |r| r.get::<_, i64>(0));
+            let whole = whole.unwrap_or(0) > 0;
+            let of = |s: State| -> Vec<_> {
+                let all = live_ranges(&a.conn).into_iter();
+                all.filter(|r| r.state == s).collect()
+            };
+            let keys = keys_of(&a.conn);
+            served.push((of(State::Serving), keys.clone()));
+            if whole {
+                fenced.push((of(State::Closed), keys));
+            }
+        }
+        let nobody = |p: u64| !served.iter().any(|(r, _)| within(r, p));
+        let mut all = Keys::new();
+        for (ranges, keys) in &served {
+            let mine = |k: &&Vec<u8>| within(ranges, directory::point(k));
+            all.extend(keys.iter().filter(mine).cloned());
+        }
+        for (ranges, keys) in &fenced {
+            let mine = |k: &&Vec<u8>| {
+                let p = directory::point(k);
+                nobody(p) && within(ranges, p)
+            };
+            all.extend(keys.iter().filter(mine).cloned());
+        }
+        all
+    }
+    /// A bucket has a new copy: what the servers hold at that moment.
+    fn note_copy(&self, name: &str) {
+        if name == KEEPER || WHOLE.with_borrow(Option::is_none) {
+            return;
+        }
+        let mark = mark_of_copy(name, &self.actors[name].borrow().bucket);
+        let mut truth = self.truth(None);
+        // Behind its fence a source is whole as of the fence. What its target
+        // took since is the target's, and the map says which of them serves.
+        {
+            let a = self.actors[name].borrow();
+            let q = "SELECT count(*) FROM wasmkeep_shard_change WHERE role = 'source' AND step IN ('closed', 'sealed', 'committed')";
+            let fenced = a.conn.query_row(q, [], |r| r.get::<_, i64>(0));
+            if fenced.unwrap_or(0) > 0 {
+                let ranges = live_ranges(&a.conn);
+                truth.retain(|k| check_state(&ranges, directory::point(k)) != Some(State::Closed));
+            }
+        }
+        WHOLE.with_borrow_mut(|w| {
+            let of = w.as_mut().unwrap().entry(mark).or_default();
+            if !of.contains(&truth) {
+                of.push(truth);
+            }
+        });
+    }
+    /// It starts to serve `point`s: does it hold every key there that the
+    /// range had, as of the moment its rows are from?
+    fn whole(&self, me: &str, before: &[Range], points: impl Fn(u64) -> bool) {
+        if WHOLE.with_borrow(Option::is_none) {
+            return;
+        }
+        let here = |k: &&Vec<u8>| points(directory::point(k));
+        let has = keys_of(&self.actors[me].borrow().conn);
+        let copied = |p: u64| check_state(before, p) == Some(State::Incoming);
+        let came = has
+            .iter()
+            .chain(&self.truth(Some(me)))
+            .any(|k| here(&k) && copied(directory::point(k)));
+        let owes = if came {
+            // Opened as a target: all that its source holds behind its fence.
+            vec![self.truth(Some(me))]
+        } else {
+            self.actors[me].borrow().owes.clone()
+        };
+        let short = |o: &Keys| -> Vec<String> {
+            let gone = o.iter().filter(here).filter(|k| !has.contains(*k));
+            gone.map(|k| String::from_utf8_lossy(k).into_owned())
+                .collect()
+        };
+        let all: Vec<_> = owes.iter().map(short).collect();
+        assert!(
+            all.is_empty() || all.iter().any(Vec::is_empty),
+            "SERVED WITH ROWS MISSING by {me}: {:?}",
+            all.iter().min_by_key(|a| a.len())
+        );
+        // A source holds the range whole behind its fence, for a change that has
+        // not ended: nothing there may be newer than what is served from now on.
+        let mine = versions_of(&self.actors[me].borrow().conn);
+        for (n, other) in self.actors.iter().filter(|(n, _)| *n != me && *n != KEEPER) {
+            let other = other.borrow();
+            let q = "SELECT count(*) FROM wasmkeep_shard_change WHERE role = 'source' AND step IN ('closed', 'sealed', 'committed')";
+            let fenced = other.conn.query_row(q, [], |r| r.get::<_, i64>(0));
+            if fenced.unwrap_or(0) == 0 {
+                continue;
+            }
+            let ranges = live_ranges(&other.conn);
+            let newer: Vec<_> = versions_of(&other.conn)
+                .into_iter()
+                .filter(|(k, v)| {
+                    let p = directory::point(k);
+                    points(p)
+                        && check_state(&ranges, p) == Some(State::Closed)
+                        && mine.get(k).is_none_or(|m| m < v)
+                })
+                .map(|(k, _)| String::from_utf8_lossy(&k).into_owned())
+                .collect();
+            // A client deleted it since, on this shard, which had opened that
+            // copy; or the directory was put back, and the map is the
+            // operator's: `repair` lists those rows.
+            let gone = |k: &String| {
+                self.deletes.borrow().get(k.as_bytes()).is_some_and(|d| {
+                    versions_of(&other.conn)
+                        .get(k.as_bytes())
+                        .is_some_and(|v| u64::try_from(*v).unwrap() <= *d)
+                })
+            };
+            let newer: Vec<_> = newer.into_iter().filter(|k| !gone(k)).collect();
+            let map = self.dir.borrow().as_ref().map_or(0, |d| d.map.version);
+            if !newer.is_empty() && map < MAPS.with(Cell::get) {
+                eprintln!("THE OPERATOR'S MAP: old rows by {me}, newer on {n}");
+                continue;
+            }
+            assert!(
+                newer.is_empty(),
+                "OLD ROWS SERVED by {me}, newer whole on {n}: {newer:?}"
+            );
+        }
+        // From here on what it lacks, a client deleted.
+        let mut a = self.actors[me].borrow_mut();
+        for o in &mut a.owes {
+            o.retain(|k| !points(directory::point(k)));
+        }
+    }
+}
+fn check_state(all: &[Range], p: u64) -> Option<State> {
+    let r = all.iter().find(|r| r.lo <= p && r.hi.is_none_or(|h| p < h));
+    r.map(|r| r.state)
+}
+fn versions_of(conn: &Connection) -> BTreeMap<Vec<u8>, i64> {
+    let Ok(mut stmt) = conn.prepare("SELECT key, version FROM wasmkeep_shard_kv") else {
+        return BTreeMap::new();
+    };
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+fn keys_of(conn: &Connection) -> Keys {
+    let Ok(mut stmt) = conn.prepare("SELECT key FROM wasmkeep_shard_kv") else {
+        return Keys::new();
+    };
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+fn live_ranges(conn: &Connection) -> Vec<Range> {
+    let q = "SELECT lo, hi, state, version, held FROM wasmkeep_shard_ranges";
+    let point = |b: Vec<u8>| u64::from_be_bytes(b.try_into().unwrap());
+    let Ok(mut stmt) = conn.prepare(q) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok(Range {
+            lo: point(r.get(0)?),
+            hi: r.get::<_, Option<Vec<u8>>>(1)?.map(point),
+            state: State::parse(&r.get::<_, String>(2)?).unwrap(),
+            version: 0,
+            held: r.get(4)?,
+        })
+    });
+    rows.unwrap().map(Result::unwrap).collect()
+}
+impl World {
+    /// The rule (ADR 0049, "who may serve"), at each commit of every test: a
+    /// shard that starts to serve a point is named for it by the map at that
+    /// moment. Or an operator reopens it, the map held, and no other shard
+    /// serves it.
+    fn starts(&self, me: &str, before: &[Range], after: &[Range]) {
+        let serves = |all: &[Range], p: u64| check(all, 0, p) == Answer::Serve;
+        let new = |p: u64| serves(after, p) && !serves(before, p);
+        self.whole(me, before, new);
+        let dir = self.dir.borrow();
+        let Some(map) = dir.as_ref().map(|d| &d.map) else {
+            return;
+        };
+        let ends = after.iter().map(|r| (r.lo, r.hi));
+        let ends = ends.chain(before.iter().map(|r| (r.lo, r.hi)));
+        let ends = ends.chain(map.entries.iter().map(|e| (e.lo, e.hi)));
+        let points = ends.flat_map(|(lo, hi)| [lo, hi.map_or(u64::MAX, |h| h - 1)]);
+        for p in points.filter(|p| serves(after, *p) && !serves(before, *p)) {
+            if map.lookup(p).is_some_and(|e| e.target == me) {
+                continue;
+            }
+            let others = self.actors.iter().filter(|(n, _)| *n != me && *n != KEEPER);
+            let alone = others
+                .map(|(_, a)| live_ranges(&a.borrow().conn))
+                .all(|r| !serves(&r, p));
+            let word = self.operator.get() && self.hold.borrow().is_some() && alone;
+            assert!(
+                word,
+                "{me} starts to serve {p:016x}, which the map gives to {:?}: {before:?} -> {after:?}",
+                map.lookup(p).map(|e| &e.target)
+            );
+        }
+    }
     fn new(config: Config, seed: u64) -> Self {
         let mut actors = BTreeMap::new();
         for name in std::iter::once(KEEPER.to_owned()).chain((0..SHARDS).map(shard)) {
@@ -205,12 +589,19 @@ impl World {
                     restarts: 0,
                     alarm: None,
                     dead: false,
+                    scope: 0,
+                    restores: 0,
+                    ranges_before: None,
+                    owes: Vec::new(),
                 }),
             );
         }
         let w = Self {
             actors,
             dir: RefCell::new(None),
+            running: RefCell::new(Vec::new()),
+            dir_restores: Cell::new(0),
+            dir_scope: Cell::new(0),
             now: Cell::new(1_000_000),
             f: RefCell::new(Faults {
                 on: false,
@@ -221,16 +612,31 @@ impl World {
                 kills: 0,
                 script: None,
             }),
+            deletes: RefCell::default(),
             late: RefCell::new(Vec::new()),
             config,
             calls: RefCell::new(BTreeMap::new()),
             dir_late: RefCell::new(Vec::new()),
             carry_late: Cell::new(false),
             hold: RefCell::new(None),
+            before_restore: RefCell::default(),
+            no_header: Cell::new(false),
+            older: RefCell::default(),
+            refused: Cell::new(0),
+            heard: Cell::new(0),
+            audit: RefCell::default(),
+            operator: Cell::new(false),
+            lives: Cell::new(true),
+            unaware: Cell::new(false),
+            listed: Cell::new(0),
         };
         for name in w.actors.keys() {
             let mut c = w.ctx(name, true);
-            mapped::init_with(&mut c).unwrap();
+            if released(&c.me.clone()) {
+                beside::init(&mut c);
+            } else {
+                mapped::init_with(&mut c).unwrap();
+            }
             c.flush().unwrap();
         }
         w
@@ -271,22 +677,45 @@ impl World {
     /// Ends an actor's event: a killed actor comes back from the bucket (a
     /// takeover), runs its init and keeps its alarm, retried soon.
     fn finish(&self, name: &str) {
+        let map = self.dir.borrow().as_ref().map_or(0, |d| d.map.version);
+        MAPS.with(|m| m.set(m.get().max(map)));
         let mut a = self.actors[name].borrow_mut();
         if !a.dead {
             return;
         }
         a.conn = restore(&a.bucket);
         a.dead = false;
+        a.ranges_before = None;
         a.restarts += 1;
         let now = self.now.get();
         a.alarm = Some(a.alarm.map_or(now + 100, |t| t.min(now + 100)));
         drop(a);
-        mapped::init_with(&mut self.ctx(name, true)).unwrap();
+        if released(name) {
+            beside::init(&mut self.ctx(name, true));
+        } else {
+            mapped::init_with(&mut self.ctx(name, true)).unwrap();
+        }
+        self.wakes(name);
     }
     /// Kills an actor between events: it comes back from its bucket.
     fn kill(&self, name: &str) {
         self.actors[name].borrow_mut().dead = true;
         self.finish(name);
+    }
+    /// What the host says of `name` on a call it makes now.
+    fn incarnation(&self, name: &str) -> Incarnations {
+        if self.no_header.get() {
+            return Incarnations::default();
+        }
+        Incarnations::of_caller(
+            self.actors
+                .get(name)
+                .map(|a| {
+                    let a = a.borrow();
+                    format!("{:016x}.{}", a.scope, a.restores)
+                })
+                .as_deref(),
+        )
     }
     fn deliver(
         &self,
@@ -295,20 +724,107 @@ impl World {
         op: &str,
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), String> {
+        self.deliver_as(&self.incarnation(from), from, to, op, body)
+    }
+    /// [`Self::deliver`], sent by the caller when it was `sent_by`.
+    fn deliver_as(
+        &self,
+        sent_by: &Incarnations,
+        from: &str,
+        to: &str,
+        op: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), String> {
         if !self.actors.contains_key(to) {
             return Err("no such actor".into());
         }
+        if self.running.borrow().iter().any(|a| a == to) {
+            REFUSED.with(|n| n.set(n.get() + 1));
+            return Err("reentrant".into());
+        }
+        let _event = self.event(to);
+        // What a shard of an SDK before 0.19 does not know, and what it refuses.
+        if self.older.borrow().contains(to) {
+            let late = |s: Option<Step>| {
+                use Step::{Cancelling, Cleaning, Committed, Finishing};
+                matches!(s, Some(Committed | Cleaning | Finishing | Cancelling))
+            };
+            let forgets = |b| {
+                super::repair::decode_step(b, 0).is_ok_and(|s| {
+                    use super::repair::Adopt::{Forget, ForgetAside};
+                    matches!(
+                        s,
+                        RepairStep::Adopt {
+                            how: Forget | ForgetAside,
+                            ..
+                        }
+                    )
+                })
+            };
+            match op {
+                "beside" | "have" | "named" | "fate" | "lived" | "accept" => {
+                    return Ok((404, b"no such call\n".to_vec()));
+                }
+                "repair" if forgets(body) && late(self.change_row(to).map(|c| c.step)) => {
+                    return Ok((409, b"refused: no such change to forget here\n".to_vec()));
+                }
+                _ => {}
+            }
+        }
         let caller = format!("default/{from}");
+        // An SDK before 0.19 adds nothing after the fields it knows.
+        // One that receives it does not ask for that either.
+        let older = self.older.borrow().contains(from) && !self.older.borrow().contains(to);
+        let short = match op {
+            "drop" if older => Some(body[..body.len().min(8)].to_vec()),
+            "reset" if older => Some(body[..body.len().min(16)].to_vec()),
+            "page" if older => Page::decode(body)
+                .ok()
+                .map(|p| Page { prev: None, ..p }.encode()),
+            _ => None,
+        };
+        let body = short.as_deref().unwrap_or(body);
+        let audited = matches!(op, "drop" | "reset") && self.audit.borrow().is_some();
+        let held = audited.then(|| self.held_by(to));
         let mut ctx = self.ctx(to, false);
-        let r = if to == KEEPER {
-            node::serve_keeper_with(&mut ctx, &mut MDir { w: self }, &caller, op, body)
+        let outer = self.operator.replace(op == "aside");
+        let r = if released(to) && to == KEEPER {
+            beside::serve_keeper(&mut ctx, &mut MDir { w: self }, &caller, op, body)
+        } else if released(to) {
+            beside::serve(&mut ctx, &self.config, &caller, op, body)
+        } else if to == KEEPER {
+            node::serve_keeper_from(&mut ctx, &mut MDir { w: self }, &caller, sent_by, op, body)
         } else {
-            node::serve_with(&mut ctx, &KvStore, &self.config, &caller, op, body)
+            node::serve_from(&mut ctx, &KvStore, &self.config, &caller, sent_by, op, body)
+        };
+        self.operator.set(outer);
+        // One of an SDK before 0.19 does not say who it is.
+        let r = if op == "inspect" && self.older.borrow().contains(to) {
+            r.map(|(status, body)| {
+                let mut view = ShardView::decode(&body).unwrap();
+                (view.marks, view.incarnation) = (false, None);
+                (status, view.encode())
+            })
+        } else {
+            r
         };
         let dead = self.actors[to].borrow().dead;
         self.finish(to);
+        if let Some(held) = held {
+            self.audit_cleanup(sent_by, from, to, op, &held);
+        }
         if dead {
             return Err("the callee died".into());
+        }
+        if r.as_ref().is_some_and(|r| {
+            r.0 == 409
+                && (r.1.starts_with(b"kept") || r.1.starts_with(incarnation::STALE.as_bytes()))
+        }) {
+            self.refused.set(self.refused.get() + 1);
+        }
+        if from.starts_with("kv/m.") && self.change_row(to).is_some_and(|c| c.copy.heard.is_some())
+        {
+            self.heard.set(self.heard.get() + 1);
         }
         let mut calls = self.calls.borrow_mut();
         *calls.entry(op.to_owned()).or_default() += 1;
@@ -317,10 +833,74 @@ impl World {
         }
         r.ok_or_else(|| "404".into())
     }
+    fn held_by(&self, name: &str) -> Held {
+        let rows = self
+            .ctx(name, true)
+            .query("SELECT key, version, value FROM wasmkeep_shard_kv", &[])
+            .unwrap();
+        rows.iter()
+            .map(|r| {
+                let (k, v) = (
+                    node::blob(r.first()).unwrap(),
+                    node::blob(r.get(2)).unwrap(),
+                );
+                (k, (node::int(r.get(1)).unwrap(), v))
+            })
+            .collect()
+    }
+    /// A cleanup by `op` from the source `from` deleted rows of `to`: each
+    /// must be one the source holds. One it held just before its restore,
+    /// deleted by a call from then before the target heard the restored
+    /// source, is what the same call did a moment earlier: the restore took
+    /// that row from the source, whichever came first.
+    fn audit_cleanup(&self, by: &Incarnations, from: &str, to: &str, op: &str, held: &Held) {
+        let (after, source) = (self.held_by(to), self.held_by(from));
+        let has = |rows: &Held, k: &Vec<u8>, v: &(u64, Vec<u8>)| {
+            rows.get(k).is_some_and(|n| n.0 > v.0 || n == v)
+        };
+        let now = self.incarnation(from);
+        let heard = self.change_row(to).and_then(|r| r.copy.heard);
+        for (k, v) in held.iter().filter(|(k, v)| !has(&after, k, v)) {
+            if has(&source, k, v) {
+                continue;
+            }
+            let earlier = *by != now
+                && heard != now.caller
+                && self
+                    .before_restore
+                    .borrow()
+                    .get(from)
+                    .is_some_and(|b| has(b, k, v));
+            let mut audit = self.audit.borrow_mut();
+            let audit = audit.as_mut().unwrap();
+            if earlier {
+                audit.later += 1;
+            } else {
+                audit.lost.push(format!(
+                    "{op} by {:?} (now {:?}) deleted {} v{} {}",
+                    by.caller.as_ref().map(ToString::to_string),
+                    now.caller.as_ref().map(ToString::to_string),
+                    String::from_utf8_lossy(k),
+                    v.0,
+                    String::from_utf8_lossy(&v.1)
+                ));
+            }
+        }
+    }
+    fn event<'w>(&'w self, name: &str) -> Event<'w> {
+        self.running.borrow_mut().push(name.to_owned());
+        Event(self)
+    }
     fn fire(&self, name: &str) {
+        let _event = self.event(name);
         self.actors[name].borrow_mut().alarm = None;
         let mut ctx = self.ctx(name, false);
-        let r = mapped::on_alarm_with_dir(&mut ctx, &mut MDir { w: self }, &self.config);
+        let r = if released(name) {
+            beside::alarm(&mut ctx, &mut MDir { w: self }, &self.config)
+        } else {
+            mapped::on_alarm_with_dir(&mut ctx, &mut MDir { w: self }, &self.config)
+                .map_err(|e| e.to_string())
+        };
         let dead = self.actors[name].borrow().dead;
         self.finish(name);
         if let Err(e) = r
@@ -337,9 +917,39 @@ impl World {
                 .get_or_insert(now + 250);
         }
     }
+    /// A client's request; a delete it makes is remembered.
     fn client(&self, to: &str, key: &[u8], op: KeyOp) -> Result<(u16, Vec<u8>), String> {
+        let version = || {
+            let q = "SELECT version FROM wasmkeep_shard_kv WHERE key = ?1";
+            let rows = self.ctx(to, true).query(q, &[Value::Blob(key.to_vec())]);
+            node::int(rows.unwrap().first().and_then(|r| r.first()))
+        };
+        let before = matches!(op, KeyOp::Delete { .. }).then(version).flatten();
+        // Noted before it is made, or the frame of its own commit would hold
+        // a row gone that nobody deleted; taken back if it was not.
+        let had = self.deletes.borrow().get(key).copied();
+        if let Some(v) = before {
+            let mut all = self.deletes.borrow_mut();
+            all.insert(key.to_vec(), had.map_or(v, |h| h.max(v)));
+        }
+        let r = self.client_as_is(to, key, op);
+        if before.is_some() && version().is_some() {
+            let mut all = self.deletes.borrow_mut();
+            match had {
+                Some(h) => all.insert(key.to_vec(), h),
+                None => all.remove(key),
+            };
+        }
+        r
+    }
+    fn client_as_is(&self, to: &str, key: &[u8], op: KeyOp) -> Result<(u16, Vec<u8>), String> {
+        let _event = self.event(to);
         let mut ctx = self.ctx(to, false);
-        let r = mapped::key_request(&mut ctx, key, op);
+        let r = if released(to) {
+            beside::key(&mut ctx, key, op)
+        } else {
+            mapped::key_request(&mut ctx, key, op).map_err(|e| e.to_string())
+        };
         let _ = node::wake_if_lost(&mut ctx);
         let dead = self.actors[to].borrow().dead;
         self.finish(to);
@@ -351,11 +961,27 @@ impl World {
     fn map(&self) -> Map {
         self.dir.borrow().as_ref().unwrap().map.clone()
     }
+    /// The directory put back.
+    fn dir_back(&self, to: &Option<directory::State>) {
+        self.dir.borrow_mut().clone_from(to);
+        self.dir_restores.set(self.dir_restores.get() + 1);
+    }
+    /// Somebody else changed the map, and that change is over: a commit of the
+    /// version before is refused.
     fn bump_dir(&self) {
         let mut d = self.dir.borrow_mut();
         let s = d.as_mut().unwrap();
+        // A change that has ended, of a number that nobody here gave.
         s.map.version += 1;
-        s.last_op = Some("foreign".into());
+        s.last_op = Some((1_000_000_000 + s.map.version).to_string());
+        s.noted.clone_from(&s.last_op);
+        s.open = None;
+    }
+    /// The map set up, or again, as `Admin::setup` does it.
+    pub(super) fn set_up(&self) -> Result<u64, Error> {
+        super::set_up(&Names::new("kv", "m"), 8, |to, op, body| {
+            self.deliver(DRIVER, to, op, &body).map_err(Error::Call)
+        })
     }
     fn next_alarm(&self) -> Option<(u64, String)> {
         self.actors
@@ -381,8 +1007,25 @@ impl World {
     fn late_dir(&self, c: &directory::Change) {
         let mut d = self.dir.borrow_mut();
         let s = d.as_mut().unwrap();
-        if let Ok(next) = s.change(&MDir::owner(), c) {
-            *s = next;
+        let Ok(next) = s.change(&MDir::owner(), c) else {
+            return;
+        };
+        // The source waits for this very change, fenced. One that serves the range
+        // was told that the change had ended, and takes writes for it.
+        let (was, now) = (s.map.clone(), next.map.clone());
+        *s = next;
+        drop(d);
+        for e in &now.entries {
+            let from = &was.lookup(e.lo).unwrap().target;
+            if *from != e.target && !released(from) {
+                let ranges = node::ranges_in(&mut self.ctx(from, true)).unwrap().0;
+                let serves = check(&ranges, 0, e.lo) == Answer::Serve;
+                assert!(
+                    !serves,
+                    "A CHANGE THAT HAD ENDED WAS MADE: {from} serves {:x}",
+                    e.lo
+                );
+            }
         }
     }
     fn quiescent(&self) -> bool {
@@ -395,16 +1038,36 @@ impl World {
         self.f.borrow_mut().on = on;
     }
 }
+thread_local! { pub(crate) static REFUSED: Cell<u64> = const { Cell::new(0) }; }
+/// An event of an actor, while it runs.
+struct Event<'w>(&'w World);
+impl Drop for Event<'_> {
+    fn drop(&mut self) {
+        self.0.running.borrow_mut().pop();
+    }
+}
 impl Db for Ctx<'_> {
     fn exec(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
         if !self.quiet {
             self.w.tick(&self.me)?;
         }
         let mut a = self.w.actors[&self.me].borrow_mut();
+        if sql.contains("wasmkeep_shard_ranges") && !sql.starts_with("CREATE") {
+            let before = a.ranges_before.take();
+            a.ranges_before = Some(before.unwrap_or_else(|| live_ranges(&a.conn)));
+        }
         let n = a
             .conn
             .execute(sql, rusqlite::params_from_iter(params.iter().map(to_sql)))
             .map_err(|e| e.to_string())?;
+        if a.conn.is_autocommit()
+            && let Some(before) = a.ranges_before.take()
+        {
+            let after = live_ranges(&a.conn);
+            drop(a);
+            self.w.starts(&self.me, &before, &after);
+            a = self.w.actors[&self.me].borrow_mut();
+        }
         if !self.quiet && a.conn.is_autocommit() {
             let mut f = self.w.f.borrow_mut();
             let p = f.p.upload;
@@ -455,6 +1118,22 @@ impl Db for Ctx<'_> {
         }
         a.bucket = snapshot(&a.conn);
         a.uploads += 1;
+        drop(a);
+        self.w.note_copy(&self.me);
+        let a = self.w.actors[&self.me].borrow();
+        let copy = COMMITS.with_borrow(|c| c.is_some().then(|| a.bucket.clone()));
+        drop(a);
+        if let Some(copy) = copy {
+            let commit = (self.me.clone(), copy);
+            COMMITS.with_borrow_mut(|c| c.iter_mut().for_each(|c| c.push(commit.clone())));
+        }
+        if !self.quiet {
+            FILM.with_borrow_mut(|f| {
+                if let Some(f) = f {
+                    f.push(self.w.frame());
+                }
+            });
+        }
         Ok(())
     }
 }
@@ -491,6 +1170,10 @@ impl Env for Ctx<'_> {
             .then(|| self.w.hold.borrow().clone())
             .flatten()
     }
+    fn incarnation(&mut self) -> Option<String> {
+        let own = || self.w.incarnation(&self.me).caller.map(|i| i.to_string());
+        self.w.lives.get().then(own).flatten()
+    }
     fn me(&self) -> Me {
         let (class, name) = self.me.split_once('/').unwrap();
         Me {
@@ -501,6 +1184,12 @@ impl Env for Ctx<'_> {
     }
     fn call(&mut self, to: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String> {
         self.w.tick(&self.me)?;
+        if CALLS.with_borrow(Option::is_some) {
+            let by = self.w.incarnation(&self.me);
+            let call = (self.me.clone(), to.into(), op.into(), body.clone(), by);
+            let now = self.w.now.get();
+            CALLS.with_borrow_mut(|c| c.as_mut().unwrap().push((now, call)));
+        }
         let fate = {
             let mut f = self.w.f.borrow_mut();
             let mut fate = if f.on {
@@ -529,10 +1218,13 @@ impl Env for Ctx<'_> {
         match fate {
             Fate::LostBefore => Err("lost".into()),
             Fate::Late => {
-                self.w
-                    .late
-                    .borrow_mut()
-                    .push((self.me.clone(), to.into(), op.into(), body));
+                self.w.late.borrow_mut().push((
+                    self.me.clone(),
+                    to.into(),
+                    op.into(),
+                    body,
+                    self.w.incarnation(&self.me),
+                ));
                 Err("timed out".into())
             }
             Fate::BumpThenDeliver => {
@@ -541,8 +1233,8 @@ impl Env for Ctx<'_> {
             }
             Fate::LateFirst => {
                 let late: Vec<_> = self.w.late.borrow_mut().drain(..).collect();
-                for (from, to, op, body) in late {
-                    let _ = self.w.deliver(&from, &to, &op, &body);
+                for (from, to, op, body, sent_by) in late {
+                    let _ = self.w.deliver_as(&sent_by, &from, &to, &op, &body);
                 }
                 self.w.deliver(&self.me, to, op, &body)
             }
@@ -552,6 +1244,7 @@ impl Env for Ctx<'_> {
                     to.into(),
                     op.into(),
                     body.clone(),
+                    self.w.incarnation(&self.me),
                 ));
                 self.w.deliver(&self.me, to, op, &body)
             }
@@ -632,7 +1325,12 @@ impl Dir for MDir<'_> {
         let next = {
             let mut d = self.w.dir.borrow_mut();
             let s = d.as_mut().ok_or(directory::Error::NotFound)?;
-            let next = s.change(&Self::owner(), c)?;
+            let mut next = s.change(&Self::owner(), c)?;
+            if OLD_DIR.with(Cell::get) {
+                // It writes what it knows; the rest stays as it was.
+                next.open = s.open.clone();
+                next.noted = s.noted.clone();
+            }
             *s = next.clone();
             next
         };
@@ -640,6 +1338,87 @@ impl Dir for MDir<'_> {
             return Err(directory::Error::Call("timed out".into()));
         }
         Ok(next.map)
+    }
+    fn named(&mut self, _: &str) -> Result<(Map, node::Note, Option<String>), directory::Error> {
+        if OLD_DIR.with(Cell::get) {
+            return Err(directory::Error::NotFound);
+        }
+        self.tick()?;
+        let d = self.w.dir.borrow();
+        let s = d.as_ref().ok_or(directory::Error::NotFound)?;
+        let life = Some(format!(
+            "{:016x}.{}",
+            self.w.dir_scope.get(),
+            self.w.dir_restores.get()
+        ));
+        let note = s.note(&Self::owner())?;
+        Ok((s.map.clone(), node::Note::of(note), life))
+    }
+    fn note(
+        &mut self,
+        _: &str,
+        op: &str,
+        open: Option<&node::Open>,
+    ) -> Result<(), directory::Error> {
+        self.tick()?;
+        if OLD_DIR.with(Cell::get) {
+            return Err(directory::Error::NotFound);
+        }
+        let mut d = self.w.dir.borrow_mut();
+        let s = d.as_mut().ok_or(directory::Error::NotFound)?;
+        let open = open.map(node::Open::at_the_directory);
+        *s = s.noting(&Self::owner(), op, open.as_ref())?;
+        Ok(())
+    }
+    fn settle(&mut self, _: &str, op: u64) -> Result<(), directory::Error> {
+        self.tick()?;
+        if OLD_DIR.with(Cell::get) {
+            return Err(directory::Error::NotFound);
+        }
+        let (before, after) = {
+            let mut f = self.w.f.borrow_mut();
+            let (p, on) = (f.p, f.on);
+            (
+                on && f.rng.chance(p.lost_before),
+                on && f.rng.chance(p.lost_after),
+            )
+        };
+        if before {
+            return Err(directory::Error::Call("lost".into()));
+        }
+        let mut d = self.w.dir.borrow_mut();
+        let s = d.as_mut().ok_or(directory::Error::NotFound)?;
+        *s = s.settled(&Self::owner(), &op.to_string())?;
+        if after {
+            return Err(directory::Error::Call("timed out".into()));
+        }
+        Ok(())
+    }
+    fn fence(&mut self, _: &str, op: u64, expect: u64) -> Result<(bool, u64), directory::Error> {
+        self.tick()?;
+        if OLD_DIR.with(Cell::get) {
+            return Err(directory::Error::NotFound);
+        }
+        let (before, after) = {
+            let mut f = self.w.f.borrow_mut();
+            let (p, on) = (f.p, f.on);
+            (
+                on && f.rng.chance(p.lost_before),
+                on && f.rng.chance(p.lost_after),
+            )
+        };
+        if before {
+            return Err(directory::Error::Call("lost".into()));
+        }
+        let mut d = self.w.dir.borrow_mut();
+        let s = d.as_mut().ok_or(directory::Error::NotFound)?;
+        let (next, made) = s.fenced(&Self::owner(), &op.to_string(), expect)?;
+        *s = next;
+        let version = s.map.version;
+        if after {
+            return Err(directory::Error::Call("timed out".into()));
+        }
+        Ok((made, version))
     }
 }
 
@@ -840,6 +1619,14 @@ fn bucket_ranges(s: &Snapshot) -> Vec<Range> {
         })
         .collect()
 }
+/// What a shard answers to a key, by the code that it runs.
+fn asked(w: &World, name: &str, key: &[u8], op: KeyOp) -> Result<(u16, Vec<u8>), String> {
+    if released(name) {
+        beside::key(&mut w.ctx(name, true), key, op)
+    } else {
+        mapped::key_request(&mut w.ctx(name, true), key, op).map_err(|e| e.to_string())
+    }
+}
 fn one_server(w: &World, c: &Clients, context: &str) {
     // The request path for a rotating eighth of the keys (all of them at the
     // end, in `settled`), the check at every boundary.
@@ -847,7 +1634,7 @@ fn one_server(w: &World, c: &Clients, context: &str) {
     for key in c.keys.iter().skip(turn % 8).step_by(8) {
         let serving: Vec<u64> = (0..SHARDS)
             .filter(|n| {
-                let r = mapped::key_request(&mut w.ctx(&shard(*n), true), key, KeyOp::Get).unwrap();
+                let r = asked(w, &shard(*n), key, KeyOp::Get).unwrap();
                 parse_refusal(r.0, &r.1).is_none() && !r.1.starts_with(b"held")
             })
             .collect();
@@ -861,7 +1648,19 @@ fn one_server(w: &World, c: &Clients, context: &str) {
     let both: Vec<(Vec<Range>, Vec<Range>)> = (0..SHARDS)
         .map(|n| {
             let live = node::ranges_in(&mut w.ctx(&shard(n), true)).unwrap().0;
-            (live, bucket_ranges(&w.actors[&shard(n)].borrow().bucket))
+            // One that another life of it left is no claim: it compares, and
+            // leaves, before it serves.
+            let bucket = &w.actors[&shard(n)].borrow().bucket;
+            let own = w.incarnation(&shard(n)).caller.map(|i| i.to_string());
+            let same = super::model::repairs::life_in(bucket) == own;
+            (
+                live,
+                if same {
+                    bucket_ranges(bucket)
+                } else {
+                    Vec::new()
+                },
+            )
         })
         .collect();
     let mut points = Vec::new();
@@ -895,7 +1694,7 @@ fn settled(w: &World, c: &Clients, context: &str) {
     for key in &c.keys {
         let mut served = Vec::new();
         for n in 0..SHARDS {
-            let r = mapped::key_request(&mut w.ctx(&shard(n), true), key, KeyOp::Get).unwrap();
+            let r = asked(w, &shard(n), key, KeyOp::Get).unwrap();
             if parse_refusal(r.0, &r.1).is_none() {
                 served.push((n, r));
             }
@@ -927,7 +1726,11 @@ fn settled(w: &World, c: &Clients, context: &str) {
     let mut keys = Vec::new();
     for n in 0..SHARDS {
         let mut ctx = w.ctx(&shard(n), true);
-        let (_, body) = mapped::list_request(&mut ctx, b"", None, 10_000).unwrap();
+        let (_, body) = if released(&shard(n)) {
+            beside::list(&mut ctx)
+        } else {
+            mapped::list_request(&mut ctx, b"", None, 10_000).unwrap()
+        };
         let (r, k) = crate::kv::decode_listing(&body).unwrap();
         ranges.extend(r.iter().copied());
         keys.extend(k);
@@ -971,18 +1774,7 @@ struct Run {
 impl Run {
     fn new(seed: u64, config: Config) -> Self {
         let w = World::new(config, seed);
-        let caller = format!("default/{DRIVER}");
-        let mut body = Writer::default();
-        body.u64(8).bytes(b"directory");
-        let r = node::serve_keeper_with(
-            &mut w.ctx(KEEPER, false),
-            &mut MDir { w: &w },
-            &caller,
-            "setup",
-            &body.finish(),
-        )
-        .unwrap();
-        assert_eq!(r.0, 200, "{}", String::from_utf8_lossy(&r.1));
+        assert_eq!(w.set_up(), Ok(1));
         let mut c = Clients::new(seed);
         for _ in 0..60 {
             c.op(&w);
@@ -1046,9 +1838,9 @@ impl Run {
                 one_server(&self.w, &self.c, "after a late directory change");
                 continue;
             }
-            if let Some((from, to, op, body)) = late {
+            if let Some((from, to, op, body, sent_by)) = late {
                 self.trace.push(format!("late {op} {from} -> {to}"));
-                let _ = self.w.deliver(&from, &to, &op, &body);
+                let _ = self.w.deliver_as(&sent_by, &from, &to, &op, &body);
                 one_server(&self.w, &self.c, "after a late call");
                 continue;
             }
@@ -1564,7 +2356,7 @@ fn random_schedules() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
     let (mut kills, mut outcomes) = (0, BTreeMap::<String, u64>::new());
-    let (mut pages, mut drops_more) = (0, 0);
+    let (mut pages, mut drops_more, mut heard) = (0, 0, 0);
     for seed in 0..seeds {
         let mut r = Run::new(10_000 + seed, small());
         let mut rng = Rng::new(seed);
@@ -1647,6 +2439,9 @@ fn random_schedules() {
         r.w.carry_late.set(false);
         r.finish(&format!("seed {seed}, late calls drained"));
         kills += r.w.f.borrow().kills;
+        // No restore: no copy is ever kept, no call refused for its caller.
+        assert_eq!(r.w.refused.get(), 0, "seed {seed}: kept or stale");
+        heard += r.w.heard.get();
         let calls = r.w.calls.borrow();
         pages += calls.get("page").copied().unwrap_or(0);
         drops_more += calls.get("drop more").copied().unwrap_or(0);
@@ -1655,6 +2450,7 @@ fn random_schedules() {
     let n = |k: &str| outcomes.get(k).copied().unwrap_or(0);
     assert!(pages > seeds * 20, "{pages} pages");
     assert!(drops_more > 0, "no drop left rows for a next call");
+    assert!(heard > seeds * 20, "{heard} calls to a target that heard");
     assert!(kills >= seeds, "{kills} kills");
     assert!(n("done") >= seeds, "{outcomes:?}");
     assert!(n("merge done") >= seeds / 4, "{outcomes:?}");
@@ -1896,7 +2692,8 @@ fn nothing_leaves_the_source_that_the_bucket_does_not_hold() {
         r.w.kill(&s);
         // Its hold is released as its next alarm would, then it serves what
         // its bucket holds: that is what stays.
-        assert!(node::release_held(&mut r.w.ctx(&s, true)).unwrap());
+        let now = r.w.now.get();
+        assert!(change::released(&mut r.w.ctx(&s, true), now));
         if let Ok((st, body)) = r.w.client(&s, &key, KeyOp::Get)
             && parse_refusal(st, &body).is_none()
         {
@@ -1938,6 +2735,13 @@ fn a_late_cancel_never_cancels_the_next_change() {
 
 /// Runs a split until its target holds the change in `step`; answers the
 /// target, the `op` and its body.
+fn has_change(copy: &Snapshot) -> bool {
+    let q = "SELECT count(*) FROM wasmkeep_shard_change";
+    restore(copy)
+        .query_row(q, [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        > 0
+}
 fn target_at(r: &mut Run, s: &str, step: Step) -> (String, Vec<u8>) {
     for _ in 0..2_000 {
         let t =
@@ -1974,41 +2778,59 @@ fn a_retried_done_is_answered_only_once_the_end_is_in_the_bucket() {
     assert_eq!(r.w.deliver(&s, &t, "done", &op).unwrap().0, 200);
     r.w.kill(&t);
     assert!(r.w.change_row(&t).is_none(), "the restored target holds it");
-    r.finish("a retried done");
-    assert_eq!(r.w.map().entries.len(), 2);
+    // The source did not send that `done`: it has not cleaned. It deletes
+    // nothing on an end it did not ask for, and the change is over.
+    r.w.faults(false);
+    let rows = |w: &World| w.held_by(&s).into_keys().collect::<Vec<_>>();
+    let before = rows(&r.w);
+    for _ in 0..100 {
+        r.w.now.set(r.w.now.get() + 5_000);
+        r.w.fire(&s);
+    }
+    assert!(r.w.change_row(&s).is_none() && r.w.map().entries.len() == 2);
+    assert_eq!(rows(&r.w), before);
 }
 
 #[test]
 fn a_retried_drop_is_answered_only_once_the_end_is_in_the_bucket() {
     // The same for a cancelled change: the last `drop` commits while its
     // flush is still uploading; no retry ends it before the bucket has it.
-    let mut r = Run::new(17, small());
-    let s = split_half(&mut r);
-    let (t, op) = target_at(&mut r, &s, Step::Incoming);
-    assert_eq!(r.cancel(&s).0, 200);
-    r.w.faults(true);
-    r.w.f.borrow_mut().p.uploading = 1.0;
-    let mut refused = 0;
-    for _ in 0..40 {
+    // Half of the uploads are still on their way: what the target has heard, or
+    // the end of its change, or both.
+    let (mut refused, mut only_here) = (0, 0);
+    for seed in 17..37 {
+        let mut r = Run::new(seed, small());
+        let s = split_half(&mut r);
+        let (t, op) = target_at(&mut r, &s, Step::Incoming);
+        assert_eq!(r.cancel(&s).0, 200);
+        r.w.faults(true);
+        r.w.f.borrow_mut().p.uploading = 0.5;
+        for _ in 0..40 {
+            let (st, body) = r.w.deliver(&s, &t, "drop", &op).unwrap();
+            let there = has_change(&r.w.actors[&t].borrow().bucket);
+            let ended = st == 200 && body == [0, 0, 0, 0, 0, 0, 0, 1];
+            assert!(
+                !(ended && there),
+                "a drop answered ended before the end landed"
+            );
+            refused += u32::from(st == 503);
+            only_here += u32::from(st == 503 && there && r.w.change_row(&t).is_none());
+            if ended {
+                break;
+            }
+        }
+        r.w.f.borrow_mut().p.uploading = 0.0;
         let (st, body) = r.w.deliver(&s, &t, "drop", &op).unwrap();
-        assert!(
-            !(st == 200 && body == [0, 0, 0, 0, 0, 0, 0, 1]),
-            "a drop answered ended before the end landed"
-        );
-        refused += u32::from(st == 503);
+        assert_eq!((st, body), (200, vec![0, 0, 0, 0, 0, 0, 0, 1]));
+        r.w.kill(&t);
+        assert!(r.w.change_row(&t).is_none(), "the restored target holds it");
+        r.finish("a retried drop");
+        assert_eq!(r.w.map().entries.len(), 1);
     }
     assert!(
-        r.w.change_row(&t).is_none(),
-        "ended here, not in the bucket"
+        refused >= 2 && only_here > 0,
+        "{refused} refused, {only_here} ended here alone"
     );
-    assert!(refused >= 2, "the end was retried");
-    r.w.f.borrow_mut().p.uploading = 0.0;
-    let (st, body) = r.w.deliver(&s, &t, "drop", &op).unwrap();
-    assert_eq!((st, body), (200, vec![0, 0, 0, 0, 0, 0, 0, 1]));
-    r.w.kill(&t);
-    assert!(r.w.change_row(&t).is_none(), "the restored target holds it");
-    r.finish("a retried drop");
-    assert_eq!(r.w.map().entries.len(), 1);
 }
 
 #[test]
@@ -2104,3 +2926,6 @@ mod repairs;
 
 #[path = "model_auto.rs"]
 mod autos;
+
+#[path = "model_incarnation.rs"]
+mod restored_sources;

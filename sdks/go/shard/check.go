@@ -64,6 +64,10 @@ const (
 	// that its target serves from a history before the change (no row of
 	// it, not ended): the source holds the newer rows.
 	Stale
+	// Unconfirmed: the keeper of 0.19 or its directory was put back, and no
+	// change begins until the repair of the Rust or the TypeScript SDK has
+	// confirmed it: this one does not.
+	Unconfirmed
 )
 
 // Line is one line of a check's report; the fields its kind names are set.
@@ -97,6 +101,8 @@ func (l Line) String() string {
 		return "no-map"
 	case NoKeeper:
 		return "no-keeper"
+	case Unconfirmed:
+		return "unconfirmed"
 	case Silent:
 		return "silent " + u(l.Shard)
 	case Beyond:
@@ -158,6 +164,8 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 	}
 	if keeper == nil {
 		lines = append(lines, Line{Kind: NoKeeper})
+	} else if keeper.Unconfirmed {
+		lines = append(lines, Line{Kind: Unconfirmed})
 	}
 	count := uint64(len(shards))
 	if highest != nil {
