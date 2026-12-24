@@ -450,6 +450,13 @@ async fn execute(
         checksum,
         if_head,
         hold,
+        moment: match point {
+            Point::At(ms) if archive.is_none() => Some(wasmkeep_cluster::actor_restore::Moment {
+                ms,
+                last: export.position,
+            }),
+            _ => None,
+        },
     };
     // The database first: a node may read the request as soon as it is there.
     if let Err(e) = keys.put_large(&staged, bytes).await {

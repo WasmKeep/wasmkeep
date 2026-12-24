@@ -5,8 +5,8 @@ use crate::replication::SegmentId;
 /// refuses and deletes a request under any other header (ADR 0043,
 /// section 2).
 ///
-/// Every version has the same fields, but for [`Request::hold`], which only
-/// version 3 has. The number says what the node that carries it out must do
+/// Every version has the same fields, but for [`Request::hold`] and
+/// [`Request::moment`], which only version 3 has. The number says what the node that carries it out must do
 /// besides:
 ///
 /// - 2: count the restore in the actor's incarnation
@@ -48,6 +48,35 @@ pub struct Request {
     /// under which the map was held. Every deploy and rollback raises it, so
     /// another one is found out, whether or not it held the map again.
     pub hold: Option<Hold>,
+    /// Of `--at`, from the live history: the moment asked for.
+    pub moment: Option<Moment>,
+}
+/// The moment that a restore goes back to, and the last write before it that the
+/// bucket had. A write that a witness acknowledged can be of before that moment, and
+/// come to the bucket later: the owner looks for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    /// Unix milliseconds.
+    pub ms: i64,
+    /// What was staged.
+    pub last: SegmentId,
+}
+impl Moment {
+    fn encode(&self) -> String {
+        let Self { ms, last } = self;
+        format!("at {ms} {}:{}\n", last.generation, last.txid)
+    }
+    fn decode(line: &str) -> Option<Self> {
+        let (ms, last) = line.strip_prefix("at ")?.split_once(' ')?;
+        let (generation, txid) = last.split_once(':')?;
+        Some(Self {
+            ms: ms.parse().ok()?,
+            last: SegmentId {
+                generation: generation.parse().ok()?,
+                txid: txid.parse().ok()?,
+            },
+        })
+    }
 }
 /// What the command saw of a held map, and the node must find again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,16 +104,17 @@ impl Hold {
 impl Request {
     /// Stable, bounded text format.
     pub fn encode(&self) -> Vec<u8> {
-        let hold = self.hold.as_ref().map(Hold::encode);
+        let hold = self.hold.as_ref().map(Hold::encode).unwrap_or_default();
+        let moment = self.moment.as_ref().map(Moment::encode);
         format!(
-            "{HEADER}\n{}\n{} {} {}\n{}\n{}",
+            "{HEADER}\n{}\n{} {} {}\n{}\n{hold}{}",
             self.source,
             self.size,
             self.page_size,
             self.checksum,
             self.if_head
                 .map_or_else(|| "-".into(), |p| format!("{}:{}", p.generation, p.txid)),
-            hold.unwrap_or_default(),
+            moment.unwrap_or_default(),
         )
         .into_bytes()
     }
@@ -125,11 +155,20 @@ impl Request {
                 txid: txid.parse().ok()?,
             })
         };
-        let hold = match lines.next() {
-            None => None,
-            Some(line) if header == HEADER => Some(Hold::decode(line)?),
-            Some(_) => return None,
-        };
+        // Each at most once, in this order.
+        let mut more = lines.next();
+        if more.is_some() && header != HEADER {
+            return None;
+        }
+        let mut hold = None;
+        if let Some(line) = more.filter(|line| line.starts_with("hold ")) {
+            hold = Some(Hold::decode(line)?);
+            more = lines.next();
+        }
+        let mut moment = None;
+        if let Some(line) = more {
+            moment = Some(Moment::decode(line)?);
+        }
         if lines.next().is_some() {
             return None;
         }
@@ -140,6 +179,7 @@ impl Request {
             checksum,
             if_head,
             hold,
+            moment,
         })
     }
 }
@@ -213,6 +253,7 @@ mod tests {
                 txid: 10,
             }),
             hold: None,
+            moment: None,
         };
         assert_eq!(Request::decode(&request.encode()), Some(request.clone()));
         let held = Request {
@@ -225,6 +266,25 @@ mod tests {
         let body = String::from_utf8(held.encode()).unwrap();
         assert!(body.ends_with("\n5:10\nhold 7 shard:seen=3\n"), "{body}");
         assert_eq!(Request::decode(body.as_bytes()), Some(held.clone()));
+        let last = SegmentId {
+            generation: 5,
+            txid: 9,
+        };
+        let moment = Some(Moment { ms: -7, last });
+        for hold in [None, held.hold.clone()] {
+            let at = Request {
+                hold,
+                moment,
+                ..held.clone()
+            };
+            let body = String::from_utf8(at.encode()).unwrap();
+            assert!(body.ends_with("\nat -7 5:9\n"), "{body}");
+            assert_eq!(Request::decode(body.as_bytes()), Some(at));
+            for (was, is) in [("at -7 5:9", "at -7 5"), ("5:9\n", "5:9\nhold 7\n")] {
+                let other = body.replace(was, is);
+                assert!(Request::decode(other.as_bytes()).is_none(), "{other}");
+            }
+        }
         let unread = Request {
             hold: Some(Hold { seq: 7, part: None }),
             ..held

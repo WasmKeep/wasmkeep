@@ -291,6 +291,7 @@ async fn actor_restore_replaces_at_a_new_head_and_survives_a_second_node() {
         checksum: all.post_apply.value(),
         if_head: None,
         hold: None,
+        moment: None,
     };
     store
         .put(&Key::from(format!("{key}.ltx")), bytes.into())
@@ -449,6 +450,7 @@ async fn actor_restore_refuses_absent_conflicting_corrupt_and_other_page_size() 
             checksum: 1,
             if_head,
             hold: None,
+            moment: None,
         };
         store
             .put(&Key::from(format!("{key}.ltx")), vec![0].into())
@@ -558,6 +560,7 @@ pub(super) async fn actor_restore_stage_at(
         checksum: all.post_apply.value(),
         if_head: None,
         hold: None,
+        moment: None,
     };
     (export.position.txid, bytes, request, db)
 }
@@ -1560,6 +1563,39 @@ async fn actor_restore_if_head_holds_on_a_node_that_takes_the_actor_over() {
     .await;
     assert!(ended("done").await, "a conflict, and nobody wrote");
     assert_eq!(read(b.addr, "cold").await, "1");
+}
+
+/// A write from before the moment asked for came to the bucket after the command had
+/// looked, as one does that a witness had acknowledged: what was staged lacks it, so
+/// nothing is replaced. One from after that moment is what the restore undoes.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_to_a_moment_misses_no_write_from_before_it() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "late", 1).await;
+    let mut stage = actor_restore_stage(&store, "late").await;
+    let last = head_of(&store, "late").await;
+    let before = now_ms();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for n in ["2", "3"] {
+        let r = send(a.addr, "POST", "/actor/t/late/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, n));
+    }
+    let mut at = |ms: u64| {
+        let ms = i64::try_from(ms).unwrap();
+        stage.1.moment = Some(wasmkeep_cluster::actor_restore::Moment { ms, last });
+        stage.clone()
+    };
+    let (missed, whole) = (at(now_ms()), at(before));
+    let key = actor_restore_submit(&store, "late", "00000000000000a1", &missed).await;
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert!(why.contains("ask for the restore again"), "{why}");
+    assert_eq!(read(a.addr, "late").await, "3");
+    let key = actor_restore_submit(&store, "late", "00000000000000a2", &whole).await;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "late").await, "1");
 }
 
 /// A request is carried out, and nobody can say so; the client that filed it had no

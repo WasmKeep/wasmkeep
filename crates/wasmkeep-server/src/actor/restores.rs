@@ -224,6 +224,11 @@ const BROKEN_CURRENT: &str = "the app's `current` cannot be read: it is not one 
      writes, so nothing says whether the map is still held. Deploy the app, hold the map, wait, \
      and ask for the restore again";
 
+/// Why one to a moment is not carried out.
+const MISSED: &str = "the actor has a write from before that moment which was not in the bucket \
+     when the restore was asked for: a witness had it. It is there now: ask for the restore \
+     again";
+
 /// Why a restore is not carried out after a change of its map.
 const MAP_CHANGED: &str = "this part of the map was in a change since the restore was asked for: \
      most often a repair moved rows to it or from it, or this or another part was put back. \
@@ -434,6 +439,16 @@ impl ActorState {
         }
         if request.if_head.is_some() {
             *admission.kept() = Some(head);
+        }
+        // After the flush above, and in the queue of the actor: what it writes from
+        // here on is of after that moment.
+        if let Some(moment) = request.moment {
+            match slot.lock().await.missed(moment.last, moment.ms).await {
+                Ok(false) => {}
+                Ok(true) => return Restored::End("refused", MISSED.into()),
+                Err(ReplicaError::Bucket(_)) => return Restored::Retry,
+                Err(e) => return Restored::End("refused", e.to_string()),
+            }
         }
         let cap = self.storage.config().max_db_bytes;
         if request.size > cap.saturating_mul(2) {
