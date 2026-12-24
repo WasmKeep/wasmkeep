@@ -1000,10 +1000,13 @@ exact `--if-head` comparison through socket draining and retries.
    closed. Without `--if-head`, replace whatever is there; history retains
    the intervening writes for its normal retention window.
    *(Since 0.19)* The fence that a node writes when it has just taken the actor
-   over is no movement: the node writes it right after the comparison of step 3,
-   and keeps the head that it leaves. Before, a conditional restore of an actor
-   whose node was gone always ended as a conflict. If the node is lost after that
-   fence, the next one still answers a conflict, and replaces nothing.
+   is no movement: the node compares the head, writes the fence once the staged
+   object is validated, and keeps the head that it leaves, in each pass that finds
+   the actor under a new hold. Before, a conditional restore of an actor whose node
+   was gone always ended as a conflict. Two ends still give one though nobody else
+   wrote: a fence that landed while its answer was lost, and a node lost after its
+   fence. Nothing is replaced then. The cure is to ask again with the head that the
+   conflict names, once you have seen that the actor has not changed.
 6. **Build the replacement**, in scratch space beside the database (as
    `delete-self-durable` builds its empty database). The staged database, with its host meta
    set for this actor now, not then:

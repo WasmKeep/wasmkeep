@@ -85,20 +85,26 @@ enum Restored {
 // Retain the validated image and exact precondition across socket draining.
 // Close callbacks may write, which must conflict with a conditional restore.
 struct Prepared {
-    checked_head: Option<SegmentId>,
     hold: Option<u64>,
     // Closed before its directory goes. Together: whoever has the one has the
     // other, also a thread that outlives the job.
     built: Option<(ActorDb, Scratch)>,
 }
 
+/// The head that a conditional restore was compared with, kept across its passes on
+/// this node; `None` for any other restore, and before the comparison.
+type Kept = Arc<std::sync::Mutex<Option<SegmentId>>>;
+
 struct Admission {
-    checked_head: Arc<std::sync::OnceLock<SegmentId>>,
+    checked_head: Kept,
     inner: Arc<ServiceInner>,
     address: ActorAddress,
     closed: std::sync::atomic::AtomicBool,
 }
 impl Admission {
+    fn kept(&self) -> std::sync::MutexGuard<'_, Option<SegmentId>> {
+        self.checked_head.lock().unwrap_or_else(|p| p.into_inner())
+    }
     fn close(&self) {
         if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
             *self
@@ -218,10 +224,7 @@ impl ActorState {
         // restore that would ordinarily supersede this request.
         let head = slot.lock().await.head();
         if replay(marker.as_deref(), None, intent.written_at_ms, &intent.id) != Some("done")
-            && admission
-                .checked_head
-                .get()
-                .is_some_and(|expected| *expected != head)
+            && admission.kept().is_some_and(|expected| expected != head)
         {
             return Restored::End("conflict", format!("{}:{}", head.generation, head.txid));
         }
@@ -316,23 +319,13 @@ impl ActorState {
             Err(()) => return Restored::Retry,
         }
         // An earlier pass here compared it, and has kept the head it left.
-        let compared = admission.checked_head.get().is_some();
+        let compared = admission.kept().is_some();
         if !compared && request.if_head.is_some_and(|expected| expected != head) {
             return Restored::End("conflict", format!("{}:{}", head.generation, head.txid));
         }
-        let head = if request.if_head.is_some() {
-            // A node that has just taken the actor over writes its fence. That is
-            // its own write, and the only one since the comparison: from here on
-            // any other is a conflict.
-            if self.delete_marks().await.is_err() || !self.fence().await {
-                return Restored::Retry;
-            }
-            let fenced = slot.lock().await.head();
-            let _ = admission.checked_head.set(fenced);
-            fenced
-        } else {
-            head
-        };
+        if request.if_head.is_some() {
+            *admission.kept() = Some(head);
+        }
         let cap = self.storage.config().max_db_bytes;
         if request.size > cap.saturating_mul(2) {
             return Restored::End("refused", "staged object exceeds limit".into());
@@ -425,7 +418,6 @@ impl ActorState {
         self.finish_restore(
             intent,
             Box::new(Prepared {
-                checked_head: admission.checked_head.get().copied(),
                 hold: request.hold,
                 built: Some(built),
             }),
@@ -499,26 +491,31 @@ impl ActorState {
             }
         };
         let generation = slot.lock().await.generation();
+        // No movement of the head, host writes included, may silently weaken the
+        // exact precondition.
+        let head = slot.lock().await.head();
+        if admission.kept().is_some_and(|expected| expected != head) {
+            return Restored::End("conflict", format!("{}:{}", head.generation, head.txid));
+        }
         // Validate both fences before any externally visible disruption. They
         // are checked again on retries and immediately before the reset.
-        if !cluster.actor_restore_allowed().await
-            || !self.fence().await
-            || !slot.lock().await.collector().lease_valid()
+        if !cluster.actor_restore_allowed().await || !self.fence().await {
+            return Restored::Retry;
+        }
+        // Under a hold that has written nothing yet, the fence is a write. It is this
+        // node's own, and the only one since the comparison above, in the same job of
+        // the actor's queue: the head that it leaves is the one to keep.
+        let head = slot.lock().await.head();
+        if let Some(kept) = admission.kept().as_mut() {
+            *kept = head;
+        }
+        if !slot.lock().await.collector().lease_valid()
             || self
                 .retire_restore_alarms(&cluster, generation)
                 .await
                 .is_err()
         {
             return Restored::Retry;
-        }
-        // Fencing can itself advance a newly acquired head. No advancement,
-        // including host writes, may silently weaken the exact precondition.
-        let head = slot.lock().await.head();
-        if prepared
-            .checked_head
-            .is_some_and(|expected| expected != head)
-        {
-            return Restored::End("conflict", format!("{}:{}", head.generation, head.txid));
         }
         let Some(txid) = head.txid.checked_add(1) else {
             return Restored::End("refused", "transaction id exhausted".into());
@@ -733,7 +730,7 @@ impl ActorState {
 #[derive(Default)]
 struct RetryState {
     failures: u32,
-    checked_head: Arc<std::sync::OnceLock<SegmentId>>,
+    checked_head: Kept,
 }
 
 #[derive(Default)]
@@ -799,7 +796,7 @@ async fn restore_one(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     intent: RestoreIntent,
-    checked_head: Arc<std::sync::OnceLock<SegmentId>>,
+    checked_head: Kept,
 ) -> bool {
     let Ok(address) = ActorAddress::new(&intent.tenant, &intent.class, &intent.name) else {
         return false;

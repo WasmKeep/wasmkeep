@@ -1183,6 +1183,79 @@ async fn actor_restore_if_head_holds_on_a_node_that_takes_the_actor_over() {
     assert_eq!(read(b.addr, "cold").await, "1");
 }
 
+/// The head of an actor of `t`, by its history.
+async fn head_of(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+) -> wasmkeep_cluster::replication::SegmentId {
+    let folder = format!("state/default/default/actors/t/{name}/");
+    let objects = wasmkeep_server::history::list_objects(store, &folder)
+        .await
+        .unwrap();
+    let listing =
+        wasmkeep_cluster::replication::Listing::from_keys(objects.keys().map(String::as_str));
+    wasmkeep_cluster::replication::plan_restore(&listing)
+        .unwrap()
+        .head()
+}
+
+/// A pass writes its fence, cannot build the replacement, and the actor falls asleep
+/// before the next one: the same node takes it again, under another hold with another
+/// fence. Nobody has written.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_if_head_holds_when_the_node_takes_the_actor_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(200);
+    let a = node_with("a", dir.path(), &store, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "again", 1).await;
+    let mut stage = actor_restore_stage(&store, "again").await;
+    let write = send(a.addr, "POST", "/actor/t/again/durable", "").await;
+    assert_eq!(write.body.trim(), "2");
+    let head = head_of(&store, "again").await;
+    stage.1.if_head = Some(head);
+    tokio::time::sleep(idle * 5).await;
+    wasmkeep_storage::faults::fail_next("set_meta:operator_restore");
+    let key = actor_restore_submit(&store, "again", "8888888888888888", &stage).await;
+    let ended = async |how: &str| {
+        let outcome = Key::from(format!("{key}.{how}"));
+        store.head(&outcome).await.is_ok()
+    };
+    eventually("restore ended", async || {
+        ended("done").await || ended("conflict").await
+    })
+    .await;
+    assert!(ended("done").await, "a conflict, and nobody wrote");
+    // One hold for each pass.
+    let now = head_of(&store, "again").await;
+    assert!(now.generation >= head.generation + 2, "{now:?}");
+    assert_eq!(read(a.addr, "again").await, "1");
+}
+
+/// A conditional request that is refused for what it stages has moved nothing: the
+/// next one with the same head is carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_that_is_refused_leaves_the_head() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dirs[0].path(), &store, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "left", 1).await;
+    drop(a);
+    let mut stage = actor_restore_stage(&store, "left").await;
+    let head = head_of(&store, "left").await;
+    stage.1.if_head = Some(head);
+    let mut bad = stage.clone();
+    bad.1.checksum ^= 1;
+    let key = actor_restore_submit(&store, "left", "9999999999999999", &bad).await;
+    let b = node_with("b", dirs[1].path(), &store, lease, "t", test_actor_wasm()).await;
+    actor_restore_outcome(&store, &key, "refused").await;
+    assert_eq!(head_of(&store, "left").await, head);
+    let key = actor_restore_submit(&store, "left", "aaaaaaaaaaaaaaaa", &stage).await;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(b.addr, "left").await, "1");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn actor_restore_retries_on_a_new_owner_after_upload_failure_and_moves() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
