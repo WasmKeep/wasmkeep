@@ -740,8 +740,8 @@ const DEPLOY_SEQ_KEY: &str = "deploy_seq";
 /// 0028). Written into the empty database a delete leaves, and carried
 /// over by later deletes, so a request listed again is never carried out
 /// twice.
-const OPERATOR_DELETE_KEY: &str = "operator_delete";
-const OPERATOR_RESTORE_KEY: &str = "operator_restore";
+const OPERATOR_DELETE_KEY: &str = wasmkeep_cluster::incarnation::DELETE_MARK;
+const OPERATOR_RESTORE_KEY: &str = wasmkeep_cluster::incarnation::RESTORE_MARK;
 /// The actor's blob incarnation (ADR 0030, section 2): drawn by each
 /// delete and written in the empty database its reset carries.
 const BLOB_INCARNATION_KEY: &str = "blob_incarnation";

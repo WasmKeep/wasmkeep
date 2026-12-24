@@ -923,7 +923,8 @@ fix them):
   step to do. Once it has ended, nothing in the map tells old rows from new ones:
   `check` is clean, and serves them. `Admin::status` lists the begin and the end of the
   last 64 changes: choose a moment after the last one that this shard was in. To go
-  back further, restore the whole map, or the app, to one moment.
+  back further, restore the whole map, or the app, to one moment. `actor restore`
+  refuses such a moment from 0.19; an earlier one does not.
 - **From 0.19, wait until the restored actor answers again,** about 31 s; the command
   says so ([why](../actor-data-access.md#while-a-restored-actor-waits)). Until then
   `check` reports it as `silent N`, `no-keeper` or `no-map`, and `repair` refuses and
@@ -979,20 +980,34 @@ Do not put the shard back to before the `repair` instead: the next `repair`
 deletes the same rows again.
 
 From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
-of a map in three cases, says why, and writes nothing:
+of a map in these cases, says why, and writes nothing:
 
 - the deployed configuration of the shards' class does not hold the map;
 - it does, but was deployed less than 30 s ago;
 - a split or a merge ran less than 30 s from the moment you chose, held or not. It
-  then offers a moment before and one after, if this actor's history has them.
+  then offers a moment before and one after, if this actor's history has them;
+- from 0.19: it is a shard, and a split, a merge or a move of `repair` has moved
+  rows to or from it since the moment you chose, held or not. It then offers the
+  first good moment after the last of them, and never one before;
+- from 0.19: it is a shard, and nobody can say whether its rows have moved since.
+  The keeper's list no longer reaches back that far, cannot be read, or the keeper
+  was itself put back or deleted: its list is then whole only from 80 minutes after
+  that was asked for. What goes wrong here shows nowhere afterwards. **With automatic
+  splits, expect this often:** the list keeps the last 256 requests, and the refused
+  ones take places too, so a restore to an older moment will often need
+  `--accept-old-rows`.
 
 It knows such an actor by the tables in its database, and the changes by the
-actor's own state and the keeper's list. It says so when it cannot tell: a moment
-older than that list, a keeper that was itself put back (known since 0.18 only), a
-state that cannot be read. **It does not see a node's own `--env`, nor a secret:** a
+actor's own state and the keeper's list. For the keeper and the directory, it says so
+when it cannot tell whether a change ran at the moment, and goes on. **It does not see a node's own `--env`, nor a secret:** a
 `WASMKEEP_SHARD_HOLD` there wins over the deployed one, and can lift the hold.
 
-`--accept-lost-writes` restores all the same. The only restores that need it with
+`--accept-old-rows` lets a shard go back to before its rows moved. It then serves
+the rows of that moment, or gives them away, and `check` cannot tell: only if what
+was written to them since is of no value, or if you know that no change has moved
+them. A moment within the 30 s before such a change needs `--accept-lost-writes` too.
+
+`--accept-lost-writes` restores in the other cases. The only restores that need it with
 the map held are those of [what is left to you](#what-is-left-to-you).
 
 Rows lost this way stay in the history of the shard that had them, as long as it
@@ -1106,7 +1121,10 @@ What `repair` leaves in the report is yours. Do this by hand, then run
 
 (Some of these put a shard back into a change, or beside one. `wasmkeep actor
 restore` refuses such a moment, since it is a mistake anywhere else. Here it is the
-way: keep the map held, and give `--accept-lost-writes`.)
+way: keep the map held, and give `--accept-lost-writes`. If it was in another change
+since then, or in one that began just after the moment, the command asks for
+`--accept-old-rows` too, and says which change: export first what the shard holds
+now.)
 
 | Line | What to do |
 | --- | --- |

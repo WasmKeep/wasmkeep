@@ -44,6 +44,9 @@ pub(crate) struct RestoreArgs {
     /// Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range.
     #[arg(long)]
     accept_lost_writes: bool,
+    /// Restore a shard of a sharded map to a moment before a split or a merge that moved its rows: it then serves the rows of that moment instead of the newer ones, and nothing in the map can tell.
+    #[arg(long)]
+    accept_old_rows: bool,
     #[command(flatten)]
     secrets: wasmkeep_cli::SecretsKeyArgs,
     /// With --from: the secrets key file that the backup's app had, when it is
@@ -261,12 +264,15 @@ async fn execute(
                 _ => export.timestamp_ms,
             },
             changes: changes.map_err(|e| e.to_string()),
+            actor: format!("{}/{}", address.class(), address.name()),
         };
         // Offered only if this actor's history has it, and by its database
         // too no change ran then. An archive's history is another.
         let mut others = moment.others(&member, restore_guard::now_ms());
+        let accepted =
+            args.accept_lost_writes && (args.accept_old_rows || !moment.needs_old_rows(&member));
         for other in &mut others {
-            let Some(ms) = other.filter(|_| archive.is_none() && !args.accept_lost_writes) else {
+            let Some(ms) = other.filter(|_| archive.is_none() && !accepted) else {
                 *other = None;
                 continue;
             };
@@ -283,6 +289,7 @@ async fn execute(
             moment,
             others,
             accepted: args.accept_lost_writes,
+            accepts_old: args.accept_old_rows,
         };
         restore_guard::check(&asked, &member).await?;
     }
@@ -825,6 +832,7 @@ mod tests {
             wait: 0,
             no_wait: true,
             accept_lost_writes: false,
+            accept_old_rows: false,
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
@@ -939,6 +947,7 @@ mod tests {
             wait: 0,
             no_wait: true,
             accept_lost_writes: false,
+            accept_old_rows: false,
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
@@ -1013,6 +1022,7 @@ mod tests {
                 wait: 0,
                 no_wait: true,
                 accept_lost_writes: false,
+                accept_old_rows: false,
                 secrets: Default::default(),
                 from_secrets: Vec::new(),
             };
@@ -1064,6 +1074,7 @@ mod tests {
             wait: 0,
             no_wait: false,
             accept_lost_writes: false,
+            accept_old_rows: false,
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
@@ -1168,6 +1179,7 @@ mod tests {
             wait: 5,
             no_wait: false,
             accept_lost_writes: false,
+            accept_old_rows: false,
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
@@ -1196,6 +1208,7 @@ mod tests {
             wait: 5,
             no_wait: false,
             accept_lost_writes: false,
+            accept_old_rows: false,
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
@@ -1233,6 +1246,7 @@ mod tests {
             wait: 0,
             no_wait: true,
             accept_lost_writes: false,
+            accept_old_rows: false,
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };

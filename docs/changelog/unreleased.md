@@ -60,6 +60,17 @@
   Where that is denied they are refused, since they could write in the clear into
   an encrypted app
   ([#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
+- **`wasmkeep actor restore` refuses to put one shard of a sharded map back to
+  before a split or a merge that moved its rows.** It would serve the rows of that
+  moment instead of the newer ones, and `check` is clean over them. The command
+  offers the first good moment after the last such change. It refuses too where it
+  cannot tell whether such a change ran: before, it only warned. To go back further,
+  restore the whole map or the app. `--accept-old-rows` restores all the same;
+  `--accept-lost-writes` does not cover it: change a script that relies on that. On a
+  map with automatic splits, the refused requests fill the keeper's list, which has
+  256 places: a restore to an older moment will often need `--accept-old-rows`
+  ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [#1008](https://github.com/WasmKeep/wasmkeep/pull/1008)).
 
 ### Fixed
 
