@@ -214,7 +214,7 @@ async fn socket_registration_restore_gate_is_not_capacity() {
         Ok(_) => panic!("restore gate admitted a socket"),
     };
     assert!(matches!(error, crate::websocket::OpenError::RestorePending));
-    let response = super::upgrade::open_error_response(error);
+    let response = super::upgrade::open_error_response(error, false);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[hyper::header::RETRY_AFTER], "1");
     use http_body_util::BodyExt as _;

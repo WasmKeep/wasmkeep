@@ -4,16 +4,41 @@
 use super::*;
 use wasmkeep_runtime::WaitClass;
 
+/// Why the host did not run `on-websocket-open` (logged, not shown to the
+/// client).
+pub(super) enum OpenFailure {
+    /// The actor left this node after the upgrade found it here.
+    Moved(String),
+    /// This node could not run the event now: the bucket or the lease, a
+    /// restore, an activation cut short, a value not set yet. A retry may
+    /// pass, here or on another node.
+    NotNow(String),
+    /// The guest trapped or ran past its wall clock, or the actor may not be
+    /// opened (deleted, internal, its class gone) since the upgrade's check.
+    Failed(String),
+}
+
+impl From<String> for OpenFailure {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<&str> for OpenFailure {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.to_owned())
+    }
+}
+
 impl ActorState {
     /// `on-websocket-open`: whether to keep connection `conn`.
-    /// `Err` is a host failure (logged, not shown to the client); `Ok`
-    /// carries the guest's own decision.
+    /// `Err` is a host failure; `Ok` carries the guest's own decision.
     pub(super) async fn ws_open(
         &mut self,
         conn: u64,
         path: String,
         opener: Opener,
-    ) -> Result<Result<(), String>, String> {
+    ) -> Result<Result<(), String>, OpenFailure> {
         let mut trace = crate::traces::Span::child("event");
         if trace.recording() {
             trace.attribute("tenant", self.address.tenant().to_owned());
@@ -44,30 +69,32 @@ impl ActorState {
                 match self.admit(opener == Opener::Outside).await? {
                     Admitted::Yes => {}
                     Admitted::Missing => return Err("no such actor".into()),
-                    Admitted::Unavailable(why) => return Err(why),
+                    Admitted::Unavailable(why) => return Err(OpenFailure::NotNow(why)),
                     Admitted::Forbidden => return Err("not reachable from outside".into()),
-                    Admitted::Unconfigured(name) => return Err(format!("{name} is not set")),
+                    Admitted::Unconfigured(name) => {
+                        return Err(OpenFailure::NotNow(format!("{name} is not set")));
+                    }
                 }
                 match self.ensure_owner().await {
                     Ok(()) => {}
-                    // Rare: ownership changed between the upgrade's check and now.
+                    // Rare: a move, or a drain's hand-over, took the actor
+                    // away between the upgrade's check and now. The client
+                    // reconnects, and its upgrade goes to the new owner.
                     Err(OwnershipError::NotOwner { owner, .. }) => {
-                        return Err(format!("actor runs on node {owner}"));
+                        return Err(OpenFailure::Moved(format!("actor runs on node {owner}")));
                     }
-                    // This node started draining since: the client reconnects and
-                    // its upgrade goes to the peer.
                     Err(OwnershipError::Elsewhere { peer }) => {
-                        return Err(format!("node draining; actor moves to node {peer}"));
+                        return Err(OpenFailure::Moved(format!("actor moves to node {peer}")));
                     }
                     Err(
                         OwnershipError::Unavailable(e)
                         | OwnershipError::Refused(e)
                         | OwnershipError::Broken(e),
                     ) => {
-                        return Err(format!("lease: {e}"));
+                        return Err(OpenFailure::NotNow(format!("lease: {e}")));
                     }
                 }
-                self.ensure_ready().await?;
+                self.ensure_ready().await.map_err(OpenFailure::NotNow)?;
                 self.install_call_context().await;
                 let live = self.live.as_mut().ok_or("actor not ready")?;
                 live.start_event("websocket");
@@ -100,9 +127,19 @@ impl ActorState {
                             "websocket",
                             &trap,
                         );
-                        Err(format!("on-websocket-open trapped: {trap:#}"))
+                        Err(format!("on-websocket-open trapped: {trap:#}").into())
                     }
-                    Err(cut) => Err(format!("on-websocket-open {cut}")),
+                    Err(cut) => {
+                        let why = format!("on-websocket-open {cut}");
+                        Err(match cut {
+                            super::host::Cut::Wall(_) => OpenFailure::Failed(why),
+                            // Its lease, its uploads or the node ended, not
+                            // the guest's doing.
+                            super::host::Cut::Lease
+                            | super::host::Cut::Replica
+                            | super::host::Cut::Stop => OpenFailure::NotNow(why),
+                        })
+                    }
                 }
             })
             .await
@@ -401,7 +438,10 @@ impl ServiceInner {
     /// answers 101, as a Durable Object accepts a socket before answering:
     /// an event the actor runs after the client sees 101 (a broadcast, say)
     /// sees the socket, and what it sends waits in the socket's queue for
-    /// the stream. `Err` when the actor or the node has too many sockets.
+    /// the stream. `Err`, the slot freed, when the client may try again: the
+    /// actor or the node has too many sockets, the actor is leaving this node
+    /// or left it since the upgrade found it here (ADR 0040, section 14,
+    /// amendment of 2026-12-23), or the node cannot run the event now.
     pub(super) async fn accept_socket(
         &self,
         address: ActorAddress,
@@ -410,6 +450,8 @@ impl ServiceInner {
         share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
         client: Option<std::net::IpAddr>,
     ) -> Result<Accepted, crate::websocket::OpenError> {
+        #[cfg(feature = "test-hooks")]
+        self.rebalance.open_gate().await;
         let opened = {
             // Serialize registration with the validated restore gate. An
             // upgrade may have passed its early check before preflight ended.
@@ -453,13 +495,25 @@ impl ServiceInner {
             Ok(Ok(Ok(()))) => None,
             Ok(Ok(Err(reason))) => Some((1008, reason)),
             Err(MailboxError::Capacity(_)) => Some((1013, "try again later".to_owned())),
-            Ok(Err(e)) => {
+            Ok(Err(OpenFailure::Moved(why))) => {
+                tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&address), %why, "websocket open: the actor left this node");
+                return Err(crate::websocket::OpenError::Moving);
+            }
+            Ok(Err(OpenFailure::NotNow(e))) => {
+                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&address), error = %e, "websocket open: not now");
+                return Err(crate::websocket::OpenError::Unavailable);
+            }
+            Ok(Err(OpenFailure::Failed(e))) => {
                 crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&address), error = %e, "websocket open failed");
                 Some((1008, "unavailable".to_owned()))
             }
+            // As the upgrade's own check answers them.
+            Err(MailboxError::Full(_)) => return Err(crate::websocket::OpenError::Busy),
+            // The actor's state could not be created, its event panicked, or
+            // the node stops: the next try starts anew.
             Err(e) => {
                 crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&address), error = %e, "websocket open failed");
-                Some((1008, "unavailable".to_owned()))
+                return Err(crate::websocket::OpenError::Unavailable);
             }
         };
         Ok(Accepted {
