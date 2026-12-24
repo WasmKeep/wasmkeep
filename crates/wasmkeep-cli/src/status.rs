@@ -830,11 +830,61 @@ impl Report {
                 stuck.join(", ")
             ));
         }
+        // ADR 0051: a node that serves nothing of an encrypted app.
+        for n in self.live() {
+            let Some(sealed) = &n.info.sealed_state else {
+                continue;
+            };
+            let folder = format!("formats/{}/state-keys/", n.info.app);
+            let Some(why) = &sealed.refused else {
+                if sealed.unread.is_some() {
+                    out.push(format!(
+                        "{} may not read whether {} is encrypted in the bucket: give its \
+                         credentials GET and LIST on {folder}. It serves the app, which was never \
+                         encrypted, and `wasmkeep state seal` refuses while it runs",
+                        n.info.id, n.info.app
+                    ));
+                }
+                continue;
+            };
+            let what = if sealed.unread.is_some() {
+                format!("its credentials need GET and LIST on {folder}")
+            } else if sealed.lacks.is_empty() {
+                format!("its log says what is wrong ({why})")
+            } else {
+                format!("it lacks secrets key {}", sealed.lacks.join(" or "))
+            };
+            out.push(format!(
+                "{} refuses {}, whose state is encrypted in the bucket: {what}",
+                n.info.id, n.info.app
+            ));
+        }
         for id in &self.unfinished_forgets {
             out.push(format!(
                 "{id}: forget did not finish; run `wasmkeep cluster forget {id}` (no node \
                  starts under that id until then)"
             ));
+        }
+        // ADR 0016, ADR 0051: a node run with --no-secrets beside others that
+        // read the app's secrets. It runs its actors without them now, and
+        // could not serve an encrypted app.
+        let mut readers: std::collections::BTreeMap<&str, [Vec<&str>; 2]> =
+            std::collections::BTreeMap::new();
+        for n in self.live() {
+            let sides = readers.entry(n.info.app.as_str()).or_default();
+            sides[usize::from(n.info.reads_secrets)].push(n.info.id.as_str());
+        }
+        for (app, [without, with]) in readers {
+            if !with.is_empty() && !without.is_empty() {
+                out.push(format!(
+                    "{app}: {} run with --no-secrets beside {}, which read the app's secrets: an \
+                     actor finds them or not by the node it runs on. Give every node of the app \
+                     the same --secrets-key. A node without one cannot serve the app once its \
+                     state is encrypted (ADR 0051)",
+                    without.join(", "),
+                    with.join(", ")
+                ));
+            }
         }
         // ADR 0035: an app whose live nodes differ on `recorded-head`
         // cannot enable the format, and if it did, refuses service.
@@ -1011,6 +1061,21 @@ impl Report {
                     "misplaced": n.load().and_then(|l| l.misplaced),
                     // ADR 0038: the process the node id runs in.
                     "process": n.info.process,
+                    // ADR 0051: what it says of an app whose state is
+                    // encrypted, ids and numbers; null from a node that says
+                    // nothing of it.
+                    "sealed_state": n.info.sealed_state.as_ref().map(|s| json!({
+                        "secrets_keys": s.secrets,
+                        "data_keys": s.keys,
+                        "seen": s.seen.as_ref().map(|seen| json!({
+                            "data_key": seen.number,
+                            "oldest_accepted": seen.oldest,
+                            "use": seen.used,
+                        })),
+                        "refused": s.refused,
+                        "unread": s.unread,
+                        "lacks_secrets_key": s.lacks,
+                    })),
                 })
             })
             .collect();
@@ -1175,6 +1240,57 @@ impl Report {
                 .map(|(p, nodes)| [p, nodes.join(", ")])
                 .collect();
             table(&mut out, ["PROCESS", "LIVE NODE IDS"], &rows);
+        }
+        // What the nodes of encrypted apps hold (ADR 0051).
+        let rows: Vec<[String; 6]> = self
+            .nodes
+            .iter()
+            .filter(|n| n.live)
+            .filter_map(|n| Some((n, n.info.sealed_state.as_ref()?)))
+            .map(|(n, s)| {
+                let numbers: Vec<String> = s.keys.iter().map(u64::to_string).collect();
+                [
+                    n.info.id.clone(),
+                    or_dash(&n.info.app),
+                    or_dash(&s.secrets.join(" ")),
+                    or_dash(&numbers.join(" ")),
+                    s.seen.as_ref().map_or_else(
+                        || "-".to_owned(),
+                        |seen| {
+                            format!("{}, key {}, oldest {}", seen.used, seen.number, seen.oldest)
+                        },
+                    ),
+                    s.refused.as_deref().map_or_else(
+                        || {
+                            let unread = s.unread.as_ref();
+                            unread.map_or_else(
+                                || "yes".to_owned(),
+                                |why| format!("yes, but may not read its keys ({why})"),
+                            )
+                        },
+                        |why| {
+                            let lacks = if s.lacks.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", lacks secrets key {}", s.lacks.join(" or "))
+                            };
+                            format!("no ({why}{lacks})")
+                        },
+                    ),
+                ]
+            })
+            .collect();
+        if !rows.is_empty() {
+            out.push('\n');
+            let head = [
+                "NODE",
+                "ENCRYPTED STATE OF",
+                "SECRETS KEYS",
+                "DATA KEYS",
+                "SEEN",
+                "SERVED",
+            ];
+            table(&mut out, head, &rows);
         }
         out.push('\n');
         if self.apps.is_empty() {
@@ -2055,6 +2171,35 @@ mod tests {
         assert_eq!(j["nodes"][2]["age_ms"], HORIZON + 1);
     }
 
+    /// A node with --no-secrets beside others of its app is named; one alone, or
+    /// beside another app's, is somebody's choice.
+    #[test]
+    fn a_node_without_secrets_beside_others_is_flagged() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        block_on(async {
+            beat(&store, "a", NOW, true, "acme/shop").await;
+            beat(&store, "b", NOW, true, "acme/shop").await;
+            beat(&store, "c", NOW, true, "acme/blog").await;
+            // A heartbeat's line 10, as --no-secrets leaves it.
+            for id in ["b", "c"] {
+                let at = StorePath::from(format!("demo/nodes/{id}"));
+                let body = store.get(&at).await.unwrap().bytes().await.unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                assert_eq!(body.matches("\nsecrets\n").count(), 1, "{body}");
+                let body = body.replace("\nsecrets\n", "\n\n");
+                store.put(&at, PutPayload::from(body)).await.unwrap();
+            }
+        });
+        let warned = report(store).warnings();
+        let warned: Vec<_> = warned
+            .iter()
+            .filter(|w| w.contains("--no-secrets"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let says = "acme/shop: b run with --no-secrets beside a, which read";
+        assert!(warned[0].starts_with(says), "{}", warned[0]);
+    }
+
     #[test]
     fn a_mixed_plain_and_tls_cluster_is_flagged() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2126,19 +2271,69 @@ mod tests {
                 &Value::Null
             ]
         );
-        // These hand-written heartbeats announce no capability words, so
-        // the recorded-head warning comes first (ADR 0035); the drain one
-        // is what this test checks.
+        // These hand-written heartbeats announce no capability words and no
+        // secrets, so two other warnings come first (ADR 0035, 0016); the
+        // drain one is what this test checks.
         let w: Vec<String> = r
             .warnings()
             .into_iter()
-            .filter(|w| !w.contains("recorded-head"))
+            .filter(|w| !w.contains("recorded-head") && !w.contains("--no-secrets"))
             .collect();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].starts_with("draining but stuck: b "), "{}", w[0]);
         let text = r.to_text();
         assert!(text.contains("STATE"), "{text}");
         assert!(text.contains("stuck"), "{text}");
+    }
+
+    /// ADR 0051: what the nodes of an encrypted app hold, and which of them
+    /// refuse it for want of which key. Without one, the text is as it was.
+    #[test]
+    fn the_nodes_of_an_encrypted_app_are_shown_with_the_key_they_lack() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        block_on(beat(&store, "a", NOW, false, "acme/shop"));
+        let before = report(Arc::clone(&store));
+        assert!(!before.to_text().contains("ENCRYPTED STATE OF"));
+        assert!(before.to_json()["nodes"][0]["sealed_state"].is_null());
+        let line = |id: &str, line: &str| {
+            format!(
+                "wasmkeep-node 3\nlive i-{id}\n{NOW}\n{id}\nhttp://{id}:8080\n{}\nacme/shop\n\n\n\
+                 draining\nsecrets\ntake\nload actors=0 sockets=0\nsealed-state {line}\n",
+                wasmkeep_cluster::VERSION
+            )
+        };
+        block_on(async {
+            let good = line("b", "secrets=00112233445566aa keys=0,1 seen=1:0:sealed");
+            put(&store, "demo/nodes/b", &good).await;
+            let bad = line("c", "lacks=00112233445566aa refused=no-key");
+            put(&store, "demo/nodes/c", &bad).await;
+            put(&store, "demo/nodes/d", &line("d", "unread=denied")).await;
+        });
+        let r = report(store);
+        let nodes = &r.to_json()["nodes"];
+        assert_eq!(nodes[1]["sealed_state"]["data_keys"], json!([0, 1]));
+        assert_eq!(nodes[1]["sealed_state"]["seen"]["use"], "sealed");
+        let lacks = &nodes[2]["sealed_state"]["lacks_secrets_key"];
+        assert_eq!(lacks, &json!(["00112233445566aa"]));
+        let text = r.to_text();
+        assert!(text.contains("sealed, key 1, oldest 0"), "{text}");
+        assert!(
+            text.contains("no (no-key, lacks secrets key 00112233445566aa)"),
+            "{text}"
+        );
+        assert!(text.contains("yes, but may not read its keys"), "{text}");
+        assert_eq!(nodes[3]["sealed_state"]["unread"], "denied");
+        let denied = r.warnings().into_iter().find(|w| w.starts_with("d may"));
+        assert!(denied.unwrap().contains("formats/acme/shop/state-keys/"));
+        let warned = r
+            .warnings()
+            .into_iter()
+            .find(|w| w.starts_with("c refuses"));
+        assert!(
+            warned
+                .unwrap()
+                .contains("lacks secrets key 00112233445566aa")
+        );
     }
 
     /// Payload line 10: a live node's load per node, summed per app. A node

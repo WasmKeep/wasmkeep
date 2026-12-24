@@ -115,7 +115,8 @@ pub(crate) struct Pending {
     /// Releases sent and not answered yet.
     in_flight: Arc<AtomicUsize>,
     /// Holds parked by hibernations with sockets open (ADR 0024), each
-    /// with its actor's address. Locked after `holds`, never before.
+    /// with its actor's address. Locked after `holds` and `entries`, never
+    /// before.
     parked: Mutex<Parked<ActorAddress>>,
     /// The heads ended holds froze, by key (ADR 0035, section 2).
     /// Locked after `holds`, never before, and never with `entries` or
@@ -211,13 +212,29 @@ impl Pending {
     /// flight, and no record is parked (ADR 0024: a drain is drained, and a
     /// clean stop's releases done, only with none left).
     pub(crate) fn is_empty(&self) -> bool {
-        self.in_flight.load(Ordering::SeqCst) == 0
-            && self
-                .entries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty()
-            && self.parked().is_empty()
+        self.none_left(|_| true)
+    }
+
+    /// Whether no entry that `counts` is in the set, no record is parked and
+    /// nothing is in flight, at one moment. Whoever takes something out of
+    /// the set or the parked records is counted in flight from before, and
+    /// until it has put back what is left: so the count is read last, with
+    /// both locked. Read before, a pass that begins in between has taken the
+    /// entries by the time they are looked for.
+    fn none_left(&self, counts: impl Fn(&PendingEntry) -> bool) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let parked = self.parked();
+        !entries.iter().any(counts)
+            && parked.is_empty()
+            && self.in_flight.load(Ordering::SeqCst) == 0
+    }
+
+    /// Takes every entry out for a pass, which puts back those that stay
+    /// before it drops the count.
+    fn take_entries(&self) -> (InFlight, Vec<PendingEntry>) {
+        let pass = InFlight::start(&self.in_flight);
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        (pass, std::mem::take(&mut *entries))
     }
 
     /// Whether no release waits for its outcome or is in flight, and no
@@ -226,18 +243,19 @@ impl Pending {
     /// write frees a record one of them left naming this node, landed or
     /// still to land, as it frees one whose release did not land.
     fn releases_empty(&self) -> bool {
-        self.in_flight.load(Ordering::SeqCst) == 0
-            && self
-                .entries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .all(|e| matches!(e, PendingEntry::Unresolved { .. }))
-            && self.parked().is_empty()
+        self.none_left(|e| !matches!(e, PendingEntry::Unresolved { .. }))
+    }
+
+    /// Runs `act` with the live set locked: it is given how many releases are
+    /// in flight (tests).
+    #[cfg(test)]
+    pub(super) fn with_live_set_locked<T>(&self, act: impl FnOnce(&AtomicUsize) -> T) -> T {
+        let _holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+        act(&self.in_flight)
     }
 
     /// Whether a release or an unresolved acquire waits in the set.
-    fn has_entries(&self) -> bool {
+    pub(super) fn has_entries(&self) -> bool {
         !self
             .entries
             .lock()
@@ -540,6 +558,8 @@ impl Pending {
     /// live set, then a cell, then the pending set; an acknowledgement
     /// takes only its cell.
     pub(super) fn end_all(&self, release: bool) {
+        // Until what it takes out of the parked set is in the pending one.
+        let _in_flight = InFlight::start(&self.in_flight);
         let mut holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
         for (_, cell) in holds.drain() {
             if let Some(hold) = hold_cell::end(&cell) {
@@ -736,7 +756,8 @@ impl LeaseHold {
         if let Some(why) = cluster.app_refusal() {
             return Err(OwnershipError::Refused(why.into()));
         }
-        cluster.format_gate(epoch).await?;
+        // Side by side: neither waits for the other's answer.
+        tokio::try_join!(cluster.format_gate(epoch), cluster.sealing_gate(epoch))?;
         if let Some((left, why)) = cluster.pending.cooldown(&key) {
             let what = match why {
                 Cooldown::Visibility => "the actor's recorded head was not visible in the bucket",
@@ -844,7 +865,9 @@ impl LeaseHold {
             break acquired;
         };
         // A parked hold of this actor (ADR 0024): dropped if this write may
-        // have moved the record.
+        // have moved the record. In flight from before that until a write
+        // without an answer is in the pending set.
+        let _in_flight = InFlight::start(&cluster.pending.in_flight);
         if let Some(parked) = cluster.pending.after_wake(&key, &acquired) {
             cluster.owners.ended(&key, parked);
             if acquired.is_ok() {
@@ -1090,7 +1113,9 @@ impl LeaseHold {
     /// of it is acknowledged any more, with no release sent. Gives the
     /// hold and the lease epoch it was acquired in; the removal then
     /// writes its mark over the hold's version, or hands the hold back
-    /// ([`Cluster::release_taken`]).
+    /// ([`Cluster::release_taken`]). Not counted in flight meanwhile: the
+    /// removal is a job of the actor's own mailbox, and a node with a mailbox
+    /// left is not drained.
     pub(crate) fn take_for_removal(self) -> Option<(Hold, u64)> {
         let hold = self.take()?;
         let epoch = self.epoch;
@@ -1109,11 +1134,15 @@ impl LeaseHold {
 
 impl Drop for LeaseHold {
     fn drop(&mut self) {
+        // In flight from before it leaves the live set, as in `park`. A
+        // drain could not have met the gap through a mailbox: it counts the
+        // mailboxes first, and one drops its state, this hold with it, before
+        // it leaves them. A hold that outlives its mailbox has only this.
+        let in_flight = InFlight::start(&self.cluster.pending.in_flight);
         let Some(hold) = self.take() else {
             return;
         };
         let cluster = Arc::clone(&self.cluster);
-        let in_flight = InFlight::start(&cluster.pending.in_flight);
         tokio::spawn(async move {
             let _in_flight = in_flight;
             cluster.release_or_park(hold).await;
@@ -1204,12 +1233,13 @@ impl LeaseHold {
     /// when the hold must keep a pointer ([`Cluster::witness_gate`]), then
     /// 1 s of tries ([`RELEASE_TRIES`], the last one ending about then).
     pub(crate) async fn release(self) -> LeaseReturn {
+        // In flight from before it leaves the live set, as in `park`.
+        let _in_flight = InFlight::start(&self.cluster.pending.in_flight);
         let Some(hold) = self.take() else {
             return LeaseReturn::Superseded;
         };
         let cluster = Arc::clone(&self.cluster);
         drop(self); // finds no hold: sends nothing
-        let _in_flight = InFlight::start(&cluster.pending.in_flight);
         cluster.after_rewrite(&hold).await;
         cluster.gate_for_release(&hold).await;
         let deadline = tokio::time::Instant::now() + RELEASE_TRIES;
@@ -2202,6 +2232,7 @@ impl Cluster {
         }
         match self.owners.still_names_this(&key, generation).await {
             Ok(false) => {
+                // Nothing to release: the record is not this node's.
                 self.owners.ended(&key, generation);
                 if self.pending.take_parked(&key, Some(generation)).is_some() {
                     tracing::warn!(app = %crate::logging::named(&self.serves), actor = %crate::logging::actor(address), generation, "a parked record no longer names this node; forgotten");
@@ -2233,6 +2264,7 @@ impl Cluster {
         )
         .await;
         if matches!(read, Ok(Ok(false))) {
+            // Nothing to release: the record is not at that generation.
             self.owners.ended(key, parked);
             let _ = self.pending.take_parked(key, Some(parked));
             tracing::info!(
@@ -2285,17 +2317,10 @@ impl Cluster {
                 refused: true,
             };
         }
-        // For the whole pass: the entries are out of the set while they are
-        // tried, and the set must not read as empty meanwhile (a drain
-        // would report drained, a clean stop go on).
-        let _pass = InFlight::start(&self.pending.in_flight);
-        let entries = std::mem::take(
-            &mut *self
-                .pending
-                .entries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
-        );
+        // In flight for the whole pass: the entries are out of the set while
+        // they are tried, and the set must not read as empty meanwhile (a
+        // drain would report drained, a clean stop go on).
+        let (_pass, entries) = self.pending.take_entries();
         // A release that must keep a pointer is written only in version 3
         // (ADR 0046, rule 7): with the gate as last read closed, it is read
         // again (bounded) before such a release is tried. Never for a
@@ -2733,4 +2758,67 @@ pub(crate) enum OwnershipError {
         /// The chosen peer's node id.
         peer: String,
     },
+}
+
+#[cfg(test)]
+mod pending_tests {
+    #![allow(clippy::unwrap_used)] // test code
+
+    use super::*;
+
+    /// Whoever asks while a pass takes the only entry must not find nothing
+    /// pending: here the pass begins and takes it after the question was
+    /// asked, and before the set could be looked at.
+    #[test]
+    fn a_pass_that_begins_during_the_question_is_seen() {
+        let pending = Arc::new(Pending::default());
+        pending.push(PendingEntry::Unresolved {
+            key: "owners/x".into(),
+            generation: 1,
+            before: None,
+            until_ms: 0,
+        });
+        let mut entries = pending.entries.lock().unwrap();
+        let asked = std::thread::spawn({
+            let pending = Arc::clone(&pending);
+            move || pending.is_empty()
+        });
+        // Time to read whatever it reads before the set.
+        std::thread::sleep(Duration::from_millis(200));
+        let pass = InFlight::start(&pending.in_flight);
+        let taken = std::mem::take(&mut *entries);
+        drop(entries);
+        assert!(!asked.join().unwrap(), "empty, with {} taken", taken.len());
+        drop(pass);
+        assert!(pending.is_empty());
+    }
+
+    /// An entry is in the set or with a pass that has taken it, at any
+    /// moment: whoever asks meanwhile must not find nothing pending.
+    #[test]
+    fn nothing_is_never_pending_while_passes_take_an_entry_and_put_it_back() {
+        let pending = Arc::new(Pending::default());
+        pending.push(PendingEntry::Unresolved {
+            key: "owners/x".into(),
+            generation: 1,
+            before: None,
+            until_ms: 0,
+        });
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let passes = std::thread::spawn({
+            let (pending, stop) = (Arc::clone(&pending), Arc::clone(&stop));
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let (_pass, entries) = pending.take_entries();
+                    for entry in entries {
+                        pending.push(entry);
+                    }
+                }
+            }
+        });
+        let empty = (0..200_000).filter(|_| pending.is_empty()).count();
+        stop.store(true, Ordering::SeqCst);
+        passes.join().unwrap();
+        assert_eq!(empty, 0, "read as empty with an entry pending");
+    }
 }

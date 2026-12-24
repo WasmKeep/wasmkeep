@@ -218,6 +218,12 @@ jobs:
         run: python3 -I scripts/check-versions.py
       - name: The toolchain image pins the tools this workflow installs
         run: python3 -I scripts/check-toolchain.py
+      - name: The vendored SQLite is upstream's, byte for byte
+        run: |
+          python3 -I scripts/vendored.py check
+          # Cargo has checked its digest.
+          cargo fetch --manifest-path vendor/upstream/Cargo.toml --locked
+          python3 -I scripts/vendored.py compare
       - name: Check every introduced commit
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -280,15 +286,17 @@ jobs:
           command-arguments: advisories
       # The examples are workspaces of their own, with lockfiles of their
       # own that the check above does not read: the same policy on each
-      # (about ten seconds in all).
+      # (about ten seconds in all). So is vendor/upstream, which names the
+      # crate that vendor/libsqlite3-sys is a copy of: at a path, as the
+      # build has it, a crate's advisories are skipped.
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-deny@0.20.2
-      - name: cargo-deny on the examples' lockfiles
+      - name: cargo-deny on the other lockfiles
         run: |
           checks=(bans licenses sources)
           if [ "$ADVISORIES" = true ]; then checks+=(advisories); else echo "advisories: not on this pull request"; fi
-          for lock in examples/*/Cargo.lock examples/*/*/Cargo.lock; do
+          for lock in vendor/upstream/Cargo.lock examples/*/Cargo.lock examples/*/*/Cargo.lock; do
             dir=$(dirname "$lock")
             echo "::group::$dir"
             cargo deny --locked --manifest-path "$dir/Cargo.toml" --config deny.toml check "${checks[@]}"
@@ -307,6 +315,45 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # The storage tests with SQLite as published, without the changes of
+  # vendor/libsqlite3-sys/stops.rs: the way back stays open. Then, but on a
+  # pull request, with the changes, a statement stopped at every place where
+  # SQLite looks (about 90,000 stops; the shards stop at some of them).
+  sqlite:
+    name: SQLite as published, and every stop
+    timeout-minutes: 30
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Storage tests, SQLite as published
+        env:
+          WASMKEEP_UPSTREAM_SQLITE: "1"
+        shell: bash # with pipefail
+        run: |
+          cargo nextest run -p wasmkeep-storage --all-features --locked --no-fail-fast \
+            --success-output immediate 2>&1 | tee published.log
+          # What the changes do has no test in this build: how many that is.
+          grep -o 'SKIPPED, SQLite as published: .*' published.log | sort -u > skipped.txt
+          { echo "### $(wc -l < skipped.txt) tests skipped with SQLite as published"
+            sed 's/.*: /- /' skipped.txt; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Every stop, SQLite with the changes
+        if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        env:
+          WASMKEEP_EVERY_STOP: "1"
+        shell: bash
+        run: |
+          cargo nextest run -p wasmkeep-storage --all-features --locked --test sqlite_stops \
+            --success-output immediate 2>&1 | tee changed.log
+          ! grep 'SKIPPED, SQLite as published' changed.log
 
   # The workspace tests on Linux, each platform a matrix of shards
   # (`nextest --partition hash:k/n`, `--no-fail-fast`, so a failure hides
@@ -1089,6 +1136,7 @@ jobs:
       - test-linux-arm
       - test-linux-arm-result
       - test-next-release
+      - sqlite
       - msrv
       - sim
       - s3

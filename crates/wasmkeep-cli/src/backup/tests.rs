@@ -2623,6 +2623,8 @@ fn node_lease_of(
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -3429,6 +3431,47 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
         .is_err()
     );
     assert!(!refused.exists());
+}
+
+/// An actor's folder has the bytes of its name encoded, and the bucket's client
+/// encodes the `%` of those once more. The run names the folder as it is there.
+/// The directory of every sharded map has such a name, `shard:MAP`.
+#[tokio::test]
+async fn an_actor_of_any_name_is_found_in_a_backup() {
+    let f = Fixture::new().await;
+    let at = |name: &str| {
+        let name = wasmkeep_storage::encode_segment(name);
+        let id = SegmentId {
+            generation: 1,
+            txid: 1,
+        };
+        format!("state/acme/shop/actors/counter/{name}/{}", snapshot_key(id))
+    };
+    let names = ["alice", "shard:users", "Room", "a b@c%d", "\u{e9}t\u{e9}"];
+    let one = read(&f.source, &at("alice"), META_MAX).await.unwrap();
+    for name in &names[1..] {
+        put(&f.source, &at(name), one.clone(), false).await.unwrap();
+    }
+    f.create().await;
+    for (n, name) in names.iter().enumerate() {
+        let output = f._dir.path().join(format!("{n}.db"));
+        let from = export_actor(
+            &actor_archive(&f.dest, ""),
+            None,
+            "acme",
+            "shop",
+            "counter",
+            name,
+            history::Point::Head,
+            &output,
+            &[],
+            (&f.source, ""),
+            &ActorScratch::new().unwrap(),
+        )
+        .await
+        .map(|from| from.export.position.txid);
+        assert_eq!(from.map_err(|e| format!("{e:#}")), Ok(1), "{name}");
+    }
 }
 
 fn prune_time() -> u128 {

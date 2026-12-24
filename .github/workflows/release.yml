@@ -408,8 +408,16 @@ jobs:
         run: |
           [ "$(uname -m)-unknown-linux-gnu" = "$TARGET" ] \
             || { echo "::error::runner is $(uname -m), target is $TARGET"; exit 1; }
+      - name: SQLite is the one that every build is to have
+        run: |
+          # The switch for one build, not for a release: that one is committed.
+          [ -z "${WASMKEEP_UPSTREAM_SQLITE+set}" ] \
+            || { echo "::error::WASMKEEP_UPSTREAM_SQLITE is set in this environment"; exit 1; }
+          python3 -I scripts/vendored.py check
       - name: Build against glibc 2.28 (AlmaLinux 8 container)
         run: ./scripts/build-portable.sh glibc
+      - name: The binary has that SQLite
+        run: python3 -I scripts/vendored.py built target/portable/glibc/release/wasmkeep
       - name: The binary needs glibc 2.28 at most, and runs
         env:
           REF_TYPE: ${{ github.ref_type }}

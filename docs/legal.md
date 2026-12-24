@@ -81,7 +81,9 @@ and the release fails if one of them is not listed. Two licenses there are
 outside the crates' accepted set: CPython's PSF-2.0 and SQLite's public
 domain dedication, both permissive.
 `scripts/sbom.sh` writes a CycloneDX SBOM of the `wasmkeep` binary for one
-target.
+target. SQLite is built from a copy of `libsqlite3-sys` with a few changes
+([`vendor/libsqlite3-sys`](../vendor/libsqlite3-sys/README.md)): the SBOM has
+it under the published release's address, with the changes named as a patch.
 
 The CLI alone uses `parquet` 60.1.0 (Apache-2.0) for the change-feed
 writer (ADR 0039, slice F1): it writes Parquet, the file format DuckDB

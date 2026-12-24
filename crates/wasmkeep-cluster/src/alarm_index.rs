@@ -432,7 +432,8 @@ pub fn deliver_again(covered: bool) -> bool {
 /// committed alarm may skip clearing the stale hint: when the hold already
 /// ran `on-alarm` for that time (`delivered`, this hold's latest), the
 /// entry it named for it is retired by its exact key once the move is
-/// replicated (R2), so the LIST would find nothing of this hold's. A
+/// replicated (R2), so the LIST would find nothing of this hold's, or an
+/// entry whose DELETE is under way behind the actor. A
 /// delivery from the index (`swept`) always clears: the entries it lists
 /// at that time are named by no state (an earlier owner's, or one whose
 /// exact-key DELETE failed), and only such a delivery removes them.

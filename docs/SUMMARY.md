@@ -49,6 +49,7 @@
 - [One server (VPS)](deploy/single-node.md)
 - [Three nodes](deploy/three-nodes.md)
 - [Buckets: what WasmKeep needs](deploy/buckets.md)
+- [Before you encrypt an app's state](deploy/encrypted-state.md)
 - [Load balancer, WAF and routing](deploy/front-door.md)
 - [Back up and restore the bucket](deploy/backup-and-restore.md)
 - [The toolchain image](deploy/toolchain.md)

@@ -28,10 +28,11 @@
 //! Each candidate's job runs in the actor's mailbox and no guest code: an
 //! acquisition that takes the record only if it names nobody and is still
 //! the version listed (a wake since then rewrote it, so the expiry loses),
-//! a restore, a check of the restored database for a pending alarm, then
-//! the delete routine of `delete-self`. That check is what keeps an actor
-//! with an alarm: the index is best effort and read only in part, and an
-//! alarm set since the listing was set by an event under a hold, which
+//! a restore, a check of the restored database for a pending alarm and for
+//! the tables of a sharded map (its shards, keeper and directory never
+//! expire), then the delete routine of `delete-self`. The first check is
+//! what keeps an actor with an alarm: the index is best effort and read
+//! only in part, and an alarm set since the listing was set by an event under a hold, which
 //! rewrote the record (the acquisition then finds it changed) or still
 //! holds it. Once the job holds the actor, an
 //! event arriving elsewhere is forwarded here and queued after it: it finds
@@ -248,7 +249,7 @@ pub(super) enum Expired {
     /// Not deleted: the record changed since the listing (a wake), or
     /// names a holder.
     Changed,
-    /// Not deleted, and why (`alarm`, `socket`, `active`, `deleted`): a
+    /// Not deleted, and why (`alarm`, `sharded_map`, `socket`, `active`, `deleted`): a
     /// label of `wasmkeep_expiry_kept_total`.
     Kept(&'static str),
     /// Not deleted: refused or failed (the bucket, the restore).
@@ -336,6 +337,27 @@ impl ActorState {
         let Some(generation) = self.hold_generation() else {
             return Expired::Refused("the actor is not held".into());
         };
+        // A shard, a keeper or a directory of a sharded map is a part of
+        // something larger, idle or not (`map_part`): its rows would go while
+        // the map still names it. Not known counts as one: nothing brings back
+        // what is deleted here. Either way later passes skip the record until
+        // it changes.
+        let part = match self.db.as_mut() {
+            Some(db) => super::map_part::is_one(db).map_err(|e| e.to_string()),
+            None => Err("its database is not open".into()),
+        };
+        if part != Ok(false) {
+            match part {
+                Err(why) => {
+                    tracing::warn!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), %why, "idle expiry: kept, since it is not known whether the actor is a part of a sharded map");
+                }
+                _ => {
+                    tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), "idle expiry: kept, a part of a sharded map: the idle limit of its class does not apply to it");
+                }
+            }
+            cluster.expired_alarmed.expect(key.into(), generation);
+            return Expired::Kept("sharded_map");
+        }
         // Already deleted (by an earlier expiry, `delete-self` or `actor
         // delete`), nothing written since, and nothing left below the reset
         // in the bucket: nothing to delete again. Anything left (an erase
@@ -701,8 +723,9 @@ async fn fresh_cursor(cluster: &Cluster, class: &str) -> Result<Option<String>, 
 
 /// One round of a pass: `chosen`'s expiries, [`PARALLEL`] at a time, each
 /// outcome counted. How many found the actor already deleted
-/// (`Kept("deleted")`, or removed it), and how many kept it for an alarm
-/// (`Kept("alarm")`): each kind spends a cap of its own (#521, #702).
+/// (`Kept("deleted")`, or removed it), and how many kept it for what its
+/// database holds (`Kept("alarm")`, `Kept("sharded_map")`): each kind spends a
+/// cap of its own (#521, #702).
 async fn visit(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
@@ -740,7 +763,7 @@ async fn visit(
         if matches!(outcome, Expired::Kept("deleted")) {
             found_deleted += 1;
         }
-        if matches!(outcome, Expired::Kept("alarm")) {
+        if matches!(outcome, Expired::Kept("alarm" | "sharded_map")) {
             kept_alarm += 1;
         }
         if matches!(

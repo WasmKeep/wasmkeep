@@ -60,6 +60,7 @@ mod host;
 pub(crate) mod idle_sweep;
 mod incarnation;
 mod load;
+mod map_part;
 mod memory;
 mod moving;
 mod rebalancing;
@@ -868,6 +869,13 @@ impl ActorService {
             );
         }
         if let Some(cluster) = &self.inner.cluster {
+            // No actor runs any more: no DELETE is added to these.
+            if !cluster.alarm_deletes_done(deadline).await {
+                tracing::warn!(
+                    "shutdown: some replaced alarm entries were not deleted in time; each \
+                     stays until it is due, and keeps its actor from idle expiry until then"
+                );
+            }
             // Records parked by rooms that hibernated with sockets open
             // (ADR 0024): their sockets are closed; released like the rest.
             // Bounded: the node lease's `released` write frees what is left.
@@ -1172,6 +1180,15 @@ impl ActorService {
     #[cfg(feature = "test-hooks")]
     pub fn opens_held_for_tests(&self) -> u64 {
         self.inner.rebalance.opens_waiting()
+    }
+
+    /// Tests: the targets of the move requests this node last listed.
+    #[cfg(feature = "test-hooks")]
+    pub fn moves_listed_for_tests(&self) -> Vec<String> {
+        let cluster = self.inner.cluster.as_ref();
+        cluster.map_or_else(Vec::new, |c| {
+            c.moves().into_iter().map(|m| m.target).collect()
+        })
     }
 
     /// Tests: how many take calls this node received while takes were held.
@@ -1746,6 +1763,14 @@ impl ActorService {
         }
         if inner.secrets_blocked.load(Ordering::Acquire) {
             return Some("cannot open the app's secrets");
+        }
+        // The log and `cluster status` say why, with the secrets key it lacks.
+        if inner
+            .cluster
+            .as_ref()
+            .is_some_and(|c| c.sealing().blocked())
+        {
+            return Some("cannot serve the app's encrypted state");
         }
         None
     }

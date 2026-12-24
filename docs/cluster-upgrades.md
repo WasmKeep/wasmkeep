@@ -97,6 +97,17 @@ page says; these are the checks and the commands it uses.
   the floor, and a whole-app restore leaves the higher of the target's
   and the backup's
   ([backup and restore](deploy/backup-and-restore.md#the-upgrade-floor-and-the-deploys-format)).
+  For an app whose state is encrypted, the object has one more line,
+  `state-sealed`: do not remove it. **Upgrade `wasmkeep` on every machine that
+  runs its commands too**, a backup host for one, before you encrypt an app: with
+  a version from before that line, `wasmkeep backup` ends with "the upgrade floor
+  of TENANT/APP ... is unreadable", and completes no run for **any** app it was to
+  cover. `state seal` asks you to say that this is done
+  (`--backups-are-upgraded`); `wasmkeep backup list --from ARCHIVE` shows which
+  version wrote each run of an archive. An interrupted `state seal` can leave the line on an app
+  that is not encrypted. That stops the same old commands, and nodes whose
+  credentials may not read `formats/TENANT/APP/state-keys/`: give them GET and
+  LIST there, and run `state seal` again.
 - **`wasmkeep cluster upgrade status`** shows, per app, each node's
   version, the floor, and one state: `one version`, `mixed`, `finalize
   pending` (every live node runs the new version, the floor is still the

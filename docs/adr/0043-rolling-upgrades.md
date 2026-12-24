@@ -362,11 +362,25 @@ write exactly what `0.8.1` reads, and adds the writer and the readers of
   bytes. Anything else is unreadable: another header, a bare `9`, a
   third number (`0.9.0`), `0.09`, a trailing space, CRLF, a missing or a
   second final newline.
+- **One exception to the frozen body,** for an app whose state is encrypted
+  ([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md), section 9): a
+  third line, exactly `state-sealed\n`. A version from before that line reads
+  the record as unreadable and refuses the app. No node and no writer meets it
+  so: the line is written only for an app whose floor is already at the release
+  that encrypts, and that floor alone refuses every such version. Its commands
+  that only read do meet it, since the floor does not refuse them: `backup` ends
+  without completing its run, for every app it covers, and `cluster verify` and
+  `upgrade status` say that the record is unreadable. The line is here, and not
+  in an object of its own, because this is the one record of an app that every
+  node's credentials can read.
 - **Absent** reads as "no floor": `0.8`, the last version without one.
 - **Unreadable fails closed.** A node does not start, and a writer does
   not write, with a message naming the key and its length.
 - **Written by conditional writes only** (create when absent, replace
   only the version read), and only upward. Nothing lowers or deletes it.
+  Every writer keeps what it does not change: a `finalize` and the mark of an
+  encrypted app may meet, and the one that loses reads again. So does one whose
+  write got no answer.
 - **Outside `state/` and `apps/`.** `app delete`, `deploy --recreate`
   and `cluster migrate` never list or touch `formats/`. So the floor
   survives a delete and recreate. A backup reads it and a whole-app
@@ -1560,7 +1574,9 @@ writers older than 0.17. The upgrade page lists the
 12. **An unreadable floor record** has no repair command. Every node of
     the app refuses to start and every writer refuses to write until
     the object is rewritten by hand with the exact body of section 3 (or
-    deleted, which reads as `0.8`). `app delete --force` passes it.
+    deleted, which reads as `0.8`). `app delete --force` passes it. For an app
+    whose state is encrypted, neither without its last line, `state-sealed`:
+    `cluster verify` reports one that lacks it.
 13. **`secrets rotate-key`** runs no writer's check (see "Built"); the
     other `secrets` writes do.
 14. **A node of N-1 and a node of N+1 starting at the same moment**

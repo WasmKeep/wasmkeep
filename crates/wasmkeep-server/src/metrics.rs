@@ -549,6 +549,8 @@ pub(crate) struct Metrics {
     /// Wake-ups of an actor kept apart from a companion held here (ADR
     /// 0041, amendment of 2026-11-22), by `outcome`.
     pub(crate) placement_apart: Family<AtomicU64>,
+    /// 1 while this node may not read how an app is encrypted (ADR 0051).
+    pub(crate) state_keys_denied: Family<AtomicU64>,
     /// Wake-ups of a spread actor, a big room's edge (ADR 0040, amendment
     /// of 2026-11-22), by `outcome`.
     pub(crate) placement_spread: Family<AtomicU64>,
@@ -1718,6 +1720,12 @@ pub(crate) fn placement_kept(app: &str, reason: &str) {
 pub(crate) fn placement_apart(app: &str, outcome: &str) {
     inc(&METRICS.placement_apart.get_in(app, &[("outcome", outcome)]));
 }
+/// Whether this node's credentials may not read how the app `app` names is
+/// encrypted in the bucket.
+pub(crate) fn state_keys_denied(app: &str, denied: bool) {
+    let gauge = METRICS.state_keys_denied.get_in(app, &[]);
+    gauge.store(u64::from(denied), Ordering::Relaxed);
+}
 /// A wake-up of a spread actor: `sent` to its node, or woken `here` (this
 /// node is the rendezvous choice, or no peer can take it).
 pub(crate) fn placement_spread(app: &str, outcome: &str) {
@@ -1818,8 +1826,15 @@ pub(crate) fn blob_links_mode(presigned: bool) {
 }
 
 /// `reason` of `wasmkeep_expiry_kept_total` (ADR 0028).
-pub(crate) const EXPIRY_KEPT_REASONS: [&str; 6] =
-    ["changed", "alarm", "socket", "active", "deleted", "failed"];
+pub(crate) const EXPIRY_KEPT_REASONS: [&str; 7] = [
+    "changed",
+    "alarm",
+    "sharded_map",
+    "socket",
+    "active",
+    "deleted",
+    "failed",
+];
 /// `by` of `wasmkeep_records_removed_total` (ADR 0054).
 pub(crate) const RECORDS_REMOVED_BY: [&str; 3] = ["pass", "expiry", "finisher"];
 /// `read` of `wasmkeep_websocket_sweep_unreadable_total`.
@@ -1857,7 +1872,7 @@ pub(crate) const FRONT_CALL_OUTCOMES: [&str; 4] = ["ok", "busy", "timeout", "fai
 /// [`crate::ActorService::not_ready`], of the cluster's readiness and the
 /// words of a stopped node. A reason not listed here is still rendered
 /// while it holds; a test keeps the list complete.
-pub(crate) const NOT_READY_REASONS: [&str; 22] = [
+pub(crate) const NOT_READY_REASONS: [&str; 23] = [
     "shutting down",
     "checking that no other process runs with this node id",
     "another process runs with this node id",
@@ -1880,6 +1895,7 @@ pub(crate) const NOT_READY_REASONS: [&str; 22] = [
     "disk almost full",
     "cannot apply the deployed version",
     "cannot open the app's secrets",
+    "cannot serve the app's encrypted state",
 ];
 
 impl Metrics {

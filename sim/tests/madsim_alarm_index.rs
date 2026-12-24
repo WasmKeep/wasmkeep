@@ -282,8 +282,9 @@ impl Env for SimEnv {
 struct Node<'a> {
     node: &'a LeaseNode<EpBucket, NodeClock>,
     bucket: &'a EpBucket,
-    /// For deletes only (see `DELETE_WAIT`).
-    deletes: &'a EpBucket,
+    /// For deletes only (see `DELETE_WAIT`), those behind the owner's back
+    /// included ([`Self::publish`]).
+    deletes: Arc<EpBucket>,
     rules: Rules,
     rng: Rng,
     /// Unique to this incarnation of the node, so nonces never repeat
@@ -494,7 +495,12 @@ impl Node<'_> {
             && self.valid(o)
         {
             count(|c| c.deletes += 1);
-            let _ = self.deletes.delete(&key(&previous)).await;
+            // Behind the owner (ADR 0009, amendment of 2026-12-23): its next
+            // event starts, or it releases, while this is under way.
+            let deletes = Arc::clone(&self.deletes);
+            madsim::task::spawn_local(async move {
+                let _ = deletes.delete(&key(&previous)).await;
+            });
         }
         true
     }
@@ -785,7 +791,7 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
                             let mut node = Node {
                                 node: &lease_node,
                                 bucket: &bucket,
-                                deletes: &deletes,
+                                deletes: Arc::new(deletes),
                                 rules,
                                 rng: Rng::new(node_seed),
                                 incarnation: madsim::rand::random::<u32>(),

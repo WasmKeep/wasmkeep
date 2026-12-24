@@ -18,6 +18,9 @@ use crate::cluster::{HOLDER, LeaseReturn, TakeAnswer, parse_take};
 use crate::websocket::Keep;
 use wasmkeep_cluster::control::MoveIntent;
 
+/// What the key of a move the node decided itself starts with: no request
+/// to read, or to withdraw.
+const REBALANCE: &str = "rebalance/";
 /// How long a move may stay under way before it gives up.
 const MOVE_DEADLINE: Duration = Duration::from_secs(30);
 /// Moves run at once per node.
@@ -447,6 +450,16 @@ impl ActorState {
         let Ok(alarm) = self.alarm_from_database().await else {
             return MoveOut::Busy; // read again on the next attempt
         };
+        // An operator's request is read once more, last thing: its sockets'
+        // closes, the queue and the flush can each take 30 s, and a request
+        // replaced meanwhile must not send the actor on (ADR 0017, amendment
+        // of 2026-12-24).
+        if let Some(cluster) = &self.cluster
+            && !key.starts_with(REBALANCE)
+            && !cluster.move_still_stands(&key).await
+        {
+            return MoveOut::Kept;
+        }
         // The release cannot be undone, and the attempt last looked before
         // queuing this job, up to the queue's wait and the flush ago: a
         // node that drains since (its hand-over moves the actor), an
@@ -685,6 +698,9 @@ async fn move_one(
             Ok(None) => {}
             _ => return, // held elsewhere (that owner acts), or unknown
         }
+        if !cluster.move_stands(intent).await {
+            return;
+        }
         match service.take_here(&address).await {
             Taken::Held => {
                 tracing::info!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), "move: this node holds the actor");
@@ -707,6 +723,7 @@ async fn move_one(
         // then ask the target to take it.
         if cluster.is_parked(&address) {
             if cluster.can_take(&intent.target)
+                && cluster.move_stands(intent).await
                 && move_parked(inner, cluster, awaiting, &intent.target, &address)
                     .await
                     .0
@@ -727,6 +744,11 @@ async fn move_one(
     // passes until it expires.
     if !cluster.can_take(&intent.target) {
         tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), target = %intent.target, "move: the target cannot take actors now");
+        return;
+    }
+    // Read before anything is closed or released: this node may have come
+    // to hold the actor by a later request than the one it listed.
+    if !cluster.move_stands(intent).await {
         return;
     }
     if move_resident(
@@ -1190,7 +1212,7 @@ async fn wait_for_closes_through_blinks(
 /// request to its target. A `rebalance/` key has none to withdraw.
 fn wanted(cluster: &Cluster, key: &str) -> bool {
     !cluster.draining()
-        && (key.starts_with("rebalance/") || cluster.moves().iter().any(|m| m.slot() == key))
+        && (key.starts_with(REBALANCE) || cluster.moves().iter().any(|m| m.slot() == key))
 }
 
 /// The owner's side of a move. Whether the request is finished (done, or

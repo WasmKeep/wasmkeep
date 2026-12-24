@@ -122,14 +122,9 @@ fn limits(conn: &mut Connection) -> Result<(), SqlError> {
         usize::try_from(conn.limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH)?).unwrap_or(0);
     crate::guest_functions::register(conn, &budget, max_len, max_pattern)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DEADLINE_SECS);
-    let mut steps = 0u32;
-    conn.progress_handler(
-        1000,
-        Some(move || {
-            steps += 1;
-            steps > 10_000 || std::time::Instant::now() >= deadline
-        }),
-    )?;
+    // Time alone: SQLite asks for each page of a `count(*)` and as it sorts
+    // too, so a number of calls says nothing of the work done.
+    conn.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline))?;
     Ok(())
 }
 /// Checks the raw file, then converts this private copy to a rollback journal.
@@ -214,7 +209,7 @@ fn make_portable(path: &Path) -> Result<(), SqlError> {
 
 /// Executes exactly one read-only statement on a completed, private export.
 /// Results are bounded to 10,000 rows / 16 MiB, values to 1 MiB and execution
-/// to five seconds or ten million VM instructions. Host and schema tables,
+/// to five seconds. Host and schema tables,
 /// extension loading, PRAGMAs and all non-read authorizer actions are denied.
 pub fn query(path: &Path, sql: &str) -> Result<Rows, SqlError> {
     let mut conn = immutable(path)?;
@@ -387,6 +382,29 @@ mod tests {
             "SELECT zeroblob(2000000)",
         ] {
             assert!(query(&path, sql).is_err());
+        }
+    }
+
+    /// A table of more pages than a limit on the handler's calls would let
+    /// through: `count(*)` calls it for each.
+    #[test]
+    fn a_large_table_is_counted_and_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE t (x, b);
+                 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 36000)
+                     INSERT INTO t SELECT i * 7919 % 36007, zeroblob(3000) FROM c;",
+            )
+            .unwrap();
+        for sql in [
+            "SELECT count(*) FROM t",
+            "SELECT count(*) FROM (SELECT x FROM t ORDER BY x LIMIT -1 OFFSET 0)",
+        ] {
+            let rows = query(&path, sql).unwrap();
+            assert_eq!(rows.values, [[SqlValue::Integer(36_000)]], "{sql}");
         }
     }
 }

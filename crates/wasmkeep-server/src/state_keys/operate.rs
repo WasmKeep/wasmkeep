@@ -9,10 +9,14 @@
 //! All of it refuses until [`STATE_SEALING_BUILT`], before it reads or writes
 //! anything. What is still to be built before that turns:
 //!
-//! - asking the nodes. A heartbeat does not say yet which secrets keys a node
-//!   holds, which data key it seals under, nor the furthest `current` it saw.
-//!   Until it does, everything here takes a live node for one that is not
-//!   ready, or that saw a later line, and refuses beside it. Once it does: a
+//! - asking the nodes. A heartbeat says which secrets keys a node holds, the
+//!   data keys it opened and the furthest `current` it saw
+//!   (`wasmkeep_cluster::sealed_state`), not yet which one it seals under, and
+//!   nothing here reads it. Until then, everything here takes a live node for
+//!   one that is not ready, or that saw a later line, and refuses beside it.
+//!   A command that waits for the nodes writes the app's change marker again
+//!   while it does: of an app that is not sealed they read `current` only when
+//!   the marker moved. Once it reads them: a
 //!   rewrite runs beside live nodes, is also allowed over an
 //!   authentic line that is [behind](Current::is_behind) what a live node saw,
 //!   and writes the highest of each field that live nodes report, `sealed-only`
@@ -26,7 +30,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
-use wasmkeep_cluster::app_format::floor::Minor;
+use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::upgrade::{
     self, Blocked, STATE_SEALING_BUILT, STATE_SEALING_RELEASE, this_minor,
 };
@@ -70,6 +74,34 @@ pub enum OperateError {
         .0.join(", ")
     )]
     NodesNotAsked(Vec<String>),
+    /// Live nodes whose credentials may not read the app's data keys.
+    #[error(
+        "live nodes of the app may not read whether it is encrypted: {}. Give their credentials \
+         GET and LIST on {folder} (without LIST, S3 refuses to say that an object is not there), \
+         or stop them; what was asked is not done, and can be run again",
+        .nodes.join(", ")
+    )]
+    NodesDenied {
+        /// Their ids.
+        nodes: Vec<String>,
+        /// The app's `state-keys/`.
+        folder: String,
+    },
+    /// A node came, or changed, between the first check and the one after the
+    /// app's floor was marked.
+    #[error(
+        "{why}. The app is not encrypted, and is served as before. But {floor} says now that it \
+         may be, and that stays: a node that may not read the app's state-keys/ refuses the app \
+         from now on, and no other node does; a `wasmkeep` too old to know of it backs the app \
+         up no more. Put right what is named above and run `wasmkeep state seal` again: it goes \
+         on from there"
+    )]
+    Marked {
+        /// What was found.
+        why: String,
+        /// The object that was marked.
+        floor: String,
+    },
     /// Its history holds sealed objects, and it has no data key.
     #[error(
         "the app has no data key, and its history holds an object sealed under one: {0}. Its data \
@@ -151,6 +183,18 @@ pub enum OperateError {
     /// The bucket or a data key.
     #[error(transparent)]
     Keys(#[from] StateKeyError),
+}
+
+impl OperateError {
+    /// The same, after the mark was written.
+    fn after_mark(self, floor: String) -> Self {
+        let why = match self {
+            Self::App(why) => why,
+            Self::Gate(why) => why.to_string(),
+            e => e.to_string(),
+        };
+        Self::Marked { why, floor }
+    }
 }
 
 impl From<DeployError> for OperateError {
@@ -272,6 +316,18 @@ impl Operator {
             .map_or_else(this_minor, Ok)
             .and_then(|this| readers.writer(this))
             .map_err(OperateError::App)?;
+        // Before the word that they do not announce for it: what to do.
+        let denied = |node: &&wasmkeep_cluster::membership::NodeInfo| {
+            let said = node.sealed_state.as_ref();
+            said.is_some_and(|said| said.unread.is_some())
+        };
+        let nodes: Vec<_> = readers.live().filter(denied).collect();
+        if !nodes.is_empty() {
+            return Err(OperateError::NodesDenied {
+                nodes: nodes.iter().map(|node| node.id.clone()).collect(),
+                folder: format!("{}/", self.keys.base()),
+            });
+        }
         for form in [super::FORMAT, "wasmkeep-sealed 1"] {
             let row = upgrade::format(form)
                 .ok_or_else(|| OperateError::App(format!("no gate for {form}")))?;
@@ -301,11 +357,33 @@ impl Operator {
     /// them all, and a new one would take the number of one that a backup may
     /// still hold.
     ///
-    /// Whether the secrets key is backed up is the caller's to ask.
+    /// The nodes are asked twice. A node writes its lease and then reads the
+    /// app's floor; this marks the floor and then lists the nodes. So a node that
+    /// may not read `state-keys/` finds the mark, or is found here, and none
+    /// begins to serve in the clear an app that is encrypted.
+    ///
+    /// Whether the secrets key is backed up, and whether an older version makes
+    /// the backups, are the caller's to ask.
     ///
     /// # Errors
     /// Up to the last write the app goes on in the clear, whatever is said.
+    /// [`OperateError::Marked`] says what a mark that is left does.
     pub async fn seal(&self, secrets: &[SecretsKey]) -> Result<Sealed, OperateError> {
+        self.check_built()?;
+        // An app that is sealed already, by a line that is authentic: nothing is
+        // left to do but to put back a mark that is missing. Before the nodes are
+        // asked: one that may not read the line, and serves the app in the clear
+        // for want of that mark, would stop its own repair.
+        if let Ok(Some((current, _))) = self.keys.read_current(secrets).await
+            && current.used > Use::Unused
+        {
+            self.keys.mark().await?;
+            self.keys.announce().await?;
+            return Ok(Sealed {
+                current,
+                already: true,
+            });
+        }
         self.check_nodes().await?;
         if self.keys.current().await?.is_none() {
             let history = self.keys.history(Some(SAMPLE)).await?;
@@ -319,6 +397,8 @@ impl Operator {
             .read_current(secrets)
             .await?
             .ok_or(StateKeyError::Moved(None))?;
+        self.keys.mark().await?;
+        // Another command sealed it meanwhile.
         if from.used != Use::Unused {
             return Ok(Sealed {
                 current: from,
@@ -327,7 +407,11 @@ impl Operator {
         }
         // This check is the one that counts: a node that does not know data
         // keys harms nothing up to here, and would write plain history after.
-        self.check_nodes().await?;
+        let floor = self
+            .keys
+            .under_prefix(&floor::relative_key(&self.tenant, &self.app));
+        let checked = self.check_nodes().await;
+        checked.map_err(|e| e.after_mark(floor.to_string()))?;
         let current = Current {
             used: Use::Sealed,
             ..from
@@ -606,6 +690,7 @@ impl StateKeys {
         for key in keys {
             self.add_copy(key, current.number, &plain).await?;
         }
+        self.mark().await?;
         let key = super::data_key(current.number, &plain);
         let next = current.sign(&key, &self.place())?.encode();
         let mut last = None;

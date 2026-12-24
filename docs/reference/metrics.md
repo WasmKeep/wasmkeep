@@ -93,7 +93,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_expiry_passes_total` | counter | none | Idle-expiry passes this node ran as the collecting node. |
 | `wasmkeep_expiry_candidates_total` | counter | none | Idle actors the expiry passes found and acted on. |
 | `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm entry in the part of the index read and none armed on this node, in the windows the last idle-expiry pass of this node listed (at most ten pages of each class, from where the pass before stopped); 0 while the node does not collect. |
-| `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `socket`, `active`, `deleted`, `failed`) | Idle-expiry candidates kept. |
+| `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `sharded_map`, `socket`, `active`, `deleted`, `failed`) | Idle-expiry candidates kept. |
 | `wasmkeep_records_removed_total` | counter | `by` (`pass`, `expiry`, `finisher`) | Ownership records of ended actors removed with their last history (ADR 0054). |
 | `wasmkeep_local_reclaimed_total` | counter | none | Removed actors whose local files this node reclaimed (ADR 0054, amendment 25). |
 | `wasmkeep_local_reclaimed_bytes_total` | counter | none | Bytes those reclaimed files held. |
@@ -142,6 +142,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_placements_received_total` | counter | app, `outcome` | Placed wake-ups received. |
 | `wasmkeep_placement_kept_total` | counter | app, `reason` | Placeable wake-ups kept on this node. |
 | `wasmkeep_placement_apart_total` | counter | app, `outcome` | Wake-ups of an actor whose companion this node held (apart). |
+| `wasmkeep_state_keys_denied` | gauge | app | 1 while this node may not read how the app is encrypted in the bucket ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
 | `wasmkeep_placement_spread_total` | counter | app, `outcome` | Wake-ups of a big room's edge spread over the live nodes (spread). |
 | `wasmkeep_placement_fill` | gauge | app, `kind` (`residents`, `sockets`) | This node id's fill, in thousandths. |
 | `wasmkeep_rebalance_misplaced` | gauge | app | Spread actors held here whose home is another node ([ADR 0040, section 14](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#14-edges-spread-over-the-nodes-amended-2026-11-22)). |

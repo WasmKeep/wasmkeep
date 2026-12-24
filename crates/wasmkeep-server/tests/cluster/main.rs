@@ -163,6 +163,11 @@ mod restore_wait;
 mod room;
 #[path = "routing.rs"]
 mod routing;
+// Seals an app's history as the CLI's tests do.
+#[path = "../../../wasmkeep-cli/tests/support/sealed_app.rs"]
+mod sealed_app;
+#[path = "sealed_state.rs"]
+mod sealed_state;
 #[path = "shard_target.rs"]
 mod shard_target;
 #[path = "signed_calls.rs"]
@@ -1336,6 +1341,10 @@ struct Flaky {
     /// Every alarm-index delete waits this many ms before it is sent: the
     /// caller's request is still open meanwhile (unlike `hold_alarm_deletes`).
     delay_alarm_deletes_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// While true, no alarm-index delete is answered: `alarm_deletes_sent`
+    /// counts those that were sent.
+    block_alarm_deletes: tokio::sync::watch::Sender<bool>,
+    alarm_deletes_sent: Arc<AtomicUsize>,
     /// Hold one alarm-entry DELETE until released, without acknowledging it.
     hold_next_alarm_delete: Arc<std::sync::Mutex<Option<HeldAlarmDelete>>>,
     held: Arc<std::sync::atomic::AtomicU32>,
@@ -1445,6 +1454,8 @@ impl Flaky {
     fn new(inner: Arc<dyn ObjectStore>, down: Arc<AtomicBool>) -> Self {
         Self {
             delay_alarm_deletes_ms: Arc::default(),
+            block_alarm_deletes: tokio::sync::watch::channel(false).0,
+            alarm_deletes_sent: Arc::default(),
             hold_next_alarm_delete: Arc::default(),
             no_handoff_word: Arc::default(),
             frozen_node_load: std::sync::Mutex::default(),
@@ -2007,6 +2018,10 @@ impl ObjectStore for Flaky {
         let hung = Arc::clone(&self.history_deletes_hung);
         let delay = Arc::clone(&self.delay_alarm_deletes_ms);
         let next_alarm_delete = Arc::clone(&self.hold_next_alarm_delete);
+        let (block, sent) = (
+            self.block_alarm_deletes.subscribe(),
+            Arc::clone(&self.alarm_deletes_sent),
+        );
         let unannounced = Arc::clone(&self.restore_requests_ended_without_outcome);
         let (inner, hold, held, applied, release) = (
             Arc::clone(&self.inner),
@@ -2022,6 +2037,7 @@ impl ObjectStore for Flaky {
                 let hung = Arc::clone(&hung);
                 let delay = delay.load(Ordering::SeqCst);
                 let next_alarm_delete = Arc::clone(&next_alarm_delete);
+                let (mut block, sent) = (block.clone(), Arc::clone(&sent));
                 let unannounced = Arc::clone(&unannounced);
                 let (inner, hold, held, applied, mut release) = (
                     Arc::clone(&inner),
@@ -2047,8 +2063,12 @@ impl ObjectStore for Flaky {
                         hung.fetch_add(1, Ordering::SeqCst);
                         std::future::pending::<()>().await;
                     }
-                    if delay > 0 && path.as_ref().starts_with(&test_key(Family::Alarms, "")) {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if path.as_ref().starts_with(&test_key(Family::Alarms, "")) {
+                        sent.fetch_add(1, Ordering::SeqCst);
+                        let _ = block.wait_for(|blocked| !*blocked).await;
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
                     }
                     if refuse.load(Ordering::SeqCst)
                         && (path.as_ref().contains("/deletes/")
@@ -2609,6 +2629,19 @@ async fn node_app_leased(
     follow: Duration,
     lease: LeaseConfig,
 ) -> (Node, ActorService) {
+    node_app_adjusted(id, data, store, idle, follow, lease, |_| {}).await
+}
+
+/// [`node_app_leased`], with `adjust` applied to its configuration last.
+async fn node_app_adjusted(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    idle: Duration,
+    follow: Duration,
+    lease: LeaseConfig,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> (Node, ActorService) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
@@ -2639,6 +2672,7 @@ async fn node_app_leased(
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
     config.cluster = Some(cluster);
+    adjust(&mut config);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(runtime, config, classes).unwrap();

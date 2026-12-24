@@ -19,7 +19,7 @@ target=${1:-$(rustc -vV | sed -n 's/^host: //p')}
 out=target/sbom/wasmkeep-$target.cdx.json
 # cargo-cyclonedx writes one <bin>_bin.cdx.json next to every binary crate's
 # manifest in the workspace; keep the wasmkeep one, remove the others.
-cleanup() { rm -f crates/*/*_bin.cdx.json sim/*_bin.cdx.json bench/compare/*_bin.cdx.json bench/roomload/*_bin.cdx.json; }
+cleanup() { rm -f crates/*/*_bin.cdx.json sim/*_bin.cdx.json bench/*/*_bin.cdx.json; }
 trap cleanup EXIT
 cleanup
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cargo cyclonedx --quiet \
@@ -27,5 +27,8 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cargo cyclonedx --quiet \
   --format json --spec-version 1.5 --target "$target"
 mkdir -p target/sbom
 mv crates/wasmkeep-cli/wasmkeep_bin.cdx.json "$out"
+# The vendored SQLite is at a path of ours: say which release it is, and that
+# it is patched.
+python3 -I scripts/vendored.py sbom "$out"
 count=$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["components"]))' "$out")
 echo "$out: $count components"

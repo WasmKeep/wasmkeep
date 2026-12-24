@@ -1,0 +1,3 @@
+# Upstream's files, whose digests are checked: no change of line ends.
+vendor/** -text
+vendor/libsqlite3-sys/sqlite3/** linguist-vendored

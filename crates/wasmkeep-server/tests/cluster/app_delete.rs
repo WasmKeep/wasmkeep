@@ -65,6 +65,19 @@ pub(super) async fn app_node_following_as(
     store: &Arc<dyn ObjectStore>,
     node_version: Option<&str>,
 ) -> Result<(Node, tokio::task::JoinHandle<()>), DeployError> {
+    app_node_adjusted(id, data, store, |cluster| {
+        cluster.version = node_version.map(str::to_owned);
+    })
+    .await
+}
+
+/// [`app_node_following`], with a last change to its cluster's settings.
+pub(super) async fn app_node_adjusted(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    adjust: impl FnOnce(&mut wasmkeep_server::ClusterConfig),
+) -> Result<(Node, tokio::task::JoinHandle<()>), DeployError> {
     let app = app_ref(store);
     app.prepare_local(&wasmkeep_server::local_app_dir(data, TENANT, APP))
         .await?;
@@ -93,7 +106,7 @@ pub(super) async fn app_node_following_as(
     cluster.failover_wait = Some(Duration::ZERO);
     cluster.app = format!("{TENANT}/{APP}");
     cluster.follows_app = true;
-    cluster.version = node_version.map(str::to_owned);
+    adjust(&mut cluster);
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);

@@ -843,6 +843,21 @@ struct AppView {
     unopened: std::sync::atomic::AtomicBool,
 }
 
+/// An encrypted app whose upgrade floor, the object `key`, does not say that it
+/// is: a node that may not read its data keys would take it for one that is not.
+fn unmarked(key: &str, marked: bool, report: &AppReport) -> Option<Problem> {
+    let state = report.encryption.as_ref()?.state;
+    (!marked && state.starts_with("encrypted")).then(|| {
+        problem(
+            spelled(key),
+            "encryption",
+            "the app is encrypted, and this object does not say so (its line `state-sealed`): a \
+             node that may not read the app's state-keys/ would write in the clear. Run \
+             `wasmkeep state seal` again, which writes the line and changes nothing else",
+        )
+    })
+}
+
 /// Where the app's data keys and what says how it stands are.
 fn state_keys_folder(root: &StateRoot) -> String {
     format!(
@@ -1228,11 +1243,15 @@ impl Run {
         report.recorded_head = recorded_head == Some(true);
         let key = app_format::floor::key_of(&root);
         match self.read(&key, MAX_RECORD).await {
-            Read::Body(body) => match app_format::floor::decode(Some(&body)) {
-                Ok(floor) => report.floor = floor.map(|f| f.to_string()),
+            Read::Body(body) => match app_format::floor::decode_record(Some(&body)) {
+                Ok(record) => {
+                    report.floor = record.map(|record| record.floor.to_string());
+                    let marked = record.is_some_and(|record| record.sealed);
+                    self.add(unmarked(&key, marked, report));
+                }
                 Err(e) => self.add([problem(spelled(&key), "format", e.to_string())]),
             },
-            Read::Absent => {}
+            Read::Absent => self.add(unmarked(&key, false, report)),
             Read::Failed(why, lost) => self.add([failed(spelled(&key), "format", why, lost)]),
         }
         Some(AppView {

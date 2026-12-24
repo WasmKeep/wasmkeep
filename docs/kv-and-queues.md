@@ -184,6 +184,11 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   **With a policy on, hold the map before any restore**, `actor restore`
   of one shard included: a change may be in flight that nobody started
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **Set no `expire-after-idle` on the store's class or the directory's.** From 0.18.3
+  the limit does not apply to a map. Before, a node deletes each shard, the keeper and
+  the directory that nobody used for that long: the keys read as absent, and the map
+  takes writes as a new one
+  ([has it happened?](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map)).
 - **An `aside` range** left by a `repair` is reopened or dropped with
   `admin.clear_aside(highest, shard, lo, how)` while the map is held.
 - **After restoring an app with a sharded store, hold the map and run `check`**

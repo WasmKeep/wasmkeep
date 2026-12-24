@@ -121,6 +121,8 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -3833,37 +3835,57 @@ async fn a_lapsed_lease_ends_every_hold_for_good() {
 
 /// While the resolver works on an entry, the set is not empty: a drain must
 /// not report `drained`, nor a clean stop go on, in the middle of it.
+/// Whichever pass took the entry, the one asked for here or the node's own
+/// loop: a pass that finds the set taken returns at once, and says nothing of
+/// what the other one still works on.
 #[tokio::test]
 async fn the_pending_set_is_not_empty_while_an_entry_is_being_resolved() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
-    a.identity().await.unwrap();
-    wait_lease_valid(&a).await;
-    let x = ActorAddress::new("t", "c", "x").unwrap();
-    let key = a.owner_key(&x);
-    // Its wait is over: the next read that finds no record ends it.
-    a.pending.push(PendingEntry::Unresolved {
-        key: key.to_string(),
-        generation: 1,
-        before: None,
-        until_ms: now_ms(),
-    });
-    // The resolver waits for the actor's lock, held here.
-    let lock = a.pending.lock_of(&key);
-    let held = lock.lock().await;
-    let pass = tokio::spawn({
-        let a = Arc::clone(&a);
-        async move { a.retry_pending().await }
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !a.nothing_pending(),
-        "empty while an entry is being resolved"
-    );
-    drop(held);
-    pass.await.unwrap();
-    // No record: the acquire never landed, the entry ends.
-    assert!(a.nothing_pending());
+    for taken_by_the_loop in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let a = fast_node("a", &store);
+        a.identity().await.unwrap();
+        wait_lease_valid(&a).await;
+        let x = ActorAddress::new("t", "c", "x").unwrap();
+        let key = a.owner_key(&x);
+        // The resolver waits for the actor's lock, held here.
+        let lock = a.pending.lock_of(&key);
+        let held = lock.lock().await;
+        // Its wait is over: the next read that finds no record ends it.
+        a.pending.push(PendingEntry::Unresolved {
+            key: key.to_string(),
+            generation: 1,
+            before: None,
+            until_ms: now_ms(),
+        });
+        let within = Duration::from_secs(10);
+        if taken_by_the_loop {
+            let taken = async {
+                while a.pending.has_entries() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(within, taken).await.unwrap();
+        }
+        // Asked once: it has the entry now, or found it taken. Nothing else
+        // runs on this thread between the push and this.
+        let mut pass = std::pin::pin!(a.retry_pending());
+        let returned = futures_util::poll!(pass.as_mut()).is_ready();
+        assert_eq!(returned, taken_by_the_loop);
+        assert!(!a.pending.has_entries(), "taken, by one or the other");
+        assert!(!a.nothing_pending(), "empty while it is being resolved");
+        drop(held);
+        let resolved = async {
+            if !returned {
+                pass.await;
+                // No record: the acquire never landed, the entry ends.
+                assert!(a.nothing_pending());
+            }
+            while !a.nothing_pending() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(within, resolved).await.unwrap();
+    }
 }
 
 /// A lapse on a node with many holds parks every one as a pending
@@ -4255,6 +4277,8 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -4447,6 +4471,8 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -4953,6 +4979,41 @@ async fn a_parked_record_is_kept_until_a_stop_releases_it() {
     let record = owner_record(&store, &key).await;
     assert_eq!((record.holder, record.generation), (None, generation));
     assert!(a.nothing_pending());
+}
+
+/// A hold that ends counts as in flight before it leaves the live set: at no
+/// moment is it in neither, with its release still due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_that_ends_is_in_flight_before_it_leaves_the_live_set() {
+    for dropped in [true, false] {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let a = fast_node("a", &store);
+        a.identity().await.unwrap();
+        wait_lease_valid(&a).await;
+        let x = ActorAddress::new("t", "c", "x").unwrap();
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        assert!(a.nothing_pending());
+        let (ended, counted) = a.pending.with_live_set_locked(|in_flight| {
+            let ended = tokio::task::spawn_blocking(move || {
+                if dropped {
+                    drop(hold);
+                } else {
+                    tokio::runtime::Handle::current().block_on(hold.release());
+                }
+            });
+            // It cannot leave the live set, which is locked here.
+            let from = std::time::Instant::now();
+            while in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && from.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (ended, in_flight.load(std::sync::atomic::Ordering::SeqCst))
+        });
+        assert_eq!(counted, 1, "dropped: {dropped}");
+        ended.await.unwrap();
+        until("nothing pending", async || a.nothing_pending()).await;
+    }
 }
 
 /// ADR 0024, section 1: a hold whose node lease lapsed since it was
@@ -6030,6 +6091,7 @@ async fn an_older_answer_does_not_replace_the_format_read_since() {
 struct LaggingList {
     inner: Arc<dyn ObjectStore>,
     fail_move_deletes: std::sync::atomic::AtomicBool,
+    fail_move_gets: std::sync::atomic::AtomicBool,
     move_modified_ms: u64,
     move_list_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     lag: std::sync::atomic::AtomicBool,
@@ -6044,6 +6106,7 @@ impl LaggingList {
         Arc::new(Self {
             inner: Arc::new(object_store::memory::InMemory::new()),
             fail_move_deletes: std::sync::atomic::AtomicBool::new(false),
+            fail_move_gets: std::sync::atomic::AtomicBool::new(false),
             move_modified_ms: now_ms() / 1_000 * 1_000,
             move_list_gate: Mutex::default(),
             lag: std::sync::atomic::AtomicBool::new(false),
@@ -6096,6 +6159,16 @@ impl ObjectStore for LaggingList {
         location: &StorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if location.as_ref().contains("/moves/")
+            && self
+                .fail_move_gets
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "read refused".into(),
+            });
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -7215,6 +7288,8 @@ fn node_info(id: &str) -> NodeInfo {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -9281,6 +9356,78 @@ async fn move_tie_warning_waits_for_a_successful_delete() {
         assert_eq!(text().matches("same time").count(), 1, "{}", text());
         assert!(text().contains("older CLI"), "{}", text());
         assert_eq!(cluster.moves().len(), 1);
+    }
+    .with_subscriber(subscriber)
+    .await;
+}
+
+/// A move request whose key cannot be read is not started on, and the log
+/// says so, once, when that has lasted three periods; a move already begun
+/// goes on. Read again, it starts; gone, it is forgotten.
+#[tokio::test]
+async fn a_move_request_that_cannot_be_read_waits_and_is_said_once() {
+    use tracing::instrument::WithSubscriber as _;
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    async {
+        let store = LaggingList::new();
+        let cluster = fast_node("a", &(store.clone() as Arc<dyn ObjectStore>));
+        let intent = control::MoveIntent {
+            tenant: "t".into(),
+            app: "default".into(),
+            class: "room".into(),
+            name: "x".into(),
+            target: "node-b".into(),
+            id: None,
+            written_at_ms: now_ms(),
+        };
+        cluster.write_move_for_tests(&intent, true).await;
+        cluster.set_moves_for_tests(vec![intent.clone()]);
+        let refuse = |on| {
+            store
+                .fail_move_gets
+                .store(on, std::sync::atomic::Ordering::SeqCst);
+        };
+        let said = || {
+            String::from_utf8_lossy(&logs.0.lock().unwrap())
+                .matches("cannot read the request")
+                .count()
+        };
+        refuse(true);
+        assert!(!cluster.move_stands(&intent).await);
+        assert_eq!(said(), 0, "said at the first failure");
+        assert!(cluster.move_still_stands(&intent.slot()).await);
+        tokio::time::sleep(cluster.heartbeat_period() * 3).await;
+        for _ in 0..3 {
+            assert!(!cluster.move_stands(&intent).await);
+        }
+        assert_eq!(said(), 1);
+        assert_eq!(
+            cluster.moves(),
+            std::slice::from_ref(&intent),
+            "forgotten unread"
+        );
+
+        refuse(false);
+        assert!(cluster.move_stands(&intent).await);
+        cluster.write_move_for_tests(&intent, false).await;
+        assert!(!cluster.move_still_stands(&intent.slot()).await);
+        assert!(cluster.moves().is_empty());
     }
     .with_subscriber(subscriber)
     .await;

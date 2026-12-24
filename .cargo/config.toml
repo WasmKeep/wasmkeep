@@ -1,0 +1,7 @@
+# "1" builds SQLite as published, without the changes of
+# vendor/libsqlite3-sys/stops.rs, in every build of this repository, the
+# release's too. For a new SQLite that cannot wait until they were read against
+# it: vendor/libsqlite3-sys/README.md, "In a hurry". A variable of the shell
+# goes before it, to build one way or the other once.
+[env]
+WASMKEEP_UPSTREAM_SQLITE = "0"

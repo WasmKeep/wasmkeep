@@ -76,6 +76,14 @@ filter = 'package(wasmkeep-storage) & test(=wal::snapshot_tests::a_snapshot_acro
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
+# With WASMKEEP_EVERY_STOP=1 (ci.yml, "Every stop"), some 90,000 runs of a
+# statement, each stopped at another place: about two minutes in a debug
+# build on a workstation, seconds without it. Ended after ten minutes if it
+# hangs.
+filter = 'package(wasmkeep-storage) & binary(=sqlite_stops)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.default.overrides]]
 # The soak (bench/soak.sh) runs for its configured time, 30 minutes to 12
 # hours, and failover waits production lease timings: reported when slow,
 # never ended for it.

@@ -848,7 +848,7 @@ pub(super) fn render_page(
     family(
         &mut out,
         "wasmkeep_expiry_kept_total",
-        "Idle-expiry candidates kept, by reason (the record changed since the listing, an alarm, a socket, active here, or failed).",
+        "Idle-expiry candidates kept, by reason (the record changed since the listing, an alarm, a part of a sharded map, a socket, active here, already deleted, or failed).",
         &m.expiry_kept,
     );
     family(
@@ -1103,6 +1103,12 @@ pub(super) fn render_page(
             "counter",
             "Wake-ups of an actor whose companion this node held (ADR 0041), by tenant, app and outcome.",
             &m.placement_apart,
+        ),
+        (
+            "wasmkeep_state_keys_denied",
+            "gauge",
+            "1 while this node may not read how an app is encrypted in the bucket (ADR 0051), by tenant and app.",
+            &m.state_keys_denied,
         ),
         (
             "wasmkeep_placement_spread_total",

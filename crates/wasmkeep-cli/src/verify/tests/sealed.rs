@@ -124,6 +124,31 @@ async fn a_flipped_byte_is_named() {
     }
 }
 
+/// The floor of an encrypted app says that it is, for the nodes that may not
+/// read its data keys.
+#[tokio::test]
+async fn an_encrypted_app_whose_floor_does_not_say_so_is_a_problem() {
+    use wasmkeep_cluster::app_format::floor;
+    let (store, key, _) = sealed(Use::Sealed).await;
+    let at = Key::from("p/q/formats/acme/shop/floor");
+    let marked = store.get(&at).await.unwrap().bytes().await.unwrap();
+    let record = floor::decode_record(Some(&marked)).unwrap().unwrap();
+    assert!(record.sealed);
+    let plain = floor::encode(record.floor);
+    store.put(&at, plain.into()).await.unwrap();
+    for keys in [&[][..], &[&key]] {
+        let report = check_with(&store, false, keys).await;
+        finding(&report, false, at.as_ref(), &["state-sealed", "state seal"]);
+        assert_eq!(report.apps[0].floor, Some(record.floor.to_string()));
+    }
+    store.delete(&at).await.unwrap();
+    let report = check_with(&store, false, &[&key]).await;
+    finding(&report, false, at.as_ref(), &["state-sealed"]);
+    store.put(&at, marked.into()).await.unwrap();
+    let report = check_with(&store, false, &[&key]).await;
+    assert!(report.whole(), "{}", report.to_text());
+}
+
 /// Plain objects while the app is converted, and after.
 #[tokio::test]
 async fn plain_objects_are_counted_and_refused_once_the_app_takes_none() {
@@ -428,11 +453,14 @@ async fn an_app_that_is_not_encrypted_is_verified_as_before() {
         .get(&Key::from(format!("{KEYS}current")))
         .await
         .unwrap();
-    // The line and four objects, for the one object of the sample.
-    assert_eq!(counted.objects_read - shallow.objects_read, 4);
+    // The line and four objects, for the one object of the sample; and the
+    // floor, which this app had none of before it was encrypted.
+    let floor = Key::from("p/q/formats/acme/shop/floor");
+    let floor = sealed.get(&floor).await.unwrap();
+    assert_eq!(counted.objects_read - shallow.objects_read, 5);
     assert_eq!(
         counted.bytes_read - shallow.bytes_read,
-        3 * 32 + line.meta.size
+        3 * 32 + line.meta.size + floor.meta.size
     );
 }
 

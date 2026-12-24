@@ -80,6 +80,9 @@ python3 -I scripts/check-versions.py
 # The toolchain image pins the tools CI builds the examples with.
 step 'toolchain image pins'
 python3 -I scripts/check-toolchain.py
+# SQLite is upstream's, and the advisories are read for its version.
+step 'vendored SQLite'
+python3 -I scripts/vendored.py check
 
 # Keep the synchronous storage and actor runtime below the server's networking
 # and cluster layers. Check declared dependencies before feature unification.
@@ -125,7 +128,8 @@ channels_room=false; shard_check=false; agg_check=false; metrics_delta=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false; sdk_zig=false; sdk_d=false; sdk_moonbit=false
 for path in "${changed[@]}"; do
   case "$path" in
-    Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|examples/*|sdks/*|wit/*|crates/wasmkeep-wit/*)
+    vendor/*.md) ;;
+    Cargo.toml|Cargo.lock|vendor/*|rust-toolchain.toml|.cargo/*|examples/*|sdks/*|wit/*|crates/wasmkeep-wit/*)
       rust=true; everything=true ;;
     crates/*/*|bench/compare/*|bench/roomload/*|bench/ledgerload/*|bench/shardload/*|bench/aggload/*)
       rust=true
@@ -384,6 +388,7 @@ if $full; then
   msrv=$(sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml)
   step MSRV; cargo +"$msrv" check --workspace --all-targets --locked
   step dependencies; cargo deny check; ./scripts/licenses.sh >/dev/null
+  cargo deny --manifest-path vendor/upstream/Cargo.toml --config deny.toml check
   step 'CLI reference'; ./scripts/cli-reference.sh --check
   step 'docs site'; ./scripts/docs-site.sh >/dev/null
 fi

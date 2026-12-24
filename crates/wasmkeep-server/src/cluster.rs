@@ -42,6 +42,7 @@ mod placing;
 pub(crate) mod pool_claims;
 mod process;
 pub(crate) mod removing;
+pub(crate) mod sealing;
 mod signing;
 mod view;
 pub(crate) mod witness;
@@ -94,6 +95,9 @@ pub(crate) const SERVED_BY: &str = "x-wasmkeep-node";
 pub(crate) const INTERNAL: &str = "x-wasmkeep-internal";
 /// How far a signature's timestamp may be from this node's clock.
 const SIGNATURE_WINDOW_MS: u64 = 60_000;
+/// Most DELETEs of replaced alarm entries of one app under way on a node
+/// while their actors go on; past it, an actor waits for its own.
+pub(crate) const ALARM_DELETES: usize = 64;
 
 /// [`ClusterConfig::late_landing`] by default: the `object_store` client's
 /// default request timeout, the longest a request it sent may stay open.
@@ -244,6 +248,9 @@ pub struct ClusterConfig {
     /// This node reads the app's secrets from the bucket (heartbeat line
     /// 10, ADR 0016); `false` with `--no-secrets`.
     pub reads_secrets: bool,
+    /// What an app whose state is encrypted in the bucket asks of this node
+    /// (ADR 0051): its secrets keys.
+    pub sealing: sealing::SealingConfig,
     /// The WasmKeep version this node announces and judges other nodes'
     /// versions and the app's upgrade floor by (ADR 0043): `None` for
     /// this build's ([`crate::VERSION`]). Tests set it to stand for a node
@@ -410,6 +417,7 @@ impl ClusterConfig {
             snapshot_retry_min: crate::replica::SNAPSHOT_RETRY_MIN,
             restore_budget: crate::replica::RESTORE_BUDGET,
             reads_secrets: true,
+            sealing: sealing::SealingConfig::default(),
             version: None,
             failover_wait: None,
             failover_wait_max: crate::http::ServeLimits::default().max_connections / 4,
@@ -582,6 +590,9 @@ pub(crate) fn rendezvous<'a>(
         .max_by_key(|node| (weight(node), *node))
 }
 
+/// Heartbeat periods a move request's key goes unread before the log says so.
+const MOVE_UNREAD_PERIODS: u32 = 3;
+
 /// This node's cluster membership and lease client.
 pub(crate) struct Cluster {
     pub(crate) node_id: String,
@@ -701,7 +712,7 @@ pub(crate) struct Cluster {
     /// Records idle expiry deleted or found deleted (#471).
     pub(crate) expired_deleted: crate::actor::DeletedRecords,
     /// Records of actors this node's idle expiry kept for an alarm found
-    /// in their database (#633, #634): skipped while listed at the version
+    /// in their database (#633, #634), or as a part of a sharded map: skipped while listed at the version
     /// the release of that hold wrote.
     pub(crate) expired_alarmed: crate::actor::DeletedRecords,
     /// Record keys this node holds for an idle pass now.
@@ -757,6 +768,8 @@ pub(crate) struct Cluster {
     no_alarm_peers: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// See [`Cluster::secrets_blocked`].
     secrets_blocked: std::sync::atomic::AtomicBool,
+    /// How the app's state is encrypted in the bucket (ADR 0051).
+    sealing: Arc<sealing::Sealing>,
     /// See [`Cluster::stopping`].
     stopping: std::sync::atomic::AtomicBool,
     /// Placement at wake-up is on ([`ClusterConfig::placement`]).
@@ -781,6 +794,9 @@ pub(crate) struct Cluster {
     renewals: wasmkeep_cluster::node_lease::Renewals,
     /// How long one node lease write may take ([`lease_attempt`]).
     pub(crate) lease_attempt: Duration,
+    /// Room for the DELETEs of replaced alarm entries their actors do not
+    /// wait for ([`ALARM_DELETES`]).
+    pub(crate) alarm_deletes: Arc<tokio::sync::Semaphore>,
     /// This node's lease validity, shared with every hold.
     pub(crate) validity: Arc<NodeValidity>,
     /// Run when a lease write finds the lease had run out, before every
@@ -888,6 +904,9 @@ pub(crate) struct Cluster {
     /// or the intent expires. The timestamp is monotonic, not the bucket's
     /// whole-second last-modified time.
     deleted_moves: Mutex<Vec<(control::MoveIntent, std::time::Instant)>>,
+    /// Move requests whose key this node cannot read, by key: since when, and
+    /// whether the log says so ([`Self::note_move_read`]).
+    unread_moves: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     /// Delete requests this node ended, kept out of [`Self::deletes`] until
     /// they expire, likewise.
     ended_deletes: Mutex<Vec<control::DeleteIntent>>,
@@ -1233,6 +1252,14 @@ impl Cluster {
         if !config.withhold_witness && transport.tls.is_some() {
             membership.set_witness_enabled(true);
         }
+        let sealing = Arc::new(sealing::Sealing::new(
+            &store,
+            &StateRoot::new(&config.prefix, root.tenant(), root.app()),
+            config.sealing.clone(),
+            lease_attempt(&config.lease),
+        ));
+        let said = Arc::clone(&sealing);
+        membership.set_sealed_source(Box::new(move || said.said()));
         let skew = config.lease.max_skew_ms();
         let cluster = Arc::new(Self {
             serves: serves.to_owned(),
@@ -1338,11 +1365,13 @@ impl Cluster {
             suspects: Mutex::new(HashMap::new()),
             no_alarm_peers: Mutex::new(HashMap::new()),
             secrets_blocked: std::sync::atomic::AtomicBool::new(false),
+            sealing,
             stopping: std::sync::atomic::AtomicBool::new(false),
             lease_config: config.lease,
             lease_every: lease_every(config.heartbeat, &config.lease),
             renewals: renewals(config.heartbeat, &config.lease),
             lease_attempt: lease_attempt(&config.lease),
+            alarm_deletes: Arc::new(tokio::sync::Semaphore::new(ALARM_DELETES)),
             validity: Arc::new(NodeValidity::new()),
             lapse_hook: std::sync::OnceLock::new(),
             lease_stop: tokio::sync::watch::Sender::new(false),
@@ -1396,6 +1425,7 @@ impl Cluster {
             view_shape: Mutex::new(None),
             view_changed: tokio::sync::Notify::new(),
             deleted_moves: Mutex::new(Vec::new()),
+            unread_moves: Mutex::default(),
             ended_deletes: Mutex::new(Vec::new()),
             ended_restores: Mutex::new(Vec::new()),
             multi_app_missing: Mutex::new(Vec::new()),
@@ -1602,6 +1632,15 @@ impl Cluster {
             .map(|_| ())
     }
 
+    /// Waits, until `deadline` at most, for the DELETEs of alarm entries
+    /// that go on behind their actors: `true` once none is under way. An
+    /// entry left would keep its actor from idle expiry until it is due.
+    pub(crate) async fn alarm_deletes_done(&self, deadline: tokio::time::Instant) -> bool {
+        let all = u32::try_from(ALARM_DELETES).unwrap_or(u32::MAX);
+        let all = self.alarm_deletes.acquire_many(all);
+        matches!(tokio::time::timeout_at(deadline, all).await, Ok(Ok(_)))
+    }
+
     /// Removes exactly `entry` of `address` from the index (absent is fine).
     /// Callers check the rules first: it is no longer named by the actor's
     /// replicated state (R2), and not from a newer owner (R3).
@@ -1753,7 +1792,7 @@ impl Cluster {
             .collect();
         // This node, unless it drains; and always if no other node is
         // left, so no entry is nobody's shard.
-        if (delivers(&self.node_id, None) && !self.secrets_blocked()) || nodes.is_empty() {
+        if (delivers(&self.node_id, None) && !self.refuses_app()) || nodes.is_empty() {
             nodes.push(self.node_id.clone());
         }
         nodes.sort_unstable();
@@ -2650,6 +2689,18 @@ impl Cluster {
         }
     }
 
+    /// Tests: writes `intent`'s request, or deletes it, in the bucket alone.
+    #[cfg(test)]
+    pub(crate) async fn write_move_for_tests(&self, intent: &control::MoveIntent, stands: bool) {
+        use wasmkeep_cluster::control::Keys as _;
+        let done = if stands {
+            self.control_keys.put_empty(&intent.key()).await
+        } else {
+            self.control_keys.delete(&intent.key()).await
+        };
+        assert!(done.is_ok(), "{done:?}");
+    }
+
     /// Tests: the move requests this node last read ([`Self::moves`]).
     #[cfg(test)]
     pub(crate) fn set_moves_for_tests(&self, moves: Vec<control::MoveIntent>) {
@@ -2968,6 +3019,73 @@ impl Cluster {
         )
         .await
         .map_err(|_| "restore read timed out".to_owned())?
+    }
+
+    /// Whether move request `intent` still stands in the bucket, read now
+    /// (one GET): this node's copy is as old as its last listing, up to a
+    /// period, or a minute if the announcement of the request's end was
+    /// lost. One that ended (done, or replaced by a later one) is forgotten
+    /// here: acted on, it would take the actor back to where an earlier
+    /// request sent it (ADR 0017, amendment of 2026-12-24). `None`: the
+    /// read failed, said once in the log if it goes on.
+    async fn read_move(&self, intent: &control::MoveIntent) -> Option<bool> {
+        use wasmkeep_cluster::control::Keys as _;
+        let read = self.bounded_control().get_body(&intent.key()).await;
+        self.note_move_read(intent, read.as_ref().err());
+        let stands = read.ok()?.is_some();
+        if !stands {
+            self.control
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .moves
+                .retain(|m| m != intent);
+            tracing::debug!(actor = %crate::logging::named(&intent.name), target = %intent.target, "move: the request ended meanwhile; not acted on");
+        }
+        Some(stands)
+    }
+
+    /// Whether to start on move request `intent` ([`Self::read_move`]). A
+    /// read that fails: not now, the next pass asks again.
+    pub(crate) async fn move_stands(&self, intent: &control::MoveIntent) -> bool {
+        self.read_move(intent).await == Some(true)
+    }
+
+    /// Whether a request of `slot` ([`control::MoveIntent::slot`]) still
+    /// stands, for a move already begun. A read that fails does not end it:
+    /// the request stood when the move began, and its sockets are closed.
+    pub(crate) async fn move_still_stands(&self, slot: &str) -> bool {
+        for intent in self.moves().iter().filter(|m| m.slot() == slot) {
+            if self.read_move(intent).await != Some(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Notes a read of `intent`'s key: one that has failed for
+    /// [`MOVE_UNREAD_PERIODS`] is said once, since the move waits for it.
+    fn note_move_read(
+        &self,
+        intent: &control::MoveIntent,
+        error: Option<&wasmkeep_cluster::lease::BucketError>,
+    ) {
+        let standing: Vec<String> = self.moves().iter().map(control::MoveIntent::key).collect();
+        let mut unread = self.unread_moves.lock().unwrap_or_else(|p| p.into_inner());
+        unread.retain(|key, _| standing.contains(key));
+        let key = intent.key();
+        let Some(error) = error else {
+            unread.remove(&key);
+            return;
+        };
+        let (since, said) = unread
+            .entry(key)
+            .or_insert_with(|| (std::time::Instant::now(), false));
+        if !*said && since.elapsed() >= self.heartbeat_period() * MOVE_UNREAD_PERIODS {
+            *said = true;
+            tracing::warn!(app = %crate::logging::named(&format!("{}/{}", self.root.tenant(), self.root.app())), actor = %crate::logging::named(&format!("{}/{}", intent.class, intent.name)), target = %intent.target, for_s = since.elapsed().as_secs(), %error, "move: this node cannot read the request, so it does not carry it out; it tries again every heartbeat period until the request expires, 5 minutes after it was written");
+        } else {
+            tracing::debug!(%error, "reading a move request failed; tried again later");
+        }
     }
 
     /// Keeps one request per actor, deleting the others before reporting ties.

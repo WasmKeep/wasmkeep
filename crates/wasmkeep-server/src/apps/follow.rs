@@ -43,6 +43,10 @@ pub struct AppReads {
     /// deploy that requires a value, made just after the secret was set,
     /// must not run on this node before it has the secret.
     read: tokio::sync::Notify,
+    /// The change marker's bodies read so far, each one another than the one
+    /// before, and what wakes whoever waits for the next.
+    marker_moves: AtomicU64,
+    marker_moved: tokio::sync::Notify,
     /// Whether a secrets follower runs for this app.
     secrets_follower: AtomicBool,
     /// The count of reads the secrets follower has finished a pass for.
@@ -68,6 +72,21 @@ impl AppReads {
     pub(crate) fn read_now(&self) {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.read.notify_one();
+    }
+
+    /// How many times the change marker read differently.
+    pub(crate) fn marker_moves(&self) -> u64 {
+        self.marker_moves.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once it did again (at once if that was not yet waited for).
+    pub(crate) async fn marker_moved(&self) {
+        self.marker_moved.notified().await;
+    }
+
+    fn marker_moves_now(&self) {
+        self.marker_moves.fetch_add(1, Ordering::SeqCst);
+        self.marker_moved.notify_one();
     }
 
     /// The secrets follower runs: the deploy follower waits for it.
@@ -141,7 +160,20 @@ impl AppRef {
     /// `every` (or at once when the service asks, see
     /// [`ActorService::deploy_seq`]), and swaps classes in at event
     /// boundaries when it changes. Runs until the service is dropped.
+    ///
+    /// Beside it, in a cluster, it follows how the app's state is encrypted.
     pub async fn follow(self, service: ActorService, every: Duration) {
+        let Some(cluster) = service.cluster() else {
+            return self.follow_deploys(service, every).await;
+        };
+        let state_keys = cluster.follow_state_keys(service.app_reads(), every);
+        tokio::select! {
+            () = self.follow_deploys(service, every) => {}
+            () = state_keys => {}
+        }
+    }
+
+    async fn follow_deploys(self, service: ActorService, every: Duration) {
         // No actor is acquired until a check for the app's tombstone made
         // while this node's lease was valid finds none (ADR 0028, section
         // 5): a node whose lease is written after `app delete` read the
@@ -175,6 +207,8 @@ impl AppRef {
         let mut backoff: Option<Duration> = None;
         // Checks in a row that could not read this node's own marker files.
         let mut local_failures = 0_u32;
+        // The change marker as last read (`None`: not yet).
+        let mut last_marker: Option<Option<Vec<u8>>> = None;
         loop {
             let mut woken = false;
             match backoff {
@@ -209,8 +243,12 @@ impl AppRef {
             // below, and an old one is read again next period.
             let marker = if watch.reads_marker() {
                 let marker = self.change_marker().await.map_err(|_| ());
-                if marker.is_ok() {
+                if let Ok(body) = &marker {
                     reads.marker_read();
+                    if last_marker.as_ref() != Some(body) {
+                        last_marker = Some(body.clone());
+                        reads.marker_moves_now();
+                    }
                 }
                 marker
             } else {

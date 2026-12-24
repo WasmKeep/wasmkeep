@@ -31,7 +31,7 @@ use wasmkeep_server::{DEFAULT_HEARTBEAT, LeaseConfig};
 #[path = "../tests/support/operations.rs"]
 mod operations;
 
-use operations::{ASLEEP, AWAKE, Bed, FIRST, Observed, Pace, Settings, TAKEOVER};
+use operations::{ALARMS, ASLEEP, AWAKE, Bed, FIRST, Observed, Pace, Settings, TAKEOVER};
 
 struct Args {
     delays: Vec<u64>,
@@ -87,6 +87,7 @@ async fn measured(delay: Duration, repeats: usize) -> Vec<Observed> {
     ];
     for name in &names {
         seen.extend(operations::awake(&awake, name).await);
+        seen.extend(operations::alarms(&awake, &format!("{name}-alarmed")).await);
         seen.extend(operations::asleep(&asleep, name).await);
     }
     seen.extend(operations::takeovers(&dying, &names).await);
@@ -124,7 +125,7 @@ fn main() {
         "commit {commit}, {} repeats, milliseconds: median (smallest to largest)\n\n| Operation |",
         args.repeats
     );
-    let operations = [&[FIRST], &AWAKE[..], &ASLEEP[..], &[TAKEOVER]].concat();
+    let operations = [&[FIRST], &AWAKE[..], &ALARMS[..], &ASLEEP[..], &[TAKEOVER]].concat();
     let mut rows: Vec<String> = operations
         .iter()
         .map(|operation| format!("| {operation} |"))

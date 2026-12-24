@@ -42,8 +42,23 @@ files ([how](../cluster-deploying.md#when-the-current-version-is-lost)).
 `wasmkeep backup restore` and `actor restore` now read
 `formats/<tenant>/<app>/state-keys/` in the bucket they write to, for any app, and
 are refused where the credentials may not. If yours are limited by prefix, allow
-GET and LIST there. No release encrypts an app yet, so nothing else changes for a
-restore, and backups are written as by 0.18.
+GET and LIST there. Nothing else changes for an
+app that you do not encrypt: its backups are written as by 0.18.
+
+## If you mean to encrypt an app's state
+
+The upgrade encrypts nothing and stops nothing. Before you run `wasmkeep state seal`
+for an app, see that every node of it may GET and LIST
+`formats/<tenant>/<app>/state-keys/`: credentials that are limited by prefix may not
+reach there.
+
+- A node says so: a warning in its log at start, and `wasmkeep_state_keys_denied` at 1
+  for the app. It serves the app as before, until `state seal` has begun on it.
+- `wasmkeep cluster diagnose --bucket URL --app TENANT/APP`, on each node, names the
+  right that is missing.
+
+[All that must be true first](encrypted-state.md): rights, keys, jobs, and a copy of
+the key.
 
 ## `actor restore`
 

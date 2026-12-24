@@ -1558,6 +1558,9 @@ wasmkeep-floor 1
 
 each line ending in a newline, the version in decimal without leading
 zeros (`0.9`). It names the lowest minor version allowed to serve the app.
+(An app whose state is encrypted has one more line there, which no node or
+writer of a version that does not read it ever meets:
+[ADR 0051](0051-actor-state-encrypted-in-the-bucket.md), section 9.)
 
 - Read by every node at start since 0.8.1, after the bucket check and
   before its first lease write. A floor above the binary's own minor

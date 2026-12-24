@@ -20,6 +20,7 @@
 
 use crate::lease::{BucketError, Clock};
 use crate::node_lease::{NodeLeaseObject, NodeState};
+use crate::sealed_state::SealedState;
 
 /// Listing heartbeats (and, in tests, writing them unconditionally).
 #[allow(async_fn_in_trait)]
@@ -137,6 +138,9 @@ pub struct NodeInfo {
     /// that was restored wait before it runs (capability word
     /// `restore-wait`, ADR 0058, section 1.2).
     pub can_restore_wait: bool,
+    /// It opens and seals the history of an encrypted app, and has a secrets
+    /// key for it (capability word `sealed-state`, ADR 0051, section 9).
+    pub can_sealed_state: bool,
     /// It reads manifest format 8, the per-class placement keys `apart` and
     /// `spread` (heartbeat line 11, `apart`, ADR 0043, section 2): a deploy
     /// that writes one is refused while a live node lacks it. `false` from
@@ -254,6 +258,10 @@ pub struct NodeInfo {
     /// Only a live node's says anything: a `released` or `fenced` object
     /// keeps the last payload its node wrote.
     pub load: Option<Load>,
+    /// Which keys of an encrypted app it has, and how it stands (format 3, a
+    /// payload line after the load, `sealed-state ...`, ADR 0051); `None`
+    /// from a node that writes none, or when that line is malformed.
+    pub sealed_state: Option<SealedState>,
 }
 
 /// Payload line 10 (format 3): how much a node runs, as of its last
@@ -491,6 +499,12 @@ impl NodeInfo {
             out.push_str(&load.line());
             out.push('\n');
         }
+        // Found by its first word, wherever it is after the capability words:
+        // a reader of before takes one line there, and only a load's.
+        if let Some(sealed) = &self.sealed_state {
+            out.push_str(&sealed.line());
+            out.push('\n');
+        }
         out.into_bytes()
     }
 
@@ -511,7 +525,9 @@ impl NodeInfo {
         let drain = lines.next().and_then(DrainState::parse);
         let reads_secrets = lines.next() == Some("secrets");
         let words = Self::words(lines.next());
-        let load = lines.next().and_then(Load::parse);
+        let rest: Vec<&str> = lines.collect();
+        let load = rest.first().copied().and_then(Load::parse);
+        let sealed_state = rest.iter().copied().find_map(SealedState::parse);
         Some(Self {
             id,
             address,
@@ -538,6 +554,7 @@ impl NodeInfo {
             can_load_moves: words.can_load_moves,
             can_incarnations: words.can_incarnations,
             can_restore_wait: words.can_restore_wait,
+            can_sealed_state: words.can_sealed_state,
             can_apart: words.can_apart,
             can_genfloor: words.can_genfloor,
             can_witness: words.can_witness,
@@ -558,6 +575,7 @@ impl NodeInfo {
             instance: lease.instance,
             lease: Some(lease.state),
             load,
+            sealed_state,
         })
     }
 }
@@ -578,7 +596,7 @@ impl NodeInfo {
     /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
     /// `connect-postgres-transactions`,
     /// `records-removed`, `traces`, `wasi3`, `pool-total`, `load-moves`, `incarnations`,
-    /// `restore-wait`).
+    /// `restore-wait`, `sealed-state`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -615,6 +633,7 @@ impl NodeInfo {
             (self.can_load_moves, crate::rebalance::by_load::WORD),
             (self.can_incarnations, crate::incarnation::WORD),
             (self.can_restore_wait, crate::restore_wait::WORD),
+            (self.can_sealed_state, crate::sealed_state::WORD),
         ]
         .into_iter()
         .filter_map(|(has, word)| has.then_some(word))
@@ -645,6 +664,7 @@ impl NodeInfo {
             reads_secrets: false,
             lease: None,
             load: None,
+            sealed_state: None,
             can_take: words.contains(&"take"),
             can_front: words.contains(&"front"),
             can_handoff: words.contains(&"handoff"),
@@ -661,6 +681,7 @@ impl NodeInfo {
             can_load_moves: words.contains(&crate::rebalance::by_load::WORD),
             can_incarnations: words.contains(&crate::incarnation::WORD),
             can_restore_wait: words.contains(&crate::restore_wait::WORD),
+            can_sealed_state: words.contains(&crate::sealed_state::WORD),
             can_apart: words.contains(&"apart"),
             can_genfloor: words.contains(&"genfloor"),
             can_witness: words.contains(&"witness"),
@@ -768,6 +789,19 @@ impl std::fmt::Debug for LoadFn {
     }
 }
 
+/// Reads, as a heartbeat is built, whether the node announces `sealed-state`
+/// and what it says of an encrypted app ([`Membership::set_sealed_source`]).
+pub type SealedSource = Box<dyn Fn() -> (bool, Option<SealedState>) + Send + Sync>;
+
+/// A [`SealedSource`], printable.
+struct SealedFn(SealedSource);
+
+impl std::fmt::Debug for SealedFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SealedFn")
+    }
+}
+
 /// Heartbeats for one node, and the view of the others.
 #[derive(Debug)]
 pub struct Membership<D, C> {
@@ -791,6 +825,8 @@ pub struct Membership<D, C> {
     /// from `load_source` as each payload is built (the last read kept).
     load: std::sync::Mutex<Option<Load>>,
     load_source: std::sync::OnceLock<LoadFn>,
+    /// The word and the payload line `sealed-state` (ADR 0051), as read.
+    sealed_source: std::sync::OnceLock<SealedFn>,
     /// Published on line 11 as `place` (ADR 0041, section 9).
     place: bool,
     /// Published on line 11 as `load-moves` (ADR 0057, section 10).
@@ -835,6 +871,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             process: None,
             load: std::sync::Mutex::new(None),
             load_source: std::sync::OnceLock::new(),
+            sealed_source: std::sync::OnceLock::new(),
             pool_claims: std::sync::Mutex::default(),
             place: false,
             load_moves: false,
@@ -977,6 +1014,13 @@ impl<D: Directory, C: Clock> Membership<D, C> {
         let _ = self.load_source.set(LoadFn(source));
     }
 
+    /// Reads from `source`, as each heartbeat is built, what it says of an
+    /// encrypted app. Without one, or while it gives nothing, a heartbeat is
+    /// what it was before there was such a line. The first source set stays.
+    pub fn set_sealed_source(&self, source: SealedSource) {
+        let _ = self.sealed_source.set(SealedFn(source));
+    }
+
     /// What this node's next heartbeats say on payload line 10, if set (as
     /// last read, with a source).
     pub fn load(&self) -> Option<Load> {
@@ -1046,6 +1090,8 @@ impl<D: Directory, C: Clock> Membership<D, C> {
     fn info(&self) -> NodeInfo {
         let drain = Some(self.drain_state());
         let load = self.load_now();
+        let sealed = self.sealed_source.get().map(|source| (source.0)());
+        let (can_sealed_state, sealed_state) = sealed.unwrap_or_default();
         NodeInfo {
             id: self.id.clone(),
             address: self.address.clone(),
@@ -1072,6 +1118,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_load_moves: self.load_moves,
             can_incarnations: true,
             can_restore_wait: true,
+            can_sealed_state,
             can_apart: true,
             // Only a node of the version that reads the generation floor
             // (ADR 0045, section 5): one of an older version, or one whose
@@ -1104,6 +1151,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             instance: self.instance.clone(),
             lease: None,
             load,
+            sealed_state,
         }
     }
 

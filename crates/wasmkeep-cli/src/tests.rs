@@ -703,6 +703,8 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_sealed_state: false,
+        sealed_state: None,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,

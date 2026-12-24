@@ -3164,6 +3164,61 @@ async fn a_move_waits_for_a_target_past_its_horizon() {
     drop(nodes);
 }
 
+/// A move request is read again before it is acted on (ADR 0017, amendment
+/// of 2026-12-24). An operator moves an edge from c to b, then on to a. a
+/// listed the first request, and no listing lands on it since: it still has
+/// that request when the edge arrives, reads that it ended and forgets it.
+/// The edge stays on a. Before, a moved it back to b, where it stayed: the
+/// later request was done and deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_ended_does_not_take_the_actor_back() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, of_a, _) = three_live_past_their_load(&store, &dirs).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let edge = edge_on("a", &[]);
+    asked_on(c, "c", &edge).await;
+    // b's take waits, so the first request stands until a listed it.
+    b.service.hold_takes_for_tests(true);
+    let first = request_move_of(&store, "edge", &edge, "b").await;
+    let listed = || a.service.moves_listed_for_tests() == ["b"];
+    assert!(
+        wait_until(listed, Duration::from_secs(10)).await,
+        "a never listed the first request"
+    );
+    // No listing of the requests lands on a from now on, the one it makes
+    // every 20 periods included.
+    *of_a.delay_lists_of.lock().unwrap() = Some(("/moves".to_owned(), Duration::from_secs(600)));
+    b.service.hold_takes_for_tests(false);
+    eventually("the first move ended", async || {
+        store.head(&first).await.is_err()
+            && holder(&store, "edge", &edge).await.as_deref() == Some("b")
+    })
+    .await;
+    assert!(listed(), "a no longer has the first request");
+    let second = request_move_of(&store, "edge", &edge, "a").await;
+    eventually("the second move ended", async || {
+        store.head(&second).await.is_err()
+    })
+    .await;
+    // Only the read of its key makes a forget it.
+    eventually("a acted on the first request, or forgot it", async || {
+        a.service.moves_listed_for_tests().is_empty()
+            || holder(&store, "edge", &edge).await.as_deref() != Some("a")
+    })
+    .await;
+    // And a pass later the edge is still there.
+    let passes = a.service.rebalance_passes_holding();
+    eventually("a made its passes, or lost the edge", async || {
+        a.service.rebalance_passes_holding() >= passes + 2
+            || holder(&store, "edge", &edge).await.as_deref() != Some("a")
+    })
+    .await;
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("a"));
+    drop(nodes);
+}
+
 /// A node that got an event from another node never refuses it on the word
 /// of a hint (ADR 0040, amendments of 2026-11-22 and 2026-12-23). c moves
 /// an edge home to a, which still remembers c as its owner: beside the

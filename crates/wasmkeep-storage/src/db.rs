@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::guest_functions::{GuestStops, WAL_UNREAD};
+use crate::guest_functions::{GuestStops, Look, WAL_UNREAD};
 use crate::wal::{BoundaryChanges, BoundaryPlan, CaptureError, Changes, WalBoundary, WalCapture};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -531,9 +531,10 @@ fn prepare_guest<'c>(
     conn: &'c Connection,
     sql: &str,
     ddl_seen: &AtomicBool,
+    stops: &GuestStops,
 ) -> Result<rusqlite::Statement<'c>, SqlError> {
     ddl_seen.store(false, Ordering::Relaxed);
-    let stmt = conn.prepare(sql)?;
+    let stmt = stops.prepares(|| conn.prepare(sql))?;
     if ddl_seen.load(Ordering::Relaxed) && (names_reserved(sql) || renames_onto_bare(sql)) {
         return Err(SqlError::new(
             crate::SqlErrorKind::NotAllowed,
@@ -806,6 +807,46 @@ fn is_busy(e: &rusqlite::Error) -> bool {
     )
 }
 
+/// The SQLite of this build ([`check_sqlite`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sqlite {
+    /// Changed as `vendor/libsqlite3-sys/stops.rs` says.
+    Changed,
+    /// As published: the build was told so (`WASMKEEP_UPSTREAM_SQLITE=1`). Some
+    /// statements run past an event's limits.
+    AsPublished,
+}
+
+/// Which SQLite is linked, if it is the one this build is to have. For a node
+/// to ask as it starts.
+pub fn check_sqlite() -> Result<Sqlite, SqlError> {
+    let id: String =
+        Connection::open_in_memory()?.query_row("SELECT sqlite_source_id()", [], |r| r.get(0))?;
+    let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
+    expected_sqlite(&id, unchanged)
+}
+
+/// `MARK` of `vendor/libsqlite3-sys/stops.rs`, in place of a source id's last
+/// digits.
+const SQLITE_MARK: &str = "alt1";
+
+fn expected_sqlite(id: &str, unchanged: bool) -> Result<Sqlite, SqlError> {
+    match (id.ends_with(SQLITE_MARK), unchanged) {
+        (true, false) => return Ok(Sqlite::Changed),
+        (false, true) => return Ok(Sqlite::AsPublished),
+        _ => {}
+    }
+    let why = if unchanged {
+        "with WasmKeep's changes, and was to be without"
+    } else {
+        "without WasmKeep's changes, so that some statements would run past their limits"
+    };
+    Err(SqlError::new(
+        crate::SqlErrorKind::Internal,
+        format!("this build has SQLite {id}, {why}: build it again with the SQLite in vendor/"),
+    ))
+}
+
 impl ActorDb {
     fn open(path: &Path, config: &StorageConfig) -> Result<Self, StorageError> {
         let max_db_bytes = config.max_db_bytes;
@@ -915,6 +956,15 @@ impl ActorDb {
             });
         }
 
+        // Interrupts a guest statement past its deadline or the event's SQL
+        // CPU budget (0: none set). The statement runs on this thread, so
+        // the thread's CPU clock is its time.
+        let deadline = Arc::new(AtomicU64::new(0));
+        let guest_stops = Arc::<GuestStops>::default();
+        let budget = crate::guest_functions::Budget {
+            deadline: Arc::clone(&deadline),
+            guest: Arc::clone(&guest_stops),
+        };
         let internal = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&internal);
         let commit_seen = Arc::new(AtomicBool::new(false));
@@ -925,11 +975,22 @@ impl ActorDb {
         let rollback = Arc::clone(&rollback_seen);
         let ddl_seen = Arc::new(AtomicBool::new(false));
         let ddl = Arc::clone(&ddl_seen);
+        let mut look = Look::new(&budget);
+        let prepares = Arc::clone(&guest_stops);
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
             if flag.load(Ordering::Relaxed) {
                 // Host statements run with triggers and foreign keys off
                 // (`internal`): nothing of the guest's runs in one.
                 return Authorization::Allow;
+            }
+            // Asked for each subquery (a view) that is folded into the query,
+            // which walks all of it again. The answer reads "not authorized":
+            // [`Self::guest`] says why it was given.
+            if matches!(ctx.action, AuthAction::Select)
+                && prepares.preparing.load(Ordering::Relaxed)
+                && look.stops(|_| false)
+            {
+                return Authorization::Deny;
             }
             if matches!(
                 ctx.action,
@@ -967,15 +1028,6 @@ impl ActorDb {
         }))
         .map_err(open_err)?;
 
-        // Interrupts a guest statement past its deadline or the event's SQL
-        // CPU budget (0: none set). The statement runs on this thread, so
-        // the thread's CPU clock is its time.
-        let deadline = Arc::new(AtomicU64::new(0));
-        let guest_stops = Arc::<GuestStops>::default();
-        let budget = crate::guest_functions::Budget {
-            deadline: Arc::clone(&deadline),
-            guest: Arc::clone(&guest_stops),
-        };
         crate::guest_functions::register(
             &conn,
             &budget,
@@ -1006,35 +1058,24 @@ impl ActorDb {
             rolled_back.rolled_back.store(true, Ordering::Relaxed);
         }))
         .map_err(open_err)?;
-        let mut checked = Instant::now();
+        let mut look = Look::new(&budget);
         conn.progress_handler(
             PROGRESS_STEPS,
             Some(move || {
-                if budget.guest.off() {
-                    return false;
-                }
-                // Most calls only read the clock: the system calls of a
-                // check are paid once in CHECK_EVERY.
-                let now = Instant::now();
-                if now.duration_since(checked) < CHECK_EVERY {
-                    return false;
-                }
-                checked = now;
-                if budget.spent() {
-                    return true;
-                }
-                let max = cap.load(Ordering::Relaxed);
-                if max == 0 {
-                    return false;
-                }
-                let len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
-                let from = &budget.guest.wal_from;
-                if from.load(Ordering::Relaxed) == WAL_UNREAD {
-                    from.store(len, Ordering::Relaxed);
-                }
-                let full = len > max.max(from.load(Ordering::Relaxed));
-                stopped.store(full, Ordering::Relaxed);
-                full
+                look.stops(|guest| {
+                    let max = cap.load(Ordering::Relaxed);
+                    if max == 0 {
+                        return false;
+                    }
+                    let len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+                    let from = &guest.wal_from;
+                    if from.load(Ordering::Relaxed) == WAL_UNREAD {
+                        from.store(len, Ordering::Relaxed);
+                    }
+                    let full = len > max.max(from.load(Ordering::Relaxed));
+                    stopped.store(full, Ordering::Relaxed);
+                    full
+                })
             }),
         )
         .map_err(open_err)?;
@@ -1483,7 +1524,7 @@ impl ActorDb {
         let stops = Arc::clone(&self.guest_stops);
         let rollback = Arc::clone(&self.rollback_seen);
         self.guest(|conn| {
-            let stmt = prepare_guest(conn, sql, &ddl_seen)?;
+            let stmt = prepare_guest(conn, sql, &ddl_seen, &stops)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
             watch(&stmt, wal.as_ref(), &wal_cap, &stops);
             stops
@@ -1605,6 +1646,7 @@ impl ActorDb {
         self.guest_stops.rollback.store(false, Ordering::Relaxed);
         self.rollback_seen.store(false, Ordering::Relaxed);
         let mut result = f(&self.conn);
+        let stopped = self.guest_stops.stopping.load(Ordering::Relaxed);
         self.guest_stops.cpu_deadline.store(0, Ordering::Relaxed);
         self.deadline.store(0, Ordering::Relaxed);
         self.wal_cap.store(0, Ordering::Relaxed);
@@ -1634,9 +1676,11 @@ impl ActorDb {
         self.sql_cpu_used += Duration::from_nanos(thread_cpu_ns().saturating_sub(cpu_start));
         let wal_stopped = self.wal_stopped.swap(false, Ordering::Relaxed);
         result.map_err(|e| {
-            if wal_stopped && e.message.contains("interrupted") {
+            // Told to stop, SQLite may name another error on its way out.
+            let stopped = stopped || e.message.contains("interrupted");
+            if wal_stopped && stopped {
                 wal_full_error(self.wal_full_why())
-            } else if e.message.contains("out of memory") {
+            } else if !stopped && e.message.contains("out of memory") {
                 // Also what SQLite answers for a statement compiled to more
                 // instructions than its cap.
                 SqlError::new(
@@ -1644,11 +1688,11 @@ impl ActorDb {
                     "the statement is too large, or needs more memory than SQLite may use \
                      on this node; work on less at once",
                 )
-            } else if e.message.contains("interrupted") && self.guest_stops.is_cut() {
+            } else if stopped && self.guest_stops.is_cut() {
                 event_cut()
-            } else if e.message.contains("interrupted") && self.sql_cpu_used >= self.max_sql_cpu {
+            } else if stopped && self.sql_cpu_used >= self.max_sql_cpu {
                 self.sql_cpu_spent()
-            } else if e.message.contains("interrupted") {
+            } else if stopped {
                 SqlError::new(
                     crate::SqlErrorKind::QuotaExceeded,
                     format!(
@@ -1670,6 +1714,7 @@ impl ActorDb {
     fn ready(&mut self) -> Result<(), SqlError> {
         self.guest_stops.writes.store(false, Ordering::Relaxed);
         self.guest_stops.committing.store(false, Ordering::Relaxed);
+        self.guest_stops.stopping.store(false, Ordering::Relaxed);
         if !self.guest_stops.stuck.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -1741,9 +1786,10 @@ impl ActorDb {
         // a transaction makes nothing durable, and `synchronous` could not
         // be restored inside the transaction it opened.
         let tx_seen = Arc::clone(&self.tx_seen);
+        let stops = Arc::clone(&self.guest_stops);
         let controls = self.guest(|conn| {
             tx_seen.store(false, Ordering::Relaxed);
-            conn.prepare(sql)?;
+            stops.prepares(|| conn.prepare(sql))?;
             Ok(tx_seen.load(Ordering::Relaxed))
         })?;
         if controls {
@@ -1795,9 +1841,10 @@ impl ActorDb {
             )
         };
         let commit_seen = Arc::clone(&self.commit_seen);
+        let stops = Arc::clone(&self.guest_stops);
         let ended = self.guest(|conn| {
             commit_seen.store(false, Ordering::Relaxed);
-            let mut stmt = conn.prepare(sql)?;
+            let mut stmt = stops.prepares(|| conn.prepare(sql))?;
             // Decided before it runs: any other statement would land in the
             // open transaction, not durably.
             if !commit_seen.load(Ordering::Relaxed) {
@@ -1881,7 +1928,7 @@ impl ActorDb {
         let stops = Arc::clone(&self.guest_stops);
         let rollback = Arc::clone(&self.rollback_seen);
         self.guest(|conn| {
-            let stmt = prepare_guest(conn, sql, &ddl_seen)?;
+            let stmt = prepare_guest(conn, sql, &ddl_seen, &stops)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
             watch(&stmt, wal.as_ref(), &wal_cap, &stops);
             stops
@@ -2321,10 +2368,6 @@ pub enum ReservedUse {
 /// returns a row: the steps that compute one row all run, however few this
 /// says.
 const PROGRESS_STEPS: std::ffi::c_int = 100;
-/// Time between two checks of a statement's budgets and of the WAL's size.
-/// A thread's CPU time runs no faster than the clock, so this adds no more
-/// than itself to what a statement can overrun.
-const CHECK_EVERY: Duration = Duration::from_millis(1);
 
 // SQLite limits on guest connections: each bounds what one statement can
 // make SQLite allocate or compute. SQLite applies the column, argument and
@@ -2643,6 +2686,165 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code
 
     use super::*;
+
+    #[test]
+    fn a_build_with_another_sqlite_is_refused() {
+        let built = check_sqlite().unwrap();
+        let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
+        assert_eq!(built == Sqlite::AsPublished, unchanged);
+        // The mark is the one that the build puts there.
+        let changes = include_str!("../../../vendor/libsqlite3-sys/stops.rs");
+        let mark = format!("const MARK: &str = \"{SQLITE_MARK}\";");
+        assert_eq!(changes.matches(&mark).count(), 1);
+        for (id, unchanged, fits) in [
+            ("2026-10-16 14:45:20 555e07ef33f6alt1", false, true),
+            ("2026-10-16 14:45:20 555e07ef33f6ca76", false, false),
+            ("2026-10-16 14:45:20 555e07ef33f6ca76", true, true),
+            ("2026-10-16 14:45:20 555e07ef33f6alt1", true, false),
+        ] {
+            assert_eq!(expected_sqlite(id, unchanged).is_ok(), fits, "{id}");
+        }
+    }
+
+    /// Statements of the guest's, the host's authorizer and limits around them,
+    /// stopped at every look: each answers as a stop, not as something that
+    /// is not allowed, also where SQLite prepares statements of its own inside
+    /// it. In a transaction, a write takes all of it with it.
+    #[test]
+    fn a_guests_statement_stopped_at_any_look_is_a_stop() {
+        if check_sqlite().unwrap() == Sqlite::AsPublished {
+            // It looks at the return too, and may answer a stop for what is done.
+            println!("SKIPPED, SQLite as published: {}:{}", file!(), line!());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        // As the handler of `open`, but asked before each step.
+        let budget = crate::guest_functions::Budget {
+            deadline: Arc::clone(&db.deadline),
+            guest: Arc::clone(&db.guest_stops),
+        };
+        let mut look = Look::new(&budget);
+        db.conn
+            .progress_handler(1, Some(move || look.stops(|_| false)))
+            .unwrap();
+        for sql in [
+            "CREATE TABLE t (a PRIMARY KEY, b)",
+            "CREATE VIEW v AS SELECT a, b FROM t",
+            "CREATE VIEW w AS SELECT x.a FROM v x, v y",
+            "CREATE VIRTUAL TABLE f5 USING fts5(a)",
+            "CREATE VIRTUAL TABLE f4 USING fts4(a)",
+            "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)",
+            "INSERT INTO t VALUES (1, 'one two'), (2, 'two three')",
+            "INSERT INTO f5 SELECT b FROM t",
+            "INSERT INTO f4 SELECT b FROM t",
+            "INSERT INTO r SELECT a, a, a + 1 FROM t",
+        ] {
+            db.exec(sql, &[]).unwrap();
+        }
+        db.end_event().unwrap();
+        let all = |db: &mut ActorDb| -> Vec<Rows> {
+            let read = [
+                "SELECT * FROM t",
+                "SELECT rowid, a FROM f5",
+                "SELECT docid, a FROM f4",
+                "SELECT * FROM r",
+                "SELECT count(*), sum(length(block)) FROM f5_data",
+                "SELECT count(*) FROM f4_segdir",
+            ];
+            read.map(|sql| db.query(sql, &[]).unwrap()).into()
+        };
+        let mut before = all(&mut db);
+        let mut stops = 0;
+        for (sql, writes) in [
+            ("INSERT INTO t VALUES (3, 'three')", true),
+            ("INSERT INTO f5 VALUES ('three four')", true),
+            ("DELETE FROM f5 WHERE rowid = 1", true),
+            ("INSERT INTO f4 VALUES ('three four')", true),
+            ("DELETE FROM f4 WHERE docid = 1", true),
+            ("UPDATE r SET x1 = x1 + 1 WHERE id = 1", true),
+            (
+                "SELECT rowid FROM f5 WHERE f5 MATCH 'two' ORDER BY rank",
+                false,
+            ),
+            ("SELECT docid FROM f4 WHERE f4 MATCH 'two'", false),
+            ("SELECT id FROM r WHERE x0 > 1", false),
+            ("SELECT count(*) FROM w", false),
+        ] {
+            let run = |db: &mut ActorDb| {
+                if writes {
+                    db.exec(sql, &[]).map(drop)
+                } else {
+                    db.query(sql, &[]).map(drop)
+                }
+            };
+            // By itself last: it ends by writing.
+            for in_transaction in [true, false] {
+                for at in 1.. {
+                    if in_transaction {
+                        db.exec("BEGIN", &[]).unwrap();
+                        db.exec("INSERT INTO t VALUES (9, 'mine')", &[]).unwrap();
+                    }
+                    db.guest_stops.looks_left.store(at, Ordering::Relaxed);
+                    let ran = run(&mut db);
+                    let left = db.guest_stops.looks_left.swap(0, Ordering::Relaxed);
+                    let what = format!("{sql}: look {at}, transaction {in_transaction}");
+                    if let Err(e) = &ran {
+                        assert_eq!(e.kind, crate::SqlErrorKind::QuotaExceeded, "{what}: {e:?}");
+                        let lost = in_transaction && writes;
+                        assert_eq!(db.transaction_aborted, lost, "{what}");
+                        stops += 1;
+                    }
+                    if in_transaction && ran.is_ok() {
+                        db.exec("ROLLBACK", &[]).unwrap();
+                    }
+                    db.end_event().unwrap();
+                    if ran.is_ok() {
+                        assert!(left > 0, "{what}: a stop was not answered");
+                        break;
+                    }
+                    assert_eq!(all(&mut db), before, "{what}");
+                    db.end_event().unwrap();
+                }
+                before = all(&mut db);
+                db.end_event().unwrap();
+            }
+        }
+        assert!(stops > 1000, "{stops} stops");
+    }
+
+    /// Told to stop, a statement is told so at every look until it ends, and
+    /// the next one starts afresh.
+    #[test]
+    fn a_stop_lasts_until_the_statement_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        let budget = crate::guest_functions::Budget {
+            deadline: Arc::clone(&db.deadline),
+            guest: Arc::clone(&db.guest_stops),
+        };
+        let mut look = Look::new(&budget);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(look.stops(|_| true));
+        // At once, and though nothing asks for it any more.
+        assert!(look.stops(|_| false));
+        // One statement in it drops the error, and another would go on.
+        let err = db
+            .guest(|conn| {
+                budget.guest.stopping.store(true, Ordering::Relaxed);
+                let prepares = &budget.guest;
+                prepares.prepares(|| conn.prepare("SELECT 1")).unwrap_err();
+                // What a running statement prepares is not refused.
+                conn.prepare("SELECT 1").unwrap();
+                let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                            WHERE x < 1000) SELECT count(*) FROM c";
+                conn.query_row(many, [], |_| Ok(()))?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, crate::SqlErrorKind::QuotaExceeded, "{err:?}");
+        db.query("SELECT 1", &[]).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

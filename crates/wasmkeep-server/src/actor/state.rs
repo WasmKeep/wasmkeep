@@ -975,6 +975,10 @@ impl ActorState {
                     "this node cannot open the app's secrets".into(),
                 ));
             }
+            // The same for how its state is encrypted (ADR 0051).
+            if let Some(why) = cluster.sealing().refusal() {
+                return Err(OwnershipError::Refused(why));
+            }
             // Every event and every job that takes the actor for a purpose
             // of its own comes here first, on a hold it finds as on one it
             // acquires: found on a judgement's, it is activity all the same.
@@ -1158,6 +1162,7 @@ impl ActorState {
                             | crate::replica::ReplicaError::Witness(_) => {
                                 OwnershipError::Unavailable(e.to_string())
                             }
+                            crate::replica::ReplicaError::Keys(why) => OwnershipError::Refused(why),
                             _ => OwnershipError::Broken(e.to_string()),
                         })
                     }
@@ -1974,7 +1979,7 @@ impl ActorState {
             return Err(format!("removing the actor's files: {e}"));
         }
         // Only once the delete is in the bucket.
-        self.retire_alarm_entry(stale).await;
+        self.retire_alarm_entry_now(stale).await;
         if !files_removed {
             // The old files are still here: give the actor up, so its
             // next event restores from the bucket, which sets them
@@ -2692,7 +2697,7 @@ impl ActorState {
                         crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed after a durable delete; the bucket records it empty anyway");
                     }
                     self.after_durable_delete(empty).await;
-                    self.retire_alarm_entry(stale).await;
+                    self.retire_alarm_entry_now(stale).await;
                     self.live = None;
                     self.db = None;
                     // Flushed: the reset is the acknowledged head (ADR

@@ -1011,6 +1011,11 @@ back since, the command says that the change **may** have moved rows, and refuse
 It does so too where the directory's class has `writes = "peer-held"`: leave that
 class `strict`, the default.
 
+**Keep the clock of the machine that runs `wasmkeep backup` right** (NTP). With
+`actor restore --from`, the moment is the one at which the backup began, by that clock.
+More than 30 s fast, it can place a backup after a split or a merge that it does not
+hold.
+
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. For the keeper and the directory, it says so
 when it cannot tell whether a change ran at the moment, and goes on. **It does not see a node's own `--env`, nor a secret:** a
@@ -1157,6 +1162,68 @@ now.)
 | `grant`, `ungranted`, `orphan` | Put back the keeper, or the shard named, to a point where it agrees with the other side (the keeper's `status` and the shards' `status` name the change). |
 | `silent`, `no-keeper`, `no-map` | Make the actor reachable, then check again. |
 | `beyond`, `no-number` | Give the highest number `wasmkeep actor list --map` prints. |
+
+### When an idle limit deleted parts of a map
+
+**Up to 0.18.2,** `expire-after-idle` on a class of a sharded map deletes its shards,
+its keeper and its directory one by one, each once nobody has used it for that long
+([idle expiry](../cluster-operations.md#idle-expiry)). A shard's keys then read as
+absent (`404`), and it takes new writes. The history goes at the same time, whatever
+the retention window: **only a backup has the rows.** From 0.18.3 the limit does not
+apply to a map.
+
+**First stop it.** Take the limit off **both** classes of the map, the shards' and the
+directory's, with one deploy. The nodes take it without a restart:
+
+```bash
+wasmkeep deploy --app acme/shop --bucket s3://live/prod \
+  --expire-after-idle kv= --expire-after-idle directory=
+```
+
+or take the lines out of the project file and deploy. Then upgrade. An upgrade alone
+stops it only once *every* node runs 0.18.3: until then an older one can go on deleting.
+
+**Has it happened?**
+
+- The log of the nodes: `deleted after being idle`, with the name of a shard
+  (`kv/users.3`), a keeper (`kv/users`) or a directory (`directory/shard:users`).
+  `wasmkeep_actor_deletes_total{how="expired"}` counts them with those of every other
+  class.
+- `Admin::summary` says `last_ended` 0 for a map that has more than one range: the
+  keeper was deleted, and maybe nothing else.
+- `check` tells little. It says `no-map` without the directory, and `unnamed` for a
+  shard that began again in a map that was split. **It says `clean` when the only shard
+  of a map was deleted, when the keeper was, or once `setup` has made a new map.**
+
+**Only the keeper is gone, and every key is there:** no row is lost, and none is at
+risk. Lift the limit and go on. `setup` makes the keeper again and leaves the map as it
+is. It counts its changes from the start, and the shards refuse a number that they have
+seen: the next splits or merges end without effect, one for each that the map has had.
+Ask again until one is made.
+
+**Rows are gone:**
+
+1. Hold the map (step 1 above). Export what each shard holds now (`wasmkeep actor
+   export`): the writes that the map has taken since.
+2. Find the newest backup from before the first of those log lines: `wasmkeep backup
+   list`, where each run's id begins with its time.
+3. Put back **every** actor of the map from that one run: the shards, the keeper and
+   the directory. One shard alone does not fit what the others have become. **The
+   directory needs `wasmkeep` 0.18.3:** before, the command does not find it in the
+   backup.
+
+   ```bash
+   for actor in kv/users.0 kv/users.1 kv/users directory/shard:users; do
+     wasmkeep actor restore "$actor" --app acme/shop --bucket s3://live/prod \
+       --from s3://archive/prod --run 20261220T030000Z-1f0c2d3e
+   done
+   ```
+
+   From 0.19 the command may ask for `--accept-old-rows`, since the keeper was deleted
+   and cannot vouch for the time before. It is right here: all go back together. Or put
+   back the whole app (`wasmkeep backup restore`).
+4. Go on as after any restore: `check`, then `repair`, until it is clean. Then write
+   the newer rows of step 1 again, and lift the hold.
 
 ## Inspect one actor
 
@@ -1369,7 +1436,11 @@ also delete it. Start the nodes again when the check has passed.
    above 0, as after any removal of an ended actor, such a file is set
    aside as `<name>.db.replaced` instead).
 4. **Start the nodes** with `--bucket` naming the restored prefix, and
-   with the same node ids as before.
+   with the same node ids as before. Not before the copy is complete: until
+   `formats/` is there, nothing says that an app is encrypted. For such an
+   app, a data directory that was kept also remembers how far its encryption
+   went: if the copy is older than that, the node refuses the app, and its log
+   names the file to remove.
 5. **Check**: `wasmkeep cluster status` lists every node live, and the
    deployed version and `seq` of the backup. Request a few actors you
    know.
