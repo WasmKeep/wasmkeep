@@ -35,12 +35,18 @@ as long as the history is kept, so nothing that needs an old tenure could show.
 - All three write modes, `strict`, `batched` and `peer-held`, and both ownership
   record formats: a strict and a batched class in the app with the recorded head
   too, not only in the other one.
-- Every actor writes at least once a second, so that its tenure passes several
-  snapshots (one every 64 segments) and collections.
+- A third of the actors write steadily, once a second; a third write the same but
+  pause for 30 s every 3 minutes; a third pause once, at half of the tenure. Steady
+  writes are not enough: on 0.18.4 a `peer-held` actor takes no snapshot while they
+  last, so nothing of its history is collected, and a first attempt at this cell
+  found nothing for that reason.
 - **Shown, not assumed:** just before each kill, the listing of the history of every
   actor on that node is kept. The kill counts for an actor only if its tenure is
-  older than the retention **and** no object of the first minute of that tenure is
-  left. At least 10 actors of each mode at each kill, or the cell is void.
+  older than the retention, a snapshot was taken in it **and** no object of the first
+  minute of that tenure is left. At least 10 actors of each mode at each kill, or
+  the cell is void.
+- **Reported for every restore:** how many segments it replayed. More than 64 in any
+  mode is a finding.
 - Half of the actors get a write in the first second of their tenure and half only
   after ten seconds: what an ownership record says of the head depends on it.
 - A clean stop of a node once, after the same wait, beside the kills: the two take

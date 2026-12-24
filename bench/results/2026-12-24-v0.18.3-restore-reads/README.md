@@ -95,6 +95,14 @@ of their tenure asked for a position whose objects the history collection had si
 removed. `cluster verify --deep` called them whole. The other cells could not show it:
 their history was kept longer than any tenure lasted. [Verdict](b-verdict.txt).
 
+## Found on the way: `peer-held` actors that take no snapshot
+
+An actor is meant to take a snapshot every 64 segments, so that a restore replays
+fewer than that. In the four cells no strict or batched ledger replayed more than 64,
+in 1,496 restores. Of 710 restores of `peer-held` ones 571 did, up to 1,140 segments: under steady writes such an actor always has a segment on its way to the
+bucket, and a snapshot waits for a moment without one. Its history is not collected
+either while that lasts.
+
 ## Not shown
 
 What the node waits for in the rest of the stall. Whether it is the same with larger
