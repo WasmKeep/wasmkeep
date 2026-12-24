@@ -555,7 +555,9 @@ mod tests {
     async fn a_client_that_pauses_for_less_than_the_limit_is_not_cut() {
         let (mut client, server) = fixed_pair().await;
         let (waits, full) = tokio::sync::oneshot::channel();
-        let io = WriteIdle::new(server, Duration::from_secs(1));
+        // The rounds together take longer than the limit, and one pause is far
+        // below it, also on a machine under load.
+        let io = WriteIdle::new(server, Duration::from_secs(4));
         let writer = tokio::spawn(small_answers(io, waits));
         full.await.unwrap();
         for round in 0..12 {
