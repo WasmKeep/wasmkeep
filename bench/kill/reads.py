@@ -5,7 +5,7 @@ measured, early and late.
     reads.py CELL_DIR [--csv FILE]
 
 CELL_DIR holds events-[abc].jsonl (node.py) and, for each node n: sample-n.jsonl
-(sample.py), p1-n.log to p4-n.log (getprobe) and curl-n.log (curlprobe.py). For every kill and surviving
+(sample.py), p1-n.log to p5-n.log (getprobe) and curl-n.log (curlprobe.py). For every kill and surviving
 node it takes the 14 s to 40 s after the kill, when the restores run. "Early" is
 kills 2 to 4, "late" the last five; "slower" is a late median at least 1.5 times
 the early one, over nodes b and c (the load generator runs beside a). Prints the
@@ -104,7 +104,7 @@ def main():
     kills = sorted((e["at_ms"], n) for n in "abc" for e in map(json.loads, open(args.cell / f"events-{n}.jsonl", encoding="utf-8"))
                    if e["event"] == "kill")
     samples = {n: [json.loads(line) for line in open(args.cell / f"sample-{n}.jsonl", encoding="utf-8")] for n in "abc"}
-    probes = {n: {p: probe(args.cell / f"{p}-{n}.log") for p in ("p1", "p2", "p3", "p4")} for n in "abc"}
+    probes = {n: {p: probe(args.cell / f"{p}-{n}.log") for p in ("p1", "p2", "p3", "p4", "p5")} for n in "abc"}
     plain = {n: curls(args.cell / f"curl-{n}.log") for n in "abc"}
     rows = []
     for number, (at, dead) in enumerate(kills, 1):
@@ -132,15 +132,16 @@ def main():
         print("VOID: fewer than 15 kills")
     if alone and beside and beside >= SLOWER * alone:
         print("VOID: the probes disturb what they measure")
-    node, p1, p2, p3, p4, rtt = (slower[k] for k in ("restore_read_ms", "p1_ms", "p2_ms", "p3_ms", "p4_ms", "rtt_ms"))
+    node, p1, p2, p3, p4, p5, rtt = (slower[k] for k in ("restore_read_ms", "p1_ms", "p2_ms", "p3_ms", "p4_ms", "p5_ms", "rtt_ms"))
     fits = [text for good, text in (
         (not node, "not slower: nothing to name in this cell"),
         (node and p1 and rtt, "the link"),
         (node and p1 and not rtt, "the bucket, for everybody"),
         (node and not p1 and p4, "the bucket, for keys with a long history beside them"),
+        (node and not p1 and not p4 and p5, "the bucket, for objects nobody has read before"),
         (node and not p1 and not p2 and p3 and slower["throttled_ms"], "the CPU limit (cell C must confirm it)"),
         (node and not p1 and p2 and p3, "the bucket or the link, under many reads at once"),
-        (node and not (p1 or p2 or p3 or p4), "the node itself"),
+        (node and not (p1 or p2 or p3 or p4 or p5), "the node itself"),
     ) if good]
     print("rows of the table that fit:", "; ".join(fits) or "none")
     return 0

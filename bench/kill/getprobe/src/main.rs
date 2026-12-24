@@ -18,7 +18,9 @@
 //! The object is 1.2 KB, written at the start under `PREFIX/probe/` and left
 //! there with the rest of the test's prefix. With `--history`, it is instead
 //! an object already under that prefix (relative to PREFIX), chosen again each
-//! minute from the first page of its listing.
+//! minute from the first page of its listing. With `--fresh yes` beside it, each
+//! object under that prefix is read once, in the order it was written, and never
+//! again: what a restore does. It then keeps up with the writes.
 //!
 //! One line per read: `start_ms total_us in_flight status turn`, and once a
 //! second `# start_ms sockets N`, the process's open sockets.
@@ -45,6 +47,7 @@ struct Args {
     bucket: String,
     out: String,
     history: Option<String>,
+    fresh: bool,
     watch: Vec<String>,
     turn: Option<i64>,
     quiet_turn: Option<i64>,
@@ -62,6 +65,7 @@ fn args() -> Args {
         bucket: String::new(),
         out: String::new(),
         history: None,
+        fresh: false,
         watch: Vec::new(),
         turn: None,
         quiet_turn: None,
@@ -74,6 +78,7 @@ fn args() -> Args {
             "--bucket" => args.bucket = value,
             "--out" => args.out = value,
             "--history" => args.history = Some(value),
+            "--fresh" => args.fresh = value == "yes",
             "--watch" => args.watch.push(value),
             "--turn" => args.turn = Some(value.parse().unwrap()),
             "--quiet-turn" => args.quiet_turn = Some(value.parse().unwrap()),
@@ -241,12 +246,42 @@ async fn main() {
         std::future::pending::<()>().await;
     }
     let mut chosen: Option<Instant> = None;
+    let mut waiting: std::collections::VecDeque<Path> = std::collections::VecDeque::new();
+    let mut last: Option<Path> = None;
+    let mut listed: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let turn = probe.death.load(Ordering::Relaxed);
         if args.quiet_turn.is_some_and(|q| turn >= 0 && turn % 3 == q) {
+            continue;
+        }
+        if args.fresh
+            && let Some(history) = &args.history
+        {
+            if waiting.is_empty() {
+                if listed.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                    continue;
+                }
+                listed = Some(Instant::now());
+                let under = Path::from(format!("{prefix}/{history}"));
+                let found = match &last {
+                    Some(last) => probe.store.list_with_offset(Some(&under), last),
+                    None => probe.store.list(Some(&under)),
+                };
+                waiting = found
+                    .take(1000)
+                    .filter_map(|o| std::future::ready(o.ok().map(|o| o.location)))
+                    .collect()
+                    .await;
+            }
+            let Some(next) = waiting.pop_front() else {
+                continue;
+            };
+            last = Some(next.clone());
+            *probe.key.lock().unwrap() = next;
+            probe.read().await;
             continue;
         }
         if let Some(history) = &args.history

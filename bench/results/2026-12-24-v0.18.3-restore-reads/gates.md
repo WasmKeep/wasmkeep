@@ -31,8 +31,8 @@ minutes instead of an hour.
 
 ## Measured beside the node, each second, on all three servers
 
-- **Four probes**, each a process of its own, all sending the same GET: one
-  object of 1.2 KB, the average size of a history object.
+- **Five probes**, each a process of its own, all sending small GETs:
+  P1 to P3 one object of 1.2 KB, the average size of a history object.
 
   | Probe | Client | CPU | In flight |
   | --- | --- | --- | --- |
@@ -40,6 +40,13 @@ minutes instead of an hour.
   | P2 | the node's own bucket client and pool | not limited | 24, for 10 s from 15 s after each kill, and the same once between kills |
   | P3 | as P2 | inside the node's CPU limit | as P2 |
   | P4 | as P1 | not limited | 1, on a real object of a busy actor's history |
+  | P5 | as P1 | not limited | 1, each object of that history once, in the order written |
+
+  P5 was added after a trial of 7 minutes and before any cell. In that trial a
+  restore's read took 28 ms while P1 to P4 took 9 to 10 at the same moment. But
+  those four read one object over and over, and a restore reads each object once:
+  a bucket slower on objects it has not served before would have been taken for
+  the node.
 
   24 is what one of two apps can have of the 32 slots, by the documented shares.
   P2 and P3 take turns, one kill each, so that they do not load each other.
@@ -72,6 +79,7 @@ that the late median is at least 1.5 times the early one.
 | P1 slower too, the kernel's round trip as well | The link |
 | P1 slower too, the round trip not | The bucket, for everybody |
 | P1 not slower, P4 slower | The bucket, for keys with a long history beside them |
+| P1 and P4 not slower, P5 slower | The bucket, for objects nobody has read before |
 | P1 and P2 not slower, P3 slower, and time throttled grows | The CPU limit; cell C must confirm it |
 | P1 not slower, P2 and P3 slower alike | The bucket or the link under many reads at once |
 | No probe slower, the node's reads slower | The node: its pool if it opens connections during a takeover, its own work otherwise |
