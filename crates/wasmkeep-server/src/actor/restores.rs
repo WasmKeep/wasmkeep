@@ -226,7 +226,7 @@ const BROKEN_CURRENT: &str = "the app's `current` cannot be read: it is not one 
 
 /// Why a restore is not carried out after a change of its map.
 const MAP_CHANGED: &str = "this part of the map was in a change since the restore was asked for: \
-     most often a repair moved rows to it or from it, or another part of the map was put back. \
+     most often a repair moved rows to it or from it, or this or another part was put back. \
      Run check, and ask for the restore again only if it is still needed";
 
 /// How a restore ends, or waits, by the deploy that its map was held under; `None`:

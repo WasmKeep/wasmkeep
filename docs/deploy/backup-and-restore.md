@@ -1077,7 +1077,9 @@ class `strict`, the default.
 **From 0.19, run no `repair` and no `clear_aside` until the restore is done.** Both move
 or delete rows while the map is held. After a repair that this part of the map was in,
 the node refuses the restore and replaces nothing: run `check`, and ask again if it is
-still needed. **After a `clear_aside` with `Drop` it does not:** the shard that serves
+still needed. So it does after another restore of the same part. It knows this by the
+counters that the part keeps; the command warns where a class built with an old SDK
+lacks some, and a repair may then not be found out. **After a `clear_aside` with `Drop` it does not:** the shard that serves
 those rows then goes back to a moment that can lack them, and they are left in the
 histories only. A restore that was asked for is done once `wasmkeep actor restore
 --resume` says so.

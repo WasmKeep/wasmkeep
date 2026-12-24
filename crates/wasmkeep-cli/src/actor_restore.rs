@@ -425,6 +425,18 @@ async fn execute(
                 );
             }
             let part = part.ok();
+            if part
+                .as_deref()
+                .is_some_and(wasmkeep_server::map_state::is_thin)
+            {
+                eprintln!(
+                    "warning: {}/{} does not keep all the counters that show a change of the map: \
+                     its class is built with an SDK from before them. If a repair of the map runs \
+                     before this restore is done, it may not be found out.",
+                    address.class(),
+                    address.name()
+                );
+            }
             hold = Some(wasmkeep_cluster::actor_restore::Hold { seq, part });
         }
     }

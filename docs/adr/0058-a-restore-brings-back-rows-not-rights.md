@@ -85,9 +85,10 @@ nothing.
 
 - `seq` is that of the app's `current`: a hold lifted meanwhile lets a split move the rows.
 - `part` is what the member has been through, by its own database: a shard's `seen`, `ended`,
-  `asks` and the record of its change, the keeper's counters, the directory's version. A repair
-  moves rows, and changes the directory, **under** the hold. Not the head of the history: the
-  alarm of a held shard moves that every ten seconds.
+  `asks` and the record of its change, the keeper's counters, the directory's version, and its
+  incarnation. A repair moves rows, and changes the directory, **under** the hold. Not the head of
+  the history: the alarm of a held shard moves that every ten seconds. The TypeScript SDK keeps
+  the same tables. A column that an older SDK lacks stands as `?`, and the command warns.
 
 Not seen: a hold that a node's own `--env` lifts, and a `clear_aside` with `Drop`. It asks the
 shard that serves the range who it is, and deletes the other copy; if a restore of that shard

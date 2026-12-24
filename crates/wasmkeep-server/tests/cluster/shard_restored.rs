@@ -280,6 +280,35 @@ async fn a_restore_that_a_repair_overtook_is_refused() {
     let why = actor_restore_outcome(&map.store, &key, "refused").await;
     assert!(why.contains("repair"), "{why}");
 }
+/// Two restores of one shard wait, both asked for as it was: the one that is carried
+/// out makes it another, though it has the same counters again, and the second is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_restores_of_a_held_shard_one_is_carried_out() {
+    let (map, _) = Map::split_since().await;
+    let current = object_store::path::Path::from("apps/default/default/current");
+    map.store.put(&current, "v1 4 3\n".into()).await.unwrap();
+    let mut stage = actor_restore_stage_of(&map.store, "kv", "users.0").await;
+    let counters = async || {
+        let head = wasmkeep_server::history::Point::Head;
+        let (.., mut now) = actor_restore_stage_at(&map.store, "kv", "users.0", head).await;
+        wasmkeep_server::map_state::of(&mut now).unwrap()
+    };
+    let part = counters().await;
+    stage.1.hold = Some(wasmkeep_cluster::actor_restore::Hold {
+        seq: 4,
+        part: Some(part.clone()),
+    });
+    let id = "00000000000000e1";
+    let first = actor_restore_submit_of(&map.store, "kv", "users.0", id, &stage).await;
+    actor_restore_outcome(&map.store, &first, "done").await;
+    let bare = |word: &str| word.split(":life=").next().unwrap().to_owned();
+    assert_eq!(bare(&counters().await), bare(&part), "other counters");
+    let id = "00000000000000e2";
+    let second = actor_restore_submit_of(&map.store, "kv", "users.0", id, &stage).await;
+    let why = actor_restore_outcome(&map.store, &second, "refused").await;
+    assert!(why.contains("was put back"), "{why}");
+}
 /// Whether `true_now` holds within a minute.
 async fn within_a_minute(true_now: impl AsyncFn() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
