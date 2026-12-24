@@ -4,6 +4,10 @@
 //! number. In memory, so that no request hides it, on one thread as the
 //! command is. `restore_sealed ACTORS SEGMENTS MIB ROUNDS`, as
 //! `restore_fixture` has them; it prints a CSV line per restore on stderr.
+//!
+//! `restore_sealed step BYTES TIMES ROUNDS` times what is done to one object
+//! besides, alone: it is opened, its digest taken, and encrypted again. No
+//! restore is in that figure.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,12 +79,52 @@ fn empty() -> Arc<dyn ObjectStore> {
     Arc::new(InMemory::new())
 }
 
+/// What `Settled::write` does to an object whose number the target has as
+/// another key, `times` on one of `bytes`, in each of `rounds`.
+fn step(bytes: usize, times: u32, rounds: u32) -> anyhow::Result<()> {
+    use sha2::Digest as _;
+    use wasmkeep_server::sealed::{Accept, DataKey, DataKeyId, ObjectName, Opened, open, seal};
+    let keys = [1, 2].map(|n| DataKey::new(0, DataKeyId::new([n; 16]), &[n; 32]));
+    let name = ObjectName::history(&StateRoot::new("", "bench", "app"), "counter", "a", "wal/x");
+    // Of a file, only its first bytes are looked at. The rest is as good as
+    // random to a cipher and a digest whatever it is.
+    let mut file = b"LTX1".to_vec();
+    file.resize(bytes, 7);
+    let object = seal(&keys[0], &name, file)?;
+    eprintln!("what,bytes,times,round,microseconds_each");
+    for round in 1..=rounds {
+        let mut took = Duration::ZERO;
+        for _ in 0..times {
+            // The restore has read it: not part of the step.
+            let read = object.clone();
+            let began = Instant::now();
+            let opened = open([&keys[0]], &name, read, u64::MAX >> 1, Accept::SealedOnly)?;
+            let (Opened::Plain(ltx) | Opened::Sealed { ltx, .. }) = opened;
+            let digest = sha2::Sha256::digest(&ltx);
+            let again = seal(&keys[1], &name, ltx)?;
+            took += began.elapsed();
+            std::hint::black_box((digest, again));
+        }
+        let each = took.as_secs_f64() * 1e6 / f64::from(times);
+        eprintln!("step alone: open + digest + encrypt,{bytes},{times},{round},{each:.3}");
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let [first, bytes, times, rounds] = &words[..]
+        && first == "step"
+    {
+        return step(bytes.parse()?, times.parse()?, rounds.parse()?);
+    }
     let args = std::env::args().skip(1).map(|n| n.parse::<u64>());
     let args = args.collect::<Result<Vec<_>, _>>()?;
     let &[actors, segments, mib, rounds] = &args[..] else {
-        anyhow::bail!("usage: restore_sealed ACTORS SEGMENTS MIB ROUNDS");
+        anyhow::bail!(
+            "usage: restore_sealed ACTORS SEGMENTS MIB ROUNDS, or step BYTES TIMES ROUNDS"
+        );
     };
     let (live, archive) = (empty(), empty());
     for (tail, body) in [

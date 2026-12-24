@@ -359,7 +359,12 @@ has files.
   changed their data keys since. The copy keeps its own keys, so its undo run and
   its older backups still restore. What does not open under them is encrypted
   again as it is written: the output says how many objects. That takes no request
-  more, and about REENCRYPT.
+  more. It takes the processor about 1 second per GiB on one machine (a Ryzen 9
+  7950X, 61 ms for an object of 64 MiB, 3 µs for one of 1 KiB:
+  [`2026-12-23-restore-sealed-again-step.csv`](../../bench/results/2026-12-23-restore-sealed-again-step.csv)).
+  Of a whole restore in memory, where no request hides it, that was under 1 % for
+  10,000 small objects and 1.6 % for 8 databases of 64 MiB
+  ([`2026-12-23-restore-sealed-again.csv`](../../bench/results/2026-12-23-restore-sealed-again.csv)).
 - **In place**, `--secrets-key` is needed as soon as the target is encrypted,
   for a run that is not too: the state it replaces is backed up first. An app
   that was not encrypted is from then on, and neither `--abort` nor the undo run
