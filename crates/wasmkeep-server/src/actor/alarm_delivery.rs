@@ -464,21 +464,27 @@ impl ActorState {
     /// only through an upload of its own hold: another hold that finds the
     /// bucket empty lists its alarm under a fresh key before its first upload
     /// ([`Self::index_first_alarm`]). A record that names nobody at the
-    /// entry's generation or above was written after that hold ended, and a
-    /// request sent before that lands within `late_landing`
-    /// ([`crate::cluster::ClusterConfig::late_landing`]), as a delete's second
-    /// erase counts on (ADR 0009, second amendment of 2026-12-23).
+    /// entry's generation or above was written after that hold's lease ended.
+    /// Its uploads were begun before, but may go on for long after:
+    /// [`crate::cluster::ALARM_LEFTOVER_AGE`] is past them all.
     ///
-    /// **Any doubt is `false`, the ordinary delivery:** the actor held, open or
-    /// parked here; a local database, which may hold the alarm; the record
-    /// absent, unreadable, a removal's mark, naming a holder, or pointing at a
-    /// witness; a history, or a listing that failed. After the ordinary
-    /// delivery of an absent record there is one, and the next try ends here.
+    /// **Any doubt is `false`, the ordinary delivery:**
+    /// - this node's own lease is not valid (it deletes nothing);
+    /// - the actor is held, open or parked here;
+    /// - this node has a database of it, which may hold the alarm;
+    /// - the record is absent, unreadable or a removal's mark, names a holder,
+    ///   points at a witness, or names a position in a history;
+    /// - the bucket has a history, or does not say.
+    ///
+    /// After the ordinary delivery of an absent record there is one, and the
+    /// next try ends here.
     async fn nothing_left(&mut self, hint: u64) -> bool {
+        use wasmkeep_cluster::recorded_head::Position;
         let Some(cluster) = self.cluster.clone() else {
             return false;
         };
-        if self.held.is_some()
+        if !cluster.node_lease_valid()
+            || self.held.is_some()
             || self.live.is_some()
             || self.db.is_some()
             || cluster.is_parked(&self.address)
@@ -501,17 +507,21 @@ impl ActorState {
         else {
             return false;
         };
-        if record.holder.is_some() || record.carries() {
+        let has_history = record
+            .recorded
+            .as_ref()
+            .is_some_and(|r| matches!(r.head, Position::Known { .. }));
+        if record.holder.is_some() || record.carries() || has_history {
             return false;
         }
-        let history = super::removal::history_keys(&cluster, &self.address).await;
-        if !history.is_ok_and(|keys| keys.is_empty()) {
+        let age = cluster.unchanged_for(&self.address, &listed.version);
+        // Read before the listing: a whole-app restore or delete under way
+        // may have put the index back before the history.
+        let settled =
+            age >= cluster.alarm_leftover_age && cluster.removal_app_epoch_ok().await.is_ok();
+        if !cluster.no_history(&self.address).await {
             return false;
         }
-        let late = u64::try_from(cluster.late_landing.as_millis())
-            .unwrap_or(u64::MAX)
-            .saturating_add(cluster.lease_config.max_skew_ms());
-        let settled = now_ms() > listed.modified_ms.saturating_add(late);
         if settled
             && self
                 .remove_leftovers(&cluster, hint, record.generation)
@@ -532,12 +542,6 @@ impl ActorState {
         hint: u64,
         generation: u64,
     ) -> bool {
-        // Not beside a whole-app restore or delete, which may have put the
-        // index back before the history.
-        if let Err(why) = cluster.removal_app_epoch_ok().await {
-            tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %why, "alarm entries of an actor with nothing left stay for now");
-            return false;
-        }
         let Ok(entries) = cluster.alarm_entries_at(&self.address, hint).await else {
             return false;
         };
@@ -550,7 +554,7 @@ impl ActorState {
         }
         let mut all = true;
         for entry in &entries {
-            if !alarm_index::may_delete(entry, generation) {
+            if !alarm_index::may_delete(entry, generation) || !cluster.node_lease_valid() {
                 all = false;
                 continue;
             }

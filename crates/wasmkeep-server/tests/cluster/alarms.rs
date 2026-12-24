@@ -1643,7 +1643,7 @@ async fn a_leftover_entry_of_an_erased_actor_goes_with_one_write_of_its_record()
     let a = super::removal::removing("a", data.path(), &store, |config| {
         config.alarm_retry_max = Duration::from_secs(2);
         let cluster = config.cluster.as_mut().unwrap();
-        cluster.late_landing = Duration::from_millis(500);
+        cluster.alarm_leftover_age = Duration::from_millis(500);
         // Several tries apart, as the hours it is in production.
         cluster.ended_record_age = Duration::from_secs(8);
     })
@@ -1701,7 +1701,7 @@ async fn an_entry_stays_while_a_first_upload_may_still_land() {
         "",
         |config: &mut ActorConfig| {
             config.alarm_retry_max = Duration::from_millis(500);
-            config.cluster.as_mut().unwrap().late_landing = Duration::from_secs(6);
+            config.cluster.as_mut().unwrap().alarm_leftover_age = Duration::from_secs(6);
         },
     )
     .await;
@@ -1724,5 +1724,199 @@ async fn an_entry_stays_while_a_first_upload_may_still_land() {
     .await;
     assert_eq!(owner_record(&store, "coming").await, written);
     assert!(actor_keys(&store, "coming").await.is_empty());
+    drop(a);
+}
+
+/// A node of its own for these tests, on `store`: leftovers go at once, and a
+/// swept alarm is tried again after half a second.
+async fn sweeping(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
+    node_configured(
+        id,
+        data,
+        store,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config: &mut ActorConfig| {
+            config.alarm_retry_max = Duration::from_millis(500);
+            config.cluster.as_mut().unwrap().alarm_leftover_age = Duration::ZERO;
+        },
+    )
+    .await
+}
+
+/// An actor that sleeps in the bucket, its record naming nobody, its node
+/// gone: its history is a doubt, and another node delivers its alarm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sleeping_actors_alarm_fires_though_its_record_names_nobody() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let seen_by_a: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let idle = Duration::from_millis(300);
+    let a = node_with("a", dirs.0.path(), &seen_by_a, idle, "t", test_actor_wasm()).await;
+    let b = sweeping("b", dirs.1.path(), &shared).await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/asleep/alarm?in=4000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("a let go of it", async || {
+        matches!(owner_record(&shared, "asleep").await, Some((None, _)))
+    })
+    .await;
+    flaky.down.store(true, Ordering::SeqCst);
+    wait_delivered(&shared, &["asleep"]).await;
+    let r = send(b.addr, "GET", "/actor/t/asleep/fired", "").await;
+    assert_eq!((r.node.as_deref(), r.body.trim()), (Some("b"), "1"));
+    drop(a);
+}
+
+/// An actor whose only data is on this node's disk, from before it joined the
+/// cluster: that is a doubt, and the swept entry takes the actor, whose data
+/// is then in the bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swept_entry_takes_an_actor_whose_data_only_this_node_has() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    {
+        let own = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let alone = node_configured(
+            "alone",
+            data.path(),
+            &own,
+            Duration::from_secs(30),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| config.cluster = None,
+        )
+        .await;
+        let r = send(alone.addr, "POST", "/actor/t/mine/alarm?in=86400000", "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        stop_listening(alone).await;
+    }
+    markers_cleaned(&store, "default", "default").await;
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: None,
+        generation: 3,
+        recorded: None,
+    };
+    let key = object_store::path::Path::from(test_key(Family::Owners, "t/mine"));
+    store.put(&key, record.encode().into()).await.unwrap();
+    leave_an_entry(&store, "mine", 1).await;
+    let a = sweeping("a", data.path(), &store).await;
+    super::removal::within(
+        "its data is in the bucket",
+        Duration::from_secs(20),
+        async || !actor_keys(&store, "mine").await.is_empty(),
+    )
+    .await;
+    drop(a);
+}
+
+/// A record that names nobody but points at a witness: that node may have the
+/// only copy of what the actor wrote, its alarm included. The entry stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_stays_while_a_witness_may_hold_what_the_bucket_lacks() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&store, "default", "default").await;
+    let data = tempfile::tempdir().unwrap();
+    let a = sweeping("a", data.path(), &store).await;
+    settle().await;
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: None,
+        generation: 3,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("w").unwrap(),
+                store: StoreId([7; 16]),
+                generation: 3,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let key = object_store::path::Path::from(test_key(Family::Owners, "t/witnessed"));
+    store.put(&key, record.encode().into()).await.unwrap();
+    leave_an_entry(&store, "witnessed", 1).await;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(6) {
+        assert_eq!(index_entries_for(&store, "witnessed").await.len(), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(a);
+}
+
+/// A first upload that lands late, after several tries of its entry by
+/// another node, which found nothing: the entry is there, and the alarm fires.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_whose_first_upload_lands_after_several_tries_fires() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let seen_by_a: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let idle = Duration::from_millis(300);
+    let a = node_with("a", dirs.0.path(), &seen_by_a, idle, "t", test_actor_wasm()).await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/late/alarm?in=3000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("a let go of it", async || {
+        matches!(owner_record(&shared, "late").await, Some((None, _)))
+    })
+    .await;
+    flaky.down.store(true, Ordering::SeqCst);
+    // Its uploads, not there yet: what version 1 of the record says too.
+    let mut uploads = Vec::new();
+    for key in actor_keys(&shared, "late").await {
+        let key = object_store::path::Path::from(key);
+        let body = shared.get(&key).await.unwrap().bytes().await.unwrap();
+        shared.delete(&key).await.unwrap();
+        uploads.push((key, body));
+    }
+    assert!(!uploads.is_empty());
+    let (_, generation) = owner_record(&shared, "late").await.unwrap();
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: None,
+        generation,
+        recorded: None,
+    };
+    let key = object_store::path::Path::from(test_key(Family::Owners, "t/late"));
+    shared.put(&key, record.encode().into()).await.unwrap();
+
+    let b = node_configured(
+        "b",
+        dirs.1.path(),
+        &shared,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config: &mut ActorConfig| {
+            config.alarm_retry_max = Duration::from_millis(500);
+            config.cluster.as_mut().unwrap().alarm_leftover_age = Duration::from_secs(60);
+        },
+    )
+    .await;
+    // Due, and tried for a while.
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(index_entries_for(&shared, "late").await.len(), 1);
+    assert_eq!(
+        owner_record(&shared, "late").await,
+        Some((None, generation)),
+        "a try wrote the record"
+    );
+    for (key, body) in uploads {
+        shared.put(&key, body.into()).await.unwrap();
+    }
+    wait_delivered(&shared, &["late"]).await;
+    let r = send(b.addr, "GET", "/actor/t/late/fired", "").await;
+    assert_eq!((r.node.as_deref(), r.body.trim()), (Some("b"), "1"));
     drop(a);
 }

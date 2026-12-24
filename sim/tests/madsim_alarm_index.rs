@@ -120,9 +120,12 @@ struct Rules {
     /// ADR 0009, second amendment of 2026-12-23: a node that finds the
     /// record naming nobody and nothing in the bucket acquires nothing, and
     /// removes the entries of holds up to the record's generation once that
-    /// record is this old (ms), above the bucket's slowest request. `None`:
-    /// it acquires, as before. 0 is the unsafe variant.
+    /// record is this old (ms), above [`LATEST_UPLOAD_MS`]. `None`: it
+    /// acquires, as before. Less is unsafe, a request's life included.
     leftovers_after: Option<u64>,
+    /// Half the joining nodes lose their data for good right after they
+    /// listed its alarm: the entry is a leftover.
+    loses_data: bool,
     /// The unsafe variant of that rule: an entry is kept when the alarm
     /// moves by less than the window either way, so also when it moves
     /// earlier (the entry is then later than its alarm, which a sweep
@@ -143,8 +146,14 @@ const SAFE: Rules = Rules {
     // keeps the entry, two steps later does not.
     keep_window: 1_500,
     keep_later: false,
-    leftovers_after: None,
+    leftovers_after: Some(LATEST_UPLOAD_MS + 1_000),
+    loses_data: false,
 };
+
+/// The longest after its hold's lease ended a first upload is applied (ms):
+/// the upload was begun before, and is sent again and again since. Twice what
+/// one request lives in the bucket here (6 s).
+const LATEST_UPLOAD_MS: u64 = 12_000;
 
 /// The actor's durable state: its committed alarm and the entry it names.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -465,7 +474,7 @@ impl Node<'_> {
         } else {
             None
         };
-        if self.rules.leftovers_after.is_some() && self.rng.chance(50) {
+        if self.rules.loses_data && self.rng.chance(50) {
             self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -475,7 +484,13 @@ impl Node<'_> {
             // step, within 50 ms) and fenced, and another node takes over
             // with nothing in the bucket yet.
             let key = format!("{STATE}{:020}/{:020}", o.held.generation, o.head.1 + 1);
-            delay_next(&key, 4_000 + self.rng.below(2_000));
+            // Under `loses_data` it is sent again after its hold ended.
+            let late = if self.rules.loses_data {
+                LATEST_UPLOAD_MS - 6_000
+            } else {
+                0
+            };
+            delay_next(&key, 4_000 + self.rng.below(2_000 + late));
             *self.cut.lock().unwrap() = Some(self.index);
             count(|c| c.aimed += 1);
             trace(&format!(
@@ -695,8 +710,9 @@ impl Node<'_> {
             }
             let Some(mut o) = owner.take() else {
                 // Now and then an event, not a sweep, wakes the actor.
+                let events = if self.rules.loses_data { 2_000 } else { 20 };
                 if let Some(after_ms) = self.rules.leftovers_after
-                    && self.rng.below(2_000) != 0
+                    && self.rng.below(events) != 0
                     && self.nothing_left(after_ms).await
                 {
                     continue;
@@ -1171,11 +1187,10 @@ fn clearing_when_the_bucket_had_nothing_is_caught() {
     );
 }
 
-/// The bucket's slowest request is applied 6 s after it is sent, and a
-/// record that names nobody is written after its hold ended.
+/// The run in which leftovers are made, and first uploads land late.
 const LEFTOVERS: Rules = Rules {
     cut_at_first_upload: true,
-    leftovers_after: Some(7_000),
+    loses_data: true,
     ..SAFE
 };
 
@@ -1185,7 +1200,7 @@ const LEFTOVERS: Rules = Rules {
 fn leftovers_of_an_actor_with_nothing_left_go_and_lose_no_entry() {
     let mut leftovers = 0;
     for seed in 0..seeds() {
-        let (_, counts, violation) = simulate(seed, LEFTOVERS, Duration::from_secs(30));
+        let (_, counts, violation) = simulate(seed, LEFTOVERS, Duration::from_secs(40));
         assert!(violation.is_none(), "seed {seed}: {violation:?}");
         leftovers += counts.leftovers;
     }
@@ -1196,16 +1211,22 @@ fn leftovers_of_an_actor_with_nothing_left_go_and_lose_no_entry() {
     eprintln!("alarm index: {leftovers} leftovers removed");
 }
 
+/// Not at once, and not after what one request lives either: an upload is sent
+/// again for longer than that.
 #[test]
-fn removing_leftovers_at_once_is_caught() {
-    let (seed, violation) = caught_within(
-        Rules {
-            leftovers_after: Some(0),
-            ..LEFTOVERS
-        },
-        seeds().max(2_000),
-    );
-    eprintln!("alarm index: leftovers removed at once caught at seed {seed}: {violation}");
+fn removing_leftovers_too_soon_is_caught() {
+    for after_ms in [0, 7_000] {
+        let (seed, violation) = caught_within(
+            Rules {
+                leftovers_after: Some(after_ms),
+                ..LEFTOVERS
+            },
+            seeds().max(2_000),
+        );
+        eprintln!(
+            "alarm index: leftovers removed after {after_ms} ms caught at seed {seed}: {violation}"
+        );
+    }
 }
 
 /// Under the fault aimed at a joining node's first upload, the rules keep

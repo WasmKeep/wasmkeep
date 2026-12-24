@@ -95,6 +95,19 @@ pub(crate) const INTERNAL: &str = "x-wasmkeep-internal";
 /// How far a signature's timestamp may be from this node's clock.
 const SIGNATURE_WINDOW_MS: u64 = 60_000;
 
+/// [`ClusterConfig::alarm_leftover_age`] by default: an hour. An upload is
+/// begun while its hold's lease is valid, and goes on after: its attempts and
+/// the client's own resends have 20 s plus a second per megabyte from its
+/// start, 17.4 minutes for the largest database (1 GiB), and the last request
+/// may land [`LATE_LANDING`] later. Below the age at which an ended actor's
+/// record is removed (two hours at least), or each removal of the record would
+/// start the count again. `an_upload_of_the_largest_database_ends_well_before_a_leftover_is_removed`
+/// holds the three in order.
+pub(crate) const ALARM_LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Most records whose age a node counts for [`Cluster::unchanged_for`].
+const UNCHANGED_KEPT: usize = 4_096;
+
 /// [`ClusterConfig::late_landing`] by default: the `object_store` client's
 /// default request timeout, the longest a request it sent may stay open.
 pub(crate) const LATE_LANDING: Duration = Duration::from_secs(30);
@@ -216,6 +229,12 @@ pub struct ClusterConfig {
     /// gives the client (`AWS_TIMEOUT`), never below 30 s (#522); shorter
     /// in tests.
     pub late_landing: Duration,
+    /// How long a node must have seen an actor's record unchanged and naming
+    /// nobody, with nothing of the actor in the bucket, before it removes the
+    /// alarm entries left of it (ADR 0009, second amendment of 2026-12-23):
+    /// an hour by default, past any upload that could still name them;
+    /// shorter in tests.
+    pub alarm_leftover_age: Duration,
     /// Recover first idle passes from released records (ADR 0042).
     pub idle_sweep: bool,
     /// How old a `released` node lease of this app must be before the live
@@ -401,6 +420,7 @@ impl ClusterConfig {
             history_retention: Duration::from_secs(3600),
             idle_compaction: true,
             late_landing: LATE_LANDING,
+            alarm_leftover_age: ALARM_LEFTOVER_AGE,
             idle_sweep: true,
             lease_removal: Some(Duration::from_millis(
                 wasmkeep_cluster::lease_removal::DEFAULT_AFTER_MS,
@@ -683,6 +703,11 @@ pub(crate) struct Cluster {
     pub(crate) idle_compaction: bool,
     /// [`ClusterConfig::late_landing`].
     pub(crate) late_landing: Duration,
+    /// [`ClusterConfig::alarm_leftover_age`].
+    pub(crate) alarm_leftover_age: Duration,
+    /// The version of each record [`Self::unchanged_for`] was asked about,
+    /// and since when this node sees it.
+    unchanged: Mutex<HashMap<ActorAddress, (String, tokio::time::Instant)>>,
     pub(crate) idle_sweep: bool,
     pub(crate) idle_sweeper: tokio::sync::Mutex<crate::actor::idle_sweep::Sweep>,
     /// [`ClusterConfig::lease_removal`].
@@ -1300,6 +1325,8 @@ impl Cluster {
             history_retention: config.history_retention,
             idle_compaction: config.idle_compaction,
             late_landing: config.late_landing,
+            alarm_leftover_age: config.alarm_leftover_age,
+            unchanged: Mutex::default(),
             idle_sweep: config.idle_sweep,
             idle_sweeper: tokio::sync::Mutex::default(),
             lease_removal: config.lease_removal,
@@ -1614,6 +1641,45 @@ impl Cluster {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// How long this node has seen `address`'s record at `version` (its
+    /// `ETag`), counted from the first time it asked: never more than the
+    /// record's true age, whatever the clocks of the bucket and of this node
+    /// say. Zero for a store that names no version, and for a record met with
+    /// [`UNCHANGED_KEPT`] others under count.
+    pub(crate) fn unchanged_for(&self, address: &ActorAddress, version: &str) -> Duration {
+        if version.is_empty() {
+            return Duration::ZERO;
+        }
+        let mut unchanged = self.unchanged.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((seen, since)) = unchanged.get(address)
+            && seen == version
+        {
+            return since.elapsed();
+        }
+        if unchanged.len() >= UNCHANGED_KEPT {
+            // Asked about no more: removed since by another node, or woken.
+            let kept = self.alarm_leftover_age.saturating_mul(2);
+            unchanged.retain(|_, (_, since)| since.elapsed() < kept);
+        }
+        if unchanged.len() < UNCHANGED_KEPT || unchanged.contains_key(address) {
+            let now = tokio::time::Instant::now();
+            unchanged.insert(address.clone(), (version.to_owned(), now));
+        }
+        Duration::ZERO
+    }
+
+    /// Whether the bucket has no history of `address`: one page listed, its
+    /// first key enough. An error is `false`.
+    pub(crate) async fn no_history(&self, address: &ActorAddress) -> bool {
+        use futures_util::StreamExt as _;
+        let prefix = StorePath::from(self.history_key(address));
+        let mut keys = self.store.list(Some(&prefix));
+        matches!(
+            tokio::time::timeout(self.lease_attempt, keys.next()).await,
+            Ok(None)
+        )
     }
 
     /// The folder of `address`'s tagged entries due at `at`:
