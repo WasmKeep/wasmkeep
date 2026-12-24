@@ -16,9 +16,15 @@ use wasmkeep_server::{ActorConfig, ActorService};
 mod guests;
 
 async fn start(data: &std::path::Path) -> SocketAddr {
+    start_on(data, RuntimeConfig::default().cpu_budget).await
+}
+
+/// [`start`], each event's CPU budget `cpu_budget`.
+async fn start_on(data: &std::path::Path, cpu_budget: Duration) -> SocketAddr {
     let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 8,
+        cpu_budget,
         ..RuntimeConfig::default()
     })
     .unwrap();
@@ -241,7 +247,9 @@ async fn a_full_resource_table_is_logged_apart_from_other_traps() {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_host_call_is_bounded_before_it_is_copied() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = start(dir.path()).await;
+    // It is about sizes: a slow machine takes more than the default 50 ms of
+    // CPU to copy the 16 MiB in and out of a guest.
+    let addr = start_on(dir.path(), Duration::from_secs(5)).await;
     assert_eq!(
         sql(addr, "big", "", "CREATE TABLE b (x BLOB)").await,
         "ok:0"
