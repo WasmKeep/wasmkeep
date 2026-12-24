@@ -666,6 +666,8 @@ pub(crate) struct Cluster {
     /// When this node's identity first reached the bucket in a heartbeat
     /// (ms; 0: not yet): for readiness.
     published_ms: std::sync::atomic::AtomicU64,
+    /// Which peers trust that identity ([`Self::peers_know`]).
+    known: hello::Known,
     /// How long a heartbeat stays live (ms; its ttl plus the clock skew
     /// allowed): pins are trusted no longer than this after their
     /// heartbeat was written.
@@ -1337,6 +1339,7 @@ impl Cluster {
             transport,
             joined,
             published_ms: std::sync::atomic::AtomicU64::new(0),
+            known: hello::Known::default(),
             secret: tokio::sync::OnceCell::new(),
             ttl: Duration::from_millis(config.lease.ttl_ms()),
             store,
@@ -2257,20 +2260,27 @@ impl Cluster {
             }
             _ => return Some("the app was deleted"),
         }
-        // Peers refuse this node's handshakes until they have listed its
-        // pin: give them a heartbeat period (ADR 0011), and half of one more
-        // for their listing's own latency.
+        // Peers refuse this node's handshakes until they have read its pin:
+        // until each took a hello, or for a heartbeat period (ADR 0011), and
+        // half of one more for their listing's own latency.
         if self.transport.tls.is_some() {
             let published = self.published_ms.load(std::sync::atomic::Ordering::Relaxed);
-            let period = u64::try_from(self.heartbeat_every.as_millis())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(3)
-                / 2;
-            if published == 0 || now_ms().saturating_sub(published) < period {
+            let waited =
+                published != 0 && now_ms().saturating_sub(published) >= self.identity_wait_ms();
+            if !waited && !self.peers_know() {
                 return Some("cluster identity not published for a heartbeat period yet");
             }
         }
         None
+    }
+
+    /// How long after its identity was published a node takes its peers to have
+    /// read it, whether or not they said so (ms): a period and a half.
+    fn identity_wait_ms(&self) -> u64 {
+        u64::try_from(self.heartbeat_every.as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(3)
+            / 2
     }
 
     /// Records a heartbeat that reached the bucket at `now`. Its identity

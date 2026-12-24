@@ -90,6 +90,8 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
     // again the next periods while a peer did not take it (lost, or
     // refused because its cluster secret was not loaded yet).
     let mut hellos_left = HELLO_ROUNDS;
+    // Whether the first round over TLS was begun.
+    let mut known = false;
     let hello_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The peers read early, each with the `written_at` it was read early
     // for: at most one early read per heartbeat of a peer.
@@ -194,7 +196,19 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
         let found_peers = c.found_peers();
         let retry = hellos_left < HELLO_ROUNDS
             && hello_failed.swap(false, std::sync::atomic::Ordering::AcqRel);
-        if ((hellos_left == HELLO_ROUNDS && found_peers) || retry)
+        if !known && c.transport.tls.is_some() && ok && c.secret.get().is_some() {
+            // Over TLS the first round goes on until each peer took one: the
+            // node is ready as soon as all have. A view that no listing gave
+            // (another app of the process had read the nodes) needs one.
+            known = true;
+            if found_peers {
+                hellos_left -= 1;
+            }
+            tokio::spawn(Cluster::hello_until_known(
+                Arc::downgrade(&c),
+                Arc::clone(&hello_failed),
+            ));
+        } else if ((hellos_left == HELLO_ROUNDS && found_peers) || retry)
             && hellos_left > 0
             && ok
             && c.secret.get().is_some()
@@ -1361,10 +1375,12 @@ impl Cluster {
     /// it. False if the bucket did not answer in time (nothing applied).
     pub(super) async fn list_heartbeats(&self, limit: Duration) -> bool {
         let issued = std::time::Instant::now();
+        let publication = self.publication();
         let transport = Arc::clone(&self.transport);
         match tokio::time::timeout(limit, async move { transport.list_nodes().await }).await {
             Ok(Ok(all)) => {
                 self.apply_heartbeats(Heartbeats::Listed(all), issued);
+                self.listed_after(publication);
                 true
             }
             Ok(Err(e)) => {
