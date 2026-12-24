@@ -228,8 +228,9 @@ async fn an_actor_of_9_mib_is_restored_under_a_prefix() {
     assert_eq!(archive.refused(), [""; 0]);
 }
 
-/// A restore that could not be asked for leaves nothing of the database,
-/// wherever it failed.
+/// A restore that could not be asked for leaves nothing of the database, wherever
+/// it failed. One whose request is there may be carried out, though no node was told
+/// of it: it stays whole, and the command says how to ask for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_upload_of_a_staged_database_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -247,7 +248,16 @@ async fn a_failed_upload_of_a_staged_database_leaves_nothing() {
         live.fail_upload(upload);
         let output = restore(&live, &["--txid", "1", "--no-wait"]);
         assert!(!output.status.success(), "{what}: {}", text(&output));
-        assert_eq!(live.keys().await, before, "{what}");
         assert_eq!(live.open_uploads(), [""; 0], "{what}");
+        let mut keys = live.keys().await;
+        if what == "the announcement" {
+            let said = text(&output);
+            let id = said.split("--resume ").nth(1).expect("its number");
+            let id = id.split('`').next().unwrap();
+            keys.retain(|key| !key.ends_with(&format!("/{id}")));
+            keys.retain(|key| !key.ends_with(&format!("/{id}.ltx")));
+            assert_eq!(live.keys().await.len(), keys.len() + 2, "{said}");
+        }
+        assert_eq!(keys, before, "{what}");
     }
 }

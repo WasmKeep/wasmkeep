@@ -417,7 +417,12 @@ async fn execute(
             .map_err(|e| anyhow::anyhow!("announcing restore failed: {e}"))
     }
     .await;
-    // Not taken back: a node that has read it carries it out all the same.
+    // Not taken back: a node that has read it carries it out all the same. Only the
+    // data of a request that is not there goes, and one that lands later without it
+    // changes nothing.
+    if filed.is_err() && matches!(keys.get_body(&key).await, Ok(None)) {
+        let _ = keys.delete(&staged).await;
+    }
     filed.with_context(|| {
         format!(
             "this restore may have been asked for all the same, and may still be carried out. Do \
