@@ -152,8 +152,8 @@ When the host itself answers for a request that may have run, it says so:
 the answer carries `x-wasmkeep-outcome: unknown` and no `Retry-After`. That
 is a forward written to the owner whose connection then failed, an answer
 from a node no longer trusted, an answer withheld because the forwarding
-node's certificate stopped being live while the request ran, a `504` after
-the request was sent, and a `500 actor error` for an event that ended with
+node's certificate stopped being live while the request ran, an answer cut
+before its first byte was sent, a `504` after the request was sent, and a `500 actor error` for an event that ended with
 no response (cut by its wall or a lease lapse, or a trap). A durable write
 in such a request may have landed. Read the outcome before repeating a
 write that is not idempotent; never retry it blindly. A host `503` with

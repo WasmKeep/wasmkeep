@@ -217,6 +217,7 @@ impl App {
 }
 
 pub(crate) mod apps;
+mod begun;
 #[cfg(test)]
 mod front_limits_tests;
 pub(crate) mod stall;
@@ -1062,10 +1063,10 @@ async fn serve_connection<I>(
                     }))
                 })
                 .await;
-            if let Ok(response) = &result {
-                trace.attribute("status", i64::from(response.status().as_u16()));
-            }
-            result
+            let Ok(response) = result;
+            let response = begun::begun(response).await;
+            trace.attribute("status", i64::from(response.status().as_u16()));
+            Ok::<_, std::convert::Infallible>(response)
         }
     });
     // A hop carries the client's head and the node's own headers; the
