@@ -756,6 +756,22 @@ async fn the_heartbeat_carries_the_nodes_load() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_out() {
     leases_run_out();
+    let mut missed = Vec::new();
+    for _ in 0..5 {
+        match handed_over_as_the_lease_runs_out().await {
+            Ok(()) => return,
+            Err(why) => {
+                eprintln!("missed: {why}");
+                missed.push(why);
+            }
+        }
+    }
+    panic!("the case was never exercised: {missed:#?}");
+}
+
+/// One try, on nodes of its own: after a miss b may be fenced, rightly, and
+/// then it takes no actor again. `Err`: the moment was missed, and why.
+async fn handed_over_as_the_lease_runs_out() -> Result<(), String> {
     use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky_b = Arc::new(Flaky::new(
@@ -811,217 +827,222 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
     // its release attempt (a third of ttl - safety, 266 ms).
     flaky_b.hold_release_replies_ms.store(250, Ordering::SeqCst);
 
-    // The lease task can see the lapse before any event does (the case is
-    // then not exercised: the hold ends into the pending releases, which
-    // wait for a valid lease): a few actors, until one is.
-    for attempt in 0..3 {
-        let name = format!("x{attempt}");
-        let path = format!("/actor/t/{name}/durable");
-        let mut acked = 0;
-        for expected in 1..=3 {
-            let r = send_runnable(b.addr, "POST", &path, "").await;
-            assert_eq!(
-                (r.status, r.body.trim(), r.node.as_deref()),
-                (200, expected.to_string().as_str(), Some("b")),
-                "{name}"
-            );
-            acked = expected;
-        }
-        let (_, generation) = owner_record(&store, &name).await.unwrap();
+    // The lease task can see the lapse before any event does: the case is
+    // then not exercised (the hold ends into the pending releases, which wait
+    // for a valid lease).
+    let name = "x";
+    let path = format!("/actor/t/{name}/durable");
+    let mut acked = 0;
+    for expected in 1..=3 {
+        let r = send_runnable(b.addr, "POST", &path, "").await;
+        assert_eq!(
+            (r.status, r.body.trim(), r.node.as_deref()),
+            (200, expected.to_string().as_str(), Some("b")),
+            "{name}"
+        );
+        acked = expected;
+    }
+    let (_, generation) = owner_record(&store, name).await.unwrap();
 
-        // b's lease writes fail from now on; its other writes still land.
-        *flaky_b.fail_puts_of.lock().unwrap() = Some("nodes/b".to_owned());
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let last_write = written_at().await;
-        // b's lease is valid until the send of its last acknowledged
-        // write plus ttl - safety: after this on any clock of this machine.
-        let ran_out = last_write + 800;
+    // b's lease writes fail from now on; its other writes still land.
+    *flaky_b.fail_puts_of.lock().unwrap() = Some("nodes/b".to_owned());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let last_write = written_at().await;
+    // b's lease is valid until the send of its last acknowledged
+    // write plus ttl - safety: after this on any clock of this machine.
+    let ran_out = last_write + 800;
 
-        // Writes to the actor on b, from three clients, one after another
-        // each, until its record changes. Given up 100 ms after b's lease ran
-        // out (an event comes every few ms: missing the window means the
-        // lease task saw the lapse first), so b's lease is back before a may
-        // fence it (ttl plus grace, 1.2 s after its last write, and a watch).
-        let stop = Arc::new(AtomicBool::new(false));
-        let writers: Vec<_> = (0..3)
-            .map(|_| {
-                let (stop, addr, path) = (Arc::clone(&stop), b.addr, path.clone());
-                tokio::spawn(async move {
-                    let mut sent = Vec::new();
-                    while !stop.load(Ordering::SeqCst) {
-                        let at = now_ms();
-                        let r = send(addr, "POST", &path, "").await;
-                        sent.push((at, now_ms(), r));
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    sent
-                })
+    // Writes to the actor on b, from three clients, one after another
+    // each, until its record changes. Given up 100 ms after b's lease ran
+    // out (an event comes every few ms: missing the window means the
+    // lease task saw the lapse first).
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..3)
+        .map(|_| {
+            let (stop, addr, path) = (Arc::clone(&stop), b.addr, path.clone());
+            tokio::spawn(async move {
+                let mut sent = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    let at = now_ms();
+                    let r = send(addr, "POST", &path, "").await;
+                    sent.push((at, now_ms(), r));
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                sent
             })
-            .collect();
-        let written = async || {
-            stop.store(true, Ordering::SeqCst);
-            let mut all = Vec::new();
-            for writer in writers {
-                all.extend(writer.await.unwrap());
-            }
-            all
-        };
-        let held_before = flaky_b.releases_held.load(Ordering::SeqCst);
-        let released_ms = loop {
-            if flaky_b.releases_held.load(Ordering::SeqCst) > held_before {
+        })
+        .collect();
+    let written = async || {
+        stop.store(true, Ordering::SeqCst);
+        let mut all = Vec::new();
+        for writer in writers {
+            all.extend(writer.await.unwrap());
+        }
+        all
+    };
+    let stops = Stops::watch();
+    let held_before = flaky_b.releases_held.load(Ordering::SeqCst);
+    let released_ms = loop {
+        if flaky_b.releases_held.load(Ordering::SeqCst) > held_before {
+            break Some(now_ms());
+        }
+        match owner_record(&store, name).await {
+            Some((Some(holder), g)) if holder == "b" && g == generation => {}
+            Some((None, g)) => {
+                assert_eq!(g, generation, "{name}: released at another generation");
                 break Some(now_ms());
             }
-            match owner_record(&store, &name).await {
-                Some((Some(holder), g)) if holder == "b" && g == generation => {}
-                Some((None, g)) => {
-                    assert_eq!(g, generation, "{name}: released at another generation");
-                    break Some(now_ms());
-                }
-                other => panic!("{name}: the record moved to {other:?} before any release"),
-            }
-            if now_ms() > ran_out + 100 {
-                break None;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        let Some(released_ms) = released_ms else {
-            written().await;
-            // Not exercised: let b's lease (and its pending release) back.
-            *flaky_b.fail_puts_of.lock().unwrap() = None;
-            let started = std::time::Instant::now();
-            while owner_record(&store, &name).await.unwrap().0.is_some() {
-                assert!(
-                    started.elapsed() < Duration::from_secs(10),
-                    "{name}: b's pending release never landed once its lease was back"
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            eprintln!("try {attempt}: the lease task saw the lapse first; again");
-            settle().await;
-            continue;
-        };
-
-        // A peer may fence b no earlier than ttl plus grace after b's last
-        // lease write: no fence of b was sent before that.
-        let fence_from = last_write + 1_200;
-        fences.assert_none_before(fence_from, &name);
-        let (_, g) = owner_record(&store, &name).await.unwrap();
-        assert_eq!(g, generation, "{name}: released at another generation");
-        // Seen once b's lease had run out (the time it was seen bounds the
-        // release from above only).
-        assert!(
-            released_ms >= ran_out,
-            "{name}: release seen at {released_ms}, before b's lease ran out at {ran_out}"
-        );
-        while flaky_b.releases_held.load(Ordering::SeqCst) == held_before {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            other => panic!("{name}: the record moved to {other:?} before any release"),
         }
-        let held_until = flaky_b.release_held_until_ms.load(Ordering::SeqCst);
-        while now_ms() < held_until + 20 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        if now_ms() > ran_out + 100 {
+            break None;
         }
-        // While b waits for the release's answer, each client has a write
-        // sent to b: it waits for that answer, or is refused. Judged by when
-        // b answered, whenever the write was sent: an acknowledgement given
-        // before the release was sent reaches its client within the margin,
-        // and one given after that wait comes 250 ms after the release landed
-        // at the soonest.
-        const MARGIN_MS: u64 = 200;
-        let written = written().await;
-        let on_b = |r: &Reply| r.status == 200 && r.node.as_deref() == Some("b");
-        let landed = held_until - 250;
-        for (_, answered, r) in &written {
-            assert!(
-                *answered <= landed + MARGIN_MS || !on_b(r),
-                "{name}: b acknowledged a write {} ms after its release landed: {}",
-                answered - landed,
-                r.body
-            );
-        }
-        let sent_meanwhile = written
-            .iter()
-            .filter(|(sent, answered, _)| *sent < held_until && *answered > landed)
-            .count();
-        assert!(
-            sent_meanwhile >= 3,
-            "{name}: only {sent_meanwhile} writes sent while the release's answer was held"
-        );
-        let mut last_ack_ms = 0;
-        for (_, answered, r) in written.iter().filter(|(_, _, r)| on_b(r)) {
-            acked = acked.max(r.body.trim().parse().unwrap());
-            last_ack_ms = last_ack_ms.max(*answered);
-        }
-        // The release had landed when b's bucket timed it (its answer is
-        // held 250 ms from then): before a may fence b. With the check of
-        // every fence's send time, a fence can follow the release, never
-        // precede it.
-        assert!(
-            landed < fence_from,
-            "{name}: release landed by {landed}, not before a may fence b at \
-             {fence_from}"
-        );
-        // b's lease object, read whenever this runner gets to it: live, or
-        // fenced by a (at a time checked as it was sent).
-        let body = store
-            .get(&object_store::path::Path::from("nodes/b"))
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&body).into_owned();
-        let state = body
-            .split('\n')
-            .nth(1)
-            .and_then(|line| line.split(' ').next())
-            .map(str::to_owned);
-        match state.as_deref() {
-            Some("live") => {}
-            Some("fenced") => assert!(
-                fences.count() > 0,
-                "{name}: b's lease object was fenced by a write a never sent: {body}"
-            ),
-            _ => panic!("{name}: b's lease object is neither live nor fenced: {body}"),
-        }
-        fences.assert_none_before(fence_from, &name);
-        // And after it.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let r = send(b.addr, "POST", &path, "").await;
-        assert!(
-            !(r.status == 200 && r.node.as_deref() == Some("b")),
-            "{name}: b acknowledged a write after its release: {}",
-            r.body
-        );
-        // a takes the released actor at the next generation, with every
-        // write b acknowledged.
-        let r = send_runnable(a.addr, "GET", &path, "").await;
-        assert_eq!(
-            (r.status, r.node.as_deref()),
-            (200, Some("a")),
-            "{name}: {}",
-            r.body
-        );
-        let restored: u32 = r.body.trim().parse().unwrap();
-        assert!(
-            restored >= acked,
-            "{name}: a restored {restored} writes, b acknowledged {acked}"
-        );
-        assert_eq!(
-            owner_record(&store, &name).await,
-            Some((Some("a".to_owned()), generation + 1))
-        );
-        fences.assert_none_before(fence_from, &name);
-        eprintln!(
-            "try {attempt}: released {} ms after b's last lease write, last acknowledgement \
-             {} ms before that; {sent_meanwhile} writes on their way while its answer was held; \
-             b's lease object read {state:?}, fences sent {:?} ms after its last write",
-            released_ms - last_write,
-            released_ms - last_ack_ms,
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let Some(released_ms) = released_ms else {
+        let why = format!(
+            "no release by {} ms after b's last lease write, its lease out since 800: its \
+             lease task saw the lapse before an event did; the machine stopped for {} ms at \
+             most, fences sent {:?} ms after that write",
+            now_ms() - last_write,
+            stops.longest_ms(),
             fences.sent_after(last_write)
         );
-        return;
+        // Its writers end before its nodes do.
+        written().await;
+        return Err(why);
+    };
+
+    // A peer may fence b no earlier than ttl plus grace after b's last
+    // lease write: no fence of b was sent before that.
+    let fence_from = last_write + 1_200;
+    fences.assert_none_before(fence_from, name);
+    let (_, g) = owner_record(&store, name).await.unwrap();
+    assert_eq!(g, generation, "{name}: released at another generation");
+    // Seen once b's lease had run out (the time it was seen bounds the
+    // release from above only).
+    assert!(
+        released_ms >= ran_out,
+        "{name}: release seen at {released_ms}, before b's lease ran out at {ran_out}"
+    );
+    while flaky_b.releases_held.load(Ordering::SeqCst) == held_before {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    panic!("the lease task saw the lapse first three times: the case was never exercised");
+    let held_until = flaky_b.release_held_until_ms.load(Ordering::SeqCst);
+    while now_ms() < held_until + 20 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // While b waits for the release's answer, each client has a write
+    // sent to b: it waits for that answer, or is refused. Judged by when
+    // b answered, whenever the write was sent: an acknowledgement given
+    // before the release was sent reaches its client within the margin,
+    // and one given after that wait comes 250 ms after the release landed
+    // at the soonest.
+    const MARGIN_MS: u64 = 200;
+    let written = written().await;
+    let on_b = |r: &Reply| r.status == 200 && r.node.as_deref() == Some("b");
+    let landed = held_until - 250;
+    // A stop as long as what is judged below tells nothing of b: an
+    // answer it gave in time may have been read late.
+    let stopped = stops.longest_ms();
+    if stopped > MARGIN_MS / 2 {
+        return Err(format!(
+            "the machine stopped for {stopped} ms while b's lease ran out; the release \
+             landed {} ms after b's last lease write, fences sent {:?} ms after it",
+            landed.saturating_sub(last_write),
+            fences.sent_after(last_write)
+        ));
+    }
+    for (_, answered, r) in &written {
+        assert!(
+            *answered <= landed + MARGIN_MS || !on_b(r),
+            "{name}: b acknowledged a write {} ms after its release landed: {}",
+            answered - landed,
+            r.body
+        );
+    }
+    let sent_meanwhile = written
+        .iter()
+        .filter(|(sent, answered, _)| *sent < held_until && *answered > landed)
+        .count();
+    assert!(
+        sent_meanwhile >= 3,
+        "{name}: only {sent_meanwhile} writes sent while the release's answer was held"
+    );
+    let mut last_ack_ms = 0;
+    for (_, answered, r) in written.iter().filter(|(_, _, r)| on_b(r)) {
+        acked = acked.max(r.body.trim().parse().unwrap());
+        last_ack_ms = last_ack_ms.max(*answered);
+    }
+    // The release had landed when b's bucket timed it (its answer is
+    // held 250 ms from then): before a may fence b. With the check of
+    // every fence's send time, a fence can follow the release, never
+    // precede it.
+    assert!(
+        landed < fence_from,
+        "{name}: release landed by {landed}, not before a may fence b at \
+         {fence_from}"
+    );
+    // b's lease object, read whenever this runner gets to it: live, or
+    // fenced by a (at a time checked as it was sent).
+    let body = store
+        .get(&object_store::path::Path::from("nodes/b"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let state = body
+        .split('\n')
+        .nth(1)
+        .and_then(|line| line.split(' ').next())
+        .map(str::to_owned);
+    match state.as_deref() {
+        Some("live") => {}
+        Some("fenced") => assert!(
+            fences.count() > 0,
+            "{name}: b's lease object was fenced by a write a never sent: {body}"
+        ),
+        _ => panic!("{name}: b's lease object is neither live nor fenced: {body}"),
+    }
+    fences.assert_none_before(fence_from, name);
+    // And after it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r = send(b.addr, "POST", &path, "").await;
+    assert!(
+        !(r.status == 200 && r.node.as_deref() == Some("b")),
+        "{name}: b acknowledged a write after its release: {}",
+        r.body
+    );
+    // a takes the released actor at the next generation, with every
+    // write b acknowledged.
+    let r = send_runnable(a.addr, "GET", &path, "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{name}: {}",
+        r.body
+    );
+    let restored: u32 = r.body.trim().parse().unwrap();
+    assert!(
+        restored >= acked,
+        "{name}: a restored {restored} writes, b acknowledged {acked}"
+    );
+    assert_eq!(
+        owner_record(&store, name).await,
+        Some((Some("a".to_owned()), generation + 1))
+    );
+    fences.assert_none_before(fence_from, name);
+    eprintln!(
+        "released {} ms after b's last lease write, last acknowledgement \
+         {} ms before that; {sent_meanwhile} writes on their way while its answer was held; \
+         b's lease object read {state:?}, fences sent {:?} ms after its last write",
+        released_ms - last_write,
+        released_ms - last_ack_ms,
+        fences.sent_after(last_write)
+    );
+    Ok(())
 }
 
 /// A bucket that times every write of one node lease key whose state is

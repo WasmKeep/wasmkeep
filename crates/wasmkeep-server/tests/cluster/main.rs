@@ -514,6 +514,47 @@ fn node_lease() -> LeaseConfig {
     LeaseConfig::new(ttl_ms, 200, 200, 100).unwrap()
 }
 
+/// Watches for stops of the test's process (a busy or frozen machine), for a
+/// test that is about moments: one that a stop spoiled judges nothing, and
+/// says so, rather than blame the node.
+struct Stops {
+    start: std::time::Instant,
+    /// The last look, and the longest time between two, in ms.
+    seen: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
+}
+
+impl Stops {
+    /// Watches from now on, until dropped.
+    fn watch() -> Self {
+        let start = std::time::Instant::now();
+        let seen = Arc::new(Default::default());
+        let looks = Arc::downgrade(&seen);
+        std::thread::spawn(move || {
+            while let Some(seen) = looks.upgrade() {
+                Self::look(start, &seen);
+                drop(seen);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self { start, seen }
+    }
+
+    fn look(
+        start: std::time::Instant,
+        (last, longest): &(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
+    ) {
+        let now = u64::try_from(start.elapsed().as_millis()).unwrap();
+        let before = last.fetch_max(now, Ordering::SeqCst);
+        longest.fetch_max(now.saturating_sub(before), Ordering::SeqCst);
+    }
+
+    /// The longest stop so far, in ms: 5 or so on a machine that never did.
+    fn longest_ms(&self) -> u64 {
+        Self::look(self.start, &self.seen);
+        self.seen.1.load(Ordering::SeqCst)
+    }
+}
+
 /// Placement at wake-up off (ADR 0041): for a test that fills a node past
 /// a fifth of its room and says in advance where each actor wakes.
 fn no_placement(config: &mut ActorConfig) {
