@@ -45,3 +45,6 @@
 - An `actor restore` is no longer carried out twice, over newer writes, when the bucket
   did not answer the command's request and the node that carried it out stopped before
   it could say so.
+- An `actor delete` is no longer carried out twice, on the actor created since, when the
+  bucket did not answer the command's request and the node that carried it out stopped
+  before it could say so.

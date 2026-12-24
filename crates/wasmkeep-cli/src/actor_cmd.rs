@@ -373,7 +373,7 @@ pub(super) fn actor_delete_on(
         eprintln!("warning: {warning}");
     }
     let root = wasmkeep_cluster::state_root::StateRoot::new("", tenant.as_str(), app.as_str());
-    let id = args.resume.clone().unwrap_or_else(control::new_request_id);
+    let id = args.resume.clone().unwrap_or_else(control::new_ordered_request_id);
     let key = control::checked_delete_key(&root, &class, &name, &id)?;
     let (store, prefix) = open()?;
     // One runtime for every request: see `refuse_deleted_async`.
@@ -399,7 +399,7 @@ pub(super) fn actor_delete_on(
             !rt.block_on(keys.list_keys(&history))?.is_empty(),
             "no such actor: {actor} has nothing in the bucket (nothing was written)"
         );
-        rt.block_on(keys.put_empty(&key))?;
+        rt.block_on(keys.create_request(&key, Vec::new()))?;
 
         // Deleted meanwhile (ADR 0028): the request is taken back.
         if let Err(e) = rt.block_on(refuse_deleted_async(&app_store, &app_prefix, &tenant, &app)) {

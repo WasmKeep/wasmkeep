@@ -69,14 +69,15 @@ pub(super) enum Deleted {
 
 /// Whether the marker an actor's database holds (`<ms> <id>`, or `<ms>`
 /// alone) says request `id`, written at `at_ms`, is already carried out:
-/// by itself, or by a request written after it.
+/// by itself, whatever its time (a key written again has a later one), or by a
+/// request after it, in the order of their time, then of their id.
 fn carried_out(marker: Option<&str>, at_ms: u64, id: &str) -> bool {
     let Some(marker) = marker else {
         return false;
     };
     let (ms, done_id) = marker.split_once(' ').unwrap_or((marker, ""));
     match ms.parse::<u64>() {
-        Ok(ms) => ms > at_ms || (ms == at_ms && done_id == id),
+        Ok(ms) => done_id == id || (ms, done_id) > (at_ms, id),
         Err(_) => false,
     }
 }
@@ -443,10 +444,13 @@ mod tests {
         assert!(!carried_out(None, 5, "a"));
         assert!(carried_out(Some("5 a"), 5, "a"));
         assert!(carried_out(Some("6 b"), 5, "a"));
-        // The same millisecond (a bucket with second precision): only the
-        // same request.
-        assert!(!carried_out(Some("5 b"), 5, "a"));
-        assert!(!carried_out(Some("4 a"), 5, "a"));
+        // The same millisecond (a bucket with second precision): in the order of
+        // their ids, so that neither runs again after the other.
+        assert!(carried_out(Some("5 b"), 5, "a"));
+        assert!(!carried_out(Some("5 a"), 5, "b"));
+        // Written again since: the same request.
+        assert!(carried_out(Some("4 a"), 5, "a"));
+        assert!(!carried_out(Some("4 b"), 5, "a"));
         assert!(!carried_out(Some("junk"), 5, "a"));
         assert!(carried_out(Some("6"), 5, "a"));
     }
