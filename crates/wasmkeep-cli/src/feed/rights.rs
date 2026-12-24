@@ -114,13 +114,13 @@ pub(super) fn open_to_others(dirs: &[&Path]) -> Vec<String> {
             format!(
                 "warning: {} is open to other accounts, and so are files in it that hold the \
                  actors' data in the clear. Their rights are left as they are. Unless you gave \
-                 them on purpose, run: chmod -R go= -- {quoted}",
+                 them on purpose, run: chmod -R -- go= {quoted}",
                 dir.display()
             )
         } else {
             format!(
                 "warning: {} is open to other accounts; the files in it are not. Unless that is \
-                 on purpose, run: chmod 700 -- {quoted}",
+                 on purpose, run: chmod -- 700 {quoted}",
                 dir.display()
             )
         });
