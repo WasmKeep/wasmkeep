@@ -17,6 +17,7 @@ use anyhow::Context as _;
 use object_store::path::Path;
 use object_store::signer::{Method, SignedUrlOptions, Signer};
 use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
+use wasmkeep_server::blobs::links::Presigner;
 
 /// `--blob-links`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -268,23 +269,39 @@ pub async fn checks(
 }
 
 /// The presigner a process starts with under `mode`: `None` for node
-/// links. With `auto`, a failed proof is said once, and nodes use node
-/// links.
+/// links. With `auto`, the proof runs on `rt` beside the rest of the start, and a
+/// link waits for its result; a failed one is said once, and nodes use node links.
+/// With `presigned` the start waits for it. Not from a task of `rt`.
 ///
 /// # Errors
 /// `presigned` and the proof failed, or the signer cannot be built.
-pub async fn presigner(
+pub fn presigner(
+    rt: &tokio::runtime::Handle,
     mode: Mode,
     bucket_url: &str,
     endpoint: Option<&str>,
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
-) -> anyhow::Result<Option<Arc<dyn Signer>>> {
+) -> anyhow::Result<Option<Presigner>> {
     if mode == Mode::Node {
         tracing::info!("blob links: node links (--blob-links node)");
         return Ok(None);
     }
-    presigner_with(mode, signer(bucket_url, endpoint)?, store, prefix).await
+    let signer = signer(bucket_url, endpoint)?;
+    if mode == Mode::Presigned {
+        let proven = rt.block_on(presigner_with(mode, signer, store, prefix))?;
+        return Ok(proven.map(Presigner::proven));
+    }
+    let (store, prefix) = (Arc::clone(store), prefix.to_owned());
+    Ok(Some(Presigner::proving(rt, async move {
+        // Only `presigned` refuses; a client that cannot be built is said here.
+        presigner_with(mode, signer, &store, &prefix)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(reason = %e, "presigned links: not checked; nodes use node links");
+                None
+            })
+    })))
 }
 
 /// [`presigner`] with the signer built.

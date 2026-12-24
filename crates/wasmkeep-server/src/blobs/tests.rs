@@ -691,6 +691,14 @@ impl object_store::signer::Signer for Recording {
 }
 
 fn with_links(f: Fixture, presigned: bool) -> (tempfile::TempDir, Arc<Blobs>) {
+    let presigner = presigned.then(|| links::Presigner::proven(Arc::new(Recording)));
+    with_presigner(f, presigner)
+}
+
+fn with_presigner(
+    f: Fixture,
+    presigner: Option<links::Presigner>,
+) -> (tempfile::TempDir, Arc<Blobs>) {
     let Fixture { _tmp, blobs } = f;
     let blobs = Arc::into_inner(blobs)
         .unwrap()
@@ -699,8 +707,7 @@ fn with_links(f: Fixture, presigned: bool) -> (tempfile::TempDir, Arc<Blobs>) {
             "shop",
             "00112233aabbccdd",
             links::LinkSettings {
-                presigner: presigned
-                    .then(|| Arc::new(Recording) as Arc<dyn object_store::signer::Signer>),
+                presigner,
                 base: Some("https://shop.example.com".into()),
             },
             links::MacSource::Key(token::mac_key(b"k", "acme", "shop").unwrap()),
@@ -721,6 +728,36 @@ fn download(
         } else {
             Disposition::Attachment(name.map(str::to_owned))
         },
+    }
+}
+
+/// The start proof runs beside the start (ADR 0030, section 4): a link asked for
+/// before its result waits, then is what the result says, a node link too when the
+/// proof ended with none.
+#[tokio::test(start_paused = true)]
+async fn no_link_is_made_before_the_proof_ended() {
+    type Signs = Arc<dyn object_store::signer::Signer>;
+    for outcome in ["passed", "failed", "panicked"] {
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let proof = async move {
+            let _ = ended.await;
+            match outcome {
+                "passed" => Some(Arc::new(Recording) as Signs),
+                "failed" => None,
+                _ => panic!("the proof"),
+            }
+        };
+        let presigner = links::Presigner::proving(&tokio::runtime::Handle::current(), proof);
+        let (_tmp, blobs) = with_presigner(bucket(), Some(presigner));
+        let mut c = Caller::new(Some(blobs), Namespace::actor("c", "n", "0"), Gate::Free);
+        let link = c.link_download("a".into(), download(false, None, None));
+        tokio::pin!(link);
+        let early = tokio::time::timeout(std::time::Duration::from_secs(60), &mut link).await;
+        assert!(early.is_err(), "a link before the result: {early:?}");
+        end.send(()).unwrap();
+        let link = link.await.unwrap();
+        let node = link.starts_with("https://shop.example.com/_wasmkeep/blobs/v1/");
+        assert_eq!(node, outcome != "passed", "{outcome}: {link}");
     }
 }
 
