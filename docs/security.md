@@ -40,7 +40,7 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 | Guest | Host resources (handles) held at once | 4,096 | `wasmkeep-server/src/guest_tables.rs` (`MAX_GUEST_RESOURCES`) |
 | Guest | A `wasi:http` `fields`, and an outbound response's head or trailers | 64 KiB | `guest_tables.rs` (`MAX_GUEST_FIELDS_BYTES`) |
 | Guest | `actors.call` headers, path and headers, chain | 96, 62 KiB, 16 callers | `wasmkeep-server/src/actor/routing.rs` (`MAX_CALL_*`) |
-| Guest | Event CPU, SQL CPU, wall clock | 50 ms, 2 s, 30 s; the last two do not bound the computation of a single row of SQL, nor stop a sort before its end | `wasmkeep-server/src/actor.rs` (`wall_per_event`), `wasmkeep-storage/src/db.rs` (`max_sql_cpu_per_event`); the front's CPU is `front.rs` (`DEFAULT_CPU_BUDGET`) |
+| Guest | Event CPU, SQL CPU, wall clock | 50 ms, 2 s, 30 s; the last two stop SQL between two steps, and a step on values of 16 MiB can take some tenths of a second | `wasmkeep-server/src/actor.rs` (`wall_per_event`), `wasmkeep-storage/src/db.rs` (`max_sql_cpu_per_event`); the front's CPU is `front.rs` (`DEFAULT_CPU_BUDGET`) |
 | Guest | Log lines: per instance, per app, per process | 50, 1,000, 5,000 a second; 4,096 bytes a line | `wasmkeep-server/src/guest_log.rs` |
 | Actor | Outbound HTTP in flight, name lookups | 16 (256 per node), 4 (32 per node); half of each node budget per app with several apps; none past the event | [concepts](concepts.md) |
 | Actor | Database size, value, query result | 1 GiB, 16 MiB, 16 MiB | `wasmkeep-storage/src/db.rs` (`max_db_bytes`, `max_value_bytes`, `max_result_bytes`) |
@@ -258,9 +258,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   overhead, including empty values ([details](concepts.md#storage)). A statement
   is stopped once it has run for as long as an event may take (the wall
   clock's 30 s, counted from the statement's own start) or once the event's
-  SQL CPU budget is used, whichever comes first. Both are checked where a
-  loop of the statement turns and where it returns a row, every 100 steps of
-  SQLite's virtual machine and at most once a millisecond, and inside
+  SQL CPU budget is used, whichever comes first. Both are checked every
+  100 steps of SQLite's virtual machine, a step on a large value counting for
+  more, and at most once a millisecond; in a sort, a `count(*)` and the calls
+  whose time grows faster than their input; and inside
   `instr`, `replace`, `trim`, `unhex` with two arguments, `LIKE` and
   `GLOB`. These are the host's, with SQLite's answers, and match
   without recursion, also on the offline connections that verify, read and
@@ -274,20 +275,18 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   `LIKE` on any other column never used an index. A stop inside one
   of these functions fails the statement only; it does not roll back the
   guest's open transaction (a stop between steps of a statement that writes
-  does). **The computation of a single row is bounded by neither budget.** It is
-  not interrupted, and only the cap on instructions below ends it: that
-  allows hours, not seconds. Until then it holds a thread of the node and
-  its actor, and a drain of the node waits for it. So the SQL limits do not
-  protect a node from code you do not trust. **A sort
-  is not interrupted either** (an `ORDER BY` without `LIMIT`, a `GROUP BY`, a
-  window's `ORDER BY`, `CREATE INDEX`). It takes a time that grows with the
-  rows sorted, which the size of the database bounds: seconds to tens of
-  seconds.
+  does). **One step on a very large value ends
+  first:** a comparison, or a row of 8 MB written to a full-text table, took
+  up to 0.4 s in our measurements, which its size bounds. SQLite as published
+  checks in fewer places, and neither stops in the computation of one row nor
+  in a sort: WasmKeep builds it with a few changes
+  ([what they are](../vendor/libsqlite3-sys/README.md)). Up to 0.18,
+  WasmKeep had SQLite as published: on those versions, the SQL limits do not
+  protect a node from code you do not trust.
   When an event is cut (its wall clock ends, the node loses the actor's
   lease, or, for a batched class, a clean stop reaches its deadline or
   replication stops), its running statement is stopped at the next of those
-  checks. What has no check, the computation of a single row and a sort,
-  runs on to its end first.
+  checks.
   Host statements have the same wall-clock limit.
 - At most 2,000,000 instructions per compiled statement (past it,
   `quota-exceeded`). SQLite's own limits on columns, function arguments,

@@ -30,8 +30,7 @@ killing the process, can leave scratch files. Only one bucket operation runs
 at a time.
 
 One statement may return at most 10,000 rows and 16 MiB of results, with
-1 MiB per value. Execution stops after five seconds or ten million SQLite
-VM instructions. Writes, PRAGMAs, extension loading, host tables and schema
+1 MiB per value. Execution stops after five seconds. Writes, PRAGMAs, extension loading, host tables and schema
 tables are denied. Export is capped at 2 GiB and uses the existing replay
 checks and retry deadlines. Integers are JSON decimal strings to preserve
 64-bit precision; blobs are base64 objects. Hashed long actor names cannot

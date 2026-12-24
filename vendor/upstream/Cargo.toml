@@ -1,0 +1,18 @@
+# Built by nothing. `cargo deny` reads the advisories of the crates in this
+# project's Cargo.lock, which has libsqlite3-sys as crates.io publishes it:
+# at a path, as the build has it (../libsqlite3-sys), it is skipped.
+# scripts/vendored.py fails if the two are not the same version.
+[package]
+name = "vendored-upstream"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+libsqlite3-sys = { version = "=0.39.1", features = ["bundled"] }
+
+[workspace]
