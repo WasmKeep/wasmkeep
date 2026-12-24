@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +14,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import own_port  # noqa: E402
 
 
 def run(args):
@@ -51,12 +53,6 @@ def floors(path):
         if type(value) is not int or value <= 0:
             raise ValueError("each sampled actor must have acknowledged durable writes")
     return data
-
-
-def address():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return f"127.0.0.1:{listener.getsockname()[1]}"
 
 
 def http(addr, path, method="GET", body=None):
@@ -138,20 +134,24 @@ def main():
             '[app]\ntenant = "restore-drill"\nname = "fixture"\n'
             '[classes.t]\ncomponent = ' + json.dumps(str(wasm)) + '\naccess = "open"\n')
         def node(root, name):
-            addr, metrics = address(), address()
-            log = (directory / f"{name}.log").open("wb")
-            logs.append(log)
+            path = directory / f"{name}.log"
             # Follow restore fences through the rooted, audited fixture deploy.
             # The restored deploy is replaced with the clean local project below.
             # The restored node is a throwaway copy: with alarms on, it would run
             # the app's side effects a second time.
-            child = subprocess.Popen([binary, "serve", "--no-secrets", "--app", "restore-drill/fixture",
-                "--bucket", root, "--node-id", name, "--listen", addr,
-                "--advertise", f"http://{addr}", "--cluster-plaintext", "accept",
-                "--metrics-listen", metrics, "--data-dir", str(directory / name),
-                *(["--no-alarms"] if "restored" in name else [])],
-                stdout=log, stderr=log, env={**os.environ, "TOKIO_WORKER_THREADS": "2"})
-            children.append(child)
+            def spawn():
+                addr = own_port.picked()
+                log = path.open("wb")
+                logs.append(log)
+                child = subprocess.Popen([binary, "serve", "--no-secrets", "--app", "restore-drill/fixture",
+                    "--bucket", root, "--node-id", name, "--listen", addr,
+                    "--advertise", f"http://{addr}", "--cluster-plaintext", "accept",
+                    "--metrics-listen", "127.0.0.1:0", "--data-dir", str(directory / name),
+                    *(["--no-alarms"] if "restored" in name else [])],
+                    stdout=log, stderr=log, env={**os.environ, "TOKIO_WORKER_THREADS": "2"})
+                children.append(child)
+                return child
+            child, addr, metrics = own_port.start(spawn, path, 60)
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 if child.poll() is not None:

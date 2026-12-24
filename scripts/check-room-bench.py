@@ -3,24 +3,23 @@
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'scripts'))
+import own_port  # noqa: E402
 
 
 def main():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix='room-bench-smoke-') as scratch:
         out = Path(scratch) / 'smoke.json'
         with open(Path(scratch) / 'node.log', 'w+') as log:
             command = [os.environ.get('WASMKEEP_BIN', str(ROOT / 'target/debug/wasmkeep')),
-                       'serve', 'examples/ts-big-room/front.wasm', '--listen', f'127.0.0.1:{port}',
+                       'serve', 'examples/ts-big-room/front.wasm', '--listen', '127.0.0.1:0',
                        '--data-dir', str(Path(scratch) / 'data')]
             for actor in ('room', 'pusher', 'edge', 'relay', 'directory'):
                 command += ['--actor', f'{actor}=examples/ts-big-room/{actor}.wasm',
@@ -30,17 +29,18 @@ def main():
             node = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=log)
             deadline = time.monotonic() + 27
             try:
+                public, _ = own_port.wait(node, Path(log.name), 10, metrics=False)
                 for _ in range(40):
                     if node.poll() is not None:
                         raise RuntimeError('smoke node exited; check the prebuilt binary/components')
                     try:
-                        with urllib.request.urlopen(f'http://127.0.0.1:{port}', timeout=.2):
+                        with urllib.request.urlopen(f'http://{public}', timeout=.2):
                             break
                     except OSError:
                         time.sleep(.1)
                 else:
                     raise RuntimeError('smoke node did not become ready')
-                subprocess.run(['node', 'bench/room-group.mjs', '--url', f'http://127.0.0.1:{port}',
+                subprocess.run(['node', 'bench/room-group.mjs', '--url', f'http://{public}',
                                 '--clients', '16', '--duration', '8', '--rate', '4',
                                 '--payload-bytes', '1500', '--stalled-readers', '1',
                                 '--stall-after', '1', '--stall-for', '3',
