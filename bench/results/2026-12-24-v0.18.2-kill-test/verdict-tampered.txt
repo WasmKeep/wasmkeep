@@ -1,0 +1,218 @@
+gate harness: FAIL: the soak harness's own checks, exit 101
+gate lost_writes: FAIL: 47
+gate duplicate_values: FAIL: 42
+gate takeover_reads_stale: PASS: 0
+gate alarms_missed: PASS: 0
+gate failover_never: PASS: 0
+gate t values told twice: FAIL: 42
+gate t, bucket at once: FAIL: t 7: holds 617, 664 acknowledged, 730 sent
+gate t, nodes a: FAIL: t 7: holds 617, 664 acknowledged, 730 sent
+gate t, nodes b: FAIL: t 7: holds 617, 664 acknowledged, 730 sent
+gate t, nodes c: FAIL: t 7: holds 617, 664 acknowledged, 730 sent
+gate t, bucket after the stop: FAIL: t 7: holds 617, 664 acknowledged, 730 sent
+gate ledger, bucket at once: FAIL: 1782 acknowledged, 13 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a3: acknowledged id g-a3-155 is missing
+  PROBLEM a3: acknowledged id g-a3-156 is missing
+  PROBLEM a3: acknowledged id g-a3-157 is missing
+  PROBLEM a3: acknowledged id g-a3-158 is missing
+  PROBLEM a3: acknowledged id g-a3-159 is missing
+  PROBLEM a3: acknowledged id g-a3-160 is missing
+  PROBLEM a3: acknowledged id g-a3-161 is missing
+  PROBLEM a3: acknowledged id g-a3-162 is missing
+  PROBLEM a3: acknowledged id g-a3-163 is missing
+  PROBLEM a3: acknowledged id g-a3-164 is missing
+  PROBLEM a3: acknowledged id g-a3-165 is missing
+  PROBLEM a3: acknowledged id g-a3-166 is missing
+  PROBLEM a3: acknowledged id g-a3-167 is missing
+gate ledger, nodes a: FAIL: 1782 acknowledged, 13 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a3: acknowledged id g-a3-155 is missing
+  PROBLEM a3: acknowledged id g-a3-156 is missing
+  PROBLEM a3: acknowledged id g-a3-157 is missing
+  PROBLEM a3: acknowledged id g-a3-158 is missing
+  PROBLEM a3: acknowledged id g-a3-159 is missing
+  PROBLEM a3: acknowledged id g-a3-160 is missing
+  PROBLEM a3: acknowledged id g-a3-161 is missing
+  PROBLEM a3: acknowledged id g-a3-162 is missing
+  PROBLEM a3: acknowledged id g-a3-163 is missing
+  PROBLEM a3: acknowledged id g-a3-164 is missing
+  PROBLEM a3: acknowledged id g-a3-165 is missing
+  PROBLEM a3: acknowledged id g-a3-166 is missing
+  PROBLEM a3: acknowledged id g-a3-167 is missing
+gate ledger, nodes b: FAIL: 1782 acknowledged, 13 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a3: acknowledged id g-a3-155 is missing
+  PROBLEM a3: acknowledged id g-a3-156 is missing
+  PROBLEM a3: acknowledged id g-a3-157 is missing
+  PROBLEM a3: acknowledged id g-a3-158 is missing
+  PROBLEM a3: acknowledged id g-a3-159 is missing
+  PROBLEM a3: acknowledged id g-a3-160 is missing
+  PROBLEM a3: acknowledged id g-a3-161 is missing
+  PROBLEM a3: acknowledged id g-a3-162 is missing
+  PROBLEM a3: acknowledged id g-a3-163 is missing
+  PROBLEM a3: acknowledged id g-a3-164 is missing
+  PROBLEM a3: acknowledged id g-a3-165 is missing
+  PROBLEM a3: acknowledged id g-a3-166 is missing
+  PROBLEM a3: acknowledged id g-a3-167 is missing
+gate ledger, nodes c: FAIL: 1782 acknowledged, 13 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a3: acknowledged id g-a3-155 is missing
+  PROBLEM a3: acknowledged id g-a3-156 is missing
+  PROBLEM a3: acknowledged id g-a3-157 is missing
+  PROBLEM a3: acknowledged id g-a3-158 is missing
+  PROBLEM a3: acknowledged id g-a3-159 is missing
+  PROBLEM a3: acknowledged id g-a3-160 is missing
+  PROBLEM a3: acknowledged id g-a3-161 is missing
+  PROBLEM a3: acknowledged id g-a3-162 is missing
+  PROBLEM a3: acknowledged id g-a3-163 is missing
+  PROBLEM a3: acknowledged id g-a3-164 is missing
+  PROBLEM a3: acknowledged id g-a3-165 is missing
+  PROBLEM a3: acknowledged id g-a3-166 is missing
+  PROBLEM a3: acknowledged id g-a3-167 is missing
+gate ledger, bucket after the stop: FAIL: 1782 acknowledged, 13 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a3: acknowledged id g-a3-155 is missing
+  PROBLEM a3: acknowledged id g-a3-156 is missing
+  PROBLEM a3: acknowledged id g-a3-157 is missing
+  PROBLEM a3: acknowledged id g-a3-158 is missing
+  PROBLEM a3: acknowledged id g-a3-159 is missing
+  PROBLEM a3: acknowledged id g-a3-160 is missing
+  PROBLEM a3: acknowledged id g-a3-161 is missing
+  PROBLEM a3: acknowledged id g-a3-162 is missing
+  PROBLEM a3: acknowledged id g-a3-163 is missing
+  PROBLEM a3: acknowledged id g-a3-164 is missing
+  PROBLEM a3: acknowledged id g-a3-165 is missing
+  PROBLEM a3: acknowledged id g-a3-166 is missing
+  PROBLEM a3: acknowledged id g-a3-167 is missing
+soak_metric kill/strict/acked 1782 count
+soak_metric kill/strict/not_acked 0 count
+soak_metric kill/strict/failed_attempts 316 count
+soak_metric kill/strict/ack_p50 74816942 ns
+soak_metric kill/strict/ack_p99 390427113 ns
+soak_metric kill/strict/ack_max 14935513973 ns
+gate ledgerb, bucket at once: PASS: 1782 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, nodes a: PASS: 1782 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, nodes b: PASS: 1782 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, nodes c: PASS: 1782 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, bucket after the stop: PASS: 1782 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+soak_metric kill/batched/acked 1782 count
+soak_metric kill/batched/not_acked 0 count
+soak_metric kill/batched/failed_attempts 314 count
+soak_metric kill/batched/ack_p50 70985079 ns
+soak_metric kill/batched/ack_p99 385673046 ns
+soak_metric kill/batched/ack_max 14955776930 ns
+gate ledgerh, nodes a: FAIL: 1779 acknowledged, 3 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a2: acknowledged id g-a2-178 is missing
+  PROBLEM a2: acknowledged id g-a2-179 is missing
+  PROBLEM a2: acknowledged id g-a2-180 is missing
+gate ledgerh, nodes b: FAIL: 1779 acknowledged, 3 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a2: acknowledged id g-a2-178 is missing
+  PROBLEM a2: acknowledged id g-a2-179 is missing
+  PROBLEM a2: acknowledged id g-a2-180 is missing
+gate ledgerh, nodes c: FAIL: 1779 acknowledged, 3 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a2: acknowledged id g-a2-178 is missing
+  PROBLEM a2: acknowledged id g-a2-179 is missing
+  PROBLEM a2: acknowledged id g-a2-180 is missing
+gate ledgerh, bucket after the stop: FAIL: 1779 acknowledged, 3 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM a2: acknowledged id g-a2-178 is missing
+  PROBLEM a2: acknowledged id g-a2-179 is missing
+  PROBLEM a2: acknowledged id g-a2-180 is missing
+soak_metric kill/peer-held/acked_not_yet_in_bucket_at_once 3 count
+soak_metric kill/peer-held/acked 1779 count
+soak_metric kill/peer-held/not_acked 0 count
+soak_metric kill/peer-held/failed_attempts 332 count
+soak_metric kill/peer-held/ack_p50 17834902 ns
+soak_metric kill/peer-held/ack_p99 379189968 ns
+soak_metric kill/peer-held/ack_max 17095078945 ns
+gate room, bucket at once: FAIL: 4176 acknowledged, 103 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM durable-1: acknowledged id r2-durable-1-310 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-311 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-311 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-311 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-312 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-312 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-312 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-313 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-313 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-313 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-314 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-314 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-314 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-315 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-315 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-315 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-316 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-316 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-316 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-317 is missing
+gate room, bucket after the stop: FAIL: 4176 acknowledged, 103 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+  PROBLEM durable-1: acknowledged id r2-durable-1-310 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-311 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-311 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-311 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-312 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-312 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-312 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-313 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-313 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-313 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-314 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-314 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-314 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-315 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-315 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-315 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-316 is missing
+  PROBLEM durable-1: acknowledged id r0-durable-1-316 is missing
+  PROBLEM durable-1: acknowledged id r2-durable-1-316 is missing
+  PROBLEM durable-1: acknowledged id r1-durable-1-317 is missing
+gate room, nodes a: PASS: as many messages as the bucket
+gate room, nodes b: PASS: as many messages as the bucket
+gate room, nodes c: PASS: as many messages as the bucket
+soak_metric kill/room/acked 4176 count
+soak_metric kill/room/not_acked 0 count
+soak_metric kill/room/failed_attempts 13 count
+soak_metric kill/room/ack_p50 63330889 ns
+soak_metric kill/room/ack_p99 312491179 ns
+soak_metric kill/room/ack_max 595912933 ns
+soak_metric kill/strict/plain_acked 4239 count
+soak_metric kill/strict/plain_lost 0 count
+gate plain in ledger, never applied twice: PASS: 0 twice, 0 never sent
+gate plain in ledger, nodes and bucket agree: PASS: same rows
+soak_metric kill/batched/plain_acked 4239 count
+soak_metric kill/batched/plain_lost 0 count
+gate plain in ledgerb, never applied twice: PASS: 0 twice, 0 never sent
+gate plain in ledgerb, nodes and bucket agree: PASS: same rows
+soak_metric kill/peer-held/plain_acked 4201 count
+soak_metric kill/peer-held/plain_lost 0 count
+gate plain in ledgerh, never applied twice: PASS: 0 twice, 0 never sent
+gate plain in ledgerh, nodes and bucket agree: PASS: same rows
+gate cluster verify --deep: PASS: verify-exit=0
+gate no node stopped by itself: PASS: none
+valid kills: yes: 1 sent, 1 ended by SIGKILL, 1 counted, 1 wanted
+soak_metric kill/kills 1 count
+valid writes_acked: yes: 44906
+valid plain_writes_acked: yes: 35442
+valid failover_actors: yes: 17
+valid alarms_fired: yes: 8
+valid takeover_reads_ok: yes: 490
+valid ledger on killed nodes: yes: 4 actors over 1 of 1 kills
+soak_metric kill/strict/taken_over 4 count
+soak_metric kill/strict/first_ack_after_kill_p50 14888432129 ns
+soak_metric kill/strict/first_ack_after_kill_p99 15143786133 ns
+soak_metric kill/strict/first_ack_after_kill_max 15143786133 ns
+valid ledgerb on killed nodes: yes: 4 actors over 1 of 1 kills
+soak_metric kill/batched/taken_over 4 count
+soak_metric kill/batched/first_ack_after_kill_p50 14890442871 ns
+soak_metric kill/batched/first_ack_after_kill_p99 14935289062 ns
+soak_metric kill/batched/first_ack_after_kill_max 14935289062 ns
+valid ledgerh on killed nodes: yes: 4 actors over 1 of 1 kills
+soak_metric kill/peer-held/taken_over 4 count
+soak_metric kill/peer-held/first_ack_after_kill_p50 17032323975 ns
+soak_metric kill/peer-held/first_ack_after_kill_p99 17038582031 ns
+soak_metric kill/peer-held/first_ack_after_kill_max 17038582031 ns
+valid room on killed nodes: yes: 3 actors over 1 of 1 kills
+soak_metric kill/room/taken_over 3 count
+soak_metric kill/room/first_ack_after_kill_p50 16528966064 ns
+soak_metric kill/room/first_ack_after_kill_p99 17034106201 ns
+soak_metric kill/room/first_ack_after_kill_max 17034106201 ns
+valid peer-held was at its level: yes: on the node about to die at 1 of 1 kills
+valid run not cut short: yes: the other service answered 10 of 10 times
+RESULT FAIL: harness, lost_writes, duplicate_values, t values told twice, t, bucket at once, t, nodes a, t, nodes b, t, nodes c, t, bucket after the stop, ledger, bucket at once, ledger, nodes a, ledger, nodes b, ledger, nodes c, ledger, bucket after the stop, ledgerh, nodes a, ledgerh, nodes b, ledgerh, nodes c, ledgerh, bucket after the stop, room, bucket at once, room, bucket after the stop
+check-exit=1

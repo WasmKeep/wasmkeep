@@ -84,6 +84,11 @@ REVIEWED_PATHS = {
     },
     "bench/room/src/lib.rs": {"/actor/room/{name}"},
     # The channels bench app's HTTP routes (bench/channels-room/README.md).
+    # What bench/kill/node.py answers: start, kill or stop its own node.
+    "bench/kill/README.md": {"/start"},
+    "bench/kill/collect.py": {"/actor/class_/{path}"},
+    "bench/kill/extra.py": {"/actor/class_/{actor}?t={op}", "/actor/room/"},
+    "bench/kill/node.py": {"/start", "/kill", "/stop"},
     "bench/channels-room/README.md": {
         "/channels", "/r/*", "/r/R/join?name=U", "/r/R/publish?name=P",
         "/r/R/history?name=U", "/r/R/stats?name=U", "/r/R/revoke?name=U",

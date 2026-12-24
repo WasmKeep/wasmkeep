@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Judges one kill test from its directory (bench/kill/README.md).
+
+    check.py RUN_DIR --kills N
+
+RUN_DIR holds soak.log and soak/samples.csv (the soak harness), events-[abc].jsonl
+(node.py), owners.jsonl, logs/*.log (the generators) and read/{bucket1,nodes,
+bucket2}/ (collect.py). Prints a line per gate, per validity condition and per
+number (`soak_metric NAME VALUE UNIT`). Exit 0: every gate passed and the run
+is valid; 1: a gate failed; 3: no gate failed, but the run is void. Standard
+library only.
+"""
+
+import argparse
+import collections
+import csv
+import json
+import pathlib
+import re
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import ledger_check  # noqa: E402
+
+LEDGERS = ("ledger", "ledgerb", "ledgerh")
+MODE = {"ledger": "strict", "ledgerb": "batched", "ledgerh": "peer-held", "room": "room"}
+
+
+def percentile(values, p):
+    """The soak harness's rule (bench/soak_samples.py)."""
+    values = sorted(values)
+    return values[int((len(values) - 1) * p + 0.5)] if values else 0
+
+
+class Verdict:
+    def __init__(self):
+        self.failed, self.void = [], []
+
+    def gate(self, name, good, detail):
+        print(f"gate {name}: {'PASS' if good else 'FAIL'}: {detail}")
+        if not good:
+            self.failed.append(name)
+
+    def valid(self, name, good, detail):
+        print(f"valid {name}: {'yes' if good else 'NO, void'}: {detail}")
+        if not good:
+            self.void.append(name)
+
+
+def metric(name, value, unit="count"):
+    print(f"soak_metric {name} {value} {unit}")
+
+
+def lines_of(folder, class_, name):
+    """An actor's lines as read, or None if it could not be."""
+    path = folder / class_ / f"{name}.txt"
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else None
+
+
+def counters(samples):
+    """What the harness's clients were told of each `t` actor: attempts,
+    highest value, values told twice."""
+    attempts, top = collections.Counter(), collections.Counter()
+    told, twice = set(), 0
+    for row in samples:
+        if row["kind"] not in ("write", "probe"):
+            continue
+        actor = row["actor"]
+        attempts[actor] += 1
+        if row["value"]:
+            value = int(row["value"])
+            twice += (actor, value) in told
+            told.add((actor, value))
+            top[actor] = max(top[actor], value)
+    return attempts, top, twice
+
+
+def check_counters(folder, attempts, top):
+    """Problems of the `t` actors as read into `folder`."""
+    held = {}
+    for path in (folder / "t").glob("*.txt"):
+        words = dict(line.split() for line in path.read_text(encoding="utf-8").splitlines())
+        held[path.stem.rpartition("-")[2]] = int(words["durable"])
+    problems = []
+    for actor, tries in attempts.items():
+        if actor not in held:
+            if top[actor]:
+                problems.append(f"t {actor}: unreadable, {top[actor]} acknowledged")
+        elif not top[actor] <= held[actor] <= tries:
+            problems.append(f"t {actor}: holds {held[actor]}, {top[actor]} acknowledged, {tries} sent")
+    return problems
+
+
+def check_ids(folder, class_, sent, acked):
+    """`ledger_check` on one class as read into `folder`."""
+    exports = {}
+    for actor in set(sent.values()):
+        lines = lines_of(folder, class_, actor)
+        if lines is not None:
+            exports[actor] = [(int(seq), op) for seq, _, op in (line.partition(" ") for line in lines)]
+    return ledger_check.check(sent, acked, exports)
+
+
+def check_tokens(folder, class_, sent, acked):
+    """(acknowledged and lost, present twice, present and never sent)."""
+    lost = twice = strange = 0
+    for actor in set(sent.values()):
+        lines = lines_of(folder, class_, actor)
+        if lines is None:
+            raise ValueError(f"{class_}/{actor} could not be read")
+        held = collections.Counter(lines)
+        lost += sum(1 for op, (owner, _) in acked.items() if owner == actor and op not in held)
+        twice += sum(1 for n in held.values() if n > 1)
+        strange += sum(1 for op in held if sent.get(op) != actor)
+    return lost, twice, strange
+
+
+def latencies(path):
+    """Milliseconds from an id's first attempt to its first answer; and each
+    actor's (sent, answered) times, for the gaps after a kill."""
+    sent, took, answered = {}, [], collections.defaultdict(list)
+    with open(path, encoding="utf-8") as log:
+        for line in log:
+            words = line.split()
+            if words[0] == "sent":
+                sent[words[3]] = float(words[1])
+            elif words[0] == "ack" and words[3] in sent:
+                at = float(words[1])
+                took.append((at - sent.pop(words[3])) * 1000)
+                answered[words[2]].append(at)
+    return took, answered
+
+
+def owned_at(owners, at_ms, app, class_, node):
+    """The class's actors that `node` held in the last sample before at_ms."""
+    last = None
+    for sample in owners:
+        if sample["at_ms"] < at_ms and isinstance(sample.get(app), list):
+            last = sample
+    return [row["actor"].rpartition("/")[2] for row in (last or {}).get(app, [])
+            if f"{class_}/" in row["actor"] and (row["owner"] or "").rpartition("-")[2] == node]
+
+
+def judge(run, wanted_kills):
+    verdict = Verdict()
+    read = run / "read"
+    folders = {"nodes a": read / "nodes/a", "nodes b": read / "nodes/b", "nodes c": read / "nodes/c",
+               "bucket after the stop": read / "bucket2"}
+    soak = (run / "soak.log").read_text(encoding="utf-8")
+    numbers = {name: int(value) for name, value in re.findall(r"^soak_metric soak/(\S+) (\d+) ", soak, re.M)}
+    ended = re.search(r"^soak-exit=(\d+)$", soak, re.M)
+    verdict.gate("harness", bool(ended) and ended[1] == "0" and bool(numbers),
+                 f"the soak harness's own checks, exit {ended[1] if ended else 'none'}")
+    for name in ("lost_writes", "duplicate_values", "takeover_reads_stale", "alarms_missed", "failover_never"):
+        verdict.gate(name, numbers.get(name) == 0, f"{numbers.get(name, 'not reported')}")
+
+    with open(run / "soak/samples.csv", encoding="utf-8") as source:
+        attempts, top, twice = counters(csv.DictReader(source))
+    verdict.gate("t values told twice", twice == 0, str(twice))
+    for name, folder in {"bucket at once": read / "bucket1", **folders}.items():
+        problems = check_counters(folder, attempts, top)
+        verdict.gate(f"t, {name}", not problems, "; ".join(problems[:5]) or f"{len(attempts)} actors, none below what was acknowledged")
+
+    for class_ in (*LEDGERS, "room"):
+        log = run / "logs" / ("rooms.log" if class_ == "room" else f"{class_}.log")
+        sent, acked, errors = ledger_check.read_logs([log])
+        where = dict(folders)
+        if class_ != "ledgerh":
+            where = {"bucket at once": read / "bucket1", **where}
+        if class_ == "room":
+            where = {k: v for k, v in where.items() if not k.startswith("nodes")}
+        for name, folder in where.items():
+            summary, problems = check_ids(folder, class_, sent, acked)
+            detail = (f"{summary['acknowledged']} acknowledged, {summary['acknowledged_missing']} missing, "
+                      f"{summary['duplicates']} duplicates, {summary['acknowledged_wrong_seq']} with another number, "
+                      f"{summary['present_never_sent']} never sent, {summary['sequence_holes']} holes")
+            verdict.gate(f"{class_}, {name}", bool(acked) and not ledger_check.violations(summary, problems), detail)
+            for problem in problems[:20]:
+                print(f"  PROBLEM {problem}")
+        if class_ == "ledgerh":
+            late, _ = check_ids(read / "bucket1", class_, sent, acked)
+            metric("kill/peer-held/acked_not_yet_in_bucket_at_once", late["acknowledged_missing"])
+        if class_ == "room":
+            for node in "abc":
+                bad = []
+                for actor in set(sent.values()):
+                    said = dict(l.split() for l in lines_of(folders[f"nodes {node}"], class_, actor) or ["stored -1"])
+                    rows = len(lines_of(read / "bucket2", class_, actor) or [])
+                    if int(said["stored"]) != rows:
+                        bad.append(f"{actor}: {said['stored']} stored, {rows} in the bucket")
+                verdict.gate(f"room, nodes {node}", not bad, "; ".join(bad) or "as many messages as the bucket")
+        took, _ = latencies(log)
+        mode = MODE[class_]
+        metric(f"kill/{mode}/acked", len(acked))
+        metric(f"kill/{mode}/not_acked", len(sent) - len(acked))
+        metric(f"kill/{mode}/failed_attempts", sum(n for why, n in errors.items() if why != "socket-open"))
+        for label, p in (("p50", 0.5), ("p99", 0.99), ("max", 1)):
+            metric(f"kill/{mode}/ack_{label}", round(percentile(took, p) * 1e6), "ns")
+
+    for class_ in LEDGERS:
+        mode = MODE[class_]
+        sent, acked, _ = ledger_check.read_logs([run / "logs" / f"tokens-{class_}.log"])
+        lost, twice, strange = check_tokens(read / "bucket2", class_, sent, acked)
+        metric(f"kill/{mode}/plain_acked", len(acked))
+        metric(f"kill/{mode}/plain_lost", lost)
+        verdict.gate(f"plain in {class_}, never applied twice", twice == 0 and strange == 0,
+                     f"{twice} twice, {strange} never sent")
+        same = all(lines_of(f, class_, a) == lines_of(read / "bucket2", class_, a)
+                   for n, f in folders.items() for a in set(sent.values()))
+        verdict.gate(f"plain in {class_}, nodes and bucket agree", same, "same rows" if same else "different rows")
+
+    verify = (run / "verify.log").read_text(encoding="utf-8")
+    verdict.gate("cluster verify --deep", verify.rstrip().endswith("verify-exit=0"), verify.strip().splitlines()[-1])
+
+    events = {n: [json.loads(line) for line in open(run / f"events-{n}.jsonl", encoding="utf-8")] for n in "abc"}
+    unasked = [(n, e) for n, es in events.items() for e in es if e["event"] == "exit-unasked"]
+    verdict.gate("no node stopped by itself", not unasked, str(unasked[:3]) if unasked else "none")
+    kills = sorted((e["at_ms"], n) for n, es in events.items() for e in es if e["event"] == "kill")
+    sigkilled = sum(1 for es in events.values() for e in es if e["event"] == "exit" and e["code"] == -9)
+    verdict.valid("kills", len(kills) == sigkilled == numbers.get("kills") and len(kills) >= wanted_kills,
+                  f"{len(kills)} sent, {sigkilled} ended by SIGKILL, {numbers.get('kills')} counted, {wanted_kills} wanted")
+    metric("kill/kills", len(kills))
+    for name in ("writes_acked", "plain_writes_acked", "failover_actors", "alarms_fired", "takeover_reads_ok"):
+        verdict.valid(name, numbers.get(name, 0) > 0, str(numbers.get(name)))
+
+    owners = [json.loads(line) for line in open(run / "owners.jsonl", encoding="utf-8")]
+    for class_ in (*LEDGERS, "room"):
+        mode = MODE[class_]
+        app = "kill/held" if class_ == "ledgerh" else "kill/main"
+        _, answered = latencies(run / "logs" / ("rooms.log" if class_ == "room" else f"{class_}.log"))
+        held, hit, gaps = 0, 0, []
+        for at, node in kills:
+            actors = [a for a in owned_at(owners, at, app, class_, node) if a in answered]
+            held += len(actors)
+            hit += bool(actors)
+            for actor in actors:
+                # One second for the answers already on their way.
+                after = [t for t in answered[actor] if t * 1000 > at + 1000]
+                if after:
+                    gaps.append(min(after) * 1000 - at)
+        verdict.valid(f"{class_} on killed nodes", 2 * hit >= len(kills), f"{held} actors over {hit} of {len(kills)} kills")
+        metric(f"kill/{mode}/taken_over", held)
+        for label, p in (("p50", 0.5), ("p99", 0.99), ("max", 1)):
+            metric(f"kill/{mode}/first_ack_after_kill_{label}", round(percentile(gaps, p) * 1e6), "ns")
+
+    peer = 0
+    for page in (run / "soak").glob("metrics-before-kill*.txt"):
+        levels = re.findall(r'^wasmkeep_witness_tenures\{[^}]*level="peer"[^}]*\} (\d+)', page.read_text(encoding="utf-8"), re.M)
+        peer += any(int(n) for n in levels)
+    verdict.valid("peer-held was at its level", 2 * peer >= len(kills), f"on the node about to die at {peer} of {len(kills)} kills")
+    page = (run / "page.log").read_text(encoding="utf-8").split("\n") if (run / "page.log").exists() else []
+    good = sum(1 for line in page if line.endswith(" 200"))
+    verdict.valid("run not cut short", not (run / "stopped").exists(), f"the other service answered {good} of {sum(map(bool, page))} times")
+    return verdict
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("run", type=pathlib.Path)
+    parser.add_argument("--kills", type=int, required=True, help="the kills the run was meant to have")
+    args = parser.parse_args()
+    verdict = judge(args.run, args.kills)
+    if verdict.failed:
+        print(f"RESULT FAIL: {', '.join(verdict.failed)}" + (f" (and void: {', '.join(verdict.void)})" if verdict.void else ""))
+        return 1
+    if verdict.void:
+        print(f"RESULT VOID: {', '.join(verdict.void)}")
+        return 3
+    print("RESULT PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
