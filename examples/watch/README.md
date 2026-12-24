@@ -190,7 +190,7 @@ Every check has `id` (`[a-z0-9_-]`), `name` and `kind`. It may have:
 | Field | Default | |
 | --- | --- | --- |
 | `group` | none | `"Web"`, or `"Clients / Web"` for a group in a group |
-| `every_s` | 60; 300 for mail and SSH | a multiple of 60 |
+| `every_s` | 60; 300 for mail and SSH | a multiple of 60, and at least the default |
 | `timeout_s` | 10 | at most 30, for the whole check |
 | `retries` | 2 | failures in a row that are not yet "down" |
 | `invert` | `false` | an answer is the failure |
@@ -207,6 +207,12 @@ Every check has `id` (`[a-z0-9_-]`), `name` and `kind`. It may have:
 | `ping` | `host` | the machine answers |
 | `dns` | `ask` (a name), `record` (`A`), `servers` (one) | that server has such a record |
 | `dns-serial` | `ask` (a zone), `servers` (2 to 8) | they all give the same serial number |
+
+**Mail and SSH get few connections**, since their servers count those without a
+log-in and may block who makes many: one in 5 minutes, and one check for each host
+and port. That holds for the kinds `smtp`, `imap`, `pop3` and `ssh`, and for any
+other on the ports 22, 25, 110, 143, 465, 587, 993 and 995. Two names of one machine
+count as two hosts.
 
 With `"redirects": 0`, a redirect is the answer itself: accept it with
 `"accept": ["300-399"]`.
@@ -236,6 +242,10 @@ board, and prints how many are up. `--out FILE` keeps the results.
   take its turns, and what it said last no longer counts. If all are silent, the
   page says "not known", never "up".
 - What a probe may not or cannot do is "not made": it tells nothing of the target.
+  If no probe can make a check, three times in a row, one alert says so.
+- After Watch itself was away, one alert says for how long, and every probe has
+  four minutes to report before it counts as silent.
+- A certificate that ends soon is told once a day until it is renewed.
 
 The history has a count for each hour (8 days) and each day (400 days): checks
 made, and those made while it was down. Single results are not kept.
@@ -249,10 +259,13 @@ them answer 503.
 - **You**: `WATCH_KEY`, once on the log-in page. The cookie lasts 30 days
   (`HttpOnly`, `Secure`, `SameSite=Strict`), holds a signature and not the key,
   and only reads: to change the list, send the key itself in `Authorization:
-  Bearer`. A new `WATCH_KEY` ends every session. After 20 wrong keys in ten
-  minutes, no key is looked at until they pass; sessions and probes go on.
+  Bearer`. Signing out ends every session, on every device; so does a new
+  `WATCH_KEY`. Make the key at random, as above: nothing counts wrong keys, since a
+  lock would only let someone else shut you out.
 - **A probe**: its own key in `PROBE_KEYS` (`north:KEY,south:KEY`). It signs each
-  request, the key is never sent, and it opens nothing but the probe's two paths.
+  request (method, `Host`, path, time and body), the key is never sent, and it opens
+  nothing but the probe's two paths. A proxy in between must keep `Host` as it is. A
+  request is taken once, and a report only for the checks that this probe was given.
 
 Use HTTPS for anything but this machine. Browsers keep a `Secure` cookie from
 plain HTTP only for the machine itself: `http://localhost`, also through `ssh -L
@@ -269,7 +282,7 @@ anywhere. Each probe therefore has its own file, which wins:
 
 | In the probe's file | |
 | --- | --- |
-| `watch` | the board: `https://watch.example.com/actor/board/main` |
+| `watch` | the board: `https://watch.example.com/actor/board/main`. `http://` is for a board, a proxy or a tunnel on this machine only |
 | `connect` | optional, `HOST:PORT` to connect to in its place: for a node that tells its apps apart by name |
 | `name` | its name in `PROBE_KEYS` |
 | `allow.kinds`, `allow.ports` | the only kinds and ports it uses, redirects included |
@@ -279,6 +292,8 @@ anywhere. Each probe therefore has its own file, which wins:
 It is polite: one connection a check, `User-Agent: wasmkeep-watch/<version>` for
 web, a greeting and a goodbye for mail and SSH, no log-in ever, no retry within a
 round (ping sends up to three packets), and starts spread over 20 seconds.
+It connects to a mail or SSH server only when that is due by its own clock too, so
+its clock must be within ten seconds of the board's.
 Servers that block unknown visitors may still need to let its address in.
 
 It prints one line a round, without a name: `12 checks: 11 up, 1 down, 0 not made`.
@@ -296,15 +311,18 @@ sudo systemctl daemon-reload && sudo systemctl enable --now watch-probe.timer
 journalctl -u watch-probe -f
 ```
 
-It runs as a user without a home, without files and without capabilities. The
+It runs as a user without a home, without files and without capabilities. The key
+file must be closed to others; the group may read it only if root owns it. The
 clocks of the machines must agree: a request more than two minutes off is refused.
 
 ### Alerts
 
 Without `WEBHOOK_URL` in the board's settings, alerts are on the page only. With
 it, each goes to that address as JSON (`text` and `content`, as Slack and Discord
-take it), those of ten seconds together in one message, and again later if it is
-not taken: at least once.
+take it), those of ten seconds together in one message of at most 1,900 characters.
+If the webhook is busy or away, Watch tries again later: at least once. If it
+refuses the message (a 4xx), that message is given up, the page says so, and the
+next alerts go on.
 
 **The message counts and does not name**: "Watch: 3 down. Open Watch for the
 names." A chat belongs to someone else. `ALERT_NAMES=yes` puts the names in.

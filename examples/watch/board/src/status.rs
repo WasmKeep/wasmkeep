@@ -12,7 +12,7 @@ pub(crate) fn all(keys: &Keys) -> Result<Option<serde_json::Value>, String> {
     let (hour, day) = (now / HOUR_MS, now / DAY_MS);
     // One row per check: its days added up, its last 24 hours as "at:n:bad".
     let rows = query(
-        "SELECT json, state, since, detail, ms, cert_until,
+        "SELECT json, state, since, detail, ms, cert_until, unable_told,
          (SELECT group_concat(at || ':' || n || ':' || bad) FROM history h
           WHERE span = 'h' AND h.id = c.id AND at > ?1 - 24) AS hours,
          (SELECT sum(n) || ':' || sum(bad) FROM history h
@@ -50,6 +50,7 @@ pub(crate) fn all(keys: &Keys) -> Result<Option<serde_json::Value>, String> {
                 "since": int(&rows, i, "since"), "last": last,
                 "detail": text(&rows, i, "detail"), "ms": int(&rows, i, "ms"),
                 "failing": int(&rows, i, "failing"),
+                "unable": int(&rows, i, "unable_told") == Some(1),
                 "cert_until": int(&rows, i, "cert_until"), "cert_days": check.cert_days(),
                 "hours": hours, "d30": text(&rows, i, "d30"), "d90": text(&rows, i, "d90"),
             }))
@@ -73,10 +74,15 @@ pub(crate) fn all(keys: &Keys) -> Result<Option<serde_json::Value>, String> {
         "SELECT at, id, state, detail FROM events ORDER BY seq DESC LIMIT 30",
         &[],
     )?;
-    let waiting = query("SELECT count(*) AS n FROM alerts WHERE sent = 0", &[])?;
+    let kept = query(
+        "SELECT count(*) FILTER (WHERE sent = 0) AS waiting,
+         count(*) FILTER (WHERE sent = 2 AND at > ?1) AS refused FROM alerts",
+        &params![now - 7 * DAY_MS],
+    )?;
     Ok(Some(serde_json::json!({
         "now": now, "checks": checks, "probes": probes, "events": events(&rows),
-        "webhook": alerts::webhook().is_some(), "waiting": int(&waiting, 0, "n"),
+        "webhook": alerts::webhook().is_some(), "waiting": int(&kept, 0, "waiting"),
+        "refused": int(&kept, 0, "refused"),
     })))
 }
 

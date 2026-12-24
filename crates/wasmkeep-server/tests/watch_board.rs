@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -101,8 +101,13 @@ async fn ask(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &s
 
 async fn raw(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> Answer {
     let mut stream = TcpStream::connect(addr).await.unwrap();
+    let host = if headers.contains("Host: ") {
+        ""
+    } else {
+        "Host: t\r\n"
+    };
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: t\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\n{host}{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -141,27 +146,60 @@ fn now() -> u64 {
     u64::try_from(now.as_millis()).unwrap()
 }
 
-/// As examples/watch/checks signs a probe's request.
-fn sign(key: &str, what: &str, probe: &str, time: u64, body: &str) -> String {
+/// As examples/watch/checks seals: HMAC-SHA256 of `words`, a line end and
+/// `body`, in hex.
+fn seal(key: &str, words: &str, body: &str) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
-    let text = format!("watch 1\n{what}\n{probe}\n{time}\n{body}");
-    let tag = ring::hmac::sign(&key, text.as_bytes());
+    let tag = ring::hmac::sign(&key, format!("{words}\n{body}").as_bytes());
     tag.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn signed_as(name: &str, key: &str, what: &str, time: u64, body: &str) -> String {
+    let words = format!("watch 1\nPOST\nt\n{what}\n{name}\n{time}");
+    let signature = seal(key, &words, body);
+    format!("X-Watch-Probe: {name}\r\nX-Watch-Time: {time}\r\nX-Watch-Signature: {signature}\r\n")
 }
 
 fn signed(probe: usize, what: &str, time: u64, body: &str) -> String {
     let (name, key) = PROBES[probe];
-    let signature = sign(key, what, name, time, body);
-    format!("X-Watch-Probe: {name}\r\nX-Watch-Time: {time}\r\nX-Watch-Signature: {signature}\r\n")
+    signed_as(name, key, what, time, body)
 }
 
-/// Sends `results` as `probe`, each report later than the one before.
-async fn report(addr: SocketAddr, probe: usize, results: Value) -> Answer {
+/// A moment later than every one before it, for the times and the turns.
+fn later() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let time = LAST.fetch_max(now(), Ordering::SeqCst).max(now()) + 1;
-    LAST.store(time, Ordering::SeqCst);
-    let body = json!({ "results": results }).to_string();
-    let headers = signed(probe, "report", time, &body);
+    let now = now();
+    let next = |last: u64| Some(now.max(last + 1));
+    let last = LAST
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, next)
+        .unwrap();
+    now.max(last + 1)
+}
+
+/// What the board signs when it gives `ids` to `probe`.
+fn turn_of(probe: usize, turn: u64, ids: &[&str]) -> Value {
+    let words = format!("ticket\n{}\n{turn}", PROBES[probe].0);
+    json!({"turn": turn, "ticket": seal(OWNER, &words, &ids.join("\n")), "given": ids})
+}
+
+/// Sends `results` as `probe`, as the answer to a turn that gave their ids.
+async fn report(addr: SocketAddr, probe: usize, results: Value) -> Answer {
+    let ids: Vec<&str> = results
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    let mut body = turn_of(probe, later(), &ids);
+    body["results"] = results.clone();
+    send(addr, probe, &body).await
+}
+
+async fn send(addr: SocketAddr, probe: usize, report: &Value) -> Answer {
+    // Not before the turn: the board refuses one that is still to come.
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let body = report.to_string();
+    let headers = signed(probe, "report", later(), &body);
     ask(addr, "POST", "/probe/report", &headers, &body).await
 }
 
@@ -242,11 +280,8 @@ async fn without_a_key_no_path_says_anything() {
         assert_eq!(report(addr, probe, works("site-0")).await.status, 200);
     }
 
-    let expired = format!(
-        "{}.{}",
-        now() - 1,
-        sign(OWNER, "session", "", now() - 1, "")
-    );
+    let past = now() - 1;
+    let expired = format!("{past}.{}", seal(OWNER, &format!("session\n0\n{past}"), ""));
     let forged = format!("{}.{}", now() + 90_000, "0".repeat(64));
     let north = bearer(PROBES[0].1);
     let strangers = [
@@ -261,14 +296,7 @@ async fn without_a_key_no_path_says_anything() {
         "X-Wasmkeep-Caller: default/board/main\r\n".to_owned(),
     ];
     for headers in &strangers {
-        // The paths of a header are few enough not to reach the limit of
-        // wrong keys: that has a test of its own.
-        let paths = if headers.contains("Bearer") {
-            &PATHS[..5]
-        } else {
-            &PATHS[..]
-        };
-        for (method, path) in paths {
+        for (method, path) in PATHS {
             let answer = ask(addr, method, path, headers, "").await;
             let what = format!("{method} {path} {headers:?}");
             assert!(
@@ -378,23 +406,30 @@ async fn a_log_in_gives_a_cookie_that_reads_only() {
     assert_eq!(put.status, 401);
     assert_eq!(status(addr).await["checks"].as_array().unwrap().len(), 1);
 
-    // Wrong keys run out, for the form and for the header alike; the cookie
-    // and the probes are not held up by them.
-    let mut last = 0;
-    for i in 0..25 {
-        last = if i % 2 == 0 {
-            ask(addr, "POST", "/login", form, "key=wrong").await.status
-        } else {
+    // No number of wrong keys shuts the owner out: any page in his browser
+    // could send them.
+    for _ in 0..30 {
+        let wrong = ask(addr, "POST", "/login", form, "key=wrong").await;
+        assert_eq!(wrong.status, 401);
+        assert_eq!(
             ask(addr, "GET", "/status", &bearer("wrong"), "")
                 .await
-                .status
-        };
+                .status,
+            401
+        );
     }
-    assert_eq!(last, 429);
-    let right = ask(addr, "POST", "/login", form, &format!("key={OWNER}")).await;
-    assert_eq!(right.status, 429, "no guess is looked at any more");
+    let again = ask(addr, "POST", "/login", form, &format!("key={OWNER}")).await;
+    assert_eq!(again.status, 303);
+    status(addr).await;
+
+    // Signing out ends the session itself, and so every copy of the cookie.
+    let stranger = ask(addr, "POST", "/logout", "", "").await;
+    assert_eq!(stranger.status, 401);
     assert_eq!(ask(addr, "GET", "/status", &sent, "").await.status, 200);
-    assert_eq!(report(addr, 0, works("site-0")).await.status, 200);
+    assert_eq!(ask(addr, "POST", "/logout", &sent, "").await.status, 303);
+    assert_eq!(ask(addr, "GET", "/status", &sent, "").await.status, 401);
+    let new = ask(addr, "POST", "/login", form, &format!("key={OWNER}")).await;
+    assert_eq!(new.status, 303);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -403,42 +438,146 @@ async fn a_probe_needs_its_own_signature() {
     let node = start(data.path(), &settings("")).await;
     let addr = node.addr;
     put_list(addr, &list(1)).await;
-    let body = json!({ "results": fails("site-0") }).to_string();
-    let time = now();
-    let good = signed(0, "report", time, &body);
+    let mut report = turn_of(0, now(), &["site-0"]);
+    report["results"] = fails("site-0");
+    let body = &report.to_string();
+    let time = now() + 5;
+    let good = signed(0, "report", time, body);
+    // Signed for this host, and sent to another one's name.
+    let moved = format!("Host: u\r\n{good}");
+    let answer = ask(addr, "POST", "/probe/report", &moved, body).await;
+    assert_eq!(answer.status, 401);
+    let signature = |words: String| {
+        format!(
+            "X-Watch-Probe: north\r\nX-Watch-Time: {time}\r\nX-Watch-Signature: {}\r\n",
+            seal(PROBES[0].1, &words, body)
+        )
+    };
     for (what, headers, body, wanted) in [
         ("another body", good.clone(), "{\"results\":[]}", 401),
-        ("another name", good.replace("north", "south"), &body, 401),
+        ("another name", good.replace("north", "south"), body, 401),
         (
             "a name nobody has",
             good.replace("north", "east"),
-            &body,
+            body,
             401,
         ),
         (
-            "for another path",
-            signed(0, "work", time, &body),
-            &body,
+            "a name nobody has, with the key that stands in for it",
+            signed_as(
+                "east",
+                "no probe has this key, whatever the name",
+                "report",
+                time,
+                body,
+            ),
+            body,
+            401,
+        ),
+        ("for another path", signed(0, "work", time, body), body, 401),
+        (
+            "for another host",
+            signature(format!("watch 1\nPOST\nu\nreport\nnorth\n{time}")),
+            body,
             401,
         ),
         (
-            "old",
-            signed(0, "report", time - 600_000, &body),
-            &body,
-            409,
+            "with another method",
+            signature(format!("watch 1\nPUT\nt\nreport\nnorth\n{time}")),
+            body,
+            401,
         ),
-        ("not a report", signed(0, "report", time, "[]"), "[]", 400),
-        ("good", good.clone(), &body, 200),
-        // Taken once: sent again, it is not a second failure.
-        ("again", good.clone(), &body, 200),
-        ("again", good, &body, 200),
+        ("old", signed(0, "report", time - 600_000, body), body, 409),
+        ("good", good.clone(), body, 200),
+        ("a replay", good, body, 409),
+        // The same turn at another time: a probe whose answer was lost.
+        ("again", signed(0, "report", time + 1, body), body, 200),
+        (
+            "not a report",
+            signed(0, "report", time + 2, "[]"),
+            "[]",
+            400,
+        ),
     ] {
         let answer = ask(addr, "POST", "/probe/report", &headers, body).await;
         assert_eq!(answer.status, wanted, "{what}: {}", answer.body);
     }
-    let one = ask(addr, "GET", "/check?id=site-0", &bearer(OWNER), "").await;
-    assert_eq!(one.json()["seen"].as_array().unwrap().len(), 1);
-    assert_eq!(status(addr).await["checks"][0]["state"], "unknown");
+    // One failure, not two.
+    assert_eq!(fails_kept(data.path(), "north"), 1);
+
+    // Work is not given twice for one request either.
+    let headers = signed(0, "work", now() + 100, "");
+    assert_eq!(
+        ask(addr, "POST", "/probe/work", &headers, "").await.status,
+        200
+    );
+    assert_eq!(
+        ask(addr, "POST", "/probe/work", &headers, "").await.status,
+        409
+    );
+}
+
+fn db(data: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(data.join("state/default/default/actors/board/main.db")).unwrap()
+}
+
+/// Failures in a row that `probe` saw of `site-0`.
+fn fails_kept(data: &std::path::Path, probe: &str) -> i64 {
+    let sql = "SELECT fails FROM seen WHERE id = 'site-0' AND probe = ?1";
+    db(data).query_row(sql, [probe], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_speaks_once_of_what_was_given_and_of_nothing_else() {
+    let data = tempfile::tempdir().unwrap();
+    let node = start(data.path(), &settings("")).await;
+    let addr = node.addr;
+    put_list(addr, &list(3)).await;
+    let result = |id: &str| json!({"id": id, "ok": false, "ms": 1, "detail": "HTTP 500"});
+    // Twenty words on one check, and one on a check it was not given.
+    let mut report = turn_of(0, later(), &["site-0", "site-2"]);
+    let mut results = vec![result("site-0"); 20];
+    results.push(result("site-1"));
+    report["results"] = results.into();
+    assert_eq!(send(addr, 0, &report).await.status, 200);
+    assert_eq!(fails_kept(data.path(), "north"), 1);
+    let one = ask(addr, "GET", "/check?id=site-1", &bearer(OWNER), "").await;
+    assert_eq!(one.json()["seen"], json!([]));
+    // A turn that the board did not give, to this probe, lately.
+    let mut wider = turn_of(0, later(), &["site-0"]);
+    wider["results"] = json!([result("site-0")]);
+    wider["given"] = json!(["site-0", "site-1"]);
+    let mut other = turn_of(1, later(), &["site-0"]);
+    other["results"] = json!([result("site-0")]);
+    let mut old = turn_of(0, now() - 200_000, &["site-0"]);
+    old["results"] = json!([result("site-0")]);
+    let mut early = turn_of(0, now() + 60_000, &["site-0"]);
+    early["results"] = json!([result("site-0")]);
+    for (what, report) in [
+        ("wider", wider),
+        ("another's", other),
+        ("old", old),
+        ("early", early),
+    ] {
+        assert_eq!(send(addr, 0, &report).await.status, 400, "{what}");
+    }
+    assert_eq!(fails_kept(data.path(), "north"), 1);
+    // What the board gives, it takes.
+    let headers = signed(2, "work", later(), "");
+    let work = ask(addr, "POST", "/probe/work", &headers, "").await.json();
+    let given: Vec<Value> = work["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].clone())
+        .collect();
+    let results: Vec<Value> = given
+        .iter()
+        .map(|id| result(id.as_str().unwrap()))
+        .collect();
+    let answer =
+        json!({"turn": work["turn"], "ticket": work["ticket"], "given": given, "results": results});
+    assert_eq!(send(addr, 2, &answer).await.status, 200);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -458,7 +597,7 @@ async fn each_check_goes_to_one_probe_a_minute() {
     let mut given: Vec<String> = Vec::new();
     for round in 0..2 {
         for probe in 0..3 {
-            let headers = signed(probe, "work", now(), "");
+            let headers = signed(probe, "work", later(), "");
             let work = ask(addr, "POST", "/probe/work", &headers, "").await;
             assert_eq!(work.status, 200, "{}", work.body);
             let checks = work.json()["checks"].as_array().unwrap().clone();
@@ -473,8 +612,14 @@ async fn each_check_goes_to_one_probe_a_minute() {
     assert_eq!((all, given.len()), (60, 60), "every check once");
 }
 
-/// A webhook that keeps the bodies it gets.
+/// A webhook that takes everything, and keeps the bodies.
 async fn webhook() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    strict_webhook(Arc::new(AtomicU16::new(204))).await
+}
+
+/// One that answers `status`, and like Discord 400 to a message of more than
+/// 2,000 characters. It keeps the bodies it took.
+async fn strict_webhook(status: Arc<AtomicU16>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -492,10 +637,22 @@ async fn webhook() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                     break text;
                 }
             };
-            kept.lock().unwrap().push(body);
-            let _ = stream
-                .write_all(b"HTTP/1.1 204 X\r\nConnection: close\r\n\r\n")
-                .await;
+            let json = body.split_once("\r\n\r\n").unwrap().1;
+            let json = &json[json.find('{').unwrap()..=json.rfind('}').unwrap()];
+            let said = serde_json::from_str::<Value>(json).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut code = status.load(Ordering::SeqCst);
+            if said.chars().count() > 2_000 {
+                code = 400;
+            }
+            if code < 300 {
+                kept.lock().unwrap().push(said);
+            }
+            let answer =
+                format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(answer.as_bytes()).await;
         }
     });
     (addr, bodies)
@@ -552,7 +709,7 @@ async fn down_is_what_two_probes_see_and_one_message_tells_it() {
         .iter()
         .map(|e| e["state"].as_str().unwrap())
         .collect();
-    assert_eq!(events, ["up", "down", "up"]);
+    assert_eq!(events, ["up", "down"], "newest first");
 
     // The three alerts of these seconds come as one message, without a name.
     let soon = i64::try_from(now() / 1_000).unwrap() + 86_400;
@@ -584,39 +741,33 @@ async fn a_silent_probe_is_told_and_its_word_no_longer_counts() {
         report(node.addr, probe, works("site-0")).await;
     }
     stop(node).await;
-    // Two of them stop talking ten minutes ago.
-    let db = data
-        .path()
-        .join("state/default/default/actors/board/main.db");
-    {
-        let db = rusqlite::Connection::open(&db).unwrap();
-        let changed = db
-            .execute(
-                "UPDATE probes SET news = news - 600000 WHERE name <> 'north'",
-                [],
-            )
-            .unwrap();
-        assert_eq!(changed, 2);
-    }
+    // Two of them said nothing for almost four minutes.
+    let changed = db(data.path())
+        .execute(
+            "UPDATE probes SET news = news - 235000 WHERE name <> 'north'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 2);
     let (hook, sent) = webhook().await;
     let names = format!("ALERT_NAMES=yes\nWEBHOOK_URL=http://{hook}/hook");
     let node = start(data.path(), &settings(&names)).await;
     let addr = node.addr;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     // The one that is left is enough, and the message says that it is one.
     for _ in 0..3 {
         report(addr, 0, fails("site-0")).await;
     }
     // A silent one that asks for work gets none until it reports again.
-    let time = self::now();
     let work = ask(
         addr,
         "POST",
         "/probe/work",
-        &signed(1, "work", time, ""),
+        &signed(1, "work", later(), ""),
         "",
     )
     .await;
-    assert_eq!(work.body, r#"{"checks":[]}"#);
+    assert_eq!(work.json()["checks"], json!([]));
     let now = status(addr).await;
     assert_eq!(now["checks"][0]["state"], "down");
     assert_eq!(now["probes"][1]["silent"], true, "{}", now["probes"]);
@@ -626,8 +777,8 @@ async fn a_silent_probe_is_told_and_its_word_no_longer_counts() {
     .await;
     let message = sent.lock().unwrap()[0].clone();
     for part in [
-        "No news from probe south for 10 minutes.",
-        "No news from probe west for 10 minutes.",
+        "No news from probe south for 4 minutes.",
+        "No news from probe west for 4 minutes.",
         "DOWN: Quince 0 (Orchard / Web): HTTP 500. Seen by one place only.",
     ] {
         assert!(message.contains(part), "{part} in {message}");
@@ -699,4 +850,208 @@ async fn the_largest_list_fits_in_one_report() {
         .filter(|c| c["state"] == "down")
         .count();
     assert_eq!(down, 300);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_does_not_hold_up_the_next_ones() {
+    let data = tempfile::tempdir().unwrap();
+    let code = Arc::new(AtomicU16::new(204));
+    let (hook, sent) = strict_webhook(Arc::clone(&code)).await;
+    let names = format!("ALERT_NAMES=yes\nWEBHOOK_URL=http://{hook}/hook");
+    let node = start(data.path(), &settings(&names)).await;
+    let addr = node.addr;
+    // A machine falls with forty checks, whose names are long.
+    let mut checks: Value = serde_json::from_str(&list(41)).unwrap();
+    for check in checks["checks"].as_array_mut().unwrap() {
+        check["name"] = format!("{} {}", check["name"].as_str().unwrap(), "x".repeat(150)).into();
+        check["retries"] = 0.into();
+    }
+    put_list(addr, &checks.to_string()).await;
+    let all: Vec<Value> = (0..40)
+        .map(|i| fails(&format!("site-{i}"))[0].clone())
+        .collect();
+    for probe in 0..2 {
+        assert_eq!(report(addr, probe, all.clone().into()).await.status, 200);
+    }
+    let limit = Duration::from_secs(20);
+    wait_for("the long message", limit, || {
+        !sent.lock().unwrap().is_empty()
+    })
+    .await;
+    let message = sent.lock().unwrap()[0].clone();
+    assert!(
+        message.chars().count() <= 1_900,
+        "{}",
+        message.chars().count()
+    );
+    let named = message.lines().filter(|l| l.starts_with("DOWN: ")).count();
+    assert!(named > 5, "{message}");
+    assert!(
+        message.ends_with(&format!("And {} more.", 40 - named)),
+        "{message}"
+    );
+
+    // One that the webhook refuses is given up, and the page says so.
+    code.store(400, Ordering::SeqCst);
+    for probe in 0..2 {
+        report(addr, probe, works("site-0")).await;
+    }
+    let started = Instant::now();
+    while status(addr).await["refused"] != 1 {
+        assert!(started.elapsed() < limit, "the refusal shows");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // One that is only busy is asked again; a later alert comes with it.
+    code.store(503, Ordering::SeqCst);
+    for probe in 0..2 {
+        report(addr, probe, fails("site-40")).await;
+    }
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let now = status(addr).await;
+    assert_eq!((&now["waiting"], &now["refused"]), (&1.into(), &1.into()));
+    // Half a minute later, brought forward.
+    stop(node).await;
+    db(data.path())
+        .execute("UPDATE settings SET v = 0 WHERE k = 'retry_at'", [])
+        .unwrap();
+    code.store(204, Ordering::SeqCst);
+    let node = start(data.path(), &settings(&names)).await;
+    report(node.addr, 0, json!([])).await;
+    wait_for("the next message", limit, || {
+        sent.lock().unwrap().len() == 2
+    })
+    .await;
+    let next = sent.lock().unwrap()[1].clone();
+    assert!(next.starts_with("DOWN: Quince 40 "), "{next}");
+    assert_eq!(next.lines().count(), 1, "not the refused one: {next}");
+}
+
+/// Alerts kept, by kind.
+fn alerts_kept(data: &std::path::Path, kind: &str) -> i64 {
+    let sql = "SELECT count(*) FROM alerts WHERE kind = ?1";
+    db(data).query_row(sql, [kind], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_is_told_once_a_day_whichever_machine_answers() {
+    let data = tempfile::tempdir().unwrap();
+    // No webhook: the warning must not be used up by that.
+    let node = start(data.path(), &settings("")).await;
+    put_list(node.addr, &list(1)).await;
+    let soon = i64::try_from(now() / 1_000).unwrap() + 5 * 86_400;
+    let ends =
+        |at: i64| json!([{"id": "site-0", "ok": true, "ms": 1, "detail": "", "cert_until": at}]);
+    // Two machines behind one name, with certificates of their own.
+    for i in 0..6 {
+        report(node.addr, 0, ends(soon + i % 2 * 86_400)).await;
+    }
+    assert_eq!(alerts_kept(data.path(), "certificate"), 1);
+    // The day after, it still is not renewed.
+    stop(node).await;
+    db(data.path())
+        .execute("UPDATE checks SET cert_told = cert_told - 86400000", [])
+        .unwrap();
+    let node = start(data.path(), &settings("")).await;
+    for _ in 0..2 {
+        report(node.addr, 0, ends(soon)).await;
+    }
+    assert_eq!(alerts_kept(data.path(), "certificate"), 2);
+    // Renewed.
+    stop(node).await;
+    db(data.path())
+        .execute("UPDATE checks SET cert_told = cert_told - 86400000", [])
+        .unwrap();
+    let node = start(data.path(), &settings("")).await;
+    report(node.addr, 0, ends(soon + 90 * 86_400)).await;
+    assert_eq!(alerts_kept(data.path(), "certificate"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_no_probe_can_make_is_told_once() {
+    let data = tempfile::tempdir().unwrap();
+    let node = start(data.path(), &settings("")).await;
+    let addr = node.addr;
+    put_list(addr, &list(2)).await;
+    let unable =
+        json!([{"id": "site-0", "ok": null, "ms": 0, "detail": "this probe may not ping"}]);
+    // One can: the check is watched.
+    report(addr, 2, works("site-0")).await;
+    for _ in 0..3 {
+        for probe in 0..2 {
+            report(addr, probe, unable.clone()).await;
+        }
+    }
+    assert_eq!(alerts_kept(data.path(), "unable"), 0);
+    for _ in 0..3 {
+        for probe in 0..3 {
+            report(addr, probe, unable.clone()).await;
+        }
+    }
+    assert_eq!(alerts_kept(data.path(), "unable"), 1);
+    let now = status(addr).await;
+    assert_eq!(now["checks"][0]["unable"], true);
+    assert_eq!(now["checks"][0]["detail"], "this probe may not ping");
+    // Once one can again, it is watched, and a next time is told again.
+    report(addr, 0, works("site-0")).await;
+    assert_eq!(status(addr).await["checks"][0]["unable"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_board_was_away_it_blames_no_probe_and_hears_two() {
+    let data = tempfile::tempdir().unwrap();
+    let node = start(data.path(), &settings("")).await;
+    put_list(
+        node.addr,
+        &list(20).replace("\"kind\"", "\"retries\":0,\"kind\""),
+    )
+    .await;
+    let all = |ok: bool| -> Value {
+        let one = |i| json!({"id": format!("site-{i}"), "ok": ok, "ms": 1, "detail": "HTTP 500"});
+        (0..20).map(one).collect()
+    };
+    for probe in 0..3 {
+        report(node.addr, probe, all(true)).await;
+    }
+    stop(node).await;
+    // An hour passes.
+    let db = db(data.path());
+    db.execute("UPDATE probes SET news = news - 3600000", [])
+        .unwrap();
+    db.execute("UPDATE seen SET at = at - 3600000", []).unwrap();
+    drop(db);
+    let (hook, sent) = webhook().await;
+    let names = format!("ALERT_NAMES=yes\nWEBHOOK_URL=http://{hook}/hook");
+    let node = start(data.path(), &settings(&names)).await;
+    let addr = node.addr;
+    // The first to come back has lost its way out: it alone judges nothing.
+    for _ in 0..4 {
+        assert_eq!(report(addr, 0, all(false)).await.status, 200);
+    }
+    let now = status(addr).await;
+    let up = now["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["state"] == "up")
+        .count();
+    assert_eq!(up, 20);
+    assert!(
+        now["probes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["silent"] == false),
+        "{}",
+        now["probes"]
+    );
+    wait_for("the message", Duration::from_secs(20), || {
+        !sent.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent, ["Watch itself was away for about 60 minutes."]);
+    // A second one that sees it is enough again.
+    report(addr, 1, all(false)).await;
+    assert_eq!(status(addr).await["checks"][0]["state"], "down");
 }

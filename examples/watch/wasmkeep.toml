@@ -14,9 +14,10 @@ access = "existing:main"
 # Until both are set, the class answers 503.
 requires = ["WATCH_KEY", "PROBE_KEYS"]
 
-# Besides the board's own limit on wrong keys.
+# Bounds what a flood costs; a random key needs no lock against guessing. Wide,
+# since behind a proxy the page, the probes and a stranger are one address.
 [limits.login]
-match = "POST /actor/board/main/login"
+match = "/actor/board/main/*"
 key = "ip"
-rate = "10/m"
-burst = 10
+rate = "600/m"
+burst = 200

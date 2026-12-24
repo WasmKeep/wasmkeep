@@ -14,6 +14,11 @@ pub const MAX_TIMEOUT_S: u64 = 30;
 pub const SPREAD_MS: u64 = 20_000;
 /// The shortest key accepted.
 pub const MIN_KEY: usize = 32;
+/// The least time between two connections to a [touchy](TOUCHY_PORTS) server.
+pub const TOUCHY_EVERY_S: u64 = 300;
+/// Ports of SSH and mail. Their servers count connections without a log-in,
+/// and may block who makes many: whatever the kind of check, they get few.
+pub const TOUCHY_PORTS: [u16; 8] = [22, 25, 110, 143, 465, 587, 993, 995];
 /// How far a probe's clock may be from the board's.
 pub const MAX_CLOCK_SKEW_MS: u64 = 120_000;
 
@@ -65,12 +70,6 @@ impl Kind {
 
     fn is_mail(self) -> bool {
         matches!(self, Self::Smtp | Self::Imap | Self::Pop3)
-    }
-
-    /// Servers that count connections without a log-in, and may block who
-    /// makes many.
-    fn is_touchy(self) -> bool {
-        self.is_mail() || self == Self::Ssh
     }
 }
 
@@ -179,9 +178,31 @@ pub const RECORDS: [(&str, u16); 7] = [
 ];
 
 impl Check {
+    /// Whether it connects to a mail or SSH server, on whatever port, or to
+    /// a port of one, whatever the kind.
+    pub fn is_touchy(&self) -> bool {
+        let port = match self.kind {
+            Kind::Http => self.url.as_deref().and_then(url_port),
+            _ => self.port,
+        };
+        self.kind.is_mail()
+            || self.kind == Kind::Ssh
+            || port.is_some_and(|p| TOUCHY_PORTS.contains(&p))
+    }
+
+    fn least_every_s(&self) -> u64 {
+        if self.is_touchy() { TOUCHY_EVERY_S } else { 60 }
+    }
+
     pub fn every_s(&self) -> u64 {
-        let usual = if self.kind.is_touchy() { 300 } else { 60 };
-        self.every_s.unwrap_or(usual)
+        self.every_s.unwrap_or_else(|| self.least_every_s())
+    }
+
+    /// The server a touchy check connects to, however its name is written.
+    pub fn touchy_server(&self) -> Option<(String, u16)> {
+        let host = self.host.as_deref()?.trim_end_matches('.');
+        self.is_touchy()
+            .then(|| (host.to_ascii_lowercase(), self.port.unwrap_or(0)))
     }
 
     pub fn timeout_s(&self) -> u64 {
@@ -253,8 +274,11 @@ impl Check {
             return Some("\"name\" is needed; names and groups are up to 200 bytes".into());
         }
         let every = self.every_s();
-        if every < 60 || !every.is_multiple_of(60) || every > 86_400 {
-            return Some("\"every_s\" is a multiple of 60, from 60 to 86400".into());
+        let least = self.least_every_s();
+        if every < least || !every.is_multiple_of(60) || every > 86_400 {
+            return Some(format!(
+                "\"every_s\" is a multiple of 60, here from {least} to 86400"
+            ));
         }
         if !(1..=MAX_TIMEOUT_S).contains(&self.timeout_s()) {
             return Some(format!("\"timeout_s\" is from 1 to {MAX_TIMEOUT_S}"));
@@ -327,6 +351,13 @@ fn plain(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
 }
 
+/// The port written in a URL, if one is.
+fn url_port(url: &str) -> Option<u16> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?;
+    host.rsplit_once(':')?.1.parse().ok()
+}
+
 fn status_range(s: &str) -> Option<(u16, u16)> {
     let (from, to) = s.split_once('-').unwrap_or((s, s));
     let (from, to) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
@@ -365,7 +396,9 @@ impl List {
             if let Some(problem) = c.problem() {
                 return Err(format!("check {:?}: {problem}", c.id));
             }
-            if c.kind.is_touchy() && !touchy.insert((c.host.clone(), c.port)) {
+            if let Some(server) = c.touchy_server()
+                && !touchy.insert(server)
+            {
                 return Err(format!(
                     "check {:?}: another check asks the same mail or SSH port",
                     c.id
@@ -383,15 +416,27 @@ fn hash(s: &str) -> u64 {
     })
 }
 
+/// The minute a moment belongs to, in minutes since 1970. A timer may fire a
+/// little before the minute it is meant for.
+pub fn minute(ms: u64) -> u64 {
+    (ms + 2_000) / 60_000
+}
+
+/// Whether a check is due in `minute`: once in each of its periods.
+pub fn due(check: &Check, minute: u64) -> bool {
+    let period = (check.every_s() / 60).max(1);
+    minute % period == hash(&check.id) % period
+}
+
 /// Which of `probes` probes makes this check in `minute`, if it is due: one
 /// probe a time, each in turn.
 pub fn turn(check: &Check, minute: u64, probes: usize) -> Option<usize> {
-    let h = hash(&check.id);
-    let period = (check.every_s() / 60).max(1);
-    if minute % period != h % period || probes == 0 {
+    if probes == 0 || !due(check, minute) {
         return None;
     }
-    usize::try_from((minute / period).wrapping_add(h >> 8) % probes as u64).ok()
+    let period = (check.every_s() / 60).max(1);
+    let turn = (minute / period).wrapping_add(hash(&check.id) >> 8);
+    usize::try_from(turn % probes as u64).ok()
 }
 
 /// When in a round this check starts: always the same moment, so that two
@@ -403,6 +448,12 @@ pub fn offset_ms(id: &str) -> u64 {
 /// The board's answer to a probe that asks what to do now.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Work {
+    /// When it was given, in milliseconds since 1970: the turn's name.
+    pub turn: u64,
+    /// The board's own signature of the turn, the probe and the checks'
+    /// ids. The board keeps nothing in memory for it, so a report is taken
+    /// also by a board that was started again meanwhile.
+    pub ticket: String,
     pub checks: Vec<Check>,
 }
 
@@ -423,6 +474,11 @@ pub struct Outcome {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
+    /// Of the [`Work`] it answers.
+    pub turn: u64,
+    pub ticket: String,
+    /// The ids of the checks that were given, in their order.
+    pub given: Vec<String>,
     pub results: Vec<Outcome>,
 }
 
@@ -431,22 +487,56 @@ pub const PROBE_HEADER: &str = "x-watch-probe";
 pub const TIME_HEADER: &str = "x-watch-time";
 pub const SIGNATURE_HEADER: &str = "x-watch-signature";
 
-/// HMAC-SHA256 of a request, in hex: what is asked (`work` or `report`), by
-/// whom, when (milliseconds since 1970), and the body.
-pub fn sign(key: &str, what: &str, probe: &str, time: u64, body: &[u8]) -> String {
-    hex(&mac(key, what, probe, time, body).finalize().into_bytes())
+/// What a probe signs: all of a request but its body.
+#[derive(Debug, Clone, Copy)]
+pub struct Asked<'a> {
+    pub method: &'a str,
+    /// `Host`, as sent.
+    pub host: &'a str,
+    /// `work` or `report`.
+    pub what: &'a str,
+    pub probe: &'a str,
+    /// Milliseconds since 1970.
+    pub time: u64,
 }
 
-/// Whether `signature` is [`sign`]'s, in the same time for every wrong one.
-pub fn signed(key: &str, what: &str, probe: &str, time: u64, body: &[u8], signature: &str) -> bool {
-    unhex(signature).is_some_and(|s| mac(key, what, probe, time, body).verify_slice(&s).is_ok())
+impl Asked<'_> {
+    fn words(&self) -> String {
+        let Self {
+            method,
+            host,
+            what,
+            probe,
+            time,
+        } = self;
+        format!("watch 1\n{method}\n{host}\n{what}\n{probe}\n{time}")
+    }
+
+    pub fn sign(&self, key: &str, body: &[u8]) -> String {
+        seal(key, &self.words(), body)
+    }
+
+    pub fn is_signed(&self, key: &str, body: &[u8], signature: &str) -> bool {
+        is_sealed(key, &self.words(), body, signature)
+    }
 }
 
-fn mac(key: &str, what: &str, probe: &str, time: u64, body: &[u8]) -> Hmac<Sha256> {
+/// HMAC-SHA256 of `words`, a line end and `body`, in hex.
+pub fn seal(key: &str, words: &str, body: &[u8]) -> String {
+    hex(&mac(key, words, body).finalize().into_bytes())
+}
+
+/// Whether `seal` is [`seal`]'s, in the same time for every wrong one.
+pub fn is_sealed(key: &str, words: &str, body: &[u8], seal: &str) -> bool {
+    unhex(seal).is_some_and(|s| mac(key, words, body).verify_slice(&s).is_ok())
+}
+
+fn mac(key: &str, words: &str, body: &[u8]) -> Hmac<Sha256> {
     // HMAC takes a key of any length: this never fails.
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
         .unwrap_or_else(|_| unreachable!("HMAC takes any key"));
-    mac.update(format!("watch 1\n{what}\n{probe}\n{time}\n").as_bytes());
+    mac.update(words.as_bytes());
+    mac.update(b"\n");
     mac.update(body);
     mac
 }
@@ -553,58 +643,79 @@ mod tests {
     #[test]
     fn a_signature_covers_all_of_a_request() {
         let key = "k".repeat(32);
-        let s = sign(&key, "report", "north", 1_700_000_000_000, b"{}");
-        // The same value is in crates/wasmkeep-server/tests/watch_board.rs.
-        assert_eq!(s.len(), 64);
-        assert!(signed(
-            &key,
-            "report",
-            "north",
-            1_700_000_000_000,
-            b"{}",
-            &s
-        ));
-        assert!(!signed(&key, "work", "north", 1_700_000_000_000, b"{}", &s));
-        assert!(!signed(
-            &key,
-            "report",
-            "south",
-            1_700_000_000_000,
-            b"{}",
-            &s
-        ));
-        assert!(!signed(
-            &key,
-            "report",
-            "north",
-            1_700_000_000_001,
-            b"{}",
-            &s
-        ));
-        assert!(!signed(
-            &key,
-            "report",
-            "north",
-            1_700_000_000_000,
-            b"{ }",
-            &s
-        ));
-        assert!(!signed(
-            &"x".repeat(32),
-            "report",
-            "north",
-            1_700_000_000_000,
-            b"{}",
-            &s
-        ));
-        assert!(!signed(
-            &key,
-            "report",
-            "north",
-            1_700_000_000_000,
-            b"{}",
-            "zz"
-        ));
+        let asked = Asked {
+            method: "POST",
+            host: "watch.example.com",
+            what: "report",
+            probe: "north",
+            time: 1_700_000_000_000,
+        };
+        let s = asked.sign(&key, b"{}");
+        assert!(asked.is_signed(&key, b"{}", &s));
+        for other in [
+            Asked {
+                method: "PUT",
+                ..asked
+            },
+            Asked {
+                host: "other.example.com",
+                ..asked
+            },
+            Asked {
+                what: "work",
+                ..asked
+            },
+            Asked {
+                probe: "south",
+                ..asked
+            },
+            Asked {
+                time: 1_700_000_000_001,
+                ..asked
+            },
+        ] {
+            assert!(!other.is_signed(&key, b"{}", &s), "{other:?}");
+        }
+        assert!(!asked.is_signed(&key, b"{ }", &s));
+        assert!(!asked.is_signed(&"x".repeat(32), b"{}", &s));
+        assert!(!asked.is_signed(&key, b"{}", "zz"));
+    }
+
+    #[test]
+    fn mail_and_ssh_ports_get_few_connections_whatever_the_kind() {
+        let one = |id: &str, kind: &str, port: u16, every: &str| {
+            format!(
+                r#"{{"id":"{id}","name":"A","kind":"{kind}","host":"mail.example.com","port":{port}{every}}}"#
+            )
+        };
+        for port in TOUCHY_PORTS {
+            for kind in ["tcp", "tls"] {
+                let often = list(&one("a", kind, port, r#","every_s":240"#)).unwrap_err();
+                assert!(often.contains("from 300"), "{kind} {port}: {often}");
+                assert_eq!(
+                    list(&one("a", kind, port, "")).unwrap().checks[0].every_s(),
+                    300
+                );
+            }
+        }
+        // A mail server on a port of its own is still one.
+        let mail = r#"{"id":"a","name":"A","kind":"smtp","host":"mail.example.com","port":2525,"tls":"none","every_s":60}"#;
+        assert!(list(mail).unwrap_err().contains("from 300"));
+        let web = r#"{"id":"a","name":"A","kind":"http","url":"http://mail.example.com:25/","every_s":60}"#;
+        assert!(list(web).unwrap_err().contains("from 300"));
+        assert_eq!(
+            list(&one("a", "tcp", 443, "")).unwrap().checks[0].every_s(),
+            60
+        );
+        // One connection a server, whatever the kinds and the spelling.
+        let two = format!(
+            "{},{}",
+            one("a", "tcp", 993, ""),
+            one("b", "tls", 993, "")
+                .replace("mail.", "MAIL.")
+                .replace(".com", ".com.")
+        );
+        assert!(list(&two).unwrap_err().contains("same mail or SSH port"));
     }
 
     #[test]

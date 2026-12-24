@@ -52,6 +52,7 @@ function row(c) {
   b.append(bars, el("span", "pct small", pct(c.d30)));
   let why = "";
   if (c.state === "down") why = `Down for ${span(data.now - c.since)}: ${c.detail}`;
+  else if (c.unable) why = `No probe can make this check: ${c.detail}`;
   else if (c.state === "unknown" && c.failing) why = `Fails, too early to call it down: ${c.detail}`;
   else if (c.state === "unknown") why = c.last ? `No news for ${span(data.now - c.last)}` : "Not checked yet";
   else if (c.failing) why = `Fails from ${c.failing} place${c.failing > 1 ? "s" : ""}: ${c.detail}`;
@@ -116,6 +117,7 @@ function draw() {
   if (silent.length && silent.length === data.probes.length) notes.push("No probe reports: nothing below is current.");
   if (!data.webhook) notes.push("No webhook is set: alerts are shown here only.");
   else if (data.waiting > 0) notes.push(`${data.waiting} alerts wait for the webhook.`);
+  if (data.refused > 0) notes.push(`The webhook refused ${data.refused} alerts in the last 7 days. They were not sent.`);
   $("notes").replaceChildren(...notes.map((n) => el("p", "warn", icon("warn"), el("span", "", n))));
 
   const find = $("find").value.trim().toLowerCase();
@@ -134,17 +136,19 @@ function draw() {
   if (bad.length) out.push(el("h2", "", "Down now"), box(bad, " trouble"));
   const groups = new Map();
   for (const c of list) {
-    if (c.state === "down") continue;
     const g = c.group || "Other";
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(c);
   }
-  for (const [name, cs] of groups) {
+  for (const [name, all] of groups) {
+    // Those that are down stand above, and still count in their group.
+    const cs = all.filter((c) => c.state !== "down");
+    if (!cs.length) continue;
     const d = el("details", "group");
     const look = cs.some((c) => c.state !== "up" || c.failing || certSoon(c));
     d.open = Boolean(find) || opened.has(name) || (!closed.has(name) && (look || cs.some((c) => c.id === open) || groups.size < 6));
     const good = cs.filter((c) => c.state === "up").length;
-    const s = el("summary", "", el("span", "chev", icon("chev")), el("span", "", name), el("span", "small muted", good === cs.length ? `${good} up` : `${good} of ${cs.length} up`));
+    const s = el("summary", "", el("span", "chev", icon("chev")), el("span", "", name), el("span", "small muted", good === all.length ? `${good} up` : `${good} of ${all.length} up`));
     s.addEventListener("click", () => {
       (d.open ? closed : opened).add(name);
       (d.open ? opened : closed).delete(name);

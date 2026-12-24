@@ -1,5 +1,6 @@
 //! One round: ask the board, make the checks, report.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,8 +11,8 @@ use serde::Deserialize;
 use tokio::net::TcpStream;
 use url::Url;
 use watch_checks::{
-    Check, Kind, Outcome, PROBE_HEADER, Report, SIGNATURE_HEADER, TIME_HEADER, Work, offset_ms,
-    sign,
+    Asked, Check, Kind, Outcome, PROBE_HEADER, Report, SIGNATURE_HEADER, TIME_HEADER, Work, due,
+    minute, offset_ms,
 };
 
 use crate::net::{Policy, Stream, Tls};
@@ -117,6 +118,26 @@ pub fn summary(outcomes: &[Outcome]) -> String {
     )
 }
 
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+/// How far a turn may be from this clock for a check of a mail or SSH server.
+const TURN_SKEW_MS: u64 = 10_000;
+
+/// Whether this probe connects to a mail or SSH server now: only in a minute
+/// in which the check is due, by its own reckoning too. A board that gives it
+/// each minute does not make the probe knock each minute.
+pub fn in_turn(check: &Check, turn: u64, now: u64) -> bool {
+    !check.is_touchy() || (turn.abs_diff(now) <= TURN_SKEW_MS && due(check, minute(turn)))
+}
+
+/// Whether nobody on the way can read what is sent: TLS, or this machine.
+fn is_closed(scheme: &str, peer: IpAddr) -> bool {
+    scheme == "https" || peer.is_loopback()
+}
+
 /// The board, as the probe talks to it.
 #[derive(Debug)]
 pub struct Board<'a> {
@@ -147,6 +168,13 @@ impl Board<'_> {
         let tcp = TcpStream::connect(to)
             .await
             .map_err(|e| crate::net::refusal(&e))?;
+        // The list and the results would be read on the way.
+        let peer = tcp.peer_addr().map_err(|e| crate::net::refusal(&e))?;
+        if !is_closed(url.scheme(), peer.ip()) {
+            return Err(
+                "\"watch\" is http://, which is for this machine only: use https://".into(),
+            );
+        }
         let mut stream: Box<dyn Stream> = Box::new(tcp);
         let words = |t| match t {
             Trouble::Down(why) | Trouble::Unable(why) => why,
@@ -154,23 +182,27 @@ impl Board<'_> {
         if url.scheme() == "https" {
             stream = self.tls.start(host, stream).await.map_err(words)?.0;
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let time = now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        let host = url
+            .port()
+            .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"));
         let name = config.name.as_str();
+        let asked = Asked {
+            method: "POST",
+            host: &host,
+            what,
+            probe: name,
+            time: now_ms(),
+        };
         let request = Request::builder()
             .method("POST")
             .uri(format!("{}/probe/{what}", url.path().trim_end_matches('/')))
-            .header(
-                "host",
-                url.port()
-                    .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}")),
-            )
+            .header("host", host.as_str())
             .header("user-agent", web::USER_AGENT)
             .header("content-type", "application/json")
             .header("connection", "close")
             .header(PROBE_HEADER, name)
-            .header(TIME_HEADER, time)
-            .header(SIGNATURE_HEADER, sign(self.key, what, name, time, &body))
+            .header(TIME_HEADER, asked.time)
+            .header(SIGNATURE_HEADER, asked.sign(self.key, &body))
             .body(Full::from(body))
             .map_err(|e| e.to_string())?;
         let answer = web::send(stream, request).await.map_err(words)?;
@@ -196,28 +228,74 @@ impl Board<'_> {
             };
             list.validate()?;
         }
+        let given = work.checks.iter().map(|c| c.id.clone()).collect();
+        let now = now_ms();
+        let (make, leave): (Vec<Check>, Vec<Check>) = work
+            .checks
+            .into_iter()
+            .partition(|c| in_turn(c, work.turn, now));
         let spread = Duration::from_millis(watch_checks::SPREAD_MS);
-        let results = all(
-            work.checks,
-            spread,
-            self.config.allow.clone(),
-            self.tls.clone(),
-        )
-        .await;
+        let mut results = all(make, spread, self.config.allow.clone(), self.tls.clone()).await;
+        results.extend(leave.into_iter().map(|c| Outcome {
+            id: c.id,
+            ok: None,
+            ms: 0,
+            detail: "not due by this probe's clock".into(),
+            cert_until: None,
+        }));
         let said = summary(&results);
         // Also with nothing to say: the report is the probe's sign of life.
-        let body = serde_json::to_vec(&Report { results }).map_err(|e| e.to_string())?;
-        // The checks are made: one lost answer must not waste them. Taken
-        // twice, a report counts once only if its time is the same, so the
-        // second try is for a board that could not be reached at all.
-        if let Err(first) = self.call("report", body.clone()).await {
-            if first != "connection refused" {
-                return Err(format!("reporting: {first}"));
-            }
+        let report = Report {
+            turn: work.turn,
+            ticket: work.ticket,
+            given,
+            results,
+        };
+        let body = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+        // The checks are made: one lost answer must not waste them. The
+        // board takes a turn once, so sending it again is safe.
+        if self.call("report", body.clone()).await.is_err() {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let second = self.call("report", body).await;
             second.map_err(|e| format!("reporting: {e}"))?;
         }
         Ok(said)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{in_turn, is_closed};
+    use watch_checks::{List, due, minute};
+
+    #[test]
+    fn the_board_is_spoken_to_in_clear_on_this_machine_only() {
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(is_closed("http", ip("127.0.0.1")) && is_closed("http", ip("::1")));
+        assert!(!is_closed("http", ip("10.0.0.5")) && !is_closed("http", ip("1.1.1.1")));
+        assert!(is_closed("https", ip("1.1.1.1")));
+    }
+
+    #[test]
+    fn a_board_that_gives_a_mail_check_each_minute_does_not_get_it_each_minute() {
+        let list = r#"{"checks":[
+            {"id":"mail","name":"A","kind":"tls","host":"mail.example.com","port":993},
+            {"id":"web","name":"A","kind":"tls","host":"example.com","port":443}]}"#;
+        let checks = List::parse(list.as_bytes()).unwrap().checks;
+        let start = 1_700_000_000_000 / 300_000 * 300_000;
+        let made = |i: usize, off: u64| {
+            (0..10)
+                .map(|m| start + m * 60_000)
+                .filter(|&now| in_turn(&checks[i], now - off, now))
+                .count()
+        };
+        assert_eq!((made(0, 0), made(1, 0)), (2, 10), "ten minutes");
+        // Nor by calling another minute now.
+        assert_eq!(made(0, 60_000), 0);
+        let at = (0..5)
+            .map(|m| start + m * 60_000)
+            .find(|&t| due(&checks[0], minute(t)))
+            .unwrap();
+        assert!(in_turn(&checks[0], at, at + 3_000));
     }
 }

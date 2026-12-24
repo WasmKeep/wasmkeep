@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use watch_checks::{Check, JsonRule, Kind, List, MAX_TIMEOUT_S, Tls};
+use watch_checks::{Check, JsonRule, Kind, List, MAX_TIMEOUT_S, TOUCHY_EVERY_S, Tls};
 
 /// The list, and what did not come over as it was: ids and reasons, never a
 /// name or an address.
@@ -15,6 +15,7 @@ pub fn import(table: &[u8]) -> Result<(List, Vec<String>), String> {
     let by_id: HashMap<i64, &Value> = rows.iter().map(|r| (int(r, "id"), r)).collect();
     let mut checks = Vec::new();
     let mut notes = Vec::new();
+    let mut servers: HashMap<(String, u16), i64> = HashMap::new();
     for row in &rows {
         let id = int(row, "id");
         if int(row, "active") == 0 {
@@ -27,6 +28,17 @@ pub fn import(table: &[u8]) -> Result<(List, Vec<String>), String> {
         }
         match convert(row, kind, &mut notes) {
             Ok(mut check) => {
+                if check.is_touchy() && check.every_s.is_some_and(|s| s < TOUCHY_EVERY_S) {
+                    check.every_s = Some(TOUCHY_EVERY_S);
+                    notes.push(format!("{id}: is made every 5 minutes: a mail or SSH port"));
+                }
+                if let Some(server) = check.touchy_server() {
+                    if let Some(first) = servers.get(&server) {
+                        notes.push(format!("{id}: left out, {first} asks the same port"));
+                        continue;
+                    }
+                    servers.insert(server, id);
+                }
                 check.group = group(row, &by_id);
                 checks.push(check);
             }
@@ -237,11 +249,15 @@ mod tests {
            "json_path":"$.status","expected_value":"pass"},
           {"id":8,"name":"paused","type":"http","active":0,"url":"https://example.com"},
           {"id":9,"name":"game","type":"steam","active":1},
-          {"id":10,"name":"post","type":"http","active":1,"url":"https://example.com","method":"POST"}
+          {"id":10,"name":"post","type":"http","active":1,"url":"https://example.com","method":"POST"},
+          {"id":11,"name":"mail","type":"smtp","active":1,"hostname":"mail.example.com","port":465,"interval":60,"smtp_security":"secure"},
+          {"id":12,"name":"mail port","type":"port","active":1,"hostname":"mail.example.com","port":465,"interval":60},
+          {"id":13,"name":"imap port","type":"port","active":1,"hostname":"mail.example.com","port":993,"interval":60},
+          {"id":14,"name":"app port","type":"port","active":1,"hostname":"app.example.com","port":8443,"interval":60}
         ]"#;
         let (list, notes) = import(table.as_bytes()).unwrap();
         let find = |id: &str| list.checks.iter().find(|c| c.id == id).unwrap();
-        assert_eq!(list.checks.len(), 5);
+        assert_eq!(list.checks.len(), 8);
         let shop = find("kuma-3");
         assert_eq!(shop.group, "Sites / Shops");
         assert_eq!((shop.timeout_s, shop.redirects), (Some(30), Some(10)));
@@ -252,7 +268,12 @@ mod tests {
         assert_eq!(find("kuma-6").kind, Kind::Dns);
         let rule = find("kuma-7").json.clone().unwrap();
         assert_eq!((rule.at.as_str(), rule.equals), ("/status", "pass".into()));
-        assert_eq!(notes.iter().filter(|n| n.contains("left out")).count(), 3);
+        assert_eq!(notes.iter().filter(|n| n.contains("left out")).count(), 4);
+        // Mail and SSH ports: every 5 minutes, and one check each.
+        assert_eq!(find("kuma-11").every_s, Some(300));
+        assert_eq!(find("kuma-13").every_s, Some(300));
+        assert_eq!(find("kuma-14").every_s, Some(60));
+        assert!(notes.contains(&"12: left out, 11 asks the same port".to_owned()));
         assert!(!notes.join(" ").contains("example.com"), "{notes:?}");
     }
 }

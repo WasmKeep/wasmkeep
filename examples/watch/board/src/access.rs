@@ -1,25 +1,19 @@
 //! Who may see the board: the owner, by a key in a header or a cookie that
 //! the key gave, and the probes, each by its own key.
 
-use std::cell::RefCell;
-
 use wasmkeep_sdk::actors;
-use wasmkeep_sdk::env;
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
-use watch_checks::{MIN_KEY, sign, signed};
+use wasmkeep_sdk::{env, storage};
+use watch_checks::{MIN_KEY, is_sealed, seal};
 
-use crate::{DAY_MS, HTML, TEXT, answer, now};
+use crate::{DAY_MS, HTML, TEXT, answer, now, set, setting};
 
 const COOKIE: &str = "watch_session";
 /// How long a log-in lasts.
 const SESSION_DAYS: i64 = 30;
-/// Wrong keys taken in [`WINDOW_MS`], from everyone together: behind a proxy
-/// they all come from one address. A cookie that is good keeps working.
-const ATTEMPTS: usize = 20;
-const WINDOW_MS: i64 = 600_000;
 
 pub(crate) struct Keys {
-    owner: String,
+    pub owner: String,
     /// Name and key.
     pub probes: Vec<(String, String)>,
 }
@@ -54,30 +48,13 @@ pub(crate) enum Who {
     /// Has a cookie: reads only.
     Reader,
     Nobody,
-    /// Sent a key after too many wrong ones: not looked at.
-    TooMany,
 }
 
-thread_local! {
-    /// When the last wrong keys came. In memory: an attempt must not cost a
-    /// write, and this actor stays awake while probes report.
-    static WRONG: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
-}
+// No lock after wrong keys: a random key of 32 characters cannot be guessed,
+// and a lock would let any page in the owner's browser shut the owner out.
 
-/// Whether `given` is the owner's key; `None` past the limit of attempts.
-fn try_key(keys: &Keys, given: &str) -> Option<bool> {
-    WRONG.with_borrow_mut(|wrong| {
-        let now = now();
-        wrong.retain(|at| now - at < WINDOW_MS);
-        if wrong.len() >= ATTEMPTS {
-            return None;
-        }
-        let good = same(given.as_bytes(), keys.owner.as_bytes());
-        if !good {
-            wrong.push(now);
-        }
-        Some(good)
-    })
+fn is_owner(keys: &Keys, given: &str) -> bool {
+    same(given.as_bytes(), keys.owner.as_bytes())
 }
 
 /// Compares without stopping at the first difference, so the time taken
@@ -93,11 +70,10 @@ fn header(request: &IncomingRequest, name: &str) -> Option<String> {
 
 pub(crate) fn who(request: &IncomingRequest, keys: &Keys) -> Who {
     if let Some(sent) = header(request, "authorization") {
-        return match sent.strip_prefix("Bearer ").map(|k| try_key(keys, k)) {
-            Some(Some(true)) => Who::Owner,
-            Some(None) => Who::TooMany,
-            _ => Who::Nobody,
-        };
+        let good = sent
+            .strip_prefix("Bearer ")
+            .is_some_and(|k| is_owner(keys, k));
+        return if good { Who::Owner } else { Who::Nobody };
     }
     let cookies = request.headers().get("cookie");
     let session = cookies.iter().find_map(|line| {
@@ -114,9 +90,17 @@ pub(crate) fn who(request: &IncomingRequest, keys: &Keys) -> Who {
             return false;
         };
         i64::try_from(until).is_ok_and(|t| t > now())
-            && signed(&keys.owner, "session", "", until, b"", signature)
+            && session_words().is_ok_and(|words| {
+                is_sealed(&keys.owner, &format!("{words}\n{until}"), b"", signature)
+            })
     });
     if good { Who::Reader } else { Who::Nobody }
+}
+
+/// What every session's signature begins with. A log-out changes it, and so
+/// ends them all, a copied cookie too.
+fn session_words() -> Result<String, String> {
+    Ok(format!("session\n{}", setting("sessions")?))
 }
 
 /// Where this actor is, as a browser sees it, for the cookie's path.
@@ -143,33 +127,37 @@ pub(crate) fn login(request: &IncomingRequest, out: ResponseOutparam, keys: &Key
         .find_map(|f| f.strip_prefix("key="))
         .map(unescape)
         .unwrap_or_default();
-    match try_key(keys, given.trim()) {
-        None => answer(
-            out,
-            429,
-            TEXT,
-            &[("retry-after", "600")],
-            "too many attempts, wait ten minutes\n",
-        ),
-        Some(false) => form(out, "That is not the key."),
-        Some(true) => {
-            let until = u64::try_from(now() + SESSION_DAYS * DAY_MS).unwrap_or(0);
-            let value = format!("{until}.{}", sign(&keys.owner, "session", "", until, b""));
-            answer(
-                out,
-                303,
-                TEXT,
-                &[
-                    ("set-cookie", &cookie(&value, SESSION_DAYS * 86_400)),
-                    ("location", &format!("{}/", self_path())),
-                ],
-                "",
-            );
-        }
+    if !is_owner(keys, given.trim()) {
+        return form(out, "That is not the key.");
     }
+    let until = u64::try_from(now() + SESSION_DAYS * DAY_MS).unwrap_or(0);
+    let Ok(words) = session_words() else {
+        return answer(out, 500, TEXT, &[], "failed\n");
+    };
+    let signature = seal(&keys.owner, &format!("{words}\n{until}"), b"");
+    let value = format!("{until}.{signature}");
+    answer(
+        out,
+        303,
+        TEXT,
+        &[
+            ("set-cookie", &cookie(&value, SESSION_DAYS * 86_400)),
+            ("location", &format!("{}/", self_path())),
+        ],
+        "",
+    );
 }
 
+/// Ends every session, on every device.
 pub(crate) fn logout(out: ResponseOutparam) {
+    let ended = setting("sessions").and_then(|n| {
+        set("sessions", n + 1)?;
+        storage::flush().map_err(|e| e.message)
+    });
+    if let Err(e) = ended {
+        eprintln!("signing out: {e}");
+        return answer(out, 500, TEXT, &[], "failed: not signed out\n");
+    }
     answer(
         out,
         303,

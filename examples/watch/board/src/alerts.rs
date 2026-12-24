@@ -1,16 +1,16 @@
 //! Alerts: kept with the change that made them, then sent to one webhook,
 //! those of a moment together in one message.
 
-use wasmkeep_sdk::{Value, alarms, env, http, params, storage};
+use wasmkeep_sdk::{alarms, env, http, params, storage};
 
 use crate::judge::SILENT_MS;
-use crate::{exec, int, now, query, text};
+use crate::{exec, int, now, query, set, setting, text};
 
 /// Waits this long for more changes before it sends: a machine that falls
 /// takes many checks with it.
 const GATHER_MS: i64 = 10_000;
-/// Alerts named in one message; the rest are counted.
-const NAMED: usize = 20;
+/// The longest message, in characters: Discord refuses one over 2,000.
+const LONGEST: usize = 1_900;
 const KEEP: i64 = 500;
 
 pub(crate) fn webhook() -> Option<String> {
@@ -27,19 +27,6 @@ pub(crate) fn add(kind: &str, text: &str) -> Result<(), String> {
     exec(
         "DELETE FROM alerts WHERE seq <= (SELECT max(seq) FROM alerts) - ?1",
         &params![KEEP],
-    )
-    .map(|_| ())
-}
-
-fn setting(key: &str) -> Result<i64, String> {
-    let rows = query("SELECT v FROM settings WHERE k = ?1", &params![key])?;
-    Ok(text(&rows, 0, "v").parse().unwrap_or(0))
-}
-
-fn set(key: &str, value: i64) -> Result<(), String> {
-    exec(
-        "INSERT INTO settings (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2",
-        &params![key, value.to_string()],
     )
     .map(|_| ())
 }
@@ -74,7 +61,8 @@ fn message(alerts: &[(String, String)], names: bool) -> String {
             ("down", "down"),
             ("up", "up again"),
             ("certificate", "with a certificate that ends soon"),
-            ("probe", "about the probes"),
+            ("unable", "that no probe can make"),
+            ("probe", "about the probes or Watch itself"),
         ]
         .iter()
         .filter(|(kind, _)| count(kind) > 0)
@@ -82,16 +70,30 @@ fn message(alerts: &[(String, String)], names: bool) -> String {
         .collect();
         return format!("Watch: {}. Open Watch for the names.", said.join(", "));
     }
-    let mut lines: Vec<&str> = alerts.iter().take(NAMED).map(|(_, t)| t.as_str()).collect();
-    let more = format!("And {} more.", alerts.len().saturating_sub(NAMED));
-    if alerts.len() > NAMED {
-        lines.push(&more);
+    let mut said = String::new();
+    for (i, (_, text)) in alerts.iter().enumerate() {
+        let more = format!("And {} more.", alerts.len() - i);
+        let length = said.chars().count() + text.chars().count() + more.len() + 1;
+        // The last line needs no room for another.
+        if length > LONGEST && (i + 1 < alerts.len() || length - more.len() > LONGEST) {
+            said.push_str(&more);
+            return said;
+        }
+        said.push_str(text);
+        said.push('\n');
     }
-    lines.join("\n")
+    said.trim_end().to_owned()
 }
 
-/// Sends what waits, in one message. What a webhook did not take is kept, and
-/// tried again: 30 s later, doubling to an hour.
+/// Whether a webhook that answers `status` would answer the same to the same
+/// message for ever: it refused it, and was not only busy.
+fn refused(status: u16) -> bool {
+    (300..500).contains(&status) && !matches!(status, 408 | 429)
+}
+
+/// Sends what waits, in one message. What a webhook could not take now is
+/// kept, and tried again: 30 s later, doubling to an hour. What it refuses is
+/// marked, for the page to say, and does not hold up the alerts after it.
 pub(crate) fn deliver() -> Result<(), String> {
     let now = now();
     let Some(url) = webhook() else {
@@ -119,18 +121,27 @@ pub(crate) fn deliver() -> Result<(), String> {
         std::time::Duration::from_secs(5),
         1024,
     );
-    if answer.as_ref().is_ok_and(|r| r.status < 300) {
-        set("tries", 0)?;
-        set("retry_at", 0)?;
-        let last: Option<&Value> = rows.get(rows.len() - 1, "seq");
-        let last = last.and_then(Value::as_i64).unwrap_or(0);
-        return storage::exec_durable("UPDATE alerts SET sent = 1 WHERE seq <= ?1", &params![last])
-            .map(|_| ())
-            .map_err(|e| e.message);
-    }
+    let done = match &answer {
+        Ok(r) if r.status < 300 => Some(1),
+        Ok(r) if refused(r.status) => Some(2),
+        _ => None,
+    };
     // The URL is a secret: only the status goes to the log.
     let why = answer.map_or_else(|_| "no answer".to_owned(), |r| format!("HTTP {}", r.status));
-    eprintln!("the webhook did not take {} alerts: {why}", waiting.len());
+    if done != Some(1) {
+        eprintln!("the webhook did not take {} alerts: {why}", waiting.len());
+    }
+    if let Some(sent) = done {
+        set("tries", 0)?;
+        set("retry_at", 0)?;
+        let last = int(&rows, rows.len() - 1, "seq").unwrap_or(0);
+        return storage::exec_durable(
+            "UPDATE alerts SET sent = ?2 WHERE sent = 0 AND seq <= ?1",
+            &params![last, sent],
+        )
+        .map(|_| ())
+        .map_err(|e| e.message);
+    }
     let tries = setting("tries")?;
     set("tries", tries + 1)?;
     set(
@@ -141,7 +152,7 @@ pub(crate) fn deliver() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::message;
+    use super::{message, refused};
 
     #[test]
     fn a_message_names_no_check_unless_told() {
@@ -153,8 +164,31 @@ mod tests {
         let quiet = message(&alerts, false);
         assert_eq!(
             quiet,
-            "Watch: 2 down, 1 about the probes. Open Watch for the names."
+            "Watch: 2 down, 1 about the probes or Watch itself. Open Watch for the names."
         );
         assert!(message(&alerts, true).contains("secret.example"));
+    }
+
+    #[test]
+    fn a_message_is_cut_at_a_line_and_counts_the_rest() {
+        let long = |n: usize| vec![("down".to_owned(), "é".repeat(400)); n];
+        for n in [1, 4, 5, 30] {
+            let said = message(&long(n), true);
+            assert!(said.chars().count() <= 1_900, "{n}");
+            let named = said.lines().filter(|l| l.starts_with('é')).count();
+            let more = said.lines().last().unwrap();
+            assert_eq!(named, n.min(4));
+            assert_eq!(
+                more == format!("And {} more.", n - named),
+                n > named,
+                "{more}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_webhook_that_may_change_its_mind_is_asked_again() {
+        assert!([301, 400, 401, 404, 413].iter().all(|s| refused(*s)));
+        assert!([200, 204, 408, 429, 500, 503].iter().all(|s| !refused(*s)));
     }
 }

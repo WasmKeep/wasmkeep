@@ -79,12 +79,23 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Whether a file of this mode and owner is closed to others. The group may
+/// read root's: systemd hands a service its credentials so (the access list
+/// it sets shows as the group's right), and `0640 root:service` is usual.
+fn is_private(mode: u32, owner: u32) -> bool {
+    match mode & 0o077 {
+        0 => true,
+        0o040 => owner == 0,
+        _ => false,
+    }
+}
+
 fn run(config: &Path, key: &Path) -> Result<String, String> {
     let config: Config =
         serde_json::from_slice(&read(config)?).map_err(|e| format!("the configuration: {e}"))?;
     let mode = std::fs::metadata(key).map_err(|e| format!("{}: {e}", key.display()))?;
-    if mode.mode() & 0o007 != 0 {
-        return Err(format!("{}: other users can open it", key.display()));
+    if !is_private(mode.mode(), mode.uid()) {
+        return Err(format!("{}: others can open it: chmod 600", key.display()));
     }
     let key = String::from_utf8(read(key)?).map_err(|_| "the key is not text")?;
     let key = key.trim();
@@ -151,4 +162,26 @@ fn once(list: &Path, options: &[&str]) -> Result<String, String> {
         write_private(&out, &json)?;
     }
     Ok(summary(&outcomes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_private;
+
+    #[test]
+    fn a_key_file_is_closed_to_the_group_and_to_others() {
+        for (mode, owner, private) in [
+            (0o100_600, 1000, true),
+            (0o100_400, 1000, true),
+            (0o100_640, 1000, false),
+            (0o100_440, 0, true),
+            (0o100_640, 0, true),
+            (0o100_660, 0, false),
+            (0o100_604, 0, false),
+            (0o100_644, 1000, false),
+            (0o100_610, 0, false),
+        ] {
+            assert_eq!(is_private(mode, owner), private, "{mode:o} of {owner}");
+        }
+    }
 }
