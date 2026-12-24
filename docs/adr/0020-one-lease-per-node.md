@@ -3397,3 +3397,42 @@ The fence and failover tests of the cluster suite (`node_leases`,
   order, under no shared lock, and has no early reads. The fan-out under
   the lock, reads landing out of order and the early reads are covered
   by the server's unit tests above.
+
+## Amendment of 2026-12-24: an acquisition waits for this node's own release
+
+A hold is dropped when a write of its actor is cut or fails, or its lease
+lapsed: its release goes to the bucket in the background, and the actor's
+next event acquires at once. That acquisition could read the record just
+before the release landed. Its own conditional write then conflicted, the
+record read back named nobody, and nothing there says that the write is
+settled: an unresolved acquire, answered `503` with `Retry-After: 1`. Safe,
+as nothing ran, and common: with a bucket that answers in 30 ms, 30 of 100
+requests sent right after a cut write got it; in 90 ms, 41 of 100.
+
+The release of a dropped hold now takes the actor's lock, which an
+acquisition holds from its read to the end of its write, before the hold
+leaves the live set. So the next acquisition here waits for that release,
+and reads the record after it. None of the 100 is refused, at either delay.
+
+- The lock is held for at most one try of a release (a lease attempt, at
+  most 1 s). A release with no answer by then goes on without it, and the
+  acquisition goes on as before.
+- A lock another has (the resolver of an unresolved acquire, a second
+  write of the record, ADR 0046) is not waited for: the release goes on
+  beside it, as before.
+- The acquisition reads the lease's epoch after the lock, so a lapse
+  meanwhile refuses it, and another node that took the actor is read in the
+  record. What the wait adds is an order that was possible already: a
+  release that lands before the next acquisition begins.
+- So the next hold takes the head to reach from the record, which the release
+  wrote, and no longer from what this node kept of a release on its way
+  ([ADR 0035](0035-a-recorded-head-on-hand-over.md), section 2). In an app
+  whose records carry no head, the release would leave it none: there the node
+  keeps the head of a dropped hold for 30 s, past the release, and the next
+  acquisition on that node carries it as before. Another node's hold since
+  retires it, as it did.
+
+`sim/tests/madsim_early_release.rs` asks for the actor at once after a hold
+is given up, with releases that land, land late, lose their answer or meet
+another node's hold, and lapses. On 200 seeds, 1,179 of 3,251 acquisitions
+beside the release ended unsettled; 92 of 3,492 that waited did.

@@ -357,6 +357,20 @@ impl LocalHeads {
         Some(entry.requirement)
     }
 
+    /// Keeps the entry of the hold at `generation` past its release, as an
+    /// acquisition that carries it does, until [`Self::finished`] at that
+    /// same generation: a release that writes no head (an app whose records
+    /// carry none) would leave the next hold here nothing to reach.
+    pub fn keep(&mut self, key: &str, generation: u64) {
+        if let Some(e) = self.by_key.get_mut(key)
+            && e.generation == generation
+        {
+            // No attempt is made at the entry's own generation: this ends no
+            // reservation of an acquisition, nor one of theirs this.
+            e.reserved.push(generation);
+        }
+    }
+
     /// The acquisition of `key` at `attempted` failed, or its unresolved
     /// write was resolved, without a hold to inherit the entry: its
     /// reservation ends, if [`Self::prepare`] gave it one of this entry.

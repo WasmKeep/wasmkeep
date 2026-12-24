@@ -31,6 +31,13 @@
 //! is left after a lapse if the node did not also stop acting by its own
 //! clock.
 //!
+//! And the actor's next event, when it comes as soon as the hold is given up
+//! ([`Next`]): its acquisition waits for that release, for no longer than one
+//! attempt, whether the release lands, lands late, is lost or finds another
+//! node's hold, and whatever the lease does meanwhile. The same checks hold,
+//! and far fewer of those acquisitions meet the release on its way and
+//! cannot tell whether their own write landed (a `503` for the client).
+//!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
 #![cfg(madsim)]
@@ -44,7 +51,7 @@ use std::time::Duration;
 use madsim::runtime::Handle;
 use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::lease::{Bucket, LeaseConfig};
-use wasmkeep_cluster::node_lease::{OwnerRecord, Released};
+use wasmkeep_cluster::node_lease::{AcquireError, OwnerRecord, Released};
 use wasmkeep_sim::check::{double_ownership, stop_process};
 use wasmkeep_sim::driver::{Claim, Env, SkewedClock};
 use wasmkeep_sim::node::{Breaks, Held, LeaseNode, NodeBuckets, NodeSetup};
@@ -67,6 +74,18 @@ const ATTEMPT_MS: u64 = 300;
 /// ttl 1 s, grace 500 ms, safety 200 ms: tolerates 350 ms of skew.
 fn config() -> LeaseConfig {
     LeaseConfig::new(1_000, 500, 200, 300).unwrap()
+}
+
+/// When the next event of an actor comes whose hold was just given up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Some time later, as any event.
+    Later,
+    /// At once; its acquisition goes on beside the release.
+    AtOnce,
+    /// At once; its acquisition waits for the release first, for at most one
+    /// attempt (the server's lock per actor, `LeaseHold`'s drop).
+    AtOnceWaiting,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +141,23 @@ struct Shared {
     lapsed_generations: Vec<u64>,
     /// Times a node's lease writes were cut.
     cuts: u64,
+    /// Of the acquisitions asked as soon as the hold was given up.
+    at_once: AtOnce,
+}
+
+/// Acquisitions asked as soon as the hold was given up, and how they ended.
+#[derive(Clone, Copy, Debug, Default)]
+struct AtOnce {
+    asked: u64,
+    got: u64,
+    /// Not known whether the acquisition's write landed.
+    unsettled: u64,
+    /// Another node took the actor first.
+    elsewhere: u64,
+    /// The node's lease was not valid by then.
+    lapsed: u64,
+    /// The release had no answer by then, or none that says it landed.
+    unanswered: u64,
 }
 
 /// A write acknowledged after a later generation's acquisition landed.
@@ -165,6 +201,7 @@ async fn run_node(
     seed: u64,
     breaks: Breaks,
     hibernate: bool,
+    next: Next,
     cut: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
 ) {
@@ -217,12 +254,19 @@ async fn run_node(
         // Gives `h` up in the background, as the server's dropped hold
         // does (once: `given` keeps its generation), noting a release sent
         // after a lapse.
+        let releasing = Rc::new(std::cell::Cell::new(0u32));
+        let landed = Rc::new(std::cell::Cell::new(false));
         let give_up = |h: Held, given: &mut Option<u64>| {
             *given = Some(h.generation);
+            releasing.set(releasing.get() + 1);
+            landed.set(false);
+            let (releasing, landed) = (Rc::clone(&releasing), Rc::clone(&landed));
             let lapsed = node.still_held(&h) && !node.lease_valid();
             let (node, shared) = (Rc::clone(&node), Arc::clone(&shared));
             madsim::task::spawn_local(async move {
                 let got = node.release_outcome(&h).await;
+                releasing.set(releasing.get() - 1);
+                landed.set(got == Some(Released::Released));
                 if lapsed {
                     let mut s = shared.lock().unwrap();
                     s.lapsed_releases += 1;
@@ -235,6 +279,7 @@ async fn run_node(
         };
         let mut hold: Option<Held> = None;
         let mut given: Option<u64> = None;
+        let mut asked = false;
         loop {
             if node.lost() {
                 end(&shared);
@@ -272,7 +317,11 @@ async fn run_node(
                         until_ms: until,
                     });
                     if hibernate && given != Some(h.generation) && rng.chance(10) {
-                        // A hibernation: given up while it may act.
+                        // A hibernation: given up while it may act. Now and
+                        // then the release's answer is lost.
+                        if next != Next::Later && rng.chance(10) {
+                            bucket::late_reply_next("REPLACE", ACTOR, ATTEMPT_MS + 100);
+                        }
                         give_up(h.clone(), &mut given);
                         if !breaks.release_before_stop {
                             end(&shared);
@@ -299,10 +348,35 @@ async fn run_node(
                     end(&shared);
                     hold = Some(h);
                 }
-                Some(_) => end(&shared),
-                None if rng.chance(20) => {
-                    let from_nobody = names_nobody(&reader).await;
-                    if let Ok(h) = node.acquire(ACTOR, 1).await {
+                Some(h) => {
+                    end(&shared);
+                    asked = next != Next::Later && given == Some(h.generation);
+                }
+                None if asked || rng.chance(20) => {
+                    if asked && next == Next::AtOnceWaiting {
+                        let until = env.now() + ATTEMPT_MS;
+                        while releasing.get() > 0 && env.now() < until {
+                            sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    let unanswered = !landed.get();
+                    // Not when asked at once: a read more would give the release time.
+                    let from_nobody = !asked && names_nobody(&reader).await;
+                    let acquired = node.acquire(ACTOR, 1).await;
+                    if std::mem::take(&mut asked) {
+                        let mut s = shared.lock().unwrap();
+                        let n = &mut s.at_once;
+                        n.asked += 1;
+                        n.unanswered += u64::from(unanswered);
+                        match &acquired {
+                            Ok(_) => n.got += 1,
+                            Err(AcquireError::Unresolved { .. }) => n.unsettled += 1,
+                            Err(AcquireError::Held { .. }) => n.elsewhere += 1,
+                            Err(AcquireError::LeaseInvalid) => n.lapsed += 1,
+                            Err(_) => {}
+                        }
+                    }
+                    if let Ok(h) = acquired {
                         let mut s = shared.lock().unwrap();
                         s.acquired.push(Acquired {
                             node: i,
@@ -316,7 +390,19 @@ async fn run_node(
                 }
                 None => {}
             }
-            sleep(Duration::from_millis(20 + rng.below(40))).await;
+            // The event that comes at once: on the hold just given up, then
+            // to acquire.
+            if next != Next::Later
+                && let Some(h) = &hold
+                && given == Some(h.generation)
+            {
+                // The release's task takes the hold out as it begins.
+                while node.still_held(h) {
+                    madsim::task::yield_now().await;
+                }
+            } else if !asked {
+                sleep(Duration::from_millis(20 + rng.below(40))).await;
+            }
         }
         sleep(Duration::from_millis(200 + rng.below(800))).await;
     }
@@ -332,10 +418,11 @@ struct Outcome {
     after_lapse: u64,
     acquired: u64,
     cuts: u64,
+    at_once: AtOnce,
 }
 
 /// `hibernate`: holds are also given up while they may act.
-fn simulate(seed: u64, breaks: Breaks, hibernate: bool, duration: Duration) -> Outcome {
+fn simulate(seed: u64, breaks: Breaks, hibernate: bool, next: Next, duration: Duration) -> Outcome {
     bucket::clear_delays();
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -381,6 +468,7 @@ fn simulate(seed: u64, breaks: Breaks, hibernate: bool, duration: Duration) -> O
                         node_seed,
                         breaks,
                         hibernate,
+                        next,
                         Arc::clone(&cut),
                         Arc::clone(&shared),
                     )
@@ -429,6 +517,7 @@ fn simulate(seed: u64, breaks: Breaks, hibernate: bool, duration: Duration) -> O
             .count() as u64,
         acquired: s.acquired.len() as u64,
         cuts: s.cuts,
+        at_once: s.at_once,
     }
 }
 
@@ -440,7 +529,13 @@ fn seeds() -> u64 {
 fn a_release_after_a_lapse_hands_the_actor_over_safely() {
     let (mut sent, mut landed, mut after_lapse, mut acquired, mut cuts) = (0, 0, 0, 0, 0);
     for seed in 0..seeds() {
-        let o = simulate(seed, Breaks::default(), true, Duration::from_secs(20));
+        let o = simulate(
+            seed,
+            Breaks::default(),
+            true,
+            Next::Later,
+            Duration::from_secs(20),
+        );
         if let Some(d) = double_ownership(&o.claims) {
             panic!("seed {seed}: two owners: {d:?}");
         }
@@ -506,7 +601,13 @@ fn caught(breaks: Breaks, hibernate: bool, what: &str) -> u64 {
     let mut first = None;
     let mut caught = 0u64;
     for seed in 0..n {
-        let o = simulate(seed, breaks, hibernate, Duration::from_secs(20));
+        let o = simulate(
+            seed,
+            breaks,
+            hibernate,
+            Next::Later,
+            Duration::from_secs(20),
+        );
         let why = if double_ownership(&o.claims).is_some() {
             Some("two owners")
         } else if o.lost_ack.is_some() {
@@ -521,4 +622,52 @@ fn caught(breaks: Breaks, hibernate: bool, what: &str) -> u64 {
     }
     eprintln!("{what}: caught on {caught} of {n} seeds, first {first:?}");
     caught
+}
+
+/// An actor whose hold was given up is asked for at once: the acquisition that
+/// waits for this node's own release breaks nothing, and seldom ends without
+/// knowing whether its write landed, as it does beside that release.
+#[test]
+fn an_acquisition_that_waits_for_its_own_release_is_settled() {
+    let run = |next: Next| {
+        let mut all = AtOnce::default();
+        for seed in 0..seeds() {
+            let o = simulate(seed, Breaks::default(), true, next, Duration::from_secs(20));
+            if let Some(d) = double_ownership(&o.claims) {
+                panic!("seed {seed}: two owners: {d:?}");
+            }
+            if let Some(pair) = o.shared_generation {
+                panic!("seed {seed}: one generation, two holds: {pair:?}");
+            }
+            if let Some(pair) = o.lost_ack {
+                panic!("seed {seed}: acknowledged after a later acquisition landed: {pair:?}");
+            }
+            all.asked += o.at_once.asked;
+            all.got += o.at_once.got;
+            all.unsettled += o.at_once.unsettled;
+            all.elsewhere += o.at_once.elsewhere;
+            all.lapsed += o.at_once.lapsed;
+            all.unanswered += o.at_once.unanswered;
+        }
+        all
+    };
+    let (beside, waiting) = (run(Next::AtOnce), run(Next::AtOnceWaiting));
+    eprintln!("{} seeds: beside {beside:?}; waiting {waiting:?}", seeds());
+    let share = |n: AtOnce| n.unsettled * 1_000 / n.asked.max(1);
+    assert!(
+        share(waiting) * 4 < share(beside),
+        "unsettled, in a thousand: {} waiting, {} beside",
+        share(waiting),
+        share(beside)
+    );
+    // Every way the release can end was met.
+    let floor = (seeds() / 20).max(1);
+    for (what, n) in [
+        ("got", waiting.got),
+        ("taken by another node", waiting.elsewhere),
+        ("lapsed", waiting.lapsed),
+        ("release unanswered", waiting.unanswered),
+    ] {
+        assert!(n >= floor, "{what}: {n}, want {floor}");
+    }
 }

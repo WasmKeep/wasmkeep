@@ -4229,6 +4229,89 @@ async fn actor_locks_leave_the_map_with_their_last_handle() {
     drop(holds);
 }
 
+/// The next event of an actor whose hold was just dropped (its write cut or
+/// failed) is acquired at once: its acquisition waits for the release, which
+/// is on its way to the bucket. Beside it, it read the record before the
+/// release landed, conflicted with it, and was refused, the write of its own
+/// not settled.
+#[tokio::test]
+async fn an_acquisition_waits_for_the_release_of_the_hold_just_dropped() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let gate = Arc::new(HangOneLeaseWrite {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        hang: false.into(),
+        slow_owner_reads_ms: 0.into(),
+        fail_releases: 0.into(),
+        lose_release_replies: 0.into(),
+        slow_owner_writes_ms: 0.into(),
+        owner_writes: 0.into(),
+        refuse_owner_releases: false.into(),
+        lose_owner_release_replies: 0.into(),
+        owner_reads_passed: 0.into(),
+        owner_reads_failed: 0.into(),
+    });
+    let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let mut hold = LeaseHold::acquire(&a, &x).await.unwrap();
+    for ms in [30, 90] {
+        gate.slow_owner_writes_ms.store(ms, SeqCst);
+        for n in 0..5 {
+            gate.owner_writes.store(0, SeqCst);
+            drop(hold);
+            // The release sent, and the acquisition right behind it.
+            while gate.owner_writes.load(SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            hold = LeaseHold::acquire(&a, &x)
+                .await
+                .unwrap_or_else(|e| panic!("{ms} ms, {n}: {e:?}"));
+        }
+    }
+    // A release that fails is waited for, then left to the background.
+    gate.slow_owner_writes_ms.store(0, SeqCst);
+    gate.refuse_owner_releases.store(true, SeqCst);
+    drop(hold);
+    let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+    gate.refuse_owner_releases.store(false, SeqCst);
+    // One that the bucket keeps is waited for as long as a release is tried,
+    // and frees nothing when it lands under the hold acquired since.
+    gate.slow_owner_writes_ms.store(3_000, SeqCst);
+    let generation = hold.generation().unwrap();
+    gate.owner_writes.store(0, SeqCst);
+    drop(hold);
+    while gate.owner_writes.load(SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    gate.slow_owner_writes_ms.store(0, SeqCst);
+    let asked = std::time::Instant::now();
+    let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+    let waited = asked.elapsed();
+    assert!(
+        waited > Duration::from_millis(700) && waited < Duration::from_millis(2_500),
+        "{waited:?}"
+    );
+    assert_eq!(hold.generation(), Some(generation + 1));
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!(
+        hold.view().is_valid(),
+        "the late release ended the new hold"
+    );
+    let b = stall_tolerant_node("b", &store);
+    b.identity().await.unwrap();
+    wait_lease_valid(&b).await;
+    assert!(
+        LeaseHold::acquire(&b, &x).await.is_err(),
+        "the record is free"
+    );
+    drop(hold);
+    while a.pending.locks_in_use() > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// An acquisition takes the actor's lock from its read until its hold is
 /// registered: one waits while the resolver (here, the test) holds it.
 #[tokio::test]
@@ -5598,9 +5681,9 @@ async fn a_real_hold_carries_its_acknowledged_head_into_every_ending() {
 }
 
 /// ADR 0035, section 2, simulation case 2 on the real code: a same-process
-/// re-acquire while the old hold's release is queued (dropped, its task
-/// not run yet), pending (a lapse ended it), or the hold parked, with the
-/// record still naming the old hold, inherits the head it froze.
+/// re-acquire after the old hold was dropped (its release landed and wrote no
+/// head, or queued, its task not run yet), while it is pending (a lapse ended
+/// it), or the hold parked, inherits the head it froze.
 #[tokio::test]
 async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     use crate::replica::{Replica, SnapshotKind};
@@ -5647,16 +5730,27 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     drop((db, replica));
 
     let inherited = |hold: &LeaseHold| hold.view().inherited();
-    // Queued: dropped, its release task not run yet.
+    // Dropped: the acquisition waits for its release, which writes no head in
+    // this app (its records carry none), and carries what the node kept.
+    assert!(!a.owners.recorded_head());
     drop(hold);
     let hold = LeaseHold::acquire(&a, &x).await.unwrap();
-    let carried = inherited(&hold).expect("the queued release's head is carried");
+    let carried = inherited(&hold).expect("the released hold's head is carried");
     assert_eq!(carried.head, h);
     assert_eq!(
         carried.set_at, generation,
         "stamped with the hold that froze it"
     );
     assert_eq!(carried.completeness, Completeness::Complete);
+    // Queued: dropped, its release task not run yet, and without the actor's
+    // lock, which another had.
+    let lock = a.pending.lock_of(&key);
+    let taken = lock.lock().await;
+    drop(hold);
+    drop(taken);
+    let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+    let again = inherited(&hold).expect("the queued release's head is carried");
+    assert_eq!(again, carried);
     // Pending: a lapse ended it into a pending release; never verified,
     // the new hold re-freezes what it inherited, stamp unchanged.
     a.pending.end_all(true);
@@ -5668,10 +5762,8 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     let hold = LeaseHold::acquire(&a, &x).await.unwrap();
     assert_eq!(inherited(&hold), Some(carried));
     assert_eq!(a.pending.local_head(&key), None, "transferred to the hold");
-    drop(hold);
-    assert!(a.releases_done(Duration::from_secs(5)).await);
-    // Its release landed: the entry ends (the record would carry it once
-    // releases write the recorded head).
+    assert_eq!(hold.release().await, LeaseReturn::Released);
+    // Released as an idle actor is: the entry ends with it.
     assert_eq!(a.pending.local_head(&key), None);
 }
 

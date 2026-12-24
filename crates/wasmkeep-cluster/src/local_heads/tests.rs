@@ -247,6 +247,34 @@ fn a_landed_acquisition_drops_the_entry_of_another_incarnation() {
     }
 }
 
+/// An entry kept past a release that wrote no head is carried by the next
+/// acquisition, and goes when it is kept no more; another node's hold since
+/// retires it at once.
+#[test]
+fn a_kept_entry_outlives_a_release_that_wrote_no_head() {
+    let freed = record(None, 5);
+    let start = || {
+        let mut heads = LocalHeads::default();
+        heads.register(&hold(5, Some(at(5, 12)), None));
+        heads.keep("owners/x", 4);
+        heads.keep("owners/x", 5);
+        heads.released("owners/x", 5);
+        heads
+    };
+    let mut heads = start();
+    let carried = heads.prepare("owners/x", Some(&freed), 6, "a", "i1");
+    assert_eq!(carried.map(|r| r.head), Some(at(5, 12)));
+    heads.finished("owners/x", 6);
+    assert_eq!(heads.len(), 1, "an acquisition that failed takes nothing");
+    heads.finished("owners/x", 5);
+    assert!(heads.is_empty());
+
+    let mut heads = start();
+    let carried = heads.prepare("owners/x", Some(&record(None, 7)), 8, "a", "i1");
+    assert_eq!(carried, None, "another node held it since");
+    assert!(heads.is_empty());
+}
+
 /// A release that lands while an acquisition that read the entry is
 /// unfinished (its write unanswered) keeps the entry until it ends.
 #[test]

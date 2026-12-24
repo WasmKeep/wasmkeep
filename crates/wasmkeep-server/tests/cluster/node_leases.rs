@@ -784,7 +784,7 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
     )
     .await;
     settle().await;
-    let now_ms = || {
+    let now_ms = || -> u64 {
         u64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -834,19 +834,37 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
         // write plus ttl - safety: after this on any clock of this machine.
         let ran_out = last_write + 800;
 
-        // Writes to the actor on b, one after another, until its record
-        // changes. Given up 100 ms after b's lease ran out (an event comes
-        // every few ms: missing the window means the lease task saw the
-        // lapse first), so b's lease is back before a may fence it (ttl
-        // plus grace, 1.2 s after its last write, and a watch).
-        let mut last_ack_ms = 0;
+        // Writes to the actor on b, from three clients, one after another
+        // each, until its record changes. Given up 100 ms after b's lease ran
+        // out (an event comes every few ms: missing the window means the
+        // lease task saw the lapse first), so b's lease is back before a may
+        // fence it (ttl plus grace, 1.2 s after its last write, and a watch).
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..3)
+            .map(|_| {
+                let (stop, addr, path) = (Arc::clone(&stop), b.addr, path.clone());
+                tokio::spawn(async move {
+                    let mut sent = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        let at = now_ms();
+                        let r = send(addr, "POST", &path, "").await;
+                        sent.push((at, now_ms(), r));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    sent
+                })
+            })
+            .collect();
+        let written = async || {
+            stop.store(true, Ordering::SeqCst);
+            let mut all = Vec::new();
+            for writer in writers {
+                all.extend(writer.await.unwrap());
+            }
+            all
+        };
         let held_before = flaky_b.releases_held.load(Ordering::SeqCst);
         let released_ms = loop {
-            let r = send(b.addr, "POST", &path, "").await;
-            if r.status == 200 {
-                acked = r.body.trim().parse().unwrap();
-                last_ack_ms = now_ms();
-            }
             if flaky_b.releases_held.load(Ordering::SeqCst) > held_before {
                 break Some(now_ms());
             }
@@ -864,6 +882,7 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
         let Some(released_ms) = released_ms else {
+            written().await;
             // Not exercised: let b's lease (and its pending release) back.
             *flaky_b.fail_puts_of.lock().unwrap() = None;
             let started = std::time::Instant::now();
@@ -891,34 +910,46 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
             released_ms >= ran_out,
             "{name}: release seen at {released_ms}, before b's lease ran out at {ran_out}"
         );
-        // While b still waits for the release's answer, writes sent to b,
-        // one after another: none is acknowledged there.
         while flaky_b.releases_held.load(Ordering::SeqCst) == held_before {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let held_until = flaky_b.release_held_until_ms.load(Ordering::SeqCst);
-        let mut sent_meanwhile = 0;
-        while now_ms() + 20 < held_until {
-            let r = send(b.addr, "POST", &path, "").await;
+        while now_ms() < held_until + 20 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // While b waits for the release's answer, each client has a write
+        // sent to b (it waits for that answer, or is refused): none sent
+        // since the release landed is acknowledged there.
+        let written = written().await;
+        let on_b = |r: &Reply| r.status == 200 && r.node.as_deref() == Some("b");
+        let landed = held_until - 250;
+        for (sent, _, r) in &written {
             assert!(
-                !(r.status == 200 && r.node.as_deref() == Some("b")),
-                "{name}: b acknowledged a write while its release waited for its answer: {}",
+                *sent <= landed || !on_b(r),
+                "{name}: b acknowledged a write sent after its release landed: {}",
                 r.body
             );
-            sent_meanwhile += 1;
         }
+        let sent_meanwhile = written
+            .iter()
+            .filter(|(sent, answered, _)| *sent < held_until && *answered > landed)
+            .count();
         assert!(
             sent_meanwhile >= 3,
             "{name}: only {sent_meanwhile} writes sent while the release's answer was held"
         );
+        let mut last_ack_ms = 0;
+        for (_, answered, r) in written.iter().filter(|(_, _, r)| on_b(r)) {
+            acked = acked.max(r.body.trim().parse().unwrap());
+            last_ack_ms = last_ack_ms.max(*answered);
+        }
         // The release had landed when b's bucket timed it (its answer is
         // held 250 ms from then): before a may fence b. With the check of
         // every fence's send time, a fence can follow the release, never
         // precede it.
-        let release_landed_by = held_until - 250;
         assert!(
-            release_landed_by < fence_from,
-            "{name}: release landed by {release_landed_by}, not before a may fence b at \
+            landed < fence_from,
+            "{name}: release landed by {landed}, not before a may fence b at \
              {fence_from}"
         );
         // b's lease object, read whenever this runner gets to it: live, or
@@ -974,7 +1005,7 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
         fences.assert_none_before(fence_from, &name);
         eprintln!(
             "try {attempt}: released {} ms after b's last lease write, last acknowledgement \
-             {} ms before that; {sent_meanwhile} writes refused while its answer was held; \
+             {} ms before that; {sent_meanwhile} writes on their way while its answer was held; \
              b's lease object read {state:?}, fences sent {:?} ms after its last write",
             released_ms - last_write,
             released_ms - last_ack_ms,
