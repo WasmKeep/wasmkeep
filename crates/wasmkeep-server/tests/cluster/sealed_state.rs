@@ -192,10 +192,17 @@ async fn without_the_key(store: Arc<dyn ObjectStore>) {
     let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let none = node_that("none", &dirs[0], &store, seals(&[])).await;
     settle().await;
-    for _ in 0..3 {
-        let r = send(none.addr, "GET", "/actor/t/x/durable", "").await;
+    // A request and a socket alike are told to come back, and not why: which
+    // key a node lacks is its operator's to know.
+    let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \
+                   dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+    for extra in ["", upgrade, "", upgrade] {
+        let r = send(none.addr, "GET", "/actor/t/x/durable", extra).await;
         assert_eq!(r.status, 503, "{}", r.body);
         assert_eq!(r.retry_after.as_deref(), Some("1"));
+        for not_said in [key.id(), "encrypted", "state-keys", "lease"] {
+            assert!(!r.body.contains(not_said), "{not_said}: {}", r.body);
+        }
     }
     let line = says(&store, "none", Some("no-key")).await;
     assert_eq!(line.lacks, [key.id()]);

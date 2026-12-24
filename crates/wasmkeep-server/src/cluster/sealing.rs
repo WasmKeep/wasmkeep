@@ -32,7 +32,7 @@ use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use super::*;
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, SealedError};
 use crate::secrets::{SecretsKey, hex};
-use crate::state_keys::{Current, NoAnswer, Stand, StateKeyError, StateKeys, Use};
+use crate::state_keys::{Current, NoAnswer, Stand, StateKeyError, StateKeys, Use, within};
 
 /// Whether this version seals the history it writes: every writer of history
 /// on a node does, or none. Until then a sealed app is refused ([`Block`]):
@@ -148,8 +148,10 @@ struct Known {
     /// The lease epoch of the last read that said something, and when it began.
     epoch: Option<u64>,
     began: Option<Instant>,
-    /// Whether that one was whole.
+    /// Whether that one was whole, and whether it said how the app stands: one
+    /// that was denied did not.
     whole: bool,
+    learned: bool,
     /// When the last read without an answer ended, and what is known of why.
     failed: Option<(Instant, String)>,
 }
@@ -261,8 +263,8 @@ pub(crate) struct Sealing {
     on: AtomicBool,
     /// Whether [`Known::block`] is set, for whoever asks often.
     blocked: AtomicBool,
-    /// How long one read may take, its requests together.
-    limit: Duration,
+    /// How long one request may take.
+    attempt: Duration,
     /// Where [`Known::furthest`] is kept, and this node's folder of the app.
     seen: std::sync::OnceLock<(PathBuf, PathBuf)>,
     known: Mutex<Known>,
@@ -295,9 +297,7 @@ impl Sealing {
             keys: StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app()),
             on: AtomicBool::new(config.on),
             blocked: AtomicBool::new(false),
-            // The line, a copy of its key and the reservation, one after the
-            // other: as long as one attempt at a lease for each.
-            limit: attempt.saturating_mul(3),
+            attempt,
             seen: std::sync::OnceLock::new(),
             known: Mutex::default(),
             reads: tokio::sync::Mutex::default(),
@@ -386,11 +386,12 @@ impl Sealing {
     }
 
     /// Reads how the app stands, and settles what it means. Whoever waited for
-    /// another's read takes its answer, if it is one for its [`Need`].
+    /// another's read takes its answer, if it is one for its [`Need`]. `false`:
+    /// the bucket answered, and did not say how the app stands.
     ///
     /// # Errors
     /// The bucket did not answer: nothing changed.
-    async fn read(&self, epoch: u64, need: Need) -> Result<(), String> {
+    async fn read(&self, epoch: u64, need: Need) -> Result<bool, String> {
         let asked = Instant::now();
         let _one = self.reads.lock().await;
         let (whole, met) = {
@@ -402,7 +403,7 @@ impl Sealing {
                 Need::Whole => since(known.began) && known.epoch == Some(epoch) && known.whole,
             };
             if answered {
-                return Ok(());
+                return Ok(known.learned);
             }
             if let Some((at, why)) = &known.failed
                 && since(Some(*at))
@@ -419,41 +420,40 @@ impl Sealing {
         let began = Instant::now();
         if let Err(block) = self.read_seen().await {
             self.settle(epoch, began, false, Verdict::Refuse(block), false);
-            return Ok(());
+            return Ok(true);
         }
-        let asking = async {
-            let found = self.keys.stand(&self.config.secrets, whole).await;
-            let number = match &found {
-                Ok(Some((line, _))) if line.used > Use::Unused => Some(line.number),
-                _ => None,
-            };
-            let there = match &met {
-                Some(met) if number.is_none_or(|n| n < met.number) => !matches!(
-                    self.store.head(&met.path).await,
-                    Err(object_store::Error::NotFound { .. })
-                ),
-                _ => false,
-            };
-            (found, there)
-        };
-        let answered = tokio::time::timeout(self.limit, asking).await;
-        let failed = |why: String| {
-            let why = format!("reading how the app is encrypted ({}): {why}", self.folder);
+        let secrets = &self.config.secrets;
+        let found = self.keys.stand(secrets, whole, self.attempt).await;
+        if let Err(StateKeyError::Bucket(NoAnswer::Failed(why))) = &found {
+            let why = self.unread(why);
             tracing::debug!(app = %crate::logging::named(&self.app), error = %why, "no answer");
             self.known().failed = Some((Instant::now(), why.clone()));
-            Err(why)
+            return Err(why);
+        }
+        let number = match &found {
+            Ok(Some((line, _))) if line.used > Use::Unused => Some(line.number),
+            _ => None,
         };
-        let (found, there) = match answered {
-            Err(_) => return failed("no answer".into()),
-            Ok((Err(StateKeyError::Bucket(NoAnswer::Failed(why))), _)) => return failed(why),
-            Ok(answer) => answer,
+        let there = match &met {
+            Some(met) if number.is_none_or(|n| n < met.number) => {
+                let head = self.store.head(&met.path);
+                // Still there, unless the bucket says that it is not.
+                let answer = tokio::time::timeout(self.attempt, head).await;
+                !matches!(answer, Ok(Err(object_store::Error::NotFound { .. })))
+            }
+            _ => false,
         };
         let verdict = self.judge(epoch, found);
         if let Verdict::Fine(_, Some((line, _))) = &verdict {
             self.write_seen(*line).await;
         }
         self.settle(epoch, began, whole, verdict, there);
-        Ok(())
+        Ok(self.known().learned)
+    }
+
+    /// The reason of a read that said nothing.
+    fn unread(&self, why: impl std::fmt::Display) -> String {
+        format!("reading how the app is encrypted ({}): {why}", self.folder)
     }
 
     /// What an answer of the bucket means, given what is known.
@@ -473,7 +473,10 @@ impl Sealing {
                 let runs_plain =
                     known.epoch == Some(epoch) && !matches!(known.stands, Stands::Sealed(_));
                 if runs_plain {
-                    tracing::warn!(app = %crate::logging::named(&self.app), error = %e, "whether the app is encrypted in the bucket cannot be read; it was not at this node's last lease epoch, and is served as such until the next one");
+                    // Once, though it is asked again every period.
+                    if known.learned {
+                        tracing::warn!(app = %crate::logging::named(&self.app), error = %e, "whether the app is encrypted in the bucket cannot be read; it was not at this node's last lease epoch, and is served as such until the next one");
+                    }
                     return Verdict::Keep;
                 }
                 return Verdict::RefuseIfItLasts(block);
@@ -532,6 +535,7 @@ impl Sealing {
         let mut known = self.known();
         let fresh = known.epoch != Some(epoch);
         let before = known.block.clone();
+        known.learned = matches!(verdict, Verdict::Fine(..) | Verdict::Refuse(_));
         match verdict {
             Verdict::Keep => {}
             Verdict::Fine(stands, checked) => {
@@ -672,12 +676,19 @@ impl Sealing {
         };
         self.on.store(true, Ordering::Release);
         // One drawn, or an app sealed, since the last read.
+        let mut learned = true;
         if self.current().is_none_or(|line| number > line.number) {
             let read = self.read(epoch, Need::Whole).await;
-            read.map_err(NotOpened::Bucket)?;
+            learned = read.map_err(NotOpened::Bucket)?;
         }
         if let Some(why) = self.refusal() {
             return Err(NotOpened::Refused(why));
+        }
+        // What is known does not explain the object, and nothing newer is: not
+        // that the app has no keys, nor that its line went back.
+        if !learned {
+            let why = format!("denied, and {path} is sealed under data key {number}");
+            return Err(NotOpened::Bucket(self.unread(why)));
         }
         let Some(line) = self.current() else {
             let why = format!(
@@ -731,27 +742,27 @@ impl Sealing {
         if let Some(key) = self.known().held.get(&number) {
             return Ok(Arc::clone(key));
         }
-        let read = self.keys.read(&self.config.secrets, number);
-        let read = tokio::time::timeout(self.limit, read).await;
+        let secrets = &self.config.secrets;
+        let read = self.keys.read(secrets, number);
+        let read = within(self.attempt, secrets.len() + 2, read).await;
         let refused = |why: String| Err(NotOpened::Refused(why));
         let key = match read {
-            Err(_) => return Err(NotOpened::Bucket(format!("data key {number}: no answer"))),
-            Ok(Ok(key)) => Arc::new(key),
-            Ok(Err(StateKeyError::Bucket(NoAnswer::Failed(why)))) => {
+            Ok(key) => Arc::new(key),
+            Err(StateKeyError::Bucket(NoAnswer::Failed(why))) => {
                 return Err(NotOpened::Bucket(format!("data key {number}: {why}")));
             }
             // This actor's alone: the app's current data key opens.
-            Ok(Err(StateKeyError::OtherSecretsKeys { number, under })) => {
+            Err(StateKeyError::OtherSecretsKeys { number, under }) => {
                 return refused(format!("{path}: {}", self.lacks(number, &under)));
             }
             // Nothing was ever sealed under it: the number is altered.
-            Ok(Err(e @ StateKeyError::Missing(_))) => {
+            Err(e @ StateKeyError::Missing(_)) => {
                 return Err(corrupt(path, format!("altered, or {e}")));
             }
-            Ok(Err(e @ StateKeyError::Unwrapped(_))) if number > line.number => {
+            Err(e @ StateKeyError::Unwrapped(_)) if number > line.number => {
                 return Err(corrupt(path, format!("altered, or {e}")));
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 return refused(format!(
                     "{path} is sealed under data key {number}, which this node cannot read ({}): \
                      {e}",
@@ -965,7 +976,8 @@ impl Cluster {
     /// says that it opened its key, so a marker that was lost delays that
     /// command, and no node goes on in the clear unnoticed. Of a sealed one it
     /// reads the line and its key at each read of the app's keys as well, once
-    /// a minute at the latest.
+    /// a minute at the latest. A read that said nothing is made again every
+    /// period.
     pub(crate) async fn follow_state_keys(
         self: Arc<Self>,
         reads: Arc<crate::apps::AppReads>,
@@ -985,14 +997,11 @@ impl Cluster {
                     || (sealed
                         && (settled != Some(at)
                             || (reads.on_marker() && !reads.marker_read_within(period * 2))));
-                if due
-                    && self
-                        .sealing
-                        .read(self.validity.epoch(), Need::Since)
-                        .await
-                        .is_ok()
-                {
-                    settled = Some(at);
+                if due {
+                    let read = self.sealing.read(self.validity.epoch(), Need::Since);
+                    if read.await == Ok(true) {
+                        settled = Some(at);
+                    }
                 }
             }
             tokio::select! {

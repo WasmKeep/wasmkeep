@@ -15,6 +15,8 @@ enum Fault {
     Denied,
     Down,
     Hangs,
+    /// Answers each request, late: in under an attempt.
+    Slow,
 }
 
 /// The bucket, what a node asked of it, and the faults it is given.
@@ -40,6 +42,10 @@ impl Bucket {
         match fault {
             None => Ok(()),
             Some(Fault::Hangs) => std::future::pending().await,
+            Some(Fault::Slow) => {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(())
+            }
             Some(Fault::Denied) => Err(object_store::Error::PermissionDenied {
                 path: key,
                 source: "403".into(),
@@ -818,6 +824,55 @@ async fn a_sealed_object_that_nothing_explains_refuses_the_app_while_it_is_there
         let body = PutPayload::from(object.1.clone());
         app.inner.put(&object.0, body).await.unwrap();
     }
+}
+
+/// The read that a sealed object asks for is denied: nothing was learned, so it
+/// says neither that the app's keys are gone, nor that its line went back.
+#[tokio::test]
+async fn a_denied_read_explains_no_object() {
+    let app = App::sealed(Use::Sealed).await;
+    let object = app.seal(0, "wal").await;
+    let kept = app.object("current").await;
+    app.put("current", b"none\n".to_vec()).await;
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    app.fault(Some(Fault::Denied));
+    for _ in 0..2 {
+        let opened = app.open(&node, 1, &object).await;
+        assert!(matches!(&opened, Err(NotOpened::Bucket(why)) if why.contains("denied")));
+        assert!(!node.blocked());
+    }
+    app.fault(None);
+    app.put("current", kept).await;
+    assert_eq!(app.open(&node, 1, &object).await.unwrap(), PLAIN_FILE);
+
+    // The same for a number above the line that is known.
+    app.keys.rotate(app.secrets(), 0).await.unwrap();
+    let newer = app.seal(1, "wal2").await;
+    app.fault(Some(Fault::Denied));
+    let opened = app.open(&node, 1, &newer).await;
+    assert!(matches!(&opened, Err(NotOpened::Bucket(why)) if why.contains("denied")));
+    assert!(!node.blocked());
+    app.fault(None);
+    assert_eq!(app.open(&node, 1, &newer).await.unwrap(), PLAIN_FILE);
+}
+
+/// Every request has its time, one after the other: a slow bucket that answers
+/// each is waited for, however many secrets keys there are.
+#[tokio::test]
+async fn a_read_has_time_for_each_request_it_makes() {
+    let app = App::sealed(Use::Sealed).await;
+    let mut secrets = vec![SecretsKey::generate().unwrap(); 3];
+    secrets.push(app.secret.clone());
+    app.fault(Some(Fault::Slow));
+    let node = app.node_as(SealingConfig {
+        secrets,
+        on: true,
+        serves: true,
+        stale_after: STALE,
+    });
+    node.gate(1).await.unwrap();
+    assert_eq!(app.asked().len(), 6);
 }
 
 /// An older data key under a secrets key that this node lacks: the actors whose

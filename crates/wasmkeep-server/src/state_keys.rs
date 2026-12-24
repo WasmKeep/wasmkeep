@@ -318,6 +318,18 @@ impl StateKeyError {
     }
 }
 
+/// What `asking` answers within `attempt` for each of its `requests`, one after
+/// the other.
+pub(crate) async fn within<T>(
+    attempt: Duration,
+    requests: usize,
+    asking: impl Future<Output = Result<T, StateKeyError>>,
+) -> Result<T, StateKeyError> {
+    let requests = u32::try_from(requests).unwrap_or(u32::MAX);
+    let answered = tokio::time::timeout(attempt.saturating_mul(requests), asking).await;
+    answered.unwrap_or_else(|_| Err(StateKeyError::Bucket("no answer".into())))
+}
+
 /// What a read found, good or bad, with `?` for a bucket that did not say.
 /// Whoever goes on after an error takes it through here first:
 /// `answered(read)?` leaves only errors of what is there, so that no arm for
@@ -789,6 +801,8 @@ impl StateKeys {
     /// which proves it; or why that does not open. `None`: the app has no data
     /// key. `whole` is [`Self::current`]'s read, and without it
     /// [`Self::glance`]'s: an absent line is then `None`, whatever is beside it.
+    /// It has `attempt` for each request that it makes; most answers take one or
+    /// three.
     ///
     /// # Errors
     /// The bucket's, and what is wrong with the line alone.
@@ -796,14 +810,14 @@ impl StateKeys {
         &self,
         keys: &[SecretsKey],
         whole: bool,
+        attempt: Duration,
     ) -> Result<Option<Stand>, StateKeyError> {
-        let line = if whole {
-            self.current_version().await?.0
-        } else {
-            match self.fetch(CURRENT).await? {
-                Some((body, _)) => decode_current(&body)?,
-                None => None,
-            }
+        let found = within(attempt, 1, self.fetch(CURRENT)).await?;
+        let line = match found {
+            Some((body, _)) => decode_current(&body)?,
+            // The folder, and the line once more.
+            None if whole => within(attempt, 2, self.beside(None)).await?.0,
+            None => None,
         };
         let Some(line) = line else {
             return Ok(None);
@@ -812,7 +826,9 @@ impl StateKeys {
         let key = if keys.is_empty() && line.current.used == Use::Unused {
             Err(StateKeyError::NoSecretsKey)
         } else {
-            answered(self.check(keys, &line).await)?
+            // A copy for each secrets key, the reservation, and the listing that
+            // says under which keys there is one.
+            answered(within(attempt, keys.len() + 2, self.check(keys, &line)).await)?
         };
         Ok(Some((line.current, key)))
     }
@@ -821,7 +837,16 @@ impl StateKeys {
     async fn current_version(
         &self,
     ) -> Result<(Option<Line>, Option<UpdateVersion>), StateKeyError> {
-        let mut found = self.fetch(CURRENT).await?;
+        let found = self.fetch(CURRENT).await?;
+        self.beside(found).await
+    }
+
+    /// The line and its version, `found` being what one read of it gave: absent,
+    /// it is so only with nothing beside it.
+    async fn beside(
+        &self,
+        mut found: Option<(Vec<u8>, UpdateVersion)>,
+    ) -> Result<(Option<Line>, Option<UpdateVersion>), StateKeyError> {
         if found.is_none() {
             let folder = StorePath::from(self.base());
             let beside = self.store.list(Some(&folder)).try_next().await;
