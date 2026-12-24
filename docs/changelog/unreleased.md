@@ -143,3 +143,7 @@
   being sent,** in every version so far. A node stopped just then left one actor
   waiting for about 15 s, until another node took it over; nothing was lost
   ([#1011](https://github.com/WasmKeep/wasmkeep/pull/1011)).
+- **An actor moved twice in a row stays where the last `actor move` sent it.**
+  Two moves within about 3 s could leave it on the first target
+  ([moving one actor](../cluster-operations.md#moving-one-actor),
+  [#1019](https://github.com/WasmKeep/wasmkeep/pull/1019)).
