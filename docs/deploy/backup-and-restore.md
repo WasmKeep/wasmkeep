@@ -993,6 +993,9 @@ of a map in these cases, says why, and writes nothing:
   splits, expect this often:** the list keeps the last 256 requests, and the refused
   ones take places too, so a restore to an older moment will often need
   `--accept-old-rows`.
+  Its last state is let through, since that loses nothing: the request then names
+  that position, and if the shard has written before a node carries it out, it ends
+  as a conflict and changes nothing.
 
 A split or a merge that was cancelled moved no rows, and does not count. The version
 of the map shows it. Where that does not show, as when the directory was itself put

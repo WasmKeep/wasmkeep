@@ -127,7 +127,7 @@ async fn execute(
     class: String,
     name: String,
     point: Point,
-    if_head: Option<SegmentId>,
+    mut if_head: Option<SegmentId>,
 ) -> anyhow::Result<()> {
     let root = StateRoot::new(&prefix, &tenant, &app);
     let address = wasmkeep_runtime::ActorAddress::new(&tenant, &class, &name)?;
@@ -303,9 +303,26 @@ async fn execute(
                 Err(e) => eprintln!("warning: the map's directory could not be read: {e}"),
             }
         }
-        if archive.is_none() && moment.needs_old_rows(&member) {
+        if archive.is_none() && !args.accept_old_rows && moment.needs_old_rows(&member) {
             let head = head_of(&scratch, &store, &opener, &address).await;
             moment.last = head.is_ok_and(|head| head == export.position);
+        }
+        // It loses nothing only while it is the last: the node that carries the
+        // request out looks again, since the map may run on until then.
+        if moment.last {
+            let last = export.position;
+            let at = format!("{}:{}", last.generation, last.txid);
+            ensure!(
+                if_head.is_none_or(|asked| asked == last),
+                "--if-head names another position than {at}, where the actor is. What has changed \
+                 in the map since cannot be told, so it is put back only while it is there. \
+                 Nothing was changed."
+            );
+            if_head = Some(last);
+            println!(
+                "Asked for only while the actor is still at {at}: if it has written since, this \
+                 ends as a conflict and changes nothing. Run the command again then."
+            );
         }
         // Offered only if this actor's history has it, and by its database
         // too no change ran then. An archive's history is another.
@@ -1059,6 +1076,50 @@ mod tests {
             accepted.unwrap();
             assert_eq!(staged(&live).await.len(), 1);
         }
+    }
+
+    /// Where nobody can say whether a shard's rows have moved, putting its last
+    /// state back is let through, since that loses nothing. The request then says
+    /// so: a node does not carry it out over what was written since.
+    #[tokio::test]
+    async fn the_last_state_is_put_back_only_while_it_is_the_last() {
+        let live = small_app().await;
+        // It has no keeper.
+        put_actor(&live, "kv", "users.0", &SHARD, false).await;
+        let head = |generation| SegmentId {
+            generation,
+            txid: 1,
+        };
+        let asked = async || {
+            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+            let mut found = Vec::new();
+            for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
+                let body = keys.get_body(&key).await.unwrap().unwrap();
+                if !key.ends_with(".ltx") {
+                    let request = wasmkeep_cluster::actor_restore::Request::decode(&body);
+                    found.push(request.unwrap().if_head);
+                }
+                keys.delete(&key).await.unwrap();
+            }
+            found
+        };
+        let more = ["--txid", "1", "--accept-lost-writes"];
+        for if_head in [None, Some(head(1))] {
+            let at = (Point::Txid(1), if_head);
+            restore_shard(&live, None, at, &more).await.unwrap();
+            assert_eq!(asked().await, [Some(head(1))]);
+        }
+        // Another condition than the one it is let through on.
+        let at = (Point::Txid(1), Some(head(2)));
+        let refused = restore_shard(&live, None, at, &more).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("--if-head"), "{refused}");
+        assert_eq!(asked().await, []);
+        // Accepted: what is there then is replaced, as without a map.
+        let more = [&more[..], &["--accept-old-rows"]].concat();
+        let at = (Point::Txid(1), None);
+        restore_shard(&live, None, at, &more).await.unwrap();
+        assert_eq!(asked().await, [None]);
     }
 
     /// The time the command waits by default leaves room for the owner's
