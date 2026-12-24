@@ -382,26 +382,19 @@ fn requests_folder(name: &str) -> String {
 /// not carry the request out: whoever sent it was told nothing was deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_ended_as_absent_never_deletes_the_actor_created_since() {
-    let (store, [(flaky_a, _a), (flaky_b, b)], _dirs) = two_flaky_nodes().await;
+    let (store, [(flaky_a, _a), (_, b)], _dirs) = two_flaky_nodes().await;
     flaky_a.hide_delete_requests.store(true, Ordering::SeqCst);
-    let (entered, held) = oneshot::channel();
-    let (release, released) = oneshot::channel();
-    *flaky_b.hold_next_list_of.lock().unwrap() = Some(HeldListing {
-        prefix: requests_folder("late"),
-        answered: true,
-        entered,
-        release: released,
-    });
+    b.service.hold_deletes_for_tests(true);
     let key = request_delete(&store, "late").await;
-    tokio::time::timeout(Duration::from_secs(10), held)
-        .await
-        .expect("b never acted")
-        .unwrap();
+    eventually("b found the request pending", async || {
+        b.service.deletes_held_for_tests() > 0
+    })
+    .await;
     flaky_a.hide_delete_requests.store(false, Ordering::SeqCst);
     announce_intent(&store).await;
     ended_within(&store, &key, ".absent", Duration::from_secs(10)).await;
     write(b.addr, "late", 2).await;
-    release.send(()).unwrap();
+    b.service.hold_deletes_for_tests(false);
     // Time for `b`'s job, which is the actor's next one, and a pass more.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(read(b.addr, "late").await, "2", "acknowledged writes went");

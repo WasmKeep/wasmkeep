@@ -1196,6 +1196,20 @@ impl ActorService {
         self.inner.rebalance.opens_waiting()
     }
 
+    /// Tests: delete requests this node found pending, for an actor it does
+    /// not hold, wait from now on while `held`, before it acts on them, as on
+    /// a slow node; `false` lets them all go on.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_deletes_for_tests(&self, held: bool) {
+        self.inner.rebalance.hold_deletes(held);
+    }
+
+    /// Tests: how many delete requests waited so on this node.
+    #[cfg(feature = "test-hooks")]
+    pub fn deletes_held_for_tests(&self) -> u64 {
+        self.inner.rebalance.deletes_waiting()
+    }
+
     /// Tests: the targets of the move requests this node last listed.
     #[cfg(feature = "test-hooks")]
     pub fn moves_listed_for_tests(&self) -> Vec<String> {

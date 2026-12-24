@@ -366,6 +366,8 @@ async fn delete_one(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, intent: &
             cluster.end_delete_request(intent, None).await;
             return;
         }
+        #[cfg(feature = "test-hooks")]
+        inner.rebalance.delete_gate().await;
     }
     inner.forget_owner(&address);
     let (at, id, key) = (intent.written_at_ms, intent.id.clone(), intent.key());
