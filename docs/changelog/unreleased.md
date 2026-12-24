@@ -84,6 +84,12 @@
 
 ### Fixed
 
+- **`wasmkeep actor restore --from` finds an actor whatever its name.** Since 0.5.0
+  it said `actor is not in backup run` for a name with a capital letter, a `:`, a
+  space or another byte outside `a-z 0-9 _ - .`. The directory of every sharded map
+  has such a name (`shard:MAP`). The backups hold these actors: run the command again
+  with this version. `backup verify` and `backup restore` were never concerned
+  ([#1023](https://github.com/WasmKeep/wasmkeep/pull/1023)).
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a
   merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
   offered only the moment before, and refused the one after as too close to a
