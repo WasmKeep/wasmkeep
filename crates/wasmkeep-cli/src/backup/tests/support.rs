@@ -75,6 +75,7 @@ impl Fixture {
             cache: Some(self._dir.path().join("cache")),
             to_env: None,
             secrets: Default::default(),
+            endpoint: None,
         }
     }
     pub(super) async fn create(&self) -> String {

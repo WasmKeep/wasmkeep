@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
+use object_store::ObjectStoreExt as _;
+
 #[path = "../src/backup/tests/s3.rs"]
 mod s3;
 use s3::S3;
@@ -148,16 +150,44 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     }
     // The map's first moments are then a quiet time.
     tokio::time::sleep(Duration::from_secs(33)).await;
-    send("POST", "admin/split?lo=0&at=9223372036854775808", "").await;
-    for n in 0.. {
-        let status = send("GET", "admin/status", "").await;
-        if status.contains("idle") {
-            break;
+    // The shard that is split records the end of it after the keeper does. The
+    // node is killed between the two.
+    let source = "prod/state/acme/shop/actors/kv/users.0/";
+    live.hold_puts(Some(source));
+    // Answered once that shard's own first write is let go.
+    let asking = tokio::task::spawn_blocking({
+        let admin = admin.clone();
+        let path = "/actor/app/main/admin/split?lo=0&at=9223372036854775808";
+        move || support::request(addr, "POST", path, &admin, "")
+    });
+    let sql = |actor: &str, query: &str| {
+        let output = wasmkeep(&live, &["actor", "sql", "acme/shop", actor, query]);
+        text(&output)
+    };
+    let states = "SELECT 'keeper: ' || state FROM wasmkeep_shard_grants";
+    let begun = std::time::Instant::now();
+    loop {
+        if live.held() > 0 {
+            if sql("kv/users", states).contains("keeper: ended") {
+                break;
+            }
+            live.let_go();
         }
-        assert!(n < 300, "{status}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            begun.elapsed() < Duration::from_secs(60),
+            "the split does not end"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     drop(node);
+    live.hold_puts(None);
+    let answer = asking.await.unwrap();
+    assert!(matches!(answer, Some((200, _))), "{answer:?}");
+    let row = sql(
+        "kv/users.0",
+        "SELECT 'shard: ' || step FROM wasmkeep_shard_change",
+    );
+    assert!(row.contains("shard: finishing"), "{row}");
 
     let asked = |actor: &str, more: &[&str]| {
         let args = ["actor", "restore", actor, "--app", "acme/shop"];
@@ -237,7 +267,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     let (done, split) = at("kv/users.0", moment);
     assert!(!done, "{split}");
     assert_eq!(requests().await, before);
-    for (actor, text, sides) in [("kv/users.1", made, 1), ("kv/users.0", split, 2)] {
+    for (actor, text, sides) in [("kv/users.1", &made, 1), ("kv/users.0", &split, 2)] {
         let offered = text.split(" --at ").skip(1);
         let offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
         assert_eq!(offered.len(), sides, "{actor}: {text}");
@@ -248,4 +278,56 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     }
     let (done, text) = asked("kv/users.1", &["--accept-lost-writes"]);
     assert!(done && text.contains("warning: At the moment"), "{text}");
+
+    // The moment after the split is a good one, though the shard's record of it
+    // is still there: put back to it, the shard drops it, and the map is whole.
+    for key in live.keys().await {
+        if key.starts_with("prod/state/acme/shop/restores/") {
+            live.store.delete(&key.into()).await.unwrap();
+        }
+    }
+    let after = split.split(" --at ").nth(2).unwrap();
+    let after = after.split(' ').next().unwrap();
+    let (done, text) = at("kv/users.0", after);
+    assert!(done, "{text}");
+    let (_node, addr) = serve(&live, dir.path(), &log);
+    let send = async |method: &str, path: &str| {
+        for _ in 0..600 {
+            let path = format!("/actor/app/main/{path}");
+            match support::request(addr, method, &path, &admin, "") {
+                Some((200..=299, body)) => return body,
+                Some((503, _)) | None => {}
+                other => panic!("{method} {path}: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        panic!("{method} {path}: no answer\n{log}")
+    };
+    let begun = std::time::Instant::now();
+    loop {
+        let mut keys = live.keys().await;
+        keys.retain(|k| k.starts_with("prod/state/acme/shop/restores/"));
+        if keys.iter().any(|k| k.ends_with(".done")) {
+            break;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(60), "{keys:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let report = send("POST", "admin/check?highest=1").await;
+    assert!(report.contains("clean"), "{report}");
+    hold("carts");
+    for n in 0..8 {
+        assert_eq!(send("GET", &format!("kv/key-{n}")).await, "v");
+    }
+    let begun = std::time::Instant::now();
+    loop {
+        let rows = "SELECT 'rows: ' || count(*) FROM wasmkeep_shard_change";
+        let row = sql("kv/users.0", rows);
+        if row.contains("rows: 0") {
+            break;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(60), "{row}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

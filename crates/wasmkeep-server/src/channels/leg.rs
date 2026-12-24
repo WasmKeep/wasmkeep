@@ -115,6 +115,40 @@ pub(crate) struct LegEnd {
     pub(crate) relayed: bool,
 }
 
+/// Waits until a leg closed: its code and reason (1006 if it ended without
+/// saying any), and whether it is `done` already. A leg says its close, then
+/// ends; both can fall between the look at `close` and the one at `done`,
+/// so `close` is looked at again once `done` is seen. Taken for a leg that
+/// said nothing, it would lose the actor's code.
+pub(crate) async fn closed(
+    close: &mut oneshot::Receiver<(u16, String)>,
+    done: impl Future,
+) -> ((u16, String), bool) {
+    let (said, ended) = tokio::select! {
+        biased;
+        said = &mut *close => (said.ok(), false),
+        _ = done => (None, true),
+    };
+    let said = said.or_else(|| ended.then(|| close.try_recv().ok()).flatten());
+    (said.unwrap_or((1006, String::new())), ended)
+}
+
+/// The client's next message (`next`), or why there is none: its close, or
+/// `None` when it is gone. As in [`closed`], a client's close and the end of
+/// its messages can both fall between the two looks, so `close` is looked at
+/// again at that end: the actor would be told 1006 for a client that said
+/// its code.
+pub(crate) async fn from_client<T>(
+    close: &mut oneshot::Receiver<(u16, String)>,
+    next: impl Future<Output = Option<T>>,
+) -> Result<T, Option<(u16, String)>> {
+    tokio::select! {
+        biased;
+        said = &mut *close => Err(said.ok()),
+        next = next => next.ok_or_else(|| close.try_recv().ok()),
+    }
+}
+
 /// A leg's two sides. `toward_client` messages may wait between the leg
 /// and the channel; `from_client` bounds what the client may have in
 /// flight (its window, plus one).
@@ -212,30 +246,27 @@ async fn run_relayed(
                     }
                     break;
                 }
-                close = &mut client_close => match close {
-                    Ok((code, reason)) => {
-                        let _ = sink.send(crate::websocket::close_frame(code, reason)).await;
-                        // The owner's close answers it, within the close wait.
-                        return;
-                    }
-                    // The channel socket went: the relay is cut, and the
-                    // owner delivers a client gone.
-                    Err(_) => break,
-                },
                 Some(()) = ping_rx.recv() => {
                     if sink.send(WsMessage::Ping(bytes::Bytes::new())).await.is_err() {
                         break;
                     }
                 }
-                next = from_client.recv() => match next {
-                    Some(LegIn::Message(msg)) => {
+                next = self::from_client(&mut client_close, from_client.recv()) => match next {
+                    Ok(LegIn::Message(msg)) => {
                         let size = msg.len();
                         if sink.send(msg).await.is_err() {
                             break;
                         }
                         consumed.add(size);
                     }
-                    None => break,
+                    Err(Some((code, reason))) => {
+                        let _ = sink.send(crate::websocket::close_frame(code, reason)).await;
+                        // The owner's close answers it, within the close wait.
+                        return;
+                    }
+                    // The channel socket went: the relay is cut, and the
+                    // owner delivers a client gone.
+                    Err(None) => break,
                 },
             }
         }
@@ -416,6 +447,64 @@ mod tests {
             started.elapsed()
         );
         owner.abort();
+    }
+
+    /// A leg that says its close and ends between the two looks is closed
+    /// with the code it said, not 1006 (a revoked grant's 4403, seen once
+    /// on a loaded runner).
+    #[tokio::test]
+    async fn a_close_said_just_before_the_leg_ended_keeps_its_code() {
+        let (say, mut close) = oneshot::channel();
+        let mut say = Some(say);
+        // Polled only after `close` was found empty.
+        let done = std::future::poll_fn(|_| {
+            let said = say.take().unwrap().send((4403, "revoked".to_owned()));
+            assert_eq!(said, Ok(()));
+            std::task::Poll::Ready(())
+        });
+        assert_eq!(
+            closed(&mut close, done).await,
+            ((4403, "revoked".to_owned()), true)
+        );
+    }
+
+    /// A leg that ends without a word is a connection lost.
+    #[tokio::test]
+    async fn a_leg_that_ends_without_a_close_is_1006() {
+        let (say, mut close) = oneshot::channel();
+        drop(say);
+        let pending = std::future::pending::<()>();
+        let lost = (1006, String::new());
+        assert_eq!(closed(&mut close, pending).await, (lost.clone(), false));
+        let (_say, mut close) = oneshot::channel();
+        assert_eq!(
+            closed(&mut close, std::future::ready(())).await,
+            (lost, true)
+        );
+    }
+
+    /// The same toward the actor: a client's close said just before its
+    /// messages ended is the code the actor is told.
+    #[tokio::test]
+    async fn a_clients_close_just_before_its_messages_end_keeps_its_code() {
+        let (say, mut close) = oneshot::channel();
+        let mut say = Some(say);
+        let next = std::future::poll_fn(|_| {
+            let said = say.take().unwrap().send((4000, "bye".to_owned()));
+            assert_eq!(said, Ok(()));
+            std::task::Poll::Ready(None::<()>)
+        });
+        assert_eq!(
+            from_client(&mut close, next).await,
+            Err(Some((4000, "bye".to_owned())))
+        );
+        // Gone without a word, and a message.
+        let (say, mut close) = oneshot::channel();
+        let gone = std::future::ready(None::<()>);
+        assert_eq!(from_client(&mut close, gone).await, Err(None));
+        let one = std::future::ready(Some(1));
+        assert_eq!(from_client(&mut close, one).await, Ok(1));
+        drop(say);
     }
 
     #[test]

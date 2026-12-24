@@ -1867,12 +1867,16 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         // the next one lands before the release bumps the version, and is
         // written only by a build that reports it, or needs no gate: the
         // previous version reads past it), and its words are ones a node
-        // can announce. A sealed form may name a later release still: no
-        // build writes one before `STATE_SEALING_BUILT`.
+        // can announce. A sealed form may name a later release still, and
+        // so may a backup run of a sealed app: no build writes one before
+        // `STATE_SEALING_BUILT`.
         let this = this_minor().unwrap().max(v(0, 9));
         let unbuilt = !STATE_SEALING_BUILT
-            && ["wasmkeep-sealed 1", "wasmkeep-state-key 1"].contains(&row.name)
-            && matches!(row.rule, Rule::Gate(_));
+            && match row.name {
+                "wasmkeep-sealed 1" | "wasmkeep-state-key 1" => matches!(row.rule, Rule::Gate(_)),
+                "backup run format 3" => row.rule == Rule::CliOnly,
+                _ => false,
+            };
         assert!(
             row.since <= this
                 || unbuilt

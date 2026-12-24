@@ -315,6 +315,7 @@ impl App {
             cache: None,
             to_env: None,
             secrets: Default::default(),
+            endpoint: None,
         };
         let run = create(&args, &store, "", &dynamic(&archive), "")
             .await

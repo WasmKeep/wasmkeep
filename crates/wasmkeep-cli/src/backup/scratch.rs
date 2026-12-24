@@ -1,4 +1,4 @@
-//! Where a backup or a verification replays databases, in the clear.
+//! Where a backup, a verification or a restore keeps databases, in the clear.
 //!
 //! SQLite takes a file by its name, so a replay is a file on this machine for
 //! as long as its checks last, whatever the bucket holds. Every one of a
@@ -98,12 +98,12 @@ fn sweep(parent: &Path) {
         }
         match std::fs::remove_dir_all(&path) {
             Ok(()) => eprintln!(
-                "Removed {}, the scratch directory of a backup command that was killed.",
+                "Removed {}, the scratch directory of a command that was killed.",
                 path.display()
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!(
-                "WARNING: {} was left by a backup command that was killed, may hold actors' data \
+                "WARNING: {} was left by a command that was killed, may hold actors' data \
                  in the clear, and cannot be removed: {e}",
                 path.display()
             ),

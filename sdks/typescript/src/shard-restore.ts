@@ -338,6 +338,13 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         if (e.hi !== undefined)
             set.add(e.hi);
     }
+    // A source at its last step has no range left, and a merge leaves no
+    // boundary in the map: the change alone says where its range began.
+    for (const [, c] of moving) {
+        set.add(c.lo);
+        if (c.hi !== undefined)
+            set.add(c.hi);
+    }
     const cuts = [...set].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
     // The keeper's grant of `op` to `me`, whose source asks again (put back
     // before it learnt the op): its change goes on.

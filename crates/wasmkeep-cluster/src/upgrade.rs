@@ -1125,6 +1125,15 @@ pub const FORMATS: &[Format] = &[
         Rule::CliOnly,
         "a_run_with_a_floor_is_format_2_and_one_without_stays_format_1",
     ),
+    // A run of an app sealed in the bucket (ADR 0051): it carries the app's
+    // wrapped data keys, and says under which each object is sealed. A reader
+    // of format 2 would restore the objects without the keys that open them.
+    row(
+        "backup run format 3",
+        m(0, 19),
+        Rule::CliOnly,
+        "a_run_of_an_encrypted_app_is_format_3_and_any_other_stays_as_it_was",
+    ),
     row(
         "wasmkeep-witness 1",
         m(0, 12),

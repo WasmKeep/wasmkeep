@@ -280,7 +280,7 @@ impl ActorService {
         // reopening a socket the move waits for.
         // `accept_socket` checks again, under the mark's lock.
         if self.inner.rebalance.closing(&address) {
-            return moving_response();
+            return moving_response(crate::cluster::never_forward(&req));
         }
         // Only a validated replacement closes this gate. Merely discovering
         // or checking a restore request must leave upgrade admission alone.
@@ -354,12 +354,12 @@ impl ActorService {
                     }
                 }
             };
-            let past_hints = route == super::routing::Cold::Reread;
+            let past_hints = matches!(route, super::routing::Cold::Reread { .. });
             let remote = match &route {
                 super::routing::Cold::Owner(owner) => Some(owner.clone()),
                 super::routing::Cold::Nobody
                 | super::routing::Cold::Here
-                | super::routing::Cold::Reread => None,
+                | super::routing::Cold::Reread { .. } => None,
             };
             if let Some(owner) = remote
                 && let Some(cluster) = &self.inner.cluster
@@ -384,7 +384,7 @@ impl ActorService {
                 {
                     Held::Retry => continue,
                     Held::Answer(response) => return response,
-                    Held::Forward => {}
+                    Held::Forward { .. } => {}
                 }
                 let Some(permit) = self.session_for(&req) else {
                     crate::metrics::refused(crate::metrics::Refusal::Capacity);
@@ -522,7 +522,7 @@ impl ActorService {
                         {
                             Held::Retry => continue,
                             Held::Answer(response) => return response,
-                            Held::Forward => {}
+                            Held::Forward { .. } => {}
                         }
                         let Some(permit) = self.session_for(&req) else {
                             crate::metrics::refused(crate::metrics::Refusal::Capacity);
@@ -551,7 +551,7 @@ impl ActorService {
                         {
                             Held::Retry => continue,
                             Held::Answer(response) => return response,
-                            Held::Forward => {}
+                            Held::Forward { .. } => {}
                         }
                         // A hand-off this node does not send (the peer is
                         // of an older version) says nothing of the peer.
@@ -721,7 +721,7 @@ impl ActorService {
             }
             Ok(Err(NotOpened::Open(e))) => {
                 tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), error = ?e, "websocket refused");
-                return open_error_response(e);
+                return open_error_response(e, crate::cluster::never_forward(&req));
             }
             Err(_) => {
                 // The task panicked.
@@ -816,14 +816,18 @@ impl ActorService {
 }
 
 /// `503`, `Retry-After: 1`: a move or a drain's hand-over is closing the
-/// actor's sockets here.
-fn moving_response() -> Response<HyperOutgoingBody> {
+/// actor's sockets here, or just took the actor away. To a node that relayed
+/// the upgrade (`relayed`), marked: this node did not fail, so it is not
+/// suspected.
+fn moving_response(relayed: bool) -> Response<HyperOutgoingBody> {
     crate::metrics::refused(crate::metrics::Refusal::Moving);
-    let mut r = text_response(StatusCode::SERVICE_UNAVAILABLE, "actor moving; reconnect\n");
-    r.headers_mut().insert(
-        hyper::header::RETRY_AFTER,
-        hyper::header::HeaderValue::from_static("1"),
-    );
+    let mut r = crate::cluster::unavailable("actor moving; reconnect\n");
+    if relayed {
+        r.headers_mut().insert(
+            hyper::header::HeaderName::from_static(crate::cluster::OWNER_SEEN),
+            hyper::header::HeaderValue::from_static("1"),
+        );
+    }
     r
 }
 
@@ -838,10 +842,24 @@ fn restore_pending_response() -> Response<HyperOutgoingBody> {
 
 pub(super) fn open_error_response(
     error: crate::websocket::OpenError,
+    relayed: bool,
 ) -> Response<HyperOutgoingBody> {
     match error {
         crate::websocket::OpenError::RestorePending => return restore_pending_response(),
-        crate::websocket::OpenError::Moving => return moving_response(),
+        crate::websocket::OpenError::Moving => return moving_response(relayed),
+        crate::websocket::OpenError::Busy => {
+            crate::metrics::refused(crate::metrics::Refusal::Overloaded);
+            // Marked for a relaying node, as the upgrade's own check does.
+            return if relayed {
+                crate::cluster::actor_busy()
+            } else {
+                crate::cluster::unavailable("actor unavailable\n")
+            };
+        }
+        crate::websocket::OpenError::Unavailable => {
+            crate::metrics::refused(crate::metrics::Refusal::Unavailable);
+            return crate::cluster::unavailable("actor unavailable\n");
+        }
         crate::websocket::OpenError::ActorFull | crate::websocket::OpenError::NodeFull => {}
     }
     crate::metrics::refused(crate::metrics::Refusal::Capacity);

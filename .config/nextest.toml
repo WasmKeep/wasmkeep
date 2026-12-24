@@ -57,8 +57,14 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 [[profile.default.overrides]]
 # A restore by the real binary, whose node waits 41 s before the first.
 # So does a backup that ends with a failed actor.
-filter = 'binary(=actor_restore_large) | binary(=actor_restore_map) | binary(=sealed_backup)'
+filter = 'binary(=actor_restore_large) | binary(=sealed_backup)'
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+# Two such nodes, and two waits of 30 s that the rules it checks ask for: about
+# 150 s, more on a loaded machine.
+filter = 'binary(=actor_restore_map)'
+slow-timeout = { period = "60s", terminate-after = 7 }
 
 [[profile.default.overrides]]
 # The strict snapshot across SQLite's lock page needs a database past

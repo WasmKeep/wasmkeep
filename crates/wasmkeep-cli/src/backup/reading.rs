@@ -1,33 +1,94 @@
 //! How a backup, its verification and a restore read an app's history when it
 //! is encrypted in the bucket (ADR 0051): sealed objects are archived as they
 //! are, and opened by the one opener that every reader without a lease uses.
+//!
+//! A run says of each object what it is sealed under ([`form_of`]), and
+//! carries the app's data keys as the bucket has them, wrapped ([`CARRIED`]).
+//! So nothing but the secrets key is needed to read one, and what a run says is
+//! compared with what each object says of itself wherever that is read.
 
 use super::scratch::Scratch;
 use super::*;
 use wasmkeep_server::StateRoot;
-use wasmkeep_server::sealed::{Form, PEEK_LEN, peek};
+use wasmkeep_server::sealed::{DataKeyId, Form, PEEK_LEN, peek};
 use wasmkeep_server::secrets::SecretsKey;
+use wasmkeep_server::state_keys::{Carried, Current, StateKeys};
 
-/// What `backup verify` opens a run's encrypted history with.
-#[derive(Debug, Default)]
-pub(super) struct Keys {
-    pub(super) secrets: Vec<SecretsKey>,
-    /// The cluster's bucket and its prefix: a run does not carry its app's
-    /// data keys.
-    pub(super) cluster: Option<(Store, String)>,
-    /// Without a key: the digests are what was asked for.
-    pub(super) digests_only: bool,
+/// The field of an app record that holds the app's data keys, as they are
+/// under its `state-keys/`: a run with one is of format 3.
+pub(super) const CARRIED: &str = "state_keys";
+/// The field of a run of format 3 that says where its bucket is, beside its
+/// name: an endpoint, or a name for all of AWS's. No credential is in it.
+pub(super) const SOURCE_ENDPOINT: &str = "source_endpoint";
+/// The field of an object that says what it is sealed under: absent for a
+/// plain one.
+const SEALED: &str = "sealed";
+
+/// What a run says that an object is sealed under.
+pub(super) fn form_of(object: &Value) -> anyhow::Result<Form> {
+    match object.get(SEALED) {
+        None => Ok(Form::Plain),
+        Some(sealed) => Ok(Form::Sealed {
+            number: number(sealed, "number")?,
+            id: DataKeyId::parse(text(sealed, "id")?).context("invalid data key id")?,
+        }),
+    }
 }
 
-/// What becomes of a sealed object of an app that has no opener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Otherwise {
-    /// The command does not read encrypted history.
-    Refuse,
-    /// Its digest is checked, and the output says that nothing else was.
-    Digest,
-    /// A key was given, but not where the data keys are.
-    NoBucket,
+/// Notes what the archived bytes of `object` are sealed under.
+pub(super) fn say_form(object: &mut Value, form: Form) {
+    if let Form::Sealed { number, id } = form {
+        object[SEALED] = json!({"number": number, "id": id.to_string()});
+    }
+}
+
+/// The data keys that an actor's archived objects are sealed under, by number
+/// and id.
+pub(super) fn sealed_under(actor: &Value) -> anyhow::Result<BTreeSet<(u64, String)>> {
+    let mut under = BTreeSet::new();
+    for object in actor["objects"].as_object().into_iter().flatten() {
+        if let Form::Sealed { number, id } = form_of(object.1)? {
+            under.insert((number, id.to_string()));
+        }
+    }
+    Ok(under)
+}
+
+/// The data keys an app record carries, if any.
+pub(super) fn carried(app: &Value) -> anyhow::Result<Option<Carried>> {
+    let Some(carried) = app.get(CARRIED) else {
+        return Ok(None);
+    };
+    let carried = serde_json::from_value(carried.clone());
+    Ok(Some(carried.context("invalid data keys in app record")?))
+}
+
+/// What a run's encrypted history is opened with.
+#[derive(Debug, Default)]
+pub(super) struct Keys<'a> {
+    pub(super) secrets: &'a [SecretsKey],
+    /// Without a key: the digests are what was asked for.
+    pub(super) digests_only: bool,
+    /// The one app that must open. The others of the run are checked by their
+    /// digests where no key given opens them. `None`: every app must, if a key
+    /// is given at all.
+    pub(super) only: Option<Only<'a>>,
+}
+
+/// The app that a restore reads, and the live one it goes to.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Only<'a> {
+    pub(super) app: &'a str,
+    /// Its data keys there: they may open under a secrets key that those of the
+    /// run do not.
+    pub(super) live: &'a StateKeys,
+}
+
+/// A run's data keys, and the secrets keys that open them.
+#[derive(Debug)]
+pub(super) struct Held {
+    pub(super) keys: StateKeys,
+    pub(super) secrets: Vec<SecretsKey>,
 }
 
 /// An actor's history object, `(class, encoded name, object)`, as the opener
@@ -35,16 +96,17 @@ enum Otherwise {
 type Of<'a> = (&'a str, &'a str, &'a str);
 
 /// How the history of some apps is read.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Reading {
     /// By `TENANT/APP`.
     openers: BTreeMap<String, history::Opener>,
-    otherwise: Otherwise,
+    /// Encrypted apps whose data keys do not open with what was given, and why.
+    closed: BTreeMap<String, String>,
+    /// The data keys a run carries, of the apps that are read.
+    held: BTreeMap<String, Held>,
     digests_asked: bool,
     /// Where databases are replayed; the system's directory without one.
     scratch: Option<Arc<Scratch>>,
-    /// Apps of which one object that an earlier run read was looked at.
-    looked: std::sync::Mutex<BTreeSet<String>>,
 }
 
 /// An actor's app, class and encoded name, from its history's folder.
@@ -94,25 +156,10 @@ pub(super) fn of_the_app(e: &anyhow::Error) -> bool {
 }
 
 impl Reading {
-    fn new(otherwise: Otherwise) -> Self {
-        Self {
-            openers: BTreeMap::new(),
-            otherwise,
-            digests_asked: false,
-            scratch: None,
-            looked: std::sync::Mutex::default(),
-        }
-    }
-
-    /// For a command that takes no secrets key: a sealed object is refused.
-    pub(super) fn refusing() -> Self {
-        Self::new(Otherwise::Refuse)
-    }
-
     /// Of an app without data keys, in an empty bucket.
     #[cfg(test)]
     pub(super) fn of_plain_app(app: &str) -> Self {
-        let mut reading = Self::refusing();
+        let mut reading = Self::default();
         let empty: Store = Arc::new(object_store::memory::InMemory::new());
         let (tenant, name) = app.split_once('/').unwrap();
         let root = StateRoot::new("", tenant, name);
@@ -131,8 +178,10 @@ impl Reading {
         secrets: &[SecretsKey],
         scratch: Option<Arc<Scratch>>,
     ) -> anyhow::Result<Self> {
-        let mut reading = Self::new(Otherwise::Refuse);
-        reading.scratch = scratch;
+        let mut reading = Self {
+            scratch,
+            ..Self::default()
+        };
         let mut unsealed = Vec::new();
         for (tenant, app) in apps {
             let root = StateRoot::new(sp, tenant, app);
@@ -153,39 +202,98 @@ impl Reading {
         Ok(reading)
     }
 
-    /// Of a run of `apps`, whose cluster was under the prefix `source_prefix`.
-    pub(super) fn of_run<'a>(
-        keys: &Keys,
+    /// Of a run whose app records are `apps`, of a cluster under the prefix
+    /// `source_prefix`: its data keys open under that one, wherever the archive
+    /// is now.
+    pub(super) async fn of_run(
+        keys: &Keys<'_>,
         source_prefix: &str,
-        apps: impl Iterator<Item = &'a str>,
+        apps: &[Value],
         scratch: Option<Arc<Scratch>>,
     ) -> anyhow::Result<Self> {
-        let keyed = !keys.secrets.is_empty();
-        let mut reading = Self::new(if keyed {
-            Otherwise::NoBucket
-        } else {
-            Otherwise::Digest
-        });
-        reading.digests_asked = keys.digests_only;
-        reading.scratch = scratch;
-        if let Some((cluster, prefix)) = keys.cluster.as_ref().filter(|_| keyed) {
-            let named = || {
-                format!(
-                    "--bucket names the prefix {prefix:?}, and this run is of a cluster under \
-                 {source_prefix:?}: an app's data keys open under their own prefix alone"
-                )
+        let mut reading = Self {
+            // For a restore, those of the apps it does not touch.
+            digests_asked: keys.digests_only || keys.only.is_some(),
+            scratch,
+            ..Self::default()
+        };
+        for record in apps {
+            let app = text(record, "app")?;
+            let Some(carried) = carried(record)? else {
+                continue;
             };
-            if prefix.trim_matches('/') != source_prefix.trim_matches('/') {
-                return Err(NoVerdict(named()).into());
+            let (tenant, name) = crate::parse_app(app).map_err(anyhow::Error::msg)?;
+            let damaged = || format!("the data keys that this backup carries of {app}");
+            let held = StateKeys::carried(source_prefix, &tenant, &name, &carried).await;
+            let held = held.with_context(damaged)?;
+            let only = keys.only.filter(|only| only.app == app);
+            if let Some(only) = only {
+                let borrowed = held.borrow_from(only.live, keys.secrets).await;
+                borrowed.with_context(|| format!("reading the data keys of the live {app}"))?;
             }
-            for app in apps {
-                let (tenant, name) = crate::parse_app(app).map_err(anyhow::Error::msg)?;
-                let root = StateRoot::new(source_prefix, &tenant, &name);
-                let opener = history::Opener::new(cluster, &root, keys.secrets.clone());
-                reading.openers.insert(app.to_owned(), opener);
+            let root = StateRoot::new(source_prefix, &tenant, &name);
+            let secrets = keys.secrets.to_vec();
+            let opener = history::Opener::with_keys(held.clone(), &root, secrets.clone());
+            match opener.look().await {
+                Ok(true) => {}
+                // No key was given, or it is of another app.
+                Err(e @ history::Error::NeedsKey { .. })
+                    if only.is_none() && (secrets.is_empty() || keys.only.is_some()) =>
+                {
+                    reading.closed.insert(app.to_owned(), e.to_string());
+                    continue;
+                }
+                Err(e @ history::Error::NeedsKey { .. }) => return Err(e.into()),
+                Ok(false) => bail!("{}: they do not say that it is encrypted", damaged()),
+                Err(e) => return Err(anyhow::anyhow!("{}: {e}", damaged())),
             }
+            reading.openers.insert(app.to_owned(), opener);
+            let keys = held;
+            let held = Held { keys, secrets };
+            reading.held.insert(app.to_owned(), held);
         }
         Ok(reading)
+    }
+
+    /// The data keys that the run carries of `app`, if it is encrypted there
+    /// and they open.
+    pub(super) fn held(&self, app: &str) -> Option<&Held> {
+        self.held.get(app)
+    }
+
+    /// Whether the run has each data key that the objects of an app are sealed
+    /// under, `record` being the app's: a run that lacks one cannot be restored,
+    /// and has failed.
+    pub(super) async fn has_keys(
+        &self,
+        record: &Value,
+        under: &BTreeSet<(u64, String)>,
+    ) -> anyhow::Result<()> {
+        let app = text(record, "app")?;
+        let carried = carried(record)?.unwrap_or_default();
+        for (number, id) in under {
+            let prefix = format!("{number:016x}.");
+            let is_copy = |name: &String| {
+                let suffix = name.strip_prefix(&prefix);
+                suffix.is_some_and(|suffix| suffix != "id")
+            };
+            ensure!(
+                carried.keys().any(is_copy),
+                "the backup holds history of {app} that is encrypted under data key {number}, and \
+                 not that key: it cannot be opened from this backup"
+            );
+            if let Some(held) = self.held(app) {
+                let key = held.keys.read(&held.secrets, *number).await;
+                let key = key.with_context(|| format!("data key {number} of {app}"))?;
+                ensure!(
+                    key.id().to_string() == *id,
+                    "the backup holds history of {app} that is encrypted under data key {number} \
+                     with id {id}, and another key of that number ({})",
+                    key.id()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A directory for this account alone, for databases in the clear.
@@ -199,9 +307,15 @@ impl Reading {
             .with_context(|| format!("no reader of {}'s history", at.app))
     }
 
-    /// Whether a sealed object is not opened, and its digest is all there is.
-    pub(super) fn digests_alone(&self) -> bool {
-        self.otherwise == Otherwise::Digest
+    /// Whether the encrypted objects of the actor under `prefix` are not opened,
+    /// and their digests are all there is.
+    pub(super) fn is_closed(&self, prefix: &str) -> anyhow::Result<bool> {
+        Ok(self.closed.contains_key(&Address::of(prefix)?.app))
+    }
+
+    /// Why an app's are not, of one app that is.
+    pub(super) fn why_closed(&self) -> Option<&str> {
+        self.closed.values().next().map(String::as_str)
     }
 
     /// Whether that was asked for, and so is all the command had to do.
@@ -220,115 +334,79 @@ impl Reading {
         object: &Value,
     ) -> anyhow::Result<Vec<u8>> {
         let bytes = named_blob(store, dp, actor, tail, object).await?;
-        self.open(actor, tail, bytes).await
+        self.open(actor, tail, object, bytes).await
     }
 
-    /// The LTX file of an archived object that was read.
+    /// The LTX file of the archived `object`, whose bytes were read.
     pub(super) async fn open(
         &self,
         actor: &str,
         tail: &str,
+        object: &Value,
         bytes: Vec<u8>,
     ) -> anyhow::Result<Vec<u8>> {
+        is_as_said(actor, tail, object, &bytes)?;
         let at = Address::of(actor)?;
         if let Some(opener) = self.openers.get(&at.app) {
-            let opened = opener.open_archived(at.object(tail), bytes.into(), OBJECT_MAX);
+            let (of, place) = (at.object(tail), history::Place::Archive);
+            let opened = opener.open_read(of, bytes.into(), OBJECT_MAX, place);
             return Ok(opened.await?.into());
         }
-        if !is_sealed(&bytes) {
-            return Ok(bytes);
-        }
-        let app = &at.app;
-        match self.otherwise {
-            Otherwise::NoBucket => Err(NoVerdict(format!(
-                "{app} is encrypted in the bucket, and a run does not carry its data keys: name \
-                 the cluster's bucket with --bucket ({actor}{tail})"
-            ))
-            .into()),
-            Otherwise::Refuse | Otherwise::Digest => bail!(
-                "{app} is encrypted in this backup, and this version of wasmkeep does not restore \
-                 encrypted history from a backup ({actor}{tail})"
-            ),
-        }
+        ensure!(
+            !is_sealed(&bytes),
+            "{actor}{tail} is encrypted, and {}",
+            match self.closed.get(&at.app) {
+                Some(why) => why.as_str(),
+                None => "the backup does not carry its app's data keys",
+            }
+        );
+        Ok(bytes)
     }
 
-    /// How many of an actor's archived `objects` are sealed, by their first
-    /// bytes. What is neither plain nor sealed is left to the checks.
+    /// How many of an actor's archived `objects` are sealed: what the run says
+    /// of each, once its first bytes say the same.
     pub(super) async fn sealed(
         &self,
         store: &Store,
         dp: &str,
+        actor: &str,
         objects: &serde_json::Map<String, Value>,
     ) -> anyhow::Result<u64> {
         let mut sealed = 0;
-        for object in objects.values() {
-            sealed += u64::from(is_sealed(&first_bytes(store, dp, object).await?));
+        for (tail, object) in objects {
+            let first = first_bytes(store, dp, object).await?;
+            is_as_said(actor, tail, object, &first)?;
+            sealed += u64::from(is_sealed(&first));
         }
         Ok(sealed)
     }
 
     /// Accounts for objects that an earlier run read and archived, and this
     /// one does not read again: what they are sealed under must still open.
+    /// The earlier run says what that is, so this reads nothing but the data
+    /// keys, and one that is gone is found by the first object under it.
     /// `live` says whether the bucket still has the object.
-    ///
-    /// A run does not say which of its objects are sealed, so their first
-    /// bytes do, from the archive: all of them for an app that says that it is
-    /// encrypted. Of any other, one object is looked at. That finds an app that
-    /// was encrypted throughout and whose data keys are gone; a change to any
-    /// actor finds it too, since the new object is read. If that one cannot be
-    /// read, nothing is concluded, and the next actor's is tried.
     pub(super) async fn account(
         &self,
-        dest: &Store,
-        dp: &str,
         at: &Address,
-        reused: Vec<(&String, &Value, bool)>,
+        reused: impl Iterator<Item = (&String, &Value, bool)>,
     ) -> anyhow::Result<()> {
         let opener = self.opener(at)?;
-        let place = |live| {
-            if live {
+        for (tail, object, live) in reused {
+            let place = if live {
                 history::Place::Live
             } else {
                 history::Place::Archive
-            }
-        };
-        if opener.stands().await.is_none() {
-            let looked = || self.looked.lock().unwrap_or_else(|p| p.into_inner());
-            let Some((tail, object, live)) = reused.into_iter().next() else {
-                return Ok(());
             };
-            if !looked().insert(at.app.clone()) {
-                return Ok(());
-            }
-            let Ok(first) = first_bytes(dest, dp, object).await else {
-                looked().remove(&at.app);
-                return Ok(());
-            };
-            if is_sealed(&first) {
-                opener.account(at.object(tail), &first, place(live)).await?;
-            }
-            return Ok(());
+            let form = form_of(object)?;
+            opener.account(at.object(tail), form, place).await?;
         }
-        futures_util::stream::iter(reused)
-            .map(|(tail, object, live)| async move {
-                let first = first_bytes(dest, dp, object).await?;
-                opener.account(at.object(tail), &first, place(live)).await?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .buffer_unordered(8)
-            .try_collect()
-            .await
+        Ok(())
     }
 
-    /// The apps that are encrypted, and so read with a key.
-    pub(super) async fn encrypted(&self) -> Vec<&str> {
-        let mut apps = Vec::new();
-        for (app, opener) in &self.openers {
-            if opener.stands().await.is_some() {
-                apps.push(app.as_str());
-            }
-        }
-        apps
+    /// How `app` stood when it was looked at, if it is encrypted.
+    pub(super) async fn stands(&self, app: &str) -> Option<Current> {
+        self.openers.get(app)?.stands().await
     }
 
     /// Removes from the cache the databases that runs made before `app` was
@@ -370,48 +448,6 @@ impl Reading {
     }
 }
 
-/// Refuses a restore in place over an app that is encrypted: it backs up the
-/// state it replaces first, and gives no key for it. Reads only, and comes
-/// before anything is written, so that the app goes on as it was.
-pub(super) async fn refuse_encrypted_target(
-    target: &Store,
-    tp: &str,
-    (tenant, app): &(String, String),
-) -> anyhow::Result<()> {
-    use wasmkeep_server::state_keys::StateKeys;
-    let refused = |why: String| {
-        anyhow::anyhow!(
-            "{tenant}/{app} is encrypted in the target bucket{why}. A restore in place first \
-             backs up the state it replaces, and this version of wasmkeep cannot do that for an \
-             encrypted app. Nothing was changed"
-        )
-    };
-    let unread = |e: String| {
-        anyhow::anyhow!(
-            "whether {tenant}/{app} is encrypted is not known: {e}. Nothing was changed"
-        )
-    };
-    let opener = history::Opener::new(target, &StateRoot::new(tp, tenant, app), Vec::new());
-    match opener.look().await {
-        Ok(_) => crate::print_warning(&opener).await,
-        Err(history::Error::NeedsKey { .. }) => return Err(refused(String::new())),
-        Err(history::Error::Refused(why)) => {
-            return Err(refused(format!(", or was: {why}")));
-        }
-        Err(e) => return Err(unread(e.to_string())),
-    }
-    // Nothing says that it is. One object of its history may.
-    let keys = StateKeys::new(Arc::clone(target), tp, tenant, app);
-    let sample = keys.sample().await;
-    match sample.map_err(|e| unread(e.to_string()))? {
-        Some((object, form)) if says_sealed(&form) => Err(refused(format!(
-            ", by {object}, and nothing says so: its data keys, or its state-keys/current, are \
-             missing"
-        ))),
-        _ => Ok(()),
-    }
-}
-
 /// The database that runs keep in the cache for the actor under `prefix`.
 pub(super) fn replayed(cache: &std::path::Path, prefix: &str) -> PathBuf {
     cache.join(format!("{}.db", digest(prefix.as_bytes())))
@@ -422,12 +458,45 @@ pub(super) fn is_sealed(bytes: &[u8]) -> bool {
     says_sealed(&peek(bytes))
 }
 
-fn says_sealed(form: &Result<Form, wasmkeep_server::sealed::SealedError>) -> bool {
+pub(super) fn says_sealed(form: &Result<Form, wasmkeep_server::sealed::SealedError>) -> bool {
     use wasmkeep_server::sealed::SealedError;
     matches!(
         form,
         Ok(Form::Sealed { .. }) | Err(SealedError::LaterForm(_) | SealedError::CutShort(_))
     )
+}
+
+/// Why the history of run `id` is not opened, for a command that restores it.
+pub(super) fn of_the_run(id: &str, e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref() {
+        Some(history::Error::NeedsKey { .. }) => anyhow::anyhow!(
+            "backup run {id}: {e}. Give that key's file with --secrets-key, or with \
+             --from-secrets-key if the target's nodes hold another"
+        ),
+        _ => e.context(format!("backup run {id}")),
+    }
+}
+
+/// Whether an object starts as the run says that it does. One that is neither
+/// plain nor sealed is left to the checks.
+fn is_as_said(actor: &str, tail: &str, object: &Value, first: &[u8]) -> anyhow::Result<()> {
+    let said = form_of(object).with_context(|| format!("{actor}{tail}"))?;
+    let found = peek(first);
+    let same = match &found {
+        Ok(form) => *form == said,
+        Err(_) => !is_sealed(first) && said == Form::Plain,
+    };
+    let shown = |form| match form {
+        Form::Plain => "not encrypted".to_owned(),
+        Form::Sealed { number, id } => format!("encrypted under data key {number} (id {id})"),
+    };
+    ensure!(
+        same,
+        "{actor}{tail}: the backup says that it is {}, and the object: {}",
+        shown(said),
+        found.map_or_else(|e| e.to_string(), shown)
+    );
+    Ok(())
 }
 
 /// [`blob`], whose error names the object of the history too.
@@ -490,6 +559,7 @@ pub(super) async fn verify_digests(store: &Store, dp: &str, actor: &Value) -> an
             "invalid history key"
         );
         let bytes = named_blob(store, dp, prefix, tail, object).await?;
+        is_as_said(prefix, tail, object, &bytes)?;
         match peek(&bytes) {
             Ok(Form::Sealed { .. }) => sealed += 1,
             Ok(Form::Plain) => {

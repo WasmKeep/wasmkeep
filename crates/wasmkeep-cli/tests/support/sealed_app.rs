@@ -40,8 +40,9 @@ pub async fn seal_app(
         let tail = one.location.as_ref().strip_prefix(&base).unwrap();
         let mut parts = tail.splitn(3, '/');
         let [class, actor, object] = [(); 3].map(|()| parts.next().unwrap());
-        // The fixtures' names need no encoding.
-        let name = ObjectName::history(root, class, actor, object);
+        // A listing encodes an encoded name again.
+        let actor = actor.replace("%7E", "~").replace("%25", "%");
+        let name = ObjectName::history(root, class, &actor, object);
         let sealed = seal(&data_key, &name, body).unwrap();
         store.put(&one.location, sealed.into()).await.unwrap();
     }

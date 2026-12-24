@@ -2012,6 +2012,14 @@ void wk_shard_analyze(const wk_shard_names *names, wk_shard_report *r) {
     ADD_CUT(m->entries[i].lo);
     if (!m->entries[i].unbounded) ADD_CUT(m->entries[i].hi);
   }
+  /* A source at its last step has no range left, and a merge leaves no
+   * boundary in the map: the change alone says where its range began. */
+  for (uint64_t n = 0; n < a.count; n++) {
+    if (!moving_at(&a, n)) continue;
+    const wk_shard_span *span = &seen_view(&a, n)->change.span;
+    ADD_CUT(span->lo);
+    if (!span->unbounded) ADD_CUT(span->hi);
+  }
 #undef ADD_CUT
   qsort(cuts, cut_count, sizeof *cuts, u64_cmp);
   size_t unique = 0;

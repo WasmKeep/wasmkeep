@@ -1,5 +1,6 @@
 //! DuckDB projections over immutable, committed Parquet files. Cast before
 //! UNION ALL: DuckDB's own schema unification cannot reconcile every SQLite mix.
+use super::rights::Rights;
 use anyhow::{Context, ensure};
 use parquet::{
     basic::Type,
@@ -37,11 +38,11 @@ struct Part {
 
 /// Rebuild from file schemas, including visible batches recovered after a crash.
 /// No rows are read. Replacing this disposable SQL file is atomic and durable.
-pub(super) fn publish(out: &Path) -> anyhow::Result<()> {
-    publish_from(out, 0)
+pub(super) fn publish(out: &Path, rights: Rights) -> anyhow::Result<()> {
+    publish_from(out, 0, rights)
 }
 
-pub(super) fn publish_from(out: &Path, first: u64) -> anyhow::Result<()> {
+pub(super) fn publish_from(out: &Path, first: u64, rights: Rights) -> anyhow::Result<()> {
     // The views name files by absolute path: resolve it, so every caller
     // writes the same text (on macOS a temporary directory under /var is
     // /private/var once resolved, as the poll resolves it).
@@ -169,7 +170,7 @@ pub(super) fn publish_from(out: &Path, first: u64) -> anyhow::Result<()> {
         return Ok(());
     }
     let partial = out.join("views.duckdb.sql.partial");
-    let mut temporary = File::create(&partial)?;
+    let mut temporary = rights.create_anew(&partial)?;
     temporary.write_all(sql.as_bytes())?;
     temporary.sync_all()?;
     drop(temporary);

@@ -36,6 +36,14 @@ status`, `cluster verify`, draining, moving and deleting) and
   its last write, minus a 2 s safety margin). The lease timings tolerate
   up to 1 s of clock skew between nodes (see `wasmkeep_cluster::node_lease`, proven in
   simulation).
+  **How slow the bucket may be:** a node gives up a read of another node's
+  heartbeat after 2.67 s. On a bucket that takes longer for each, healthy
+  nodes leave each other's view, 10 s after the last heartbeat that was read,
+  and requests for their actors get a `503`. A node's own write has 2 s, but
+  the last try before its lease runs out has what is left of it.
+  `wasmkeep_heartbeat_read_milliseconds` and
+  `wasmkeep_node_lease_write_milliseconds` show how close a node is
+  ([metrics](monitoring.md#metrics)).
 - Each actor has an **ownership record** in the bucket at
   `state/<tenant>/<app>/owners/<class>/<name>`, under its app's state root
   ([ADR 0022](adr/0022-app-owned-state-and-the-one-time-migration.md);
@@ -45,12 +53,18 @@ status`, `cluster verify`, draining, moving and deleting) and
   when it gives it up (hibernation, a drain, a move, a clean stop): there
   are no renewals while the actor stays in memory. A request that reaches
   a node not holding the actor is forwarded **once** to the node the
-  record names, if that node is live. Responses carry `x-wasmkeep-node:
+  record names, if that node is live. (A node remembers that name for a
+  second, prolonged by the owner's answers up to about ten seconds after the
+  last read. So just after the actor moved it can ask the former holder, which
+  refuses without running it: a request with no body, and a call, then go
+  once to the new one. The 503 goes to a request with a body, to one that was
+  kept for a takeover, to an upgrade, and to whatever arrives while the move is
+  still ending.) Responses carry `x-wasmkeep-node:
   <id>`. If no connection to that node can be opened, or the connection
   fails before an answer, the client gets a 503 ("the actor's node did
-  not answer; retry") and the request is not sent again: whether or not
-  it was written, since a request that was written may have run there,
-  and the 503 does not say which it was. Only a connection kept open
+  not answer; retry") and the request is not sent again, unlike one refused
+  as above: whether or not it was written, since a request that was written
+  may have run there, and the 503 does not say which it was. Only a connection kept open
   that the node had already closed costs nothing: it is replaced before
   the request is written. (One exception: a WebSocket upgrade that node
   provably never read, because it refused the TLS handshake or the

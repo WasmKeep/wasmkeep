@@ -444,6 +444,12 @@ pub fn analyze(
         cuts.push(e.lo);
         cuts.extend(e.hi);
     }
+    // A source at its last step has no range left, and a merge leaves no
+    // boundary in the map: the change alone says where its range began.
+    for (_, c) in &moving {
+        cuts.push(c.lo);
+        cuts.extend(c.hi);
+    }
     cuts.sort_unstable();
     cuts.dedup();
     // The keeper's grant of `op` to `me`, whose source asks again (put

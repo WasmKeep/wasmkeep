@@ -462,7 +462,8 @@ restore, actor read and sql, inspect, the feed) are created 0700, and the
 history export creates its database 0600. The feed's output follows the
 umask, unless it is given a secrets key, for an app that is encrypted in the
 bucket (none is yet: [ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)): then its
-files are 0600 and its directories 0700. The single-node guide sets
+files are 0600 and its directories 0700. `backup create` creates a missing
+`--cache` directory 0700, and its files 0600. The single-node guide sets
 `UMask=0077` for the same reason. The component cache (`--cache-dir`) holds
 native code the server runs, so it loads an artefact only if the directory
 and the file belong to the server's user, are not group- or world-writable,

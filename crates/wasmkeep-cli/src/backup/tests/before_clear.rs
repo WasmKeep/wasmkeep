@@ -39,6 +39,7 @@ impl Live {
             cache: None,
             to_env: None,
             secrets: Default::default(),
+            endpoint: None,
         };
         create(&args, &store, "", &dynamic(&app.archive), "")
             .await

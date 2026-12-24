@@ -106,9 +106,27 @@ bucket() {
 
 free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 
-# start_node LISTEN METRICS BUCKET_PREFIX DATA_DIR SOCKETS: sets node_pid.
+# start_node LISTEN METRICS BUCKET_PREFIX DATA_DIR SOCKETS: sets node_pid, and
+# listen and metrics to the addresses the node logged. An empty LISTEN is a port
+# picked here: another one if some other process has it by the time the node binds.
 start_node() {
-  local listen=$1 metrics=$2 prefix=$3 dir=$4 n=$5
+  local asked=$1 tries=1
+  [ -n "$asked" ] || tries=5
+  while :; do
+    tries=$(( tries - 1 ))
+    if start_once "${asked:-127.0.0.1:$(free_port)}" "${@:2}"; then return; fi
+    if [ "$tries" -gt 0 ] && grep -q 'Address already in use' "$4/node.log"; then continue; fi
+    tail -20 "$4/node.log" >&2
+    echo "the node did not start" >&2; exit 1
+  done
+}
+
+# The address after the text $1 in the log $2, if the node has logged it.
+logged() { sed -n "s#.*$1http://\([0-9.]*:[0-9]*\).*#\1#p" "$2" 2>/dev/null | head -1 || true; }
+
+start_once() {
+  local prefix=$3 dir=$4 n=$5
+  listen=$1 metrics=$2
   mkdir -p "$dir"
   local cluster=()
   [ -z "$prefix" ] || cluster=(--bucket "$prefix" --node-id room --cluster-plaintext accept \
@@ -122,13 +140,18 @@ start_node() {
     --max-connections $(( n + 1000 )) "${cluster[@]}" >"$dir/node.log" 2>&1 &
   node_pid=$!
   # A new node first checks that no other process runs its node id (about
-  # 15 s), then serves.
+  # 15 s), then serves. Until its own log says that it listens, whoever
+  # answers on the port is another process.
   for _ in $(seq 1 600); do
-    curl -sf -o /dev/null "http://${listen/0.0.0.0/127.0.0.1}/actor/room/ready" && return
-    kill -0 "$node_pid" 2>/dev/null || { tail -20 "$dir/node.log" >&2; exit 1; }
+    if [ -n "$(logged 'listening on ' "$dir/node.log")" ]; then
+      metrics=$(logged 'metrics on ' "$dir/node.log")
+      if [ -n "$metrics" ] \
+        && curl -sf -o /dev/null "http://${listen/0.0.0.0/127.0.0.1}/actor/room/ready"; then return 0; fi
+    fi
+    kill -0 "$node_pid" 2>/dev/null || return 1
     sleep 0.1
   done
-  echo "the node did not start" >&2; exit 1
+  return 1
 }
 
 # load URL N RATE OUTDIR START_AT_MS: this machine's share of one cell, as
@@ -200,10 +223,8 @@ local)
         cell="n$n/$mode/r$rate"
         dir="$work/n$n-$mode-r$rate"
         mkdir -p "$dir"
-        listen=127.0.0.1:$(free_port)
-        metrics=127.0.0.1:$(free_port)
         cell_prefix=; [ -z "$prefix" ] || cell_prefix="$prefix/$(room_name "$mode" "$n" "$rate")"
-        start_node "$listen" "$metrics" "$cell_prefix" "$dir/node" "$n"
+        start_node "" 127.0.0.1:0 "$cell_prefix" "$dir/node" "$n"
         target/release/roomload sample --pid "$node_pid" --metrics "http://$metrics/metrics" \
           --interval-ms 250 --out "$dir/sample.txt" &
         sampler_pid=$!
