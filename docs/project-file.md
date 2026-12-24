@@ -74,9 +74,9 @@ least one class.
 | `config` | optional | a file of `NAME=value` lines, plain configuration (stored in the bucket in the clear: never secrets) |
 | `requires` | optional | names that must be set (by the configuration, the app's secrets or a node's `--env`) before the class or front runs |
 | `expire-after-idle` | classes only | how long an actor of the class may stay idle before it is deleted: a whole number and one unit, `s`, `m`, `h` or `d` (`"7d"`, `"36h"`), at least `"1h"`; none by default (actors are kept). In a cluster only ([idle expiry](cluster-operations.md#idle-expiry)). Not on a class of a sharded map before 0.18.3: its rows are lost; from then on it does nothing there |
-| `writes` | classes only | how the class's plain writes reach the bucket: `"strict"` (the default, every release's behaviour: an event's writes are uploaded before the next event starts) or `"batched"` (uploaded behind the events, several to a segment, [ADR 0034](adr/0034-batched-plain-writes.md)) or `"peer-held"` (a durable write is acknowledged once a second node holds it, the bucket's upload right behind, [what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer); needs 0.12, below). Every `wasmkeep` build deploys and runs `"batched"`; nodes of 0.4.2 and earlier cannot run it, and a deploy holds it back while a live node lacks `flush`. The same as `deploy --writes CLASS=MODE`. `"strict"` written or not makes the same version, byte for byte |
-| `apart-from` | classes only | another class of the file: an actor of this class and the actor of the same name in that class wake on different nodes when they can (`fan/lobby` and `feed/lobby`), as the classes named `room` and `pusher` do without it ([placement](designing-for-hot-actors.md#place-a-large-rooms-pusher-on-another-node)). One entry is enough for a pair, and a class is in one pair at most. `false`: kept apart from no class, which turns the default off for a class named `room` or `pusher`. Not on a class with `spread = true`, nor naming one. Needs every node on 0.9 (below) |
-| `spread` | classes only | `true`: an actor of this class that a call or an alarm wakes goes to the node chosen for its own name among the live nodes, as the class named `edge` does beside `room` and `pusher` without it. `false` turns that default off. Not `true` on a class that is kept apart from another: a class takes one of the two rules. Needs every node on 0.9 (below) |
+| `writes` | classes only | how the class's plain writes reach the bucket: `"strict"` (the default: an event's writes are uploaded before the next event starts) or `"batched"` (uploaded behind the events, several to a segment, [ADR 0034](adr/0034-batched-plain-writes.md)) or `"peer-held"` (a durable write is acknowledged once a second node holds it, the bucket's upload right behind, [what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer); what it needs is below). The same as `deploy --writes CLASS=MODE`. `"strict"` written or not makes the same version, byte for byte |
+| `apart-from` | classes only | another class of the file: an actor of this class and the actor of the same name in that class wake on different nodes when they can (`fan/lobby` and `feed/lobby`), as the classes named `room` and `pusher` do without it ([placement](designing-for-hot-actors.md#place-a-large-rooms-pusher-on-another-node)). One entry is enough for a pair, and a class is in one pair at most. `false`: kept apart from no class, which turns the default off for a class named `room` or `pusher`. Not on a class with `spread = true`, nor naming one |
+| `spread` | classes only | `true`: an actor of this class that a call or an alarm wakes goes to the node chosen for its own name among the live nodes, as the class named `edge` does beside `room` and `pusher` without it. `false` turns that default off. Not `true` on a class that is kept apart from another: a class takes one of the two rules |
 | `build` | optional | a command for the system shell (`sh -c`, `cmd.exe` on Windows), run in the file's directory before `component` is read |
 | `watch` | optional | files or directories of sources; `wasmkeep dev` runs `build` again when one changes (name sources, not what the build writes) |
 
@@ -150,9 +150,7 @@ Full project deploys replace the policy set (omission removes it). Legacy
 partial flag deploys preserve policies. Plan output lists added, changed
 and removed rules. Unchanged rules retain their budgets; edits to a named
 rule clamp retained available tokens to the new burst. Renaming or
-removing a rule discards its old budget. Nonempty policies require manifest
-format 6 and `rate_limits` on every live app reader; deploy and rollback
-refuse older readers. See [ADR 0036](adr/0036-per-node-ingress-rate-limits.md).
+removing a rule discards its old budget. See [ADR 0036](adr/0036-per-node-ingress-rate-limits.md).
 
 Only app services with policies share the 65,536-bucket process budget, capped
 at 4,096 buckets per service. Publishing or removing policies and dropping a
@@ -201,13 +199,6 @@ authenticated internal actor calls remain exempt. Already-spent internal call
 signatures return 403 before body reads in plaintext mode; fresh signatures still
 undergo body and atomic replay checks before actor work.
 
-
-Offline or later-joining older binaries are not protected by the live-reader
-check: they may treat format 6 as corrupt and serve without limits. Before
-enabling policies, stop and upgrade every node, including offline nodes;
-prevent an older binary from rejoining. Fail-closed handling of undecodable
-manifests is a guarantee of rate-limit-aware binaries only.
-
 With neither current nor pending policies, ingress admission returns immediately:
 it does not change response ordering, capture a front snapshot, or increment rate
 counters. Bucket read errors do not invent pending policies; corrupt manifests do.
@@ -215,6 +206,25 @@ The metrics endpoint still registers `wasmkeep_rate_limit_requests_total` and
 `wasmkeep_rate_limit_active_keys` even when no policy exists, plus the `ingress`
 record label in `wasmkeep_signatures_refused_full_total`. These metrics are the
 intentional exception to no-policy compatibility.
+
+### `[connections.<name>]` (optional)
+
+At most 8 bindings to outside databases or brokers, each named
+`[a-z][a-z0-9_]{0,31}`. The URL is a secret, never in the file
+([connections](connections.md)).
+
+| Key | | |
+| --- | --- | --- |
+| `kind` | required | `postgres`, `mysql`, `redis` or `nats` |
+| `classes` | required | the classes that may call it, `_front` for the front |
+| `pool` | optional | connections per node, 5 by default (the total when `pool-total` is set); a node holds at most 32 |
+| `pool-total` | optional | the most connections the whole cluster holds, 1 to 4096 ([more](connections.md#a-limit-for-the-whole-cluster-pool-total)) |
+| `allow-connection` | optional | the addresses it may reach, at most 16 entries, within what the node allows ([more](connections.md#where-a-bindings-credentials-may-go-allow-connection)) |
+| `max-rows`, `max-bytes` | optional | caps on one answer: 10,000 and 8 MiB, the defaults, at most |
+| `read-only` | `postgres`, `mysql` only | `true`: [reads only](connect-postgres.md#a-read-only-binding) |
+| `pooler` | `postgres` only | `"transaction"`: [through PgBouncer](connect-postgres.md#through-pgbouncer) |
+| `transaction-timeout-ms` | `postgres` only | 1 to 10,000, 5,000 by default ([transactions](connect-postgres.md#transactions-across-calls)) |
+| `mode`, `master` | `redis` only | `"cluster"`, or `"sentinel"` with the primary's name in `master` ([more](connect-redis.md#a-redis-or-valkey-cluster)) |
 
 ### `[assets]` (optional)
 
@@ -308,37 +318,21 @@ keep their state in the bucket; a later deploy that brings the class back
 finds it.
 
 **Every rule is written** in the version, `open` included, so a class's
-rule never depends on how the app was deployed. Such a version uses
-manifest format 3, read by every 0.4.0 node; a class with
-`expire-after-idle` makes it format 4, which only nodes of this release
-read (the deploy is refused while an older node of the app is live). The
+rule never depends on how the app was deployed. The
 first deploy from the
 file of an app deployed with flags may change only that; the plan then
 says `access c: open, now written in the version`.
 
-**`apart-from` and `spread` need 0.9 on every node.** A class with
-either makes the version manifest format 8, which nodes of 0.8 cannot
-read. The key's presence does it, not its effect: `spread = false` and
-`apart-from = false` need 0.9 too, even where they change nothing. The deploy is refused, saying why, until the app's upgrade to 0.9
-is finalized (`wasmkeep cluster upgrade finalize`), and while a live
-node of the app is older or does not announce `apart`
-([ADR 0043](adr/0043-rolling-upgrades.md#2-the-gate-table)). A new
-app needs no `finalize`: its first deploy may carry the keys when no
-older node is live under the bucket prefix. Otherwise deploy without
-the keys, start the app's nodes, finalize, then deploy with them.
-`wasmkeep dev` runs one node and ignores both keys. A file
-without these keys deploys as before, in the format a node of 0.8
-reads, so an app that uses the class names `room`, `pusher` and `edge`
+**`apart-from` and `spread`.** `wasmkeep dev` runs one node and ignores
+both keys. An app that uses the class names `room`, `pusher` and `edge`
 needs neither. No flag sets them: a deploy with flags keeps what the
 version has.
 
-**`writes = "peer-held"` needs 0.12 on every node, with its word.** A
-class with it makes the version manifest format 9, which nodes of 0.11
-cannot read. The deploy is refused, saying what to do, while a live node
-of the app does not announce `witness` (a node of 0.11, or one of 0.12
+**`writes = "peer-held"` needs nodes that can hold each other's writes.**
+The deploy is refused, saying what to do, while a live node
+of the app does not announce `witness` (one
 without a cluster listener or started with `--no-witness`: each is
-named), then until the app's upgrade to 0.12 is finalized (`wasmkeep
-cluster upgrade finalize`), then while the app writes ownership records
+named), then while the app writes ownership records
 of version 1 (`wasmkeep app format --enable`, which needs the app's nodes
 stopped: [enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)). A rollback to such a version and a whole-app restore that
 carries one are checked the same way. `wasmkeep dev` runs one node, which
@@ -347,8 +341,10 @@ moves a class from `peer-held` to another mode takes effect at each
 actor's next tenure.
 
 **With flags.** Beside a file, `--actor`, `--access`, `--config`,
-`--requires`, `--expire-after-idle`, `--front`, `--no-front`,
-`--front-config` and `--front-requires` are refused. `--app` may be given if it names the
+`--requires`, `--expire-after-idle`, `--writes`, `--front`, `--no-front`,
+`--front-config`, `--front-requires` and the flags that set assets
+(`--assets`, `--no-assets`, `--assets-not-found`, `--assets-front-first`,
+`--assets-immutable`) are refused. `--app` may be given if it names the
 file's app. To deploy with flags only, pass `--no-project` (or run from
 another directory): such a deploy keeps every class's rule, and a class
 it adds without `--access` is `open`, the default of flags. The next
@@ -395,7 +391,7 @@ configuration files:
 
 Changes to `wasmkeep.toml` or `.env.local` need a restart. Beside a file,
 crate directories, `--access` and `--env` are refused; `wasmkeep dev
---no-project CRATE...` runs crates as before.
+--no-project CRATE...` runs crates without it.
 
 
 With `[assets]`, dev also serves files directly from disk and rebuilds

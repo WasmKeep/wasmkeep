@@ -24,7 +24,9 @@ A local front hand-off uses one session, not two. A relay occupies one session
 on each process involved. No protocol or bucket format changes are needed.
 
 At startup the soft `RLIMIT_NOFILE` is raised toward the hard limit, up to
-1,048,576. The resulting soft limit bounds an admission estimate:
+1,048,576. The resulting soft limit bounds an admission estimate. First, 512
+descriptors for each app are set aside for its [connections](../connections.md),
+and at most a quarter of what is above the reserve. From the rest:
 256 reserved descriptors, one per public or cluster connection, three per
 resident actor and two per socket session. Cluster connections receive at
 most an eighth of the unreserved capacity (and at most 1,024); public
@@ -41,8 +43,8 @@ resident actor and cluster connection, with no socket capacity if none fits.
 It logs a degraded-start warning when reserved headroom cannot be met;
 raise the OS limit to restore capacity.
 
-With the defaults, a soft limit of 65,536 admits about 25,800 sessions per
-node (25,778 on a cluster node, 26,290 on a single node), not 50,000. The node
+With the defaults, a soft limit of 65,536 admits about 25,500 sessions per
+node (25,522 on a cluster node, 26,034 on a single node), not 50,000. The node
 logs one INFO line with the effective number and no warning, since nothing was
 asked for beyond the default. An explicit `--max-sockets-per-node` that does
 not fit is a warning ("socket session capacity reduced by descriptor budget").
@@ -196,7 +198,7 @@ does not shrink Wasm linear memory. The instance must hibernate before its
 pages can be released; socket closes do not directly evict it, and further
 publishes, alarms or other events can keep it resident.
 
-With Wasmtime 50.0.2's current pool defaults, dropping a store decommits
+With Wasmtime 50.0.5's pool defaults, dropping a store decommits
 linear memories and tables (`keep_resident = 0`, decommit batch size 1).
 Async stack pages are retained for reuse, and bounded by the instance pool.
 The enormous reserved virtual address space is not committed RSS.

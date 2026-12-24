@@ -5,8 +5,7 @@ S3-compatible bucket. You will send requests through different nodes and
 see one actor, kill a node and watch its actor come back on another with
 its value, then drain a node and take it out.
 
-This follows [Your first actor](first-actor.md). Applies to: WasmKeep
-`0.4.0` and later. Commands assume Linux and
+This follows [Your first actor](first-actor.md). Commands assume Linux and
 one terminal: the nodes run in its background, and the variables you set
 stay set. Run every command from the clone's directory.
 
@@ -194,15 +193,15 @@ wasmkeep cluster status --bucket s3://demo
 Cluster s3://demo (live: heartbeat within 10.0s)
 
 NODE  LIVE  AGE   STATE    ACTORS  SOCKETS  EV/MIN  FRONT/MIN  FILL  AWAY  VERSION              APP        ADDRESS                CLUSTER ADDRESS         TLS     WORDS
-a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.10.0+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs place apart genfloor
-b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.10.0+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs place apart genfloor
-c     yes   1.9s  serving  0       0        -       -          0.0%  0     0.10.0+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs place apart genfloor
+a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush ...
+b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush ...
+c     yes   1.9s  serving  0       0        -       -          0.0%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush ...
 
 APP        DEPLOYED VERSION  SEQ  ACTORS  FRONT  FORMAT  REBALANCE
 demo/shop  469fcd8d39aa32f2  1    1       no     1       balanced
 
-3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.10.0+4f1c2a9e7b3d
-upgrade of demo/shop: floor 0.10, one version: every live node runs 0.10
+3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.18.2+4f1c2a9e7b3d
+upgrade of demo/shop: floor 0.18, one version: every live node runs 0.18
 ```
 
 - **LIVE** is `yes` when the node's heartbeat in the bucket is recent;

@@ -49,8 +49,6 @@ Ranges are across the six generators. The other two nodes stayed under
   clients, then served again.
 - Not measured: a killed edge node, a fresh room per step, bucket requests.
 
-These are the first items of `0.7.0` in the [roadmap](../ROADMAP.md).
-
 ## 0.6.0 against v0.5.1
 
 The [regression check](benchmarks.md#regression-check-on-pull-requests) run by hand

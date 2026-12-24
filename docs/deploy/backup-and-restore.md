@@ -27,7 +27,8 @@ partitions (AWS and AWS China). Source credentials need only LIST and GET; no le
 source write or running-node connection is made. The destination needs
 LIST, GET and PUT. Use a separate bucket and account. Keep credentials,
 archives and the local plaintext cache private. `--all` discovers deployed
-apps instead of requiring `--app`. Legacy app layouts must be migrated first.
+apps instead of requiring `--app`. An app still in the bucket layout from before
+0.4.0 must be [upgraded](upgrading-before-0.15.md) first.
 
 Each copied actor is replayed with LTX trailer and chain checksums, an
 independent final database checksum, and SQLite `integrity_check`.
@@ -39,39 +40,34 @@ actors.** Reconcile cross-actor business invariants after restoring.
 A run also carries the app's
 [upgrade floor](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) (`formats/<tenant>/<app>/floor`), when the app
 has one: the minor version below which no node may serve it. Such a run is
-backup format 2 (with `--all`, as soon as one app of the run has a floor). A
-run in which no app has a floor stays format 1, which 0.8.1 reads as before.
-An unreadable floor record fails the backup. The recorded-head setting
+backup format 2 (with `--all`, as soon as one app of the run has a floor), and
+one in which no app has a floor is format 1. An unreadable floor record fails
+the backup. The recorded-head setting
 (`formats/<tenant>/<app>/recorded-head`) is not carried: after a restore into
 another prefix, run `wasmkeep app format --enable` again there.
 
-**Upgrade backup jobs to 0.9 before the first 0.9 backup of a finalized
-app.** A `wasmkeep` of 0.8 would restore the app without its floor, so it
-refuses a format 2 run, with `unknown or inconsistent backup format` (the
-message names no version). On an archive that holds one:
+**Format 3**, from 0.19, is a run in which an app is encrypted in the bucket
+([below](#an-app-that-is-encrypted-in-the-bucket)). Every other run is written as
+before. **Upgrade your backup jobs to 0.19 before the first such run:** an older
+`wasmkeep` refuses it, with `unknown or inconsistent backup format` (the message
+names no version). On an archive that holds one, with an older `wasmkeep`:
 
 - `verify`, `restore` and an actor restore from that run are refused. `restore`
   has by then written its archive pin `restoring/<run>`, which is permanent and
   keeps that run from being pruned; remove that one object if the run must be
-  prunable again.
-- `create` is refused when the archive's latest run is format 2, after it
+  prunable again. `verify` of 0.18 puts that refusal in the place of the run's
+  report, until a later version verifies it again.
+- `create` is refused when the archive's latest run is format 3, after it
   wrote `runs/<id>/started` for its own run. That object makes `prune`, of any
   version, refuse for 24 hours (`backup create in progress: <id>`); after 24
   hours prune collects it. To prune sooner, delete the `started` object of each
   refused create, and nothing else.
-- `prune` is refused when it keeps a format 2 run.
+- `prune` is refused when it keeps a format 3 run.
 
-**Format 3**, from 0.19, is a run in which an app is encrypted in the bucket
-([below](#an-app-that-is-encrypted-in-the-bucket)). What is said here of 0.8 and
-format 2 is true of 0.9 to 0.18 and format 3, with the same message; `verify` of
-0.18 also puts that refusal in the place of the run's report, until a later
-version verifies it again. Every other run is written as before.
-
-The `create` that writes an archive's first format 2 run after a format 1 one
-says so: `this archive now needs wasmkeep 0.9 or later`. An in-place restore
-does it too, without a `create`: its undo run is a backup of the target, so
-restoring a format 1 run in place into an app that has a floor writes a format
-2 undo run, which becomes the archive's latest.
+The `create` that writes an archive's first run of a newer format says so:
+`this archive now needs wasmkeep 0.19 or later`. An in-place restore does it too,
+without a `create`: its undo run is a backup of the target, and becomes the
+archive's latest.
 
 Online create refuses all virtual-hosted-style settings (including an explicit
 false value) and bucket overrides. Explicit endpoint URLs must be origins
@@ -282,9 +278,7 @@ restore ([a row and its file](../files.md#a-row-and-its-file)). A
 restored file has a new `etag` and modified time: an app that stored an
 ETag for a conditional write reads it again.
 
-Back up an app that uses files or assets with a CLI of 0.6.0 or later:
-an older one copies neither and restores neither. When the selected app
-version imports `blobs` but the run has no file manifest, `backup restore`
+When the selected app version imports `blobs` but the run has no file manifest, `backup restore`
 prints a warning to stderr and continues. An empty file manifest is valid
 and does not warn.
 
@@ -451,8 +445,7 @@ Create checks these markers before starting and before publishing; an intervenin
 prune makes it refuse completion. Create publication and prune deletion also
 share a conditional `prune-lock`, protecting the `complete` to `latest` gap.
 Never delete prune markers or completion records: they prevent a create spanning
-an entire prune from missing it. Existing older CLIs refuse all such markers;
-use this version for subsequent creates.
+an entire prune from missing it.
 
 An error is safe to retry: prune recomputes references rather than replaying an
 old deletion plan. A killed process or an uncertain lock response can leave
@@ -460,14 +453,13 @@ old deletion plan. A killed process or an uncertain lock response can leave
 requests, remove **only** `prune-lock`, then rerun prune. A competing CLI must
 never clear a live lock. Ordinary returned errors attempt to release it.
 
-Whole-app restore and backup-backed actor restore now write an archive pin
+Whole-app restore and backup-backed actor restore write an archive pin
 before reading a run or changing the target. This requires archive PUT access.
 Undo backups are pinned before publication, closing the gap before the undo
 label is written. Pins and undo labels have no automatic expiry, including after
 success, abort or failure; this deliberately favors recovery over reclamation.
 Do not remove them while any restore or its `restoring` target fence can still
-refer to the run. Before the first prune after upgrading, finish any restores
-started by an older CLI (which did not write archive pins). A destination-only
+refer to the run. A destination-only
 pruner cannot discover fences in arbitrary live buckets.
 
 ## Restore an online archive
@@ -512,7 +504,7 @@ installs versions and current pointers, and removes `restoring` last.
 
 ### An archive in another account, region or endpoint
 
-From 0.17.5, `--from-env FILE` opens the archive with the settings in `FILE`,
+`--from-env FILE` opens the archive with the settings in `FILE`,
 and the target with the `AWS_*` environment:
 
 ```bash
@@ -550,24 +542,18 @@ wasmkeep backup restore --from s3://archive/prod --from-env backup.env \
   settings in the environment. `actor restore --from` takes the same
   `--from-env` ([one actor](../actor-data-access.md#restore-one-actor-while-its-cluster-runs)).
 
-Before 0.17.5, copy the archive next to the target, under the same prefix.
-
 ### An archive copied under another prefix
 
 A run records the keys of its own chunks with the prefix it was written under
 (`fleet/runs/<id>/actors/00000000` for an archive at `s3://archive/fleet`).
-From 0.17.5 a copy of the archive under another prefix, or at the root of a
+A copy of the archive under another prefix, or at the root of a
 bucket, is read all the same: each recorded key is read at its place in the
 copy, never at the recorded one, with the same digest and membership checks.
 All of a run's keys must name one prefix. `list`, `verify`, `restore`, `create`,
 `prune` and an actor restore accept such a copy.
 
 Copy the whole archive prefix (`data/`, `runs/`, `latest` and the pins), then
-run `backup verify` on the copy. **A `wasmkeep` before 0.17.5 needs the copy
-under the same prefix**: it refuses another with `invalid/duplicate chunk`, and
-`list` calls each run `incomplete or invalid`. What `create` writes has not
-changed, so an older version still reads the runs of an archive that was not
-moved. Ages count from the copy: `prune` on it keeps every complete run for 24
+run `backup verify` on the copy. Ages count from the copy: `prune` on it keeps every complete run for 24
 hours, and is refused for as long if the copy holds an incomplete one.
 
 ### The upgrade floor and the deploy's format
@@ -649,8 +635,7 @@ never from a node's clock or the operator's:
 - **The listing proves nothing**: an object under `nodes/` this version cannot
   read, a heartbeat that names no app (the oldest format), a node of the app
   without a node lease or the `restore` capability, or `--force`. The command
-  then also waits 41 seconds after the bucket stored the restore fence, as
-  before 0.7.0, and checks the nodes again.
+  then also waits 41 seconds after the bucket stored the restore fence, and checks the nodes again.
 
 After the wait the command lists `nodes/` again. If one of those objects
 changed (a node of the app wrote its lease meanwhile, so it is still acting),
@@ -895,12 +880,14 @@ no change was in progress avoids it: the keeper's `status` lists the begin
 and end times of its last 64 changes. Whatever the point, check the map
 before the app takes requests again.
 
-**A map with a policy (`Admin::auto`, 0.17) is held before the restore,
+What follows is of a map whose app is built with the SDK of 0.17.6 or later.
+
+**A map with a policy (`Admin::auto`) is held before the restore,
 not after.** It starts changes by itself, so a change may be in flight
 that nobody started, and a restore of any of its actors, `actor restore`
-of one shard included, can put one side of it back. Until a source put
-back in the middle of a change is refused by its target (issue #686,
-item 1), it can replace rows of the target's newer copy. Hold the map
+of one shard included, can put one side of it back. A source put
+back in the middle of a change can replace rows of the target's newer copy
+([#835](https://github.com/WasmKeep/wasmkeep/issues/835)). Hold the map
 first (step 1), then restore, then run `check` and `repair`. The policy
 stops on a `check` line when it can see one, but that is not the
 safeguard: the hold is, with the order below. Once the map is clean and the hold is
@@ -908,19 +895,14 @@ lifted, call `Admin::auto` again: the policy stays stopped (`held`) until
 you do.
 
 **To restore one shard with `actor restore`, follow all of this, in this order.**
-**0.18.0 changes nothing here: what is said of 0.17 is true of its shards too.**
-Without this order, both can lose acknowledged writes, or a range's only copy, in five
-known ways, and `check` does not see all of them
-([#919](https://github.com/WasmKeep/wasmkeep/issues/919),
-[#920](https://github.com/WasmKeep/wasmkeep/issues/920),
-[#922](https://github.com/WasmKeep/wasmkeep/issues/922),
-[#930](https://github.com/WasmKeep/wasmkeep/issues/930),
-[#932](https://github.com/WasmKeep/wasmkeep/issues/932); a later release is to
-fix them):
+Without this order, it can lose acknowledged writes, or a range's only copy, and
+`check` does not see every case
+([#835](https://github.com/WasmKeep/wasmkeep/issues/835) lists them; a later release
+is to fix them):
 
 - **Hold the map** (step 1).
-- **Wait 30 s.** A call already on its way can still arrive, and a held shard of
-  0.17 obeys it.
+- **Wait 30 s.** A call already on its way can still arrive, and a held shard
+  obeys it.
 - **Restore to a moment when no split or merge was running,** at least 30 s away
   from any begin or end in the keeper's `status`, which lists the last 64: a shard
   finishes its part a little after the keeper has written the end. The hold alone does not protect a shard
@@ -958,7 +940,7 @@ fix them):
 **To restore several actors of one map, do it one at a time,** under the same
 hold: put one back, run `check` and `repair` until clean, **wait 30 s**, then the
 next. A call that `repair` gave up on can still arrive that late, and a held shard
-of 0.17 obeys it. Wait as long before you put the same actor back again. With
+obeys it. Wait as long before you put the same actor back again. With
 several put back before one `repair`, an old copy on one shard can hide that
 another holds the only new one: `repair` deletes the new copy, and `check` is
 clean ([#943](https://github.com/WasmKeep/wasmkeep/issues/943)). **Do not go on to
@@ -1062,9 +1044,9 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    `incoming` with no change bringing it (`incoming`), or served by a shard
    the directory does not name (`unnamed`); a range whose change was past
    its commit, its source's rows cleaned, that no shard serves because its
-   target was put back to before it opened (`lost`, 0.17), or that the
+   target was put back to before it opened (`lost`), or that the
    target serves from a point before the change, its source holding the
-   newer rows (`stale`, 0.17); a keeper's grant whose source
+   newer rows (`stale`); a keeper's grant whose source
    has no change (`grant`), a change the keeper does not hold (`ungranted`),
    a target's change no source names (`orphan`). It is never `clean`
    without the number, or when a shard, the keeper or the directory does
@@ -1077,8 +1059,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
 4. **Run `Admin::repair(highest)`** (the example's
    `POST admin/repair?highest=7`), even when the report is clean: a
    change in progress whose target holds a copy is still the repair's
-   (0.17, below). It applies
-   one rule: the directory decides who serves, rows travel only by the
+   (below). It applies one rule: the directory decides who serves, rows travel only by the
    protocol, and nothing is deleted outside it.
    - A shard serving a range the directory gives to another shard, which
      holds nothing of it, becomes the source of a move of that range
@@ -1088,7 +1069,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      sets the range `aside`: refused, kept, never deleted by `repair`,
      and listed by `check` for you to export (`wasmkeep actor export`).
      No rule can choose between two copies that both took writes. Once
-     exported, `Admin::clear_aside` (0.17, map held) drops it if another
+     exported, `Admin::clear_aside` (map held) drops it if another
      shard serves all of it, or reopens it on the shard the map names.
      To drop, give the number of rows that `check` showed when you exported.
      If the range holds more by now, nothing is deleted: export again, then
@@ -1103,7 +1084,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      keeper does not hold is cancelled, or, past its commit, finished; the
      keeper's counters are raised past every operation and shard number
      the shards and the bucket know.
-   - A change it cancels never drops its target's copy (0.17): the copy
+   - A change it cancels never drops its target's copy: the copy
      the target has not opened is set `aside` first. If the source was
      put back, that copy can hold writes newer than the source's restore
      point, and `repair` cannot tell that from a keeper put back. Export
@@ -1114,12 +1095,12 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    - A change still copying, or still asking for its grant, whose target
      holds a copy of it is cancelled (or its ask forgotten) the same way,
      the copy set aside first, though `check` reads it as a change in
-     progress (0.17). Once the hold was lifted, the source would find that
+     progress. Once the hold was lifted, the source would find that
      copy ahead of it and empty it. A change running when the map was
      held, with nothing restored, is cancelled too: rerun it after the
      repair.
    - On a report `check` reads clean, two other changes in progress are
-     ended under the hold too (0.17): one still asking for its grant that
+     ended under the hold too: one still asking for its grant that
      the keeper does not grant is forgotten, as a refusal would; and a
      `sealed` source whose target opened the range, the directory naming
      that target, is finished from its commit, as it would be once the
@@ -1127,7 +1108,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      ask again.
    - On a clean report with a shard not held, `repair` returns the report
      and changes nothing; any other failure to plan is an error, never a
-     clean map (0.17.1).
+     clean map.
 
    It runs `check` again after its steps and returns the last report;
    run it again, the map still held, if it says a move is still running
@@ -1154,8 +1135,8 @@ now.)
 
 | Line | What to do |
 | --- | --- |
-| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. After a cancelled change (0.17), both the source's range and its target's copy can be aside, when the directory names the target: neither is complete. `Admin::clear_aside` refuses to reopen the target's copy, which was never opened, while the source still holds a range over it: the copy lacks what was never sent to it (0.17). It also refuses to reopen anything while `check` is not complete (`silent`, `beyond`, `no-number`, `no-keeper`, `no-map`), since a shard that did not answer could hold that range (0.17.4). Export both, restore the map to a point before the change so that the directory names the source, reopen the source's range with `Admin::clear_aside`, rewrite through the map the keys the target's export holds newer, then drop the target's copy. |
-| `aside` after a cancelled change | The target's copy of a change `repair` cancelled (0.17): kept, since it may hold writes the source lost in its restore. The report is clean. Export it and compare it with what the source serves; rewrite any newer keys through the map, then drop the copy with `Admin::clear_aside`. |
+| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. After a cancelled change, both the source's range and its target's copy can be aside, when the directory names the target: neither is complete. `Admin::clear_aside` refuses to reopen the target's copy, which was never opened, while the source still holds a range over it: the copy lacks what was never sent to it. It also refuses to reopen anything while `check` is not complete (`silent`, `beyond`, `no-number`, `no-keeper`, `no-map`), since a shard that did not answer could hold that range. Export both, restore the map to a point before the change so that the directory names the source, reopen the source's range with `Admin::clear_aside`, rewrite through the map the keys the target's export holds newer, then drop the target's copy. |
+| `aside` after a cancelled change | The target's copy of a change `repair` cancelled: kept, since it may hold writes the source lost in its restore. The report is clean. Export it and compare it with what the source serves; rewrite any newer keys through the map, then drop the copy with `Admin::clear_aside`. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
 | `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |
 | `stale S OP RANGE` | The change's target was put back to a point where it served the range itself, before the change: it serves rows older than the source `S` holds, or held until it deleted them at its last step (`finishing`: seen since 0.18.2). Export the target's rows of the range if it took writes since, then put the target back to a point after it opened the range, or to one after the change it was put back before. If `S` has deleted its rows and neither history has such a point, the newer rows are gone, and no command of this version takes the line away: to lift the hold is then to keep the target's rows, knowingly, and the map can refuse further splits and merges. `repair` refuses while the report has this line. |
@@ -1249,8 +1230,8 @@ restorable. A restore drill remains the proof of your operational procedure.
 
 Everything under the prefix given to `--bucket s3://BUCKET/PREFIX`. Each
 app's actor state is under its own root, `state/<tenant>/<app>/` (written
-`R` below; `default/default` for nodes started with `--actor`), from
-0.4.0 ([ADR 0022](../adr/0022-app-owned-state-and-the-one-time-migration.md)):
+`R` below; `default/default` for nodes started with `--actor`,
+[ADR 0022](../adr/0022-app-owned-state-and-the-one-time-migration.md)):
 
 | Keys | What | Written |
 | --- | --- | --- |
@@ -1266,8 +1247,13 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `cluster/secret` | The secret nodes sign their calls to each other with | Created once |
 | `control/drain/` | Drain requests | By the operator's commands |
 | `control/changed` | Rewritten after every drain, undrain or move request, so nodes list the requests when they change | By the operator's commands, and by a node that completes a move |
-| `cluster/migration`, `cluster/migrated/<tenant>`, `cluster/removed/<tenant>` | The lock of a running `cluster migrate`, each migrated tenant's commit, and the mark `--remove-old` writes before it deletes the tenant's old keys ([upgrading to 0.4.0](upgrading-to-0.4.md)). From 0.9.0, which has no `cluster migrate`, nodes and commands only read them | By `cluster migrate` (0.8.x and earlier) |
-| `R leases/<class>/<name>` | One small marker per actor, written by the node that first takes it. It carries the generation the actor's first ownership record starts from, and keeps a binary from before node leases from taking the actor ([ADR 0020](../adr/0020-one-lease-per-node.md)) | Created once, never collected |
+| `R restores/...` | Requests to restore one actor (`actor restore`), with the staged database and the outcome | By the operator; deleted after 50 minutes |
+| `R blobs/...`, `R blob-usage` | The app's [files](../files.md), and their hourly count | When the app writes a file |
+| `R ended/...` | The index of ended actors, whose records are removed ([ADR 0054](../adr/0054-ownership-records-that-are-removed.md)) | When an actor ends |
+| `R generation-floor` | The generation that the app's new actors start above ([ADR 0045](../adr/0045-the-generation-floor-of-a-restored-app.md)) | By a restore, a removal, and an app's first actor |
+| `formats/<tenant>/<app>/` | The app's [upgrade floor](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize), its recorded-head setting and its data keys | By the operator's commands; the floor of a new app by its first node |
+| `cluster/migration`, `cluster/migrated/<tenant>`, `cluster/removed/<tenant>` | Left by the one-time move of the bucket's data to 0.4.0 ([how](upgrading-before-0.15.md)) | By `cluster migrate` of 0.4 to 0.8; read only since |
+| `R leases/<class>/<name>` | One small marker per actor, left by nodes up to 0.9 | No longer; nodes ignore them |
 | `probe/` | The object a node's start check writes to test conditional writes | Deleted right after the check |
 | `diagnose/` | Scratch objects of `wasmkeep cluster diagnose` ([buckets](buckets.md)) | Deleted when the run ends |
 
@@ -1316,7 +1302,8 @@ short: a plain `exec` among them may not be in the bucket, and is then
 not in the copy either. Once every process has exited nothing writes or
 deletes any more, as long as nobody runs `wasmkeep deploy` or
 `wasmkeep secrets` meanwhile, and the copy is the bucket at one moment.
-This is the one way the code shows to be restorable. Its cost is the
+Of the copies made by an S3 tool, this is the one the code shows to be
+restorable. Its cost is the
 cluster being down while the copy runs.
 
 ### With the cluster running: not established
@@ -1352,8 +1339,8 @@ afterwards, while nodes keep writing and collecting. From the code:
 
 So: a copy of a running cluster is better than none, and most actors in
 it restore. It is not a backup the code shows to be restorable. If the
-cluster cannot stop, bucket versioning is the other way, with unknowns
-of its own.
+cluster cannot stop, use [`backup create`](#online-archives). Bucket
+versioning is another way, with unknowns of its own.
 
 ### Bucket versioning
 
@@ -1472,8 +1459,9 @@ What a restored cluster is:
   from the object's date in the bucket, which a copy normally sets anew
   (not tested). It expires by itself.
 
-One actor cannot be restored alone today: there is no command for it,
-and copying one actor's old objects under a running cluster changes
+To put back one actor alone, use `wasmkeep actor restore`
+([how](../actor-data-access.md#restore-one-actor-while-its-cluster-runs)).
+Copying one actor's old objects under a running cluster changes
 nothing, since its current history has the higher positions.
 
 ## A restore drill
@@ -1505,28 +1493,6 @@ The live-node checks cover the actors requested. For online archives, run
 full `backup verify` as well: replay verification and serving restored
 actors test different parts of recovery.
 
-## Migrating to 0.4.0
-
-0.4.0 keys each app's actor state under its own root,
-`state/<tenant>/<app>/`
-([ADR 0022](../adr/0022-app-owned-state-and-the-one-time-migration.md)).
-A bucket prefix that holds actor state is migrated once, offline, by
-`wasmkeep cluster migrate`, and the old keys removed later by
-`--remove-old`: the whole procedure, with its backup and rollback, is in
-[Upgrade a cluster to 0.4.0](upgrading-to-0.4.md). The command was
-removed in 0.9.0: a cluster older than 0.4.0 upgrades through 0.8.x
-first (pin the 0.8.1 binary). For backups:
-
-- Keep one backup from before the migration until `--remove-old --apply`
-  has run.
-- A backup from before 0.4.0 restores into an empty prefix, then is
-  migrated. A backup synced without deleting over a migrated prefix
-  leaves both layouts; restore into an empty prefix.
-- Lifecycle rules, access policies and backup scripts written for
-  `actors/<tenant>/` must move to `state/<tenant>/<app>/`.
-- On a versioned bucket, the old keys keep their noncurrent versions until
-  the lifecycle rules expire them.
-
 ## Automated fixture drill
 
 `./scripts/check.sh --s3` runs `scripts/drills/backup-restore.sh` against
@@ -1542,7 +1508,7 @@ Prerequisites are the normal Rust/wasm32-wasip2 toolchains, Python 3 and
 AWS CLI. **Additional tool justification:** AWS CLI supplies authenticated,
 paginated scratch-object enumeration and deletion without adding a Rust or
 Python package dependency. It uses the same credentials and `AWS_ENDPOINT`
-as the node. No backup-prune command is required.
+as the node.
 
 The drill creates a random top-level scratch prefix and refuses overlap
 with an externally supplied source. Only the standalone fixture setup writes

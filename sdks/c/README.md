@@ -33,9 +33,10 @@ void wk_ws_message(uint64_t conn, wk_bytes data, bool binary) {
 }
 ```
 
-A release carries this SDK (from 0.2.0 on) as
+A release carries this SDK as
 `wasmkeep-c-sdk-<version>.tar.gz`, signed like its other files: the
-sources with the bindings already generated, the WIT, so building needs no clone and no wit-bindgen. Its README has the
+sources with the bindings already generated, and the WIT, so building needs
+no clone and no wit-bindgen. Its README has the
 build command for the extracted directory. `WASMKEEP_SDK_VERSION` in
 `wasmkeep.h` is the release's version.
 
@@ -219,3 +220,7 @@ order routes use it.
 
 Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs), [sharded key-value](../../examples/c-sharded-kv).
 For Zig, see the [Zig SDK](../zig), built on this one.
+
+## License
+
+Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is alpha.

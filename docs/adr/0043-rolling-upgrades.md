@@ -922,7 +922,7 @@ one-time, so it is outside the mixed-version promise. Cut-off: a cluster older t
   no production caller: no node reads the layout from before `0.4.0`,
   and the start check reads a tenant's commit before it lists those keys.
 - The upgrading page of `0.9`
-  ([`upgrading-to-0.9.md`](../deploy/upgrading-to-0.9.md), "Removed in
+  ([`upgrading-to-0.9.md`](https://github.com/WasmKeep/wasmkeep/blob/v0.17.6/docs/deploy/upgrading-to-0.9.md), "Removed in
   0.9.0") names this removal and its last carrier, `0.8.1`.
 
 **The per-actor lease marker: not removed in `0.9.0`.** `mark_old_lease`

@@ -64,7 +64,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_channel_subscribes_total` | counter | `outcome` (`open`, `refused`, `path`, `duplicate`, `rate`, `capacity`, `unavailable`, `cancelled`) | Channel subscribes, by how they ended. |
 | `wasmkeep_channel_closes_total` | counter | `reason` (`client`, `actor`, `moved`, `stalled`, `credit`, `slow`, `budget`, `socket`) | Open channels closed (`budget`: a relayed channel's buffer met a shared queued-byte ceiling). |
 | `wasmkeep_channel_socket_closes_total` | counter | `reason` (`protocol`, `control`, `idle`, `going`, `transport`) | Channel sockets closed. |
-| `wasmkeep_admission_refused_total` | counter | `reason` (`access`, `capacity`, `overloaded`, `unavailable`, `wrong_app`) | Requests, WebSocket upgrades and actor calls refused before their event ran; under `unavailable`, also the actor calls whose callee's event ran and ended with no answer (see `wasmkeep_admission_unavailable_total`). |
+| `wasmkeep_admission_refused_total` | counter | `reason` (`access`, `capacity`, `overloaded`, `unavailable`, `wrong_app`, `moving`) | Requests, WebSocket upgrades and actor calls refused before their event ran; under `unavailable`, also the actor calls whose callee's event ran and ended with no answer (see `wasmkeep_admission_unavailable_total`). |
 | `wasmkeep_admission_unavailable_total` | counter | `cause` (`unconfigured`, `existence`, `ownership`, `refused`, `deploy`, `activation`, `restored`, `late`, `cut`, `trapped`, `no_response`, `panicked`, `stopping`, `interrupted`, `init`) | Requests and actor calls this node could not run now ("this node cannot run the actor now", 503), by why: a required value not set, an existence check without an answer, ownership not settled now (the bucket, this node's lease, a record being removed, a cooldown), the app's actors refused on this node (its secrets, a deleted app, an ownership format), a newer deploy than the node's, an activation cut, an actor restored a moment ago that waits before it runs again (`restored`), another node's call that was sent more than 30 s ago, or a call by an actor this node lost meanwhile (`late`). Actor calls also count here when the callee's event ran and ended with no answer: `cut` (its wall clock, a lease lapse, a failed batched upload or a stop's deadline cut it), `trapped` (the guest trapped, or the host failed the event), `no_response` (the guest returned without setting a response), `panicked` (the event panicked) and `interrupted` (the event was dropped with its actor while the node stopped). These events may have partly run. The caller then gets `callee unavailable: ` followed by why. They also count when the call did not run: `stopping` (the node is stopping) or `init` (the callee's state could not be created). Each is also counted in `wasmkeep_admission_refused_total{reason="unavailable"}`, and logged at WARN with the actor and why, the first of each cause in a minute. |
 | `wasmkeep_rate_limit_requests_total` | counter | `outcome` (`admitted`, `quota`, `capacity`, `invalid_key`) | Ingress admission decisions. |
 | `wasmkeep_rate_limit_active_keys` | gauge | none | Ingress client buckets retained on this process. |
@@ -75,7 +75,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 |---|---|---|---|
 | `wasmkeep_events_total` | counter | app, `class`, `kind`, `outcome` | Events run. |
 | `wasmkeep_event_duration_seconds` | histogram | app, `class`, `kind` (`fetch`, `alarm`, `websocket`, `other`) | How long guest events ran. |
-| `wasmkeep_event_fuel` | histogram | app, `class` | Wasmtime fuel units consumed per guest event; excludes host work. |
+| `wasmkeep_event_fuel` | histogram | app, `class`, `kind` (`fetch`, `alarm`, `websocket`, `other`) | Wasmtime fuel units consumed per guest event; excludes host work. |
 | `wasmkeep_event_cuts_total` | counter | `reason` (`wall`, `lease`, `replica`, `stop`) | Events stopped by the host. |
 | `wasmkeep_instantiate_seconds` | histogram | none | Instantiating an actor's component. |
 | `wasmkeep_wakes_total` | counter | none | Actors brought into memory (created or woken). |
@@ -254,7 +254,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_blob_bytes_total` | counter | app, `direction` (`in`, `out`) | Bytes of files through the host, node links included. |
 | `wasmkeep_blob_links_total` | counter | app, `kind` (`download`, `upload`) | Links to files made. |
 | `wasmkeep_blob_links_mode` | gauge | none | 1 when this process presigns downloads, 0 for node links only. |
-| `wasmkeep_blob_node_link_requests_total` | counter | app, `outcome` (`ok`, `expired`, `bad_token`, `wrong_app`, `exists`, `wrong_size`) | Node-link requests answered. |
+| `wasmkeep_blob_node_link_requests_total` | counter | app, `outcome` (`ok`, `expired`, `bad_token`, `wrong_app`, `exists`, `wrong_size`, `busy`, `slow`) | Node-link requests answered. |
 | `wasmkeep_blob_sweeps_total` | counter | app, `outcome` (`swept`, `not_deleted`, `final`, `aged_out`, `failed`, `old_epoch`) | Sweep records of deleted actors' files this node acted on. |
 | `wasmkeep_blob_stored_bytes` | gauge | app | Bytes of an app's files at its last hourly count. |
 | `wasmkeep_blob_stored_files` | gauge | app | Files of an app at its last hourly count. |

@@ -14,3 +14,19 @@ edit-url-template = "https://github.com/wasmkeep/wasmkeep/edit/main/{path}"
 # stay out of it, and out of the results.
 [output.html.search.chapter]
 "changelog" = { enable = false }
+
+# Pages that went: the dogfood log (now in examples/watch/README.md), and the
+# upgrade pages that upgrading-before-0.15.md replaced.
+[output.html.redirect]
+"/dogfood.html" = "use-cases.html"
+"/deploy/upgrading-to-0.4.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.5.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.6.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.7.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.8.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.9.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.10.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.11.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.12.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.13.html" = "upgrading-before-0.15.html"
+"/deploy/upgrading-to-0.14.html" = "upgrading-before-0.15.html"

@@ -5,6 +5,9 @@
 app by app, and there is no way back.** This page is what must be true before you run
 it: rights, keys and jobs.
 
+**No release encrypts yet:** `state seal` and `state rotate-key` refuse in this version.
+The checks below work already.
+
 **An upgrade alone changes nothing and stops nothing.** An app that you do not encrypt
 needs none of this: a node whose credentials do not reach the data keys serves it as
 before, and says so in its log. Once `state seal` has begun on an app, such a node

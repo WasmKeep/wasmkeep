@@ -201,9 +201,11 @@ leave only the app's and the process's ceilings
 
 ## Static files
 
-Serve static files (HTML, JavaScript, CSS, images, fonts, video,
-documents) from the front door, not from actors: the reverse proxy itself,
-or object storage behind a CDN. Route actor paths (`/actor/...`) to
+Do not serve static files (HTML, JavaScript, CSS, images, fonts, video,
+documents) from actors. There are two other ways. Deploy them with the app:
+every node serves its [static assets](../static-assets.md) without waking an
+actor, within the limits there. Or serve them from the front door: the reverse
+proxy itself, or object storage behind a CDN. In that case, route actor paths (`/actor/...`) to
 WasmKeep, and everything else to the static origin.
 
 Actors are for state with an identity: one instance per name, one event
@@ -211,8 +213,8 @@ at a time, a lease and a database. A file has neither. Served by an actor,
 every request would go through the instance pool and the Wasm sandbox,
 take the actor's lease (so one node serves it, not all of them), and the
 guest would have to implement caching headers (`ETag`, 304 answers) and
-range requests (needed for video) itself. A web server or CDN does all of
-that from disk or cache at almost no CPU cost.
+range requests (needed for video) itself. A node's static assets, a web server
+or a CDN do all of that from disk or cache at almost no CPU cost.
 
 **Caddy**, files from a directory and actors on the nodes:
 
@@ -231,16 +233,16 @@ example.com {
 }
 ```
 
-Clients need no other `/_wasmkeep/` path: the rest are for the nodes,
-which reach each other directly, so the front door does not forward them.
+An app that hands out links to its [files](../files.md) needs
+`/_wasmkeep/blobs/*` in `@actors` too. Clients need no other `/_wasmkeep/`
+path: the rest are for the nodes, which reach each other directly, so the front
+door does not forward them.
 
 With a CDN, the same split works: the static paths go to a bucket or
 static host, the rest to your load balancer.
 
 A few small files embedded in a component (an admin page, a favicon) are
-fine; anything larger, changing often, or large media belongs on the
-static origin. Serving assets directly from the nodes, without an actor,
-is a possible built-in for later ([roadmap](../../ROADMAP.md#later-on-demand)).
+fine; large media belongs on a static origin.
 
 ## WAF and rate limits
 
@@ -380,10 +382,8 @@ it, and the provider stops using that connector.
 ### Plain DNS round robin, no proxy at all
 
 Not recommended: nodes speak plain HTTP, so there is no TLS without a proxy
-in front, and WasmKeep has no rate limiting or filtering of its own beyond
-its protective limits.
-
-
+in front, and WasmKeep filters nothing: it has its protective limits and the
+app's [ingress limits](../project-file.md#ingress-limits).
 
 ## Application admission policies
 
@@ -401,8 +401,5 @@ keep the node's public listener reachable only through that edge. The
 header is an admission key, not authentication. Keep listener and network
 flood protection at the edge.
 
-Upgrade all live app readers to a binary advertising `rate_limits` before
-deploying a nonempty policy. Such deployments use manifest format 6;
-deploy and rollback refuse unsupported readers. Removing all policies in
-a full project deployment restores the older format appropriate to its
-other features. Legacy partial deployments preserve policies.
+A deploy of the whole project replaces the policies, and one without any
+removes them. A deploy with flags alone keeps them.

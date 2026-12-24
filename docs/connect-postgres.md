@@ -24,9 +24,9 @@ classes = ["orders", "_front"]  # who may call it; "_front" is the front
 pool = 5                        # connections per node (default 5)
 max-rows = 10000                # optional, at most the default
 max-bytes = 8388608             # optional, at most the default (8 MiB)
-read-only = false               # optional (0.15): see "A read-only binding"
-pooler = "transaction"          # optional (0.15): see "Through PgBouncer"
-transaction-timeout-ms = 5000   # optional (0.15): see "Transactions across calls"
+read-only = false               # optional: see "A read-only binding"
+pooler = "transaction"          # optional: see "Through PgBouncer"
+transaction-timeout-ms = 5000   # optional: see "Transactions across calls"
 ```
 
 For how `pool` adds up across nodes and what a call does when none is free, see [Connections: many actors, one database](connections.md).
@@ -57,7 +57,7 @@ parameters: `sslmode` (`disable`, `require`, `verify-ca`, `verify-full`),
 the secret is set, naming the binding and the reason, never a part of the
 URL.
 
-From 0.15 the URL may list up to eight hosts, separated by commas, each
+The URL may list up to eight hosts, separated by commas, each
 with its own port (5432 when it gives none):
 `user:password@db1:5432,db2:6432` in place of `user:password@host:port`. An empty
 entry, or the same host and port twice, is refused. A new connection
@@ -65,12 +65,7 @@ goes to the host of the list that takes writes (see
 [Failover](#failover)), or to a standby for a `read-only` binding; each
 host's addresses are checked against `--allow-connection` before anything
 connects to them, as for one host, and TLS is verified against the name
-of the host connected to. Such a URL is accepted by `wasmkeep secrets`
-only once every node of the app runs 0.15 or later and the app's upgrade
-floor is at 0.15 (`wasmkeep cluster upgrade finalize`): a node of 0.14
-refuses the URL, and would fail that binding's calls. A node's own file
-(`--connection`, `[dev] connections`) is read by that node alone and is
-not gated.
+of the host connected to.
 
 A node without the app's secrets takes the URL from a file:
 `wasmkeep serve --connection main=FILE` (the file readable by the
@@ -83,14 +78,6 @@ Docker Swarm needs [its mode set](deploy/where-to-run.md#secret-files-in-a-conta
 refused when that file sits inside the `[assets]` directory, under any
 name, or is a class's configuration file). A node's value wins over the
 sealed one.
-
-A component that calls the connector imports `wasmkeep:connect`. A
-`[connections]` deploy, a `--connection` secret and such a component are
-accepted only once every node of the app runs a release that carries
-connectors (0.13 or later), and refused before, naming the release.
-A binding with `read-only` or `pooler` is deployed only once every node
-of the app runs 0.15 and the app's upgrade floor is at 0.15: a node of
-0.14 cannot read the version at all.
 
 ### Failover
 
@@ -122,7 +109,7 @@ After a failover, without a restart:
   that takes them. The call that met the 25006 gets that error: the
   server refused the write, so nothing of it was done. Retry it.
 
-A binding of one host keeps any server that answers, as before 0.15
+A binding of one host keeps any server that answers
 (point it at a standby for reads if you wish); a connection of it that
 meets a 25006 on a write is closed, so a name that moves to the new
 primary is followed.
@@ -263,8 +250,7 @@ pg.batch("main", [
   the guest; past either, `too-large`, nothing sent. A request so far
   past them that the copy alone passes the host's 36 MiB limit on any
   host call (about 900,000 empty parameters) traps the event instead, as
-  any oversized host call does since 0.13.1; 0.13.0 answered it
-  `too-large`.
+  any oversized host call does.
 
 ## Transactions across calls
 
@@ -362,10 +348,7 @@ calls outside transactions keep one (within their class's share, when
 several classes share the binding). An event that holds a transaction and
 calls another actor that needs the same binding may still make that actor
 wait, at most 1 s, and answer `pool busy`. A `begin` past that waits like a call (at most 1 s) and
-answers `unavailable("pool busy")`. A component that calls `begin` imports
-`wasmkeep:connect/postgres-transactions` and is deployed only once every
-node of the app carries it (the capability `connect-postgres-transactions`,
-0.15).
+answers `unavailable("pool busy")`.
 
 ## The failure model
 

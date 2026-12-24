@@ -35,9 +35,8 @@ file). Its grammar is closed:
 - an optional `user:password@` or `:password@` (a user needs a password;
   without either, no `AUTH` is sent);
 - one host, a name or an IP literal (IPv6 in brackets), and an optional
-  port (6379); from 0.15, up to eight hosts separated by commas, each
-  with its own port (`:pw@r1,r2:6380` before the index), accepted under the same
-  floor as for [PostgreSQL](connect-postgres.md#declare-the-binding-set-its-url)
+  port (6379); or up to eight hosts separated by commas, each
+  with its own port (`:pw@r1,r2:6380` before the index)
   (in [cluster mode](#a-redis-or-valkey-cluster) the hosts are seeds, in
   [sentinel mode](#redis-or-valkey-sentinel) the sentinels; otherwise a
   connection goes to the first that opens);
@@ -48,14 +47,6 @@ host, a Unix socket) is refused when the secret is set, naming the binding and t
 reason, never a part of the URL. A binding of kind `redis` whose URL is a
 `postgres://` one, or the other way round, fails its calls with
 `not-allowed`.
-
-A component that calls the connector imports `wasmkeep:connect/redis`.
-A version with a `redis` binding, and such a component, are accepted only
-once every node of the app runs 0.14 or later (it announces
-`connect-redis`) and the app's upgrade floor is at 0.14 (`wasmkeep
-cluster upgrade finalize`); before that they are refused, naming what
-blocks. A node of 0.13 would read the `redis` binding as a kind it does
-not carry and refuse the whole version.
 
 ## Call it
 
@@ -277,7 +268,7 @@ a fixed text that says to set the mode, never the address it named.
 
 ## A Redis or Valkey cluster
 
-From 0.15, `mode = "cluster"` on the binding reaches a Redis Cluster or a
+`mode = "cluster"` on the binding reaches a Redis Cluster or a
 Valkey cluster:
 
 ```toml
@@ -287,9 +278,7 @@ classes = ["sessions"]
 mode = "cluster"
 ```
 
-A version with `mode` is deployed only once every node of the app runs
-0.15 and the app's upgrade floor is at 0.15, as for PostgreSQL's
-`read-only` and `pooler` (a node of 0.14 cannot read it). The URL's hosts
+The URL's hosts
 are seeds: the node asks the first that answers for the
 cluster's shards (`CLUSTER SHARDS`, or `CLUSTER SLOTS` before Redis 7)
 and keeps the map of its 16,384 slots, asked again by each new
@@ -344,8 +333,7 @@ another is refused at the call. Then:
   keep their connections, and a shift of the calls from one primary to
   another moves connections over in a fraction of a second. A pool
   smaller than the calls in flight still moves a spare connection
-  between primaries now and then (a few a second at most, where it
-  reopened one per call before). Size `pool` at least to the number of
+  between primaries now and then (a few a second at most). Size `pool` at least to the number of
   primaries plus the calls a node runs at once on the binding: a call to
   a primary whose only connection is held by a slow call waits for it,
   and answers `pool busy` after 1 s if no other primary has a connection
@@ -361,7 +349,7 @@ connect then checks the address it dials again, as for every connection.
 Open the cluster's whole subnet, or each node, with `--allow-connection`.
 A binding's own
 [`allow-connection`](connections.md#where-a-bindings-credentials-may-go-allow-connection)
-(0.16) narrows that check for its nodes too. A redirect to a node the cluster's own answer did not list is not
+narrows that check for its nodes too. A redirect to a node the cluster's own answer did not list is not
 followed. Over `rediss://` the nodes' TLS ports are used and each
 certificate is verified against the name the cluster gives for that
 node: have the nodes announce names their certificates carry
@@ -390,7 +378,7 @@ never read from: every call goes to a primary.
 
 ## Redis or Valkey Sentinel
 
-From 0.15, `mode = "sentinel"` on the binding reaches a primary that
+`mode = "sentinel"` on the binding reaches a primary that
 Redis Sentinel or Valkey Sentinel watches and fails over:
 
 ```toml
@@ -403,8 +391,7 @@ master = "mymaster"   # the name the sentinels monitor the primary under
 
 `master` is required with this mode and refused without it: 1 to 64
 letters, digits, `.`, `_` or `-`. The two modes exclude each other (one
-`mode` key). A version with them is deployed under the same floor as
-`mode = "cluster"`. The URL's hosts are the sentinels, up to eight, each
+`mode` key). The URL's hosts are the sentinels, up to eight, each
 with its port (write it: a host without one is 6379, and sentinels
 usually listen on 26379):
 
@@ -475,7 +462,7 @@ the primary: the node sends the URL's credentials to the server they
 name once the connection policy admits it (and, over TLS, once its
 certificate matches), so keep the sentinels as trusted as the servers,
 and the `--allow-connection` ranges as narrow as the servers' subnet.
-From 0.16 a binding can be narrower than the node: with
+A binding can be narrower than the node: with
 [`allow-connection`](connections.md#where-a-bindings-credentials-may-go-allow-connection)
 listing its sentinels and servers, a primary a sentinel names outside
 the list is never dialled, and the call answers `not-allowed` naming the

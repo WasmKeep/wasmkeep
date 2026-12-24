@@ -44,7 +44,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 
 | Language | Tier | Class | How it becomes a component | WASI 0.3 | Why this tier |
 | --- | --- | --- | --- | --- | --- |
-| **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 81 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
+| **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 99 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
 | **TypeScript / JavaScript** | Supported (embedded runtime) | T | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | QuickJS: upstream (componentize-qjs 0.6; WasmKeep pins 0.5, built sync). StarlingMonkey: in progress | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
 | **Go (TinyGo)** | Supported | N | [Go SDK](../sdks/go); TinyGo 0.45 or newer `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 192 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
 | **Python** | Supported (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass, and outbound HTTP (`http.fetch`, `http.fetch_all`) passes the shared fetch tests. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)) |
@@ -125,7 +125,7 @@ the sum. Request bodies are written one after the other. Past the host's
 result is what a single fetch gives, in input order, and one failure
 does not fail the others. `fetch_langs` checks each helper against the
 same requests sent one at a time, and that the server has its requests
-open together. The helpers are new in `0.4.1`.
+open together.
 
 | Language | Several outbound requests at once |
 | --- | --- |
@@ -143,7 +143,7 @@ The database pattern ([guide](database.md),
 handler (the class that owns the tables, with its migrations) and a
 client. Both speak one JSON format, byte for byte the same in every SDK
 that has it, and `db_langs` runs every client against every handler, on
-both TypeScript engines. New in `0.4.2`.
+both TypeScript engines.
 
 | Language | Database handler | Database client |
 | --- | --- | --- |
@@ -197,10 +197,10 @@ The same counter, as built by each example's `build.sh` (sizes on disk; see
 | --- | --- |
 | Zig | 30 KB |
 | MoonBit | 49 KB |
-| Rust | 81 KB |
+| C | 63 KB |
 | D | 88 KB |
+| Rust | 99 KB |
 | Go (TinyGo) | 192 KB |
-| C | 170 KB |
 | C# | 929 KB (NativeAOT, debug sections stripped) |
 | TypeScript | 1.7 MB (QuickJS engine, the default) |
 | Go (standard) | 2.75 MB (componentize-go; Go's runtime) |
@@ -262,9 +262,6 @@ What does not work, or works differently, on QuickJS:
   JavaScript work ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)).
   The counter spends little time in JavaScript, so there QuickJS wins on
   instantiation and the host.
-- **Not covered by the shared tests:** `execDurable` from TypeScript on
-  either engine (`actors.call` is, through the jobs app's key-value and
-  queue clients). Alarms were checked by hand on QuickJS.
 
 ## Go
 
@@ -283,8 +280,7 @@ provides them inert (no directories).
 
 An app adds the module with `go get
 github.com/wasmkeep/wasmkeep/sdks/go@v0.18.3`: the module carries the
-server's version number. The `wasmkeep` package starts at `v0.2.0`
-(`v0.1.0` has only the clients); see the SDK's
+server's version number; see the SDK's
 [Install](../sdks/go/README.md#install).
 
 The [counter](../examples/go-counter), [chat room](../examples/go-chat-room)
@@ -300,7 +296,7 @@ Trade-offs:
 - **TinyGo, not Go.** TinyGo compiles most of the standard library, not
   all of it (its documentation lists which packages build); the SDK keeps
   to packages it handles well (no `fmt` or reflection).
-- **Size.** 192 KB for the counter, a little over twice Rust's;
+- **Size.** 192 KB for the counter, about twice Rust's;
   `strconv`'s number parsing alone adds about 50 KB, so the SDK reads
   integers from SQLite without it.
 - **What the host writes is copied.** Strings, lists and rows the host
@@ -468,54 +464,26 @@ the Rust crate and every other SDK manifest, changed together. Use the SDK
 with the same version as the server you run: other pairings are not
 tested.
 
-| SDK | Server | WIT package |
-| --- | --- | --- |
-| 0.9.0 | 0.9.0 | `wasmkeep:actor@0.2.0` (same package version) |
-| 0.8.1 | 0.8.1 | `wasmkeep:actor@0.2.0` (same package version) |
-| 0.8.0 | 0.8.0 | `wasmkeep:actor@0.2.0` (same package version) |
-| 0.7.0 | 0.7.0 | `wasmkeep:actor@0.2.0` (same package version; `on-alarm` keeps the alarm it sets) |
-| 0.6.0 | 0.6.0 | `wasmkeep:actor@0.2.0` (same package version; `blobs` added as an interface) |
-| 0.5.1 | 0.5.1 | `wasmkeep:actor@0.2.0` |
-| 0.5.0 | 0.5.0 | `wasmkeep:actor@0.2.0` |
-| 0.4.2 | 0.4.2 | `wasmkeep:actor@0.2.0` |
-| 0.4.1 | 0.4.1 | `wasmkeep:actor@0.2.0` |
-| 0.4.0 | 0.4.0 | `wasmkeep:actor@0.2.0` |
-| 0.3.0 | 0.3.0 | `wasmkeep:actor@0.2.0` |
-| 0.2.0 | 0.2.0 | `wasmkeep:actor@0.2.0` |
-| 0.1.0 | 0.1.0 | `wasmkeep:actor@0.2.0` |
-
-`0.2.0` is the first version on the registries (crates.io, npm, PyPI);
-`0.1.0` was used from a clone of the repository. That the SDK and the WIT
-package both read `0.2.0` in the `0.2.0` row is a coincidence.
+Every release so far targets `wasmkeep:actor@0.2.0`. That one SDK version
+was also `0.2.0` is a coincidence.
 
 The WIT package version is another number: it is the version of the
 interface between a component and the host
 ([`actor.wit`](../crates/wasmkeep-wit/wit/actor.wit)), and changes only when
-what it already has changes. An addition keeps it: `0.4.0` added the
-worlds `front` and `front-core` and the interface `calls` under
-`wasmkeep:actor@0.2.0`, `0.4.2` the function
-`storage.delete-self-durable`, and `0.5.0` the function
-`storage.flush`; a component built before links as it did
-([ADR 0023](adr/0023-the-front.md),
-[ADR 0025](adr/0025-calling-several-actors-at-once.md),
-[ADR 0028](adr/0028-actors-that-end.md),
-[ADR 0034](adr/0034-batched-plain-writes.md)). A component that imports an
-addition needs a host that has it: TypeScript and Python components
-import the whole `storage` interface, so those built with the `0.4.2`
-SDK need a `0.4.2` node even when they never call the new function, and
-those built with the `0.5.0` SDK a `0.5.0` node. Rust, Go, C and Zig
-components import only what they call.
+what it already has changes. An addition keeps it, and a component built
+before the addition links as it did. A component that imports an addition
+needs a node that has it. TypeScript and Python components import the
+whole `storage` interface, so they import a new storage function even when
+they never call it; Rust, Go, C and Zig components import only what they
+call.
 
-From `0.5.0` on, `wasmkeep deploy` checks this before it
-writes anything: it reads each component of the version, and refuses one
-that imports `storage.flush` while a live node of the app does not
-announce the capability word `flush`, or one that imports
-`storage.delete-self-durable` while a live node does not announce `ends`
-(nodes of `0.4.1` and before), naming those nodes. Upgrade every node of
-the app, then deploy. What the check cannot see is in
+`wasmkeep deploy` checks this before it writes anything: it reads each
+component of the version, and refuses one that imports what a live node of
+the app does not have, naming that node. Upgrade every node of the app,
+then deploy. What the check cannot see is in
 [cluster](cluster-upgrades.md#rolling-upgrades-and-new-storage-functions).
 
-`wasmkeep new` (from `0.4.2` on) writes Rust and TypeScript
+`wasmkeep new` writes Rust and TypeScript
 projects, pinned to its own version
 ([Starting a project](tutorials/first-actor.md#starting-a-project-with-wasmkeep-new));
 the other languages are to come, and start from their examples until then.
@@ -560,11 +528,11 @@ one language. The other SDKs keep no pattern tables of their own.
 ([ADR 0047](adr/0047-aggregation-trees-on-the-directory.md)) and the
 sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) keep their
 node classes (leaf, sum, shard, keeper, directory) in Rust or TypeScript.
-From 0.16 the Go and Python SDKs also have their callers: `directory` (a
+The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 (`kv.NewMapped` in Go, `kv.MapClient` in Python) and `shard.Admin`
-([Go](kv-and-queues.md#go), [Python](kv-and-queues.md#python)); from 0.17
-the C and Zig SDKs too (`wk_directory`, `wk_aggregate`, `wk_kv_map` and
+([Go](kv-and-queues.md#go), [Python](kv-and-queues.md#python)), and so do
+the C and Zig SDKs (`wk_directory`, `wk_aggregate`, `wk_kv_map` and
 `wk_shard_admin` in C; `wk.directory`, `wk.aggregate`, `wk.kv.MapClient`
 and `wk.shard.Admin` in Zig: [C](kv-and-queues.md#c),
 [Zig](kv-and-queues.md#zig)). An app in these languages deploys the Rust or
@@ -616,12 +584,12 @@ WasmKeep-specific in the binary format. Generate bindings from
 
 If your toolchain only builds WASI 0.1 core modules, build a **reactor**
 module (no `_start`) that already contains those bindings, and turn it
-into a component with
-[`scripts/componentize-core.sh`](../scripts/componentize-core.sh), which
-applies the WASI 0.1 adapter of the Wasmtime version WasmKeep uses; that
-is how the Zig and D SDKs build (C and C++ link with wasi-sdk's `wasm32-wasip2` target instead, which writes the component itself). The adapter serves your language's
+into a component with `wasmkeep build module.wasm -o actor.wasm`. It
+applies the WASI 0.1 adapter the binary carries, then runs the checks a
+deploy runs on the result
+([what it does and does not do](language-support.md#4-tools-are-open-to-every-language)).
+The Zig and D SDKs build with a script that applies the same adapter,
+[`scripts/componentize-core.sh`](../scripts/componentize-core.sh) (C and C++ link with wasi-sdk's `wasm32-wasip2` target instead, which writes the component itself). The adapter serves your language's
 own system calls only: it does not add the actor's hooks or imports, and
-nothing stubs what is missing. A `wasmkeep build` command that does this
-and checks the result against the world is planned
-([what it will and will not do](language-support.md#4-tools-are-open-to-every-language)).
+nothing stubs what is missing.
 `wasmkeep deploy` checks every component, however it was built.

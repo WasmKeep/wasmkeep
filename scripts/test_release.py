@@ -189,7 +189,7 @@ class Files(unittest.TestCase):
 
     def test_history_is_not_pinned(self):
         for path in ('CHANGELOG.md', 'docs/changelog/0.12.md', 'docs/adr/0043-rolling-upgrades.md', 'docs/deploy/upgrading-to-0.13.md',
-                     'bench/README.md'):
+                     'docs/deploy/upgrading-before-0.15.md', 'bench/README.md'):
             self.assertTrue(rb.PINNED_SKIP.match(path), path)
         for path in ('README.md', 'docs/languages.md', 'sdks/go/README.md'):
             self.assertFalse(rb.PINNED_SKIP.match(path), path)

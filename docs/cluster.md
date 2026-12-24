@@ -131,15 +131,14 @@ status`, `cluster verify`, draining, moving and deleting) and
   writes a fence even with no object, and the actors are free 15 s
   later. Ownership records and markers are never collected on their
   own; `released` node leases are, by the live nodes (below).
-  `wasmkeep cluster forget <node>` removes a retired node's
-  heartbeat in the format from before node leases, or a `released` node
+  `wasmkeep cluster forget <node>` removes a `released` node
   lease (a node that stopped cleanly) that no ownership record of any app
-  on the prefix still names, once either is older than 25 s; it refuses a
+  on the prefix still names, once it is older than 25 s, or an object under
+  that id that it cannot read; it refuses a
   live or fenced node lease, and a released one a record still names (that
   lease is what frees the record; each such record is taken over by the
-  next request for its actor). A store's DELETE takes no condition. Once
-  the app's upgrade to 0.9 is finalized ([`wasmkeep cluster upgrade
-  finalize`](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize)), the command removes a released lease in two steps:
+  next request for its actor). A store's DELETE takes no condition, so
+  the command removes a released lease in two steps:
   it replaces the lease with a mark, by a write that lands only over the
   lease it checked, then deletes the mark. A process that started under
   that id meanwhile makes that write fail, and the command leaves its
@@ -153,28 +152,20 @@ status`, `cluster verify`, draining, moving and deleting) and
   few seconds, with that command. A process that was already checking
   its node id when the released lease was removed checks it again, over
   no object, and starts. The mark is not a node: no listing counts it.
-  Before
-  the finalize, and for a heartbeat from before node leases, the command
-  reads the object twice and deletes only if it did not change between
-  the reads, and says so: a process starting under that id whose first
-  write lands in the moment between the second read and the delete loses
-  that lease and exits (its next write finds the object gone), and its
-  service manager starts it again: availability only, nothing is taken
-  from another node.
+  An unreadable object is read twice, and deleted only if it did not change
+  between the reads: stop whatever writes it first.
 - **Released node leases are removed by the live nodes**
   ([ADR 0020](adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)),
   so a cluster whose nodes start under new ids does not pile them up.
   The lowest-id live node of each app removes its app's `released`
-  leases a day after their release, the way `cluster forget` does after
-  the finalize: the mark, then its delete, and never a lease an
-  ownership record still names. From 0.15 it removes `fenced` leases the
+  leases a day after their release, the way `cluster forget` does:
+  the mark, then its delete, and never a lease an
+  ownership record still names. It removes `fenced` leases the
   same way, a day after their node's last write, and fences a `live`
   lease not written for a day (by its own date and the bucket's), which
   a later round then removes; it reads the records in a sweep of at most
   ten pages a round, its cursor kept between rounds
-  ([ADR 0054](adr/0054-ownership-records-that-are-removed.md#8-the-scan-of-the-lease-remover-and-fenced-leases)). Nothing is removed until the app's
-  upgrade to 0.9 is finalized and while a node of the app older than 0.9
-  is live. A mark a removal left behind (its node stopped between the
+  ([ADR 0054](adr/0054-ownership-records-that-are-removed.md#8-the-scan-of-the-lease-remover-and-fenced-leases)). A mark a removal left behind (its node stopped between the
   two steps) is deleted about 16 s after it was written, so a process
   waiting on it starts. One round every 15 s, a listing of the keys of
   `nodes/`; at most 16 leases per round. `serve --no-lease-removal` (or
@@ -182,7 +173,7 @@ status`, `cluster verify`, draining, moving and deleting) and
   node, since a node with it off is still the one chosen if its id is
   the lowest. Counted by `wasmkeep_node_lease_removals_total{outcome}`.
   Each node's table of the newest lease bodies it read keeps a node whose
-  lease is gone, however long, as 0.9 did (about 100 to 200 bytes per node
+  lease is gone, however long (about 100 to 200 bytes per node
   id it ever read), so stale bodies of a removed lease stay behind.
 
 ### When a node dies: what a caller sees
@@ -201,7 +192,7 @@ same moment as without the wait: nothing about leases changes, the wait
 only saves the caller the retries. A kept request asks for the actor up
 to a second after this node learns it is free (the requests kept for
 different actors are spread over that second), which is at its own fence
-of the dead node or, when another node wrote the fence, at its next
+of the dead node or, when another node wrote the fence, at its
 next read of the heartbeats (up to 3 s later). A request is kept when the node
 has a reason to think the owner is gone or going:
 
@@ -268,8 +259,8 @@ is suspected after a failed connection, or stopped and released, each
 kept request reads the actor's ownership record about once a second, as
 a client retrying every second would; once the actor looks free it asks
 for it, about once a second until it has it. Each node decides by itself, nothing travels
-between nodes or into the bucket, so nodes with different settings, or
-of versions with and without the wait, work together.
+between nodes or into the bucket, so nodes with different settings
+work together.
 
 What the wait does not cover, with the defaults:
 
@@ -396,16 +387,11 @@ usage). These are bucket-client calls; retries and paginated LISTs can produce m
 wire requests. The [loopback measurement](benchmarks.md#bucket-requests-at-rest)
 counts both and checks every request, key by key, against this model.
 
-About 0.117 LIST/s per process, down from 1.43 (1.1 in 0.4.1, before the
-app's delete requests were listed too), so about 907,000 LISTs a month
+About 0.117 LIST/s per process makes about 907,000 LISTs a month
 for the three processes, plus 43,200 on the collector, 172,800 on the
 lease remover and 1,440 hourly maintenance LISTs: about 1.125 million in
-total instead of 11 million. What got
-slower: a drain, an undrain or a move requested by a CLI of 0.4.1 or
-before is read within a minute instead of 3 s (one from the 0.4.2 CLI
-still within 3 s); a node of 0.4.1 that starts is seen by 0.4.2 peers
-within 30 s; and an alarm whose owner is alive but never fires it can
-wait up to 75 s instead of 25 s.
+total. The price: an alarm whose owner is alive but never fires it can
+wait up to 75 s.
 
 ## Replication
 
@@ -663,9 +649,9 @@ curl -i -X POST localhost:8082/actor/counter/alice   # 2, forwarded to a
 | `--failover-wait-secs` | How long a `GET` or `HEAD` without a body, or a WebSocket upgrade, for an actor whose node died or is stopping is kept until another node took the actor over, instead of a 503 at once; default 25 (from the lease timing), 0 turns it off (see "When a node dies: what a caller sees") |
 | `--history-retention-secs` | How long old actor history stays in the bucket before garbage collection may delete it; default 3600, 0 allowed (see "History in the bucket") |
 | `--no-idle-sweep` | Disable the recovery sweep over released ownership records; `[process] idle-sweep = false` says the same. On by default, with one node per app listing every 30 minutes, ±10% jitter. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
-| `--no-idle-compaction` | Never take a snapshot at the head when an actor hibernates, nor run the idle pass a retention window later ([ADR 0042](adr/0042-compacting-an-idle-actors-history.md), see "History in the bucket"); on by default; `[process] idle-compaction = false` in a node file says the same App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
+| `--no-idle-compaction` | Never take a snapshot at the head when an actor hibernates, nor run the idle pass a retention window later ([ADR 0042](adr/0042-compacting-an-idle-actors-history.md), see "History in the bucket"); on by default; `[process] idle-compaction = false` in a node file says the same. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
 | `--ended-record-age-secs` | How long the ownership record of an ended actor (deleted, or never written) stays unwritten before it is removed with its last history ([ADR 0054](adr/0054-ownership-records-that-are-removed.md), see "History in the bucket"); default 86400, at least 7200. Under `existing` access a deleted name is unknown again after it |
-| `--no-lease-removal` | Never remove released node leases (see "How it works"); by default the lowest-id live node of the app removes them a day after their release, once the app is finalized at 0.9; `[process] lease-removal = false` in a node file says the same |
+| `--no-lease-removal` | Never remove released node leases (see "How it works"); by default the lowest-id live node of the app removes them a day after their release; `[process] lease-removal = false` in a node file says the same |
 | `--secrets-key FILE` | With `--app`: the key the app's secrets are sealed with (`wasmkeep secrets new-key`); given twice during a key change (see "Secrets in the bucket") |
 | `--no-placement` | Never send a wake-up of an actor nobody holds to a lighter node, nor receive one ([ADR 0041](adr/0041-placement-at-wake-up.md)): the node keeps every actor it wakes and does not announce `place`. Placement is on by default; `[process] placement = false` in a node file says the same |
 | `--no-alarms` | Never fire an actor's alarms on this node and sweep none from the bucket's index; requests are still served and the alarms stay pending for a node without the flag. For a node on a restored copy (see [backup and restore](deploy/backup-and-restore.md)). The node logs once at start that alarms are off |
@@ -683,10 +669,7 @@ show itself). A process still running rewrites it: the new one then exits
 with an error naming the other's address, having taken no actor. A peer's
 fence or the old process's own release of it does not count as running:
 that process lapsed once the object's last live write is those 15 s old,
-and the new one goes on then. A heartbeat in the format from before node
-leases ([ADR 0020](adr/0020-one-lease-per-node.md)) keeps the new one
-waiting until it is older than its 10 s horizon plus those 15 s, since such
-a process renews its per-actor leases on a task of its own. Unchanged until
+and the new one goes on then. An object it cannot read is watched for those 15 s too. Unchanged until
 the end: the previous process is gone, and the new one writes its first
 heartbeat, conditioned on the version it read last. So:
 
@@ -706,8 +689,7 @@ heartbeat, conditioned on the version it read last. So:
   drops its leases at once, takes no new lease, stops heartbeating, and
   `wasmkeep serve` shuts down and exits with an error; the other goes on.
   The listing of the heartbeats still catches a heartbeat with another
-  token, or none (a node of an older version, which writes without a
-  condition). Until then both may run the same actor, so still start a
+  token. Until then both may run the same actor, so still start a
   node only once the previous process with its id has stopped.
 - Deleting a running node's heartbeat makes that node exit at its next
   write, for the same reason.
@@ -734,8 +716,7 @@ next event may then wake it anywhere. A room parked like this stays on its
 node until then (a move or a drain closes its sockets, below); if its node
 dies, the room is free once the node is fenced, about 15 to 20 s with the
 defaults, like any actor of that node. If the record changes behind the
-node's back anyway (a node of a version before 0.4.0 does not park, or a
-fault), the sockets close with 1012 when one of them next sends a message,
+node's back anyway (a fault), the sockets close with 1012 when one of them next sends a message,
 or at the node's owner sweep (once a minute), so a client that only
 listens is closed too, a minute later at most (ten minutes for a room the
 node had parked). Sockets also close with 1012 when their node drains and
@@ -765,9 +746,7 @@ signed headers, and each relay is accepted once. The owner opens the
 socket as the front's, so an `internal` room accepts it, and the socket
 lives there, under the socket home rules above. An unsigned upgrade,
 whatever headers it carries, is a client's: an `internal` room refuses
-it. A node relays a hand-off only to a node that announces the `handoff`
-word in its heartbeat (0.4.1 on); to an older one the client gets a 503
-and retries.
+it.
 
 **Calls between nodes.** `actors.call` reaches an actor wherever it runs.
 Nodes prove to each other that a call comes from the cluster with a
@@ -958,24 +937,18 @@ page keep their anchors here:
 
 Upgrading the `wasmkeep` binary itself is on its own page,
 [Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep). In short:
-from 0.8.1 to 0.9.0 the recommended way is to stop every node and start
-them all on 0.9.0, then finalize; one node at a time is supported and
-safe for data, but under load it is not yet proven to meet the latency
-goal and leaves a big room's edges unbalanced until 0.10.0
-([upgrading to 0.9.0](deploy/upgrading-to-0.9.md#measured)); 0.10.0 moves them
-back ([upgrading to 0.10.0](deploy/upgrading-to-0.10.md)); between
-any other pair of versions, stop every node, upgrade them all and start
-them all, unless that release's upgrading page says otherwise.
+one node at a time for the pairs of versions that a release's upgrading
+page names; between any other pair, stop every node, upgrade them all and
+start them all. Then finalize.
 
 ## Several apps in one process
 
-From 0.6.0 one process can serve several apps behind one public, one
+One process can serve several apps behind one public, one
 cluster and one metrics port: the [node file](reference/node-file.md)
 lists them. Each app keeps its own node id, lease, state and restarts; the
 process shares its listeners, its certificate (named for `[process] id`),
 its engine and its budgets. `wasmkeep cluster status` groups node ids by
-process, and `wasmkeep cluster drain --process ID` drains them all. See
-[upgrading to 0.6.0](deploy/upgrading-to-0.6.md) for the rollout.
+process, and `wasmkeep cluster drain --process ID` drains them all.
 
 ## History in the bucket
 
@@ -1032,8 +1005,7 @@ lease; deleted objects are counted by `wasmkeep_history_collected_total`
   deletes by `wasmkeep_history_collected_total`.
 
 A sweep recovers lost **first passes** from ownership records that still
-name nobody at the writer's generation. The lowest-id live node among
-peers at 0.11 or later lists `owners/` every 30 minutes, ±10% jitter,
+name nobody at the writer's generation. The app's lowest-id live node lists `owners/` every 30 minutes, ±10% jitter,
 first after 30 minutes, streaming the listing: it keeps only the 1,000
 oldest records it may judge, not the listing. It judges at most 1,000 records older than
 retention + skew + 10 minutes, in circular oldest-first order, four at once, and queues at
@@ -1064,14 +1036,12 @@ earlier owners that land after a pass stay until the next pass. Old
 deploy versions are removed by `wasmkeep deploy` (see
 [Deploying](cluster-deploying.md#deploying)).
 
-**Ended actors go** ([ADR 0054](adr/0054-ownership-records-that-are-removed.md),
-once the app is finalized at 0.15). A deleted actor, or one acquired and
+**Ended actors go** ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)). A deleted actor, or one acquired and
 never written, keeps its ownership record and its last two objects only
 until the record has not been written for `--ended-record-age-secs`
 (86400, a day, by default; 7200 at least). The release of a delete's
 hold writes an empty entry under `state/<tenant>/<app>/ended/`; every
-pass period the app's collecting node (the lowest-id live node of 0.15
-or later) lists that index, each class from a cursor of its own (ten
+pass period the app's collecting node (the lowest-id live node) lists that index, each class from a cursor of its own (ten
 pages a class at most), takes the classes in turn, and starts up to
 1,000 removals, from four to 16 at once as many are due and the node has
 resident room to spare. A pass cut short while it removed is followed by

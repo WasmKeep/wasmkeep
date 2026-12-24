@@ -7,13 +7,10 @@ it on your machine with `wasmkeep dev`, then deploy it to a local bucket,
 run a node, give the front its secret, change the front and roll the
 change back.
 
-This follows [Your first actor](first-actor.md). Applies to: WasmKeep
-`0.4.0` and later. The front, the project file (`wasmkeep.toml`),
-`wasmkeep dev` without crate directories and `secrets set --front` are
-all new in `0.4.0`: `0.3.0` has none of them.
-From `0.4.2` on, `wasmkeep new todo --lang rust --front`
-writes an app of the same shape to start your own from: a front and an
-internal class, its project file and a README
+This follows [Your first actor](first-actor.md).
+`wasmkeep new todo --lang rust --front` writes an app of the same shape to
+start your own from: a front and an internal class, its project file and a
+README
 ([Starting a project](first-actor.md#starting-a-project-with-wasmkeep-new)).
 This page runs the larger example instead.
 Commands assume Linux and one terminal: what you start runs in its

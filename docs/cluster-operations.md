@@ -16,6 +16,10 @@ wasmkeep cluster status --bucket s3://wasmkeep-demo
 wasmkeep cluster status --bucket s3://wasmkeep-demo --json   # for scripts
 ```
 
+An example, from an older version: a node of today announces more words, and a
+line for each app gives its [upgrade
+floor](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).
+
 ```text
 Cluster s3://wasmkeep-demo (live: heartbeat within 10.0s)
 
@@ -42,8 +46,7 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
   or WebSockets left and no node of the same app to hand them to). A node
   that got its stop signal says `draining` too until it stops: it takes
   no actor from then on, and hands nothing over (its stop releases what it
-  holds); `-` from a node that
-  predates draining, and for a node not live (fenced, released or stale:
+  holds); `-` for a node not live (fenced, released or stale:
   it serves nothing, whatever its last heartbeat said; `state` is `null`
   in `--json`). A node is **live** if its heartbeat was
   written within 10 s (three heartbeats plus the allowed clock skew), the
@@ -67,27 +70,24 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
   its heartbeat is older than the horizon. **FILL** is its app's
   resident fill: actors over actors plus `actor_room`, how many more
   residents the app could have there now (its `max-resident`, its
-  `min-resident` floor and the process's limit counted); `-` from a
-  version before placement. [Placement at wake-up](cluster.md#how-it-works) reads the rooms
+  `min-resident` floor and the process's limit counted). [Placement at wake-up](cluster.md#how-it-works) reads the rooms
   of a heartbeat first seen less than three periods ago, to choose a
   candidate, never to decide who holds an actor.
   A node not live shows `-` (a fenced or released heartbeat keeps the
-  last load it wrote, which no longer holds), and so does a node of a
-  version before 0.4.0 (`FRONT/MIN` also for a node of a version that
-  did not publish it yet). In `--json`: `actors`, `sockets`,
+  last load it wrote, which no longer holds). In `--json`: `actors`, `sockets`,
   `events_per_min`, `front_per_min`, `actor_room`, `socket_room` and
   `fill` (thousandths), `null` when unknown. Events and
   front requests are counted per process, so nodes sharing one process
   (tests) share one count. **AWAY** is how many spread actors (a big
   room's edges) the node holds whose home is another node
   ([edges return home](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)), `misplaced`
-  in `--json`; `-` from a version before 0.10.0.
+  in `--json`.
 - **Apps** come from `apps/<tenant>/<app>/current`: the deployed version and
   its `seq`, and **front** (`yes` or `no`) from that version's manifest:
   whether the app has a front (`-` when the manifest cannot be read;
   `front`, `true`, `false` or `null`, in `--json`). **Actors** is the sum over the app's live nodes that say
   their load (`-` if none does; `actors` in `--json`): while some of its
-  live nodes do not say it (an older version, or a node just started),
+  live nodes do not say it (a node just started),
   the sum leaves them out. Which version each node has picked up is not
   in the bucket (nodes follow within a few seconds). **Rebalance** says
   whether the app's spread actors are on their homes: `balanced` when
@@ -138,7 +138,8 @@ wasmkeep cluster verify --bucket s3://wasmkeep-demo --json           # for scrip
 ```
 
 With `--app acme/shop --deep`, on the small bucket of the test suite
-(in memory, hence the time):
+(in memory, hence the time; an old run: an app of today shows a higher floor and no
+lease markers):
 
 ```text
 Verifying s3://wasmkeep-demo, bodies read
@@ -187,8 +188,8 @@ What it checks:
   actor's files decode, and a sweep record names the actor its key names.
   Files are listed and counted by epoch. The count the cluster publishes
   lags by up to an hour, so a difference is shown and is not a problem.
-- **Nodes.** Each node lease decodes. A heartbeat in a format from before
-  node leases is counted, not a problem.
+- **Nodes.** Each node lease decodes. Anything else under `nodes/` is a
+  problem, but for the mark of a `wasmkeep cluster forget` (below).
 - **Lease markers and the generation floor.** The per-actor markers
   left under `leases/` are counted, never read or deleted
   ([removing them](#removing-the-per-actor-lease-markers)). The app's
@@ -261,7 +262,7 @@ holds (32 MiB of key names and ETags), which is not checked, and an app
 under restore.
 
 A `note:` line (`notes` in `--json`) is neither: it changes neither the
-verdict nor the exit code. Today there is one, for the mark a `wasmkeep
+verdict nor the exit code. One is for the mark a `wasmkeep
 cluster forget` left at `nodes/<id>` more than 5 s ago: the command did
 not finish, and no node starts under that id until it is run again. The
 mark itself is not a node and not a problem.
@@ -323,22 +324,14 @@ What it keeps in memory:
 ## Removing the per-actor lease markers
 
 Up to 0.9, creating an actor wrote one small object beside its ownership
-record, `state/<tenant>/<app>/leases/<class>/<name>`, and a whole-app
-restore wrote one per actor to keep each actor's next generation above
-its deleted history. From 0.10, once an app's upgrade is finalized at
-0.10, a node writes none, and a restore writes one object per app
-instead, the app's generation floor
-([ADR 0045](adr/0045-the-generation-floor-of-a-restored-app.md)). The
-markers that exist are still read by nodes of 0.10 when an actor is
-first acquired, until they are removed; nodes of 0.11 read none and need
-them removed ([below](#before-the-upgrade-to-011)).
+record, `state/<tenant>/<app>/leases/<class>/<name>`. No node reads or writes
+them since 0.11: one object per app, its generation floor
+([ADR 0045](adr/0045-the-generation-floor-of-a-restored-app.md)), took their
+place. **A node refuses to start for an app whose markers were never cleaned.** An
+app that a node of 0.11 or later has served has been.
 
-**The command is 0.14's: `wasmkeep cluster markers clean` was removed in
-0.15.** Nodes of 0.15 refuse an app whose markers are not cleaned, as
-0.11 to 0.14 do, and their message names the command to run with a
-`wasmkeep` of 0.14. Clean such an app with the 0.14 CLI before the
-upgrade to 0.15 ([upgrading to 0.15](deploy/upgrading-to-0.15.md#before-you-start)).
-With a `wasmkeep` of 0.10 to 0.14:
+The command that removes them, `wasmkeep cluster markers clean`, went with 0.15.
+For an app of such an old bucket, take the `wasmkeep` of 0.14:
 
 ```bash
 wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop       # counts, writes nothing
@@ -346,60 +339,34 @@ wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop --yes
 wasmkeep cluster verify --bucket s3://my-bucket --app acme/shop              # lease markers left: 0
 ```
 
-- Run it only after `wasmkeep cluster upgrade status` shows every node of
-  the app on 0.10 or later and the floor at 0.10. It is refused while the
-  app's upgrade floor is below 0.10, and while a live node of the app
-  does not announce `genfloor` (a node older than 0.10).
-- A marker the actor's ownership record carries is deleted. One that is
-  the only carrier of a generation (left by a restore before 0.10) is
-  first folded into the app's generation floor, then deleted. A per-actor
-  lease from before 0.4 that expired less than an hour ago stops the
-  command, naming it: the grace its binary ran with is not known.
-- When none is left, the generation floor says so (`markers none`: nodes
-  may ignore any marker), and nodes of 0.10 no longer read markers. A
-  node of 0.10 keeps that in memory: after a restart, its first actor
-  created reads the marker's key once more. A marker written meanwhile by a node that had not yet
-  read the finalized floor is reported: run the command again.
+- It is refused while the app's upgrade floor is below 0.10, or a live node of
+  the app is older than 0.10.
+- It loses no generation that a marker alone carries (a restore before 0.10
+  left such ones): it folds it into the app's generation floor first.
+- When none is left, the generation floor says so (`markers none`).
 - It may run with nodes live, and be interrupted and run again at any
   point. Without `--yes` it prints the counts and exits with 2.
 
 ### Before the upgrade to 0.11
 
-From 0.11 a node no longer reads markers at all: it sends no request
-under `leases/`, and seeds an actor's first ownership record from its
-history and the app's generation floor alone. **A node refuses to start
-for an app whose generation floor does not say `markers none`**, or that
-holds state and has no generation floor: it is never ready, writes no
-live lease, and its log names the command to run. It never cleans at
-start. An app that holds nothing (new, or deployed and never served; a
-front's files do not count) is given `markers none` by its first
-acquisition, once its upgrade floor is 0.10; below 0.10 its acquisitions
-fail, naming `wasmkeep cluster upgrade finalize`.
+**A node refuses to start for an app whose generation floor does not say
+`markers none`**, or that holds state and has no generation floor: it is never
+ready, writes no live lease, and its log names the command to run. It never
+cleans at start. An app that holds nothing (new, or deployed and never served;
+a front's files do not count) is given `markers none` by its first acquisition.
 
-So run the check with the new `wasmkeep` against the cluster still on
-0.10, and clean each app it names, before any node moves:
-
-```bash
-wasmkeep cluster upgrade status --bucket s3://my-bucket                    # exit 1 while one is left
-wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop --yes
-wasmkeep cluster upgrade status --bucket s3://my-bucket                    # exit 0
-```
-
-`upgrade status` lists every app's markers, dormant apps included (every
+`wasmkeep cluster upgrade status` lists every app's markers, dormant apps included (every
 app with state or a deploy under the prefix, not only those with
 registered nodes): `cleaned`, `empty` (its first node gives it `markers
 none`), `deleted`, `not cleaned` (with the command to run, or the
 finalize to finish first when its upgrade floor is below 0.10) or
 `unreadable`. It exits with 1 while any app is `not cleaned` or
 `unreadable`; `--json` gives the list under `markers`. A node refused
-this way starts once the cleanup has run: start it again. The steps,
-node by node, are on [the page for 0.11.0](deploy/upgrading-to-0.11.md).
+this way starts once the cleanup has run: start it again.
 
 A whole-app restore from a backup below 0.10 into a new app (no upgrade
 floor record, no registered node) gives it this version's floor and the
-app's generation floor, so its nodes start on it. Restored into an app
-whose nodes are still below 0.10, it writes markers as before: finalize,
-then clean.
+app's generation floor, so its nodes start on it.
 
 ## Fencing and forgetting a node
 
@@ -414,16 +381,12 @@ lease itself, under [How it works](cluster.md#how-it-works):
 - `wasmkeep cluster forget <node>` removes the lease a node left when it
   stopped cleanly, once no ownership record names it.
 
-Released leases no longer pile up: the live nodes remove them a day
-after their release, the way `cluster forget` does, once the app's
-upgrade to 0.9 is finalized. From 0.15, a `fenced` lease goes the same
+Released leases do not pile up: the live nodes remove them a day
+after their release, the way `cluster forget` does. A `fenced` lease goes the same
 way a day after its node's last write, and a `live` lease not written
 for a day is fenced first, then removed
-([how it works](cluster.md#how-it-works)). After an upgrade, run
-`wasmkeep cluster upgrade finalize`: until then the leases of the
-stopped nodes stay, and `wasmkeep_node_lease_removals_total{outcome="blocked"}`
-rises on the node that would remove them. `cluster forget` is still the
-way for an app with no live node, or with `--no-lease-removal`.
+([how it works](cluster.md#how-it-works)). `cluster forget` is
+the way for an app with no live node, or with `--no-lease-removal`.
 
 **What the removal costs.** Before it removes a lease, the removing node
 reads the ownership records of every app under the prefix, as `cluster
@@ -442,25 +405,15 @@ becomes due while a sweep runs waits for the next one.
 ## After an upgrade
 
 When every node runs the new version, check these, in this order. The
-release's upgrading page says which apply
-([0.10.0](deploy/upgrading-to-0.10.md),
-[0.11.0](deploy/upgrading-to-0.11.md)).
+release's upgrading page says what else applies.
 
 - **Finalize.** `wasmkeep cluster upgrade status` shows `finalize
-  pending`; run `wasmkeep cluster upgrade finalize --yes`. Leases and
-  markers below wait for it.
+  pending`; run `wasmkeep cluster upgrade finalize --yes` once you will not
+  go back: the next minor version needs it.
 - **Leases.** Released node leases are removed by the live nodes a day
-  after their release, once the app is finalized at 0.9 or later. Until
-  then they stay, and `wasmkeep_node_lease_removals_total{outcome="blocked"}`
-  rises. For an app with no live node, or with `--no-lease-removal`, run
+  after their release. For an app with no live node, or with
+  `--no-lease-removal`, run
   `wasmkeep cluster forget <node>` ([above](#fencing-and-forgetting-a-node)).
-- **Markers.** From 0.10, after the finalize, run `wasmkeep cluster
-  markers clean --app TENANT/APP --yes` (a `wasmkeep` of 0.10 to 0.14:
-  0.15 has no such command), then `wasmkeep cluster verify`:
-  `lease markers left: 0`, and the generation floor `markers none`
-  ([removing them](#removing-the-per-actor-lease-markers)). It must be
-  done before any node moves to 0.11, which refuses an app whose markers
-  are not cleaned ([before the upgrade to 0.11](#before-the-upgrade-to-011)).
 - **Edges.** `cluster status` shows `REBALANCE` as `paused` until the
   last node runs the new version, then `rebalancing`, then `balanced`.
   The first reason that applies is shown: `<id> drains` or `<id> not
@@ -473,15 +426,15 @@ release's upgrading page says which apply
   keeps its uncompacted history until it next writes and rests for a
   window ([history in the bucket](cluster.md#history-in-the-bucket)); nothing
   to run.
-- **Writes held by a peer.** From 0.12, after the finalize, a class may
+- **Writes held by a peer.** A class may
   be deployed with `writes = "peer-held"`
   ([what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
-  Before the finalize, or while a node lacks the `witness` word, the
-  deploy is refused naming the floor or the node, and while the app
+  While a node lacks the `witness` word, the
+  deploy is refused naming the node, and while the app
   writes version 1 ownership records it is refused naming `wasmkeep app
   format --enable`, which needs every node of the app stopped
   ([enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)).
-  Every node of 0.12 with a cluster listener announces the word; check
+  Every node with a cluster listener announces the word; check
   `cluster status` shows each live node with it before such a deploy.
 
 ## Draining a node
@@ -557,8 +510,7 @@ and some callers may see their connection close instead of these answers.
 Do not kill the node: its actors then wait 15 to about 21 s for another
 node, and [plain writes still uploading can be lost](failover-and-scaling.md#a-node-that-dies).
 
-A node with no other node to hand to (alone, or every other node draining
-or older than this feature) keeps serving its actors and reports `stuck`.
+A node with no other node to hand to (alone, or every other node draining) keeps serving its actors and reports `stuck`.
 `cluster status` warns about it. Start another node, or undrain one.
 
 ```bash
@@ -567,8 +519,7 @@ wasmkeep cluster undrain node-b --bucket s3://wasmkeep-demo   # take actors agai
 
 Nodes read a drain or an undrain within a heartbeat period (3 s): the
 command rewrites `control/changed` after its request, and nodes list the
-requests when that object changes. A request written by a CLI of 0.4.1
-or before, which does not, is read within a minute
+requests when that object changes
 ([ADR 0014](adr/0014-draining-a-node-and-moving-an-actor.md), amendment
 of 2026-11-14).
 
@@ -612,7 +563,7 @@ started without `--app`); another tenant in front is refused, asking for
 `--app`.
 
 The target must be a live node: an id no live node has is refused without
-`--force`, and a target that is draining, or too old to take moved actors,
+`--force`, and a target that is draining
 gets a warning (the request is written; the owner keeps the actor), as
 does one that serves another app.
 
@@ -629,28 +580,17 @@ may succeed, as if it had run first.
 Exit code 3 also means the request was written but the listing after
 the write failed, so it was not checked against other requests, or that
 the second listing no longer showed the request: a node may already have
-carried it out and deleted it, which is rare. After
-exit code 3, wait a few seconds and check where the actor is held
-before asking again. Do not rerun at once and do not retry it in a
-script: a node can still delete a request it listed beside the other
-one, including a new one to the same target.
-
-Once the app's upgrade to 0.14 is finalized, and no live node of the app
-is older, each request carries an id of its own in its key. A node then
-deletes exactly the request it acted on or set aside, never one written
-after its listing, so asking again is safe: after exit code 3, check
-where the actor is held and ask again if it is not where you want it,
-at once or from a script. Code 3 still means what it says above: with
-two commands at the same time, which request the nodes keep, if any, is
-theirs to decide.
+carried it out and deleted it, which is rare. Asking again is safe: each
+request carries an id of its own in its key, and a node deletes exactly the
+request it acted on or set aside, never one written after its listing. So after
+exit code 3, check in a few seconds where the actor is held, and ask again if it
+is not where you want it, from a script too.
 
 Any other error means the request was not written, although an earlier
 request for the actor may already be removed.
 
-Within a few seconds the actor's owner hands it to `node-c` (within a
-minute for a request written by a CLI of 0.4.1 or before, which does not
-rewrite `control/changed`;
-[ADR 0017](adr/0017-moving-one-actor.md)):
+Within a few seconds the actor's owner hands it to `node-c`
+([ADR 0017](adr/0017-moving-one-actor.md)):
 
 1. its WebSockets close with 1012 and their close events run;
 2. its queued events finish and are uploaded;
@@ -666,8 +606,8 @@ the move, releases the room's record, closes its sockets with 1012 (their
 close events do not run) and asks `node-c` to take it. A name that was
 never an actor is not created.
 
-- **The target** must be live, serve the same app, not be draining or
-  blocked, and run a version that takes actors (heartbeat line 11, `take`).
+- **The target** must be live, serve the same app, and not be draining or
+  blocked.
   Otherwise the request waits, tried on every heartbeat, until it expires.
 - **Not a pin.** Once idle, the actor hibernates on `node-c`, and its next
   event claims it wherever that event lands. A draining node does not act
@@ -716,7 +656,7 @@ header names the node that served one request.
 
 ## Removing the records of actors that ended before 0.15
 
-From 0.15, once an app's upgrade is finalized at 0.15, the nodes remove
+The nodes remove
 the ownership record and last history of an actor deleted (or acquired
 and never written) a day after its record was last written
 (`--ended-record-age-secs`; [ADR 0054](adr/0054-ownership-records-that-are-removed.md)).
@@ -784,12 +724,10 @@ Every node of the app reads the requests once per heartbeat (3 s):
 
 The next event to the address starts a new, empty actor; under `existing`
 it still counts as existing ([ADR 0010](adr/0010-who-may-create-an-actor.md))
-until its record is removed, a day after its last write once the app is
-finalized at 0.15 ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)):
+until its record is removed, a day after its last write
+([ADR 0054](adr/0054-ownership-records-that-are-removed.md)):
 then the name is unknown again, as on a single node.
-A node from before this release ignores the requests: during a rolling
-upgrade, a delete waits for an upgraded node to hold the actor or find it
-free. A delete cannot be undone, except from a bucket that keeps old
+A delete cannot be undone, except from a bucket that keeps old
 versions ([backup and restore](deploy/backup-and-restore.md)).
 
 ## An actor that waits for its witness
@@ -842,26 +780,8 @@ store drops the bytes given up about an hour later.
 
 ### A tenure that gets its level back
 
-From 0.13.1, once the upgrade to 0.13 is finalized (`wasmkeep cluster
-upgrade finalize`), a tenure of a `peer-held` class that lost its level gets it
-back without its actor being released. Before the finalize nothing below
-happens: a node holds its tenures as 0.12 and 0.13.0 do. A node of
-0.13.0 never does it, and may run beside nodes of 0.13.1 above that
-floor, in either direction.
-
-**Beside nodes of 0.13.0.** A tenure that has landed nothing of its own
-yet (it just took the actor over, or acquired, and its level ended before
-its first write reached the bucket) tells a store where the bucket is
-with a position of the tenure before it. The store of 0.13.0 refuses
-that. A node of 0.13.1 that announces `witness` also announces
-`witness-open` on its heartbeat, and
-such a tenure asks only a store whose node announces it now: it does not
-resume on a node of 0.13.0 (it stays strict, and is not counted as
-silent, until its first write lands or that node is upgraded), and a
-rewrite does not name one. Once a write of the tenure has landed, a node
-of 0.13.0 is asked like any other. In the moment after a node goes back
-to 0.13.0 a holder may still see the word, and one such try fails as it
-did in 0.13.0.
+A tenure of a `peer-held` class that lost its level gets it
+back without its actor being released.
 
 - **Its witness answers again** under the same store id (a restart, an
   upgrade, a network cut): the owner tells it where the bucket is and
@@ -881,8 +801,7 @@ did in 0.13.0.
   - `tail`: it took the actor over after an unclean stop, uploaded what
     the earlier witness held, and now names a witness of its own;
   - `unnamed`: its record names no witness, and one can be named now.
-    Since `0.16` every tenure of a `peer-held` class starts this way once
-    the upgrade to `0.13` is finalized: the acquisition names no witness,
+    Every tenure of a `peer-held` class starts this way: the acquisition names no witness,
     and the owner names one right after its restore, so expect one
     `unnamed` rewrite per tenure. Its writes wait for the bucket until
     then (a second or so);
@@ -900,10 +819,7 @@ did in 0.13.0.
   sooner than 10 s after it started and at most once in 5 minutes, except
   the first write of a tenure whose record names no witness, which comes
   right after its restore and counts as its start: these say when it may
-  try, not by when it is done. Beside a node of `0.13.0` (no
-  `witness-open`), a fresh tenure is not offered that node's store until
-  its own first write has landed: until then it names another, or
-  none. It tries only with every
+  try, not by when it is done. It tries only with every
   earlier write in the bucket and the bucket answering.
 
 Three kinds of tenure keep the record they have: one whose actor
@@ -923,8 +839,8 @@ nothing left to write is counted in
 `wasmkeep_witness_tenures{level="strict",reason="spent"}` while its
 level is off. It keeps the record it has, still resumes if the store it
 names answers again, and its actor's next tenure starts fresh. The
-record a tenure acquired with does not count as its "no witness" (since
-`0.16`, its acquisition names none and its holder names the witness
+record a tenure acquired with does not count as its "no witness" (its
+acquisition names none and its holder names the witness
 after the restore). So it takes a tenure that has already dropped one
 store to "no witness", named another, and lost that one too: two
 witnesses lost under one tenure, whatever the cluster's size. While a
@@ -937,11 +853,11 @@ answers again or the loss is accepted. If it shows, moving the actor
 directory is lost stays in the record until its owner has written the
 record again, which the pace above allows but does not promise by a
 given time, and which the three kinds of tenure above do not do. An
-owner lost before then leaves a takeover that waits for that store, as
-in 0.12 and 0.13.0, and `wasmkeep actor accept-loss` ends it. So does an owner lost
+owner lost before then leaves a takeover that waits for that store,
+and `wasmkeep actor accept-loss` ends it. So does an owner lost
 together with its witness.
 
-**The `witness` word.** Every node of 0.12 or later with a cluster
+**The `witness` word.** Every node with a cluster
 listener announces `witness`, opens its witness store under
 `<data_dir>/witness/` and answers the witness calls on its cluster port.
 A node without a cluster listener never does: the calls arrive on that
@@ -960,8 +876,7 @@ the node, then restart it with the word withheld.
 carries an earlier one is written only while every live node of the app
 announces `witness` (and `recorded-head`): an older node cannot read it,
 and an older format would drop the pointer. So a node that starts without
-the word (withheld, without a cluster listener, or a binary from before
-it) closes that gate for the whole app: no new tenure names a witness,
+the word (withheld, or without a cluster listener) closes that gate for the whole app: no new tenure names a witness,
 and a `peer-held` class's next tenures acknowledge at the bucket. Actors whose records carry a pointer are then
 refused at acquisition (503, retried), and the releases that must keep
 one stay pending, on every node: by design, nothing is written that
@@ -981,8 +896,7 @@ and then logs those bytes and their tenures.
 
 **Bytes whose landing was lost.** An owner tells its witness when what
 it held has landed in the bucket, a second's try, and once more when its
-hold ends. A store that missed both (it was restarting, or ran a version
-that is not told again) keeps the bytes. Each node sweeps them: a tenure
+hold ends. A store that missed both (it was restarting) keeps the bytes. Each node sweeps them: a tenure
 of an app it serves that holds bytes and that no owner or takeover has
 called about for an hour (a day before 0.18.1; counted on the node's own
 clock, from its last call or from the process's start) is looked up in the
@@ -1039,20 +953,11 @@ version has no `peer-held` class does not count, and logs neither line.
 **What a store keeps.** A tenure's directory under
 `<data_dir>/witness/tenures/` is removed once it holds nothing and a
 later tenure of the same actor is on the store; an actor's newest tenure
-there is kept, a few small files. A store written by 0.12.0, which kept
-every tenure, is cleaned at the node's first start on a later version.
-What a store holds of an app goes when its node reads the app's
+there is kept, a few small files. What a store holds of an app goes when its node reads the app's
 tombstone, and at a node's first start after the app was deleted and
 created again (`deploy --recreate`): the store keeps beside it, under
 `<data_dir>/witness-apps/`, which creation of the app it last served. A
 restore removes nothing from a store, prepared, done or called off.
-
-**Landings told outside the level** (after a tenure's level ended, and
-once more when its hold ends) are sent only to a witness that announces
-`witness-landings` on its heartbeat, which every node from this version
-does. Beside a witness of 0.12.0 an owner tells what 0.12.0 told, and
-that witness keeps the bytes of such a tenure until it is upgraded and
-the next tenure of the actor passes it.
 
 `wasmkeep cluster forget` and the removal of released node leases keep
 the lease of a node that a record names as its witness, as they keep the
@@ -1078,9 +983,7 @@ or, with flags, `wasmkeep deploy --app acme/shop --expire-after-idle
 carts=7d` (per class, kept by later deploys that do not name it;
 `carts=` removes it). The limit is a whole number and one unit, `s`,
 `m`, `h` or `d`, at least one hour. It is part of the version, so a
-rollback restores the limit the version had. A version with a limit uses
-manifest format 4: the deploy is refused while a live node of the app
-runs a version from before (its heartbeat lacks the word `ends`).
+rollback restores the limit the version had.
 
 - **Idle** means no event ran the actor's code: no request, call, alarm,
   WebSocket open, message or close. An actor with a **pending alarm** is
@@ -1097,7 +1000,7 @@ runs a version from before (its heartbeat lacks the word `ends`).
   than 1,000 idle parts, its first passes are spent on them, and other idle actors
   wait.
 - **Who collects.** One node of the app: the live node with the lowest id
-  that serves and announces `ends`, once every 10 minutes. Per class with
+  that serves, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership
   record is written when it wakes and when it hibernates, so its
   last-modified time says how long it has been idle), and a part of the
@@ -1149,9 +1052,10 @@ runs a version from before (its heartbeat lacks the word `ends`).
   actor's entry alone: with more than 10,000 pending alarms, an idle
   actor whose entry the pass did not read is acquired and restored once
   to find its alarm, which is then armed on the collecting node and keeps
-  the actor out of later passes until it is delivered. That costs one of
-  the pass's 1,000 visits (`wasmkeep_expiry_kept_total{reason="alarm"}`),
-  and again on a new collecting node; on a collecting node started with
+  the actor out of later passes until it is delivered. Such visits
+  have a cap of their own too, 1,000 a pass (`wasmkeep_expiry_kept_total{reason="alarm"}`).
+  It costs one
+  again on a new collecting node; on a collecting node started with
   `--no-alarms` (its timer fires nothing) it costs one each cycle. An
   alarm the collecting node armed and that was since cleared elsewhere
   keeps the actor out of its passes until the time it was armed for.
@@ -1214,9 +1118,8 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
    node that was serving the app when it was deleted removed that when
    it read the tombstone.
 
-The command refuses before writing anything if a live node of the app
-runs a version that ignores a tombstone (its heartbeat lacks `ends`), and
-the implicit app `default/default` (its nodes do not follow deploys): to
+The command refuses the implicit app `default/default` before writing anything
+(its nodes do not follow deploys): to
 empty that one, stop all its nodes, then remove `state/default/default/`
 from the bucket. Removed under a running node, some of its actors can answer
 503 from then on.
@@ -1231,23 +1134,20 @@ old versions ([backup and restore](deploy/backup-and-restore.md)).
 History collection, version collection and the removal of released node
 leases keep most of the bucket bounded by the live actors, the recent
 versions and the live nodes ([ADR 0012](adr/0012-bucket-garbage-collection.md)).
-Three kinds of object are not collected, or only in part. They are small
-each, but they grow with use, not with what is live, so size them:
+Three kinds of object are not collected, or only in part:
 
-- **Three objects per actor that ever ended, before 0.15.** A delete
+- **Three objects per actor that ended before 0.15.** A delete
   (`delete-self`, `wasmkeep actor delete`, idle expiry) erases the
   actor's history but keeps its reset segment, the snapshot under it and
   its ownership record, so that a later actor at the same address starts
-  at a higher generation. An app that ends 10,000 short-lived actors a
-  day adds about 30,000 objects a day. From 0.15, once the app is
-  finalized there, the nodes remove the three a day after the record's
+  at a higher generation. The nodes remove the three a day after the record's
   last write, the app's generation floor carrying the generation
-  ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)); the app
-  then keeps about a day of endings above its live actors. Actors that
-  ended before need `wasmkeep cluster records backfill`
+  ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)), so an app
+  keeps about a day of endings above its live actors. Actors that
+  ended before 0.15 need `wasmkeep cluster records backfill`
   ([above](#removing-the-records-of-actors-that-ended-before-015)).
-- **Versions a deploy left outside the chain of rollbacks**, from
-  0.14.0 only while they can still be needed or their chain is not known.
+- **Versions a deploy left outside the chain of rollbacks**,
+  only while they can still be needed or their chain is not known.
   Version collection (after each deploy, and `wasmkeep assets collect`)
   also deletes a version directory outside the current version's chain
   of previous versions once no rollback and no deploy can ever make it
@@ -1261,7 +1161,7 @@ each, but they grow with use, not with what is live, so size them:
   with their Wasm components. A collection cut short right after a
   version's manifest leaves that directory without one, and it then
   stays too.
-  From 0.14.1, a restore and an app deleted and deployed again may run
+  A restore and an app deleted and deployed again may run
   beside a deploy or `wasmkeep assets collect` of the same app: version
   and asset collection send a delete only right after a read of the app
   that found no tombstone and no restore fence and took at most 2 s,
@@ -1282,21 +1182,11 @@ each, but they grow with use, not with what is live, so size them:
   of these can take an object of a version directory an app runs, unless
   the app was restored in place meanwhile: no version id is used twice.
   Static assets are named by their content, and keep the protection
-  above. With a 0.14.0
-  `wasmkeep` on either side, do not: one delete version collection
-  already sent can still land.
-- **The leases of nodes that did not stop cleanly**, before 0.15. The
-  live nodes remove a node lease a day after a clean stop (once the
-  app's upgrade to 0.9 is finalized). Before 0.15, a lease left by a
-  crash and fenced (by a peer, `wasmkeep cluster fence` or `cluster
-  upgrade finalize`) stays, and `wasmkeep cluster forget` refuses it;
-  from 0.15 the live nodes remove it a day after its node's last write,
-  as a released one, and fence and then remove a `live` lease not
-  written for a day. A fence `wasmkeep cluster fence` created over an
-  absent lease names no app and stays. Reusing node ids across restarts
-  (the same id for the same machine or volume) still keeps `nodes/`
-  smallest.
+  above.
+- **A fence that `wasmkeep cluster fence` created over an absent lease.** It
+  names no app, and stays. The live nodes remove every other node lease, a day
+  after a clean stop or after a crashed node's last write. Reusing node ids
+  across restarts (the same id for the same machine or volume) still keeps
+  `nodes/` smallest.
 
-All three go with the app (`wasmkeep app delete`). A rule to collect the
-first may come later; until then the provider's own listing or
-inventory of the bucket shows how many there are.
+The first two go with the app (`wasmkeep app delete`).

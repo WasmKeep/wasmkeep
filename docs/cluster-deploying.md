@@ -43,13 +43,9 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
   to deploys and keeps its actors. `wasmkeep app delete` removes an app
   ([Deleting an app](cluster-operations.md#deleting-an-app)).
 
-- A bucket prefix that holds actor state written by a version before
-  0.4.0 is migrated once with `wasmkeep cluster migrate` while every node
-  is stopped ([Upgrade a cluster to 0.4.0](deploy/upgrading-to-0.4.md)).
-  The command was removed in 0.9.0: a cluster older than 0.4.0 upgrades
-  through 0.8.x first (pin the 0.8.1 binary to migrate). Until then,
-  nodes and `deploy` of this version refuse that tenant and say to
-  migrate with 0.8.1.
+- Nodes and `deploy` refuse a tenant whose actor state is still where a
+  version before 0.4.0 wrote it, and say how to move it
+  ([upgrading before 0.15](deploy/upgrading-before-0.15.md)).
 - The tenant and app names of a new app match `[a-z][a-z0-9-]{0,63}`; an
   app deployed earlier keeps its name.
 - `deploy` compiles and checks every component before uploading anything;
@@ -86,10 +82,10 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
   0 at once; measured with the bucket's timestamps against the clock of
   the machine running the command). Only versions in the current one's
   line of `previous` links are candidates, oldest first, and the pass
-  stops if `current` changes while it runs. Never collected: a version a
-  concurrent deploy is still writing, one a failed deploy left, the
-  versions a rollback stepped back from, and a version whose manifest
-  this WasmKeep cannot read. Those stay in the bucket (they are small).
+  stops if `current` changes while it runs. A version outside that
+  line, such as one a rollback stepped back from, goes later, once no deploy
+  and no rollback can make it current again ([what stays, and how
+  long](cluster-operations.md#what-the-bucket-keeps-for-good)).
 
 ### When the current version is lost
 
@@ -177,8 +173,7 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --no-front
   and its calls fail with `invalid-address`.
 - **The front's secrets stay when the front goes.** `--no-front`, or a
   `--rollback` to a version without a front, leaves the app's `_front`
-  secrets in the set: a node older than the front cannot open a set with
-  them (it refuses every event and drains), and a later front reads the
+  secrets in the set: a later front reads the
   values left. Such a deploy prints a warning while the app has secrets,
   with the two commands to run, complete but for the key file (`--key`)
   and the names: `wasmkeep secrets list --bucket ... --app ... --key
@@ -221,14 +216,6 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --no-front
   reports not ready, as for a class. `--rollback` brings back the previous
   version's front with its classes; `--no-front` makes the front's paths
   answer `404 not found`.
-- **Older nodes.** A version with a front is written as manifest format 3,
-  which a node from before 0.4.0's front cannot read (it would stay not
-  ready). `deploy` and `--rollback` refuse to make such a version current
-  while a live node of the app does not announce the capability word
-  `front` on its heartbeat; there is no `--force`. Upgrade every node
-  first. Versions without a front are written as before, with the same
-  ids. A node started without `--node-id` writes no heartbeat, so the
-  check cannot see it.
 - **A front that passes the deploy's checks and still fails** (it traps
   while handling a request rather than at instantiation, say) answers
   500 for its requests. A node that starts with a deployed front that
@@ -296,10 +283,7 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo \
   made `internal` closes its open sockets (1008) at their next message.
 - A node that reads a version it cannot apply keeps the previous one and
   reports not ready (`/_wasmkeep/ready`) until it can.
-- **`--access` with `--app`** is refused: rules come with deploys. Every
-  deploy of 0.4.0 marks the app (its `current` carries token `3`, [ADR
-  0022](adr/0022-app-owned-state-and-the-one-time-migration.md)), and a
-  node refuses to follow a `current` from an earlier version. A cluster
+- **`--access` with `--app`** is refused: rules come with deploys. A cluster
   that still passes `--access` to its nodes deploys those rules once
   (`wasmkeep deploy --app acme/shop --bucket ... --access
   monitor=existing`), then removes `--access` from their command lines;
@@ -336,14 +320,7 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   NAME`, `secrets unset --front NAME...`, and `_front <name> <length>`
   entries in `set --file`. `secrets list` shows the scope as `_front (the
   front)`. They reach the front's `env.get` over its deployed
-  configuration and under the node's `--front-env`. A `set` (or `reset`)
-  that gives the set its first `_front` entry is refused while a live
-  node of the app that reads secrets does not announce the capability
-  word `front`, with no `--force`: such a node could open none of the
-  app's secrets, and would refuse every event. `unset` and `rotate-key`
-  add no entry and are never refused. A node started without `--node-id`
-  writes no heartbeat, so the check cannot see it: upgrade such nodes
-  before using the scope.
+  configuration and under the node's `--front-env`.
 - **A node that cannot open the current secrets** refuses the app's
   events with 503 and `Retry-After`, hands its actors to a node that can,
   takes none, and reports not ready. It blocks at once on a set it cannot
@@ -363,10 +340,10 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   has the whole procedure). Deleting `current` by hand
   leaves running nodes with the set they have and restarted ones with
   none.
-- **Older nodes.** `set`, `unset` and `reset` refuse, without `--force`,
-  while a live node of the app does not read secrets (an older version, or
-  one run with `--no-secrets`): it would serve them as unset. Nodes say so
-  on heartbeat line 10; the check counts a heartbeat as live with the
+- **Nodes that do not read secrets.** `set`, `unset` and `reset` refuse, without `--force`,
+  while a live node of the app does not read secrets (one run with
+  `--no-secrets`): it would serve them as unset. Nodes say so
+  in their heartbeat; the check counts a heartbeat as live with the
   default timings, as `cluster status` does.
 - **Changing the key.** Give every node the new key as well (a second
   `--secrets-key`, one node restarted at a time), run `wasmkeep secrets
@@ -440,7 +417,7 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
 - **Losing the key.** Give every node the new key, then `wasmkeep secrets
   reset --new-key new.key --from FILE --nodes-have-new-key` writes a whole
   set without opening the current one.
-- **Moving from `--env`.** Upgrade every node, give them the key, `set`
+- **Moving from `--env`.** Give every node the key, `set`
   each name, then remove the names from the `--env` files and restart the
   nodes one at a time.
 - **Required values.** `wasmkeep deploy --requires hub=ADMIN_TOKEN,WEBHOOK_URL`

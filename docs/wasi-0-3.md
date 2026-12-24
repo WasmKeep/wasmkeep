@@ -178,10 +178,10 @@ affected. A fixed Wasmtime may then be taken out of cycle.
 
 ## Deploying with an older `wasmkeep`
 
-From this release on, a deploy, a rollback and a whole-app restore refuse
+A deploy, a rollback and a whole-app restore refuse
 any component, given, kept or brought back, that imports a `wasmkeep:*`
 interface the `wasmkeep` doing it does not link, whatever the live nodes
-announce: `class c imports wasmkeep:actor/storage-async@0.3.0, which this
-wasmkeep (0.14.0) does not link`. Use the `wasmkeep` of the nodes' release,
+announce: the error names the class, the import and the version of that
+`wasmkeep`. Use the `wasmkeep` of the nodes' release,
 or a newer one, to deploy, roll back and restore
 ([ADR 0052](adr/0052-asynchronous-variants-of-wasmkeep-actor.md), section 9).

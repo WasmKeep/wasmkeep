@@ -116,7 +116,6 @@ a different picture:
   its data on tmpfs, see below.
 - **Not measured yet:** idle memory after hibernation (WasmKeep's idle actors
   hold none), wake latency per runtime, and workerd with several processes.
-  These are next for the comparison harness.
 
 ## WasmKeep against celld, every write in a bucket
 
@@ -218,8 +217,10 @@ waits less. celld does not wait.
   on tmpfs and 4.8× on disk.
 - **One node only.** With two or more nodes, celld by default
   (`CELLD_DURABILITY=fleet`) acknowledges a write once a follower node has
-  it on disk, or once the bucket has it, whichever comes first. WasmKeep
-  has no such mode: a durable write always waits for the bucket. Three
+  it on disk, or once the bucket has it, whichever comes first. The
+  WasmKeep measured here had no such mode; since 0.12 a class may opt in
+  to one ([`peer-held`](what-saved-means.md#opt-in-to-writes-held-by-a-peer)),
+  not compared with celld. Three
   nodes are measured [below](#three-nodes-wasmkeep-against-celld).
 - **Start time is a design difference.** celld answers 77 to 97 ms after
   it starts, with its wait for the rest of a fleet turned off for this
@@ -396,7 +397,7 @@ what is left of each write once the disk is taken out.
 - **Not measured here:** nodes on separate machines, each with its own
   disk (here the network between nodes is loopback and the disk is
   shared), a cloud bucket, and mutual TLS between WasmKeep nodes
-  ([measured above](#between-nodes-plain-http-against-mutual-tls)). An
+  ([measured below](#between-nodes-plain-http-against-mutual-tls)). An
   earlier single run with a weaker check for lost writes is in
   [`2026-11-10-d2dea43-cluster-minio-tmpfs.csv`](../bench/results/2026-11-10-d2dea43-cluster-minio-tmpfs.csv).
 
@@ -567,7 +568,7 @@ and `js_work` rows within 7%.
   first compile on a node (202 ms against 704 ms from start to first
   response with an empty cache).
 - What QuickJS does not provide (Web APIs such as `fetch`, `URL`, `crypto`,
-  `console`, timers) is listed in [languages](languages.md#typescript-on-quickjs).
+  timers) is listed in [languages](languages.md#typescript-on-quickjs).
 
 ## Between nodes: plain HTTP against mutual TLS
 
@@ -1566,9 +1567,10 @@ history objects (two per actor), polled three times.
   That is longer than the one-minute interval
   [the guide](change-feed.md) uses for its cost example: on an app that
   size, a poll does not finish before the next is due.
-- **A known limit.** The poll lists the app with one listing, one page
-  after another; listing in parallel is the follow-up. Until then, a large
-  app needs a longer interval.
+- **The listing was sequential.** The build measured here listed the app
+  one page after another. Since 0.7.0 a poll after the first lists several
+  ranges at once ([the guide](change-feed.md)); that is not measured on a
+  real bucket yet.
 - The first poll writes every actor's state once and holds more in
   memory (530 MB at its peak); later polls hold about a tenth of that.
 
@@ -1598,12 +1600,13 @@ and
 
 ### How to read it
 
-- **A restore is mostly two fixed waits.** `backup restore` waits 40 s
-  after the restore fence and the latest heartbeat before writing history,
-  and, on an ordinary exit, settles 40 s before releasing its lock, so a
-  late request cannot remove a later fence
-  ([backup and restore](deploy/backup-and-restore.md)). That is up to
-  80 s of the 85 to 94 s; the copy itself is the rest. The drill's second
+- **This restore was mostly two fixed waits**, which 0.7.0 removed. In
+  0.6.0 `backup restore` waited 40 s before writing history and 40 s before
+  releasing its lock: up to 80 s of the 85 to 94 s; the copy itself is the
+  rest. It now waits only for what may still be in flight, so a restore into
+  an empty prefix does not wait
+  ([backup and restore](deploy/backup-and-restore.md)); the drill was not
+  measured again. The drill's second
   restore, of files and assets, took about as long (84 to 85 s).
 - **The build does not matter here.** The release build restored slower
   (93.7 s) than the debug build (85.4 s), one run each: the waits and the
@@ -1765,12 +1768,13 @@ reading the next frame), so overload from WebSocket senders shows as
 latency and unacknowledged messages. Only `POST` senders can be answered
 429.
 
-**Limits that decide the large sizes.** A node takes at most 1,000 sockets
-per actor and 50,000 in all ([WebSockets](concepts.md#websockets)), fixed in
-the server: a room of 10,000 or 100,000 sockets today accepts 1,000 and
-answers the rest `503`, which the rows record as `handshake_503`. Measuring
-one room past 1,000 needs those limits raised first, a server change of its
-own.
+**Limits that decide the large sizes.** By default a node takes at most
+1,000 sockets per actor and 50,000 in all
+([WebSockets](concepts.md#websockets)), and answers the rest `503`, which the
+rows record as `handshake_503`. `bench/room.sh` raises both past the cell's
+size (`--max-sockets-per-actor`, `--max-sockets-per-node`; set
+`ROOM_MAX_SOCKETS_PER_ACTOR` or `ROOM_MAX_SOCKETS_PER_NODE` for another
+limit). The trial below ran before those flags existed.
 
 ### A workstation trial
 
@@ -1805,8 +1809,8 @@ deliveries a second into 1,000 sockets at a third of a core.
   (its sends to 1,000 sockets per message: about 800,000 deliveries a
   second, latency growing to seconds), where `batch`, one frame per socket
   per batch, did not.
-- 10,000 sockets: 1,000 accepted, 9,000 answered `503` (`refused`), as the
-  limits above say. The workstation did not need any system change for it.
+- 10,000 sockets: 1,000 accepted, 9,000 answered `503` (`refused`), the
+  limits then being fixed in the server. The workstation did not need any system change for it.
 - With 2,000 HTTP senders at 1,000 messages a second, more requests waited
   than the actor's queue holds, and the node answered `429` (`http_429`,
   `node_refused_overloaded`): a clean refusal, where WebSocket senders
@@ -1980,7 +1984,9 @@ Output goes only to the explicitly supplied `--out`, written through a
 partial file on completion. Keep raw runs in scratch storage. Publish only
 reviewed, redacted evidence under `bench/results/`, named
 `<date>-<commit>-room-group-<label>.json`, following the publication-path rules
-below. R7 commits no measurements; R8 owns real-bucket capacity claims.
+below. The [0.7.0](#a-big-room-on-three-nodes-070),
+[0.8.0](#a-big-room-on-three-nodes-080) and
+[0.10.0](#a-big-room-on-three-nodes-0100) runs were made with it.
 
 ## A big room on three nodes, 0.7.0
 
@@ -1994,7 +2000,7 @@ nodes, each joined clients over 600 s, held 900 s (17 stalled readers for
 60 s), then left. Six closed-loop publishers offered 10 messages/s of 256
 bytes in total. One fresh room per step, 6,000 first, the room and its
 pusher on different nodes, moved by hand with `actor move` and checked
-with `actor where` (placement does not keep them apart yet). The target,
+with `actor where` (0.7.0 did not keep them apart by itself). The target,
 set before the run: delivery p99 under 1 s on every generator and all 10
 messages/s acknowledged.
 [Results](../bench/results/2026-11-22-43119bd-room-group-ovh-bhs-3vps-r07-room-apart.json).
@@ -2222,7 +2228,9 @@ the absence of live-allocation leaks or establish a long-run plateau.
 [Raw baseline and diagnostic data](../bench/results/2026-11-20-7b0b544-room-memory.json).
 
 The patched workstation runs paged and are not accepted RSS measurements.
-The fleet measurement of the peak-drop trim and arena cap is **pending**.
+On three nodes, the [0.8.0 room run](#a-big-room-on-three-nodes-080) saw the
+nodes back at 100-120 MB five minutes after the clients left; the peak-drop
+trim and the arena cap were not measured one without the other.
 See [the controls and their limits](reference/socket-limits.md#room-memory-after-clients-leave).
 
 ## Earlier runs
@@ -2328,8 +2336,9 @@ for other private information before staging them.
 
 ## Regression check on pull requests
 
-A pull request that changes the runtime, the server or the benchmarked
-examples runs [`scripts/bench-ab.py`](../scripts/bench-ab.py) in CI: the
+A pull request labelled `bench` that changes the runtime, the server or the
+benchmarked examples runs [`scripts/bench-ab.py`](../scripts/bench-ab.py) in
+CI: the
 base it merges into and the change are built and measured on the same
 runner, three rounds of the `instantiate`, `http` and `actors` Criterion
 suites with the two sides back to back. Each round gives a ratio per

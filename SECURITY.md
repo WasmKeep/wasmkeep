@@ -17,8 +17,8 @@ coordination with you and credit you unless you prefer otherwise.
 
 ## Supported versions
 
-WasmKeep is alpha: fixes land on `main` and ship in the next release;
-earlier releases receive none.
+WasmKeep is alpha: fixes ship in the next release, which can be a patch of the
+latest minor version. Earlier releases receive none.
 
 ## Scope
 

@@ -1,12 +1,14 @@
 # Upgrading to 0.18
 
-This page covers the upgrade from 0.17 to 0.18.0. The previous page is
-[upgrading to 0.17](upgrading-to-0.17.md).
+This page covers the upgrade from 0.17 to 0.18. The previous page is
+[upgrading to 0.17](upgrading-to-0.17.md). Go straight to the latest 0.18:
+0.18.1 to 0.18.3 change no format, and go one node at a time from 0.17.6 or from
+the version before ([what each fixes](../../CHANGELOG.md)).
 
 **One node at a time, from 0.17.6.** From an older 0.17, go to 0.17.6 first;
-from 0.16, go to 0.17.6 and finalize there. 0.18.0 is tagged only once the
-[mixed-version check](../releasing.md#the-mixed-version-check) from 0.17.6 has
-passed on it: three nodes under load, moved one at a time, one of them back to
+from 0.16, go to 0.17.6 and finalize there. The
+[mixed-version check](../releasing.md#the-mixed-version-check) from 0.17.6
+passed on 0.18.0 before its tag: three nodes under load, moved one at a time, one of them back to
 0.17 and up again. 0.18.0 changes no storage format and no WIT world, so
 components need no rebuild.
 
@@ -43,7 +45,7 @@ line of this table before the first node:
    ```bash
    wasmkeep cluster drain node-b --bucket s3://BUCKET/PREFIX
    wasmkeep cluster status --bucket s3://BUCKET/PREFIX     # until node-b is `drained`
-   # stop node-b cleanly, install 0.18.0
+   # stop node-b cleanly, install the latest 0.18
    wasmkeep cluster undrain node-b --bucket s3://BUCKET/PREFIX
    # start node-b
    ```

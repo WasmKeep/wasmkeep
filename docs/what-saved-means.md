@@ -283,24 +283,20 @@ segments as a strict class's are.
 
 A deploy of such a class is refused, saying what to do, until:
 
-- every live node of the app announces the `witness` word: it runs 0.12
-  or later, has a cluster listener (TLS), and does not withhold the word
-  (`serve --no-witness`). A node of 0.11 beside it is named;
-- the app's upgrade floor is 0.12: run `wasmkeep cluster upgrade finalize`
-  once every node runs 0.12;
+- every live node of the app announces the `witness` word: it has a
+  cluster listener (TLS), and does not withhold the word
+  (`serve --no-witness`);
 - the app writes ownership records with the recorded head: `wasmkeep app
   format --enable` (it needs the app's nodes stopped; see
   [below](#enabling-the-recorded-head-format)).
 
-Each tenure names its witness when it acquires the actor: the node with
+Each tenure names its witness right after it acquired and restored the actor: the node with
 the highest rendezvous weight for the actor among the live nodes that
 announce the word, the owner left out. A tenure with no such node is
 strict throughout, and so is one acquired while the node could not
 confirm that every live node announces the word (on a slow bucket, the
-first acquisitions after a node starts can be). In 0.12 and 0.13.0 a
-tenure keeps the level it started with: a witness that becomes available
-later is named at the actor's next tenure. Since 0.13.1, once the
-upgrade to 0.13 is finalized, a tenure gets the level back without being released: on the
+first acquisitions after a node starts can be). A
+tenure that lost the level, or had none, gets it back without being released: on the
 same witness when it answers again, or on another one that its owner
 writes into the record
 ([cluster operations](cluster-operations.md#a-tenure-that-gets-its-level-back)).
@@ -311,9 +307,7 @@ What each call means in a `peer-held` class:
   for the witness, while it answers within a second and the actor's writes
   not yet in the bucket stay within 4 MiB and 2 s. Past either bound, or
   once the witness stops answering, they wait for the bucket as a strict
-  class's do, until the witness answers again or another is named (in
-  0.12, and before the upgrade to 0.13 is finalized, until the tenure
-  ends).
+  class's do, until the witness answers again or another is named.
 - Such a wait has no deadline of its own: under a sustained backlog (a
   bucket slower than the actor's writes), a write can wait until the
   event's wall-clock limit (30 s by default). The event then fails with
@@ -350,16 +344,14 @@ What it does not promise:
   node) and later the owner stops uncleanly, the takeover waits for a
   store that never comes back, though the bucket holds everything.
   `wasmkeep actor accept-loss --node <id>` ends that wait, losing nothing
-  in that case. Since 0.13 this window is narrower, not closed: an owner
+  in that case. This window is narrow, not closed: an owner
   whose witness comes back as another store, drains, or stays away writes
   its record again to name a store that is there, or none, so only an
   owner lost before that write landed leaves the wait. That write comes
   no sooner than 10 s into a tenure and at most once in 5 minutes for
   one tenure, and for a witness that is only silent or away, after
   2 minutes; a tenure that has named every store it may (`spent`) keeps
-  the record it has. In 0.12 and 0.13.0, and until the upgrade to 0.13
-  is finalized, a record keeps naming its witness until the actor's next
-  clean release. Drain a node before you wipe its data
+  the record it has. Drain a node before you wipe its data
   directory, and keep the directory of a node you replace until its
   actors have been taken over. A drained node can still be named as the
   witness of tenures held elsewhere: once drained it logs how many
@@ -373,8 +365,7 @@ What it does not promise:
   of its own, some seconds later; a witness that is drained or upgraded
   turns the tenures that named it strict until it answers again or
   another is named: a draining witness refuses their next write, a
-  stopped one does not answer it. In 0.12 and 0.13.0, and until the
-  upgrade to 0.13 is finalized, both last until the actor's next clean release.
+  stopped one does not answer it.
 
 A batched class does not use the witness: its `exec-durable` and `flush`
 keep the bucket's acknowledgement.
@@ -386,7 +377,7 @@ available now, see [Designing for hot actors](designing-for-hot-actors.md).
 ### Enabling the recorded-head format
 
 Every app writes version 1 ownership records until the switch is made,
-an app first deployed on 0.12 included: nothing enables the format when
+a new one included: nothing enables the format when
 an app is created. The switch is per app, one way, and made only with
 the app stopped
 ([the recorded-head ownership format](cluster-upgrades.md#the-recorded-head-ownership-format)).

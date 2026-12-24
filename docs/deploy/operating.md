@@ -14,80 +14,85 @@ The reference for each is elsewhere:
 that stopped half-way is
 [Resuming destructive operations](../operations.md).
 
-## 1. An upgrade, from 0.8.1 to 0.9.0
+## 1. An upgrade, from 0.17 to 0.18
 
-[Upgrade a cluster to 0.9.0](upgrading-to-0.9.md) is the rule for this
-pair (the next one, [0.9 to 0.10](upgrading-to-0.10.md), follows the same steps), with what must be true before you start. This is one pass through
-its rolling way, one node at a time. For 0.9.0 the recommended way is to
-stop every node and start them all on 0.9.0, then finalize as below: a
-rolling upgrade is safe for data but, under load, not yet proven to meet
-the latency goal ([measured](upgrading-to-0.9.md#measured)).
+[Upgrading to 0.18](upgrading-to-0.18.md) is the rule for this
+pair, with what must be true before you start: go through its table of what can
+stop working first. This is one pass through its rolling way, one node at a
+time, from 0.17.6 to 0.18.2. The next minor version follows the same steps, by
+its own page.
 
-**Look first.** With the 0.9.0 `wasmkeep`:
+**Look first.** With the 0.18.2 `wasmkeep`:
 
 ```bash
 wasmkeep cluster status --bucket s3://wasmkeep-demo
 wasmkeep cluster upgrade status --bucket s3://wasmkeep-demo
 ```
 
-Three nodes live on 0.8.1, and no floor record, which reads as 0.8:
+Three nodes live on 0.17.6, and the floor, the oldest version allowed to serve
+the app, at 0.17. The output begins:
 
 ```text
-Upgrade of s3://wasmkeep-demo (this wasmkeep: 0.9)
+Upgrade of s3://wasmkeep-demo (this wasmkeep: 0.18)
 
 acme/shop
-  floor: none (0.8)
+  floor: 0.17
   state: one version
-  every live node runs 0.8
+  every live node runs 0.17
   NODE  VERSION  LIVE
-  a     0.8.1    yes
-  b     0.8.1    yes
-  c     0.8.1    yes
+  a     0.17.6   yes
+  b     0.17.6   yes
+  c     0.17.6   yes
 ```
 
-**Move node `a`.** Drain it, wait for `drained`, stop it, install 0.9.0,
+A lower floor means that an earlier upgrade was not finalized: do that first,
+with the 0.17.6 `wasmkeep`.
+
+**Move node `a`.** Drain it, wait for `drained`, stop it, install 0.18.2,
 withdraw the drain request, start it:
 
 ```bash
 wasmkeep cluster drain a --bucket s3://wasmkeep-demo
 wasmkeep cluster status --bucket s3://wasmkeep-demo      # until a shows STATE drained
 sudo systemctl stop wasmkeep                             # on a's machine
-# install the 0.9.0 binary on a's machine
+# install the 0.18.2 binary on a's machine
 wasmkeep cluster undrain a --bucket s3://wasmkeep-demo
 sudo systemctl start wasmkeep                            # on a's machine
 ```
 
 **Wait for `serving`.** `a` is back when `/_wasmkeep/ready` answers 200
-on it and `cluster status` lists it live, on 0.9.0, with `STATE`
+on it and `cluster status` lists it live, on 0.18.2, with `STATE`
 `serving`. If it does not come back, its log and its readiness answer
-say why: a 0.9.0 node refuses to start beside a live node more than one
-minor version away, and names that node.
+say why: a node refuses to start beside a live node more than one
+minor version away, for example, and names that node.
 
 The cluster is now mixed, which `upgrade status` says with exit code 3:
 
 ```text
 acme/shop
-  floor: none (0.8)
+  floor: 0.17
   state: mixed
-  b (0.8.1), c (0.8.1) on 0.8, a (0.9.0) on 0.9
+  b (0.17.6), c (0.17.6) on 0.17, a (0.18.2) on 0.18
   blocks a finalize: b, c
 ```
 
 `cluster status` warns that live nodes run different versions. Both are
 expected until the last node. Deploys, secrets and the rest keep working
-with the 0.9.0 `wasmkeep`; what 0.9.0 adds (a deploy with `apart-from` or
-`spread`) is refused until the finalize.
+with the 0.18.2 `wasmkeep`, but for what the upgrading page names (`actor
+restore`, for 0.18). A format that a new minor version brings is refused until
+the finalize; 0.18 brings none.
 
 **Do the same for `b`, then `c`.** After the last one:
 
 ```text
 acme/shop
-  floor: none (0.8)
+  floor: 0.17
   state: finalize pending
-  every live node runs 0.9 and the floor is 0.8: run `wasmkeep cluster upgrade finalize` to end the upgrade (no node of an older version can start after it)
+  every live node runs 0.18 and the floor is 0.17: run `wasmkeep cluster upgrade finalize` to end the upgrade (no node of an older version can start after it)
 ```
 
-Up to here any node can go back to 0.8.1, by the same steps.
+Up to here any node can go back to 0.17.6, by the same steps
+([what to undo first](upgrading-to-0.18.md#going-back)).
 
 **Finalize.** First without `--yes`, which writes nothing and exits with
 2:
@@ -97,7 +102,7 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo
 ```
 
 ```text
-acme/shop: would raise the upgrade floor from none (0.8) to 0.9; no node older than 0.9 could start after it, and going back would not be supported
+acme/shop: would raise the upgrade floor from 0.17 to 0.18; no node older than 0.18 could start after it, and going back would not be supported
 Nothing written. Pass --yes to finalize.
 ```
 
@@ -108,22 +113,22 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo --yes
 ```
 
 It writes the floor, waits one start check (about 25 s), lists the
-nodes again, and ends with `acme/shop: finalized at 0.9` and exit code
+nodes again, and ends with `acme/shop: finalized at 0.18` and exit code
 0. `upgrade status` now says `one version` and exits with 0.
 
 **When finalize refuses:**
 
 | It says | Do |
 | --- | --- |
-| `live nodes are older than 0.9: ...` | Upgrade or stop each node it names, then finalize |
-| `nodes older than 0.9 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Make sure it is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
-| `no node of this app is live, and stopped nodes name a version older than 0.9: ...` | A node left a lease of the older version. Start the app once on 0.9, then finalize. A released lease of a node that will not serve the app again: `wasmkeep cluster forget <id>`. A fenced one: finalize while a 0.9 node of the app is live |
+| `live nodes are older than 0.18: ...` | Upgrade or stop each node it names, then finalize |
+| `nodes older than 0.18 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Make sure it is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
+| `no node of this app is live, and stopped nodes name a version older than 0.18: ...` | A node left a lease of the older version. Start the app once on 0.18, then finalize. A released lease of a node that will not serve the app again: `wasmkeep cluster forget <id>`. A fenced one: finalize while a 0.18 node of the app is live |
 | `no node of this app is live, and leases were never released, nor fenced ...` | Make sure the node is stopped, run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
 | `no node of this app is live, and objects under nodes/ do not decode: ...` | Start a node of the app and finalize, or delete the object by hand once no running node writes it |
 | `no node of this app is live or registered under this prefix ...` | Start a node of the app, then finalize |
 | `live nodes run a newer version than this ...` | Finalize with that version's `wasmkeep` |
 | After the wait: `objects under nodes/ do not decode at the listing after the write ...`, exit code 1 | Find what writes each object and stop it, then delete the object by hand. The floor stays |
-| After the wait: `nodes older than the floor 0.9 are live ...`, exit code 1 | A 0.8.1 node started while the floor was written. Stop it. The floor stays |
+| After the wait: `nodes older than the floor 0.18 are live ...`, exit code 1 | A 0.17 node started while the floor was written. Stop it. The floor stays |
 
 ## 2. A `cluster verify`
 
@@ -153,6 +158,9 @@ nodes: 3 leases
 Read 18 objects (400 KiB) and listed 47 keys in 38 requests, 0.0 s.
 The bucket is whole.
 ```
+
+(The run is an old one: an app of today shows a higher floor, no lease markers and
+its generation floor.)
 
 **Read it from the bottom.** The last line is the verdict, and the exit
 code says the same:
@@ -185,7 +193,7 @@ three times, an actor with more history keys than the listing budget
 holds, or an app under `backup restore`. Run it again later.
 
 **A `note:` line is neither.** It changes neither the verdict nor the
-exit code. There is one today: a `wasmkeep cluster forget` that did not
+exit code. For example: a `wasmkeep cluster forget` that did not
 finish left its mark at `nodes/<id>`, and no node starts under that id
 until the command is run again.
 
@@ -217,10 +225,8 @@ takes OTLP over HTTP:
 wasmkeep serve ... --otlp-endpoint http://collector:4318 --trace-sample 0.01
 ```
 
-In a cluster that is being upgraded, add these flags (or the `[process]`
-keys `otlp-endpoint`, `trace-sample` and `trace-trust-incoming` of the
-node file) only after the finalize, or remove them before a node goes
-back to 0.8.1, which does not know them.
+With a node file, these are the keys `otlp-endpoint`, `trace-sample` and
+`trace-trust-incoming` under `[process]`.
 
 **What starts a trace.** A request from outside, an alarm, and each
 socket message or close. With
@@ -230,7 +236,7 @@ socket message or close. With
 run with the flag passes a client's sampled flag on to every node the
 request reaches.
 
-**What a trace holds.** Six kinds of span, all under the service name
+**What a trace holds.** Eight kinds of span, all under the service name
 `wasmkeep`, with the node's id as `service.instance.id`:
 
 | Span | What it is | Attributes worth reading |
@@ -241,6 +247,8 @@ request reaches.
 | `call` | One `actors.call`, in the event or front that made it | `class`, `actor`, `remote` (a request for it left the node), `status`, `outcome` |
 | `hop` | One request this node sent to another: a forward, a relayed WebSocket upgrade, a call, a placed request | `kind`, `node`, `peer`, `status`, `outcome`, `resent`, `carried` |
 | `bucket` | One bucket request made while handling it | `operation` (`get`, `put`, `list`, `delete`, ...), `family` (`wal`, `snapshot`, `owners`, `alarms`, ...), `outcome` |
+| `witness` | One call to the node that holds a copy of a `peer-held` class's writes | `call`, `node`, `outcome` |
+| `connect` | One call of a [connection](../connections.md) to a database or a broker | `binding`, `kind`, `outcome` |
 
 Spans carry actor names, and no request path, query string, header, body
 or bucket key.
@@ -274,8 +282,8 @@ decides whether it is sampled and the others follow, so a sampled trace
 has its spans from every node. Two things to know:
 
 - a node follows only nodes that have tracing on too. Run every node
-  with the same tracing settings; with tracing on at some nodes only, or
-  beside a 0.8.1 node during an upgrade, traces stop or split there;
+  with the same tracing settings; with tracing on at some nodes only,
+  traces stop or split at the others;
 - background work (renewals, sweeps, compaction, a drain's or a move's
   own requests to other nodes) is not traced.
 

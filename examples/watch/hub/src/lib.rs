@@ -159,8 +159,7 @@ fn monitors() -> serde_json::Value {
                 .collect()
         })
         .unwrap_or_default();
-    // One call per monitor: fine for tens of monitors, slow for thousands
-    // (see docs/dogfood.md).
+    // One call per monitor: fine for tens of monitors, slow for thousands.
     let list: Vec<serde_json::Value> = ids
         .iter()
         .map(

@@ -9,9 +9,9 @@ wit-bindgen.
 
 In this directory:
 
-- `wasmkeep.h` (includes `wasmkeep_kv.h` and `wasmkeep_workflow.h`) and
-  `wasmkeep.c`, `wasmkeep_kv.c`, `wasmkeep_wire.c`, `wasmkeep_workflow.c`:
-  the SDK. `WASMKEEP_SDK_VERSION` in `wasmkeep.h` is `"@SDK_VERSION@"`.
+- `wasmkeep.h` (includes `wasmkeep_kv.h`, `wasmkeep_workflow.h` and
+  `wasmkeep_patterns.h`) and `wasmkeep.c`, `wasmkeep_kv.c`,
+  `wasmkeep_wire.c`, `wasmkeep_workflow.c`, `wasmkeep_patterns.c`: the SDK. `WASMKEEP_SDK_VERSION` in `wasmkeep.h` is `"@SDK_VERSION@"`.
 - `gen/`: the generated bindings (`actor.h`, `actor.c`,
   `actor_component_type.o`).
 - `wit/`: the WIT they were generated from.
@@ -49,10 +49,12 @@ Then serve it with a `wasmkeep` binary of the same version:
 ## Next
 
 - [The C SDK's guide](https://github.com/WasmKeep/wasmkeep/blob/@REF@/sdks/c/README.md):
-  the API, and the key-value, queue and workflow clients.
+  the API, the key-value, queue and workflow clients, and the scaling
+  patterns' callers.
 - Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-counter),
   [chat room](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-chat-room),
-  [jobs](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-jobs).
+  [jobs](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-jobs),
+  [sharded key-value](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-sharded-kv).
 - [Languages](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/languages.md)
 
 These links go to the files of `@REF@`, the commit this archive was built

@@ -87,9 +87,15 @@ goes from an empty directory to an actor whose state survives a restart.
 - `db`: a database kept by one actor, like a Cloudflare D1 database: the
   class's handler and migrations, and the client the app's other actors
   use ([below](#a-database-kept-by-one-actor)).
-- `pg`: PostgreSQL through a connection binding the app declares, from
-  actors and fronts: `query`, `exec` and `batch` on a pool the node keeps
-  ([below](#postgresql)).
+- `blobs`: the actor's or the front's files, in the bucket or on the node's disk (`docs/files.md`
+  in the repository).
+- `directory`, `broadcast`, `aggregate`, `shard`: a map of ranges to actors, and
+  the patterns built on it: rooms past one actor, aggregation trees and
+  sharded maps.
+- `pg`, `redis`, `mysql`, `nats`: external servers through a connection binding
+  the app declares, from actors and fronts, on a pool the node keeps
+  ([PostgreSQL](#postgresql), [Redis and Valkey](#redis-and-valkey),
+  [MySQL](#mysql), [NATS](#nats)).
 - `wasi`: the WASI 0.2 bindings (the `wasip2` crate).
 
 The [API reference](https://github.com/WasmKeep/wasmkeep/blob/v0.18.3/docs/reference/api.md)
@@ -165,8 +171,7 @@ Headers are ordered pairs whose names compare without case:
 ## A database kept by one actor
 
 `db` makes one actor the owner of an app's shared tables
-(the guide is `docs/database.md` in the repository, the design ADR 0029;
-new in `0.4.2`).
+(the guide is `docs/database.md` in the repository, the design ADR 0029).
 The class mounts the handler and lists its schema; deploy it `internal`:
 
 ```rust
@@ -218,7 +223,7 @@ format: either talks to the other
 
 `pg` reaches an external PostgreSQL through a binding the app declares in
 `[connections]` (the guide is `docs/connect-postgres.md` in the
-repository, the design ADR 0032; new in `0.13.0`). The node holds the URL
+repository, the design ADR 0032). The node holds the URL
 and its password; the code names the binding. Actors and fronts alike:
 
 ```rust
@@ -255,7 +260,7 @@ let rows = pg::query_with("main", "SELECT ...", &[], &pg::Options::timeout_ms(50
   | `Timeout`, `UnknownOutcome` | may have been: `is_unknown_outcome()` | only a keyed write |
   | `TooLarge` | `batch`: nothing; `query`, `exec`: may have been (`is_unknown_outcome()`) | only a keyed write |
 
-- **Transactions across calls** (`0.15.0`): `pg::begin("main")?` lends a
+- **Transactions across calls**: `pg::begin("main")?` lends a
   connection to this event; `tx.query`, `tx.exec`, then `tx.commit()`
   (or `tx.rollback()`; dropped, it rolls back). One open per event, and
   no plain `pg::query`, `exec` or `batch` on its binding meanwhile; at
@@ -278,8 +283,8 @@ the same vectors (`src/pg/*-vectors.txt`). A component imports
 ## Redis and Valkey
 
 `redis` reaches an external Redis or Valkey through a binding of
-`kind = "redis"` (the guide is `docs/connect-redis.md` in the repository;
-new in `0.14.0`). Actors and fronts alike:
+`kind = "redis"` (the guide is `docs/connect-redis.md` in the repository).
+Actors and fronts alike:
 
 ```rust
 use wasmkeep_sdk::redis;
@@ -304,13 +309,13 @@ or function can write before returning an error. `TooLarge` means the commands r
 and only their replies are lost. Key every write (`SET ... NX`, or a
 script that checks and writes in one step; `examples/redis` shows one).
 A component imports `wasmkeep:connect/redis` only if it calls these
-functions, and is deployed only once every node carries it (0.14).
+functions, and is deployed only once every node carries it.
 
 ## MySQL
 
 `mysql` reaches an external MySQL or MariaDB through a binding of
-`kind = "mysql"` (the guide is `docs/connect-mysql.md` in the repository;
-new in `0.15.0`). The shape of `pg`, with `?` parameters:
+`kind = "mysql"` (the guide is `docs/connect-mysql.md` in the repository).
+The shape of `pg`, with `?` parameters:
 
 ```rust
 use wasmkeep_sdk::mysql::{self, params};
@@ -333,13 +338,13 @@ happened as `pg`'s do. A `batch` is one transaction, and refuses the
 statements MySQL commits on its own (`CREATE`, `ALTER`, `DROP`, ...).
 `examples/mysql` keys its writes with `INSERT IGNORE`. A component imports
 `wasmkeep:connect/mysql` only if it calls these functions, and is
-deployed only once every node carries it (0.15).
+deployed only once every node carries it.
 
 ## NATS
 
 `nats` reaches an external NATS server or cluster through a binding of
-`kind = "nats"` (the guide is `docs/connect-nats.md` in the repository;
-new in `0.15.0`): publish, and request with one reply. No subscribe.
+`kind = "nats"` (the guide is `docs/connect-nats.md` in the repository):
+publish, and request with one reply. No subscribe.
 
 ```rust
 use wasmkeep_sdk::nats;
@@ -362,7 +367,7 @@ refused it, with its codes), and the connector errors `pg`'s have, with
 `is_safe_to_retry` and `is_unknown_outcome`. Key a publish that may be
 retried with a `Nats-Msg-Id` header (`examples/nats` does). A component
 imports `wasmkeep:connect/nats` only if it calls these functions, and is
-deployed only once every node carries it (0.15).
+deployed only once every node carries it.
 
 ## Writing a front
 
@@ -375,9 +380,8 @@ inside caller, so it reaches `internal` classes. It targets the
 the actor world's storage, alarms or WebSockets, so its crate depends on
 the SDK without the default `actor` feature:
 
-```toml
-[dependencies]
-wasmkeep-sdk = { version = "0.3", default-features = false }
+```bash
+cargo add wasmkeep-sdk --no-default-features
 ```
 
 With the feature on, the component also imports the actor world and is
@@ -432,8 +436,8 @@ The `front` module has:
   `Retry-After: 1` for `failed` and `timeout`, `500` for the others, with
   a generic body (log the error's detail; do not send it to the client).
 - `is_websocket(&request)` and `hand_off(class, name, path)`: sockets
-  through the front (ADR 0027, `docs/adr/0027-sockets-through-the-front.md`,
-  from 0.4.1). `is_websocket` is true when the host marked the request as
+  through the front (ADR 0027, `docs/adr/0027-sockets-through-the-front.md`).
+  `is_websocket` is true when the host marked the request as
   a client's WebSocket upgrade (`x-wasmkeep-upgrade`, which a client
   cannot send). Answering `hand_off("room", name, "/ws?user=alice")` to
   it stops the front's instance and has the host open the socket on
@@ -442,12 +446,12 @@ The `front` module has:
   and the name first: an `internal` room trusts what the path says, and
   only an `internal` room knows every socket came through the front. If
   the room refuses, the client gets a 403 with the room's error. The
-  host strips the `x-wasmkeep-` range from every outbound HTTP answer
-  (from 0.4.1), so an upstream's answer passed on cannot hand a socket
+  host strips the `x-wasmkeep-` range from every outbound HTTP answer,
+  so an upstream's answer passed on cannot hand a socket
   off.
 - `is_channel_handshake(&request)`, `accept_channels(&request, paths,
   keep)` and `is_channel(&request)`: channels, several actors over one
-  WebSocket (ADR 0050, from 0.12.0). `accept_channels` accepts a client's
+  WebSocket (ADR 0050). `accept_channels` accepts a client's
   channel socket: its channels may name `paths` (exact, or a prefix ending
   in `/*`), and each shows the front again the handshake headers named in
   `keep`. It authorises no actor: each channel then reaches the front as
@@ -470,8 +474,9 @@ Without the `actor` feature the crate has `front`, `actors`, `env`,
 ## Versions
 
 The crate has the version of the WasmKeep server it is released with: use
-the two at the same version (`cargo add wasmkeep-sdk@0.9.0` for server
-0.5.0). It needs Rust 1.97 or later. The interface it binds to, `wasmkeep:actor@0.2.0`, is versioned on its own: the
+the two at the same version (`cargo add wasmkeep-sdk@VERSION`, with the
+number `wasmkeep --version` prints). It needs Rust 1.97 or later. The
+interface it binds to, `wasmkeep:actor@0.2.0`, is versioned on its own: the
 WIT files are in `wit/`, a copy of the ones the server is built from.
 
 ## License
@@ -495,8 +500,7 @@ unknown outcome with the same op id **before submitting another change**.
 Only the latest operation's result is retained. A map lookup is one actor
 event and sees either side of a change, never a partial change.
 
-This implements R1 of the proposed ADR only; broadcast groups and rooms
-are not provided by this module.
+Broadcast groups and rooms are in `broadcast` (below), not in this module.
 
 ### Room core (ADR 0040, R2)
 

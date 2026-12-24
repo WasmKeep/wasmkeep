@@ -46,14 +46,6 @@ No NKey, JWT or credentials file in this version. Anything else is
 refused when the secret is set, naming the binding and the reason, never
 a part of the URL.
 
-A component that calls the connector imports `wasmkeep:connect/nats`. A
-version with a `nats` binding, and such a component, are accepted only
-once every node of the app runs 0.15 or later (it announces
-`connect-nats`) and the app's upgrade floor is at 0.15 (`wasmkeep cluster
-upgrade finalize`); before that they are refused, naming what blocks. A
-node of 0.14 would read the `nats` binding as a kind it does not carry
-and refuse the whole version.
-
 NATS 2.2 or later: the node needs message headers, which carry a
 request's "no responders" status and JetStream's options.
 

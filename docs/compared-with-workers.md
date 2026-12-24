@@ -14,15 +14,12 @@ Workers strong is the platform, not the runtime.
 - **Durable actors on your own servers, with failover.** Each actor's
   SQLite database is replicated to any S3-compatible bucket, and when a
   node dies another takes its actors over. With one lease per node
-  ([ADR 0020](adr/0020-one-lease-per-node.md)), the 0.4.2 candidate
-  (`563cb94`) ran for two hours on three VPS next to the bucket: writable
-  again at 17.4 s median, 22.5 s p99 and 29.0 s maximum. Across 39 kills,
-  no acknowledged durable writes were lost or duplicated; one plain write
-  was lost ([result CSV](../bench/results/2026-11-14-563cb94-soak-ovh-bhs-3vps-2h-0.4.2-rc.csv)).
-  The older twelve-hour run (18.2 s median, 24.4 s p99 and a 90 s
-  recovery) predates the upload and
-  restore-read bounds; it remains a historical measurement
-  ([benchmarks](benchmarks.md#three-nodes-against-a-real-bucket)). workerd can
+  ([ADR 0020](adr/0020-one-lease-per-node.md)), 0.18.2
+  ran for two hours on three VPS next to the bucket: writable
+  again at 20.8 s median, 23.8 s p99 and 24.5 s maximum. Across 39 kills,
+  no acknowledged durable write was lost or duplicated; two plain writes
+  were lost
+  ([measured](benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)). workerd can
   do this too since December 2026, as an
   [experiment](https://workerd.dev/docs/cluster/): several instances share a
   bucket, and each write waits for it
@@ -34,7 +31,7 @@ Workers strong is the platform, not the runtime.
   load. The two clusters have not been measured side by side.
 - **Languages with WASI 0.2 component toolchains.** Actors implement
   WasmKeep's component interfaces and run on Wasmtime: Rust, TypeScript,
-  Python, C, Zig and Go (TinyGo). SDK capabilities and runtime tradeoffs
+  Python, C, Zig and Go. SDK capabilities and runtime tradeoffs
   vary ([languages](languages.md)). Workers are built around JavaScript;
   other languages run as WebAssembly inside a JavaScript isolate, with
   JavaScript glue.
@@ -68,7 +65,9 @@ Workers strong is the platform, not the runtime.
   once. A WasmKeep handler is synchronous: an outbound `http.fetch` blocks
   the actor until it answers, and the actor's other events wait. A batch
   of requests (`http.fetchAll`) or of actor calls (`actors.callMany`) is
-  waited for together, but not alongside other work.
+  waited for together, but not alongside other work. A class built for
+  [WASI 0.3](wasi-0-3.md), which is experimental, can wait on several things
+  at once inside one event.
 - **Hostile tenants side by side.** Cloudflare runs untrusted code from
   many customers on shared machines. WasmKeep's WebAssembly sandbox is
   strong, but a tier for tenants who do not trust each other (a process or

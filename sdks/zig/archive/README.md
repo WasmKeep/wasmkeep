@@ -9,8 +9,8 @@ building an actor needs no wit-bindgen. Needs Zig 0.17.
 
 In this directory:
 
-- `zig/`: the SDK (`wasmkeep.zig`, with `kv.zig`, `queue.zig` and
-  `workflow.zig`); `version` in `wasmkeep.zig` is `"@SDK_VERSION@"`.
+- `zig/`: the SDK (`wasmkeep.zig`, with `kv.zig`, `queue.zig`,
+  `workflow.zig`, `directory.zig`, `aggregate.zig` and `shard.zig`); `version` in `wasmkeep.zig` is `"@SDK_VERSION@"`.
 - `c/`: the C SDK it wraps, and `c/gen/`, the generated bindings.
 - `wit/`: the WIT they were generated from.
 - `scripts/componentize-core.sh`: turns the core module Zig writes into a
@@ -52,10 +52,12 @@ Then serve it with a `wasmkeep` binary of the same version:
 ## Next
 
 - [The Zig SDK's guide](https://github.com/WasmKeep/wasmkeep/blob/@REF@/sdks/zig/README.md):
-  the API, and the key-value, queue and workflow clients.
+  the API, the key-value, queue and workflow clients, and the scaling
+  patterns' callers.
 - Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-counter),
   [chat room](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-chat-room),
-  [jobs](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-jobs).
+  [jobs](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-jobs),
+  [sharded key-value](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-sharded-kv).
 - [Languages](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/languages.md)
 
 These links go to the files of `@REF@`, the commit this archive was built

@@ -88,9 +88,9 @@ shard that answered and the map version under which that shard served the
 key (the shard's own, not the caller's snapshot), when the app sends them.
 The checker fails when two shards answered one key under one map version,
 or when a key was answered under a lower version after a higher one.
-`examples/sharded-kv` sends them on every `PUT` and `GET` of a key (from
-0.16.1: `MapClient::last_answered`); a shard before 0.16.1 names no map
-version, and then the answer has no `x-shard-map`.
+`examples/sharded-kv` sends them on every `PUT` and `GET` of a key
+(`MapClient::last_answered`); a shard built with an SDK before 0.16.1 names
+no map version, and then the answer has no `x-shard-map`.
 
 ## The poller
 
@@ -161,8 +161,8 @@ and ended between two polls only moves `last_ended`: it is counted in
 ended without a measured window. Poll at 200 ms only a status call that
 asks no shard: a poller of a call that reads every shard times out under
 load, and on one idle node that call took about 300 ms a poll during a
-copy, longer than the window itself. The example's `admin/status` still
-reads every shard until the SDK's cheap call is in.
+copy, longer than the window itself. The example's `admin/status` asks only
+the keeper, the map and the change's source (`Admin::source`).
 
 ## A dry run on one node
 

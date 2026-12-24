@@ -76,6 +76,8 @@ REVIEWED_PATHS = {
     CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history"},
     # Public ingress-policy grammar and literal HTTP route examples (ADR 0036).
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
+    # Addresses of pages that went, redirected by the site.
+    "docs/book.toml": {"/dogfood.html", *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 15))},
     "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
     "bench/compare/src/main.rs": {"/actor/counter/{name}", "/counter/{name}", "/work"},
     "bench/compare/src/cluster.rs": {
@@ -116,7 +118,6 @@ REVIEWED_PATHS = {
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},
     "docs/benchmarks.md": {"/work"},
     "docs/concepts.md": {"/history?limit=20"},
-    "docs/dogfood.md": {"/monitors", "/config"},
     "docs/deploy/three-nodes.md": {"/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache"},
     "docs/deploy/front-door.md": {"/actor"},
     "docs/deploy/single-node.md": {

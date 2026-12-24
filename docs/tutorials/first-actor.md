@@ -3,10 +3,9 @@
 You will write a small actor in Rust, build it into a WebAssembly component,
 serve it with WasmKeep, and see its state survive a restart.
 
-Applies to: WasmKeep `0.9.0` (pre-alpha). Commands assume Linux; on macOS,
-build the server from source (step 1).
+Commands assume Linux; on macOS, build the server from source (step 1).
 
-**The fast path**, from `0.4.2` on: `wasmkeep new` writes a
+**The fast path:** `wasmkeep new` writes a
 project that builds and runs as it is, with its `wasmkeep.toml`, a README,
 a `.gitignore` and an `.env.local` example
 ([starting a project](#starting-a-project-with-wasmkeep-new) below):
@@ -52,7 +51,8 @@ cargo add wasmkeep-sdk
 
 `cargo add` takes the newest version: the SDK carries the version of the
 server it is released with, so keep the two the same
-(`cargo add wasmkeep-sdk@0.9.0` names one). Add to `Cargo.toml`:
+(`cargo add wasmkeep-sdk@VERSION`, with the number `wasmkeep --version`
+prints). Add to `Cargo.toml`:
 
 ```toml
 [lib]
@@ -123,8 +123,8 @@ Two traits, one macro:
 cargo build --release --target wasm32-wasip2
 ```
 
-The component is `target/wasm32-wasip2/release/visits.wasm`, close to the
-81 KB of the Rust counter, which uses the same release profile.
+The component is `target/wasm32-wasip2/release/visits.wasm`, about
+100 KB, as the Rust counter, which uses the same release profile.
 
 ## 4. Serve it
 
@@ -162,8 +162,6 @@ The count survived because it lives in the actor's database, not in memory.
 
 ## Starting a project with `wasmkeep new`
 
-From `0.4.2` on:
-
 ```bash
 wasmkeep new DIR --lang rust|typescript [--front] [--app TENANT/APP]
 ```
@@ -178,9 +176,8 @@ README it writes has the commands (`rustup target add wasm32-wasip2` or
 `npm install`, then `wasmkeep dev`, then `wasmkeep deploy`), checked by
 `crates/wasmkeep-cli/tests/new_project.rs` for every variant.
 
-The SDK is pinned to the version of the `wasmkeep` that wrote the project
-(`wasmkeep-sdk = "0.9.0"`, `"@wasmkeep/sdk": "0.9.0"`, say), the version
-every release publishes the SDKs at. A `wasmkeep` built from a clone pins
+The SDK is pinned to the version of the `wasmkeep` that wrote the project:
+every release publishes the SDKs at its own version. A `wasmkeep` built from a clone pins
 the clone's version: until that version is on crates.io and npm, build
 against the clone's SDK instead (`<clone>` its absolute path), without
 editing the project:
@@ -216,7 +213,7 @@ first). Other languages come later ([Languages](../languages.md)).
 
 ## Next
 
-- [Your first app](first-app.md) (**0.4.0 and later**): a front that
+- [Your first app](first-app.md): a front that
   serves a page and an API over an internal class, run with `wasmkeep
   dev`, deployed to a local bucket and rolled back.
 - [From one node to three](one-node-to-three.md): run three nodes on

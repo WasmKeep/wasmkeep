@@ -160,7 +160,7 @@ A very short window can cause repeated collection races and a clear failure.
 Each invocation lists the actor's prefix, downloads its snapshot and replay
 segments, and reads capture-time evidence. Historical time selection may read
 older retained segments too, and read selected segments again during replay.
-One optional GET reads the ownership hint. There is no SQL cache in this slice.
+One optional GET reads the ownership hint. There is no SQL cache.
 One small GET reads how the app stands, before anything else. With
 `--secrets-key`, an app that has no data keys costs one small listing more; an
 encrypted app costs two small GETs more, for its data key, and two for each
@@ -197,9 +197,8 @@ integers beyond 2^53 are strings to preserve their digits; non-finite REALs
 become `null`. Status and verification messages go to stderr, leaving SQL
 stdout suitable for piping.
 
-This implements the export/query slice of [ADR 0033](adr/0033-data-access-export-and-online-backup.md).
-History listing, online backup, and live actor restore are also available.
-Caching and application-only/raw export options remain future work.
+The design is [ADR 0033](adr/0033-data-access-export-and-online-backup.md).
+There is no application-only export: a file always holds the internal tables too.
 
 ## Restore one actor while its cluster runs
 
@@ -207,7 +206,7 @@ Caching and application-only/raw export options remain future work.
 --txid 4123` stages verified historical state and asks the current owner to
 replace the actor in its mailbox. Use `--at -15m` instead of `--txid`, or
 `--from s3://archive/prod --run RUN` for a backup run. The archive is opened
-with the same AWS environment as the live bucket, or, from 0.17.5, with its own
+with the same AWS environment as the live bucket, or with its own
 settings: `--from-env FILE`, the file and the refusals of
 [`backup restore --from-env`](deploy/backup-and-restore.md#an-archive-in-another-account-region-or-endpoint).
 Its key needs LIST, GET and PUT there: the run's pin (`restoring/<run>`) is the
@@ -252,9 +251,7 @@ has been collected, restore requires history retention of at least 3003 seconds
 with the default clock skew; the default 3600 seconds clears this bound.
 Shorter retention refuses restoration when the reset is missing.
 Only the `.done` outcome acknowledges restoration; the request disappearing
-alone does not. During a rolling upgrade, older nodes do not process restore
-requests or preserve their markers through deletes: finish upgrading before
-using this command.
+alone does not.
 
 ### While a restored actor waits
 

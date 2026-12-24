@@ -20,7 +20,10 @@ nodes.
 
 - **WasmKeep** answers a durable write (`exec-durable`) once the bucket
   holds it, on one node or many. A plain `exec` answers before its upload,
-  and may be lost with its node.
+  and may be lost with its node. A class can opt in to
+  [writes held by a peer](what-saved-means.md#opt-in-to-writes-held-by-a-peer):
+  a durable write then answers once a second node has it on disk, the upload
+  right behind. That mode is not in the runs below.
 - **celld** always waits. On one node, it waits for the bucket. With two or
   more nodes, by default (`fleet`), it answers once a follower node has the
   write on disk, or once the bucket has it, whichever comes first; the
@@ -48,7 +51,7 @@ on disk, unless tmpfs is named.
 ## Where WasmKeep is the better choice
 
 - **Any language, as an equal.** Actors are standard WebAssembly components
-  run by Wasmtime: Rust, TypeScript, Python, C, Zig and Go (TinyGo), with
+  run by Wasmtime: Rust, TypeScript, Python, C, Zig and Go, with
   D and MoonBit experimental ([languages](languages.md)). celld runs the
   Workers API on V8: JavaScript first, other languages as WebAssembly inside it.
 - **Less CPU and memory on one node.** On the same counter, each write in
@@ -98,7 +101,8 @@ on disk, unless tmpfs is named.
   TypeScript runs on QuickJS, an interpreter
   ([WasmKeep and Workers](compared-with-workers.md#where-workers-is-the-better-choice)).
 - **More of the platform built in.** celld comes with key-value, queues,
-  D1-style SQL and R2-style object storage. WasmKeep offers key-value,
+  D1-style SQL and R2-style object storage. WasmKeep has [files](files.md)
+  built in, and offers key-value,
   queues, workflows and a database kept by one actor as SDK patterns on
   actors ([key-value and queues](kv-and-queues.md),
   [workflows](workflows.md), [database](database.md)).
@@ -121,8 +125,7 @@ WasmKeep fits stateful apps in compiled languages, with less memory per
 actor, less CPU on one node, faster reads and encrypted traffic between
 nodes. celld fits Workers code you already
 have, and starts and takes over faster with its defaults. Which answers a
-durable write sooner on a cloud bucket is the open question, and the next
-measurement.
+durable write sooner on a cloud bucket is the open question.
 
 celld is Deno's project, and Cloudflare Workers and Durable Objects are
 Cloudflare's products, named here only to identify them

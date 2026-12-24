@@ -112,7 +112,9 @@ and a shared cloud VM: good for comparing commits, languages and
 runtimes, not for capacity claims. A three-node soak ran against R2 and OVHcloud Object Storage,
 from a desktop and from three VPS next to the bucket
 ([results](../benchmarks.md#three-nodes-against-a-real-bucket)): nothing
-lost over 36 kills in four runs. Put the nodes in the same region as the bucket: a
+lost over 36 kills in four runs, nor over 39 kills in two hours on 0.18.2
+([results](../benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)).
+Put the nodes in the same region as the bucket: a
 durable write waits for one PUT (54 ms next to it, 587 ms from a desktop
 to R2), and a failover for a restore of many GETs. The suite has not
 yet run on dedicated hardware.

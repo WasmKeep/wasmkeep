@@ -54,6 +54,16 @@ and published tag are the release record.
 [hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 [Current limits](docs/limitations.md) lists what else remains.
 
+**Already in the sources for 0.19**
+([every change](docs/changelog/unreleased.md),
+[upgrading to 0.19](docs/deploy/upgrading-to-0.19.md)):
+
+- SQL limits that stop the computation of a single row and a sort too
+  ([security](docs/security.md)).
+- A restored actor waits until calls from before its restore are over, about 31 s,
+  and `actor restore` refuses to put a shard back to before its last split or
+  merge.
+
 ## The way to 1.0
 
 WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, not by a date:
@@ -93,16 +103,9 @@ before what helps operators:
 
 In no fixed order, and with no date:
 
-- **The fixes for restoring a part of a sharded map**
-  ([#835](https://github.com/WasmKeep/wasmkeep/issues/835),
-  [#836](https://github.com/WasmKeep/wasmkeep/issues/836),
-  [#919](https://github.com/WasmKeep/wasmkeep/issues/919),
-  [#920](https://github.com/WasmKeep/wasmkeep/issues/920),
-  [#922](https://github.com/WasmKeep/wasmkeep/issues/922),
-  [#930](https://github.com/WasmKeep/wasmkeep/issues/930),
-  [#932](https://github.com/WasmKeep/wasmkeep/issues/932),
-  [#943](https://github.com/WasmKeep/wasmkeep/issues/943)), in the Rust and
-  TypeScript SDKs.
+- **The fixes for restoring a part of a sharded map**, in the Rust and
+  TypeScript SDKs. [#835](https://github.com/WasmKeep/wasmkeep/issues/835)
+  lists every known case.
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
   This is the main work for 0.19. Backups, restores and checks of an encrypted
@@ -111,12 +114,7 @@ In no fixed order, and with no date:
 - **An app's files encrypted too**, after its actor state
   ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
   Until then, files stay readable in the bucket.
-- **A limit on the computation of a single SQL row,** which no budget stops today
-  ([security](docs/security.md)), and long SQL of one app that weighs less on the
-  others. Both are in review.
-- **A restored actor that waits until calls from before its restore are over,**
-  about 31 s, and `actor restore` that refuses to put a shard back to before its
-  last split or merge. Both are in review.
+- **Long SQL of one app that weighs less on the others.**
 - **Alerts:** a node that tells you when something needs you. This needs a design
   first; today there are [metrics and a file of alert rules](docs/monitoring.md).
 
@@ -136,7 +134,7 @@ not all gate the same patch:
 
 | Track | Remaining work | Completion evidence |
 | --- | --- | --- |
-| Shard restores | Keep the newest copy of a range in the cases listed above | A reviewed compatibility contract and restore/cancellation coverage in both implementing SDKs |
+| Shard restores | Keep the newest copy of a range in the cases listed in [#835](https://github.com/WasmKeep/wasmkeep/issues/835) | A reviewed compatibility contract and restore/cancellation coverage in both implementing SDKs |
 | Moves by load | Keep the feature off by default while [#799](https://github.com/WasmKeep/wasmkeep/issues/799) remains open | Cumulative socket-budget coverage across live moves, plus ADR 0057's L1 and L4 cells passing on two releases |
 | Durable formats and upgrades | Complete the outstanding actor-local and SDK compatibility work in [#480](https://github.com/WasmKeep/wasmkeep/issues/480) | Documented migration and rollback behavior, with cross-version and cross-language tests where applicable |
 | Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |
@@ -253,12 +251,10 @@ Languages, documentation, hardening, and `0.1.0`
 ([changelog](docs/changelog/0.1.0.md)). What is left of it is under [Now](#now) and
 [Next](#next).
 
-- Languages ([tiers and numbers](docs/languages.md)). Recommended: Rust.
-  Supported: Zig, C/C++, TypeScript (QuickJS by default,
+- Languages: SDKs for Rust, TypeScript (QuickJS by default,
   [ADR 0018](docs/adr/0018-quickjs-the-default-typescript-engine.md)),
-  Python, and in `0.2.0` Go on TinyGo with a full [SDK](sdks/go).
-  Experimental, in `0.2.0`: D and MoonBit, each with an SDK, a counter
-  and a chat room; a C# counter and a standard-Go counter.
+  Python, Go, C/C++ and Zig; D, MoonBit and C# are experimental
+  ([tiers and numbers](docs/languages.md)).
 - **Installable, in `0.2.0`**: the Rust, TypeScript and Python SDKs from
   their registries (crates.io, npm, PyPI) and the Go module by its tag,
   published by the release itself ([releasing](docs/releasing.md)); the C
@@ -290,322 +286,88 @@ Languages, documentation, hardening, and `0.1.0`
   guides; an internal security review in ten parts
   ([security](docs/security.md)); the [legal basics](docs/legal.md); CI on
   every pull request, with a benchmark regression check.
-- Watch, an uptime monitor built on WasmKeep
-  ([what it taught me](docs/dogfood.md)); and in `0.2.0` a comparison
+- [Watch](examples/watch), an uptime monitor built on WasmKeep; and in `0.2.0` a comparison
   with celld on one machine
   ([WasmKeep and celld](docs/compared-with-celld.md)).
 
 ### M4: Operating a cluster
 
 Started alongside M3; what is left of it is under [Now](#now) and
-[Next](#next).
+[Next](#next). By subject, as it is today; the [changelog](CHANGELOG.md)
+says which release brought what.
 
-- Draining a node and moving one actor: `wasmkeep cluster drain` and
-  `wasmkeep actor move`
+- **Apps.** A front for each app, deployed, versioned and rolled back with
+  its classes ([ADR 0023](docs/adr/0023-the-front.md)); each app owns its
+  actors' state
+  ([ADR 0022](docs/adr/0022-app-owned-state-and-the-one-time-migration.md));
+  a [project file](docs/project-file.md), `wasmkeep.toml`, and
+  `wasmkeep new`; [files](docs/files.md) and
+  [static assets](docs/static-assets.md); rate limits per node
+  ([ADR 0036](docs/adr/0036-per-node-ingress-rate-limits.md)); several apps
+  per process ([the node file](docs/reference/node-file.md)), for one
+  owner's apps and trusted tenants.
+- **Actors that move and end.** Draining a node and moving one actor
   ([ADR 0014](docs/adr/0014-draining-a-node-and-moving-an-actor.md),
-  [ADR 0017](docs/adr/0017-moving-one-actor.md)).
-- Secrets sealed in the bucket, changed without a deploy or a restart
-  ([ADR 0016](docs/adr/0016-secrets-in-the-bucket.md)).
-- Key-value and queues as SDK patterns on actors
-  ([guide](docs/kv-and-queues.md),
-  [ADR 0015](docs/adr/0015-kv-and-queues-as-sdk-patterns.md)), in the
-  Rust, TypeScript, Python, Go, C and Zig SDKs.
-- Durable workflows as an SDK pattern ([guide](docs/workflows.md),
-  [ADR 0019](docs/adr/0019-workflows-as-an-sdk-pattern.md)): runners in
-  Rust and TypeScript, clients in the Go, Python, C and Zig SDKs.
-- In `0.3.0`, reliable enough to leave running: a request for a dead
-  node's actor waits for the takeover instead of being refused; a
-  snapshot upload and a restore are bounded, tried again and counted; a
-  request body the handler did not read no longer costs the answer;
-  WebSockets close when their node loses the actor
+  [ADR 0017](docs/adr/0017-moving-one-actor.md)); placement at wake-up
+  ([ADR 0041](docs/adr/0041-placement-at-wake-up.md)); moves by load, off by
+  default ([ADR 0057](docs/adr/0057-moving-running-actors-by-load.md));
+  deleting an actor or an app, and expiry of idle actors
+  ([ADR 0028](docs/adr/0028-actors-that-end.md)).
+- **Writes.** `strict` by default; `batched`
+  ([ADR 0034](docs/adr/0034-batched-plain-writes.md)) and `peer-held`
+  ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md))
+  per class ([what saved means](docs/what-saved-means.md)).
+- **Failover.** A request for a dead node's actor waits for the takeover
+  instead of being refused
   ([what a caller sees](docs/failover-and-scaling.md)).
-- In `0.3.0`: guides to [back up and restore](docs/deploy/backup-and-restore.md)
-  a cluster's bucket, alert rules as a
-  [file](deploy/prometheus/alerts.yml), and the app model
-  ([ADR 0021](docs/adr/0021-the-app-model.md),
-  [ADR 0022](docs/adr/0022-app-owned-state-and-the-one-time-migration.md)).
-- In `0.4.0`, an app is one thing: a front for each app, deployed,
-  versioned and rolled back with its classes
-  ([ADR 0023](docs/adr/0023-the-front.md)); each app owns its actors'
-  state, two apps never share an actor, with a one-time migration
-  ([ADR 0022](docs/adr/0022-app-owned-state-and-the-one-time-migration.md),
-  [upgrading](docs/deploy/upgrading-to-0.4.md)); a project file,
-  `wasmkeep.toml`, with classes `internal` unless it says otherwise
-  ([ADR 0026](docs/adr/0026-the-project-file.md)).
-- In `0.4.0`: load per node and per app in the metrics and in `wasmkeep
-  cluster status`; WebSocket rooms that wake where their sockets are
-  ([ADR 0024](docs/adr/0024-socket-home.md)); calling several actors at
-  once, in Rust and TypeScript first
-  ([ADR 0025](docs/adr/0025-calling-several-actors-at-once.md)); and
-  `wasmkeep cluster diagnose`, which checks a bucket
-  ([buckets](docs/deploy/buckets.md)).
-- In `0.4.1`, sockets through the front: the front hands a client's
-  WebSocket to an actor of the app, so a room class can be `internal`
-  ([ADR 0027](docs/adr/0027-sockets-through-the-front.md)); several
-  outbound HTTP requests at once in the Rust, TypeScript and Go SDKs
-  ([languages](docs/languages.md#several-outbound-requests-at-once)).
-- In `0.4.2`, actors that end
-  ([ADR 0028](docs/adr/0028-actors-that-end.md)): an operator deletes an
-  actor (`wasmkeep actor delete`) or an app (`wasmkeep app delete`), a
-  class expires actors left idle (`expire-after-idle`), and
-  `storage.delete-self-durable` returns once the delete is in the bucket.
-- In `0.4.2`, a database kept by one actor, as an SDK pattern
-  ([guide](docs/database.md),
-  [ADR 0029](docs/adr/0029-a-database-client-as-an-sdk-pattern.md)): the
-  handler, the client and migrations in Rust and TypeScript.
-- In `0.4.2`, starting a project: `wasmkeep new` writes a Rust or
-  TypeScript app with its `wasmkeep.toml`
-  ([ADR 0026](docs/adr/0026-the-project-file.md),
-  [starting a project](docs/tutorials/first-actor.md#starting-a-project-with-wasmkeep-new)),
-  a toolchain image builds every Recommended and Supported SDK's
-  components ([the toolchain image](docs/deploy/toolchain.md)), and the
-  release carries the counter prebuilt in each of those languages.
-- In `0.4.2`, an idle node lists the bucket about 13 times less
-  ([what an idle cluster asks of the bucket](docs/cluster.md#what-an-idle-cluster-asks-of-the-bucket)).
-
-- In `0.5.0`, batched plain writes, opt-in per class
-  ([ADR 0034](docs/adr/0034-batched-plain-writes.md)), with
-  `storage.flush`, manifest format 5 and strict-versus-batched soaks
-  ([measured](docs/benchmarks.md#two-hours-strict-and-batched)).
-- In `0.5.0`, data access
-  ([ADR 0033](docs/adr/0033-data-access-export-and-online-backup.md),
-  [guide](docs/actor-data-access.md)): actor export and read-only SQL,
-  online backup, backup prune, whole-app and single-actor restore, and a
-  backup and restore drill.
-- In `0.5.0`, a big-room baseline
-  ([measured](docs/benchmarks.md#one-big-room)), configurable socket
-  caps and a file-descriptor budget that counts sockets
-  ([ADR 0037](docs/adr/0037-socket-session-admission.md)).
-- In `0.5.0`, declarative per-node rate limits in `wasmkeep.toml`
-  (manifest format 6,
-  [ADR 0036](docs/adr/0036-per-node-ingress-rate-limits.md)).
-- In `0.5.0`, a recorded head on hand-over, off by default and one way
-  per app ([ADR 0035](docs/adr/0035-a-recorded-head-on-hand-over.md),
-  [upgrading](docs/deploy/upgrading-to-0.5.md)).
-- In `0.5.0`, typed TypeScript actor clients and structured errors
-  ([guide](docs/typed-clients.md)).
-- In `0.6.0`, several apps per process behind one node's three ports
-  ([ADR 0038](docs/adr/0038-several-apps-per-process.md),
-  [the node file](docs/reference/node-file.md)), for one owner's apps
-  and trusted tenants.
-- In `0.6.0`, files and static assets
-  ([ADR 0030](docs/adr/0030-files-and-static-assets.md),
-  [files](docs/files.md), [static assets](docs/static-assets.md)).
-- In `0.6.0`, the change feed to Parquet
-  ([ADR 0039](docs/adr/0039-the-change-feed.md),
-  [guide](docs/change-feed.md)).
-- In `0.6.0`, a room past one actor: a directory, a broadcast group,
-  edges and relays
-  ([ADR 0040](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md),
-  [measured](docs/benchmarks-archive.md#a-big-room-on-three-nodes-preview)). A
-  preview then; no longer one since `0.7.0`
-  ([measured](docs/benchmarks.md#a-big-room-on-three-nodes-070)).
-- In `0.6.0`, placement at wake-up, on by default
-  ([ADR 0041](docs/adr/0041-placement-at-wake-up.md),
-  [measured](docs/benchmarks.md#a-node-coming-back-with-and-without-placement)).
-- In `0.6.0`, a read-only [inspector](docs/inspector.md), typed Rust
-  clients ([guide](docs/typed-clients.md)) and a React quickstart.
-- In `0.7.0`, a room's delivery in a pusher of its own, so publishes and
-  history no longer wait on delivery rounds
-  ([ADR 0040, section 13](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#13-the-pusher-amended-2026-11-20),
-  [upgrading](docs/deploy/upgrading-to-0.7.md)).
-- In `0.7.0`, heartbeat reads that keep trusting healthy peers on a slow
-  bucket (ADR 0020 and ADR 0011, amendments of 2026-11-20).
-- In `0.7.0`, parallel change-feed listing ([guide](docs/change-feed.md)),
-  restores that wait on the bucket's clock instead of fixed periods
-  ([backup and restore](docs/deploy/backup-and-restore.md)), and
-  allocator trimming once activity drops
-  ([socket limits](docs/reference/socket-limits.md#room-memory-after-clients-leave)).
-- In `0.7.0`, metrics of mailbox wait, event and front work, alarm
-  deliveries, segment uploads and bucket requests
-  ([monitoring](docs/monitoring.md)), the idle node's GETs modelled
-  ([measured](docs/benchmarks.md#bucket-requests-at-rest)), and
-  `wasmkeep actor where` ([cluster](docs/cluster.md)).
-- In `0.7.0`, a big room measured on three nodes and a real bucket, the
-  room and its pusher on different nodes: 4,500 clients at 10 messages/s
-  with delivery p99 under 1 s, 6,000 the measured edge
-  ([measured](bench/results/2026-11-22-43119bd-room-group-ovh-bhs-3vps-r07-room-apart.json)).
-- In `0.8.0`, a big room that needs no hand placement: a room and its
-  pusher wake on different nodes by default
-  ([ADR 0041, amendment](docs/adr/0041-placement-at-wake-up.md#amendment-2026-11-22-keeping-a-room-and-its-pusher-apart)),
-  and a room's edges wake spread over the nodes
-  ([ADR 0040, section 14](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#14-edges-spread-over-the-nodes-amended-2026-11-22)).
-  Measured on three nodes and a real bucket with default placement:
-  4,500 clients at 10 messages/s with delivery p99 under 1 s, the layout
-  kept through a rolling restart; 6,000 missed narrowly
-  ([measured](docs/benchmarks.md#a-big-room-on-three-nodes-080)).
-- In `0.8.0`, an idle actor's history compacted: a snapshot at the head
-  when it hibernates, and the history below it collected a retention
-  window later
-  ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)).
-- In `0.8.0`, a quiet room's first publish after a full hibernation is
-  pushed, not fetched by every client
-  ([ADR 0040, section 13](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#13-the-pusher-amended-2026-11-20)).
-- In `0.8.0`, hardening from an internal audit of the guest boundary,
-  the cluster's signatures, uploads and local files
-  ([security](docs/security.md),
-  [upgrading](docs/deploy/upgrading-to-0.8.md)).
-- In `0.8.1`, 0.8 settled, with no format change: a `LIKE` or `GLOB`
-  pattern that could stop a node is fixed, reads of other nodes' leases
-  never trust an older copy, an idle pass stopped at its deadline
-  continues, and the mixed-version check against the previous release is
-  a release gate ([changelog](docs/changelog/0.8.1.md),
-  [upgrading](docs/deploy/upgrading-to-0.8.md)).
-- In `0.9.0`, operating without the author: a cluster upgraded from
-  `0.8.1` one node at a time, with no stop of the whole cluster, and
-  ended by `wasmkeep cluster upgrade finalize`; a node that refuses to
-  start beside a version it cannot run with, and an upgrade floor per
-  app that holds back what the previous version cannot read
-  ([ADR 0043](docs/adr/0043-rolling-upgrades.md),
-  [upgrading](docs/deploy/upgrading-to-0.9.md)). Also `wasmkeep cluster
-  verify`, a read-only check that a bucket is whole
-  ([how](docs/cluster-operations.md#verifying-a-bucket)); optional traces
-  over OTLP ([ADR 0044](docs/adr/0044-traces.md)); and `wasmkeep cluster
-  migrate` removed, with `0.8.1` the last version that carries it
-  ([changelog](docs/changelog/0.9.0.md)).
-- In `0.10.0`, a cluster that cleans up after
-  itself: released node leases removed by the live nodes a day after
-  their release ([ADR 0020](docs/adr/0020-one-lease-per-node.md),
-  amendment of 2026-11-27); a generation floor per restored app, with no
-  per-actor lease marker written and `wasmkeep cluster markers clean`
-  ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md)); and a big
-  room's edges returned to their home node after a node rejoins
-  ([ADR 0040, section 14](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home),
-  [upgrading](docs/deploy/upgrading-to-0.10.md)). Also a lease renewal
-  that no longer runs a node's lease out, `cluster status` and
-  `cluster upgrade status` reading concurrently, and fixes to
-  `actor move` and `cluster drain --process`
-  ([changelog](docs/changelog/0.10.0.md)).
-- In `0.11.0`, nothing left behind by a restart: an idle actor's
-  history compacted even when its node restarted, by one node per app
-  sweeping released ownership records
-  ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)); the
-  per-actor lease marker no longer read, with `cluster upgrade status`
-  naming every app still to clean
-  ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30));
-  aggregation trees in Rust and TypeScript, as a preview
-  ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)); and
-  a PostgreSQL target for `wasmkeep feed`
-  ([the feed guide](docs/change-feed.md),
-  [upgrading](docs/deploy/upgrading-to-0.11.md)).
-- In `0.12.0`, writes held by a peer: a class with
-  `writes = "peer-held"` acknowledges a durable write once a second node,
-  the actor's witness, holds it fsynced, the bucket's upload right
-  behind; one node lost loses no acknowledged write, and `wasmkeep actor
-  accept-loss` gives up what a lost owner and witness held together
-  ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md),
-  [what saved means](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
-- In `0.12.0`, sharding with controlled resharding, as a preview: a
-  key-value store on a map of shards, split and merged while it serves,
-  in the Rust and TypeScript SDKs, with
-  [`examples/sharded-kv`](examples/sharded-kv)
-  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md),
-  [guide](docs/kv-and-queues.md#a-store-on-a-map-preview)).
-- In `0.12.0`, channels: several actors over one WebSocket, each channel
-  decided by the app's front and with its own windows, and a bound on
-  the bytes a node's sockets hold queued
-  ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md),
-  [concepts](docs/concepts.md#channels-several-actors-over-one-socket),
-  [socket limits](docs/reference/socket-limits.md#queued-bytes)).
-- In `0.12.0`, the heartbeat formats from before node leases and
-  whole-app restore's per-actor marker writer removed, with `0.11.x` the
-  last version that carries them
-  ([upgrading](docs/deploy/upgrading-to-0.12.md)).
-- In `0.13.0`, a PostgreSQL connector: an app declares a binding in
-  `[connections]`, and its actors and front call `query`, `exec` and
-  `batch` over a pool the node keeps, the URL never in the guest, with
-  `--allow-connection` for private addresses, in the Rust and TypeScript
-  SDKs with [`examples/pg`](examples/pg) and
-  [`examples/ts-pg`](examples/ts-pg)
-  ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md),
-  [guide](docs/connect-postgres.md),
-  [upgrading](docs/deploy/upgrading-to-0.13.md)).
-- In `0.13.0`, a witness store that removes the tenures it no longer
-  needs, is told the landings it was owed, and tells a draining node
-  whether records still name it
-  ([cluster operations](docs/cluster-operations.md#an-actor-that-waits-for-its-witness)).
-- In `0.13.1`, a tenure of a `peer-held` class that gets its level back
-  without a release
-  ([cluster operations](docs/cluster-operations.md#a-tenure-that-gets-its-level-back)).
-- In `0.14.0`, components built for WASI 0.3, as experimental: an actor
-  class built for the 0.3 world runs beside 0.2 classes on a node
-  started with `--experimental-wasi-0-3`, Rust first, with
-  [`examples/counter-p3`](examples/counter-p3)
-  ([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md),
-  [WASI 0.3](docs/wasi-0-3.md)).
-- In `0.14.0`, a Redis and Valkey connector: a `kind = "redis"` binding
-  in `[connections]`, and `command`, `pipeline` and `atomic` over a pool
-  the node keeps, in the Rust and TypeScript SDKs with
-  [`examples/redis`](examples/redis) and
-  [`examples/ts-redis`](examples/ts-redis)
-  ([guide](docs/connect-redis.md),
-  [upgrading](docs/deploy/upgrading-to-0.14.md)).
-- In `0.14.0`, the Go SDK on standard Go, and outbound HTTP and the
-  key-value, queue and workflow clients for D and MoonBit, all
-  Experimental ([languages](docs/languages.md)).
-- In `0.14.0`, a move request with an id of its own, so that asking
-  `actor move` again is safe, and immutable asset names that keep their
-  bytes across deploys, both from the finalize at 0.14
-  ([upgrading](docs/deploy/upgrading-to-0.14.md)).
-- In `0.15.0`, connections fit for managed databases: several hosts per
-  URL, PostgreSQL failover, `read-only` and `pooler = "transaction"`,
-  Redis and Valkey clusters and Sentinel, and a circuit breaker and
-  metrics per binding
-  ([PostgreSQL](docs/connect-postgres.md), [Redis](docs/connect-redis.md),
-  [upgrading](docs/deploy/upgrading-to-0.15.md)).
-- In `0.15.0`, a MySQL and MariaDB connector and a NATS connector
-  (publish, JetStream acknowledgement, request/reply), and PostgreSQL
-  transactions across calls within one event, in the Rust and TypeScript
-  SDKs with [`examples/mysql`](examples/mysql) and
-  [`examples/nats`](examples/nats)
-  ([MySQL](docs/connect-mysql.md), [NATS](docs/connect-nats.md)).
-- In `0.15.0`, the ownership records of ended actors removed
-  ([ADR 0054](docs/adr/0054-ownership-records-that-are-removed.md)), the
-  passes over records and the alarm index bounded, fenced and stale node
-  leases removed, and witness stores that sweep bytes no owner will land.
-- In `0.15.0`, `cluster markers clean`, the per-actor lease and the 0.8
-  migration tombstones removed; clean with a 0.14 `wasmkeep` first
-  ([upgrading](docs/deploy/upgrading-to-0.15.md#before-you-start)).
-- In `0.15.1`, a witness whose process stops is no longer taken for one
-  that left, a deleted actor taken by a second node is removed again, and
-  a NATS request answered "no responders" no longer leaves a
-  subscription behind.
-
-- In `0.16.0`, aggregation and sharding wire contracts with shared
-  conformance vectors, Go and Python callers, shard hold/check/repair
-  tools and boundary moves; cluster-wide connection-pool limits and
-  binding-scoped connection destinations
-  ([changelog](docs/changelog/0.16.0.md),
-  [upgrading](docs/deploy/upgrading-to-0.16.md)). The scaling patterns
-  remain preview.
-- In `0.16.1`, aggregation progress under the default CPU budget,
-  cheaper alarm-index updates, fairer removal of ended actors, improved
-  shard-copy scheduling and status, outbound HTTP in Python/C/Zig, and
-  `wasmkeep build` for supported reactor modules
-  ([changelog](docs/changelog/0.16.1.md)).
-- In `0.17.0`, opt-in automatic resharding on a Rust keeper and moves of
-  running actors by load; C and Zig scaling-pattern callers; shard
-  repair that preserves copies under the documented hold procedure;
-  shared heartbeat reads, a change marker per app after finalization,
-  single-read snapshots, and connector-error hardening
-  ([changelog](docs/changelog/0.17.0.md),
-  [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
-  limitations are listed under [Next](#next); neither automatic feature is on
-  by default.
-- In `0.17.1` to `0.17.6`, fixes: moves, drains and shard repair; secrets and
-  the inspector's launch token; stricter command checks in the connectors;
-  restores straight from an archive in another account or region; and actors
-  expired or files seen after a delete
-  ([changelog](docs/changelog/0.17.6.md)).
-- In `0.18.0`, restores that check first and limits that hold: faster restores
-  of many small objects, `backup verify` that reads the files, outbound HTTP to
-  the node's own machine only when allowed, SQL that stops closer to its limits
-  ([changelog](docs/changelog/0.18.0.md),
-  [upgrading](docs/deploy/upgrading-to-0.18.md)).
-- In `0.18.1` and `0.18.2`, fixes: writes with `RETURNING` and `SAVEPOINT`;
-  `check` of a sharded map after a restore; the feed's private files; sockets
-  and requests around a move, and on a slow bucket
-  ([0.18.1](docs/changelog/0.18.1.md), [0.18.2](docs/changelog/0.18.2.md)).
+- **Backups and data.** Online backup, whole-app and single-actor restore
+  ([back up and restore](docs/deploy/backup-and-restore.md)), export and
+  read-only SQL ([guide](docs/actor-data-access.md)), a
+  [change feed](docs/change-feed.md) to Parquet and PostgreSQL, a read-only
+  [inspector](docs/inspector.md).
+- **Upgrades.** One node at a time, ended by `wasmkeep cluster upgrade
+  finalize` ([ADR 0043](docs/adr/0043-rolling-upgrades.md),
+  [how](docs/cluster-upgrades.md)).
+- **Checks and telemetry.** `cluster diagnose` for what a
+  [bucket](docs/deploy/buckets.md) does, `cluster verify` for
+  [what it holds](docs/cluster-operations.md#verifying-a-bucket);
+  [metrics, alert rules](docs/monitoring.md) and optional traces
+  ([ADR 0044](docs/adr/0044-traces.md)).
+- **Secrets** sealed in the bucket, changed without a deploy or a restart
+  ([ADR 0016](docs/adr/0016-secrets-in-the-bucket.md)).
+- **What a cluster asks of its bucket.** Idle actors' history compacted
+  ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)), ended
+  actors' records and old node leases removed
+  ([ADR 0054](docs/adr/0054-ownership-records-that-are-removed.md)), and few
+  requests at rest
+  ([what an idle cluster asks](docs/cluster.md#what-an-idle-cluster-asks-of-the-bucket)).
+- **SDK patterns.** [Key-value and queues](docs/kv-and-queues.md),
+  [workflows](docs/workflows.md), a [database](docs/database.md) kept by one
+  actor, [typed clients](docs/typed-clients.md), several calls at once
+  ([ADR 0025](docs/adr/0025-calling-several-actors-at-once.md)).
+  [Languages](docs/languages.md) says which SDK has what.
+- **Sockets.** Rooms that wake where their sockets are
+  ([ADR 0024](docs/adr/0024-socket-home.md)), sockets through the front
+  ([ADR 0027](docs/adr/0027-sockets-through-the-front.md)), several actors
+  over one WebSocket
+  ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)),
+  and a room past one actor
+  ([ADR 0040](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)):
+  4,500 clients at 10 messages/s with delivery p99 under 1 s, on three nodes
+  and a real bucket
+  ([measured on 0.8.0](docs/benchmarks.md#a-big-room-on-three-nodes-080)).
+- **Scaling patterns, in preview.** Aggregation trees
+  ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)) and
+  sharded maps, split and merged while they serve
+  ([guide](docs/kv-and-queues.md#a-store-on-a-map-preview)), by hand or,
+  opt-in, by size.
+- **Connections** ([guide](docs/connections.md)) to
+  [PostgreSQL](docs/connect-postgres.md), [MySQL and
+  MariaDB](docs/connect-mysql.md), [Redis and Valkey](docs/connect-redis.md)
+  and [NATS](docs/connect-nats.md), over a pool the node keeps, the URL never
+  in the guest.
+- **WASI 0.3 components**, experimental, beside 0.2 classes on a node started
+  with `--experimental-wasi-0-3` ([WASI 0.3](docs/wasi-0-3.md)).
 
 ## Stretch goal: the benchmark showdown
 

@@ -78,7 +78,7 @@ host.
 
 A node reaches the public addresses and the private ranges its operator
 opens with `--allow-connection`, for every binding of every app it
-serves. From 0.16 a binding may narrow that for itself:
+serves. A binding may narrow that for itself:
 
 ```toml
 [connections.cache]
@@ -125,9 +125,7 @@ allow-connection = ["10.0.1.0/24", "10.0.2.7:26379"]
 
 Use it when the node's ranges are wider than one binding needs: a
 Sentinel that is compromised or misconfigured can then name only a
-server of the binding's own list. A deploy with `allow-connection` needs
-every node of the app on 0.16 and the upgrade finalized
-([upgrading to 0.16](deploy/upgrading-to-0.16.md#where-a-bindings-credentials-may-go-allow-connection)).
+server of the binding's own list.
 
 ## Pools
 
@@ -322,9 +320,6 @@ pool-total = 40   # connections for the whole cluster
   `wasmkeep_connect_pool_raises_total{outcome}` and
   `wasmkeep_connect_no_share_total`. The design is
   [ADR 0055](adr/0055-pool-limits-for-a-whole-cluster.md).
-- A binding with a total needs every node of the app on `0.16` and the
-  upgrade finalized (`wasmkeep cluster upgrade finalize`); a deploy with
-  one is refused before that, naming what blocks.
 
 ## Compared with edge connection poolers
 
@@ -346,7 +341,7 @@ The setting here is different:
 - There is no built-in query cache. Hot data lives in the actor's own
   [SQLite database](database.md), next to its code; a cache in front of an
   outside database would trade away consistency.
-- The bound is per node, or, from 0.16, for the whole cluster with `pool-total`
+- The bound is per node, or for the whole cluster with `pool-total`
   (above). Multi-region is on demand, in the [roadmap](../ROADMAP.md).
 
 The two are not exclusive: a pooler in front of PostgreSQL works with

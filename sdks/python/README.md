@@ -248,11 +248,11 @@ limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.18.3/e
 
 ## Aggregation trees and sharded maps
 
-The callers of the scaling patterns (ADR 0047, ADR 0049), from 0.16. The
+The callers of the scaling patterns (ADR 0047, ADR 0049). The
 node classes stay Rust or TypeScript; these speak their frozen `v1` wire,
 and their tests read the shared vectors in
-[`conformance/patterns`](../../conformance/patterns/README.md)
-([guide](../../docs/kv-and-queues.md#python)).
+[`conformance/patterns`](https://github.com/WasmKeep/wasmkeep/blob/v0.18.3/conformance/patterns/README.md)
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.18.3/docs/kv-and-queues.md#python)).
 
 | Module | |
 | --- | --- |
@@ -261,7 +261,7 @@ and their tests read the shared vectors in
 | `kv` | `MapClient(class, map, route=, retry_for_ms=)`: `get`, `put`, `put_with`, `compare_and_set`, `delete`, `delete_if`, `list`. A shard's refusal is followed (the hint once, then the map) for `retry_for_ms`, then `KvError` "closed"; a failed call is never resent |
 | `shard` | `Admin(class, map)`: `setup`, `split`, `merge`, `move_boundary`, `summary`, `source`, `sizes`, `status`, `cancel`, `check`, `repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
 
-See [`examples/py-sharded-kv`](../../examples/py-sharded-kv).
+See [`examples/py-sharded-kv`](https://github.com/WasmKeep/wasmkeep/tree/v0.18.3/examples/py-sharded-kv).
 
 ## Workflows
 

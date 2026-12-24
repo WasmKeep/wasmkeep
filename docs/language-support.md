@@ -40,7 +40,7 @@ How a toolchain produces a component decides what a developer has to do and what
 | **N: native target** | The compiler or its linker writes a component, and the language's runtime calls WASI 0.2 (or 0.3) directly | The language toolchain | Rust (`wasm32-wasip2`), C / C++ (wasi-sdk's `wasm32-wasip2`), Go on TinyGo (`-target=wasip2`), C# (componentize-dotnet, NativeAOT-LLVM) |
 | **T: component-aware tool** | One tool embeds a runtime or wraps the build, and emits the component and its bindings. Several run the preview1 adapter **internally** | The tool's maintainers | TypeScript (componentize-qjs, ComponentizeJS), Python (componentize-py), standard Go (componentize-go) |
 | **M: no-WASI module** | The toolchain builds a core module with no WASI imports; `wasm-tools component embed` and `component new` wrap it without an adapter. It still needs bindings and the WIT metadata | The language toolchain plus `wasm-tools` | MoonBit |
-| **W: WasmKeep-wrapped** | The toolchain builds a WASI 0.1 reactor module that already contains the bindings; **WasmKeep's tooling** applies the preview1 adapter it pins and checks the result | WasmKeep: the adapter is pinned per release and its output is covered by the shared tests in CI | Zig, D (the SDKs' build scripts over `scripts/componentize-core.sh`); `wasmkeep build` will replace the scripts |
+| **W: WasmKeep-wrapped** | The toolchain builds a WASI 0.1 reactor module that already contains the bindings; **WasmKeep's tooling** applies the preview1 adapter it pins and checks the result | WasmKeep: the adapter is pinned per release and its output is covered by the shared tests in CI | Zig, D (the SDKs' build scripts over `scripts/componentize-core.sh`; `wasmkeep build` applies the same adapter) |
 | **A: user-run adapter** | The same conversion, but the **developer** obtains the adapter, chooses its version and runs the step | The developer | Any recipe outside WasmKeep's tooling |
 
 Precedence: when WasmKeep's tooling supplies and pins the adapter, the path is **W**; it is **A** only when the developer supplies or versions the adapter. A language whose toolchain gains a native target moves from W to N when its SDK switches (C and C++ did, with wasi-sdk's `wasm32-wasip2`).
@@ -57,11 +57,10 @@ These limits show in a language's WASI 0.3 column and its stated limits, not in 
 
 WasmKeep's build tooling is not tied to a tier. The WIT files of the WasmKeep world, the pinned adapter and the build command work for any language, Unlisted ones included.
 
-**Bring your own module or component.** The build tooling (`scripts/componentize-core.sh` today, `wasmkeep build` when it ships):
-- **validates** a component you built, and does not rewrite it;
+**Bring your own module or component.** A component you built needs no build step: `wasmkeep deploy` checks it as it is, and `wasmkeep build` refuses it rather than rewrite it. For a core module, `wasmkeep build MODULE -o OUT`:
 - **componentizes** a WASI 0.1 **reactor** core module that **already implements the actor bindings** (built from the WasmKeep WIT with a bindings generator or equivalent glue), with the pinned adapter;
-- **checks** the result against the WasmKeep world: typed imports and exports, interface versions, the core WebAssembly features the node enables, memory and ABI constraints, and the capabilities of the target node (the check `wasmkeep deploy` already runs);
-- **reports** what is missing by name: an import the node does not provide and, when it comes from the adapter, the WASI 0.1 call that pulled it in; an export the world requires.
+- **checks** the result as `wasmkeep deploy` checks a class: its imports, the compile with the core WebAssembly features the node enables, and the link against the WasmKeep world. What depends on the live nodes is judged at deploy;
+- **refuses** with a named error (`missing-bindings`, `unresolved-imports`, `deploy-check-failed`, ...), and then writes nothing.
 
 What it never does:
 - create missing behaviour: no stubbed or trapping imports, no generated exports;

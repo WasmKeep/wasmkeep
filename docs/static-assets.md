@@ -72,8 +72,7 @@ For a missing file, `not-found` selects:
 Ordinary files use `public, max-age=0, must-revalidate`. Files under
 `immutable` prefixes use `public, max-age=31536000, immutable`: use
 content-hashed filenames there. Deploy refuses changed bytes at a name
-that the preceding version declared immutable. Once the app's upgrade to
-0.14 is finalized, it also refuses them at a name any earlier version
+that the preceding version declared immutable, or that any earlier version
 served immutable, even after a deploy that dropped the prefix or removed
 the name: the deploy carries those names in the assets index (the
 newest 20,000; a deploy that drops older ones says so). Give changed
@@ -138,8 +137,6 @@ has no previous index, and writes nothing to a bucket.
 
 ## Repair, rollback and collection
 
-Assets use manifest format 7 and require every live node to announce
-`assets`; [upgrade the nodes first](deploy/upgrading-to-0.6.md#static-assets).
 A rollback restores assets together with the front and classes. Each app
 has its own disk cache under `<data-dir>/assets/<tenant>/<app>/`; all apps
 share the process's cache limit and eviction order. Asset

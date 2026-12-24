@@ -22,7 +22,7 @@ From the repository root:
 (cd sdks/typescript && npm ci)
 (cd examples/ts-page-views && npm ci && npm run build)
 examples/go-page-views/build.sh   # TinyGo 0.45 (see build.sh)
-cargo run -j 4 -p wasmkeep-cli -- serve \
+cargo run -p wasmkeep-cli -- serve \
   --actor app=examples/go-page-views/page-views.wasm \
   --actor leaf=examples/ts-page-views/leaf.wasm \
   --actor sum=examples/ts-page-views/sum.wasm \
