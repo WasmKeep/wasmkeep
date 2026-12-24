@@ -1684,7 +1684,9 @@ from A1 to A10, it is here.
   next reading.
 - **`drop`** is refused when the shard holds more rows than the count
   sent, not merely another count: a drop resumed after a lost answer
-  finds fewer.
+  finds fewer. The count is the one the operator gives. Up to 0.18.2
+  `Admin::clear_aside` ignored it, and sent what `check` counted at that
+  moment.
 - **TypeScript** has the policy, its bounds, its wire and the pure
   decision (`shard-auto.ts`, the same `policy-vectors.txt`), and the
   `Admin` calls; its keeper runs no policy yet: a TypeScript class

@@ -809,10 +809,12 @@ impl Admin {
     /// never opened (a target's, set aside with its change) is not reopened
     /// while another shard holds a range over it (#835). Runs
     /// `check` first (with the bucket's highest shard number, as
-    /// [`Admin::repair`]) and sends the count of rows it reported, so rows
-    /// written since are never deleted. Deleting is the one deletion outside
-    /// a change: the rows of an `aside` range set aside because two shards
-    /// took writes may be the only copy of some of them.
+    /// [`Admin::repair`]). Deleting is the one deletion outside a change:
+    /// the rows of an `aside` range set aside because two shards took writes
+    /// may be the only copy of some of them. So it is refused, with nothing
+    /// deleted, when the range holds more rows than the count you give
+    /// ([`auto::AsideHow::Drop`]). If it stops before the end, make the same
+    /// call again.
     #[cfg(feature = "actor")]
     pub fn clear_aside(
         &self,
@@ -1137,7 +1139,7 @@ pub(crate) fn aside_decision(
             }
             auto::AsideHow::Reopen
         }
-        auto::AsideHow::Drop { .. } => {
+        auto::AsideHow::Drop { rows: seen } => {
             // No line that blocks, and every part of the range served
             // by the shard the map names there.
             if !report.clean() {
@@ -1162,11 +1164,18 @@ pub(crate) fn aside_decision(
                     "another shard does not serve all of the range".into(),
                 ));
             }
-            auto::AsideHow::Drop {
-                rows: rows.ok_or_else(|| {
-                    Error::Refused("the store does not count the range's rows".into())
-                })?,
+            let now = rows.ok_or_else(|| {
+                Error::Refused("the store does not count the range's rows".into())
+            })?;
+            // More than the operator saw: some were never looked at. Fewer
+            // goes on, since a drop that stopped half way leaves fewer, and
+            // the same call must be able to finish it.
+            if now > seen {
+                return Err(Error::Refused(auto::more_rows(now, seen)));
             }
+            // What `check` counted just now: the shard refuses rows that
+            // came since.
+            auto::AsideHow::Drop { rows: now }
         }
     };
     Ok((hi, how))
