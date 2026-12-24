@@ -8,6 +8,7 @@
 - Amended 2026-11-19 (0.7.0): an event's end leaves a delivery in flight for the same time alone, a covered or dropped delivery is delivered again, a local redelivery of a time the hold already ran skips the stale-hint clear, and that clear's DELETEs run off the mailbox. See "Amendment of 2026-11-19" below.
 - Amended 2026-11-20 (0.7.0): what `on-alarm` sets or clears is its new alarm, the delivered time included; only an alarm it left untouched is cleared after delivery, and inside `on-alarm` `get-alarm` answers none until the handler touches the alarm. See "Amendment of 2026-11-20" below.
 - Amended 2026-12-18: an alarm moved later by less than a window, the sweep period or the overdue age (a lease period plus grace) if that is shorter, keeps its earlier entry; a delivery that finds its alarm not yet due writes the true entry. An entry is never kept later than its alarm. See "Amendment of 2026-12-18" below.
+- Amended 2026-12-23 (2): a swept entry of an actor with nothing in the bucket no longer writes its ownership record at every try, and is removed once no upload that names it can still land. See "Second amendment of 2026-12-23" below.
 - Date: 2026-11-03
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -651,3 +652,39 @@ applies to it.
   sweep, meeting an entry at the committed time while the state names one
   kept earlier, first writes the true entry, as the server's delivery
   does. Every earlier mutant of both models is still caught.
+
+## Second amendment of 2026-12-23: an entry with nothing left behind it
+
+An entry can outlive its actor: a node killed between an upload and its DELETE
+leaves one, and the actor is then deleted and its record and history removed
+([ADR 0054](0054-ownership-records-that-are-removed.md)). When it came due it
+was delivered: the actor acquired, nothing found in the bucket, and the entry
+kept, since nothing told it from the entry of a first upload still on its way.
+It was tried again after the longest backoff, five minutes, for ever, and each
+try wrote the ownership record, which so never grew old enough to be removed.
+
+- **What tells them apart is time.** Only an upload of the entry's own hold can
+  still make a state that names it: any other hold that finds the bucket empty
+  lists its alarm under a fresh key before its first upload (above). A record
+  that names nobody, at the entry's generation or above, was written after that
+  hold ended. A request sent before that lands within `late_landing` (the
+  bucket client's request timeout, 30 s by default) and the clock skew, the
+  bound a delete's second erase rests on.
+- **A swept delivery reads before it acquires.** The record names nobody and
+  points at no witness, the bucket has no history of the actor, this node has no
+  database of it: then nothing is acquired or written. The entries due then, of
+  generations up to the record's, are removed once the record is older than that
+  bound; until then they wait for the longest backoff. Anything else is
+  delivered as before, a read that fails included.
+- **An absent record is delivered as before, once.** That writes one, and the
+  next try ends as above; the record goes later, as ADR 0054 says.
+- **A legacy entry has no generation:** it stays, tried again after the longest
+  backoff, now without a write.
+- **What it costs:** one GET, and one LIST if the record names nobody, for each
+  alarm a sweep delivers.
+
+Checked by cluster tests
+(`a_leftover_entry_of_an_erased_actor_goes_with_one_write_of_its_record`,
+`an_entry_stays_while_a_first_upload_may_still_land`) and by
+`sim/tests/madsim_alarm_index.rs`, with a first upload applied up to 6 s after
+it was sent: removing at once is caught, waiting 7 s loses no entry.

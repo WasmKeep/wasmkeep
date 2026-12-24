@@ -1612,3 +1612,117 @@ async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
     wait_unindexed(&shared, name, Duration::from_secs(5)).await;
     drop(a);
 }
+
+/// Puts an entry of `class/name`, due ten seconds ago, as a hold at
+/// `generation` that was killed before its DELETE left it.
+async fn leave_an_entry(store: &Arc<dyn ObjectStore>, name: &str, generation: u64) {
+    use object_store::ObjectStoreExt as _;
+    let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    let entry = test_key(
+        Family::Alarms,
+        &format!("{:015}/t.t/{hex}/{generation:020}-ab", epoch_ms() - 10_000),
+    );
+    store
+        .put(
+            &object_store::path::Path::from(entry),
+            object_store::PutPayload::new(),
+        )
+        .await
+        .unwrap();
+}
+
+/// An actor was deleted and its record and history removed since (ADR 0054);
+/// an entry of its alarm was left by a node killed before its DELETE. The
+/// entry goes, and the record is written once more at most: it used to be
+/// delivered again at every longest backoff, for ever, each time a write of
+/// the record, which so never grew old enough to be removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_entry_of_an_erased_actor_goes_with_one_write_of_its_record() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = super::removal::removing("a", data.path(), &store, |config| {
+        config.alarm_retry_max = Duration::from_secs(2);
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.late_landing = Duration::from_millis(500);
+        // Several tries apart, as the hours it is in production.
+        cluster.ended_record_age = Duration::from_secs(8);
+    })
+    .await;
+    settle().await;
+    let call = "/actor/v/maker/call?to=t/erased&path=%2Fdurable";
+    let r = send(a.addr, "POST", call, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.body);
+    let generation = owner_record(&store, "erased").await.unwrap().1;
+    let r = send(a.addr, "POST", "/actor/t/erased/delete-durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let gone = async || {
+        super::removal::owners_key(&store, "t", "erased")
+            .await
+            .is_none()
+    };
+    super::removal::within("erased", Duration::from_secs(40), gone).await;
+
+    leave_an_entry(&store, "erased", generation).await;
+    let mut generations = std::collections::BTreeSet::new();
+    let started = std::time::Instant::now();
+    while !index_entries_for(&store, "erased").await.is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the entry stays; the record was written at {generations:?}"
+        );
+        if let Some((_, generation)) = owner_record(&store, "erased").await {
+            generations.insert(generation);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(generations.len() <= 1, "written again: {generations:?}");
+    assert!(actor_keys(&store, "erased").await.is_empty());
+    // And the record goes for good.
+    super::removal::within("erased again", Duration::from_secs(40), gone).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(gone().await, "written again after its removal");
+}
+
+/// The same entry while a first upload of its hold may still be on its way:
+/// it stays, however often it is tried, and no try writes the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_stays_while_a_first_upload_may_still_land() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&store, "default", "default").await;
+    let data = tempfile::tempdir().unwrap();
+    let a = node_configured(
+        "a",
+        data.path(),
+        &store,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config: &mut ActorConfig| {
+            config.alarm_retry_max = Duration::from_millis(500);
+            config.cluster.as_mut().unwrap().late_landing = Duration::from_secs(6);
+        },
+    )
+    .await;
+    settle().await;
+    leave_an_entry(&store, "coming", 1).await;
+    super::removal::within("the first try", Duration::from_secs(15), async || {
+        matches!(owner_record(&store, "coming").await, Some((None, _)))
+    })
+    .await;
+    let written = owner_record(&store, "coming").await;
+    let released = std::time::Instant::now();
+    while released.elapsed() < Duration::from_secs(4) {
+        assert_eq!(index_entries_for(&store, "coming").await.len(), 1);
+        assert_eq!(owner_record(&store, "coming").await, written);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    super::removal::within("the entry goes", Duration::from_secs(20), async || {
+        index_entries_for(&store, "coming").await.is_empty()
+    })
+    .await;
+    assert_eq!(owner_record(&store, "coming").await, written);
+    assert!(actor_keys(&store, "coming").await.is_empty());
+    drop(a);
+}
