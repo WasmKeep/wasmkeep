@@ -32,7 +32,8 @@
     while that change still has a step to do. Once it has ended nothing can tell, and a
     clean `check` proves nothing: compare with an export from before the restore.
   - **Do not put one shard back to before the last split or merge that moved its rows**
-    ([the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+    ([the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+    [#1002](https://github.com/WasmKeep/wasmkeep/pull/1002)).
 - **On a bucket slower than 250 ms, a request that reaches another node than its
   actor's no longer waits twice,** and a new actor can again wake on a lighter
   node ([#987](https://github.com/WasmKeep/wasmkeep/pull/987)).
