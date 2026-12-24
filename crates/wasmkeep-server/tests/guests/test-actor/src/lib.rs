@@ -638,6 +638,10 @@ impl http::Guest for TestActor {
                     .join(" | ")
             }
             (Method::Post, "/durable") => {
+                // `alarm`: set in the same event, that many ms from now.
+                if query_param(&full, "alarm").is_some() {
+                    alarms::set_alarm(now_ms() + u64::try_from(num("alarm")).unwrap_or(0));
+                }
                 let r = storage::exec_durable(
                     "INSERT INTO config (key, value) VALUES ('durable', 1)
                      ON CONFLICT (key) DO UPDATE SET value = value + 1",

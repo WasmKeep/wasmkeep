@@ -81,8 +81,11 @@ struct Sent {
 #[derive(Debug)]
 struct Current {
     trace: TraceId,
-    /// `/<class>/<name>`, as every key of an actor holds it.
+    /// `/<class>/<name>`, as every key of an actor holds it but those of
+    /// the alarm index.
     actor: String,
+    /// `/<class>.t/<name as hex>`, as those do.
+    alarms: String,
 }
 
 #[derive(Debug)]
@@ -108,9 +111,9 @@ impl Log {
     /// of a cold address's record is given up after a while).
     fn start(self: &Arc<Self>, node: &'static str, operation: &'static str, key: &str) -> InFlight {
         let traced = TRACED.take();
-        let own = lock(&self.current)
-            .as_ref()
-            .is_some_and(|c| traced == Some(c.trace) || of_actor(key, &c.actor));
+        let own = lock(&self.current).as_ref().is_some_and(|c| {
+            traced == Some(c.trace) || of_actor(key, &c.actor) || of_actor(key, &c.alarms)
+        });
         let turn = if own && matches!(self.pace, Pace::Turns) {
             let mut arrived = lock(&self.arrived);
             *arrived = Instant::now();
@@ -231,7 +234,13 @@ impl SpanProcessor for Marks {
             TRACED.set(Some(data.span_context.trace_id()));
         }
     }
-    fn on_end(&self, _: SpanData) {}
+    /// A DELETE's span begins only once it is answered: nothing took its
+    /// mark, which the next request on this thread must not.
+    fn on_end(&self, span: SpanData) {
+        if span.name == "bucket" {
+            TRACED.set(None);
+        }
+    }
     fn force_flush(&self) -> OTelSdkResult {
         Ok(())
     }
@@ -506,6 +515,10 @@ impl Bed {
         *lock(&self.log.current) = Some(Current {
             trace,
             actor: format!("/{class}/{name}"),
+            alarms: format!(
+                "/{class}.t/{}",
+                wasmkeep_cluster::alarm_index::encode_name(name)
+            ),
         });
         let started = Instant::now();
         let answer = run(trace).await;
@@ -794,6 +807,53 @@ pub(crate) async fn slow(bed: &Bed, name: &str) -> Observed {
     *lock(&bed.log.quiet) = Duration::from_millis(400);
     let seen = bed.request(SLOW, (&bed.b, &bed.a), actor, READ).await;
     *lock(&bed.log.quiet) = QUIET;
+    seen
+}
+
+/// The operations [`alarms`] runs.
+pub(crate) const ALARMS: [&str; 4] = [
+    "event that sets its alarm again",
+    "read, right after such an event",
+    "write, strict, durable, alarm set again",
+    "flush, strict, alarm set again",
+];
+
+/// A strict actor, `name`, new, on node a, that sets its alarm again and
+/// again: each time an hour later, past the window in which its entry in
+/// the index is kept (ADR 0009, amendment of 2026-12-18), so that a new one
+/// replaces it. The second operation is the wait of the event queued behind
+/// the first: what that one still does after its answer.
+pub(crate) async fn alarms(bed: &Bed, name: &str) -> Vec<Observed> {
+    let a = &bed.a;
+    let actor = (STRICT, name);
+    let mut hours = 0;
+    let mut path = |of: &str| {
+        hours += 1;
+        format!("{of}={}", 24 * 3_600_000 + hours * 3_600_000)
+    };
+    send(a, actor, "POST", &path("/alarm?in"), None).await;
+    tokio::time::sleep(OVER).await;
+    let again = path("/alarm?in");
+    let mut seen = vec![
+        bed.request(ALARMS[0], (a, a), actor, ("POST", &again))
+            .await,
+    ];
+    let again = path("/alarm?in");
+    let behind = async |trace| {
+        send(a, actor, "POST", &again, Some(trace)).await;
+        send(a, actor, READ.0, READ.1, Some(trace)).await
+    };
+    seen.push(bed.observe(ALARMS[1], actor, behind).await.0);
+    let again = path("/durable?alarm");
+    seen.push(
+        bed.request(ALARMS[2], (a, a), actor, ("POST", &again))
+            .await,
+    );
+    let again = path("/flush?n=1&alarm");
+    seen.push(
+        bed.request(ALARMS[3], (a, a), actor, ("POST", &again))
+            .await,
+    );
     seen
 }
 

@@ -34,6 +34,10 @@ lines below it.
 | write, strict, durable | 1 | 1 PUT wal | - |
 | write, batched, plain | 0 | - | 1 PUT wal |
 | read, forwarded, the first, bucket 400 ms away | 1 | 1 GET owners | - |
+| event that sets its alarm again | 0 | - | 1 DELETE alarms, 1 PUT alarms, 1 PUT wal |
+| read, right after such an event | 2 | 1 PUT alarms, 1 PUT wal | 1 DELETE alarms |
+| write, strict, durable, alarm set again | 2 | 1 PUT alarms, 1 PUT wal | 1 DELETE alarms |
+| flush, strict, alarm set again | 2 | 1 PUT alarms, 1 PUT wal | 1 DELETE alarms |
 | sleep, after a write | 3 | 1 LIST history, 1 PUT owners, 1 PUT snapshot | - |
 | wake, released, same node | 4 | 2 GET owners, 1 LIST history, 1 PUT owners | - |
 | sleep, nothing written | 1 | 1 PUT owners | - |

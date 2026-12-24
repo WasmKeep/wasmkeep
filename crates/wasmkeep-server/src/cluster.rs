@@ -94,6 +94,9 @@ pub(crate) const SERVED_BY: &str = "x-wasmkeep-node";
 pub(crate) const INTERNAL: &str = "x-wasmkeep-internal";
 /// How far a signature's timestamp may be from this node's clock.
 const SIGNATURE_WINDOW_MS: u64 = 60_000;
+/// Most DELETEs of replaced alarm entries of one app under way on a node
+/// while their actors go on; past it, an actor waits for its own.
+pub(crate) const ALARM_DELETES: usize = 64;
 
 /// [`ClusterConfig::late_landing`] by default: the `object_store` client's
 /// default request timeout, the longest a request it sent may stay open.
@@ -784,6 +787,9 @@ pub(crate) struct Cluster {
     renewals: wasmkeep_cluster::node_lease::Renewals,
     /// How long one node lease write may take ([`lease_attempt`]).
     pub(crate) lease_attempt: Duration,
+    /// Room for the DELETEs of replaced alarm entries their actors do not
+    /// wait for ([`ALARM_DELETES`]).
+    pub(crate) alarm_deletes: Arc<tokio::sync::Semaphore>,
     /// This node's lease validity, shared with every hold.
     pub(crate) validity: Arc<NodeValidity>,
     /// Run when a lease write finds the lease had run out, before every
@@ -1349,6 +1355,7 @@ impl Cluster {
             lease_every: lease_every(config.heartbeat, &config.lease),
             renewals: renewals(config.heartbeat, &config.lease),
             lease_attempt: lease_attempt(&config.lease),
+            alarm_deletes: Arc::new(tokio::sync::Semaphore::new(ALARM_DELETES)),
             validity: Arc::new(NodeValidity::new()),
             lapse_hook: std::sync::OnceLock::new(),
             lease_stop: tokio::sync::watch::Sender::new(false),
@@ -1607,6 +1614,15 @@ impl Cluster {
             .put(&key, object_store::PutPayload::new())
             .await
             .map(|_| ())
+    }
+
+    /// Waits, until `deadline` at most, for the DELETEs of alarm entries
+    /// that go on behind their actors: `true` once none is under way. An
+    /// entry left would keep its actor from idle expiry until it is due.
+    pub(crate) async fn alarm_deletes_done(&self, deadline: tokio::time::Instant) -> bool {
+        let all = u32::try_from(ALARM_DELETES).unwrap_or(u32::MAX);
+        let all = self.alarm_deletes.acquire_many(all);
+        matches!(tokio::time::timeout_at(deadline, all).await, Ok(Ok(_)))
     }
 
     /// Removes exactly `entry` of `address` from the index (absent is fine).

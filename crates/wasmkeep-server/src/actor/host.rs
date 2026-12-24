@@ -329,9 +329,8 @@ impl ActorHost {
         if let Some((cluster, address, previous, generation)) = retired
             && replica.backlog_empty()
             && alarm_index::may_delete(&previous, generation)
-            && let Err(e) = cluster.delete_alarm_entry(&address, &previous).await
         {
-            tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), error = %e, "removing a stale alarm entry failed");
+            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous]).await;
         }
         Ok(Ok(changed))
     }
@@ -429,9 +428,8 @@ impl ActorHost {
         }
         if let Some((cluster, address, previous, generation)) = retired
             && alarm_index::may_delete(&previous, generation)
-            && let Err(e) = cluster.delete_alarm_entry(&address, &previous).await
         {
-            tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), error = %e, "removing a stale alarm entry failed");
+            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous]).await;
         }
         Ok(Ok(()))
     }
