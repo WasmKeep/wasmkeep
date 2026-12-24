@@ -216,7 +216,8 @@
 - **`wasmkeep actor restore` of a shard, a keeper or a directory of a held map is refused if
   a repair changed that part of the map before the restore was carried out.** Run `check`,
   and ask again if it is still needed. Run no `repair` and no `clear_aside` until a restore
-  is done.
+  is done. Of two such requests for one member only the one that is carried out first counts:
+  the other is refused, and can be asked again.
 - `wasmkeep actor restore` no longer asks for `--accept-old-rows` because of a split or a
   merge that was cancelled and shut out by the directory.
 - **A restore asked for before an actor deleted itself can no longer bring the deleted data
