@@ -44,6 +44,9 @@
 
 ### Changed
 
+- **An actor that sets its alarm again no longer makes its next event wait for the
+  old index entry to be deleted** (classes with `strict` writes)
+  ([#997](https://github.com/WasmKeep/wasmkeep/pull/997)).
 - **A rollback makes a copy of the previous version current, under a new version
   id.** It takes as long as that copy inside the bucket, and ends with
   `FROM -> TO (deploy N), as version V`. Change a script that expects `TO` as the
