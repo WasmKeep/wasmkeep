@@ -81,6 +81,15 @@
 
 ### Changed
 
+- **A restarted node of a cluster over TLS is ready about 6 s sooner:** 10.2 s before,
+  4.3 s now, with a bucket 90 ms away
+  ([measured](../benchmarks.md#restarting-a-node-of-three)). It asks its peers whether
+  they trust its new certificate instead of waiting 4.5 s, the start check no longer
+  sleeps with nothing to wait for, and the check of download links runs beside the
+  start. Beside a live peer that does not answer, the wait is as before. Started again
+  within 15 s of its stop, a node still waits for its earlier lease.
+- When every other node of the app stopped within a day, a starting node waits one
+  heartbeat period (3 s) before it is ready.
 - `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy
   that holds the map.
 - A database that a restore sets aside is named `<name>.db.replaced.<n>`, `n` being the
@@ -166,6 +175,8 @@
 
 ### Fixed
 
+- A client's request that a node forwards to one that is just starting no longer fails
+  with a `503` because that node does not trust its certificate yet: it waits for it.
 - **`wasmkeep actor restore` is refused, or changes nothing, in more cases where it could
   have taken newer writes with it:**
   - With `--from RUN --at T` and a time after the backup, it is judged as of the backup,
