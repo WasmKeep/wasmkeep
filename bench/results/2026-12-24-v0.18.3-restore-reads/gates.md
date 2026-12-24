@@ -1,0 +1,83 @@
+# Why a restore's read gets slower: the plan
+
+Written before any run. In the
+[two hours on 0.18.2](../../../docs/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)
+one read of a restore took 34 ms at the first kill and about 90 ms after an
+hour, and failovers went from 16 to 22 s. This is a measurement, not a pass or
+fail test. It ends in one sentence that names the cause: the bucket, the link,
+the CPU limit, or the node itself.
+
+The queue for the node's 32 restore reads is not a candidate for the 90 ms:
+`wasmkeep_restore_read_seconds` starts once a read has its slot. The queue
+multiplies whatever a read costs, so it is measured beside it.
+
+## The cells
+
+The published 0.18.3 binary, the servers, limits, load and kills of the run on
+0.18.2 (`bench/kill/run.sh`), 50 minutes and 15 kills each, on a new bucket
+prefix and empty disks each time.
+
+| Cell | What differs |
+| --- | --- |
+| A1 | nothing: does the slowdown come back? |
+| B | `--history-retention-secs 300` in place of 3,600 |
+| A2 | nothing again: was it the hour of the day? |
+| C | only if the table below points at the CPU: no CPU limit on the nodes |
+
+B changes two things that cannot be parted: histories stay short, so a listing
+is one page instead of six to thirteen, and collection starts deleting after 5
+minutes instead of an hour.
+
+## Measured beside the node, each second, on all three servers
+
+- **Four probes**, each a process of its own, all sending the same GET: one
+  object of 1.2 KB, the average size of a history object.
+
+  | Probe | Client | CPU | In flight |
+  | --- | --- | --- | --- |
+  | P1 | one connection kept open | not limited | 1, five a second |
+  | P2 | the node's own bucket client and pool | not limited | 24, for 10 s from 15 s after each kill, and the same once between kills |
+  | P3 | as P2 | inside the node's CPU limit | as P2 |
+  | P4 | as P1 | not limited | 1, on a real object of a busy actor's history |
+
+  24 is what one of two apps can have of the 32 slots, by the documented shares.
+  P2 and P3 take turns, one kill each, so that they do not load each other.
+- **CPU:** the node's `nr_throttled` and `throttled_usec`, its CPU time, and the
+  machine's steal.
+- **Connections:** how many the node has open to the bucket, how many it opened
+  since the last second, and the round trip and resends the kernel reports.
+- **The node's metrics page:** restore reads (count and sum), listings, requests
+  by kind, collection's deletes.
+
+The probes add at most 24 GETs at a time for 10 s. Their own weight is checked
+in A1: at every third kill none but P1 runs.
+
+## How it is read
+
+The generator runs on the first server, so nodes b and c are judged and a is
+only reported. "Early" is kills 2 to 4, "late" the last five. "Slower" means
+that the late median is at least 1.5 times the early one.
+
+| What is seen | The sentence |
+| --- | --- |
+| A1's restore reads are not slower | Not reproduced; no cause is named |
+| P1 slower too, the kernel's round trip as well | The link |
+| P1 slower too, the round trip not | The bucket, for everybody |
+| P1 not slower, P4 slower | The bucket, for keys with a long history beside them |
+| P1 and P2 not slower, P3 slower, and time throttled grows | The CPU limit; cell C must confirm it |
+| P1 not slower, P2 and P3 slower alike | The bucket or the link under many reads at once |
+| No probe slower, the node's reads slower | The node: its pool if it opens connections during a takeover, its own work otherwise |
+
+And from B against both A cells: if B's reads are not slower late while both
+A's are, the length of the history (or its deletes) is what brings it on,
+whichever row above says where it is felt. If A1 and A2 disagree on "slower",
+the night decided and B proves nothing.
+
+If two rows fit, or none, that is the answer, and it is written so.
+
+## Void
+
+A probe that failed or was throttled where it must not be; fewer than 15 kills;
+P1 slower at the kills where other probes run than at those where they do not
+(the probes disturb what they measure); a node stopped by itself. The durable
+writes are checked as in the kill test, and a lost one stops everything.
