@@ -15,8 +15,7 @@ ignore = [
     # than one JSON value (0649), and the RawValue token let a Value parse skip
     # the nesting limit (0650). Both paths are behind serde_json's `raw_value`
     # feature, which nothing here enables (only `default` and `std`), so the
-    # affected code is not compiled. Kept so the 0.12.0 binary stays the one
-    # tested; serde_json is bumped in the next minor.
+    # affected code is not compiled.
     { id = "RUSTSEC-2026-0649", reason = "serde_json raw_value feature not enabled" },
     { id = "RUSTSEC-2026-0650", reason = "serde_json raw_value feature not enabled" },
     # chrono and humantime: unmaintained (no known vulnerability), reached

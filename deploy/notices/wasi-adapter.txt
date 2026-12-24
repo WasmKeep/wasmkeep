@@ -1,6 +1,6 @@
 The WASI 0.1 adapter of Wasmtime 50.0.1 (Apache-2.0 WITH LLVM-exception)
 wasi_snapshot_preview1.reactor.wasm, which scripts/componentize-core.sh adds to
-the C and Zig components.
+the Zig and D components.
 Source: https://raw.githubusercontent.com/bytecodealliance/wasmtime/v50.0.1/LICENSE
 --------------------------------------------------------------------------------
 
