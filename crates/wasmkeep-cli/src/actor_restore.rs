@@ -270,7 +270,7 @@ async fn execute(
         // too no change ran then. An archive's history is another.
         let mut others = moment.others(&member, restore_guard::now_ms());
         let accepted =
-            args.accept_lost_writes && (args.accept_old_rows || !moment.is_before_its_change());
+            args.accept_lost_writes && (args.accept_old_rows || !moment.needs_old_rows(&member));
         for other in &mut others {
             let Some(ms) = other.filter(|_| archive.is_none() && !accepted) else {
                 *other = None;

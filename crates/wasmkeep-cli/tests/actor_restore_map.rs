@@ -473,11 +473,17 @@ async fn a_shard_is_not_put_back_to_before_a_change_it_was_in() {
         assert!(done && text.contains("which is held"), "{actor}: {text}");
     }
     // The target of the last merge had no life before the split that made it.
-    // Beside that split only the moment after is offered.
+    // Its first moment is in that split, and seconds before the merge: both
+    // flags are asked for, and only a moment after the merge is offered.
     let args = ["actor", "restore", "kv/users.2", "--app", "acme/shop"];
     let output = wasmkeep(&live, &[&args[..], &["--txid", "1", "--no-wait"]].concat());
     let text = text(&output);
     assert!(!output.status.success(), "{text}");
-    assert_eq!(text.matches(" --at ").count(), 1, "{text}");
-    assert!(text.contains(" is after it"), "{text}");
+    let offered = text.split(" --at ").skip(1);
+    let offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
+    assert_eq!(offered.len(), 2, "{text}");
+    assert_eq!(offered[0], offered[1], "{text}");
+    assert!(text.contains("took rows from kv/users.0"), "{text}");
+    let both = "both have to be accepted: --accept-old-rows and --accept-lost-writes";
+    assert!(text.contains(both), "{text}");
 }

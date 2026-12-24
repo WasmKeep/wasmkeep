@@ -988,17 +988,21 @@ of a map in these cases, says why, and writes nothing:
   then offers a moment before and one after, if this actor's history has them;
 - from 0.19: it is a shard, and a split, a merge or a move of `repair` has moved
   rows to or from it since the moment you chose, held or not. It then offers the
-  first good moment after the last of them, and never one before.
+  first good moment after the last of them, and never one before;
+- from 0.19: it is a shard, and nobody can say whether its rows have moved since.
+  The keeper's list no longer reaches back that far, cannot be read, or the keeper
+  was itself put back or deleted: its list is then whole only from 70 minutes after
+  that was asked for. What goes wrong here shows nowhere afterwards.
 
 It knows such an actor by the tables in its database, and the changes by the
-actor's own state and the keeper's list. It says so when it cannot tell: a moment
-older than that list, a keeper that was itself put back (known since 0.18 only), a
-state that cannot be read. **It does not see a node's own `--env`, nor a secret:** a
+actor's own state and the keeper's list. For the keeper and the directory, it says so
+when it cannot tell whether a change ran at the moment, and goes on. **It does not see a node's own `--env`, nor a secret:** a
 `WASMKEEP_SHARD_HOLD` there wins over the deployed one, and can lift the hold.
 
 `--accept-old-rows` lets a shard go back to before its rows moved. It then serves
 the rows of that moment, or gives them away, and `check` cannot tell: only if what
-was written to them since is of no value.
+was written to them since is of no value, or if you know that no change has moved
+them. A moment within the 30 s before such a change needs `--accept-lost-writes` too.
 
 `--accept-lost-writes` restores in the other cases. The only restores that need it with
 the map held are those of [what is left to you](#what-is-left-to-you).
@@ -1114,7 +1118,10 @@ What `repair` leaves in the report is yours. Do this by hand, then run
 
 (Some of these put a shard back into a change, or beside one. `wasmkeep actor
 restore` refuses such a moment, since it is a mistake anywhere else. Here it is the
-way: keep the map held, and give `--accept-lost-writes`.)
+way: keep the map held, and give `--accept-lost-writes`. If it was in another change
+since then, or in one that began just after the moment, the command asks for
+`--accept-old-rows` too, and says which change: export first what the shard holds
+now.)
 
 | Line | What to do |
 | --- | --- |

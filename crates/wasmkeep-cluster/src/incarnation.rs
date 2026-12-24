@@ -25,6 +25,17 @@ pub const RESTORES_KEY: &str = "restores";
 /// last: the value `operator_restore` had then, written with it.
 pub const COUNTED_KEY: &str = "restore_counted";
 
+/// The host metadata key of the last operator restore of an actor: when it was
+/// asked for (ms, the bucket's clock) and its id, `<ms> <id>`. It can be carried
+/// out as late as a request lives
+/// ([`crate::control::RESTORE_TTL_MS`]) after that. An older request never
+/// replaces it. Also written before 0.18, which did not count
+/// ([`RESTORES_KEY`]).
+pub const RESTORE_MARK: &str = "operator_restore";
+
+/// The same of the last operator delete, in the empty database it leaves.
+pub const DELETE_MARK: &str = "operator_delete";
+
 /// Whether a database whose metadata holds these two values was restored
 /// by a node before 0.18, which wrote its marker (`operator_restore`) and
 /// counted nothing: its life and count are the staged snapshot's, and say
