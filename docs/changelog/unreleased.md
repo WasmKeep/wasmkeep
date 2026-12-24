@@ -59,6 +59,10 @@
 
 ### Changed
 
+- **Deleting an actor no longer makes a second node load it.** After
+  `wasmkeep actor delete`, another node often took the actor for a moment to find
+  the delete done. That cost requests to the bucket, and the actor's next life could
+  begin on that node.
 - **WasmKeep is alpha, no longer pre-alpha.** What that means and what it rests on:
   [what it is good for today](../../README.md#what-it-is-good-for-today) and
   [the way to 1.0](../../ROADMAP.md#the-way-to-10).

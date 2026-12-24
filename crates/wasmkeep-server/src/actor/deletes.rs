@@ -16,10 +16,13 @@
 //! those: so a request found carried out whose outcome is already written,
 //! or whose key is gone, is dropped with no upload, since one above the
 //! delete's reset would keep the actor from ever being ended (ADR 0054,
-//! amendment 17). A request still pending with no outcome is fenced and
-//! ended as before. The node that ended a request keeps the actor while
-//! its outcome or the key's delete fails, so its next pass ends it again
-//! under the same hold, with no upload.
+//! amendment 17). For an actor nobody holds, a node looks for that before it
+//! takes the actor, and takes nothing then: the node that carried a request
+//! out lets the actor go once the key is gone, and the others may still have
+//! the request in their copy. A request still pending with no outcome is
+//! fenced and ended as before. The node that ended a request keeps the actor
+//! while its outcome or the key's delete fails, so its next pass ends it
+//! again under the same hold, with no upload.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -341,6 +344,15 @@ async fn delete_one(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, intent: &
         match cluster.other_owner(&address).await {
             Ok(None) => {}
             Ok(Some(_)) | Err(_) => return,
+        }
+        // Read after the record: whoever let the actor go had ended the
+        // request by then. One listing, for an acquire, a restore and a
+        // release that would find the same. If it is pending, or the listing
+        // fails, the job looks again.
+        if matches!(cluster.delete_request_ended(&intent.key()).await, Ok(true)) {
+            tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), request_ms = intent.written_at_ms, "delete request: ended already; the actor is not taken");
+            cluster.end_delete_request(intent, None).await;
+            return;
         }
     }
     inner.forget_owner(&address);
