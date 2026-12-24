@@ -1086,6 +1086,11 @@ runs a version from before (its heartbeat lacks the word `ends`).
   WebSocket open, message or close. An actor with a **pending alarm** is
   never expired (the alarm is activity to come), nor one with an **open
   WebSocket** (its node holds it, or keeps its record parked).
+- **A sharded map does not expire** (from 0.18.3): its shards, its keeper and its
+  directory are parts of one thing, and the limit of their class does not apply to
+  them. **Before 0.18.3 it does, and rows are lost without an error**: set no limit on
+  a class of a [sharded map](kv-and-queues.md#a-store-on-a-map-preview) there, and see
+  [whether it has happened](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map).
 - **Who collects.** One node of the app: the live node with the lowest id
   that serves and announces `ends`, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership
