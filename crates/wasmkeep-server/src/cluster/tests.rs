@@ -756,12 +756,20 @@ async fn an_actors_entries_at_one_time_are_listed_and_deleted_exactly() {
     assert_eq!(due.len(), 5, "{due:?}");
 
     // Not without a lease: a restore may be writing the app's state.
-    let refused = cluster.delete_alarm_entry(&x, &first).await;
+    let epoch = cluster.lease_epoch();
+    let refused = cluster.delete_alarm_entry(&x, &first, epoch).await;
     assert!(refused.is_err());
+    // Nor under a lease that began since the entry was chosen.
     cluster.validity.publish(Some(now_ms() + 60_000));
-    cluster.delete_alarm_entry(&x, &first).await.unwrap();
+    let chosen = cluster.lease_epoch();
+    cluster.validity.set_until(Some(now_ms() - 1));
+    assert!(cluster.validity.publish(Some(now_ms() + 60_000)), "a lapse");
+    let refused = cluster.delete_alarm_entry(&x, &first, chosen).await;
+    assert!(refused.is_err());
+    let epoch = cluster.lease_epoch();
+    cluster.delete_alarm_entry(&x, &first, epoch).await.unwrap();
     cluster
-        .delete_alarm_entry(&x, &Entry::legacy(50))
+        .delete_alarm_entry(&x, &Entry::legacy(50), epoch)
         .await
         .unwrap();
     assert_eq!(

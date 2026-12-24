@@ -86,13 +86,16 @@ impl NodeValidity {
         self.0.send_modify(Validity::invalidate);
     }
 
-    /// `request`, given up (`None`) as soon as the lease it began under is
-    /// not valid any more. For a DELETE that goes on behind its actor: the
-    /// bucket's client sends one again after an error, for minutes, and a
-    /// restore of the whole app, which waits only for what a node sent under
-    /// its lease, may write the same key again.
-    pub(crate) async fn while_valid<T>(&self, request: impl Future<Output = T>) -> Option<T> {
-        let epoch = self.epoch();
+    /// `request`, given up (`None`) as soon as the lease of `epoch`, the one
+    /// it was decided under, is not valid any more. For a DELETE that goes on
+    /// behind its actor: the bucket's client sends one again after an error,
+    /// for minutes, and a restore of the whole app, which waits only for what
+    /// a node sent under its lease, may write the same key again.
+    pub(crate) async fn while_valid<T>(
+        &self,
+        epoch: u64,
+        request: impl Future<Output = T>,
+    ) -> Option<T> {
         let mut changes = self.subscribe();
         let mut request = std::pin::pin!(request);
         loop {
@@ -2764,7 +2767,12 @@ impl LeaseView {
     /// [`NodeValidity::while_valid`]. Not whether the hold is still here:
     /// what its holder decided may still be sent once it let the actor go.
     pub(crate) async fn while_valid<T>(&self, request: impl Future<Output = T>) -> Option<T> {
-        self.validity.while_valid(request).await
+        self.validity.while_valid(self.epoch, request).await
+    }
+
+    /// The epoch of this node's lease that the hold was acquired in.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Whether this node may still act as the owner: the hold exists here

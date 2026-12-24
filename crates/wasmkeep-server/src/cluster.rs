@@ -515,6 +515,19 @@ impl AnnouncedSince {
     }
 }
 
+/// How the hold of a map stands, that a restore was asked for under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldNow {
+    /// Under the deploy it was made under, or the restore needs none.
+    Stands,
+    /// Another deploy is current, or none.
+    Lifted,
+    /// What says which is current is not one: no later read tells either.
+    Broken,
+    /// It could not be read now.
+    Unread,
+}
+
 /// [`Cluster::incarnations_settle`] for these timings.
 fn settle_after(heartbeat_horizon_ms: u64, lease: &LeaseConfig) -> Duration {
     Duration::from_millis(heartbeat_horizon_ms.saturating_add(lease.max_skew_ms()))
@@ -1688,16 +1701,19 @@ impl Cluster {
     /// Callers check the rules first: it is no longer named by the actor's
     /// replicated state (R2), and not from a newer owner (R3).
     ///
-    /// Sent, and sent again by the client, only while this node's lease is
-    /// valid: no actor writes a tagged key twice (R1), but a restore of the
-    /// whole app does ([`NodeValidity::while_valid`]).
+    /// Sent, and sent again by the client, only while the lease of `epoch` is
+    /// valid, the one the entry was chosen under: no actor writes a tagged key
+    /// twice (R1), but a restore of the whole app does
+    /// ([`NodeValidity::while_valid`]).
     pub(crate) async fn delete_alarm_entry(
         &self,
         address: &ActorAddress,
         entry: &Entry,
+        epoch: u64,
     ) -> Result<(), object_store::Error> {
         let key = self.alarm_key(address, entry);
-        match self.validity.while_valid(self.store.delete(&key)).await {
+        let deleted = self.validity.while_valid(epoch, self.store.delete(&key));
+        match deleted.await {
             Some(Ok(()) | Err(object_store::Error::NotFound { .. })) => Ok(()),
             Some(Err(e)) => Err(e),
             None => Err(object_store::Error::Generic {
@@ -2947,6 +2963,12 @@ impl Cluster {
     /// request left behind is listed again and found done). Nothing is
     /// deleted if the outcome could not be written: the next pass tries
     /// again. Whether the outcome (if any) was written and the key deleted.
+    ///
+    /// The outcome is given one heartbeat read attempt, not the client's
+    /// minutes of resends. `Done` and `Superseded` rest on marks the bucket
+    /// keeps, so any later holder finds the same; `Absent` is written with
+    /// nothing held, and must not land long after another node carried the
+    /// request out (ADR 0028, amendment of 2026-12-24).
     pub(crate) async fn end_delete_request(
         &self,
         intent: &wasmkeep_cluster::control::DeleteIntent,
@@ -2955,7 +2977,7 @@ impl Cluster {
         use wasmkeep_cluster::control::Keys as _;
         let key = intent.key();
         if let Some(outcome) = outcome
-            && let Err(e) = self.control_keys.put_empty(&outcome.key(&key)).await
+            && let Err(e) = self.bounded_control().put_empty(&outcome.key(&key)).await
         {
             tracing::debug!(error = %e, "recording a delete request's outcome failed");
             return false;
@@ -3027,41 +3049,26 @@ impl Cluster {
             .collect()
     }
 
+    /// Writes the outcome `suffix` of a restore request beside it: whether the
+    /// bucket has it. Called with the actor held, in the lease of `epoch`, and
+    /// sent only while that lease is valid, within one heartbeat read attempt:
+    /// a refusal that landed once another node holds the actor would be read
+    /// of a restore that node carried out.
     pub(crate) async fn restore_outcome(
         &self,
+        epoch: u64,
         intent: &control::RestoreIntent,
         suffix: &str,
         body: &str,
     ) -> bool {
         use control::Keys as _;
-        self.control_keys
-            .put_body(
-                &format!("{}.{suffix}", intent.key()),
-                body.as_bytes().to_vec(),
-            )
-            .await
-            .is_ok()
-    }
-
-    /// Finish only after the durable outcome is published. Suppress stale listings.
-    pub(crate) async fn end_restore_request(
-        &self,
-        intent: &control::RestoreIntent,
-        suffix: &str,
-        body: String,
-    ) -> bool {
-        use control::Keys as _;
-        let key = intent.key();
-        if self
-            .control_keys
-            .put_body(&format!("{key}.{suffix}"), body.into_bytes())
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        self.drop_restore_request(intent).await;
-        true
+        let key = format!("{}.{suffix}", intent.key());
+        let keys = self.bounded_control();
+        let written = keys.put_body(&key, body.as_bytes().to_vec());
+        matches!(
+            self.validity.while_valid(epoch, written).await,
+            Some(Ok(()))
+        )
     }
 
     /// Whether the restore request at `key` (an intent's key) has ended
@@ -3133,10 +3140,10 @@ impl Cluster {
     }
 
     /// Whether the deploy with this `seq`, under which a map was held for a
-    /// restore, is still the current one. `Err`: it could not be read.
-    pub(crate) async fn hold_stands(&self, hold: Option<u64>) -> Result<bool, ()> {
+    /// restore, is still the current one.
+    pub(crate) async fn hold_stands(&self, hold: Option<u64>) -> HoldNow {
         let Some(seq) = hold else {
-            return Ok(true);
+            return HoldNow::Stands;
         };
         let app = crate::apps::AppRef::new(
             Arc::clone(&self.store),
@@ -3145,19 +3152,30 @@ impl Cluster {
             self.root.app(),
         );
         match tokio::time::timeout(Duration::from_secs(10), app.current()).await {
-            Ok(Ok(current)) => Ok(current.is_some_and(|current| current.seq == seq)),
-            Ok(Err(_)) | Err(_) => Err(()),
+            Ok(Ok(Some(current))) if current.seq == seq => HoldNow::Stands,
+            Ok(Ok(_)) => HoldNow::Lifted,
+            Ok(Err(crate::apps::DeployError::Corrupt(_))) => HoldNow::Broken,
+            Ok(Err(_)) | Err(_) => HoldNow::Unread,
         }
     }
 
     /// Bounded request/staged object read, including the streaming body.
-    pub(crate) async fn restore_object(&self, key: &str, cap: u64) -> Result<Vec<u8>, String> {
+    /// `None`: the bucket has no such object.
+    pub(crate) async fn restore_object(
+        &self,
+        key: &str,
+        cap: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
         use futures_util::StreamExt as _;
         let path = self.location(key);
         tokio::time::timeout(
             Duration::from_secs(30) + Duration::from_secs(cap / (1024 * 1024)),
             async {
-                let got = self.store.get(&path).await.map_err(|e| e.to_string())?;
+                let got = match self.store.get(&path).await {
+                    Ok(got) => got,
+                    Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                    Err(e) => return Err(e.to_string()),
+                };
                 if got.meta.size > cap {
                     return Err("restore object exceeds limit".into());
                 }
@@ -3170,7 +3188,7 @@ impl Cluster {
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                Ok(bytes)
+                Ok(Some(bytes))
             },
         )
         .await

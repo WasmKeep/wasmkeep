@@ -694,8 +694,9 @@ section 9: it runs on the segment's upload task.
   database names. It waits 40 s after the nodes' leases for what they sent; but
   the bucket's client sends a DELETE again after each error, for up to three
   minutes, and a process that serves other apps goes on after this one's stop.
-  So the client's work is dropped the moment the lease is not valid, which a
-  stop makes it before it writes `released`; the entry stays. The same holds for
+  So the client's work is dropped the moment the lease that the actor was held
+  in is not valid, which a stop makes it before it writes `released`; an entry
+  not yet deleted then stays, also if the node has a new lease by then. The same holds for
   a collection's DELETEs ([ADR 0012](0012-bucket-garbage-collection.md)), whose keys
   such a restore writes again too. The restore lists each alarm under a key of
   its own as well ([ADR 0033](0033-data-access-export-and-online-backup.md),
@@ -740,7 +741,11 @@ try wrote the ownership record, which so never grew old enough to be removed.
 - **It assumes that the uploading process keeps running.** One frozen for more
   than an hour in the middle of a first upload can send it again as it wakes:
   its state then names an entry that is gone, and the alarm waits for the
-  actor's next event. The removal of ownership records rests on the same
+  actor's next event. The lease check that every DELETE has since 2026-12-24,
+  asked each time the request goes on (`NodeValidity::while_valid`), would end
+  such an upload too. It is not there yet: an upload cut that way may have
+  landed, so it must read as "outcome unknown", never as refused, in every
+  caller of `put_bounded`, with a test of its own. The removal of ownership records rests on the same
   assumption ([ADR 0054](0054-ownership-records-that-are-removed.md)).
 - **The hour is this node's own:** from when it first saw that version of the
   record, never from the bucket's date, which another clock wrote in whole

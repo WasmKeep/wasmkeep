@@ -740,7 +740,11 @@ before it closes a socket or writes the reset:
 request for an actor that does not exist creates nothing. An actor created
 while its request is still pending can therefore be deleted by one node while
 another, slow, answers "nothing was deleted": the delete was asked for and is
-allowed, the answer is wrong. No write made after that answer goes. And a node
+allowed, the answer is wrong. No write made after that answer goes. The outcome
+is given one heartbeat read attempt to land, not the client's minutes of
+resends, and of two outcomes the command reads `.done` first. `.done` and
+`.superseded` cannot be wrong late: both rest on marks in the bucket that any
+later holder finds. And a node
 of 0.18.3 or before does not look again: beside newer nodes, in a rolling
 upgrade, it can still delete an actor created since the answer.
 

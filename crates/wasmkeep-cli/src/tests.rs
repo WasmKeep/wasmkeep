@@ -556,7 +556,7 @@ fn actor_delete_writes_its_request_and_waits_for_it() {
             .into_iter()
             .filter(|k| k.contains("/deletes/") && !k.ends_with(".done") && !k.ends_with(".absent"))
         {
-            if !outcome.is_empty() {
+            for outcome in outcome.split_whitespace() {
                 rt.block_on(store.put(
                     &object_store::path::Path::from(format!("{k}{outcome}")),
                     PutPayload::new(),
@@ -585,6 +585,8 @@ fn actor_delete_writes_its_request_and_waits_for_it() {
     // No such actor, by the node's look.
     let e = run_with(".absent").unwrap_err();
     assert!(e.contains("no such actor"), "{e}");
+    // One node found nothing, another then carried it out.
+    run_with(".absent .done").unwrap();
     // Carried out: done; outcomes remain readable for resumed waiters.
     run_with(".done").unwrap();
     assert!(requests(&store).iter().any(|key| key.ends_with(".done")));

@@ -90,10 +90,12 @@ impl AlarmIndex {
         }
     }
 
-    /// `address`'s entries in `cluster`'s index.
+    /// `address`'s entries in `cluster`'s index, for a hold of the lease of
+    /// `epoch`.
     pub(crate) fn of(
         cluster: Arc<crate::cluster::Cluster>,
         address: wasmkeep_runtime::ActorAddress,
+        epoch: u64,
     ) -> Self {
         let (c, a) = (Arc::clone(&cluster), address.clone());
         Self::new(
@@ -108,7 +110,7 @@ impl AlarmIndex {
             move |entry| {
                 let (c, a) = (Arc::clone(&cluster), address.clone());
                 async move {
-                    c.delete_alarm_entry(&a, &entry)
+                    c.delete_alarm_entry(&a, &entry, epoch)
                         .await
                         .map_err(|e| e.to_string())
                 }

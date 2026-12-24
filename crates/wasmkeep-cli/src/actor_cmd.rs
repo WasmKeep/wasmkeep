@@ -457,9 +457,14 @@ pub(super) fn actor_delete_on(
         // it before deleting it: the key going away alone (it expires)
         // says nothing.
         let now = listed(&keys)?;
-        let outcome = now
-            .iter()
-            .find_map(|(k, _)| control::DeleteOutcome::of(k, &key));
+        // Of two outcomes, of two nodes that acted on it, the one that
+        // deleted: "nothing was deleted" is not true then.
+        let outcomes = || {
+            now.iter()
+                .filter_map(|(k, _)| control::DeleteOutcome::of(k, &key))
+        };
+        let done = outcomes().find(|o| *o == control::DeleteOutcome::Done);
+        let outcome = done.or_else(|| outcomes().next());
         if let Some(outcome) = outcome {
             match outcome {
                 control::DeleteOutcome::Done => {

@@ -794,7 +794,12 @@ have no tombstone. Then, in this order:
    went on behind a batched actor, sent again after each error for minutes, in
    a process that outlives the app's stop. The fresh entry is a key nobody ever
    deleted, so the alarm is listed whatever becomes of the named one. It costs
-   one PUT, and one wake-up after the alarm fired. Both entries' generations are at or below the
+   one PUT, and one wake-up after the alarm fired. **The history has no second
+   key:** it is written under the names it had, and a node of 0.18 or before may
+   still delete one of them, from a collection's batch that the bucket answered
+   with errors (ADR 0012). So an in-place restore is safe from a late DELETE
+   only once every node of the app runs 0.19 since before the restore; with
+   older ones, stop their processes first. Both entries' generations are at or below the
    marker's seed, so any holder to come may retire them (R3). An entry
    whose alarm has moved since is delivered to an actor without that
    alarm, which runs nothing (ADR 0028's `er04`).
@@ -945,11 +950,28 @@ other nodes stop acting on their copies within a period.
 writes the outcome, then deletes the request. One that died between the two
 left a request that said `<id>.absent` or `<id>.refused` to its operator and
 that the next node still carried out, over whatever the actor had written
-since. So after step 2 the job lists the request's folder, under the hold it
-restores with: an outcome beside the request, or no request, and nothing is
-restored (what is left of the request is deleted). A listing without an answer
-is retried like any failure. A restore whose `<id>.done` was written is found by
-its marker in step 2 first, as before. One LIST more for each pass of the job.
+since. So the job lists the request's folder under the hold it restores with:
+in step 2, before any fence, which would be a write for nothing, and once
+more right before the upload of step 7, since reading, building and waiting for
+the sockets take time enough for the command to take its request back and say
+that nothing was restored. An outcome beside the request, or no request, and
+nothing is restored; what is left of the request is deleted. A listing without
+an answer is retried like any failure. A restore whose `<id>.done` was written is
+found by its marker in step 2 first, as before. Two LISTs more for a restore.
+
+And **every outcome is written in the job**, under the hold that decided it, as
+`<id>.done` was: sent only while the lease of that hold is valid, for one
+heartbeat read attempt; the request stays if it did not land. A refusal used to
+be written after the job had returned, with minutes of resends by the bucket's
+client: it could land after another node had taken the actor and restored it,
+and the operator read "refused" of an actor that was restored. What is left is
+one request already sent, held by the network until then.
+
+Two requests that no later pass can carry out are refused at once, not tried
+until they expire: one whose staged database is not there (the request landed
+after its command had looked for it, found none and deleted the database), and
+one for a held map while the app's `current` is not one that a deploy writes. A
+bucket that does not answer still leaves the request.
 
 **Amendment (2026-11-17):** Steps 3–5 validate before disruption and preserve
 exact `--if-head` comparison through socket draining and retries.
@@ -1019,9 +1041,10 @@ exact `--if-head` comparison through socket draining and retries.
    is no movement: the node compares the head, writes the fence once the staged
    object is validated, and keeps the head that it leaves, in each pass that finds
    the actor under a new hold. Before, a conditional restore of an actor whose node
-   was gone always ended as a conflict. Two ends still give one though nobody else
-   wrote: a fence that landed while its answer was lost, and a node lost after its
-   fence. Nothing is replaced then. The cure is to ask again with the head that the
+   was gone always ended as a conflict. Three ends still give one though no client
+   wrote: a fence that landed while its answer was lost, a node lost after its
+   fence, and an alarm delivered between two passes under a hold that had written
+   nothing, since that delivery writes the fence itself. Nothing is replaced then. The cure is to ask again with the head that the
    conflict names, once you have seen that the actor has not changed.
 6. **Build the replacement**, in scratch space beside the database (as
    `delete-self-durable` builds its empty database). The staged database, with its host meta
