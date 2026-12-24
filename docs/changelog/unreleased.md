@@ -19,6 +19,17 @@
 
 ### Added
 
+- **One shard, the keeper or the directory of a sharded map can be put back**
+  (Rust classes, preview). A restored shard notices it, serves only what the map
+  gives it now, and keeps the rest aside. Before, two shards could serve one range
+  after a restore, or a repair could delete the only new copy of a row
+  ([ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md)).
+- `Admin::repair` compares rows before its first step and stops with a list if the
+  map would leave newer ones behind. Export them, then `Admin::repair_accepting`.
+- `Admin::advice` says what to do about a report of `check`, one step at a time.
+- The TypeScript SDK's `shard.Admin` follows a map of 0.19: `repair` with its
+  list, `clearAside` and `advice`. A class in TypeScript does not notice a restore
+  itself: keep to the procedure of the guide.
 - `wasmkeep_local_copies` and `wasmkeep_local_copies_bytes`: the copies set aside on a
   node's disk, and the bytes they take.
 - **`wasmkeep serve --project PATH` puts a project on one server without a bucket.**
@@ -81,6 +92,28 @@
 
 ### Changed
 
+- **A sharded map with Rust classes needs 0.19 on every node** before you deploy
+  classes built with the 0.19 SDK. On an older node its shards answer `503` and
+  change nothing.
+- After restoring a whole app from a backup, hold its sharded maps and run
+  `repair`: they serve nothing until then.
+- `AsideHow::Drop` has a second field, `of`: the incarnation of the shard that you
+  read the rows from. A shard put back since refuses the drop.
+- After a restore, repair a sharded map of 0.19 with the Rust or the TypeScript SDK. The
+  `repair` of Go, Python, C and Zig refuses for a keeper that was put back.
+- **A new sharded map with Rust classes of 0.19 is set up by an SDK of 0.19**, in any
+  language. An older caller of `setup` is refused with a sentence that says so.
+- **A keeper built with the 0.19 SDK begins no split or merge while the directory's
+  class is written in TypeScript** or built with an older SDK. Every range is served
+  meanwhile, and `check` says `old-directory`. Build that class with the Rust SDK.
+- An app with its own store on `shard::node` gets the comparison inside `admit`,
+  `serving` and `served_version`. An `Env` of its own must answer
+  `var("WASMKEEP_HOST_INCARNATION")`; `test.0` will do in a unit test.
+- `wasmkeep actor restore` of one actor of a sharded map asks for `--accept-old-rows` where
+  the map's classes are not known to follow the rules for a restore (TypeScript, or an SDK
+  before 0.19).
+- `wasmkeep actor restore` wakes a shard or the keeper of a sharded map, so that it finds
+  out that it was put back though nobody calls it.
 - **A restarted node of a cluster over TLS is ready about 6 s sooner:** 10.2 s before,
   4.3 s now, with a bucket 90 ms away
   ([measured](../benchmarks.md#restarting-a-node-of-three)). It asks its peers whether
