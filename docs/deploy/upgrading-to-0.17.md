@@ -99,7 +99,8 @@ A `lost` line means no shard serves the range. A `stale` line means the
 target serves an older copy. Keep the map on hold in either case.
 `repair` refuses to proceed. For a range that a repair set aside,
 `Admin::clear_aside` can reopen it or drop its rows if `check` confirms
-another shard serves the whole range. Supply the row count from `check`.
+another shard serves the whole range. Supply the row count from `check`
+(ignored up to 0.18.2: run `check` again just before you drop).
 
 The remaining restore-safety cases in
 [#835](https://github.com/WasmKeep/wasmkeep/issues/835) and

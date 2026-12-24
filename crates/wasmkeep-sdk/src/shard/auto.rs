@@ -1274,8 +1274,21 @@ pub enum AsideHow {
     Reopen,
     /// Its rows deleted (another shard serves all of it): the one deletion
     /// outside a change, the operator's. `rows` is the count `check`
-    /// reported; another count is refused.
+    /// reported when you looked at the rows and exported them. If the range
+    /// holds more by now, the drop is refused and nothing is deleted. If it
+    /// holds fewer, the drop goes on: one that stopped half way leaves fewer,
+    /// and the same call finishes it. So the count does not tell rows that
+    /// were replaced by as many others, or by fewer, as a restore of the
+    /// shard can do: after one, look and export again.
     Drop { rows: u64 },
+}
+/// Why a drop is refused: the range holds `now` rows, the operator saw
+/// `seen`.
+pub(crate) fn more_rows(now: u64, seen: u64) -> String {
+    format!(
+        "the range holds {now} rows, more than the {seen} given: \
+         look at its rows and export them again, then give the new count"
+    )
 }
 pub(crate) fn encode_aside(lo: u64, hi: Option<u64>, how: AsideHow) -> Vec<u8> {
     let mut w = Writer::default();
@@ -1336,15 +1349,13 @@ pub(crate) fn aside<E: Env, S: Store>(
             let have = store.size(env, lo, hi)?.map(|s| s.0);
             // Counted again before each page: the rows are the ones the
             // operator saw, or fewer that an earlier call of this drop left.
-            if have.is_none_or(|n| n > rows) {
-                return Ok((
-                    409,
-                    format!(
-                        "refused: the range holds {} rows, not {rows}\n",
-                        have.map_or("an uncounted number of".into(), |n| n.to_string())
-                    )
-                    .into_bytes(),
-                ));
+            let why = match have {
+                None => Some("the store does not count the range's rows".into()),
+                Some(n) if n > rows => Some(more_rows(n, rows)),
+                Some(_) => None,
+            };
+            if let Some(why) = why {
+                return Ok((409, format!("refused: {why}\n").into_bytes()));
             }
             let batch = config.clean_rows.max(1);
             if store.delete_range(env, lo, hi, batch)? == batch {

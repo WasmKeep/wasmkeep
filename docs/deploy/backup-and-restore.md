@@ -1084,6 +1084,12 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      No rule can choose between two copies that both took writes. Once
      exported, `Admin::clear_aside` (0.17, map held) drops it if another
      shard serves all of it, or reopens it on the shard the map names.
+     To drop, give the number of rows that `check` showed when you exported.
+     If the range holds more by now, nothing is deleted: export again, then
+     give the new number. (Up to 0.18.2 the number was ignored: run `check`
+     again just before you drop.) **If you restore the shard after the export, export
+     again before you drop:** the range can then hold other rows, but no more
+     of them, and the number does not show that.
    - An `incoming` range no change brings is never dropped: it can be the
      only copy left. Sealed by its last page and named by the directory,
      it is opened; otherwise it is set aside.
