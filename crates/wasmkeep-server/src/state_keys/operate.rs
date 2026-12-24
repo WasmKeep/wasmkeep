@@ -7,30 +7,16 @@
 //! what it returns, so a node can call the same code.
 //!
 //! All of it refuses until [`STATE_SEALING_BUILT`], before it reads or writes
-//! anything. What is still to be built before that turns:
-//!
-//! - asking the nodes. A heartbeat says which secrets keys a node holds, the
-//!   data keys it opened and the furthest `current` it saw
-//!   (`wasmkeep_cluster::sealed_state`), not yet which one it seals under, and
-//!   nothing here reads it. Until then, everything here takes a live node for
-//!   one that is not ready, or that saw a later line, and refuses beside it.
-//!   A command that waits for the nodes writes the app's change marker again
-//!   while it does: of an app that is not sealed they read `current` only when
-//!   the marker moved. Once it reads them: a
-//!   rewrite runs beside live nodes, is also allowed over an
-//!   authentic line that is [behind](Current::is_behind) what a live node saw,
-//!   and writes the highest of each field that live nodes report, `sealed-only`
-//!   included, which the oldest number given may raise and not lower; and every
-//!   other writer of `current` refuses a line that is behind;
-//! - `state seal`'s refusal of an app whose version uses files, unless told
-//!   that they stay plain;
-//! - the passes that seal old history again, and both `--finish`.
+//! anything. What is still to be built before that turns: the pass that seals old
+//! history again, and both `--finish`.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use wasmkeep_cluster::app_format::floor::{self, Minor};
+use wasmkeep_cluster::membership::NodeInfo;
+use wasmkeep_cluster::sealed_state::SealedState;
 use wasmkeep_cluster::upgrade::{
     self, Blocked, STATE_SEALING_BUILT, STATE_SEALING_RELEASE, this_minor,
 };
@@ -42,6 +28,12 @@ use super::{
 use crate::apps::{AppRef, DeployError, Readers};
 use crate::sealed::DataKey;
 use crate::secrets::SecretsKey;
+
+mod estimate;
+mod nodes;
+
+pub use estimate::Estimate;
+pub use nodes::Wait;
 
 /// Objects looked at before a first key is drawn: see [`Operator::seal`].
 const SAMPLE: usize = 1000;
@@ -66,14 +58,48 @@ pub enum OperateError {
     /// The app's floor or a live node does not read what would be written.
     #[error("{0}; nothing written")]
     Gate(#[from] Blocked),
-    /// Live nodes that do not say what they hold, nor what they saw.
+    /// Live nodes that could not serve the app then, each with why.
     #[error(
-        "live nodes of the app do not say which secrets keys they hold, nor the last \
-         state-keys/current they saw: {}. One without the key, or that saw a later line, would \
-         refuse the app, so stop them first; what was asked is not done, and can be run again",
+        "live nodes of the app could not serve it encrypted: {}. Put each right, or stop it; what \
+         was asked is not done, and can be run again",
+        .0.join("; ")
+    )]
+    NodesNotReady(Vec<String>),
+    /// Live nodes saw a later line than the one that is there.
+    #[error(
+        "live nodes of the app ({}) saw state-keys/current say `{}`, and it {} now: an older one \
+         was put back, or it is gone. Nothing goes on from there. `wasmkeep state seal \
+         --rewrite-current` writes again what the nodes saw. Nothing written",
+        .nodes.join(", "), .seen.shown(),
+        .line.map_or("is not there".to_owned(), |line| format!("says `{}`", line.shown()))
+    )]
+    Behind {
+        /// What is there.
+        line: Option<Current>,
+        /// The furthest that a node saw, field by field.
+        seen: Current,
+        /// Who saw a later one.
+        nodes: Vec<String>,
+    },
+    /// The first data key is drawn, and live nodes did not open it in time.
+    #[error(
+        "the app has its first data key, and these live nodes did not say in time that they \
+         opened it: {}. The app is NOT encrypted, and goes on as before. Look at their logs, then \
+         run `wasmkeep state seal` again: it goes on from there, and waits longer with --wait",
         .0.join(", ")
     )]
-    NodesNotAsked(Vec<String>),
+    NodesNotOpened(Vec<String>),
+    /// The oldest number given is below what the nodes saw.
+    #[error(
+        "--oldest {oldest} is below {seen}, the oldest number that live nodes saw accepted: it \
+         only goes up. Nothing written"
+    )]
+    OldestTooLow {
+        /// What was given.
+        oldest: u64,
+        /// What the nodes say.
+        seen: u64,
+    },
     /// Live nodes whose credentials may not read the app's data keys.
     #[error(
         "live nodes of the app may not read whether it is encrypted: {}. Give their credentials \
@@ -210,15 +236,20 @@ pub struct Sealed {
     pub current: Current,
     /// It said so before: nothing was changed.
     pub already: bool,
+    /// Live nodes that did not say in time that all they write is encrypted.
+    pub waiting: Vec<String>,
 }
 
 /// What [`Operator::rotate`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rotated {
-    /// The data key number before.
-    pub from: u64,
+    /// The data key number before; `None`: no key was drawn, since nodes did not
+    /// yet follow the change before. It was waited for instead.
+    pub from: Option<u64>,
     /// The one new objects are sealed under now.
     pub to: u64,
+    /// Live nodes that did not say in time that they seal under it.
+    pub waiting: Vec<String>,
 }
 
 /// A `current` to write again, and all that is known about it: made by
@@ -234,6 +265,8 @@ pub struct Rewrite {
     pub number: u64,
     /// Higher numbers that were reserved and never used.
     pub never_used: Vec<u64>,
+    /// What live nodes saw, the furthest of each field; `None`: none said.
+    pub seen: Option<Current>,
     /// The object there now, to write on that condition; `None`: absent.
     version: Option<UpdateVersion>,
 }
@@ -336,16 +369,28 @@ impl Operator {
         Ok(readers)
     }
 
-    /// [`Self::check_app`], and that every live node holds a secrets key that
-    /// opens the data key. None can say so yet, so none may be live.
-    async fn check_nodes(&self) -> Result<(), OperateError> {
+    /// [`Self::check_app`], and that every live node can serve the app encrypted
+    /// under data keys wrapped with `secrets`, and saw no later line than `line`.
+    async fn check_nodes(
+        &self,
+        secrets: &[SecretsKey],
+        line: Option<Current>,
+    ) -> Result<Readers, OperateError> {
         let readers = self.check_app().await?;
-        let live: Vec<_> = readers.live().map(|node| node.id.clone()).collect();
-        if live.is_empty() {
-            Ok(())
-        } else {
-            Err(OperateError::NodesNotAsked(live))
-        }
+        nodes::check(readers.live(), secrets, line)?;
+        Ok(readers)
+    }
+
+    /// Whether the deployed version of the app uses files, which are not
+    /// encrypted; `None`: the app has no deployed version to look at.
+    ///
+    /// # Errors
+    /// The bucket's, or a component that is not one.
+    pub async fn uses_files(&self) -> Result<Option<bool>, OperateError> {
+        self.check_built()?;
+        let store = Arc::clone(&self.store);
+        let app = AppRef::new(store, &self.prefix, &self.tenant, &self.app);
+        Ok(app.deployed_files().await?)
     }
 
     /// Seals the app from now on: draws its first data key if it has none,
@@ -362,13 +407,21 @@ impl Operator {
     /// may not read `state-keys/` finds the mark, or is found here, and none
     /// begins to serve in the clear an app that is encrypted.
     ///
-    /// Whether the secrets key is backed up, and whether an older version makes
-    /// the backups, are the caller's to ask.
+    /// Between, it waits until every live node opened the first data key, and at
+    /// the end until everything they write is sealed, for as long as `wait` says.
+    ///
+    /// Whether the secrets key is backed up, whether an older version makes the
+    /// backups, and what [`Self::uses_files`] and [`Self::estimate`] say, are the
+    /// caller's to ask.
     ///
     /// # Errors
     /// Up to the last write the app goes on in the clear, whatever is said.
     /// [`OperateError::Marked`] says what a mark that is left does.
-    pub async fn seal(&self, secrets: &[SecretsKey]) -> Result<Sealed, OperateError> {
+    pub async fn seal(
+        &self,
+        secrets: &[SecretsKey],
+        wait: Wait<'_>,
+    ) -> Result<Sealed, OperateError> {
         self.check_built()?;
         // An app that is sealed already, by a line that is authentic: nothing is
         // left to do but to put back a mark that is missing. Before the nodes are
@@ -382,10 +435,12 @@ impl Operator {
             return Ok(Sealed {
                 current,
                 already: true,
+                waiting: self.wait_sealing(current.number, wait).await?,
             });
         }
-        self.check_nodes().await?;
-        if self.keys.current().await?.is_none() {
+        let line = self.keys.current().await?;
+        self.check_nodes(secrets, line).await?;
+        if line.is_none() {
             let history = self.keys.history(Some(SAMPLE)).await?;
             if let Some(under) = history.sealed.into_values().next() {
                 return Err(OperateError::KeysLost(under.example));
@@ -397,12 +452,21 @@ impl Operator {
             .read_current(secrets)
             .await?
             .ok_or(StateKeyError::Moved(None))?;
+        // One that cannot would refuse the app from the moment it is sealed.
+        let opened = |said: &SealedState| said.keys.contains(&from.number);
+        let what = "these nodes opened the first data key";
+        self.keys.announce().await?;
+        let not = self.wait_for(what, opened, wait).await?;
+        if !not.is_empty() {
+            return Err(OperateError::NodesNotOpened(not));
+        }
         self.keys.mark().await?;
         // Another command sealed it meanwhile.
         if from.used != Use::Unused {
             return Ok(Sealed {
                 current: from,
                 already: true,
+                waiting: self.wait_sealing(from.number, wait).await?,
             });
         }
         // This check is the one that counts: a node that does not know data
@@ -410,7 +474,7 @@ impl Operator {
         let floor = self
             .keys
             .under_prefix(&floor::relative_key(&self.tenant, &self.app));
-        let checked = self.check_nodes().await;
+        let checked = self.check_nodes(secrets, Some(from)).await;
         checked.map_err(|e| e.after_mark(floor.to_string()))?;
         let current = Current {
             used: Use::Sealed,
@@ -420,6 +484,7 @@ impl Operator {
         Ok(Sealed {
             current,
             already: false,
+            waiting: self.wait_sealing(current.number, wait).await?,
         })
     }
 
@@ -429,6 +494,9 @@ impl Operator {
     /// current, for a caller that decided on what it read; of several at once
     /// one rotates, and the others are told that `current` moved.
     ///
+    /// Then it waits until every live node seals under it. Run again while one does
+    /// not, it draws no other key, and waits for that one.
+    ///
     /// # Errors
     /// The current key stays as it was, but after a failed announcement,
     /// which says so.
@@ -436,36 +504,69 @@ impl Operator {
         &self,
         secrets: &[SecretsKey],
         from: Option<u64>,
+        wait: Wait<'_>,
     ) -> Result<Rotated, OperateError> {
-        self.check_nodes().await?;
-        let (line, _) = self
-            .keys
-            .read_current(secrets)
-            .await?
-            .ok_or(OperateError::NotSealed)?;
+        self.check_built()?;
+        let line = self.keys.read_current(secrets).await?.map(|(line, _)| line);
+        self.check_nodes(secrets, line).await?;
+        let line = line.ok_or(OperateError::NotSealed)?;
         let from = from.unwrap_or(line.number);
+        let follow = self.wait_sealing(line.number, Wait::none()).await?;
+        if from == line.number && line.used > Use::Unused && !follow.is_empty() {
+            return Ok(Rotated {
+                from: None,
+                to: line.number,
+                waiting: self.wait_sealing(line.number, wait).await?,
+            });
+        }
         let next: DataKey = self.keys.rotate(secrets, from).await.map_err(|e| match e {
             StateKeyError::Uncovered { missing, .. } => OperateError::EverySecretsKey(missing),
             e => e.into(),
         })?;
         Ok(Rotated {
-            from,
+            from: Some(from),
             to: next.number(),
+            waiting: self.wait_sealing(next.number(), wait).await?,
         })
+    }
+
+    /// What the live nodes say that they saw of the line, the furthest of each
+    /// field. Those that refuse the app for want of it say so too, and that is no
+    /// reason not to write it again.
+    async fn seen_by_nodes(&self) -> Result<Option<Current>, OperateError> {
+        let readers = self.check_app().await?;
+        let silent = |node: &&NodeInfo| {
+            let said = node.sealed_state.as_ref();
+            said.is_none_or(|said| said.seen.is_some() && nodes::seen(node).is_none())
+        };
+        let silent: Vec<_> = readers.live().filter(silent).collect();
+        if !silent.is_empty() {
+            let why = |node: &&NodeInfo| {
+                format!(
+                    "{} does not say what it saw, or not in words that this command knows",
+                    node.id
+                )
+            };
+            return Err(OperateError::NodesNotReady(
+                silent.iter().map(why).collect(),
+            ));
+        }
+        Ok(nodes::highest(readers.live().filter_map(nodes::seen)))
     }
 
     /// What writing the app's lost or damaged `current` again would do. It
     /// writes nothing. `now_ms`: for the ages it shows.
     ///
     /// # Errors
-    /// Refused if the line is there and authentic, if no data key opens, or
-    /// if a higher one than those that open was in use.
+    /// Refused if the line is there, authentic, and not behind what a live node
+    /// saw; if no data key opens; or if a higher one than those that open was in
+    /// use.
     pub async fn plan_rewrite(
         &self,
         secrets: &[SecretsKey],
         now_ms: u64,
     ) -> Result<Rewrite, OperateError> {
-        self.check_nodes().await?;
+        let seen = self.seen_by_nodes().await?;
         // First: the write is refused if anything changes from here on.
         let version = self.keys.version_of_current().await?;
         let history = self.keys.history(None).await?;
@@ -477,14 +578,16 @@ impl Operator {
             Standing::Line {
                 line,
                 unchecked: None,
-            } => return Err(OperateError::LineIsRight(*line)),
+            } if seen.is_none_or(|seen| !line.is_behind(&seen)) => {
+                return Err(OperateError::LineIsRight(*line));
+            }
             Standing::NoKeys => {
                 return Err(match history.sealed.into_values().next() {
                     Some(under) => OperateError::KeysLost(under.example),
                     None => OperateError::NotSealed,
                 });
             }
-            Standing::Drawing if history.sealed.is_empty() => {
+            Standing::Drawing if history.sealed.is_empty() && seen.is_none() => {
                 return Err(OperateError::NeverSealed);
             }
             // Its data key is under a secrets key that was not given: the
@@ -526,6 +629,27 @@ impl Operator {
             );
             return higher(number, why);
         }
+        // The line that nodes saw named a number, and the history names no higher
+        // one: a key above it was drawn by a command that moved nothing.
+        let used = history.sealed.keys().next_back().copied();
+        let named = seen.map(|seen| seen.number.max(used.unwrap_or_default()));
+        if let Some(number) = named {
+            if number > highest {
+                return higher(number, "live nodes saw it in use".into());
+            }
+            return Ok(Rewrite {
+                number,
+                never_used: report
+                    .numbers
+                    .range(number + 1..)
+                    .map(|(n, _)| *n)
+                    .collect(),
+                seen,
+                report,
+                history,
+                version,
+            });
+        }
         let mut never_used = Vec::new();
         for (&number, one) in report.numbers.range(highest + 1..) {
             if one.copies.is_empty() {
@@ -543,14 +667,15 @@ impl Operator {
         Ok(Rewrite {
             number: highest,
             never_used,
+            seen,
             report,
             history,
             version,
         })
     }
 
-    /// Writes the line that `plan` found, with what the operator says that it
-    /// said.
+    /// Writes the line that `plan` found: what live nodes saw, and what the operator
+    /// says that it said, `lost`, which may be stricter than that.
     ///
     /// # Errors
     /// [`StateKeyError::Moved`] if `current` changed since the plan.
@@ -561,15 +686,15 @@ impl Operator {
         lost: Lost,
     ) -> Result<Current, OperateError> {
         plan.check(lost)?;
-        self.check_nodes().await?;
+        let seen = self.seen_by_nodes().await?;
+        if seen != plan.seen {
+            // A node came, went, or saw another: planned again.
+            return Err(StateKeyError::Moved(seen.map(|seen| seen.number)).into());
+        }
         let current = Current {
             number: plan.number,
             oldest: lost.oldest,
-            used: if lost.sealed_only {
-                Use::SealedOnly
-            } else {
-                Use::Sealed
-            },
+            used: plan.used(lost.sealed_only),
         };
         let version = plan.version.clone();
         self.keys.write_again(secrets, current, version).await?;
@@ -584,6 +709,10 @@ impl Rewrite {
     /// Why not.
     pub fn check(&self, lost: Lost) -> Result<(), OperateError> {
         let oldest = lost.oldest;
+        if let Some(seen) = self.seen.filter(|seen| oldest < seen.oldest) {
+            let seen = seen.oldest;
+            return Err(OperateError::OldestTooLow { oldest, seen });
+        }
         if oldest > self.number {
             return Err(OperateError::OldestTooHigh {
                 oldest,
@@ -595,10 +724,27 @@ impl Rewrite {
             return Err(OperateError::OlderObjects { oldest, objects });
         }
         let plain = self.history.plain + self.history.unreadable;
-        if lost.sealed_only && plain > 0 {
+        // What the nodes saw stands, whatever was put there since.
+        if lost.sealed_only && !self.sealed_only() && plain > 0 {
             return Err(OperateError::PlainObjects(plain));
         }
         Ok(())
+    }
+
+    /// Live nodes saw it say `sealed-only`.
+    fn sealed_only(&self) -> bool {
+        self.seen.is_some_and(|seen| seen.used == Use::SealedOnly)
+    }
+
+    /// What the line will say of the app. `only`: the operator says `sealed-only`.
+    fn used(&self, only: bool) -> Use {
+        match self.seen {
+            _ if only => Use::SealedOnly,
+            // It never was sealed, and this is not the command that seals it.
+            Some(seen) if seen.used == Use::Unused && self.history.sealed.is_empty() => Use::Unused,
+            Some(seen) => seen.used.max(Use::Sealed),
+            None => Use::Sealed,
+        }
     }
 
     /// What an operator must know before the line is written, several lines.
@@ -623,13 +769,24 @@ impl Rewrite {
                 says.used.word()
             );
         }
+        if let Some(seen) = self.seen {
+            let _ = writeln!(
+                out,
+                "Live nodes saw it say: data key {}, oldest accepted {}, use {}. That is written \
+                 again, and --oldest may only raise it.",
+                seen.number,
+                seen.oldest,
+                seen.used.word()
+            );
+            return out;
+        }
         let _ = writeln!(
             out,
             "It will say `sealed`: plain history is read again, whatever the lost line said. If \
              you are sure that it said `sealed-only`, pass --sealed-only."
         );
         out.push_str(
-            "No node of the app is live, so none could say what it saw. A stopped node cannot be \
+            "No live node of the app says what it saw. A stopped node cannot be \
              asked. If its data directory remembers a later line than \
              this one, it refuses the app when it starts, and names the one file to remove once \
              you are sure of this line.\n",

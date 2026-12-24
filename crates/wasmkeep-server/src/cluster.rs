@@ -1289,6 +1289,7 @@ impl Cluster {
             config.sealing.clone(),
             lease_attempt(&config.lease),
         ));
+        sealing.keeps(config.history_retention, !config.idle_compaction);
         let said = Arc::clone(&sealing);
         membership.set_sealed_source(Box::new(move || said.said()));
         let skew = config.lease.max_skew_ms();

@@ -3,7 +3,7 @@
 //! encrypted app writes.
 //!
 //! ```text
-//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word>
+//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word> window=<seconds> idle=kept
 //! ```
 //!
 //! `seals=<n>` is what the end of a rotation, or of a conversion, waits for:
@@ -29,6 +29,9 @@ pub const WORD: &str = "sealed-state";
 /// Most ids or numbers in one field: a heartbeat stays small whatever a node
 /// opened. Of the data key numbers, the highest are kept.
 pub const MOST: usize = 16;
+
+/// The word of [`SealedState::keeps_idle`].
+const KEPT: &str = "kept";
 
 /// The furthest `state-keys/current` a node checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,11 @@ pub struct SealedState {
     /// credentials may not read `state-keys/`); `None`: it can. It does not
     /// announce [`WORD`] then, whether it serves the app or not.
     pub unread: Option<String>,
+    /// For how long the node keeps history that is not needed any more, in
+    /// seconds: how long the end of a conversion or of a rotation takes at least.
+    pub window: Option<u64>,
+    /// It keeps all of an idle actor's history (`idle=kept`).
+    pub keeps_idle: bool,
 }
 
 impl SealedState {
@@ -87,6 +95,11 @@ impl SealedState {
             ("lacks", ids(&self.lacks)),
             ("refused", self.refused.clone().unwrap_or_default()),
             ("unread", self.unread.clone().unwrap_or_default()),
+            (
+                "window",
+                self.window.map(|s| s.to_string()).unwrap_or_default(),
+            ),
+            ("idle", if self.keeps_idle { KEPT } else { "" }.to_owned()),
         ] {
             if !value.is_empty() {
                 let _ = write!(line, " {name}={value}");
@@ -114,6 +127,9 @@ impl SealedState {
                 "lacks" => out.lacks = ids(value)?,
                 "refused" => out.refused = Some(word(value)?),
                 "unread" => out.unread = Some(word(value)?),
+                "window" => out.window = Some(number(value)?),
+                // Another word is a later version's.
+                "idle" => out.keeps_idle = word(value)? == KEPT,
                 _ => continue,
             }
             if known.contains(&name) {
@@ -248,13 +264,16 @@ mod tests {
             lacks: vec!["0123456789abcdef".into()],
             refused: Some("no-key".into()),
             unread: Some("denied".into()),
+            window: Some(3600),
+            keeps_idle: true,
         }
     }
 
     #[test]
     fn a_line_reads_back_and_later_fields_are_passed_over() {
         let line = "sealed-state secrets=00112233445566aa,ffeeddccbbaa9988 keys=0,3 \
-                    seen=3:1:sealed-only seals=2 lacks=0123456789abcdef refused=no-key unread=denied";
+                    seen=3:1:sealed-only seals=2 lacks=0123456789abcdef refused=no-key unread=denied \
+                    window=3600 idle=kept";
         assert_eq!(whole().line(), line);
         assert_eq!(SealedState::parse(line), Some(whole()));
         assert_eq!(
