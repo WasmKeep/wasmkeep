@@ -381,3 +381,94 @@ record decided about trust holds:
 Tests: `tests/cluster/slow_bucket.rs`, which runs over TLS from
 `tests/cluster_over_tls.rs` too, and
 `cluster::tests::a_heartbeat_dated_ahead_is_trusted_one_horizon_from_its_first_read`.
+
+## Amendment of 2026-12-24: ready once the peers have taken the hello
+
+Over TLS a node says it is ready a period and a half (4.5 s) after its first
+heartbeat landed: its peers should have read its new pin by then. They usually
+have it within a tenth of a second, and a restarted node waits all the same.
+
+**A node is now ready as soon as every live peer has taken its hello. The period
+and a half stays as the limit.** Nothing is new on the wire.
+
+### What a hello that is taken proves
+
+It is a call on a connection of its own, over TLS on both sides, answered 200.
+The peer answers only after three checks that exist already:
+
+- at the handshake, the certificate's pin is one that a live heartbeat publishes,
+  as the peer last read it (`PinnedClientVerifier`);
+- on the request, that heartbeat is the one of the very node id that signed the
+  hello, also in a process with several node ids (`sender_presented`, ADR 0038);
+- the signature is a node's, for this peer, and was never used before.
+
+A process makes its key when it starts and writes it nowhere. So the pin can only
+come from an object that **this process** wrote at `nodes/<id>`, and that the peer
+read after that write. An earlier process with the same id had another key, and
+nobody else can finish the handshake: there is no answer to replay. The new node
+checks the peer's pin on the same connection, so the answer is that peer's.
+
+The same read gives the peer both directions at once: whom it accepts, and which
+pin it expects at the node's address (`refresh_trust`), right before it publishes
+its view of the nodes for routing (`apply_view`).
+
+### Who has to have taken it
+
+Every node that the new node's own view shows live, with its app, at the moment it
+judges itself: only nodes of the same app send it requests. The view must come from
+a listing of `nodes/` begun **after** its own first heartbeat landed.
+
+- **A peer it does not know yet**, one that starts at the same moment: it wrote its
+  first heartbeat after that listing, so after this node's own had landed. It lists
+  after that write, before it sends anything to anybody, and finds this node there.
+  Listings show every write that ended before them, which ADR 0007 asks of the
+  bucket already.
+- **A peer that is paused, cut off or slow**, but still live by its lease: it does
+  not take the hello, and the limit holds. If its lease runs out first it leaves the
+  view, and is waited for no more.
+- **A peer with no cluster listener**: its answer over plain HTTP proves nothing
+  about a pin, and does not count. The limit holds.
+- **No other live node**, by such a listing: ready at once.
+- **A node of 0.18.3** makes the same three checks and answers in the same way. It
+  counts as any other. Its own readiness waits as it did.
+
+A hello that was refused is sent again after 0.1 s, then twice as long each time, up
+to a second, until the limit. The first refusal is what makes the peer read: by key
+if the certificate names the node, else by a listing. Once ready by this rule, a
+node does not go back when another peer appears. After an outage long enough for its
+peers to have dropped its pin, the period and a half counts again as before, with no
+shortcut.
+
+### What a stranger gains
+
+Nothing: no request, answer or read is added. A certificate that no heartbeat
+publishes is refused at the handshake, as before; it costs the peer at most one
+early listing a period and a few reads by key, each name once a period, however many
+names are tried. A hello repeated by an honest node stays within the same bounds. The
+answer has no body, and only a node whose pin is already trusted ever gets it.
+
+### What else rested on those 4.5 s
+
+Readiness is asked by whoever sends traffic: a load balancer, a rolling restart.
+
+- **Peers that refuse the node's calls, or call it with the old pin**: what the wait
+  was for, and what the answer proves is over.
+- **A drain that hands its actors over** (ADR 0014), which a rolling restart begins
+  once this node is ready: the draining node chooses among the nodes in its view.
+  This one is there, as the answer shows.
+- **The witness** (ADR 0046) and **the alarm sweep** (ADR 0009) ask the view and the
+  leases, never readiness.
+- **A cluster without TLS has no such wait at all.** Whatever else depended on it
+  would already fail there, and the cross-node suite runs both ways.
+
+Everything else readiness asks stays: the start check, the cluster secret, a valid
+lease, the app's own checks, the disk.
+
+### Beside it: the start check's second read
+
+The start check (ADR 0020, section 1) reads the node's lease object, waits for what
+an earlier process may still have, and reads again. It slept half a period (1.5 s)
+before that second read, also when there was nothing left to wait for. It now sleeps
+no longer than what is left. The wait itself is the same, there are two reads as
+before, and the first lease write is still conditional on the version read last:
+whoever wrote in between makes it fail.
