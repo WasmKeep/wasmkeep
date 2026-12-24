@@ -16,7 +16,9 @@ use tokio::sync::watch;
 
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
-use wasmkeep_cluster::local_heads::{Proof, Requirement, linked_back, prove};
+use wasmkeep_cluster::local_heads::{
+    Proof, Requirement, collected_by_its_holder, linked_back, prove,
+};
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::replication::{
     EMPTY, Listing, Plan, Segment, SegmentId, collectable, idle_collectable, plan_restore,

@@ -1163,19 +1163,21 @@ impl Replica {
         let mut structural = prove(floor, &chain);
         // Review M1: a snapshot above an exact floor hides it from the
         // plan; the listing proves descent if it shows the floor and the
-        // links from the plan's base down to it. Nothing below the base is
-        // replayed, so the later checks have no floor left to see.
+        // links from the plan's base down to it. Or the holder that set the floor
+        // collected it, and left a snapshot of its own past it. Nothing below the
+        // base is replayed, so the later checks have no floor left to see.
         let mut floor = floor;
         if structural == Proof::Missing
             && let Some(base) = plan.snapshot
-            && linked_back(floor, base, &listing)
+            && (linked_back(floor, base, &listing)
+                || collected_by_its_holder(floor, base, &listing))
         {
             structural = Proof::Proven;
             floor = None;
         }
         if structural == Proof::Missing {
             return Err(ReplicaError::Visibility(format!(
-                "the listing's chain ends at {:?} and shows neither {:?} nor a later generation",
+                "the listing's chain ends at {:?} and shows neither {:?} nor what was built on it",
                 plan.head(),
                 floor.map(|f| f.head)
             )));
