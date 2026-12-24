@@ -3,7 +3,7 @@
 What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
 projects and staging, not production use. The latest
-published release is [0.18.1](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.1).
+published release is [0.18.2](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.2).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
@@ -13,10 +13,19 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.18.0: restores that check first, and limits that hold.** It has no new
-storage format. The [changelog](CHANGELOG.md) has every change, and
-[upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) what can stop a node or
-an app that worked on 0.17.
+**0.18 is the current line; 0.19 is being built.** 0.18.0 brought restores that
+check first and limits that hold, with no new storage format:
+[upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says what can stop a node or
+an app that worked on 0.17. Two patches followed, both worth having soon:
+
+- **[0.18.1](docs/changelog/0.18.1.md):** a write with `RETURNING` that answered an
+  error could be there all the same, and a group of writes under a `SAVEPOINT`
+  could be kept in part.
+- **[0.18.2](docs/changelog/0.18.2.md):** `check` on a sharded map no longer says
+  clean while a shard serves old rows (the fix is in the SDKs: build your app
+  again), and the files of `wasmkeep feed` with `--secrets-key` are private.
+
+What 0.18.0 itself changed:
 
 - **Backups.** A restore of many small objects is 10 to 30 times faster, measured at
   200 ms a request. A restore in place reads the backup's files before it removes
@@ -36,8 +45,8 @@ commit, including relevant cluster compatibility checks. A new API,
 protocol or storage-format floor belongs in a minor release. The changelog
 and published tag are the release record.
 
-**Restoring a part of a sharded map can still lose acknowledged writes.** 0.18.0
-does not fix that: its shards behave as those of 0.17. Follow the
+**Restoring a part of a sharded map can still lose acknowledged writes.** No
+0.18 fixes that: its shards behave as those of 0.17. Follow the
 [hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 [Current limits](docs/limitations.md) lists what else remains.
 
@@ -57,12 +66,18 @@ In no fixed order, and with no date:
   TypeScript SDKs.
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
-  Its first pieces are in the sources; no release encrypts anything yet.
+  This is the main work for 0.19. Backups, restores and checks of an encrypted
+  app are in the sources, and so are its keys; the nodes' part is being built.
+  No release encrypts anything yet.
 - **An app's files encrypted too**, after its actor state
   ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
   Until then, files stay readable in the bucket.
 - **A limit on the computation of a single SQL row,** which no budget stops today
-  ([security](docs/security.md)).
+  ([security](docs/security.md)), and long SQL of one app that weighs less on the
+  others. Both are in review.
+- **A restored actor that waits until calls from before its restore are over,**
+  about 31 s, and `actor restore` that refuses to put a shard back to before its
+  last split or merge. Both are in review.
 - **Alerts:** a node that tells you when something needs you. This needs a design
   first; today there are [metrics and a file of alert rules](docs/monitoring.md).
 
@@ -545,6 +560,15 @@ Started alongside M3; what is left of it is under [Now](#now) and
   restores straight from an archive in another account or region; and actors
   expired or files seen after a delete
   ([changelog](docs/changelog/0.17.6.md)).
+- In `0.18.0`, restores that check first and limits that hold: faster restores
+  of many small objects, `backup verify` that reads the files, outbound HTTP to
+  the node's own machine only when allowed, SQL that stops closer to its limits
+  ([changelog](docs/changelog/0.18.0.md),
+  [upgrading](docs/deploy/upgrading-to-0.18.md)).
+- In `0.18.1` and `0.18.2`, fixes: writes with `RETURNING` and `SAVEPOINT`;
+  `check` of a sharded map after a restore; the feed's private files; sockets
+  and requests around a move, and on a slow bucket
+  ([0.18.1](docs/changelog/0.18.1.md), [0.18.2](docs/changelog/0.18.2.md)).
 
 ## Stretch goal: the benchmark showdown
 
