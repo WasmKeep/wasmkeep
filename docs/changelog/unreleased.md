@@ -175,6 +175,22 @@
 
 ### Fixed
 
+- **`wasmkeep actor restore` that answered "refused" or "absent" can no longer restore the
+  actor later.** If the node that answered died just then, before it removed the request,
+  another node could still carry it out within 50 minutes and replace what the actor had
+  written since.
+- **`wasmkeep actor restore` no longer says "refused" of an actor that another node
+  restored,** nor restores one after the command gave up and took its request back.
+- **An actor restore that cannot be carried out any more is refused at once,** not tried
+  again for 50 minutes: its staged database is gone, or the app's current version cannot
+  be told.
+- **Many leftover entries of one alarm no longer hold up the other alarms of a node.**
+  They are removed 32 at a time.
+- **A whole-app restore in place can no longer lose an alarm, or part of a restored
+  history, to a late delete,** once every node of the app runs 0.19. It took a node that
+  serves several apps, and a bucket that answered a delete with errors from before the
+  restore until after it. A node of 0.18 can still remove objects of the restored history
+  that way: stop the older nodes before you restore. An alarm is safe from them too.
 - A client's request that a node forwards to one that is just starting no longer fails
   with a `503` because that node does not trust its certificate yet: it waits for it.
 - **`wasmkeep actor restore` is refused, or changes nothing, in more cases where it could
