@@ -370,7 +370,14 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         };
         // A copy at the target: forgotten here, never cancelled (below).
         let parted = how == Some(Adopt::Cancel) && copy && c.step != "cancelling";
-        let how = if parted { Some(forget) } else { how };
+        // A range that serves again after a reopening is held until the bucket has
+        // it. A shard before 0.18.6 that forgets its change there never releases it,
+        // if its store is the app's own. So that one is cancelled, after its target's
+        // copy is aside: it still copies, so nothing is committed if a repair stops
+        // between the two.
+        let held = |r: &RangeView| r.held && overlaps((r.lo, r.hi), span);
+        let held = parted && forget == Adopt::Forget && v.ranges.iter().any(held);
+        let how = if parted && !held { Some(forget) } else { how };
         // The source first, with `forget`: it asks the target nothing, so the copy
         // stays, which may hold rows newer than what the source serves (#830; no
         // line of `check` tells a source put back from a keeper put back). A cancel
@@ -379,13 +386,14 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // The target first, and a repair cut off between the two, a source of an SDK
         // before 0.19 took "ended" for opened, and deleted its rows. One cancelling
         // already sent its target nothing past what it holds.
-        if let Some(how) = how {
-            steps.push(RepairStep::Adopt {
-                shard: n,
-                op,
-                how,
-                version: map.version,
-            });
+        let mut own = how.map(|how| RepairStep::Adopt {
+            shard: n,
+            op,
+            how,
+            version: map.version,
+        });
+        if !held {
+            steps.extend(own.take());
         }
         if parted && let (Some(t), Some(tc)) = (names.shard_number(&c.peer), tc) {
             steps.push(RepairStep::Aside {
@@ -395,6 +403,7 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
                 op,
             });
         }
+        steps.extend(own);
     }
     // Incoming ranges no change brings: opened when sealed and the map
     // names their shard for all of them (any other shard serving some of

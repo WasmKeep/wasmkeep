@@ -359,14 +359,27 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 		// before 0.19 took "ended" for opened, and deleted its rows. One cancelling
 		// already sent its target nothing past what it holds.
 		parted := how == "cancel" && copied && c.Step != "cancelling"
-		if parted {
+		// A range that serves again after a reopening is held until the bucket has
+		// it. A shard before 0.18.6 that forgets its change there never releases it,
+		// if its store is the app's own. So that one is cancelled, after its target's
+		// copy is aside: it still copies, so nothing is committed if a repair stops
+		// between the two.
+		held := false
+		for _, g := range v.Ranges {
+			held = held || (parted && forget == "forget" && g.Held && overlaps(g.Span, c.Span))
+		}
+		if parted && !held {
 			how = forget
 		}
-		if how != "" {
-			steps = append(steps, Step{Kind: Adopt, Shard: n, Op: op, How: how, Version: m.Version})
+		own := Step{Kind: Adopt, Shard: n, Op: op, How: how, Version: m.Version}
+		if how != "" && !held {
+			steps = append(steps, own)
 		}
 		if t, ok := names.ShardNumber(c.Peer); ok && parted {
 			steps = append(steps, Step{Kind: SetAside, Shard: t, Span: tc.Span, Op: op})
+		}
+		if held {
+			steps = append(steps, own)
 		}
 	}
 	// Incoming ranges no change brings: opened when sealed and the map names

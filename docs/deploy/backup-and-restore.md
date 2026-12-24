@@ -785,9 +785,10 @@ fix them):
   last 64 changes: choose a moment after the last one that this shard was in. To go
   back further, restore the whole map, or the app, to one moment.
 - **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
-- **If `repair` stops before its end,** by an error, a time-out or your own hand,
-  keep the map held and run it again. Between two of its steps, two shards can
-  serve one range: only the hold keeps clients away from it. Before 0.18.6 a repair
+- **A `repair` that returned an error has not ended.** Keep the map held and run it
+  again until it returns and `check` is clean. The same if it timed out, or you
+  stopped it. Between two of its steps, two shards can serve one range: only the hold
+  keeps clients away from it. Before 0.18.6 a repair
   that stopped there could cost rows, also when it ran again: call `repair` from an app
   built with the SDK of 0.18.6 or later.
 - **If three runs in a row say that `repair` is moving a range, and the lines of

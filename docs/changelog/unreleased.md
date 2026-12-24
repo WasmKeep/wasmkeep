@@ -26,3 +26,5 @@
   `aside` for a shard and `change ... sealed` or `change ... closed` for another, keep the map held.
   Export both shards, put the keeper back to a moment before that change began, and run `repair` again. Then go
   on as [the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check) says for `none` after an `aside`.
+  Not for a map whose classes are built with the Rust SDK of 0.19: they lose no rows here, and their keeper, put
+  back, waits for a `repair` of an SDK of 0.19.
