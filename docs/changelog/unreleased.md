@@ -74,6 +74,15 @@
 
 ### Fixed
 
+- **An idle limit no longer deletes the parts of a sharded map.** Upgrade now if a
+  class of a sharded map has `expire-after-idle`. Every version from 0.12.0 to 0.18.2
+  deletes a shard, the keeper or the directory that nobody used for that long. A
+  client then gets `404` for the shard's keys, the map takes new writes, and `check`
+  can say `clean`. The history is erased at once, so only a backup brings the rows
+  back. **Before the upgrade, deploy the class without the limit:** an older node goes
+  on deleting until every node is upgraded. Nobody else is concerned
+  ([has it happened, and the way back](../deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map),
+  [#1021](https://github.com/WasmKeep/wasmkeep/pull/1021)).
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a
   merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
   offered only the moment before, and refused the one after as too close to a

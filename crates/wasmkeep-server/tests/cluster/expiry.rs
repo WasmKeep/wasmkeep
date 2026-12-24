@@ -761,3 +761,99 @@ async fn a_collector_without_alarms_does_not_visit_a_kept_actor_every_pass() {
         "the kept actor's job ran again"
     );
 }
+
+/// The idle limit of the classes of [`sharded`].
+const SHARDED_LIMIT: Duration = Duration::from_secs(3);
+
+/// A node that serves the sharded key-value example, with an idle limit on the
+/// class of its shards and on that of its directory.
+async fn sharded(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let mut config = ActorConfig::new(data);
+    config.mailbox.idle_timeout = Duration::from_millis(200);
+    let token = [("ADMIN_TOKEN".into(), "test-token".into())];
+    config.env.extend("app", token.into_iter().collect());
+    for class in ["kv", "directory"] {
+        let limits = &mut config.expire_after_idle;
+        limits.insert(class.into(), SHARDED_LIMIT);
+    }
+    let mut cluster = cluster_config("a", advertised(addr), Arc::clone(store));
+    cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    cluster.heartbeat = Duration::from_millis(100);
+    cluster.expiry_every = PASS;
+    cluster.late_landing = LATE_LANDING;
+    config.cluster = Some(cluster);
+    let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
+    let classes = ["kv", "directory", "app"]
+        .map(|class| {
+            let at = format!("../../examples/sharded-kv/{class}");
+            let wasm = guests::build_guest(&at, &format!("sharded_kv_{class}"));
+            (class.into(), guests::compile(&runtime, &wasm), wasm)
+        })
+        .into();
+    let service = ActorService::new(runtime, config, classes).unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = spawn_serve(listener, cluster_port, service.clone(), async {
+        let _ = stopped.await;
+    });
+    let _ = service.node_id_checked().await;
+    Node {
+        addr,
+        _stop: Serving::new(stop, Some(served), "a", data, &service),
+        service,
+        cluster: cluster_addr,
+    }
+}
+
+/// The idle limit of a class does not apply to the parts of a sharded map: not
+/// to a shard, whose rows would go while the map still names it, nor to the
+/// keeper or the directory, without which nobody knows which shard has what.
+/// Before, a client got `404` for each key, and the map took writes as a new one.
+/// Each is looked at once, and left until its record changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parts_of_a_sharded_map_do_not_expire() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let node = sharded(dir.path(), &store).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ask = async |method: &str, path: &str, body: &str| {
+        let url = format!("http://{}/actor/app/main/{path}", node.addr);
+        let request = client.request(method.parse().unwrap(), url);
+        let request = request.bearer_auth("test-token").body(body.to_owned());
+        let reply = request.send().await.unwrap();
+        (reply.status().as_u16(), reply.text().await.unwrap())
+    };
+    let kept = || metric("wasmkeep_expiry_kept_total{reason=\"sharded_map\"}");
+    let before = kept();
+    assert_eq!(ask("POST", "admin/setup", "").await.0, 200);
+    for n in 0..8 {
+        let put = ask("PUT", &format!("kv/key-{n}"), &format!("v{n}")).await;
+        assert_eq!(put.0, 200, "{}", put.1);
+    }
+    let split = "admin/split?lo=0&at=9223372036854775808";
+    assert_eq!(ask("POST", split, "").await.0, 200);
+    eventually("the split ended", async || {
+        ask("GET", "admin/status", "").await.1 == "idle last_ended=1\n"
+    })
+    .await;
+    let map = ask("GET", "admin/map", "").await;
+    assert_eq!(map.1.lines().count(), 2, "{}", map.1);
+
+    // The two shards, the keeper and the directory, each past the limit.
+    eventually("each part was looked at", async || kept() - before >= 4).await;
+    // Past the limit once more, and several passes.
+    tokio::time::sleep(SHARDED_LIMIT + PASS * 6).await;
+    assert_eq!(kept() - before, 4, "looked at again though nothing changed");
+    for n in 0..8 {
+        let got = ask("GET", &format!("kv/key-{n}"), "").await;
+        assert_eq!(got, (200, format!("v{n}")), "key-{n}");
+    }
+    assert_eq!(ask("GET", "admin/map", "").await, map);
+    let status = ask("GET", "admin/status", "").await;
+    assert_eq!(status.1, "idle last_ended=1\n");
+    let check = ask("POST", "admin/check?highest=1", "").await;
+    assert!(check.1.ends_with("\nclean\n"), "{}", check.1);
+}
