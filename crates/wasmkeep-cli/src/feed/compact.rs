@@ -5,7 +5,10 @@ use parquet::{
     file::reader::{FileReader, SerializedFileReader},
     record::{Field, Row, RowAccessor},
 };
-use std::{fs::File, path::Path};
+use std::{
+    fs::{File, OpenOptions},
+    path::Path,
+};
 
 pub(super) fn compact(
     out: &Path,
@@ -35,22 +38,13 @@ pub(super) fn compact(
         std::fs::read_to_string(out.join("_wk_feed.json"))? == binding,
         "output identity differs from state"
     );
-    recover_compaction(&mut db, &out, &mut |_| Ok(()))?;
+    let rights = rights(&db, &out)?;
+    recover_compaction(&mut db, &out, rights, &mut |_| Ok(()))?;
     let committed = db.query_row("SELECT seq FROM feed", [], |r| {
         r.get::<_, i64>(0).map(|n| n as u64)
     })?;
     recover(&out, committed)?;
     recover_visible(&mut db, &out, committed)?;
-
-    // The bucket is not asked how the app stands. What a poll wrote for this
-    // account alone stays so.
-    #[cfg(unix)]
-    if let Some(newest) = parquet_files(&out.join("_wk_states"))?.last() {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(newest)?.permissions().mode() & 0o077 == 0 {
-            private_files(&[]);
-        }
-    }
 
     // Use reader-visible heads, including an F3 batch whose progress transaction
     // rolled back. Such an actor retains an unknown identity for the next poll.
@@ -66,7 +60,7 @@ pub(super) fn compact(
         }
     }
     if latest.is_empty() {
-        views::publish(&out)?;
+        views::publish(&out, rights)?;
         return Ok(());
     }
     let mut changed = Vec::new();
@@ -279,8 +273,24 @@ pub(super) fn compact(
         ));
     }
     tx.commit()?;
-    commit_batch_inner(&mut db, &out, changed, checkpoint, true)?;
-    recover_compaction(&mut db, &out, checkpoint)
+    commit_batch_inner(&mut db, &out, rights, changed, checkpoint, true)?;
+    recover_compaction(&mut db, &out, rights, checkpoint)
+}
+
+/// The bucket is not asked how the app stands: the feed noted whether its files
+/// are this account's alone. One that no poll was given a key for since it
+/// notes that says so by its newest file.
+fn rights(db: &Connection, out: &Path) -> anyhow::Result<Rights> {
+    #[allow(unused_mut)] // only Unix has a mode to look at
+    let mut found = Rights::Umask;
+    #[cfg(unix)]
+    if let Some(newest) = parquet_files(&out.join("_wk_states"))?.last() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(newest)?.permissions().mode() & 0o077 == 0 {
+            found = Rights::Private;
+        }
+    }
+    found.or_noted(db)
 }
 
 // Match the generated view's DOUBLE -> VARCHAR cast, rather than the SQLite
@@ -339,6 +349,7 @@ fn parquet_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 pub(super) fn recover_compaction(
     db: &mut Connection,
     out: &Path,
+    rights: Rights,
     checkpoint: &mut dyn FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let exists: bool = db.query_row(
@@ -370,7 +381,7 @@ pub(super) fn recover_compaction(
         tx.execute("UPDATE feed SET seq=?1,pending=0", [seq as i64])?;
         tx.commit()?;
         checkpoint("switched")?;
-        views::publish_from(out, seq)?;
+        views::publish_from(out, seq, rights)?;
         checkpoint("views")?;
         for dir in ["tables", "_wk_states"] {
             for path in parquet_files(&out.join(dir))? {

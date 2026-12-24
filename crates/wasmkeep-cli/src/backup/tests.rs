@@ -296,6 +296,24 @@ async fn source_is_list_get_only_and_idle_actor_costs_no_gets() {
     create(&f.args(), &source, "", &dest, "").await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn the_cache_is_this_accounts_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let f = Fixture::new().await;
+    f.create().await;
+    let cache = f.args().cache.unwrap();
+    assert_eq!(mode(&cache), 0o700);
+    let mut files = 0;
+    for entry in std::fs::read_dir(&cache).unwrap() {
+        assert_eq!(mode(&entry.unwrap().path()), 0o600);
+        files += 1;
+    }
+    assert!(files > 0);
+}
+
 #[tokio::test]
 async fn corrupt_raw_cache_falls_back_and_deleted_boundary_replays_empty() {
     let mut f = Fixture::new().await;
