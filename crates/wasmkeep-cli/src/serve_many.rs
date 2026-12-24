@@ -37,7 +37,7 @@ struct Shared {
     bucket: String,
     /// Presigns downloads when the start proof passed, once per process
     /// (ADR 0030, section 4): every app runtime, a restarted one included.
-    presigner: Option<Arc<dyn object_store::signer::Signer>>,
+    presigner: Option<wasmkeep_server::blobs::links::Presigner>,
     /// The node's outbound budgets, shared by every app's policy.
     egress_limits: wasmkeep_server::egress::NodeLimits,
     /// The connectors' budgets (calls in flight, lookups), one for the
@@ -136,13 +136,14 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         Some(name) => wasmkeep_server::Supervisor::named(name),
         None => wasmkeep_server::Supervisor::new(),
     };
-    let presigner = rt.block_on(wasmkeep_cli::blob_links::presigner(
+    let presigner = wasmkeep_cli::blob_links::presigner(
+        rt.handle(),
         base.blob_links,
         &bucket,
         base.blob_link_endpoint.as_deref(),
         &store,
         &prefix,
-    ))?;
+    )?;
     let shared = Arc::new(Shared {
         presigner,
         assets_cache: wasmkeep_server::assets::Cache::new(base.assets_cache_bytes),

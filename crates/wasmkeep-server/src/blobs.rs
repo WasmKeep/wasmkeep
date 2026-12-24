@@ -295,10 +295,18 @@ impl Blobs {
             keys::DEFAULT_CONTENT_TYPE.to_owned()
         };
         let name = links::filename(filename, key);
-        if let (Some(signer), Backend::Bucket(b)) = (&links.settings.presigner, &self.backend) {
+        if let (Some(presigner), Backend::Bucket(b)) = (&links.settings.presigner, &self.backend)
+            && let Some(signer) = presigner.signer().await
+        {
             let disposition = links::disposition(inline, &name);
             return links
-                .presigned_download(signer, &b.path(ns, key)?, secs, &disposition, &content_type)
+                .presigned_download(
+                    &signer,
+                    &b.path(ns, key)?,
+                    secs,
+                    &disposition,
+                    &content_type,
+                )
                 .await;
         }
         let grant = token::Grant::Download {

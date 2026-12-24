@@ -37,11 +37,49 @@ pub const NODE_LINK_PATH: &str = "/_wasmkeep/blobs/v1/";
 #[derive(Debug, Clone, Default)]
 pub struct LinkSettings {
     /// Signs downloads for the link endpoint; `None`: node links only.
-    pub presigner: Option<Arc<dyn Signer>>,
+    pub presigner: Option<Presigner>,
     /// `scheme://authority` of node links (`blob-link-base`, else
     /// `https://` and the app's first hostname, else `public-advertise`).
     /// `None`: no node links.
     pub base: Option<String>,
+}
+
+/// What signs downloads for the link endpoint, once its start proof passed. The
+/// proof may still run while the node starts (ADR 0030, section 4): a link asked for
+/// before its result waits for it, so none is ever made on trust.
+#[derive(Debug, Clone)]
+pub struct Presigner(tokio::sync::watch::Receiver<Option<Option<Arc<dyn Signer>>>>);
+
+impl Presigner {
+    /// One whose proof passed.
+    #[must_use]
+    pub fn proven(signer: Arc<dyn Signer>) -> Self {
+        crate::metrics::blob_links_mode(true);
+        Self(tokio::sync::watch::channel(Some(Some(signer))).1)
+    }
+
+    /// One whose `proof` runs now, on `runtime`: `None` if it fails, and node links
+    /// are used.
+    pub fn proving(
+        runtime: &tokio::runtime::Handle,
+        proof: impl Future<Output = Option<Arc<dyn Signer>>> + Send + 'static,
+    ) -> Self {
+        let (tell, result) = tokio::sync::watch::channel(None);
+        runtime.spawn(async move {
+            let signer = proof.await;
+            crate::metrics::blob_links_mode(signer.is_some());
+            let _ = tell.send(Some(signer));
+        });
+        Self(result)
+    }
+
+    /// The signer, once the proof ended: `None` if it did not pass, or ended with no
+    /// result.
+    pub async fn signer(&self) -> Option<Arc<dyn Signer>> {
+        let mut result = self.0.clone();
+        let ended = result.wait_for(Option::is_some).await.ok()?;
+        ended.clone().flatten()
+    }
 }
 
 /// Checks a `blob-link-base`: `http://` or `https://`, an authority, and
@@ -109,7 +147,10 @@ impl Links {
         settings: LinkSettings,
         mac: MacSource,
     ) -> Self {
-        crate::metrics::blob_links_mode(settings.presigner.is_some());
+        // With one, its proof says.
+        if settings.presigner.is_none() {
+            crate::metrics::blob_links_mode(false);
+        }
         Self {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
