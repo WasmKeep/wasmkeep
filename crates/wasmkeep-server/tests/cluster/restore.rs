@@ -592,6 +592,51 @@ pub(super) async fn actor_restore_outcome(
     .unwrap()
 }
 
+/// A node said how a request ended, and died before it deleted it: the next
+/// node drops the request and restores nothing over what was written since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_request_with_an_outcome_restores_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "told", 2).await;
+    let stage = actor_restore_stage(&store, "told").await;
+    let r = send(a.addr, "POST", "/actor/t/told/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"));
+    for (id, outcome) in [
+        ("2222222222222222", "absent"),
+        ("3333333333333333", "refused"),
+    ] {
+        let key = wasmkeep_cluster::control::checked_restore_key(
+            &StateRoot::new("", "default", "default"),
+            "t",
+            "told",
+            id,
+        )
+        .unwrap();
+        store
+            .put(
+                &Key::from(format!("{key}.{outcome}")),
+                b"why".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        actor_restore_submit(&store, "told", id, &stage).await;
+        eventually("the request goes, and its database", async || {
+            store.head(&Key::from(key.clone())).await.is_err()
+                && store.head(&Key::from(format!("{key}.ltx"))).await.is_err()
+        })
+        .await;
+        assert!(store.head(&Key::from(format!("{key}.done"))).await.is_err());
+        assert_eq!(super::deletes::read(a.addr, "told").await, "3");
+    }
+    // One that is pending is carried out all the same.
+    let key = actor_restore_submit(&store, "told", "4444444444444444", &stage).await;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(super::deletes::read(a.addr, "told").await, "2");
+}
+
 /// The host value `key` of `class/name`'s database, as the bucket has it.
 pub(crate) async fn actor_meta(
     store: &Arc<dyn ObjectStore>,

@@ -935,6 +935,16 @@ outcome written) deletes the request and its staged object, rewrites
 would expire, exactly as `end_delete_request` does for deletes, so that
 other nodes stop acting on their copies within a period.
 
+**Amendment (2026-12-24): a request that ended restores nothing.** A node
+writes the outcome, then deletes the request. One that died between the two
+left a request that said `<id>.absent` or `<id>.refused` to its operator and
+that the next node still carried out, over whatever the actor had written
+since. So after step 2 the job lists the request's folder, under the hold it
+restores with: an outcome beside the request, or no request, and nothing is
+restored (what is left of the request is deleted). A listing without an answer
+is retried like any failure. A restore whose `<id>.done` was written is found by
+its marker in step 2 first, as before. One LIST more for each pass of the job.
+
 **Amendment (2026-11-17):** Steps 3–5 validate before disruption and preserve
 exact `--if-head` comparison through socket draining and retries.
 

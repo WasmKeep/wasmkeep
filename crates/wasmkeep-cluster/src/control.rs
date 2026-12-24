@@ -249,6 +249,29 @@ pub async fn delete_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, 
     Ok(outcome || !present)
 }
 
+/// The outcomes of an actor restore request, each a key beside it:
+/// `<id>.<outcome>`.
+pub const RESTORE_OUTCOMES: [&str; 5] = ["done", "conflict", "refused", "absent", "superseded"];
+
+/// Whether the actor restore request at `key` has ended, by one listing of
+/// its folder: an outcome is written beside it, or its key is gone (ended,
+/// expired, or taken back by its command).
+///
+/// # Errors
+///
+/// The listing's.
+pub async fn restore_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, BucketError> {
+    let folder = format!("{}/", key.rsplit_once('/').map_or("", |(f, _)| f));
+    let listed = keys.list_keys(&folder).await?;
+    let present = listed.iter().any(|(k, _)| k == key);
+    let outcome = listed.iter().any(|(k, _)| {
+        k.strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|suffix| RESTORE_OUTCOMES.contains(&suffix))
+    });
+    Ok(outcome || !present)
+}
+
 /// `<tenant>/<app>/deletes/<class>/<name hex>/<id>.<outcome>`, after
 /// `state/`.
 fn parse_outcome(rest: &str) -> bool {
@@ -701,10 +724,7 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
             }
             // Staged files and outcomes left by interrupted operators expire too.
             if let Some((base, suffix)) = rest.rsplit_once('.')
-                && matches!(
-                    suffix,
-                    "ltx" | "done" | "conflict" | "refused" | "absent" | "superseded"
-                )
+                && (suffix == "ltx" || RESTORE_OUTCOMES.contains(&suffix))
                 && parse_restore(base, *modified).is_some()
             {
                 if now_ms.saturating_sub(*modified) > RESTORE_TTL_MS {
@@ -1375,6 +1395,28 @@ mod delete_request_ended_tests {
         // And deleted.
         keys.delete(&key).await.unwrap();
         assert!(delete_request_ended(&keys, &key).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_restore_request_is_pending_beside_its_staged_database() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let keys = ObjectStoreBucket::new(store, "pre");
+        let root = StateRoot::new("", "acme", "shop");
+        let key = checked_restore_key(&root, "cart", "a", "0123456789abcdef").unwrap();
+        let other = checked_restore_key(&root, "cart", "a", "0123456789abcdee").unwrap();
+        keys.put_empty(&format!("{key}.ltx")).await.unwrap();
+        assert!(restore_request_ended(&keys, &key).await.unwrap(), "no key");
+        keys.put_empty(&key).await.unwrap();
+        keys.put_empty(&format!("{other}.done")).await.unwrap();
+        assert!(!restore_request_ended(&keys, &key).await.unwrap());
+        for outcome in RESTORE_OUTCOMES {
+            let outcome = format!("{key}.{outcome}");
+            keys.put_empty(&outcome).await.unwrap();
+            assert!(restore_request_ended(&keys, &key).await.unwrap());
+            keys.delete(&outcome).await.unwrap();
+        }
+        assert!(!restore_request_ended(&keys, &key).await.unwrap());
     }
 }
 

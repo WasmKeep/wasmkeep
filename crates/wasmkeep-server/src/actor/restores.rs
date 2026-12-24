@@ -78,6 +78,9 @@ fn mark_of(intent: &RestoreIntent) -> String {
 
 enum Restored {
     End(&'static str, String),
+    /// The request had ended already, whatever became of it: nothing
+    /// restored by this job.
+    Ended,
     Retry,
     Busy(Box<Prepared>),
 }
@@ -300,6 +303,15 @@ impl ActorState {
             }
             let head = slot.lock().await.head();
             return Restored::End(outcome, format!("{}:{}", head.generation, head.txid));
+        }
+        // Another node may have ended the request since this one listed it (or
+        // prepared it), and died before it deleted the key: whoever sent it
+        // was told that nothing was restored, and what the actor wrote since
+        // stays. Under this hold, a pending request stays so until the reset.
+        match cluster.restore_request_ended(&intent.key()).await {
+            Ok(false) => {}
+            Ok(true) => return Restored::Ended,
+            Err(_) => return Restored::Retry,
         }
         if let Some(prepared) = prepared {
             return self.finish_restore(intent, prepared, admission).await;
@@ -837,6 +849,11 @@ async fn restore_one(
         match result {
             Ok(Restored::End(suffix, body)) => {
                 cluster.end_restore_request(&intent, suffix, body).await;
+                return false;
+            }
+            Ok(Restored::Ended) => {
+                tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), id = %intent.id, "restore request: ended already");
+                cluster.drop_restore_request(&intent).await;
                 return false;
             }
             Ok(Restored::Busy(checked)) if attempt < 3 => {
