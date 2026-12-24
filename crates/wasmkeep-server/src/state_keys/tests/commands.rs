@@ -1584,10 +1584,11 @@ async fn nothing_is_sealed_or_rotated_before_its_release() {
         operator.rotate(&keys, None).await.map(drop),
         operator.plan_rewrite(&keys, 0).await.map(drop),
     ] {
-        let release = STATE_SEALING_RELEASE;
-        assert_eq!(refused, Err(OperateError::NotBuilt { release }));
+        assert_eq!(refused, Err(OperateError::NotBuilt));
         let said = refused.unwrap_err().to_string();
-        assert!(said.contains(&format!("arrives with WasmKeep {release}")));
+        // No version is promised.
+        assert!(said.contains("arrives with a later release"), "{said}");
+        assert!(!said.contains(|c: char| c.is_ascii_digit()), "{said}");
     }
     assert_eq!(requests(bucket.plan()), sent);
     assert_eq!(all(&app).await, before);

@@ -39,23 +39,24 @@
   it yet
   ([backups](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#957](https://github.com/WasmKeep/wasmkeep/pull/957)).
-- **`backup restore` and `actor restore` take such an app too,** with
-  `--secrets-key`, and `--from-secrets-key` where the backup has another. It comes
-  back encrypted. A backup of one carries its data keys, wrapped, and needs the
-  secrets key alone. It is backup format 3, which a `wasmkeep` before 0.19 refuses;
-  it reads every other backup as before
-  ([restoring one](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
+- **A backup of such an app is a run of format 3,** which carries its data keys,
+  wrapped. A `wasmkeep` before 0.19 refuses one; 0.19 makes and verifies it, and
+  leaves restoring it to the release that encrypts. Every other backup is written and
+  read as before
+  ([more](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
+- **`actor restore` refuses below the app's upgrade floor,** as every other command that
+  writes does: a `wasmkeep` older than the version an app was finalized at staged a
+  restore into it before.
 - **A backup says which version wrote it:** `backup list` and `backup verify` show it.
-  Look there for a backup job that still runs an older version before you encrypt an
-  app. An older `wasmkeep` reads such a backup as before
+  Look there for a backup job that still runs an older version. An older
+  `wasmkeep` reads such a backup as before
   ([more](../deploy/backup-and-restore.md#online-archives),
   [#1013](https://github.com/WasmKeep/wasmkeep/pull/1013)).
 - **`wasmkeep cluster diagnose --app TENANT/APP`** says, on each node, whether its
   credentials and its secrets key will do for an app whose state is encrypted in the
-  bucket: run it before you encrypt one. It names the right that is missing, and
-  writes nothing. A node that may not read an app's data keys warns at start and
-  serves the app as before (`wasmkeep_state_keys_denied`)
+  bucket, which a later release will do. It names the right that is missing, and
+  writes nothing. No node looks for it by itself in 0.19
   ([before you encrypt](../deploy/encrypted-state.md),
   [#1016](https://github.com/WasmKeep/wasmkeep/pull/1016)).
 - **`wasmkeep cluster status` warns of a node with `--no-secrets` beside others** of

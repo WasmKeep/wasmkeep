@@ -156,6 +156,12 @@ async fn execute(
             wasmkeep_cluster::actor_restore::NEEDS.join(", ")
         );
     }
+    // As every other command that writes: not below the app's upgrade floor.
+    let readers =
+        wasmkeep_server::apps::Readers::read(store.clone(), &prefix, &tenant, &app).await?;
+    wasmkeep_cluster::upgrade::this_minor()
+        .and_then(|this| readers.writer(this))
+        .map_err(|why| anyhow::anyhow!("{served}: {why}; nothing written"))?;
     ensure!(
         !keys
             .list_keys(&wasmkeep_server::history_folder(&root, &class, &name))
@@ -839,6 +845,22 @@ mod tests {
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.contains("is encrypted in backup"), "{refused}");
         assert!(refused.contains("s3:ListBucket"), "{refused}");
+        assert!(staged(&live).await.is_empty());
+    }
+
+    /// Finalized above this `wasmkeep`, as an app that a later release encrypted is:
+    /// nothing is staged.
+    #[tokio::test]
+    async fn nothing_is_staged_below_the_upgrade_floor() {
+        use object_store::ObjectStoreExt as _;
+        use wasmkeep_cluster::app_format::floor;
+        let live = small_app().await;
+        let next = wasmkeep_cluster::upgrade::this_minor().unwrap().next();
+        let at = object_store::path::Path::from("formats/t/a/floor");
+        live.put(&at, floor::encode(next).into()).await.unwrap();
+        let refused = restore_actor(&live, None, &[]).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains("older than the cluster"), "{refused}");
         assert!(staged(&live).await.is_empty());
     }
 

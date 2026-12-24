@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
+use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{Lost, Operator, StateKeys, Use};
 
@@ -25,11 +26,14 @@ pub(crate) enum StateCommand {
     /// good.
     /// With `--rewrite-current`: write the object that says how the app stands
     /// again, once lost or damaged.
+    // Not in the help before it does anything (a test holds it).
+    #[command(hide = !STATE_SEALING_BUILT)]
     Seal(SealArgs),
     /// Refused by this version, as `state seal` is. With the release that
     /// encrypts state, draws a new data key for an app: new state is encrypted
     /// under it, and what is there stays under the keys before. To change the
     /// secrets key: `secrets rotate-key`.
+    #[command(hide = !STATE_SEALING_BUILT)]
     RotateKey(RotateArgs),
 }
 
@@ -379,10 +383,21 @@ mod tests {
             &["rotate-key", "--secrets-key", "/nonexistent"],
         ] {
             let refused = run(parse(args).unwrap()).unwrap_err().to_string();
-            let release = wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
-            let named = refused.contains(&format!("arrives with WasmKeep {release}"));
+            let named = refused.contains("arrives with a later release");
             assert!(named && refused.contains("Nothing was read"), "{refused}");
         }
+    }
+
+    /// Nor does the help show them.
+    #[test]
+    fn the_help_shows_what_this_version_does() {
+        use clap::CommandFactory as _;
+        let cli = crate::Cli::command();
+        let state = cli.find_subcommand("state").unwrap();
+        let shown = state.get_subcommands().filter(|c| !c.is_hide_set());
+        let shown: Vec<_> = shown.map(clap::Command::get_name).collect();
+        let all = ["status", "seal", "rotate-key"];
+        assert_eq!(shown, all[..if STATE_SEALING_BUILT { 3 } else { 1 }]);
     }
 
     #[test]

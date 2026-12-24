@@ -31,9 +31,7 @@ use std::sync::Arc;
 
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use wasmkeep_cluster::app_format::floor::{self, Minor};
-use wasmkeep_cluster::upgrade::{
-    self, Blocked, STATE_SEALING_BUILT, STATE_SEALING_RELEASE, this_minor,
-};
+use wasmkeep_cluster::upgrade::{self, Blocked, STATE_SEALING_BUILT, this_minor};
 
 use super::{
     CURRENT, Current, History, Line, NONE, PAUSE, Report, SENDS, Standing, StateKeyError,
@@ -52,13 +50,11 @@ const SAMPLE: usize = 1000;
 pub enum OperateError {
     /// This build does not seal state yet.
     #[error(
-        "encrypting an app's state arrives with WasmKeep {release}: this version cannot serve a \
-         sealed app, so it does not make one. Nothing was read or written"
+        "encrypting an app's state arrives with {}: this version serves no encrypted app, so it \
+         makes none. Nothing was read or written",
+        upgrade::sealing_release()
     )]
-    NotBuilt {
-        /// The release that does.
-        release: Minor,
-    },
+    NotBuilt,
     /// The app is deleted or being restored, this build may not write to it,
     /// or the bucket did not answer about it.
     #[error("{0}; nothing written")]
@@ -295,9 +291,7 @@ impl Operator {
         if self.built {
             Ok(())
         } else {
-            Err(OperateError::NotBuilt {
-                release: STATE_SEALING_RELEASE,
-            })
+            Err(OperateError::NotBuilt)
         }
     }
 

@@ -232,7 +232,7 @@ pub(super) fn summary(checks: &[Check]) -> String {
     };
     match exit_code(checks) {
         1 => format!(
-            "something is missing: {}. Mend it before you encrypt the app's state (`wasmkeep state seal`)",
+            "something is missing: {}. Mend it before the app's state is encrypted",
             named(Status::Fail).join(", ")
         ),
         2 => format!(

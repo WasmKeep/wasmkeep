@@ -224,11 +224,11 @@ actor,** with an older command either: a node of 0.18 lets the actor run at once
 restore first waits up to about 45 seconds. An actor of a sharded map is refused
 unless [the map is held](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
-For an app that is encrypted in the bucket (no release encrypts one yet), give
+For an app that is encrypted in the bucket (no release encrypts one yet, and 0.19
+restores into none), give
 its key with `--secrets-key`, and the backup's with `--from-secrets-key` if it is
 another. What is staged is then encrypted too. An actor of an encrypted backup is
-refused for an app that is not encrypted: it would be in the clear there. No node
-applies an encrypted request yet: it refuses it, and the actor stays as it is.
+refused for an app that is not encrypted: it would be in the clear there.
 
 The replacement is a **new write**, at the owner's current generation and a
 new transaction id. It does not rewind or edit history. A batched owner flushes

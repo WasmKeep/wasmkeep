@@ -1222,6 +1222,7 @@ async fn a_sweep_does_not_count_what_the_app_takes_no_more() {
     config.sealing = crate::cluster::sealing::SealingConfig {
         secrets: secrets.to_vec(),
         on: true,
+        serves: true,
         ..Default::default()
     };
     let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "blog");

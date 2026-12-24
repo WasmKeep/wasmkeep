@@ -259,7 +259,11 @@ async fn an_encrypted_app_comes_back_encrypted() {
                 assert!(listed.reserved, "{at}");
                 assert_eq!(listed.under, BTreeSet::from([key.id().to_owned()]), "{at}");
             }
-            assert_eq!(floor_at_prefix(&target, prefix).await, "0.19", "{at}");
+            assert_eq!(
+                floor_at_prefix(&target, prefix).await,
+                STATE_SEALING_RELEASE.to_string(),
+                "{at}"
+            );
         }
     }
 }

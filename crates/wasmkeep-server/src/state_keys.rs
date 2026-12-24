@@ -150,8 +150,8 @@ impl<T: Into<String>> From<T> for NoAnswer {
 pub fn denied_warning(app: &str, why: &NoAnswer) -> String {
     format!(
         "this node cannot check whether {app} is encrypted in the bucket: {why}. The app was never \
-         encrypted, so it is served as before. But `wasmkeep state seal` refuses while this node \
-         runs, and once the app is encrypted this node refuses it"
+         encrypted, so it is served as before. It cannot be encrypted while this node runs, and \
+         once it is, this node refuses it"
     )
 }
 

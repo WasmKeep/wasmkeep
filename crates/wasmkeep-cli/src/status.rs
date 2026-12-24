@@ -841,7 +841,7 @@ impl Report {
                     out.push(format!(
                         "{} may not read whether {} is encrypted in the bucket: give its \
                          credentials GET and LIST on {folder}. It serves the app, which was never \
-                         encrypted, and `wasmkeep state seal` refuses while it runs",
+                         encrypted, and cannot be while this node runs",
                         n.info.id, n.info.app
                     ));
                 }

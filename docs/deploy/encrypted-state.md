@@ -1,16 +1,17 @@
 # Before you encrypt an app's state
 
-`wasmkeep state seal` encrypts what an app's actors store in the bucket
-([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). **It is your choice,
-app by app, and there is no way back.** This page is what must be true before you run
-it: rights, keys and jobs.
+**No release encrypts an app's state yet, and 0.19 does not.** It is planned for a later
+one ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). It will be your
+choice, app by app, by a command of that release, `wasmkeep state seal`, and there will
+be no way back. In 0.19 that command and `state rotate-key` are not in the help, and
+refuse.
 
-**No release encrypts yet:** `state seal` and `state rotate-key` refuse in this version.
-The checks below work already.
+This page is what must be true by then: rights, keys and jobs. You can prepare it now,
+with the check below. None of it changes anything today.
 
 **An upgrade alone changes nothing and stops nothing.** An app that you do not encrypt
 needs none of this: a node whose credentials do not reach the data keys serves it as
-before, and says so in its log. Once `state seal` has begun on an app, such a node
+before. Once `state seal` has begun on an app, such a node
 refuses it (503) until it has the rights, also if the command stopped half way.
 `backup restore` and `actor restore` go on in the same way, with a warning. Once
 `state seal` has marked the app in its upgrade floor, just before it encrypts, they
@@ -47,10 +48,11 @@ scripts.
 | 1 | Something is: the `FAIL` lines say what, and where |
 | 2 | The bucket did not answer: no verdict |
 
-A node looks for the rights by itself too. While they are missing it logs a warning,
-and `wasmkeep_state_keys_denied` is 1 for the app
-([metrics](../reference/metrics.md)). `state seal` refuses until then and names the
-nodes; run the check above there to see which right is missing.
+**This check is the only one there is in 0.19.** Its nodes do not look for these rights:
+no warning in a log, and no metric, says that they are missing, so that neither is there
+does not mean that they are right. From the release that encrypts, a node looks by
+itself, logs a warning while they are missing and sets `wasmkeep_state_keys_denied`,
+and `state seal` refuses and names the nodes.
 
 ## 1. Rights on the bucket
 
@@ -142,6 +144,9 @@ provider opens it.
 - **Every node of the app at the release that encrypts, and the upgrade
   [finalized](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).** The
   command refuses until then. There is no way back below that release afterwards.
+- **0.19 does not serve an encrypted app**, whatever key it has: its nodes do not start
+  on one, and its commands write nothing into one. They read one, and its backups, with
+  the secrets key.
 - **Every machine with a `wasmkeep` of its own**: backup servers, CI, laptops. Before
   0.19, `backup verify` and `restore` refuse a backup of an encrypted app (`unknown or
   inconsistent backup format`), and `backup create` refuses an archive whose last run

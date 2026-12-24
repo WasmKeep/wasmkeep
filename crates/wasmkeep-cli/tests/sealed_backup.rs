@@ -208,6 +208,74 @@ async fn an_encrypted_app_is_restored_as_a_copy_and_in_place() {
     restored(&store, None, "base", (&key, file.to_str().unwrap())).await;
 }
 
+/// A version from before the release that encrypts, on an app that one encrypted:
+/// what each command does, as the operator of a cluster upgraded elsewhere meets
+/// it. It reads the app and its backups in full, given the key. It writes nothing
+/// into it, nor into a new place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_encrypts_nothing_reads_an_encrypted_app_and_writes_none() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: wasmkeep_cli::backup::Command,
+    }
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    if this >= STATE_SEALING_RELEASE {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let root = StateRoot::new("base/live", "acme", "shop");
+    write_app(&store, "base/live", &root).await;
+    let files = tempfile::tempdir().unwrap();
+    let (key, file) = secrets_key(files.path(), "key");
+    let file = file.to_str().unwrap();
+    seal_app(&store, &root, &key, Use::SealedOnly).await;
+    let floor = Key::from("base/live/formats/acme/shop/floor");
+    let body = format!("wasmkeep-floor 1\n{STATE_SEALING_RELEASE}\nstate-sealed\n");
+    store.put(&floor, body.into()).await.unwrap();
+    let run = async |args: &[&str], from: &str, to: &str| {
+        let args = [&["wasmkeep"], args, &["--secrets-key", file]].concat();
+        let command = <Cli as clap::Parser>::parse_from(args).command;
+        let late = std::time::Duration::ZERO;
+        let ran =
+            wasmkeep_cli::backup::execute_with_stores(&command, &store, from, &store, to, late);
+        ran.await
+    };
+    let [live, archive, copy] = ["base/live", "base/archive", "base/copy"];
+    let url = |at: &str| format!("s3://memory/{at}");
+    let (from, to) = (url(live), url(archive));
+    let create = [
+        "create",
+        "--bucket",
+        &from,
+        "--to",
+        &to,
+        "--app",
+        "acme/shop",
+    ];
+    run(&create, live, archive).await.unwrap();
+    let before = [objects(&store, live).await, objects(&store, copy).await];
+    for (target, in_place) in [(copy, None), (live, Some("--in-place"))] {
+        let bucket = url(target);
+        let mut args = vec!["restore", "--from", &to, "--bucket", &bucket];
+        args.extend(["--app", "acme/shop"]);
+        args.extend(in_place);
+        let refused = run(&args, archive, target).await.unwrap_err();
+        let refused = format!("{refused:#}");
+        println!("{refused}");
+        assert!(
+            refused.contains(&STATE_SEALING_RELEASE.to_string()),
+            "{refused}"
+        );
+    }
+    let mut after = [objects(&store, live).await, objects(&store, copy).await];
+    let mut before = before;
+    for all in before.iter_mut().chain(&mut after) {
+        all.sort();
+    }
+    assert!(after == before, "something was written");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
