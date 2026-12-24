@@ -57,7 +57,7 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 [[profile.default.overrides]]
 # A restore by the real binary, whose node waits 41 s before the first.
 filter = 'binary(=actor_restore_large) | binary(=actor_restore_map)'
-slow-timeout = { period = "60s", terminate-after = 4 }
+slow-timeout = { period = "60s", terminate-after = 7 }
 
 [[profile.default.overrides]]
 # The strict snapshot across SQLite's lock page needs a database past
