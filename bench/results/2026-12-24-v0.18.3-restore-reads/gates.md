@@ -43,6 +43,13 @@ minutes instead of an hour.
 
   24 is what one of two apps can have of the 32 slots, by the documented shares.
   P2 and P3 take turns, one kill each, so that they do not load each other.
+- **Plain `curl`, and the same through a relay** (added before any run): each
+  second two `curl` fetch one object of 1.2 KB at the same moment, each on a new
+  connection, one straight to the bucket and one through `bench/kill/relay.py` on
+  the same machine. No code of ours is in the first, and only the copying of bytes
+  in the second. `curl` tells the connection, the TLS and the answer apart. They
+  are read as P1 is: `curl` slower when P1 is slower confirms that it is not our
+  client; `curl` through the relay slower alone would be the machine's own work.
 - **CPU:** the node's `nr_throttled` and `throttled_usec`, its CPU time, and the
   machine's steal.
 - **Connections:** how many the node has open to the bucket, how many it opened
