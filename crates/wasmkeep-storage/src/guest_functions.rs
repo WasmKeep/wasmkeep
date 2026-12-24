@@ -55,6 +55,14 @@ pub(crate) struct GuestStops {
     /// The running statement was told to stop, and is told so until it ends:
     /// some of SQLite drops an error and goes on, and might commit.
     pub(crate) stopping: AtomicBool,
+    /// The host prepares the guest's statement: SQLite's authorizer looks.
+    /// Not for what a running statement prepares inside it, as fts and rtree
+    /// do: refused there, it would fail as another error than a stop.
+    pub(crate) preparing: AtomicBool,
+    /// For a test: how many looks are left before the one that stops; 0: none
+    /// does. Every look counts then, however soon after the last.
+    #[cfg(test)]
+    pub(crate) looks_left: AtomicU64,
     /// The open transaction must not commit: it is still to be rolled back.
     pub(crate) stuck: AtomicBool,
 }
@@ -78,6 +86,14 @@ impl GuestStops {
     /// Whether no limit applies to what runs now.
     pub(crate) fn off(&self) -> bool {
         self.host.load(Ordering::Relaxed) || self.committing.load(Ordering::Relaxed)
+    }
+
+    /// Prepares a statement of the guest's with `f`.
+    pub(crate) fn prepares<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.preparing.store(true, Ordering::Relaxed);
+        let out = f();
+        self.preparing.store(false, Ordering::Relaxed);
+        out
     }
 
     /// Runs `f`, statements of the host's, past the guest's limits.
@@ -144,6 +160,15 @@ impl Look {
         }
         if guest.stopping.load(Ordering::Relaxed) {
             return true;
+        }
+        #[cfg(test)]
+        match guest.looks_left.load(Ordering::Relaxed) {
+            0 => {}
+            left => {
+                guest.looks_left.store(left - 1, Ordering::Relaxed);
+                guest.stopping.store(left == 1, Ordering::Relaxed);
+                return left == 1;
+            }
         }
         let now = std::time::Instant::now();
         if now.duration_since(self.checked) < CHECK_EVERY {

@@ -195,8 +195,8 @@ fn run(db: &Db, sql: &str, at: u64) -> Result<bool, rusqlite::Error> {
 
 #[test]
 fn a_statement_stopped_anywhere_leaves_what_an_interrupt_leaves() {
-    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
-        return; // built without the changes, on purpose
+    if as_published() {
+        return;
     }
     let every = std::env::var_os("WASMKEEP_EVERY_STOP").is_some();
     let mut stops = 0;
@@ -272,7 +272,7 @@ fn a_statement_stopped_anywhere_leaves_what_an_interrupt_leaves() {
 /// (The host's says it until the statement ends.)
 #[test]
 fn a_stop_that_is_said_once_leaves_all_or_nothing() {
-    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+    if as_published() {
         return;
     }
     let every = std::env::var_os("WASMKEEP_EVERY_STOP").is_some();
@@ -323,7 +323,7 @@ fn a_stop_that_is_said_once_leaves_all_or_nothing() {
 /// on to another error, which would be answered in its place.
 #[test]
 fn a_stop_as_a_query_is_expanded_is_the_answer() {
-    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+    if as_published() {
         return;
     }
     let mut c = Connection::open_in_memory().unwrap();
@@ -542,7 +542,7 @@ fn memory_used() -> i64 {
 /// test has its own.)
 #[test]
 fn a_stop_in_each_place_is_answered_and_frees_all() {
-    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+    if as_published() {
         return;
     }
     let run = |c: &Connection, sql: &str| -> rusqlite::Result<()> {
@@ -607,7 +607,7 @@ fn a_stop_in_each_place_is_answered_and_frees_all() {
 #[test]
 fn a_stopped_commit_is_all_or_nothing() {
     // As published, SQLite may answer that one was interrupted that is done.
-    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+    if as_published() {
         return;
     }
     let transaction = "BEGIN; PRAGMA defer_foreign_keys = on;
@@ -718,4 +718,16 @@ fn ranking_rows_of_few_matches_pays_for_no_look() {
     // Those of the sort: one in 128 comparisons.
     let looks = looks.load(Ordering::Relaxed);
     assert!(looks < 2000, "{looks} looks for 10,000 rows");
+}
+
+/// Whether the build has SQLite as published, on purpose: a test of what the
+/// changes do has nothing to test then, and says so. (ci.yml counts them.)
+#[track_caller]
+fn as_published() -> bool {
+    let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
+    if unchanged {
+        let at = std::panic::Location::caller();
+        println!("SKIPPED, SQLite as published: {}:{}", at.file(), at.line());
+    }
+    unchanged
 }

@@ -337,12 +337,23 @@ jobs:
       - name: Storage tests, SQLite as published
         env:
           WASMKEEP_UPSTREAM_SQLITE: "1"
-        run: cargo nextest run -p wasmkeep-storage --all-features --locked --no-fail-fast
+        shell: bash # with pipefail
+        run: |
+          cargo nextest run -p wasmkeep-storage --all-features --locked --no-fail-fast \
+            --success-output immediate 2>&1 | tee published.log
+          # What the changes do has no test in this build: how many that is.
+          grep -o 'SKIPPED, SQLite as published: .*' published.log | sort -u > skipped.txt
+          { echo "### $(wc -l < skipped.txt) tests skipped with SQLite as published"
+            sed 's/.*: /- /' skipped.txt; } >> "$GITHUB_STEP_SUMMARY"
       - name: Every stop, SQLite with the changes
         if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         env:
           WASMKEEP_EVERY_STOP: "1"
-        run: cargo nextest run -p wasmkeep-storage --all-features --locked --test sqlite_stops
+        shell: bash
+        run: |
+          cargo nextest run -p wasmkeep-storage --all-features --locked --test sqlite_stops \
+            --success-output immediate 2>&1 | tee changed.log
+          ! grep 'SKIPPED, SQLite as published' changed.log
 
   # The workspace tests on Linux, each platform a matrix of shards
   # (`nextest --partition hash:k/n`, `--no-fail-fast`, so a failure hides

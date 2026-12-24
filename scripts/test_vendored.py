@@ -123,6 +123,29 @@ class Vendored(unittest.TestCase):
         self.assertEqual(vendored.check(self.root), self.version)
         self.assertTrue(vendored.unchanged(self.root))
 
+    def test_the_switch_left_on_is_refused(self):
+        self.switch(1)
+        self.refused('put WASMKEEP_UPSTREAM_SQLITE back')
+
+    def test_a_binary_has_the_sqlite_that_builds_are_to_have(self):
+        text = (self.crate / 'sqlite3/sqlite3.c').read_text()
+        source_id = vendored.re.search(r'#define SQLITE_SOURCE_ID +"([^"]+)"', text)[1]
+        file = self.root / 'binary'
+        for end, switched, fits in [('alt1', 0, True), (source_id[-4:], 0, False),
+                                    ('alt1', 1, False), (source_id[-4:], 1, True)]:
+            # fts5 has the id as it was, changed or not.
+            file.write_bytes(f'\0{source_id[:-4]}{end}\0fts5: {source_id}\0'.encode())
+            if switched and not vendored.unchanged(self.root):
+                self.switch(1)
+            if fits:
+                vendored.built(self.root, file)
+            else:
+                with self.assertRaises(vendored.Wrong):
+                    vendored.built(self.root, file)
+        file.write_bytes(b'nothing')
+        with self.assertRaises(vendored.Wrong):
+            vendored.built(self.root, file)
+
     def test_the_switch_is_0_or_1(self):
         self.switch('yes')
         with self.assertRaises(vendored.Wrong):
@@ -131,15 +154,27 @@ class Vendored(unittest.TestCase):
     def test_a_newer_amalgamation_is_taken_by_its_digest(self):
         crate = self.published()
         archive = self.root / 'sqlite-amalgamation-1.zip'
-        with zipfile.ZipFile(archive, 'w') as file:
-            for name in vendored.SQLITE:
-                text = (self.crate / 'sqlite3' / name).read_text()
-                file.writestr(f'sqlite-1/{name}', text.replace('"2026-', '"2027-'))
+        have = vendored.sqlite_version((self.crate / 'sqlite3/sqlite3.h').read_text())
+        major, minor, _ = have.split('.')
+        def pack(version):
+            with zipfile.ZipFile(archive, 'w') as file:
+                for name in vendored.SQLITE:
+                    text = (self.crate / 'sqlite3' / name).read_text()
+                    text = text.replace('"2026-', '"2027-').replace(f'"{have}"', f'"{version}"')
+                    file.writestr(f'sqlite-1/{name}', text)
+            return hashlib.sha3_256(archive.read_bytes()).hexdigest()
+        other = pack(f'{major}.{int(minor) + 1}.0')
+        with self.assertRaises(vendored.Wrong) as caught:
+            vendored.amalgamation(self.root, archive, other)
+        self.assertIn('only a patch release', str(caught.exception))
+        self.assertIsNone(vendored.newer(self.root))
+        patch = f'{major}.{minor}.99'
+        sha3 = pack(patch)
         with self.assertRaises(vendored.Wrong):
             vendored.amalgamation(self.root, archive, '00')
         self.assertEqual(vendored.check(self.root), self.version)
-        vendored.amalgamation(self.root, archive,
-                              hashlib.sha3_256(archive.read_bytes()).hexdigest())
+        vendored.amalgamation(self.root, archive, sha3)
+        self.assertEqual(vendored.newer(self.root), [patch, sha3, archive.name])
         self.refused('was read against another SQLite than 2027-')
         self.switch(1)
         self.assertEqual(vendored.check(self.root), self.version)

@@ -110,12 +110,15 @@ its reason in `stops.rs`. Take the change out once and see its line fail.
    scripts/vendored.py amalgamation path/to/sqlite-amalgamation-X.zip SHA3
    ```
 
-   The version of the crate stays as it is. If an advisory names it, put that
+   Only a patch release of the SQLite that is there: another one needs other
+   bindings. The version of the crate stays as it is. If an advisory names it, put that
    advisory in `ignore` of `deny.toml`, with the reason, until the crate is out. (A
    patch release of SQLite adds no function, so the bindings fit.)
 2. **Build without the changes:** `WASMKEEP_UPSTREAM_SQLITE = "1"` in
    `.cargo/config.toml`, committed. Every build has the new SQLite as published
    then, the release's too, and CI accepts that `stops.rs` was read against another.
+   A node says so in its log as it starts. Once `stops.rs` was read against this
+   SQLite, CI refuses the switch.
 3. **Say it in the release's notes:** statements can run past their limits again.
 4. **After the release,** steps 3 to 6 above, `"0"` again, and `AMALGAMATION` deleted
    with the next version of the crate.

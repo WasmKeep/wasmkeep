@@ -2803,8 +2803,8 @@ fn a_statement_of_few_slow_steps_stops_at_the_sql_cpu_budget() {
 /// of `vendor/libsqlite3-sys/stops.rs` are not in the build.
 #[test]
 fn a_row_a_sort_and_a_slow_call_stop_at_the_sql_cpu_budget() {
-    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
-        return; // built without the changes, on purpose
+    if as_published() {
+        return;
     }
     let dir = tempfile::tempdir().unwrap();
     let open = |cpu| {
@@ -3609,4 +3609,16 @@ fn rooted(config: StorageConfig) -> Storage {
         tenant: "t".into(),
     };
     Storage::new(config, state)
+}
+
+/// Whether the build has SQLite as published, on purpose: a test of what the
+/// changes do has nothing to test then, and says so. (ci.yml counts them.)
+#[track_caller]
+fn as_published() -> bool {
+    let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
+    if unchanged {
+        let at = std::panic::Location::caller();
+        println!("SKIPPED, SQLite as published: {}:{}", at.file(), at.line());
+    }
+    unchanged
 }

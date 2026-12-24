@@ -195,9 +195,15 @@ pub fn run_async(
 /// Creates a server's data directory for this account alone if it is
 /// missing, and warns when an existing one is open to other accounts.
 ///
-/// Refuses a build with another SQLite than it was to have.
+/// Refuses a build with another SQLite than it was to have, and warns of one
+/// that was to have SQLite as published.
 pub fn prepare_data_root(dir: &std::path::Path) -> anyhow::Result<()> {
-    wasmkeep_storage::check_sqlite()?;
+    if wasmkeep_storage::check_sqlite()? == wasmkeep_storage::Sqlite::AsPublished {
+        tracing::warn!(
+            "this build has SQLite as published, without WasmKeep's changes: some SQL statements \
+             can run past an event's CPU and time limits"
+        );
+    }
     match wasmkeep_storage::prepare_data_root(dir)
         .with_context(|| format!("preparing the data directory {}", dir.display()))?
     {
