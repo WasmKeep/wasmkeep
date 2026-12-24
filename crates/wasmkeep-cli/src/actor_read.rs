@@ -412,13 +412,19 @@ fn render(rows: &Rows, format: Format, out: &mut impl Write) -> anyhow::Result<(
 
 #[derive(Debug, Args)]
 pub(crate) struct HistoryArgs {
+    /// The app, TENANT/APP.
     #[arg(value_name = "TENANT/APP", value_parser = crate::parse_app)]
     app: (String, String),
+    /// The actor, CLASS/NAME.
     actor: String,
+    /// The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come
+    /// from the AWS_* environment variables. It is only read.
     #[arg(long)]
     bucket: String,
+    /// Read the history too, and rebuild the actor's database from it to check it.
     #[arg(long)]
     deep: bool,
+    /// Print JSON, for scripts.
     #[arg(long)]
     json: bool,
     // Only `--deep` reads what an object holds.

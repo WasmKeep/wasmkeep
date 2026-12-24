@@ -17,12 +17,18 @@ pub(crate) struct RestoreArgs {
     resume: Option<String>,
     /// CLASS/NAME (or default/CLASS/NAME without --app).
     actor: String,
+    /// The app, TENANT/APP. Default: the implicit app `default/default`.
     #[arg(long, value_parser = crate::parse_app)]
     app: Option<(String, String)>,
+    /// The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come
+    /// from the AWS_* environment variables.
     #[arg(long)]
     bucket: String,
+    /// Go back to this transaction, by its number in `actor history`. Or --at, or --from.
     #[arg(long, conflicts_with = "at", value_parser = clap::value_parser!(u64).range(1..))]
     txid: Option<u64>,
+    /// Go back to this moment: a time (RFC 3339, 2027-01-31T09:30:00Z) or an age (-15m,
+    /// -2h, -1d).
     #[arg(long, allow_hyphen_values = true)]
     at: Option<String>,
     /// Backup destination instead of live history.
@@ -31,6 +37,8 @@ pub(crate) struct RestoreArgs {
     /// The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the live bucket, which keeps the environment's.
     #[arg(long, value_name = "FILE", requires = "from")]
     from_env: Option<std::path::PathBuf>,
+    /// With --from: the run to take the actor from, by its id from `backup list`.
+    /// Default: the latest.
     #[arg(long, requires = "from")]
     run: Option<String>,
     /// Refuse if the owner's flushed head changed (GEN:TXID).

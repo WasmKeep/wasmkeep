@@ -6,7 +6,7 @@
 import { defineActor, storage } from "@wasmkeep/sdk";
 
 export default defineActor({
-  // Runs before the actor's first request, every time it starts.
+  // Runs before an actor's first request, once for each version of the code.
   init() {
     storage.exec("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)");
     storage.exec("INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)");

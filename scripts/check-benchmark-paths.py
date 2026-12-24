@@ -126,6 +126,8 @@ REVIEWED_PATHS = {
         "/var/lib/wasmkeep/data/state", "/var/lib/wasmkeep/data/state.before", "/var/lib/wasmkeep/data/",
         "/var/backups/wasmkeep", "/var/backups/wasmkeep/2027-01-31-0300/state",
     },
+    # A route of the page as it was before 0.19 (--range reads old commits too).
+    "docs/tutorials/first-actor.md": {"/?who=alice"},
     # The React tutorial's source files: URL paths and a regular expression
     # literal, and the dev server's proxy address, none of them files.
     "docs/build/react.md": {

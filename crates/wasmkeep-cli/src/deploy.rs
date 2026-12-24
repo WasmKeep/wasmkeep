@@ -88,10 +88,16 @@ pub(super) struct DeployArgs {
     /// Remove static assets from the new version.
     #[arg(long)]
     no_assets: bool,
+    /// What a path with no file gets: `front` (the default), the front's answer; `spa`,
+    /// index.html; or `404`.
     #[arg(long, requires = "assets", value_parser = ["front", "spa", "404"])]
     assets_not_found: Option<String>,
+    /// Prefixes that go to the front even if a file matches, each ending in `/`,
+    /// separated by commas.
     #[arg(long, requires = "assets", value_delimiter = ',')]
     assets_front_first: Vec<String>,
+    /// Prefixes whose files browsers may keep for a year without asking again, each
+    /// ending in `/`, separated by commas: only for names that change with the content.
     #[arg(long, requires = "assets", value_delimiter = ',')]
     assets_immutable: Vec<String>,
     /// Download asset objects to detect and repair same-size corruption.

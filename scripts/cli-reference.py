@@ -80,10 +80,13 @@ def parse_options(lines):
             entries.append(cur)
         elif cur is not None and line.strip():
             s = line.strip()
-            if s.startswith('[default: '):
-                cur['default'] = s[len('[default: '):-1]
-            elif s.startswith('[possible values: '):
-                cur['values'] = s[len('[possible values: '):-1]
+            # Both on one line when the option has no help text.
+            if re.fullmatch(r'(\[[a-z ]+: [^\]]*\] ?)+', s):
+                for key, value in re.findall(r'\[([a-z ]+): ([^\]]*)\]', s):
+                    if key == 'default':
+                        cur['default'] = value
+                    elif key == 'possible values':
+                        cur['values'] = value
             elif s == 'Possible values:':
                 cur['para'] = False
             elif s.startswith('- ') and not cur['para']:
@@ -100,7 +103,9 @@ def parse_arguments(lines):
     for line in lines:
         indent = len(line) - len(line.lstrip())
         if line.strip() and indent <= 2:
-            cur = {'head': line.strip(), 'text': [], 'para': True}
+            # Short help has the meaning on the same line, after two spaces.
+            head, _, meaning = line.strip().partition('  ')
+            cur = {'head': head, 'text': [meaning.strip()] if meaning.strip() else [], 'para': True}
             entries.append(cur)
         elif cur is not None and line.strip() and cur['para']:
             cur['text'].append(line.strip())
@@ -167,7 +172,7 @@ def render(binary, path, globals_, out):
             full = re.sub(r'\s*\[(default|possible values): [^\]]*\]', '', full)
             meaning = first_sentence(full)
             if values:
-                meaning += f' One of: {values}.'
+                meaning = f'{meaning.rstrip(".")}. One of: {values}.'
             out.append(f"| `{cell(o['head'])}` | {shown} | {cell(prose(meaning))} |")
         out.append('')
     for sub in subcommands(named.get('Commands', [])):
@@ -181,6 +186,10 @@ def generate(binary):
     out = []
     render(binary, [], globals_, out)
     body = '\n'.join(out)
+    # Every row says what it is: the help text of the code is missing if not.
+    empty = [line for line in body.split('\n') if re.match(r'^\| `.*\|\s*\|$', line)]
+    if empty:
+        sys.exit('no help text for:\n' + '\n'.join(empty))
     # No machine-specific paths in a published page.
     for forbidden in ('/home/', '/Users/'):
         if forbidden in body:

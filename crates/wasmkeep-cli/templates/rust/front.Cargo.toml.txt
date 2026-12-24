@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # Without the default `actor` feature: a front imports `actors` and `env`
 # only (world `wasmkeep:actor/front`). The same version as the class's.
-wasmkeep-sdk = { version = "{{version}}", default-features = false }
+wasmkeep-sdk = { version = "={{version}}", default-features = false }
 
 [profile.release]
 opt-level = "s"

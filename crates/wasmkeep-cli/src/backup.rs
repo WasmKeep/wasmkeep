@@ -125,22 +125,34 @@ fn charge(used: &mut u64, bytes: u64, limit: u64, label: &str) -> anyhow::Result
 type Store = Arc<dyn ObjectStore>;
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Copy running apps into an archive, without stopping them.
     Create(Create),
+    /// List an archive's runs, with their ids.
     List(From),
+    /// Check that a run of the archive can be restored, reading what it holds.
     Verify(Verify),
+    /// Restore an app from an archive, with the app's nodes stopped.
     Restore(Restore),
+    /// Remove an archive's old runs.
     Prune(Prune),
 }
 #[derive(Debug, Clone, Args)]
 pub struct Create {
+    /// The cluster's bucket, s3://BUCKET[/PREFIX]. Credentials, region and endpoint come
+    /// from the AWS_* environment variables. It is only read.
     #[arg(long)]
     bucket: String,
+    /// Where the archive goes, s3://BUCKET[/PREFIX]: a bucket and an account of its own.
     #[arg(long)]
     to: String,
+    /// The app to copy, TENANT/APP. Or --all.
     #[arg(long, required_unless_present = "all", conflicts_with = "all", value_parser = crate::parse_app)]
     app: Option<(String, String)>,
+    /// Copy every deployed app under the prefix, instead of --app.
     #[arg(long)]
     all: bool,
+    /// What to keep of each actor: `head`, its present state; or `all`, the earlier
+    /// moments that the bucket still has too.
     #[arg(long, value_enum, default_value = "head")]
     history: History,
     /// Fail if listed retained history could not be archived (default for all).
@@ -168,11 +180,13 @@ enum History {
 }
 #[derive(Debug, Args)]
 pub struct From {
+    /// The archive that `backup create` wrote, s3://BUCKET[/PREFIX].
     #[arg(long)]
     from: String,
 }
 #[derive(Debug, Args)]
 pub struct Prune {
+    /// The archive that `backup create` wrote, s3://BUCKET[/PREFIX].
     #[arg(long)]
     from: String,
     /// Keep the newest N complete runs, plus latest, recent runs and pins.
@@ -181,8 +195,10 @@ pub struct Prune {
 }
 #[derive(Debug, Args)]
 pub struct Verify {
+    /// The archive that `backup create` wrote, s3://BUCKET[/PREFIX].
     #[arg(long)]
     from: String,
+    /// The run to check, by its id from `backup list`. Default: the latest.
     #[arg(long)]
     run: Option<String>,
     /// Verify only N actors, and the content of N objects of each app's files, at random. Files of the same content share one object.
@@ -222,22 +238,30 @@ pub struct Restore {
     /// Resume this operation ID without submitting another request.
     #[arg(long, conflicts_with = "abort")]
     resume: Option<String>,
+    /// The archive that `backup create` wrote, s3://BUCKET[/PREFIX].
     #[arg(long)]
     from: String,
     /// The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the target, which keeps the environment's.
     #[arg(long, value_name = "FILE")]
     from_env: Option<PathBuf>,
+    /// The run to restore, by its id from `backup list`. Default: the latest.
     #[arg(long)]
     run: Option<String>,
+    /// The app to restore, TENANT/APP.
     #[arg(long, value_parser = crate::parse_app)]
     app: (String, String),
+    /// The bucket to restore into, s3://BUCKET[/PREFIX].
     #[arg(long)]
     bucket: String,
+    /// Replace the state the app has there, after a backup of it in the archive (the undo
+    /// run). Without it, the app must have no state there.
     #[arg(long)]
     in_place: bool,
     /// Cancel an empty-root restore before opening; in-place restores only in prepare.
     #[arg(long, conflicts_with = "run")]
     abort: bool,
+    /// Which code and secrets the app has afterwards: those in the backup, or the ones it
+    /// has now. Default: `backup`; with --in-place, `keep`.
     #[arg(long, value_enum)]
     deploy: Option<DeployChoice>,
     /// With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. A damaged one is then found only after.
