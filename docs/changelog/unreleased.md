@@ -148,10 +148,14 @@
 - When a port is taken, `serve` and `dev` name it and the option that chooses another.
 - The toolchain image's page says how to use it on macOS, and its Docker command for
   `wasmkeep dev` publishes the port.
-- **An actor that waits for a lost witness is no longer called whole.** `cluster
-  verify` names each one, and `actor where` says for which node it waits, when that
-  node was last heard of, and which command ends the wait. Exit codes are as before
-  ([how](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **An actor that waits for a lost witness is no longer called whole, and `cluster
+  verify` ends with exit code 1 for it,** also when nothing else is wrong: nobody serves
+  the actor before you act. A job on a timer sees it now. The code stays 0 while the
+  witness is live, since the actor's next request ends the wait. `cluster verify` names
+  each one, and `actor where` says for which node it waits, when that node was last heard
+  of, and which command ends the wait
+  ([what changes for a job](../deploy/upgrading-to-0.19.md#cluster-verify-ends-with-1-for-an-actor-that-is-down),
+  [how to end the wait](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - **`actor accept-loss` shows what it is about to give up and asks,** at a terminal.
   `--yes` answers for you; a script without a terminal is not asked, as before. A
   node that comes back holding writes given up meanwhile says so in its log.
@@ -333,5 +337,6 @@
   In every version since 0.13. While some nodes still run an older one, those go on
   refusing it
   ([ADR 0035](../adr/0035-a-recorded-head-on-hand-over.md)).
-- **`wasmkeep cluster verify` says it of an actor that nodes would refuse.** It called
-  such an actor whole.
+- **`wasmkeep cluster verify` says it of an actor whose recorded head the bucket does not
+  show as an older node wants it.** It called such an actor whole. That only nodes of
+  this version serve it is a note, with exit code 0.

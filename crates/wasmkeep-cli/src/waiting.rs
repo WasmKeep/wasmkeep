@@ -104,6 +104,16 @@ pub fn store_id(awaited: &Awaited) -> String {
 }
 
 impl Waiting {
+    /// Whether nothing but an operator ends the wait: the witness's node is gone,
+    /// or came back without the store. `None` if its lease was not read.
+    pub fn down(&self) -> Option<bool> {
+        match self.witness {
+            Heard::Live => Some(false),
+            Heard::Replaced | Heard::Gone { .. } | Heard::Absent => Some(true),
+            Heard::Unknown => None,
+        }
+    }
+
     /// Why, for whom, since when, and what ends it.
     pub fn text(&self, now_ms: u64, bucket: &str) -> String {
         let node = self.awaited.node.as_str();
