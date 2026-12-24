@@ -842,7 +842,7 @@ pub(super) fn render_page(
     family(
         &mut out,
         "wasmkeep_expiry_kept_total",
-        "Idle-expiry candidates kept, by reason (the record changed since the listing, an alarm, a socket, active here, or failed).",
+        "Idle-expiry candidates kept, by reason (the record changed since the listing, an alarm, a part of a sharded map, a socket, active here, already deleted, or failed).",
         &m.expiry_kept,
     );
     family(

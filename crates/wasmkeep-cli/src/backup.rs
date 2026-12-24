@@ -794,6 +794,13 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
         }
     })
 }
+/// When a run began, by its id: `backup create` gives it one of its time.
+#[must_use]
+pub fn run_began_ms(id: &str) -> Option<i64> {
+    let (time, _) = id.split_once('-')?;
+    let time = chrono::NaiveDateTime::parse_from_str(time, "%Y%m%dT%H%M%SZ").ok()?;
+    Some(time.and_utc().timestamp_millis())
+}
 async fn latest(store: &Store, prefix: &str) -> anyhow::Result<Option<String>> {
     let Some(bytes) = optional(store, &key(prefix, "latest")).await? else {
         return Ok(None);
@@ -2946,7 +2953,9 @@ async fn export_actor_in(
         "state/{tenant}/{app}/actors/{class}/{}/",
         wasmkeep_storage::encode_segment(name)
     );
-    let expected_prefix = key(source_prefix, &suffix);
+    // As the run names it: the bucket's client encodes the `%` in the name of
+    // the folder again.
+    let expected_prefix = format!("{}/", Key::from(key(source_prefix, &suffix)));
     let tmp = crate::private_tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),

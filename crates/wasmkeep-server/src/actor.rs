@@ -60,6 +60,7 @@ mod host;
 pub(crate) mod idle_sweep;
 mod incarnation;
 mod load;
+mod map_part;
 mod memory;
 mod moving;
 mod rebalancing;

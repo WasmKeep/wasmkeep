@@ -679,7 +679,7 @@ pub(crate) struct Cluster {
     /// Records idle expiry deleted or found deleted (#471).
     pub(crate) expired_deleted: crate::actor::DeletedRecords,
     /// Records of actors this node's idle expiry kept for an alarm found
-    /// in their database (#633, #634): skipped while listed at the version
+    /// in their database (#633, #634), or as a part of a sharded map: skipped while listed at the version
     /// the release of that hold wrote.
     pub(crate) expired_alarmed: crate::actor::DeletedRecords,
     /// Record keys this node holds for an idle pass now.

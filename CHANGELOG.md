@@ -6,6 +6,10 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.
+- `wasmkeep actor restore --from` finds an actor whatever its name, and puts back the directory and the keeper of a sharded map. Before, it refused them from any backup.
+- `Admin::clear_aside` deletes no more rows than you say, and on macOS the command that `wasmkeep feed` prints works.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.18.2 (2026-12-24)

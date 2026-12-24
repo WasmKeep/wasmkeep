@@ -842,6 +842,11 @@ of a map in three cases, says why, and writes nothing:
 - a split or a merge ran less than 30 s from the moment you chose, held or not. It
   then offers a moment before and one after, if this actor's history has them.
 
+**Keep the clock of the machine that runs `wasmkeep backup` right** (NTP). With
+`actor restore --from`, the moment is the one at which the backup began, by that clock.
+More than 30 s fast, it can place a backup after a split or a merge that it does not
+hold.
+
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. It says so when it cannot tell: a moment
 older than that list, a keeper that was itself put back (known since 0.18 only), a
@@ -911,6 +916,12 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      No rule can choose between two copies that both took writes. Once
      exported, `Admin::clear_aside` (0.17, map held) drops it if another
      shard serves all of it, or reopens it on the shard the map names.
+     To drop, give the number of rows that `check` showed when you exported.
+     If the range holds more by now, nothing is deleted: export again, then
+     give the new number. (Up to 0.18.2 the number was ignored: run `check`
+     again just before you drop.) **If you restore the shard after the export, export
+     again before you drop:** the range can then hold other rows, but no more
+     of them, and the number does not show that.
    - An `incoming` range no change brings is never dropped: it can be the
      only copy left. Sealed by its last page and named by the directory,
      it is opened; otherwise it is set aside.
@@ -975,6 +986,66 @@ way: keep the map held, and give `--accept-lost-writes`.)
 | `grant`, `ungranted`, `orphan` | Put back the keeper, or the shard named, to a point where it agrees with the other side (the keeper's `status` and the shards' `status` name the change). |
 | `silent`, `no-keeper`, `no-map` | Make the actor reachable, then check again. |
 | `beyond`, `no-number` | Give the highest number `wasmkeep actor list --map` prints. |
+
+### When an idle limit deleted parts of a map
+
+**Up to 0.18.2,** `expire-after-idle` on a class of a sharded map deletes its shards,
+its keeper and its directory one by one, each once nobody has used it for that long
+([idle expiry](../cluster-operations.md#idle-expiry)). A shard's keys then read as
+absent (`404`), and it takes new writes. The history goes at the same time, whatever
+the retention window: **only a backup has the rows.** From 0.18.3 the limit does not
+apply to a map.
+
+**First stop it.** Take the limit off **both** classes of the map, the shards' and the
+directory's, with one deploy. The nodes take it without a restart:
+
+```bash
+wasmkeep deploy --app acme/shop --bucket s3://live/prod \
+  --expire-after-idle kv= --expire-after-idle directory=
+```
+
+or take the lines out of the project file and deploy. Then upgrade. An upgrade alone
+stops it only once *every* node runs 0.18.3: until then an older one can go on deleting.
+
+**Has it happened?**
+
+- The log of the nodes: `deleted after being idle`, with the name of a shard
+  (`kv/users.3`), a keeper (`kv/users`) or a directory (`directory/shard:users`).
+  `wasmkeep_actor_deletes_total{how="expired"}` counts them with those of every other
+  class.
+- `Admin::summary` says `last_ended` 0 for a map that has more than one range: the
+  keeper was deleted, and maybe nothing else.
+- `check` tells little. It says `no-map` without the directory, and `unnamed` for a
+  shard that began again in a map that was split. **It says `clean` when the only shard
+  of a map was deleted, when the keeper was, or once `setup` has made a new map.**
+
+**Only the keeper is gone, and every key is there:** no row is lost, and none is at
+risk. Lift the limit and go on. `setup` makes the keeper again and leaves the map as it
+is. It counts its changes from the start, and the shards refuse a number that they have
+seen: the next splits or merges end without effect, one for each that the map has had.
+Ask again until one is made.
+
+**Rows are gone:**
+
+1. Hold the map (step 1 above). Export what each shard holds now (`wasmkeep actor
+   export`): the writes that the map has taken since.
+2. Find the newest backup from before the first of those log lines: `wasmkeep backup
+   list`, where each run's id begins with its time.
+3. Put back **every** actor of the map from that one run: the shards, the keeper and
+   the directory. One shard alone does not fit what the others have become. **The
+   directory needs `wasmkeep` 0.18.3:** before, the command does not find it in the
+   backup.
+
+   ```bash
+   for actor in kv/users.0 kv/users.1 kv/users directory/shard:users; do
+     wasmkeep actor restore "$actor" --app acme/shop --bucket s3://live/prod \
+       --from s3://archive/prod --run 20261220T030000Z-1f0c2d3e
+   done
+   ```
+
+   Or put back the whole app (`wasmkeep backup restore`).
+4. Go on as after any restore: `check`, then `repair`, until it is clean. Then write
+   the newer rows of step 1 again, and lift the hold.
 
 ## Inspect one actor
 
