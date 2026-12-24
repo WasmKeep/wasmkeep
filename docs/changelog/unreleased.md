@@ -88,13 +88,6 @@
   works.** In 0.18.2 it was `chmod -R go= -- PATH`, which ends with an error on
   macOS. It is now `chmod -R -- go= PATH`, right on Linux too
   ([#1017](https://github.com/WasmKeep/wasmkeep/pull/1017)).
-- **An idle limit no longer deletes the parts of a sharded map.** Upgrade now if a
-  class of a sharded map has `expire-after-idle`. Every version from 0.12.0 to 0.18.2
-  deletes a shard, the keeper or the directory that nobody used for that long. A
-  client then gets `404` for the shard's keys, the map takes new writes, and `check`
-  can say `clean`. The history is erased at once, so only a backup brings the rows
-  back. **Before the upgrade, deploy the class without the limit:** an older node goes
-  on deleting until every node is upgraded. Nobody else is concerned
 - **An idle limit no longer deletes the parts of a sharded map.** If a class of a
   sharded map has `expire-after-idle`, **first take the limit off with a deploy**, off
   the shards' class and the directory's, **then upgrade**: an older node goes on
