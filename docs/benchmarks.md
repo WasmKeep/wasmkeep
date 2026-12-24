@@ -1181,7 +1181,7 @@ The harness of the earlier runs, unchanged, made the same main load. Beside
 | Writable again after its node died (p50 / p99 / max) | 17.4 / 22.5 / 29.0 s | not recorded | 20.8 / 23.8 / 24.5 s |
 | Alarms delivered | 312 of 312 | not recorded | 312 of 312 |
 | Alarm, after its node died (p50 / max) | 20.0 / 32.9 s | not recorded | 22.2 / 24.1 s |
-| Restarted node ready | 0.20 s at most | 0.22 s at most | 9.06 s at most |
+| Restarted node ready | not measured (see below) | not measured (see below) | 9.06 s at most |
 | Plain writes acknowledged | 202,535 | 263,182 | 529,918 |
 | Plain increments lost | 1 | 1 | 1 |
 | Takeover reads: answered / failed / stale | 7,304 / 15 / 0 | not recorded | 11,639 / 27 / 0 |
@@ -1209,16 +1209,25 @@ From [`2026-12-24-b5cccf0-soak-ovh-bhs-3vps-2h-0.18.2.csv`](../bench/results/202
 - **Failover got slower during the run**, from 16 s at the median of the first
   kill to about 22 s after an hour, where it stayed
   ([per kill](../bench/results/2026-12-24-v0.18.2-kill-test/per-kill-2h.csv)).
-  The dead node was given up about 15 s after each kill looked at, early or
-  late; what grew is the restore after it, from about 1 s to 7 s. Each kill
-  moves 24 to 38 of the harness's actors and about 25 more at once, and each
-  restore lists a longer history and reads about 60 objects. The shares of the
-  listing and the reading were not measured apart. An actor that writes all day
-  and dies should be expected at 21 to 25 s, not 16.
-- **A restarted node is ready later than before**, 7.5 to 9 s against under half
-  a second: about 3.5 s to start, then it answers "not ready" for one more
-  heartbeat period, until the other nodes can know its new certificate. Nobody
-  waits for it: the others serve meanwhile.
+  The restores began at the same time throughout, about 15.5 s after the kill;
+  what grew is the restore, from 0.7 s at the median to about 6 s. It was not
+  replaying more: about 37 segments early and late. A survivor restored 30 to
+  50 actors at once, with some 50 reads each, and a node makes at most 32 such
+  reads at a time; one read took 34 ms at the first kill and 90 ms on average
+  after the first hour. Listing the longer histories (5,300 objects for an
+  actor with 1.6 durable writes a second, one hour's worth, the default
+  `--history-retention-secs`) looks like the smaller part. Why the reads got
+  slower is not known. A busy node's death should be expected to cost 21 to
+  25 s, not 16.
+- **A restarted node is ready after 7.5 to 9 s, and that is not new.** It needs
+  about 3.5 s to start, then says "not ready" until its new certificate has been
+  in the bucket for 4.5 s, so that the other nodes know it; 0.6.0 had the same
+  rule. The 0.2 s of the 0.6.0 run is not a restart: its nodes' counters show
+  that they were back about 30 s after each kill, by their service manager, and
+  not after the 75 s intended, so the harness timed a node already running. The
+  same is likely of 0.4.2 and 0.5.0, whose figures are as small. It does not
+  touch what those runs say about lost writes. The first runs (7.2 to 10.4 s)
+  and this one kept the node down.
 - **`peer-held` was at its level, and its hard case came up once.** At every
   kill the dying node held actors at that level, and 388 takeovers first sealed
   the dead node's witness to fetch what it alone might hold. In 387 the bucket
