@@ -897,6 +897,71 @@ async fn nothing_is_sent_after_a_lapse() {
     assert!(r.failed().is_some());
 }
 
+/// A request that the bucket's client is still at when the lease ends (its own
+/// repeats go on for minutes) is given up there: a restore of the whole app waits
+/// only for what a node sent under its lease, and may have written these keys again.
+/// What the hold concludes is as before: an upload whose outcome nobody knows.
+#[tokio::test]
+async fn an_upload_under_way_when_the_lease_ends_is_given_up() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for snapshot in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, store) = faulty(dir.path(), 0, 0).await;
+        r.upload_idle = UPLOAD_IDLE;
+        let (view, validity) = LeaseView::lapsable(1);
+        r.lease = view;
+        store.gate_next.store(u32::MAX, SeqCst);
+        let bucket = Arc::clone(&r.store);
+        let target = r.target();
+        let going = tokio::spawn(async move {
+            if snapshot {
+                let ltx = at_head(&r).to_ltx(1, 1, 1).unwrap();
+                let key = "wal/as-a-snapshot".to_owned();
+                let object = target.seal_now(Writer::SnapshotAside, key, ltx).unwrap();
+                target.put_once(object, UPLOAD_IDLE * 2).await
+            } else {
+                r.ship(&changes(DbChecksum::from_value(7))).await
+            }
+        });
+        while store.puts.load(SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        validity.invalidate();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), going);
+        let ended = ended.await.expect("it went on past the lease").unwrap();
+        let Err(ReplicaError::Bucket(why)) = ended else {
+            panic!("{ended:?}");
+        };
+        assert!(why.contains("the lease ran out"), "{why}");
+        // The client would have gone through now.
+        store.open_gate();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let there = list_with(&bucket, "actors/t/c/a/", None).await.unwrap();
+        assert_eq!(there.len(), 0, "landed: {there:?}");
+        assert_eq!(store.puts.load(SeqCst), 1, "sent again");
+    }
+}
+
+/// A process paused between the look at its lease and the request, whatever is in
+/// between: the request itself looks again, and nothing is sent.
+#[tokio::test]
+async fn a_request_made_ready_under_a_lease_is_not_sent_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store) = faulty(dir.path(), 0, 0).await;
+    let (view, validity) = LeaseView::lapsable(1);
+    r.lease = view;
+    let target = r.target();
+    let ltx = at_head(&r).to_ltx(1, 1, 1).unwrap();
+    let object = target.seal_now(Writer::Segment, "wal/x".into(), ltx);
+    let object = object.unwrap();
+    let location = StorePath::from(format!("{}wal/x", target.prefix));
+    let ready = target.create(&location, &object).unwrap();
+    validity.invalidate();
+    let sent = ready.await;
+    assert!(sent.is_err(), "{sent:?}");
+    assert_eq!(store.puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 /// The process's count of snapshot uploads not acknowledged. Other
 /// tests of this binary may add to it meanwhile: compare, never match.
 fn snapshot_failures_counted() -> u64 {

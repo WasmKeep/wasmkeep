@@ -387,3 +387,7 @@
   full from the last change that it sees.
 - A node that stood still for a moment right after its start could accept a call between nodes that was
   signed for the process before it.
+- **A node that lost its lease goes on with no upload of an actor's history.** It could
+  try one again for 20 s and a second more per megabyte. A whole-app restore waits 41 s
+  for such a node, so a large first snapshot could land on the restored history
+  ([the wait before a restore](../deploy/backup-and-restore.md#what-the-restore-waits-for)).

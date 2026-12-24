@@ -267,14 +267,14 @@ async fn a_cut_never_interrupts_the_hand_off() {
     drop(db);
 }
 
-/// A PUT that lands after the hold was cut is `Late`: not acknowledged, the
-/// head and the sidecar stay, replication stops, the failure flag is up and
-/// every waiter fails.
+/// A PUT under way when the hold is cut is given up there, its outcome unknown: not
+/// acknowledged, the head and the sidecar stay, replication stops, the failure flag
+/// is up and every waiter fails.
 ///
 /// Model: `Switch::AckLate` (`Violation::DurableLost`): an acknowledgement
 /// is judged when the PUT returns, on the hold that sent it.
 #[tokio::test]
-async fn a_put_landing_after_a_cut_is_late() {
+async fn a_put_under_way_at_a_cut_is_never_acknowledged() {
     let dir = tempfile::tempdir().unwrap();
     let Actor {
         mut r,
@@ -292,30 +292,25 @@ async fn a_put_landing_after_a_cut_is_late() {
     let waiter = r.wait_acknowledged(b);
     let mut flag = r.failure_flag();
     start(&mut r, &mut db, &budget).await;
-    // The hold is cut while the PUT is in flight; then the PUT lands.
+    // The hold is cut while the PUT is in flight; then the bucket would take it.
     while store.gate_next.load(SeqCst) > 0 {
         tokio::task::yield_now().await;
     }
     validity.invalidate();
     store.open_gate();
     flag.wait_for(Option::is_some).await.unwrap();
-    assert_eq!(
-        *flag.borrow(),
-        Some(crate::replica::batched::Stop {
-            reason: UploadFailure::Late,
-            batched: true
-        })
-    );
+    let stop = flag.borrow().clone().unwrap();
+    assert!(stop.batched);
+    let UploadFailure::Bucket(why) = &stop.reason else {
+        panic!("{stop:?}");
+    };
+    assert!(why.contains("the lease ran out"), "{why}");
     assert!(waiter.await.is_err(), "a waiter fails with the upload");
-    assert!(matches!(land(&mut r).await, Err(ReplicaError::Late)));
+    assert!(matches!(land(&mut r).await, Err(ReplicaError::Bucket(_))));
     assert_eq!(r.head(), head, "not acknowledged");
     assert_eq!(sidecar_of(&r), sidecar, "the sidecar stays");
     assert!(r.failed().is_some());
-    assert_eq!(
-        bucket_head(&r).await.txid,
-        head.txid + 1,
-        "the PUT landed, unacknowledged"
-    );
+    assert_eq!(bucket_head(&r).await, head, "the PUT was given up");
     assert_eq!(budget.available(), budget.total());
     drop(hold);
     drop(db);

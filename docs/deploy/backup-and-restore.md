@@ -648,15 +648,28 @@ changed (a node of the app wrote its lease meanwhile, so it is still acting),
 it waits again from that write. After three such rounds it refuses, leaving
 the fence for a retry once that node is stopped.
 
-`LATE_WRITES` assumes that a node's request lands within about 30 seconds of
-its lease's end. That assumption predates this command and is not enforced
-for every request. A segment upload ends within its own deadline (four
-5-second idles plus a second per megabyte), but each attempt is one request to
-the bucket's S3 client, with that client's 30-second request timeout. Other
-writes are bounded only by the client, which `wasmkeep serve` builds with
-`object_store`'s default retries (up to 10 within 3 minutes) on a 5xx, 429 or
-408 answer. A request retried that late could land after the wait. `app
-delete --recreate` and the abort path's fixed waits rely on the same bound.
+`LATE_WRITES` is how long after a node's last lease write one of its requests may
+still land. With the default timings a node acts for at most 9 of those seconds, so a
+request that it had sent has at least 31 seconds left to arrive.
+
+- **From 0.19, a node sends nothing of an actor's history once its lease ended:** a
+  segment, a snapshot, or a delete of either. A request under way is given up
+  there, the repeats of the bucket's S3 client included, and a node that was frozen
+  sends none when it wakes. What is left is a request that had already left the
+  process: the machine's network stack goes on sending what a closed connection had
+  taken, and a proxy may hold a request. The 31 seconds are for that, and nothing
+  enforces them.
+- **A node of 0.18 goes on with an upload** for up to 20 seconds and one more per
+  megabyte from when it began, whatever its lease says. So one of more than about
+  10 MB can still be *sent* after the wait: the first snapshot of an actor, or the one
+  after a delete, takes up to 17 minutes for a database of 1 GiB. If such a node lost
+  the bucket or was stopped with a kill, and served large databases, wait that long
+  before you restore.
+- **Other writes** (an ownership record, a node's heartbeat) are bounded by the
+  client alone, which `wasmkeep serve` builds with `object_store`'s default retries (up
+  to 10 within 3 minutes) on a 5xx, 429 or 408 answer.
+
+`app delete --recreate` and the abort path's fixed waits rely on the same bound.
 
 **The settle before the lock's release**, after `restoring` is removed or the
 restore failed. It guards against a request of this restore that got no

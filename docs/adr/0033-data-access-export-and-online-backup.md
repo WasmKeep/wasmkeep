@@ -1539,3 +1539,26 @@ place), so the marker of before says the truth. A resumed restore keeps its fenc
 of a restore (whole, resumed, aborted, two in a row), of a new life, and of one after
 the other, against two looks with the listing between them. Each other order of the
 four reads that was tried fails it.
+
+## Amendment of 2026-12-24: uploads end with the lease
+
+The quiet wait of a whole-app restore (section 6) counts on a node's requests landing
+within 40 s of its last lease write. An actor's segments and snapshots did not keep
+to it: their hold was looked at before each attempt and after the answer, not
+between, and an attempt goes on for `20 + n` seconds for *n* megabytes, with the
+client's own repeats in it. One that landed after the restore's copy could become the
+head of a restored actor, or bring back one that the restore had removed.
+
+Every request that creates an object of an actor's history now runs under the lease
+it was decided under, as the collection's deletes do (`UploadTarget::create`,
+`LeaseView::while_valid`): the validity is asked again each time the request goes on.
+At the lease's end it is given up, its outcome unknown, which is what an upload
+without an answer says already: the hold stops, and nothing is acknowledged. The time
+an upload has begins before the look at the lease, so a pause between them does not
+start it anew.
+
+**The bound that holds then:** a node acts for at most `ttl - safety` (9 s with the
+defaults) after its last lease write, so what it sent has at least 31 s to land. That
+is for what has already left the process, in the machine's network stack or in a
+proxy; nothing here can call it back. Nodes of 0.18 are as they were: a snapshot of
+more than about 10 MB can still be sent after the wait.

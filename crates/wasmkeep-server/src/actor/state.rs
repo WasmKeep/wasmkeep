@@ -662,8 +662,16 @@ impl ActorState {
         self.held.as_ref()?.replica()
     }
 
-    /// Ends the hold, if any, now ([`Held::drop_now`]).
+    /// Ends the hold, if any, now ([`Held::drop_now`]). A failure under a lease that is
+    /// gone is counted as what ended the lease: an upload under way is given up with it,
+    /// and that is often seen first.
     pub(super) fn drop_hold(&mut self, reason: Dropped) {
+        let lapsed = self.held.as_ref().is_some_and(|hold| !hold.is_valid());
+        let reason = if reason == Dropped::Failure && lapsed {
+            self.invalid_hold_reason()
+        } else {
+            reason
+        };
         if let Some(hold) = self.held.take() {
             self.cancel_periodic_upload();
             hold.drop_now(reason);
