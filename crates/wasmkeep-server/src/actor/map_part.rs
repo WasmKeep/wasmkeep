@@ -8,7 +8,7 @@ use wasmkeep_storage::{ActorDb, SqlError, SqlValue};
 
 /// By the tables that the Rust and TypeScript SDKs share, never by a name. A
 /// directory is a pattern of its own too: it is a map's if a keeper owns it and
-/// its entries name that keeper's shards.
+/// its first entry names one of that keeper's shards.
 ///
 /// # Errors
 /// A table of one of these names does not read as theirs.

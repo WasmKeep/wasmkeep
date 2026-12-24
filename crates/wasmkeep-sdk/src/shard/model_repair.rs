@@ -1127,3 +1127,87 @@ fn a_target_put_back_beside_a_source_at_its_last_step_is_told() {
         assert!(w.report(Some(SHARDS - 1)).clean());
     }
 }
+
+/// A keeper that was deleted (an idle limit did so before 0.18.3) and set up
+/// again counts from the start: it gives numbers of changes and of shards that
+/// the map has had, also of a shard that was merged away. The shards refuse the
+/// numbers they have seen, the directory answers one it remembers with the map
+/// as it is, and such a change ends without effect. No write is lost, no range
+/// has two servers, and once past the old numbers a change is made again.
+#[test]
+fn a_keeper_made_again_under_a_living_map_loses_no_write() {
+    let seeds: u64 = std::env::var("WASMKEEP_SHARD_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let (mut without, mut made, mut again) = (0, 0, 0);
+    for seed in 0..seeds {
+        let mut r = Run::new(20_000 + seed, small());
+        let new = r.w.frame().buckets[&shard(SHARDS - 1)].clone();
+        let mut rng = Rng::new(seed);
+        // `splits`: how many more may be asked for, since the model has so many
+        // shards.
+        let mut change = |r: &mut Run, splits: &mut u64, context: &str| {
+            let map = r.w.map();
+            let merge = map.entries.len() > 1 && (*splits == 0 || rng.chance(0.5));
+            let (lo, kind) = if merge {
+                let i = 1 + rng.below(map.entries.len() as u64 - 1) as usize;
+                if rng.chance(0.5) {
+                    let keep = directory::Keep::Left;
+                    (map.entries[i].lo, Kind::Merge { keep })
+                } else {
+                    let keep = directory::Keep::Right;
+                    (map.entries[i - 1].lo, Kind::Merge { keep })
+                }
+            } else {
+                *splits -= 1;
+                let (lo, at) = widest_cut(&map).unwrap();
+                (lo, Kind::Split { at })
+            };
+            let _ = r.start(lo, kind);
+            r.finish(context);
+            let after = r.w.map();
+            (after.version > map.version, after)
+        };
+        let mut had = BTreeSet::new();
+        let mut splits = 2;
+        for n in 0..1 + seed % 4 {
+            if splits == 0 && r.w.map().entries.len() == 1 {
+                break;
+            }
+            let (done, map) = change(&mut r, &mut splits, &format!("seed {seed}, before, {n}"));
+            assert!(done, "seed {seed}: a change before");
+            had.extend(map.entries.iter().map(|e| e.target.clone()));
+        }
+        r.w.put_back(KEEPER, &new);
+        let mut body = Writer::default();
+        body.u64(8).bytes(b"directory");
+        let caller = format!("default/{DRIVER}");
+        let set = node::serve_keeper_with(
+            &mut r.w.ctx(KEEPER, false),
+            &mut MDir { w: &r.w },
+            &caller,
+            "setup",
+            &body.finish(),
+        );
+        assert_eq!(set.unwrap().0, 200, "seed {seed}");
+        let mut splits = 3;
+        while splits > 0 || r.w.map().entries.len() > 1 {
+            let named: BTreeSet<_> = r.w.map().entries.into_iter().map(|e| e.target).collect();
+            let (done, map) = change(&mut r, &mut splits, &format!("seed {seed}, after"));
+            if done {
+                made += 1;
+                let now = map.entries.iter().map(|e| &e.target);
+                again += now
+                    .filter(|t| had.contains(*t) && !named.contains(*t))
+                    .count();
+            } else {
+                without += 1;
+            }
+        }
+    }
+    // The schedules reach what they are for.
+    assert!(without >= seeds, "{without} without effect");
+    assert!(made >= seeds, "{made} made");
+    assert!(again > 0, "no shard was given a range again");
+}
