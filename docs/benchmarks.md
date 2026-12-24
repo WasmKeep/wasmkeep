@@ -863,20 +863,16 @@ node, tmpfs).
 
 ## Three nodes against a real bucket
 
-**Measured before 0.1.0** (builds `0f2986f`, `c3d50ba`, `a72fbac` and
-`82dab617`, 2026-11-07 and 08; each run below says whether it used
-per-actor or node leases), except the subsections below that name a
-release. The kill soak was last run on
-[0.18.2](#two-hours-on-0182-killing-a-node-every-three-minutes); releases between
-0.6.0 and it were measured on the
+Last run on [0.18.2](#two-hours-on-0182-killing-a-node-every-three-minutes);
+releases between 0.6.0 and it were measured on the
 [big room](#a-big-room-on-three-nodes-0100) and
 [counter](#durable-counter-writes-and-wake-from-idle) runs.
 
 [`crates/wasmkeep-cli/tests/soak.rs`](../crates/wasmkeep-cli/tests/soak.rs),
 run by `bench/soak.sh`: three `wasmkeep serve` nodes with the default lease
 timings, eight clients making durable writes (`exec-durable`) to 60
-actors through random nodes for 30 minutes, and every 3 minutes one node
-killed with `kill -9`, kept down 75 s, then restarted (9 kills). Before
+actors through random nodes, and every 3 minutes one node
+killed with `kill -9`, kept down 75 s, then restarted. Before
 each kill, alarms are set on 8 of its actors, due at the moment it dies.
 Each of its other actors then gets a client of its own, retrying a write
 every 100 ms until one is acknowledged.
@@ -892,273 +888,29 @@ A run fails if an acknowledged write is lost (at the end, or in a read
 during a takeover), a value is handed out twice,
 an alarm never fires, or the 99th percentile of "writable again after the
 kill" passes 30 s (`WASMKEEP_SOAK_FAILOVER_P99_SECS`; the worst is
-reported, not judged; the runs below were judged by their worst).
+reported, not judged).
 `WASMKEEP_SOAK_ACTORS` changes the number of actors. Each run keeps
 `samples.csv`, one row per write, probe, alarm, kill and restart, which
 `bench/soak_samples.py` turns into a line per kill, and every node's
 metrics page at each kill.
 
-Three runs of the same commit (`0f2986f`: per-actor leases, before
-[ADR 0020](adr/0020-one-lease-per-node.md); the node-lease runs follow
-below):
+The runs before 0.18.2 are in the archive: [the first ones](benchmarks-archive.md#three-nodes-against-a-real-bucket-before-010)
+(30 minutes and twelve hours, 2026-11-07 and 08), and
+[two hours on 0.5.0](benchmarks-archive.md#two-hours-strict-and-batched-050) and
+[on 0.6.0](benchmarks-archive.md#two-hours-on-060-two-apps-per-process), each with
+strict and with batched classes. None lost an acknowledged durable write or
+handed out a value twice. Two things they show were not measured again since:
 
-- **R2 from a desktop:** the three nodes as processes on the workstation
-  above, over a residential connection, to an R2 bucket in
-  Eastern North America.
-- **OVH from a desktop:** the same, to OVHcloud Object Storage in
-  Beauharnois (Standard, One Zone).
-- **OVH from three VPS:** one node per OVH VPS-2 (4 vCPU, 8 GB, Debian 13)
-  in Beauharnois, next to the bucket, installed as in
-  [Three nodes](deploy/three-nodes.md) (systemd, `--app`, mutual TLS
-  between nodes); the clients run on the first VPS. The deployment to
-  expect.
-
-| | R2, desktop | OVH, desktop | OVH, three VPS |
-| --- | --- | --- | --- |
-| Acknowledged durable writes lost | **0** | **0** | **0** |
-| Values handed out twice (two live owners would) | **0** | **0** | **0** |
-| Alarms delivered | **72 of 72** | **72 of 72** | **72 of 72** |
-| Writes acknowledged in 30 minutes | 21,260 | 129,577 | 171,050 |
-| Durable write, as a client sees it (p50 / p99) | 587 ms / 2.0 s | 81 ms / 0.49 s | **54 ms / 0.42 s** |
-| Writable again after its node died (p50 / max) | 21.2 / 29.1 s | 16.6 / 25.9 s | 16.6 / **32.0 s** |
-| Alarm, after its node died (p50 / max) | 30.2 / 33.6 s | 21.2 / 33.8 s | 19.7 / 25.1 s |
-| Restarted node ready | 3.0 s at most | 2.8 s at most | 7.2 s at most |
-
-From [`…-0f2986f-soak-r2.csv`](../bench/results/2026-11-07-0f2986f-soak-r2.csv),
-[`…-0f2986f-soak-ovh-bhs.csv`](../bench/results/2026-11-07-0f2986f-soak-ovh-bhs.csv) and
-[`…-0f2986f-soak-ovh-bhs-3vps.csv`](../bench/results/2026-11-07-0f2986f-soak-ovh-bhs-3vps.csv)
-(the VPS run failed the soak's 30 s check, see below).
-
-### How to read it
-
-- **Nothing lost or duplicated in any run**, over 27 kills under load.
-  Both stores enforce the conditional writes leases and replication rely
-  on. One difference from moto: R2 returns a version id with a write and
-  none with a read, so the two tokens for one object differ. WasmKeep only
-  hands them back to the bucket, never compares them; the test that did
-  is fixed.
-- **A durable write costs one conditional PUT**, so its latency is the
-  bucket's: 54 ms next to the bucket, 81 ms from the desktop to the same
-  store, 587 ms from the desktop to R2. The long
-  tails (seconds) are writes that reached an actor while it was being
-  taken over.
-- **Failover is the lease, then a restore.** Takeovers start about 12 s
-  after the kill (10 s ttl + 5 s grace, from the last renewal). The new
-  owner then downloads the actor's history one object at a time: a
-  snapshot and up to 64 segments, 82 ms each at the median from the VPS
-  (237 ms at p90), so most restores take 1 to 6 s.
-- **One actor in 267 missed the 30 s target on the VPS (32.0 s).** Its
-  restore took 19.8 s, while 21 other restores of similar size on the
-  same node at the same time took 2 to 6 s: one GET hung. The bucket
-  client keeps `object_store`'s defaults (30 s per request, then a
-  retry), and a restore waits for each object in turn, so one slow
-  request held the whole restore. Since then a restore gives up a read
-  after 5 s of silence and sends it again (ADR 0007, restore step 5).
-  With it, the same soak on the VPS passed: writable again 15.5 s after
-  the kill at the median, 24.6 s at worst, over 269 actors; durable
-  write p50 49 ms, worst 8.1 s; nothing lost or duplicated, 72 of 72
-  alarms
-  ([`…-c3d50ba-soak-ovh-bhs-3vps.csv`](../bench/results/2026-11-07-c3d50ba-soak-ovh-bhs-3vps.csv)).
-  That run logged no read given up three times, and logged nothing for
-  single retries then, so it does not show whether a stall was cut or
-  none happened; every read given up is logged since.
-- **Twelve hours on the VPS** (the same three nodes, a kill every 20
-  minutes, commit `a72fbac`: per-actor leases, before ADR 0020): nothing
-  lost or duplicated over 5,024,032 acknowledged writes, 35 kills and
-  1,129 actors taken over; 280 alarms fired, none missed. Durable write
-  47 ms at the median, 375 ms at p99, 18.8 s at worst (a write reaching
-  an actor being taken over). Writable again after its node died: 17.0 s
-  at the median, **31.6 s at worst**, so the run failed the soak's 30 s
-  check once in 1,129. The nodes' logs show why: after one kill, a
-  surviving node took over 19 actors within 3 s (16 s after the
-  kill, the lease and its grace from the last renewal), and restored them
-  in parallel; one of them, 63 segments, took 17.5 s, while another of 63
-  on the same node at the same moment took 4.2 s. No read stalled long
-  enough to be cut and sent again (5 s of silence), so it was slow reads,
-  not a hung one; reads are not timed one by one. Alarms after their node died: 22.5 s at the median, 34.1 s
-  at worst; a restarted node was ready within 8.6 s
-  ([`…-a72fbac-soak-ovh-bhs-3vps-12h.csv`](../bench/results/2026-11-07-a72fbac-soak-ovh-bhs-3vps-12h.csv)).
-- **Twelve hours on the VPS, on node leases** (the same nodes, bucket and
-  cadence, the next night, commit `82dab61`: ADR 0020, before the bounded
-  segment uploads): nothing lost or duplicated over 3,659,687
-  acknowledged writes, 35 kills and 1,072 actors taken over; 279 alarms
-  fired, none missed. Writable again after its node died: 18.2 s at the
-  median, 24.4 s at p99 (the soak's judged bound is 30 s), **89.6 s at
-  worst**, once: that actor's restore (a listing and 55 reads, one after
-  another) took 56 s, each read slow but never silent for 5 s, so none was
-  cut; the 11 requests whose clients had given up meanwhile then ran,
-  16 s more. Nothing bounded a restore's total time then; reads have
-  since been made eight at a time, and a restore's reads have one deadline
-  ([cluster](cluster.md)), not measured here. Alarms after their
-  node died: 24.0 s at the median, 35.9 s at worst; a restarted node was
-  ready within 10.4 s. Durable write 57 ms at the median, 674 ms at p99,
-  29.4 s at worst. The writers wait for each answer, so the 27 % fewer
-  writes than the night before are slower writes (a mean of 93 ms
-  against 69 ms), most of it inside the owner's durable write; the
-  per-actor runs all ran one night and these the next, so the bucket's
-  speed and the design are not told apart here. Renewals are gone: PUTs
-  other than segments fell from 3.1 to 7.4 per node and second to 0.80
-  (node lease writes, 0.33), 1.03 PUTs per durable write against 1.17
-  ([`…-82dab617-soak-ovh-bhs-3vps-12h-nodelease.csv`](../bench/results/2026-11-08-82dab617-soak-ovh-bhs-3vps-12h-nodelease.csv)).
-- **Both designs on the same night** (the same three VPS and bucket):
-  four 30-minute blocks, a kill every 3
-  minutes, alternating node leases (`82dab61`) and per-actor leases
-  (`a72fbac`, its own bucket prefix and data directories), the harness
-  of `82dab61` for all four. Nothing lost or duplicated, every alarm
-  fired, in all four.
-
-  | Block | Leases | Writes | Durable p50 / p99 | Writable again p50 / p99 / worst |
-  | --- | --- | --- | --- | --- |
-  | 1 | per node | 144,727 | 53 / 666 ms | 17.4 / 23.6 / 34.3 s |
-  | 2 | per actor | 185,012 | 50 / 419 ms | 15.5 / 19.1 / 25.4 s |
-  | 3 | per node | 126,974 | 62 / 747 ms | 16.7 / 26.3 / 37.6 s |
-  | 4 | per actor | 186,427 | 50 / 367 ms | 15.6 / 21.4 / 26.2 s |
-
-  On one night, node leases made 27 % fewer writes (the writers wait for
-  each answer, so that is slower writes, mostly in the tail: p99 about
-  1.7 times), and actors were writable again 1 to 2 s later at the
-  median. So the 12-hour runs' gap is mostly the design, not the night.
-  Both node-lease blocks ran `82dab61`, before the bounded uploads and
-  restore fixes; where in the durable write the time goes is not yet
-  measured
-  ([`…-ab1-nodelease.csv`](../bench/results/2026-11-08-82dab617-soak-ovh-bhs-3vps-ab1-nodelease.csv),
-  [`…-ab2-peractor.csv`](../bench/results/2026-11-08-82dab617-soak-ovh-bhs-3vps-ab2-peractor.csv),
-  [`…-ab3-nodelease.csv`](../bench/results/2026-11-08-82dab617-soak-ovh-bhs-3vps-ab3-nodelease.csv),
-  [`…-ab4-peractor.csv`](../bench/results/2026-11-08-82dab617-soak-ovh-bhs-3vps-ab4-peractor.csv);
-  the file names carry the harness's commit).
-- **Alarms after their node died:** another node may deliver an alarm
-  once it is overdue by the lease plus grace (15 s); then comes the next
-  sweep (every 10 s), a restore and the deliveries in turn: 20 to 30 s at
-  the median.
-- **Lease renewals were most of the requests** (per-actor leases, before
-  ADR 0020, which removed them). Each actor in memory renewed
-  its lease 3.3 s (a third of the ttl) after its previous renewal
-  returned. In the R2 run, Cloudflare counted 47,083 PUT, 4,432 LIST and
-  47,762 GET for the bucket
-  ([`…-soak-r2-requests.csv`](../bench/results/2026-11-07-0f2986f-soak-r2-requests.csv)):
-  about 23,000 of the PUTs were renewals, more than the 21,260 writes.
-  On R2 that is about $0.23 of Class A requests beyond the free tier per
-  30 minutes, and a cluster's bill grew with how long actors stay in
-  memory, not with what they do. OVHcloud does not bill requests.
-  [ADR 0020](adr/0020-one-lease-per-node.md) replaced them with one lease
-  per node. That R2 workload has not been remeasured with node leases;
-  later OVHcloud runs above report PUT counts, and the idle measurement
-  below records requests separately.
-
-### Two hours, strict and batched
-
-**Measured on `57b76c2` (0.5.0).** The same
-three OVH VPS and bucket as above, commit `57b76c2`, two hours each
-(7,203 s), 39 kills each, one run with every class strict and one with
-the soak's class batched (`SOAK_WRITES=batched`,
-[ADR 0034](adr/0034-batched-plain-writes.md)). Plain writes are the two
-clients' `exec` writes described above; in the batched run they are
-batched too.
-
-| | Strict | Batched |
-| --- | --- | --- |
-| Acknowledged durable writes lost | **0** | **0** |
-| Values handed out twice | **0** | **0** |
-| Durable writes acknowledged | 386,488 | 404,324 |
-| Durable write, as a client sees it (p50 / p99 / max) | 78.8 ms / 999 ms / 9.66 s | 76.8 ms / 920 ms / 11.60 s |
-| Writes that returned an error | 31,775 | 32,362 |
-| Actors taken over, none never writable again | 1,234 | 1,263 |
-| Writable again after its node died (p50 / p99 / max) | 18.15 / 22.48 / 24.93 s | 16.82 / 21.86 / 24.47 s |
-| Alarms delivered | **312 of 312** | **312 of 312** |
-| Alarm, after its node died (p50 / max) | 20.7 / 27.5 s | 19.4 / 31.0 s |
-| Restarted node ready | 0.40 s at most | 0.39 s at most |
-| Plain writes acknowledged | 208,101 | 1,237,008 |
-| Plain increments lost (values handed out again) | 2 (2) | 785 (785) |
-| Reads of a killed node's actors during takeover: answered / failed | 7,995 / 20 | 8,496 / 15 |
-| Takeover read, 99th percentile | 17.77 s | 16.86 s |
-| Takeover reads that were stale | **0** | **0** |
-
-From
-[`…-57b76c2-soak-ovh-bhs-3vps-2h-strict-57b76c2.csv`](../bench/results/2026-11-16-57b76c2-soak-ovh-bhs-3vps-2h-strict-57b76c2.csv)
-and
-[`…-57b76c2-soak-ovh-bhs-3vps-2h-batched-57b76c2-batched.csv`](../bench/results/2026-11-16-57b76c2-soak-ovh-bhs-3vps-2h-batched-57b76c2-batched.csv).
-
-- **Durable writes are never lost, in either mode.** No acknowledged
-  durable write was lost or handed out twice, every alarm fired, and no
-  actor stayed unwritable, in both runs.
-- **Plain writes are not durable acknowledgements.** The strict run lost 2
-  of its 208,101 acknowledged plain increments, the batched run 785 of
-  1,237,008: about 20 per kill, within what a batched class says a node's death can
-  lose. These are counts over all actors
-  and kills, so they are evidence about the cost of batching, not a proof
-  of the per-actor bound stated in the
-  [changelog](changelog/0.5.0.md). The batched run acknowledged about six
-  times as many plain writes in the same time.
-- **Durable writes cost the same.** The medians and 99th percentiles of the
-  two runs are within 2 ms and 80 ms of each other, and the longest
-  takeover within half a second. Each mode ran once, so these differences
-  are not shown to be more than the run-to-run noise.
-
-### Two hours on 0.6.0, two apps per process
-
-**Measured on `14f7ea2` (0.6.0).** The same three OVH VPS and bucket, the
-same
-cadence (two hours, 7,203 s, 39 kills each), one strict run and one
-batched run as above, but every node serving **two apps in one process**
-([ADR 0038](adr/0038-several-apps-per-process.md)).
-
-| | Strict | Batched |
-| --- | --- | --- |
-| Acknowledged durable writes lost | **0** | **0** |
-| Values handed out twice | **0** | **0** |
-| Durable writes acknowledged | 464,219 | 470,272 |
-| Durable write, as a client sees it (p50 / p99 / max) | 61.3 ms / 993 ms / 14.17 s | 63.5 ms / 869 ms / 11.59 s |
-| Writes that returned an error | 17,078 | 16,292 |
-| Restarted node ready | 0.22 s at most | 0.45 s at most |
-| Plain writes acknowledged | 263,182 | 1,340,782 |
-| Plain increments lost (values handed out again) | 1 (1) | 558 (558) |
-| Plain increments lost per kill | 0.03 | 14.3 |
-
-From
-[`…-14f7ea2-soak-ovh-bhs-3vps-2h-strict-two-apps.csv`](../bench/results/2026-11-18-14f7ea2-soak-ovh-bhs-3vps-2h-strict-two-apps.csv)
-and
-[`…-14f7ea2-soak-ovh-bhs-3vps-2h-batched-two-apps.csv`](../bench/results/2026-11-18-14f7ea2-soak-ovh-bhs-3vps-2h-batched-two-apps.csv).
-
-#### How to read it
-
-- **Durable writes are never lost, with two apps per process.** No
-  acknowledged durable write was lost or handed out twice in either run:
-  0 of 464,219 strict, 0 of 470,272 batched.
-- **Not recorded in these runs: takeovers, alarms and takeover reads.**
-  Their rows (`failover_*`, `alarms_*`, `takeover_reads_*`,
-  `probe_attempts`) are 0 in both files, so these runs say nothing about
-  how fast actors were writable again or whether alarms fired; the
-  one-app runs above do.
-- **Batched plain writes lost about 14 per kill, above the healthy-bucket
-  bound and inside the stalled-bucket one.** The batched run lost 558 of
-  1,340,782 acknowledged plain increments over 39 kills: 14.3 per kill.
-  The bounds below are derived from the same file and the documented
-  defaults, not measured rows. The run acknowledged 186 plain writes a
-  second across the cluster, so about 62 a second on the node that was
-  killed (a third). With a healthy bucket, a node's death loses about two
-  upload round trips plus one event (`2r + e`,
-  [ADR 0034](adr/0034-batched-plain-writes.md), section 3): with `r` the
-  durable write's median, 63.5 ms (one PUT), that is about 127 ms of
-  writes, **about 8 per kill**. With a stalled bucket it may lose up to
-  `--max-unsent-age` (500 ms by default) plus two events: **about 31 per
-  kill**. 14.3 is inside the second and almost twice the first, so on
-  average these kills lost more than a healthy bucket explains; what held
-  the uploads back is not measured here. The count is over all actors and
-  kills, so it is evidence about the bound, not a proof of it. The
-  one-app run of `57b76c2` above lost about 20 per kill against the same
-  kind of bounds.
-- **Strict plain writes lost 1 of 263,182.** A plain write is answered
-  before its upload, so a node's death may lose one even in strict mode.
-  The batched run acknowledged about five times as many plain writes in
-  the same two hours.
-- **Not compared with the one-app runs.** Two apps per process change the
-  load on each node, so the durable medians (61 to 64 ms here, 77 to 79 ms
-  on `57b76c2`) are not a before and after of one change.
+- **A durable write takes what the bucket takes:** 81 ms at the median from a
+  desktop to OVHcloud and 587 ms from there to R2, against 54 ms from a server next
+  to the OVHcloud bucket.
+- **A `batched` class loses more plain writes with a node:** 20 a kill on 0.5.0 and
+  14 on 0.6.0, against 2 and 1 in the whole run for `strict` ones.
 
 ### Two hours on 0.18.2, killing a node every three minutes
 
 **Measured on the published 0.18.2 binary** (2026-12-24, `b5cccf0`), on the
-same kind of machines and bucket as the runs above: three OVH VPS-2, one node
+same kind of machines and bucket as the earlier runs: three OVH VPS-2, one node
 each, OVHcloud Object Storage in the same region, two apps per process, 7,202 s,
 39 kills with `kill -9`, each node down 75 s. What counts as a pass was
 [written down and committed first](../bench/results/2026-12-24-v0.18.2-kill-test/gates.md),
@@ -1309,167 +1061,14 @@ From
 
 ### Bucket requests at rest
 
-**Measured on 0.4.1.** The same three VPS and bucket, on `0bf0547`
-(the 0.4.1 code), with no requests for ten minutes (602 s), read from
-`wasmkeep_bucket_requests_total` on each node
-([`…-0bf0547-idle-bucket-requests-ovh-bhs-3vps-10min.csv`](../bench/results/2026-11-14-0bf0547-idle-bucket-requests-ovh-bhs-3vps-10min.csv)).
-Per node and second: 0.334 PUT (the node lease), 1.10 LIST and 1.33 GET.
-One node also ran an alarm every 15 s, which added about 0.27 PUT and
-0.07 DELETE per second there.
-
-They follow from fixed periods in the code: the heartbeat lists `nodes/`
-and reads each node's record, and lists the drain and move intents, every
-3 s (1.0 LIST, 1.0 GET); the alarm sweep lists due alarms every 10 s
-(0.1 LIST); the deploy and secrets pointers are read every 3 s (0.67 GET).
-The secrets read was not counted when this was measured, so the GETs
-requested were about 1.67 per second; it is counted since.
-
-Extrapolating this 0.4.1 scenario to three nodes at rest gives about
-2.6 million PUTs, 8.6 million LISTs and 13 million GETs in a 30-day month.
-A bucket that bills per request bills a LIST like a PUT, so this is a
-floor under the bill before
-any traffic in that version and scenario; a bucket that does not bill
-requests charges nothing for it.
-
-**The old model and the 0.6.0 measurement.** The earlier
-[documented cadence](cluster.md#what-an-idle-cluster-asks-of-the-bucket)
-predicted 0.333 PUT, about 0.1 LIST and 2.333 GET per node-second.
-Three nodes on `14f7ea2` (0.6.0), with a bucket on loopback, were measured for ten
-minutes (600 s) at rest, once with one app per process and once with two,
-using `wasmkeep_bucket_requests_total`
-([`…-14f7ea2-idle-bucket-requests-loopback-3nodes-10min.csv`](../bench/results/2026-11-18-14f7ea2-idle-bucket-requests-loopback-3nodes-10min.csv)).
-Per process and second, nodes a / b / c:
-
-| | One app | Two apps | Old model, one app |
-| --- | --- | --- | --- |
-| PUT | 0.333 / 0.333 / 0.333 | 0.667 / 0.667 / 0.667 | 0.333 |
-| LIST | 0.133 / 0.117 / 0.117 | 0.250 / 0.233 / 0.233 | about 0.1 |
-| GET | 3.300 / 3.088 / 3.307 | 8.543 / 8.242 / 8.382 | 2.333 |
-| GET answered not found | 1.978 / 1.805 / 1.982 | 3.903 / 3.665 / 3.773 | |
-| DELETE | 0 | 0 | 0 |
-
-**Source accounting on `3b94b1c` (0.7.0): the model omitted safety reads.**
-The original CSV's producing script is not in the repository. The repeat
-uses [`bench/idle-requests.py`](../bench/idle-requests.py): three local
-processes, a disposable moto 5.2.5 bucket, the counter deploy, default
-periods, no actor traffic, and one then two apps in sequential windows.
-After readiness and a 40-second warmup, each window lasts 120 seconds.
-A loopback proxy per process counts every request by exact key and HTTP
-status, alongside before/after server metrics. The node-file path is
-used for both cases, with TLS between nodes and secrets following enabled.
-Startup probes and deploy uploads are outside the windows.
-
-The [raw counts](../bench/results/2026-11-20-3b94b1c-idle-bucket-requests-loopback-3nodes-2min.csv)
-contain `wire` and `metric` rows separately: do not add these two views.
-The harness fails on an unknown GET key or a source more than 10% away
-from its modeled rate; a read once a minute (file usage), which a
-two-minute window catches once to three times by where it starts, fails
-when a key is more than one read away from its share. Reproduce after building the CLI and counter:
-
-```sh
-# Separate terminal; the existing S3 test fixture, no new project dependency:
-uvx --from 'moto[server]==5.2.5' moto_server -H 127.0.0.1 -p 5055
-python3 bench/idle-requests.py --endpoint http://127.0.0.1:5055 \
-  --wasm examples/counter/target/wasm32-wasip2/release/counter.wasm \
-  --output bench/results/idle-bucket-requests-repeat.csv   # --apps 1,2,5,10 by default
-```
-
-Rates per process-second; all three processes had identical GET counts.
-Measured/model values agree to the shown precision (402 and 1,044 GETs
-per process per window, wire counts exactly equal to summed metrics).
-
-| GET source | One app measured / model | Two apps measured / model | Code source |
-| --- | --- | --- | --- |
-| `nodes/*` (own node included) | 1.000 / 1.000 | 4.000 / 4.000 | `Cluster::list_and_refresh` → `Transport::{list_nodes,read_nodes}` |
-| `control/changed` | 0.333 / 0.333 | 0.667 / 0.667 | `Cluster::refresh_control_if_changed` |
-| `apps/.../current` | 0.333 / 0.333 | 0.667 / 0.667 | `AppRef::follow` → `update` → `current` |
-| `apps/.../deleted` | 0.333 / 0.333 | 0.667 / 0.667 | `AppRef::still_ours` → `tombstone` |
-| `apps/.../restoring` | 0.333 / 0.333 | 0.667 / 0.667 | `AppRef::still_ours` |
-| `apps/.../recreated` | 0.333 / 0.333 | 0.667 / 0.667 | `AppRef::still_ours` |
-| `apps/.../restored` | 0.333 / 0.333 | 0.667 / 0.667 | `AppRef::still_ours` |
-| `apps/.../secrets/current` | 0.333 / 0.333 | 0.667 / 0.667 | `SecretStore::follow` → `current` |
-| `state/.../blob-usage` | 0.017 / 0.017 | 0.033 / 0.033 | `blob_sweeps::sweep_loop` → `Blobs::read_usage` |
-| **All GETs** | **3.350 / 3.350** | **8.700 / 8.700** | |
-| Of those, not found | 2.017 / 2.017 | 4.033 / 4.033 | 242 / 484 negative reads per window |
-| Lease-renewal extra GETs; unchanged manifests/components; empty alarms; readiness; node files | 0 / 0 | 0 / 0 | See below |
-
-PUTs were 0.333 and 0.667 per process-second. LISTs were 0.133 / 0.117 /
-0.117 with one app and 0.267 / 0.233 / 0.233 with two: process a collected
-files for both apps, adding one empty `blob-sweeps/` LIST per app per minute.
-No HEAD, DELETE, retry or failed request other than the expected 404s
-appeared in either steady-state window.
-
-The main missing 1 GET/s is exactly `restoring`, `recreated` and `restored`.
-`AppRef::update` calls `still_ours` before reading `current`; the four
-safety markers guard app deletion, recreation and whole-app restore.
-They are retained: a cached absence would change the time at which the
-node observes a fence or invalidates its local files. The initial
-`app_check`, and its repeat after a lease lapse, are additional reads
-outside this healthy steady state. An unchanged deploy reads no manifest
-or component. Readiness reads flags, and node files are local startup
-configuration. Lease renewal succeeds with a PUT and no extra GET; the
-own-node GET is already in membership (including the twin check).
-An empty alarm sweep lists but reads no objects. File maintenance adds
-`blob-usage` once a minute on every app/node, plus `blob-sweeps/` LISTs
-on the collector. The source-accounting assertion first rejected
-`blob-usage` as unmodeled; the corrected model includes it.
-
-On the measured build, each app's membership loop reads every logical
-node heartbeat, even for other apps. With three processes, a second app
-doubles both the loops and the number of heartbeats: membership grows
-from 1 to 4 GET/s per process. The other seven reads per app per 3 seconds
-double from 2.333 to 4.667. File-usage reads add 0.017 and 0.033
-respectively. Thus **3.350 → 8.700 GET/s**, about a 2.6× ratio; there is no
-unexplained multi-app GET source. On that build a shared transport did not
-coalesce these independently timed membership observations. No polling or
-safety timing is changed by this investigation.
-
-**The harness since.** It has one model of every request a process sends at
-rest, GETs, PUTs and LISTs, key by key, and fails on a request the model does
-not have or a key more than 10% off its rate (a slow one: more than one
-request of each loop that sends it). It also reads every request by key
-family: the server's `family` label on `wasmkeep_bucket_requests_total`
-against the family of each key on the wire, by operation and status, and
-fails when they differ by more than the snapshot boundary or when the server
-put any request under `other`. The CSV gains a `family` column and `model`
-rows. No figure above was measured with it.
-
-**Not-found is a subset of GET.** The server labels each request once
-with `operation` and `status` (`counted_store::get_opts`); total GET is the
-sum across all statuses. With no secrets or markers, six negative reads
-per app per period, plus file usage once a minute, give 2.017 GET/s
-until the collector publishes usage. The repeat verifies the sum against
-the wire, not just against another derived counter. The old CSV alone does
-not preserve its extraction expression, so its aggregation cannot be
-proved retrospectively; its GET and not-found rates are consistent with
-this inclusive definition, not two disjoint totals.
-
-The corrected model is **3.350 GET/s, 0.333 PUT/s and 0.117 LIST/s** per
-process with one app, plus 0.017 LIST/s on the file collector. LIST now
-includes the fourth intent prefix, actor restores: 0.067 for intents + 0.033 membership + 0.017 empty alarms.
-Hourly file maintenance on the collector adds four marker GETs, two LISTs
-and one usage PUT for an empty app (code-derived, not reached by these
-windows). Including it, three idle processes over 30 days ask for about
-**26.05 million GETs**, not 18.1 million. Both the original and repeated
-GET rates are within 10% of the corrected model. Follow loops sleep after their reads, so latency
-can lower their rates; membership schedules from the start of its period.
-This is a local request-count measurement, not a remote-bucket latency or
-billing measurement (client retries and pagination can add wire calls).
-
-**The lease remover's listings, on `f717859` (0.16).** Since 0.10 the
-lowest-id live node of each app also removes released node leases: one
-LIST of the keys of `nodes/` every ttl plus grace (15 s), with no body
-reads at rest. The same harness, counting by key family
-([raw counts](../bench/results/2026-12-18-f717859-idle-bucket-requests-loopback-3nodes-2min.csv)),
-saw in 120 s, nodes a / b / c, LISTs of `nodes/`: 12 / 4 / 4 with one app
-and 24 / 8 / 8 with two. Node a, the lowest id, makes the 4 scheduled
-listings of each app (every ten periods) plus 8 remover rounds per app;
-b and c make only the scheduled ones. The GET model held on every node.
-[The idle model](cluster.md#what-an-idle-cluster-asks-of-the-bucket) now
-counts it: +0.067 LIST/s on the remover, per app.
-
-**From one app to ten, on `d542bfc6` (0.18.0).** The same three processes
-and windows, with 1, 2, 5 and 10 apps in each process
+**Measured on `d542bfc6` (0.18.0).** Three processes on one machine with the
+counter deployed, no actor traffic and the default periods, with 1, 2, 5 and 10
+apps in each process, 120 s for each. [`bench/idle-requests.py`](../bench/idle-requests.py)
+counts every request on the wire, by key and status, beside the server's own
+metrics. It fails on a request that its
+[model](cluster.md#what-an-idle-cluster-asks-of-the-bucket) does not have, and on a
+key more than 10% off its rate
+([how to run it](../bench/README.md#bucket-requests-at-rest))
 ([raw counts](../bench/results/2026-12-23-d542bfc6-idle-bucket-requests-loopback-3nodes-2min.csv)).
 Requests a second of one process, the mean of the three; every key of every
 node was within the model:
@@ -1483,12 +1082,17 @@ node was within the model:
 
 Two changes of 0.17 are in it: the process reads each node once a period for
 all its apps, and an app's change marker replaces six reads a period. One app
-asks for 1.88 GET/s where the 0.7.0 table above has 3.35, two for 3.97
+asks for 1.88 GET/s where 0.7.0 asked for 3.35, two for 3.97
 instead of 8.70. What still grows with the square of the apps is the listing
 of `nodes/`, which each app makes every 30 s and which reads every node of
 every app again: 0.1 GET/s with one app, 10 with ten, half of the GETs of
-`nodes/*` there. PUTs are the node leases, one an app every 2 s: the earlier
-tables' 0.333 is from before 0.10, when it was one every 3 s.
+`nodes/*` there. PUTs are the node leases, one an app every 2 s; before 0.10 it
+was one every 3 s.
+
+This counts requests on one machine. It says nothing of a remote bucket's latency
+or bill: retries and pagination add requests. The earlier counts, on 0.4.1, 0.6.0,
+0.7.0 and 0.16, are in the
+[archive](benchmarks-archive.md#bucket-requests-at-rest-041-to-016).
 
 ### Single operations behind a delay
 
@@ -1735,32 +1339,10 @@ after the hand-off the socket belongs to the host as any other
 either way, and the plain address leaves the front's slots out of the
 ramp-up.
 
-**The load** (`bench/roomload`): `roomload run` opens N sockets, at most
-`--ramp` new ones a second, over the `--source-ip` addresses; its first
-`--senders` sockets send `--rate` messages a second in all, about 200 bytes
-each, carrying the sender and the send time. The sends are open loop
-(message k is due at k / rate, whatever the room answers), so a room that
-cannot keep up shows as latency and unacknowledged messages, not as a lower
-offered rate. Every socket checks the numbers it receives for gaps,
-duplicates and order. `roomload sample` reads the node's CPU time, memory
-and descriptors from `/proc` and its open sockets and refusals from the
-[metrics page](monitoring.md#metrics). `roomload merge` takes, for each
-message, the last socket to receive it over every process, and prints:
-
-| Rows | Meaning |
-| --- | --- |
-| `latency_last_p50`, `_p99`, `_max` | From the send to the last socket's receipt, over the messages delivered |
-| `latency_first_p50` | To the first socket's receipt |
-| `delivered_per_s` | Receipts per second, over all sockets, from the first send to the last receipt |
-| `sent`, `acked`, `unacked` | Messages sent; acknowledged (seen back by their sender, stored and broadcast, or with HTTP senders answered 200 or 202); not acknowledged before the end |
-| `late_messages`, `late_start` | Messages the last socket had more than a second after they were sent (the room fell behind, even if it caught up in the drain); processes that were still connecting at the start time |
-| `lost_deliveries`, `duplicates`, `reordered`, `incomplete_messages` | Per socket, numbers it should have had and did not; received twice; out of order; messages some open socket missed |
-| `lost_acked` | Acknowledged numbers past the highest the room stored, plus holes in what it stored |
-| `room_backpressure` | The room's sends dropped because a client fell 256 messages (or 4 MiB) behind ([WebSockets](concepts.md#websockets)) |
-| `handshake_<status>`, `server_close_<code>`, `http_<status>` | Upgrades by answer (`101`, `503` past a limit), closes from the server (`1013`, `1011`), and `POST` answers with `ROOM_HTTP_SENDERS=1` (`429` when the actor's queue is full) |
-| `node_cpu_pct`, `node_rss_peak`, `node_fds_peak`, `node_websockets_open_peak`, `node_refused_*` | The node, from `/proc` and its metrics page |
-| `load_cpu_pct` | The load processes' own CPU: near a core per process, they measure themselves |
-| `outcome_<kind>` | `ok`, or how it broke: `refused` (a 503, 1013, 429: documented limits), `stall` (unacknowledged or undelivered messages, client queues full, 1011), `loss` (a gap, a duplicate, an acknowledged message not stored) or `crash` (the node exited) |
+**The load** is `bench/roomload`, open loop: a room that cannot keep up shows as
+latency and unacknowledged messages, not as a lower offered rate. What it does, what
+each row means and how to run it on one machine or several is in
+[bench/README.md](../bench/README.md#one-big-room).
 
 The actor's queue depth is not on the metrics page; a socket's messages
 never fill it anyway (its reader waits for each message's event before
@@ -1816,177 +1398,12 @@ deliveries a second into 1,000 sockets at a third of a core.
   `node_refused_overloaded`): a clean refusal, where WebSocket senders
   only queue.
 
-### Run it on one machine
-
-```bash
-ROOM_LABEL=workstation BENCH_HOST=workstation ./bench/room.sh
-ROOM_SIZES="10 100 1000" ROOM_RATES="100 1000" ROOM_MODES="plain durable batch" \
-  ROOM_SECS=10 ROOM_LABEL=workstation ./bench/room.sh
-```
-
-Each cell (a size, a mode, a rate) gets a fresh node and a fresh room. The
-script checks the soft descriptor limit first (about four per socket on the
-node, and one per socket for the load) and changes no system setting.
-
-### Run it on several machines
-
-One load machine reaches one node address with at most its ephemeral port
-range per source address (about 28,000 with the default
-`net.ipv4.ip_local_port_range` of `32768 60999`), and every socket costs a
-descriptor on both sides. For 10,000 sockets and more, set on every
-machine, as root and deliberately (these change the system):
-
-```bash
-sysctl -w fs.file-max=2097152 fs.nr_open=2097152
-sysctl -w net.ipv4.ip_local_port_range="10240 65535"   # load machines
-sysctl -w net.core.somaxconn=65535 net.ipv4.tcp_max_syn_backlog=65535   # the node
-ulimit -Hn 1048576; ulimit -Sn 1048576   # in the shell that runs the script
-```
-
-and give each load machine several source addresses (`ROOM_SOURCE_IPS`)
-when one machine opens more than about 25,000 sockets. Clocks must agree:
-latency is measured across machines, so run NTP (chrony) everywhere and
-check `chronyc tracking`; its offset is the error on every latency row.
-
-With one node and two load machines, for 10,000 and 100,000 sockets (the
-same `ROOM_*` values on every machine; `ROOM_T0` one Unix time, in seconds,
-a few minutes ahead, computed once and given to both load machines):
-
-```bash
-# node machine
-WASMKEEP_ROOM_BUCKET=s3://BUCKET/PREFIX ROOM_LISTEN=0.0.0.0:8080 ROOM_ADVERTISE=http://NODE:8080 \
-  ROOM_SIZES="10000 100000" ROOM_RUN=r1 ROOM_DIR=room-r1 ./bench/room.sh node
-# each load machine, ROOM_CLIENT=0 and ROOM_CLIENT=1
-ROOM_URL=ws://NODE:8080 ROOM_SECS=60 ROOM_CLIENTS=2 ROOM_CLIENT=0 ROOM_PROCS=4 \
-  ROOM_SIZES="10000 100000" ROOM_RATES="1 10 100 1000" ROOM_RUN=r1 \
-  ROOM_T0=T0 ROOM_DIR=room-r1 ./bench/room.sh client
-# then, on one machine, with every client's cell directories and the
-# node's sample.txt copied into room-r1
-ROOM_SIZES="10000 100000" ROOM_RATES="1 10 100 1000" ROOM_DIR=room-r1 \
-  ROOM_LABEL=fleet-3 ./bench/room.sh merge
-```
-
-Each machine takes its share of the sockets, senders and rate
-(`ROOM_CLIENTS` times `ROOM_PROCS` processes), and the cells start on a
-schedule from `ROOM_T0` (`ROOM_CELL_SECS` apart), so every process of a cell
-sends at the same moment (`late_start` counts processes that were not
-connected in time: raise `ROOM_START_DELAY`). Use the same `ROOM_SECS` on
-every machine, long enough that the lowest rate gives each cell a few
-hundred messages. The node serves every cell, in rooms named by
-`ROOM_RUN`; `merge` counts only the node's samples from each cell's
-ramp-up to its last receipt.
-
 ## Reconnecting-room harness
 
-[`bench/room-group.mjs`](../bench/room-group.mjs) drives the SDK's actual
-`RoomClient` against a deployed [ts-big-room](../examples/ts-big-room/README.md)
-front. It is separate from the historical single-actor `bench/room.sh` matrix.
-It starts no cluster and performs no deployment or failure injection. Run
-fleet measurements on a load host, with a dedicated lobby and its real bucket:
-
-```bash
-(cd sdks/typescript && npm ci)
-node bench/room-group.mjs --url https://room.example.net \
-  --clients 10000 --duration 120 --rate 20 --publishers 2 \
-  --metrics-url https://node-a.example.net/metrics \
-  --metrics-url https://node-b.example.net/metrics \
-  --out room-group-r1.json
-```
-
-`--rate` is aggregate offered messages per second, shared by paced publishers;
-there are no catch-up bursts after slow requests. Unknown publish outcomes
-retry the same id (at most three attempts). Clients ramp at at most 500/s,
-then wait up to 30 seconds for admission before the timed publishing phase.
-`--reconnect-every 5` drops one socket every five seconds to exercise rejoin.
-Natural close codes and SDK backoff/recovery are always observed. Custom SDK
-fronts must expose the example's join/publish/history/stats JSON contract.
-
-Options for the 10,000-client run ([ADR 0040](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md), R8):
-
-| Option | Meaning |
-|---|---|
-| `--payload-bytes N` | Message text size. The example front accepts at most 2,000 |
-| `--publish-rate R` | Publishes per second per publisher, replacing the aggregate `--rate`. `--publishers 0` makes a clients-only process, which checks completeness against the room head from the front's `stats` call |
-| `--ramp STEPS` | Comma list of `join:N:SECONDS`, `hold:SECONDS`, `leave:M:SECONDS`, run from the publishing start, for example `join:8000:60,hold:30,leave:8000:60`. Joins are evenly spaced, leaves take the newest clients first, and `--duration` defaults to the ramp length. Each step is a phase of the results |
-| `--stalled-readers K` | The last K initial clients stop reading (their socket is paused, so the server sees a slow client) at `--stall-after` seconds for `--stall-for` seconds, then resume and catch up. They report to their own histograms, not the phases |
-| `--url` (repeated) | Clients and publishers take the targets round robin, to reach every node |
-| `--history-concurrency N` | History requests in flight per process (256); queue wait is reported |
-
-The generator's own load is in every sample and in `generator`: CPU in cores,
-resident memory, event-loop delay, sockets and open descriptors. The result is
-marked `generator.valid: false` (and the run exits 1) when at least 10% of
-samples show event-loop delay p99 of 100 ms or more or CPU of 0.9 core or more,
-or history requests queued for a second: then the load generator, not the room,
-was the limit, and the run proves nothing about the room. Add processes (each
-with its own artifact) until it is valid. The run also stops at the start if the
-open-file soft limit is below peak clients plus history concurrency plus 64.
-`phases` hold per-step percentiles and counters; `topology` is the edge/relay
-count over time.
-
-The JSON includes the harness Git revision (dirty when applicable), Node
-version, settings, admitted clients, delivery/repeat/void/reset counters,
-reconnect attempts and times, 4801/4802 counts, publish failures and retries,
-and one-second topology samples (sampling can slip while endpoints time out).
-`gaps_recovered` counts nonempty history pages requested with an `after`
-position, not distinct outages; `recovered_messages` counts items applied
-from those pages. `repeats` counts numbers the SDK handed the application
-(`onMessage`) at or below one it already had, without a void range or a
-reset in between: it must be 0, and a nonzero count fails the run. Delivery
-is at least once on the wire (ADR 0040, client rule 3), and the SDK discards
-what arrives twice; `discarded_catchup` counts its discards (`onRepeat`) of
-numbers at or below the highest one a history page of that client carried
-(the live frames held while a page was in flight, the rows a page repeated),
-which a stalled reader's
-catch-up produces under steady publishing. `discarded_live` counts any other
-discard, a live re-send with no history page involved. Before schema 3,
-`repeats` counted the SDK's discards. Reconnect latency runs from disconnect
-detection to the next ready frame, not to completion of history recovery. Delivery latency
-runs from the originating publisher's monotonic timestamp to each recipient,
-including HTTP replay; it needs no synchronized server clock. Percentiles
-are bounded-memory logarithmic histogram upper bounds within 1% or 1 ms;
-all deliveries count, but only this process's tagged messages enter latency.
-Separate load processes must keep their own artifacts; do not average their
-percentiles. A successful run is not proof that every client saw every number.
-
-Samples report persisted edge/relay counts and, if exposed at each optional
-Prometheus URL, `process_cpu_seconds_total` and
-`process_resident_memory_bytes`. CPU is cumulative seconds; derive utilization
-from consecutive samples. Missing metrics are `null`, never zero. URLs,
-credentials, response bodies and local filenames are not included in results.
-Add reviewed deployment revision, hardware, bucket, storage and confirm-mode
-metadata before comparing runs; the driver cannot infer those remotely.
-
-For a bounded local correctness smoke, install the SDK dependencies and use
-prebuilt CLI and ts-big-room components, then run:
-
-```bash
-python3 -I scripts/check-room-bench.py
-```
-
-The script starts a temporary loopback node without a bucket, runs 16 clients
-that grow to 24 and shrink to 18 over a short ramp, with one stalled reader,
-1,500-byte messages at four messages/s and forced reconnects, drops one
-received frame to exercise HTTP gap recovery, checks the
-delivery/reconnect/recovery/phase/topology/generator output and that the
-application saw no repeat, and removes its
-data and results. A 4802 close is not required: a paused loopback socket does
-not fill its buffers in that time.
-Its total timeout is under 30 seconds. `WASMKEEP_BIN` selects a prebuilt CLI.
-Direct `--smoke` runs require loopback URLs, at most 32 clients in total, 15
-publishing seconds, five messages/s, two publishers, two stalled readers and
-64 KiB messages. Neither smoke is fleet evidence.
-`node --test bench/test/*.test.mjs` checks the harness itself against a
-mocked transport, including a stalled reader whose held live frame overlaps
-its history page (a discard, not a repeat); `./scripts/check.sh` runs it when
-the harness, its tests or the SDK's room client change.
-
-Output goes only to the explicitly supplied `--out`, written through a
-partial file on completion. Keep raw runs in scratch storage. Publish only
-reviewed, redacted evidence under `bench/results/`, named
-`<date>-<commit>-room-group-<label>.json`, following the publication-path rules
-below. The [0.7.0](#a-big-room-on-three-nodes-070),
-[0.8.0](#a-big-room-on-three-nodes-080) and
-[0.10.0](#a-big-room-on-three-nodes-0100) runs were made with it.
+[`bench/room-group.mjs`](../bench/room-group.mjs) drives the SDK's own `RoomClient`
+against a deployed [ts-big-room](../examples/ts-big-room/README.md) front. The runs
+on three nodes below were made with it. Its options, what it checks and what makes a
+run count are in [bench/README.md](../bench/README.md#reconnecting-room-harness).
 
 ## A big room on three nodes, 0.7.0
 
@@ -2236,8 +1653,17 @@ See [the controls and their limits](reference/socket-limits.md#room-memory-after
 ## Earlier runs
 
 Runs of a version before 0.7.0 that a later run on this page replaces
-are kept, unchanged, in the [benchmark archive](benchmarks-archive.md):
+are kept, unchanged, in the [benchmark archive](benchmarks-archive.md),
+and so are the older counts of requests at rest:
 
+- the kill soaks [before 0.1.0](benchmarks-archive.md#three-nodes-against-a-real-bucket-before-010),
+  <a id="two-hours-strict-and-batched"></a>[on
+  0.5.0](benchmarks-archive.md#two-hours-strict-and-batched-050) and
+  <a id="two-hours-on-060-two-apps-per-process"></a>[on
+  0.6.0](benchmarks-archive.md#two-hours-on-060-two-apps-per-process), replaced by
+  the run on [0.18.2](#two-hours-on-0182-killing-a-node-every-three-minutes);
+- [requests at rest, 0.4.1 to 0.16](benchmarks-archive.md#bucket-requests-at-rest-041-to-016),
+  replaced by the count on [0.18.0](#bucket-requests-at-rest);
 - <a id="a-big-room-on-three-nodes-preview"></a><a id="a-big-room-on-three-nodes-060"></a>[A
   big room on three nodes, 0.6.0](benchmarks-archive.md#a-big-room-on-three-nodes-060),
   replaced by the runs on [0.7.0](#a-big-room-on-three-nodes-070) and
@@ -2251,109 +1677,10 @@ whatever version it ran on.
 
 ## Reproduce
 
-Both entry points require Bash. Full comparisons and `bench/run.sh` require
-a soft open-file limit of at least 4096; `compare --quick` requires 1024
-(or unlimited). They stop before building,
-clearing previous Criterion output or starting a server if the limit is
-too low. The floor is the smallest power of two at which the server keeps
-every actor of the workload resident: the server sizes its resident-actor
-cap from its limit, 256 descriptors reserved, the harness's
-`--max-connections 64`, and three per actor (`256 + 64 + 3 * (actors + 2)`).
-Below it the benchmark would measure evictions. Full runs create 1,000
-actors; quick runs create 100.
-Check `ulimit -Sn` and `ulimit -Hn`, then explicitly
-raise only the soft limit in a subshell if the hard limit allows it:
-
-```bash
-(ulimit -Sn 65536 && ./bench/run.sh)
-```
-
-The benchmark harnesses leave their inherited limits unchanged. On Unix,
-`wasmkeep serve` separately attempts to raise its own soft limit within the
-inherited hard limit, then sizes its connection and resident-actor caps from
-the effective limit. This does not replace the harness preflight.
-`compare`'s `startup_to_first_response` runs from starting the server to
-its first answer to a request, asked every millisecond, with an empty
-component cache, so it includes compiling the component. The harness
-reads the server's binary once before starting it, so the row does not
-depend on whether the binary is in the page cache. Before #725 it asked
-every 50 ms and did not read the binary first: those rows read about
-51 ms for a server ready in about 26 ms, and about 103 ms when the binary
-was read from disk (a fresh copy, or one an earlier bench evicted).
-Choose `TMPDIR` deliberately:
-RAM-backed storage and disk have very different creation and write costs.
-Record the filesystem type with results, using relative paths or placeholders
-for local directories.
-`bench/run.sh` records the kernel's transparent huge page setting
-(`/sys/kernel/mm/transparent_hugepage/enabled`) in a last `thp` column,
-`unknown` where there is none. Earlier files (up to `351ea57`) lack it, so
-check the machine by hand for those. Since commit `351ea57`
-the server turns them off for itself, so its numbers no longer depend on
-it, but runs before that on a kernel set to `always` read about twice the
-memory per actor (the workstation files `cd48f41` to `dec1a82`). Do not
-compare memory across that boundary.
-
-```bash
-./bench/run.sh                     # criterion suites + the comparison (if npm is installed)
-WASMKEEP_TEST_S3_BUCKET=... ./bench/run.sh   # also failover, with AWS_* pointing at an S3 API
-WASMKEEP_COMPARE_BUCKET=s3://... ./bench/run.sh   # also the comparison on a bucket (compare-bucket/ rows)
-WASMKEEP_COMPARE_BUCKET=s3://... BUCKET_LABEL=minio-tmpfs ./bench/bucket.sh     # that comparison alone, in a file of its own
-WASMKEEP_COMPARE_BUCKET=s3://... CLUSTER_LABEL=minio-tmpfs ./bench/cluster.sh   # three nodes of WasmKeep and celld, with takeovers
-target/release/compare --quick wasmkeep-rust workerd   # just the comparison, smaller
-```
-
-`compare --bucket` runs each WasmKeep target as a one-node cluster on the
-bucket `WASMKEEP_COMPARE_BUCKET` names, each run under a prefix of its own,
-so every write is also replicated: its rows are `compare-bucket/...`. Its
-`startup_to_first_response` includes the 15 s a cluster node's first start
-waits before it listens ([cluster](cluster.md#flags)). For a local bucket,
-the MinIO image the [Compose example](../deploy/compose/compose.yaml) pins
-serves on loopback; give it a RAM-backed or a disk-backed data directory
-deliberately, as with `TMPDIR`, and record which. `wasmkeep-rust-durable`
-is the same counter with its `POST` durable before it returns
-(`exec-durable`): fsynced on one node, in the bucket with `--bucket`.
-The `celld` target (bucket runs only) is the workerd counter deployed to
-one [celld](https://github.com/denoland/celld) node on the same bucket
-(`celld-fleet` and `celld-bucket` are its three-node targets);
-`bench/celld/fetch.sh` downloads the pinned release and checks its build
-provenance with `gh attestation verify` first.
-
-Before publishing evidence, replace personal directory paths and generated
-scratch paths with repository-relative paths, `[repo]` or `[scratch]`. Stage
-only the intended artifacts, then run `python3 -I scripts/check-benchmark-paths.py`.
-It checks the staged Git blobs under all of `bench/` and `docs/`,
-so redacting only the working copy cannot conceal an unsafe staged version.
-Reviewed system paths, product routes and documentation-site links are allowed;
-test files are scanned too. The check recognizes named-home paths and paths
-wrapped in Markdown emphasis, validates IPv6 CIDRs, and limits regex/printf
-escape exceptions to complete quoted patterns or reviewed printf examples. Adjacent private paths still
-fail. An [optional pre-commit hook](../CONTRIBUTING.md#pull-requests)
-runs this check locally. CI checks files added or changed by every introduced
-commit with `--range BASE..HEAD`, including paths removed before the final commit.
-Unchanged files inherited from an old base are not attributed to the PR.
-CI runs after publication, so it cannot prevent the initial push. This checks local paths; review logs
-for other private information before staging them.
+How to run each measurement, what it needs, and how to publish a result:
+[bench/README.md](../bench/README.md).
 
 ## Regression check on pull requests
 
-A pull request labelled `bench` that changes the runtime, the server or the
-benchmarked examples runs [`scripts/bench-ab.py`](../scripts/bench-ab.py) in
-CI: the
-base it merges into and the change are built and measured on the same
-runner, three rounds of the `instantiate`, `http` and `actors` Criterion
-suites with the two sides back to back. Each round gives a ratio per
-benchmark; the check fails if a benchmark's median ratio is more than 20%
-slower. Three rounds at that threshold catch large regressions, not small
-ones, and numbers from shared CI runners are not comparable with each
-other or with the files in `bench/results/`: only the ratio between the two
-sides of one run is, and the job's summary shows it.
-
-`hello/request/raw-hyper` (plain hyper, no WasmKeep code) never fails the
-check; if it moved by more than 15%, the runner was too noisy and the run
-only reports. A base that cannot be built or measured is reported, not
-failed. To run it locally against any revision (it keeps its builds and
-results under `target/bench-ab/`):
-
-```bash
-python3 -I scripts/bench-ab.py main
-```
+A pull request labelled `bench` is measured in CI against the base it merges into:
+[bench/README.md](../bench/README.md#regression-check-on-pull-requests).
