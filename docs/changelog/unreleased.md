@@ -77,3 +77,6 @@
 - **A rollback whose answer from the bucket was lost is no longer reported as
   failed.** Run again, it went two versions back
   ([#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
+- **An alarm entry left behind by a deleted actor is now removed.** A node killed
+  at the wrong moment could leave one. Once the actor's record was gone too, it
+  was tried every five minutes for ever, each time with a write to the bucket.
