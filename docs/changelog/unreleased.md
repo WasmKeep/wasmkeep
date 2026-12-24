@@ -19,6 +19,8 @@
 
 ### Added
 
+- The [Watch example](../../examples/watch/README.md) has a private board behind a log-in, and
+  a probe that checks web, certificates, mail, SSH, DNS, ports and ping from your servers.
 - **One shard, the keeper or the directory of a sharded map can be put back**
   (Rust classes, preview). A restored shard notices it, serves only what the map
   gives it now, and keeps the rest aside. Before, two shards could serve one range
@@ -211,6 +213,11 @@
 
 ### Fixed
 
+- **A restore asked for before an actor deleted itself can no longer bring the deleted data
+  back.** It took a `wasmkeep actor restore` that had to wait, a clean-up of the actor's old
+  history held up by the bucket, and an actor that wrote again at once after its delete. In
+  the same case the history of the actor's new life was deleted at once instead of after the
+  retention window, so that no restore could go back to a moment in it.
 - **`wasmkeep actor restore` that answered "refused" or "absent" can no longer restore the
   actor later.** If the node that answered died just then, before it removed the request,
   another node could still carry it out within 50 minutes and replace what the actor had
