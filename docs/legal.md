@@ -52,7 +52,7 @@ same set, refuses crates from other registries or git, and fails on known
 vulnerabilities (RustSec), but for the advisories `deny.toml` accepts, each
 with its reason: `bincode`, `chrono` and `humantime` are unmaintained (the
 first is reached only by the simulation tool, the others through the bucket
-client), and two on `serde_json` concern a feature nothing here enables.
+client).
 Run both before a
 release. The list is an inventory: it does not contain the notices
 themselves. A binary distribution must also carry each dependency's
