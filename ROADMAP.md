@@ -65,7 +65,8 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
 **Also before 1.0,** decided on 2026-12-24, in this order and after the work under
-[Next](#next). Each starts with its design:
+[Next](#next). Each starts with its design, and what helps developers may come
+before what helps operators:
 
 1. **A ready-made browser client** with live updates and reconnection. Today the
    [React guide](docs/build/react.md) has you write it.
@@ -77,6 +78,16 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 5. **Google Cloud Storage and Azure Blob Storage**
    ([ADR 0031](docs/adr/0031-google-cloud-storage-and-azure-blob-buckets.md)).
 6. **A record of who changed what:** deploys, secrets, moves, deletes, restores.
+7. **A connector for external buckets** (S3 API), beside PostgreSQL, MySQL, Redis and
+   NATS: an app reads, writes, lists and signs links in a bucket of its own.
+8. **APIs outside:** a guide (retries, timeouts, keys against doubles, webhooks, sending
+   mail through a provider), and answers read as a stream in every main language.
+9. **Limits and usage per app.**
+10. **Gradual rollouts:** a part of the traffic to a new version first.
+11. **Roles for operators:** someone who may look and not delete.
+12. **A test kit for app developers,** with "the node dies here".
+13. **Easier install, and a support promise for 1.x:** how long a version gets fixes.
+14. **An SMTP connector,** off until the operator turns it on.
 
 ## Next
 

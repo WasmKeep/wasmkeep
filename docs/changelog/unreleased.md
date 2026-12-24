@@ -105,6 +105,10 @@
 
 ### Fixed
 
+- **A node lets go of an actor, or of its alarm, only on the other node's own
+  word.** An answer from an app, or from anything else at that node's address, no
+  longer counts as "held" or "armed"
+  ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)).
 - **An alarm entry left behind by a deleted actor is now removed.** A node killed
   at the wrong moment could leave one. Once the actor's record was gone too, it
   was tried every five minutes for ever, each time with a write to the bucket
