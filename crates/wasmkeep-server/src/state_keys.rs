@@ -857,13 +857,29 @@ impl StateKeys {
     async fn mark(&self) -> Result<(), StateKeyError> {
         let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
         let key = floor::relative_key(&self.tenant, &self.app);
-        // The gate asked for a floor: without one this is what the first writer
-        // of an app writes.
-        let absent = wasmkeep_cluster::upgrade::this_minor()
-            .map_err(|why| StateKeyError::Bucket(why.into()))?;
-        floor::mark(&bucket, &key, absent)
-            .await
-            .map_err(|e| StateKeyError::Bucket(e.to_string().into()))
+        match floor::mark(&bucket, &key).await {
+            Ok(true) => Ok(()),
+            // Every command asked for a floor before it got here.
+            Ok(false) => Err(StateKeyError::Bucket(
+                format!(
+                    "the app has no upgrade floor any more ({}): nothing written",
+                    self.under_prefix(&key)
+                )
+                .into(),
+            )),
+            Err(e) => Err(StateKeyError::Bucket(e.to_string().into())),
+        }
+    }
+
+    /// The record that every app has by the time a command seals it, as of one
+    /// that never had any.
+    #[cfg(test)]
+    pub(crate) async fn with_floor(self) -> Self {
+        let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        let key = floor::relative_key(&self.tenant, &self.app);
+        let raised = floor::raise(&bucket, &key, floor::ABSENT).await;
+        assert!(raised.is_ok(), "{raised:?}");
+        self
     }
 
     /// How the app stands for a node, and the data key that `current` names,

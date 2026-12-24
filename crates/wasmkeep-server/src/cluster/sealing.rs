@@ -57,6 +57,9 @@ const _: () = assert!(
 
 /// The least time between two reads for acquisitions of an app that is refused.
 const AGAIN: Duration = Duration::from_secs(3);
+/// How many attempts all of one read may take: as many as fit in the validity
+/// of a lease ([`super::lease_attempt`]). Acquisitions wait for it.
+const ATTEMPTS: u32 = 3;
 /// The time between two reads that are denied, of an app that is served because
 /// it was never encrypted: but for the change marker, that costs it nothing more.
 const DENIED_AGAIN: Duration = Duration::from_secs(60);
@@ -124,6 +127,13 @@ struct Met {
 }
 
 impl Block {
+    /// Whether a line that said `sealed` is why, and not that nothing could be
+    /// read, nor the object that was met: a floor that says nothing does not undo
+    /// it.
+    fn is_of_the_line(&self) -> bool {
+        self.met.is_none() && !matches!(self.word, "denied" | "seen-unreadable")
+    }
+
     fn new(word: &'static str, why: String) -> Self {
         Self {
             word,
@@ -182,12 +192,22 @@ enum Need {
 }
 
 impl Known {
+    /// Why a line that was read refuses the app, or will if it lasts.
+    fn of_the_line(&self) -> Option<&Block> {
+        let waiting = self.waiting.as_ref().map(|(_, block)| block);
+        let mut both = self.block.iter().chain(waiting);
+        both.find(|block| block.is_of_the_line())
+    }
+
     /// Whether an acquisition in `epoch` reads first.
     fn due(&self, epoch: u64) -> bool {
         let again = self.began.is_none_or(|at| at.elapsed() >= AGAIN);
         self.epoch != Some(epoch) || (self.block.is_some() && again)
     }
 }
+
+/// What [`Sealing::ask`] found.
+type Answers = (Result<Option<Stand>, StateKeyError>, Option<Marked>, bool);
 
 /// What a read means.
 enum Verdict {
@@ -463,17 +483,38 @@ impl Sealing {
             self.settle(epoch, began, false, (Verdict::Refuse(block), denied), false);
             return Ok(true);
         }
-        let secrets = &self.config.secrets;
-        let found = self.keys.stand(secrets, whole, self.attempt).await;
+        let asked = tokio::time::timeout(self.attempt * ATTEMPTS, self.ask(whole, met)).await;
+        let (found, floor, there) = match asked {
+            Ok(Ok(answers)) => answers,
+            Ok(Err(why)) => return self.no_answer(why),
+            Err(_) => return self.no_answer("no answer in the time that the lease leaves"),
+        };
+        let denied = floor.filter(|_| matches!(found, Err(StateKeyError::Bucket(_))));
+        let verdict = self.judge(epoch, found, floor);
+        if let Verdict::Fine(_, Some((line, _))) = &verdict {
+            self.write_seen(*line).await;
+        }
+        self.settle(epoch, began, whole, (verdict, denied), there);
+        Ok(self.known().learned)
+    }
+
+    /// Everything that one read asks the bucket: how the app stands, what its
+    /// floor says if that was asked ([`Self::floor`]), and whether the object that
+    /// was met is still there.
+    ///
+    /// # Errors
+    /// Why there is no answer.
+    async fn ask(&self, whole: bool, met: Option<Met>) -> Result<Answers, String> {
+        let found = self
+            .keys
+            .stand(&self.config.secrets, whole, self.attempt)
+            .await;
         let floor = match &found {
-            Err(StateKeyError::Bucket(NoAnswer::Failed(why))) => return self.no_answer(why),
+            Err(StateKeyError::Bucket(NoAnswer::Failed(why))) => return Err(why.clone()),
             Err(StateKeyError::Bucket(_)) | Ok(None) => self.floor(found.is_ok()).await,
             _ => Ok(None),
         };
-        let floor = match floor {
-            Ok(floor) => floor,
-            Err(e) => return self.no_answer(e),
-        };
+        let floor = floor.map_err(|e| e.to_string())?;
         let number = match &found {
             Ok(Some((line, _))) if line.used > Use::Unused => Some(line.number),
             _ => None,
@@ -487,13 +528,7 @@ impl Sealing {
             }
             _ => false,
         };
-        let denied = floor.filter(|_| matches!(found, Err(StateKeyError::Bucket(_))));
-        let verdict = self.judge(epoch, found, floor);
-        if let Verdict::Fine(_, Some((line, _))) = &verdict {
-            self.write_seen(*line).await;
-        }
-        self.settle(epoch, began, whole, (verdict, denied), there);
-        Ok(self.known().learned)
+        Ok((found, floor, there))
     }
 
     fn no_answer(&self, why: impl std::fmt::Display) -> Result<bool, String> {
@@ -551,8 +586,15 @@ impl Sealing {
                 let seen = known.furthest.filter(|seen| seen.used > Use::Unused);
                 let sealed = matches!(known.stands, Stands::Sealed(_));
                 match floor {
-                    Some(Marked::Never) if seen.is_none() => {
-                        return Verdict::NeverSealed(denied_warning(&self.app, &e));
+                    Some(Marked::Never) => {
+                        // A line that was read said `sealed`, though this node
+                        // could not check it: that stands until the next one.
+                        if let Some(block) = known.of_the_line() {
+                            return Verdict::RefuseIfItLasts(block.clone());
+                        }
+                        if seen.is_none() {
+                            return Verdict::NeverSealed(denied_warning(&self.app, &e));
+                        }
                     }
                     // Nothing more goes out in the clear from here.
                     Some(Marked::Sealed) if !sealed => {
@@ -739,10 +781,10 @@ impl Sealing {
             "keys-gone",
             format!(
                 "{} is not served: its upgrade floor says that it is encrypted in the bucket, and \
-                 nothing is under {}. Bring all of that folder back, from a backup or from \
-                 versions the bucket kept (a rule that expires objects there must go), or finish \
-                 the copy if the bucket is being copied. This node looks again every few seconds, \
-                 and goes on by itself",
+                 {}current is not there. Bring back all of that folder that is missing, from a \
+                 backup or from versions the bucket kept (a rule that expires objects there must \
+                 go), or finish the copy if the bucket is being copied. This node looks again \
+                 every few seconds, and goes on by itself",
                 self.app, self.folder
             ),
         )
@@ -820,7 +862,9 @@ impl Sealing {
         // What is known does not explain the object, and nothing newer is: not
         // that the app has no keys, nor that its line went back.
         if !learned {
-            let why = format!("denied, and {path} is sealed under data key {number}");
+            let waits = self.known().waiting.as_ref().map(|(_, b)| b.why.clone());
+            let why = waits.unwrap_or_else(|| "denied".into());
+            let why = format!("{why}; and {path} is sealed under data key {number}");
             return Err(NotOpened::Bucket(self.unread(why)));
         }
         let Some(line) = self.current() else {

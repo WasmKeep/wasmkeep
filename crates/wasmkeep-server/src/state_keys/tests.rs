@@ -278,8 +278,13 @@ fn app_in(store: Arc<dyn ObjectStore>) -> StateKeys {
     StateKeys::new(store, "prod", "acme", "shop")
 }
 
+/// With a floor, as every app that a command gets to write to.
 fn new_app() -> (Arc<Bucket>, StateKeys) {
     let bucket = Arc::new(Bucket::default());
+    let body = floor::encode(floor::ABSENT);
+    let floor = StorePath::from(FLOOR);
+    let put = bucket.inner.put(&floor, body.into());
+    futures_util::FutureExt::now_or_never(put).unwrap().unwrap();
     let app = app_in(bucket.clone());
     (bucket, app)
 }
@@ -465,6 +470,7 @@ async fn a_first_key_is_reserved_wrapped_and_current() {
         .await;
     names.sort();
     let mut expected = vec![
+        FLOOR.to_owned(),
         format!("{FOLDER}/0000000000000000.id"),
         format!("{FOLDER}/0000000000000000.{}", keys[0].id()),
         format!("{FOLDER}/0000000000000000.{}", keys[1].id()),

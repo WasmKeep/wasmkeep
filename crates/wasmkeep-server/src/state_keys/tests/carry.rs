@@ -9,6 +9,7 @@ fn needs(numbers: &[u64]) -> BTreeSet<u64> {
 /// drawn under `keys`, `count` of them, and which stands as `used`.
 async fn app_of(prefix: &str, keys: &[SecretsKey], count: u64, used: Use) -> StateKeys {
     let app = StateKeys::new(Arc::new(InMemory::new()), prefix, "acme", "shop");
+    let app = app.with_floor().await;
     app.first(keys).await.unwrap();
     let unused = current(0, 0, Use::Unused);
     if used != Use::Unused {

@@ -103,7 +103,8 @@ page says; these are the checks and the commands it uses.
   a version from before that line, `wasmkeep backup` ends with "the upgrade floor
   of TENANT/APP ... is unreadable", and completes no run for **any** app it was to
   cover. `state seal` asks you to say that this is done
-  (`--backups-are-upgraded`). An interrupted `state seal` can leave the line on an app
+  (`--backups-are-upgraded`); `wasmkeep backup list --from ARCHIVE` shows which
+  version wrote each run of an archive. An interrupted `state seal` can leave the line on an app
   that is not encrypted. That stops the same old commands, and nodes whose
   credentials may not read `formats/TENANT/APP/state-keys/`: give them GET and
   LIST there, and run `state seal` again.

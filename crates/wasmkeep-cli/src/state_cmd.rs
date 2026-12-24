@@ -87,8 +87,8 @@ pub(crate) struct SealArgs {
     /// Say that every machine that runs `wasmkeep backup` for this bucket has a
     /// version that can encrypt state. Required: an older one refuses an app that
     /// is encrypted, and then completes no backup of any app it covers. This
-    /// command cannot check it: neither the cluster nor a backup says which
-    /// version makes the backups.
+    /// command cannot check it: nothing in the cluster says where the backups go.
+    /// `wasmkeep backup list --from ARCHIVE` shows which version wrote each run.
     #[arg(long, conflicts_with = "rewrite_current")]
     backups_are_upgraded: bool,
     /// Write `state-keys/current` again, once lost or damaged. Refused while it
@@ -322,7 +322,9 @@ fn backups_are_upgraded(bucket: &str, said: bool) -> anyhow::Result<()> {
         said,
         "a `wasmkeep backup` older than {release} refuses an encrypted app, and then completes no \
          backup of ANY app it covers, from the next run on. This command cannot see which version \
-         makes the backups of {bucket}: look on every machine that does (`wasmkeep --version`), \
+         makes the backups of {bucket}. `wasmkeep backup list --from ARCHIVE` says which one wrote \
+         each run: start there, but it knows nothing of a machine that writes to another archive, \
+         or has not run since. So look on every machine that makes them (`wasmkeep --version`), \
          upgrade those below {release}, then pass --backups-are-upgraded, which says that every \
          machine that runs `wasmkeep backup` for this bucket is at {release} or later. Nothing \
          written"
@@ -419,6 +421,7 @@ mod tests {
             "--backups-are-upgraded",
             "ANY app",
             "s3://b/p",
+            "wasmkeep backup list --from",
             &format!("at {release} or later"),
             "Nothing written",
         ] {

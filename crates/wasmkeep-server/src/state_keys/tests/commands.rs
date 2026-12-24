@@ -1486,6 +1486,7 @@ async fn a_bucket_that_remembers_what_was_absent_is_refused() {
 #[tokio::test]
 async fn a_probe_that_was_left_behind_is_cleaned_later() {
     let (_, app) = new_app();
+    app.store.delete(&StorePath::from(FLOOR)).await.unwrap();
     let left = app.under_prefix(&probe_key());
     put_at(&app, left.as_ref(), b"probe\n").await;
     app.check_bucket().await.unwrap();
@@ -1716,6 +1717,66 @@ async fn the_floor_is_marked_before_the_nodes_are_asked_again() {
     assert_eq!(app.marked().await, Ok(Marked::Never));
     assert!(operator.seal(&keys).await.unwrap().already);
     assert_eq!(app.marked().await, Ok(Marked::Sealed));
+}
+
+/// The app that the mark is for, once it is lost: sealed, and served in the clear
+/// by a node that may not read its line. That node does not stop the repair, and
+/// is told to look again. Nothing else changes, and only a line that is
+/// authentic says that the app is sealed.
+#[tokio::test]
+async fn a_lost_mark_is_put_back_beside_the_node_that_needs_it() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys).await.unwrap();
+    put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    let words = "take\nload actors=0 sockets=0\nsealed-state unread=denied";
+    live_node_saying(&app, "n1", &format!("{NEXT}.0"), words).await;
+    let changed = "prod/apps/acme/shop/changed";
+    let before = all(&app).await;
+    let done = operator.seal(&keys).await.unwrap();
+    assert!(done.already);
+    assert_eq!(app.marked().await, Ok(Marked::Sealed));
+    let mut after = all(&app).await;
+    assert_ne!(
+        after.insert(changed.into(), Vec::new()),
+        before.get(changed).cloned()
+    );
+    for at in [changed, FLOOR] {
+        after.insert(at.into(), before[at].clone());
+    }
+    assert_eq!(after, before);
+
+    put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    let forged = format!(
+        "{} {}\n",
+        current(0, 0, Use::Sealed).text(),
+        "00".repeat(32)
+    );
+    put_raw(&app, CURRENT, forged.as_bytes()).await;
+    let refused = operator.seal(&keys).await.unwrap_err();
+    assert!(
+        matches!(refused, OperateError::NodesDenied { .. }),
+        "{refused}"
+    );
+    assert_eq!(app.marked().await, Ok(Marked::Never));
+}
+
+/// No floor, though every command asked for one: an error, not a floor made up.
+#[tokio::test]
+async fn no_line_says_sealed_without_a_floor() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    app.store.delete(&StorePath::from(FLOOR)).await.unwrap();
+    let (unused, sealed) = (current(0, 0, Use::Unused), current(0, 0, Use::Sealed));
+    let refused = app.advance(&keys, unused, sealed).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("no upgrade floor"),
+        "{refused}"
+    );
+    let line = app.read_current(&keys).await.unwrap().unwrap().0;
+    assert_eq!(line, unused);
+    assert!(!all(&app).await.contains_key(FLOOR));
 }
 
 /// Nothing says `sealed` while the floor cannot be marked: a record that this

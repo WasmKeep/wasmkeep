@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use futures_util::TryStreamExt as _;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+use wasmkeep_cluster::app_format::floor;
+use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_server::sealed::{Form, ObjectName, peek, seal};
 use wasmkeep_server::secrets::SecretsKey;
@@ -18,6 +20,12 @@ pub async fn seal_app(
     key: &SecretsKey,
     used: Use,
 ) -> StateKeys {
+    // Every app that is sealed has a floor by then. Of one without, this says
+    // what no record does.
+    let floors = ObjectStoreBucket::new(Arc::clone(store), root.prefix().to_owned());
+    let floor = floor::relative_key(root.tenant(), root.app());
+    let raised = floor::raise(&floors, &floor, floor::ABSENT).await;
+    raised.unwrap();
     let app = StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app());
     let keys = std::slice::from_ref(key);
     let data_key = app.first(keys).await.unwrap();

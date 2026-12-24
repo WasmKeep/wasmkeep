@@ -55,7 +55,7 @@ impl Bucket {
             Some(Fault::NoList) if what != "LIST" => Ok(()),
             Some(Fault::Hangs) => std::future::pending().await,
             Some(Fault::Slow) => {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 Ok(())
             }
             Some(Fault::FloorDown) if !theirs => Err(object_store::Error::Generic {
@@ -176,6 +176,7 @@ impl App {
 
     async fn sealed(used: Use) -> Self {
         let app = Self::new();
+        app.unmark().await;
         app.keys.first(app.secrets()).await.unwrap();
         if used > Use::Unused {
             app.advance(line(0, 0, Use::Unused), line(0, 0, used)).await;
@@ -266,6 +267,14 @@ impl App {
         let body = PutPayload::from(sealed.clone());
         self.inner.put(&path, body).await.unwrap();
         (path, sealed)
+    }
+
+    /// [`Self::seal`] under data key 0, while `copy` of it is not in the bucket.
+    async fn seal_with(&self, copy: &[u8], object: &str) -> (StorePath, Vec<u8>) {
+        self.put(&self.copy(0), copy.to_vec()).await;
+        let sealed = self.seal(0, object).await;
+        self.delete(&self.copy(0)).await;
+        sealed
     }
 
     /// Opens what a restore in `epoch` read at `path`.
@@ -566,12 +575,28 @@ async fn a_node_without_the_rights_serves_an_app_that_was_never_sealed() {
     }
 }
 
+/// Refused while nothing at all could be read, and served once the floor answers
+/// that the app was never sealed: only what a line said would stand against it.
+#[tokio::test]
+async fn an_app_that_was_refused_for_want_of_its_floor_is_served_once_it_answers() {
+    let app = App::new();
+    app.fault(Some(Fault::Denied));
+    let node = app.node();
+    refused(node.gate(1).await);
+    assert_eq!(word(&node).as_deref(), Some("denied"));
+    app.fault(Some(Fault::NoRights));
+    again(&node, 1).await;
+    node.gate(1).await.unwrap();
+    assert_eq!(word(&node), None);
+}
+
 /// The same node, and an app that was sealed: it is refused at a new epoch, and
 /// in one that began before, by the mark in the floor alone. So is one that the
 /// command was about to seal.
 #[tokio::test]
 async fn a_node_without_the_rights_refuses_an_app_that_the_floor_says_is_sealed() {
     let app = App::new();
+    app.unmark().await;
     app.fault(Some(Fault::NoRights));
     let node = app.node();
     node.gate(1).await.unwrap();
@@ -626,6 +651,72 @@ async fn a_floor_that_says_nothing_does_not_undo_what_the_node_saw() {
     let later = PutPayload::from_static(b"wasmkeep-floor 2\n0.99\n");
     app.inner.put(&at, later).await.unwrap();
     refused(app.node().gate(1).await);
+}
+
+/// A line that said `sealed`, and that the node could not check: for want of its
+/// key, or for another key under its number. The next reads are denied, and the
+/// floor lost its mark: the line stands, in a new epoch too, and until its time
+/// is up while it is only waited for.
+#[tokio::test]
+async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
+    let app = App::sealed(Use::Sealed).await;
+    app.unmark().await;
+    let other = app.node_as(SealingConfig {
+        secrets: vec![SecretsKey::generate().unwrap()],
+        on: true,
+        serves: true,
+        stale_after: STALE,
+    });
+    let broken = app.node();
+    refused(other.gate(1).await);
+    let whole = app.object("current").await;
+    app.put("current", b"damaged".to_vec()).await;
+    refused(broken.gate(1).await);
+    app.put("current", whole).await;
+
+    app.fault(Some(Fault::NoRights));
+    for (node, why) in [(&other, "no-key"), (&broken, "keys-broken")] {
+        for epoch in [1, 2] {
+            again(node, epoch).await;
+            assert_eq!(word(node).as_deref(), Some(why));
+            refused(node.gate(epoch).await);
+        }
+    }
+    app.fault(None);
+    again(&broken, 2).await;
+    assert!(!broken.blocked());
+
+    // Sealed while the node runs, its key not there yet.
+    let app = App::sealed(Use::Unused).await;
+    let node = app.node_as(SealingConfig {
+        secrets: Vec::new(),
+        on: true,
+        serves: true,
+        stale_after: STALE,
+    });
+    node.gate(1).await.unwrap();
+    app.advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
+        .await;
+    app.unmark().await;
+    let copy = app.object(&app.copy(0)).await;
+    app.delete(&app.copy(0)).await;
+    let object = app.seal_with(&copy, "wal").await;
+    again(&node, 1).await;
+    assert!(!node.blocked());
+    let opened = app.open(&node, 1, &object).await;
+    let Err(NotOpened::Bucket(why)) = opened else {
+        panic!("{opened:?}");
+    };
+    assert!(
+        !why.contains("denied") && why.contains("data key 0"),
+        "{why}"
+    );
+    app.fault(Some(Fault::NoRights));
+    again(&node, 1).await;
+    assert!(!node.blocked());
+    tokio::time::sleep(STALE).await;
+    again(&node, 1).await;
+    assert_eq!(word(&node).as_deref(), Some("key-missing"));
 }
 
 /// An app that is served though its read is denied: a sealed object says that
@@ -1080,6 +1171,23 @@ async fn a_read_has_time_for_each_request_it_makes() {
     });
     node.gate(1).await.unwrap();
     assert_eq!(app.asked().len(), 6);
+
+    // But not for longer than a lease is valid: those that acquire wait for it.
+    let node = app.node_as(SealingConfig {
+        secrets: (0..12).map(|_| SecretsKey::generate().unwrap()).collect(),
+        on: true,
+        serves: true,
+        stale_after: STALE,
+    });
+    let started = Instant::now();
+    let all = futures_util::future::join_all((0..20).map(|_| node.gate(1))).await;
+    for answer in all {
+        let why = unavailable(answer);
+        assert!(why.contains("the lease"), "{why}");
+    }
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_millis(480), "{took:?}");
 }
 
 /// An older data key under a secrets key that this node lacks: the actors whose

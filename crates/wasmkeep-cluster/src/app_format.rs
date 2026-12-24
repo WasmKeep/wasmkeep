@@ -236,25 +236,21 @@ pub mod floor {
 
     /// Says in the record at `key` that the app's state is encrypted, for good,
     /// and leaves the floor as it is: called before anything else says so, so
-    /// that no node takes the app for one that never was. The caller has checked
-    /// the app's floor; `absent` is the one to write if there is no record. It
-    /// writes as [`raise`] does.
+    /// that no node takes the app for one that never was. `false`: there is no
+    /// record, and nothing was written. Every caller has checked the app's floor
+    /// by then, so that is an error to report, never a floor to guess. It writes
+    /// as [`raise`] does.
     ///
     /// # Errors
     /// Those of [`raise`]: whether it is written is then not known.
-    pub async fn mark<B: crate::lease::Bucket>(
-        bucket: &B,
-        key: &str,
-        absent: Minor,
-    ) -> Result<(), RaiseError> {
-        let marked = change(bucket, key, |found| match found {
-            Some(record) if record.sealed => None,
-            found => Some(Record {
-                floor: found.map_or(absent, |record| record.floor),
+    pub async fn mark<B: crate::lease::Bucket>(bucket: &B, key: &str) -> Result<bool, RaiseError> {
+        let marked = change(bucket, key, |found| {
+            found.filter(|record| !record.sealed).map(|record| Record {
                 sealed: true,
-            }),
+                ..record
+            })
         });
-        marked.await.map(drop)
+        Ok(!matches!(marked.await?, Changed::Kept(None)))
     }
 
     /// What [`change`] did.
@@ -270,7 +266,10 @@ pub mod floor {
     /// writes only: create when absent, replace only the version that `next` was
     /// given. So of two writers at once neither drops what the other wrote: the
     /// one that loses reads again. So does one whose write got no answer, since
-    /// it may have landed: it is sent again only over what is there then.
+    /// it may have landed: it is sent again only over what is there then. If
+    /// nothing is left to do by then, it is told as done here, though another may
+    /// have done it: a `finalize` that raised the floor waits before it lists the
+    /// nodes again, and one that found it raised does not.
     async fn change<B: crate::lease::Bucket>(
         bucket: &B,
         key: &str,
@@ -278,7 +277,7 @@ pub mod floor {
     ) -> Result<Changed, RaiseError> {
         use crate::lease::BucketError;
         let failed = |e: BucketError| RaiseError::Bucket(e.to_string());
-        // The write that got no answer: what it replaced, and what it wrote.
+        // What the first write that got no answer was to replace.
         let mut unanswered = None;
         let mut patience = 3;
         // Every lost race means another writer landed: a few are plenty.
@@ -289,13 +288,8 @@ pub mod floor {
                 key: key.to_owned(),
                 len: e.len,
             })?;
-            if let Some((before, sent)) = unanswered.take()
-                && found == Some(sent)
-            {
-                return Ok(Changed::From(before));
-            }
             let Some(record) = next(found) else {
-                return Ok(Changed::Kept(found));
+                return Ok(unanswered.map_or(Changed::Kept(found), Changed::From));
             };
             let body = encode_record(record);
             let written = match &read {
@@ -310,7 +304,7 @@ pub mod floor {
                     if patience == 0 {
                         return Err(failed(e));
                     }
-                    unanswered = Some((found, record));
+                    unanswered = unanswered.or(Some(found));
                 }
             }
         }
@@ -593,9 +587,10 @@ mod tests {
 
     /// One object. Right before its first conditional write, `rival` writes;
     /// and as many writes as `lost` has entries get no answer, after they landed
-    /// (`true`) or without.
+    /// (`true`) or without. `over` is written right after the first that landed.
     #[derive(Debug, Default)]
     struct Contended {
+        over: std::sync::Mutex<Option<Vec<u8>>>,
         body: std::sync::Mutex<Option<(Vec<u8>, u64)>>,
         rival: std::sync::Mutex<Option<Vec<u8>>>,
         lost: std::sync::Mutex<Vec<bool>>,
@@ -636,6 +631,9 @@ mod tests {
             }
             let next = after(&held);
             *held = Some((body, next));
+            if let Some(over) = self.over.lock().unwrap().take() {
+                *held = Some((over, next + 1));
+            }
             if lost.is_some() {
                 return no_answer();
             }
@@ -700,16 +698,18 @@ mod tests {
         // The raise, between those of a mark.
         let raised = floor::encode(m(20));
         let bucket = Contended::new(Some(floor::encode(m(19))), Some(raised), vec![]);
-        mark(&bucket, "k", m(19)).await.unwrap();
+        assert_eq!(mark(&bucket, "k").await, Ok(true));
         assert_eq!(bucket.record(), Some(record(20, true)));
-        // Two marks, over a record or none.
-        for before in [None, Some(floor::encode(m(19)))] {
-            let marked = encode_record(record(19, true));
-            let bucket = Contended::new(before, Some(marked), vec![]);
-            mark(&bucket, "k", m(18)).await.unwrap();
-            assert_eq!(bucket.record(), Some(record(19, true)));
-            assert_eq!(bucket.writes(), 1);
-        }
+        // Two marks.
+        let marked = encode_record(record(19, true));
+        let bucket = Contended::new(Some(floor::encode(m(19))), Some(marked), vec![]);
+        assert_eq!(mark(&bucket, "k").await, Ok(true));
+        assert_eq!(bucket.record(), Some(record(19, true)));
+        assert_eq!(bucket.writes(), 1);
+        // No record: none is made up.
+        let bucket = Contended::new(None, None, vec![]);
+        assert_eq!(mark(&bucket, "k").await, Ok(false));
+        assert_eq!((bucket.record(), bucket.writes()), (None, 0));
         // A later raise keeps it, and so does one that has nothing to do.
         let bucket = Contended::new(Some(encode_record(record(19, true))), None, vec![]);
         assert_eq!(raise(&bucket, "k", m(19)).await, Ok(Raised::Kept(m(19))));
@@ -731,7 +731,7 @@ mod tests {
             assert_eq!(bucket.record(), Some(record(20, false)));
             assert_eq!(bucket.writes(), writes);
             let bucket = Contended::new(old(), None, vec![landed]);
-            mark(&bucket, "k", m(19)).await.unwrap();
+            mark(&bucket, "k").await.unwrap();
             assert_eq!(bucket.record(), Some(record(19, true)));
             assert_eq!(bucket.writes(), writes);
         }
@@ -740,9 +740,17 @@ mod tests {
         let bucket = Contended::new(old(), Some(marked), vec![false]);
         raise(&bucket, "k", m(20)).await.unwrap();
         assert_eq!(bucket.record(), Some(record(20, true)));
+        // Landed, and a mark was put over it before it was read back: the floor
+        // was raised here, so the nodes are to be listed again after the wait.
+        let bucket = Contended::new(old(), None, vec![true]);
+        *bucket.over.lock().unwrap() = Some(floor::encode_record(record(20, true)));
+        let raised = raise(&bucket, "k", m(20)).await;
+        assert_eq!(raised, Ok(Raised::Replaced(m(19))));
+        assert_eq!(bucket.record(), Some(record(20, true)));
+        assert_eq!(bucket.writes(), 1);
         // A bucket that takes nothing is given up.
         let bucket = Contended::new(old(), None, vec![false; 9]);
-        let gave_up = mark(&bucket, "k", m(19)).await;
+        let gave_up = mark(&bucket, "k").await;
         assert!(matches!(gave_up, Err(RaiseError::Bucket(_))));
         assert_eq!(bucket.record(), Some(record(19, false)));
         assert_eq!(bucket.writes(), 3);

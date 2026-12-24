@@ -369,6 +369,21 @@ impl Operator {
     /// Up to the last write the app goes on in the clear, whatever is said.
     /// [`OperateError::Marked`] says what a mark that is left does.
     pub async fn seal(&self, secrets: &[SecretsKey]) -> Result<Sealed, OperateError> {
+        self.check_built()?;
+        // An app that is sealed already, by a line that is authentic: nothing is
+        // left to do but to put back a mark that is missing. Before the nodes are
+        // asked: one that may not read the line, and serves the app in the clear
+        // for want of that mark, would stop its own repair.
+        if let Ok(Some((current, _))) = self.keys.read_current(secrets).await
+            && current.used > Use::Unused
+        {
+            self.keys.mark().await?;
+            self.keys.announce().await?;
+            return Ok(Sealed {
+                current,
+                already: true,
+            });
+        }
         self.check_nodes().await?;
         if self.keys.current().await?.is_none() {
             let history = self.keys.history(Some(SAMPLE)).await?;
@@ -382,8 +397,8 @@ impl Operator {
             .read_current(secrets)
             .await?
             .ok_or(StateKeyError::Moved(None))?;
-        // Also of an app that is sealed: a mark that is missing is put back.
         self.keys.mark().await?;
+        // Another command sealed it meanwhile.
         if from.used != Use::Unused {
             return Ok(Sealed {
                 current: from,
