@@ -5,7 +5,7 @@ measured, early and late.
     reads.py CELL_DIR [--csv FILE]
 
 CELL_DIR holds events-[abc].jsonl (node.py) and, for each node n: sample-n.jsonl
-(sample.py), p1-n.log to p5-n.log (getprobe) and curl-n.log (curlprobe.py). For every kill and surviving
+(sample.py), p1-n.log to p6-n.log (getprobe) and curl-n.log (curlprobe.py). For every kill and surviving
 node it takes the 14 s to 40 s after the kill, when the restores run. "Early" is
 kills 2 to 4, "late" the last five; "slower" is a late median at least 1.5 times
 the early one, over nodes b and c (the load generator runs beside a). Prints the
@@ -104,7 +104,7 @@ def main():
     kills = sorted((e["at_ms"], n) for n in "abc" for e in map(json.loads, open(args.cell / f"events-{n}.jsonl", encoding="utf-8"))
                    if e["event"] == "kill")
     samples = {n: [json.loads(line) for line in open(args.cell / f"sample-{n}.jsonl", encoding="utf-8")] for n in "abc"}
-    probes = {n: {p: probe(args.cell / f"{p}-{n}.log") for p in ("p1", "p2", "p3", "p4", "p5")} for n in "abc"}
+    probes = {n: {p: probe(args.cell / f"{p}-{n}.log") for p in ("p1", "p2", "p3", "p4", "p5", "p6")} for n in "abc"}
     plain = {n: curls(args.cell / f"curl-{n}.log") for n in "abc"}
     rows = []
     for number, (at, dead) in enumerate(kills, 1):

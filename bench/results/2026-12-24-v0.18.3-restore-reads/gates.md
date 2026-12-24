@@ -29,6 +29,27 @@ B changes two things that cannot be parted: histories stay short, so a listing
 is one page instead of six to thirteen, and collection starts deleting after 5
 minutes instead of an hour.
 
+A fourth cell was added after A1 was read and while B ran, before it started
+itself. It is **exploration**, not one of the cells judged by the table:
+
+| Cell | What differs |
+| --- | --- |
+| D | as A; P2 and P3 are replaced by P6, below |
+
+In A1 the node's reads went from 29 ms at the first kill to 126 ms at the tenth and
+back to about 50 from the eleventh on, while no probe moved. By the rule below that
+is "not slower", since "late" is the last five kills; the rule stays as it is. But
+it showed what no probe does: read many objects at once that nobody has read before,
+as a takeover does. **P6** does: the node's client in a process of its own, not
+limited, 24 reads in flight, up to 2,400 of them, each of another object of the
+harness's actors and never the same on two servers, once during each takeover and once between two kills (110 s after a death).
+
+- P6 slow between the kills as well as during them, when the node is slow: the
+  bucket, for many unread objects at once, whoever asks.
+- P6 slow only during the takeovers: the load of the takeover itself, on the bucket
+  or the link.
+- P6 fast while the node is slow at the same moment: the node.
+
 ## Measured beside the node, each second, on all three servers
 
 - **Five probes**, each a process of its own, all sending small GETs:
