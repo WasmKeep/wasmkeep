@@ -41,6 +41,16 @@
   every other backup is written as before
   ([restoring one](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
+- **`wasmkeep cluster diagnose --app TENANT/APP`** says, on each node, whether its
+  credentials and its secrets key will do for an app whose state is encrypted in the
+  bucket: run it before you encrypt one. It names the right that is missing, and
+  writes nothing. A node that may not read an app's data keys warns at start and
+  serves the app as before (`wasmkeep_state_keys_denied`)
+  ([before you encrypt](../deploy/encrypted-state.md),
+  [#1016](https://github.com/WasmKeep/wasmkeep/pull/1016)).
+- **`wasmkeep cluster status` warns of a node with `--no-secrets` beside others** of
+  the app that read its secrets
+  ([#1016](https://github.com/WasmKeep/wasmkeep/pull/1016)).
 
 ### Changed
 

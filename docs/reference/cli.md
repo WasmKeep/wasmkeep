@@ -431,6 +431,8 @@ Usage: `wasmkeep cluster diagnose [OPTIONS] --bucket <BUCKET>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `--bucket <BUCKET>` |  | Bucket to check: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables, as for `serve`). |
+| `--app <TENANT/APP>` |  | Check instead what this machine's credentials and key file can do for one app, TENANT/APP, before its state is encrypted in the bucket (ADR 0051). |
+| `--secrets-key <FILE>` |  | With --app: the secrets key file that the node is started with. |
 | `--prefix-for-test <PREFIX>` | `diagnose` | Where under PREFIX the checks write: each run writes in its own `run-<ms>-<pid>/` folder below it, deleted afterwards, so two runs never share one. |
 | `--skip-paging` |  | Skip the listing of 1,001 keys (1,001 small writes and as many deletes) |
 | `--skip-links` |  | Skip the `blob-links` checks (presigned download links) |

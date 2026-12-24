@@ -8,6 +8,11 @@
 //! listings and last-modified times. A store that accepts a condition but
 //! ignores it loses data without an error, so each guarantee is tried
 //! here, on throwaway keys, and measured.
+//!
+//! With `--app`, whether one app is ready for its state to be encrypted
+//! instead: [`app`]. That writes nothing.
+
+mod app;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -25,9 +30,26 @@ use wasmkeep_cluster::store::Store;
 pub(crate) struct DiagnoseArgs {
     /// Bucket to check: s3://BUCKET[/PREFIX] (credentials from the AWS_*
     /// environment variables, as for `serve`). Nothing outside the scratch
-    /// prefix is written, read or deleted.
+    /// prefix is written, read or deleted. With --app nothing is written at
+    /// all.
     #[arg(long)]
     bucket: String,
+
+    /// Check instead what this machine's credentials and key file can do for
+    /// one app, TENANT/APP, before its state is encrypted in the bucket (ADR
+    /// 0051). Reads only. Run it on each node, with the node's own settings.
+    #[arg(
+        long,
+        value_name = "TENANT/APP",
+        value_parser = wasmkeep_cli::parse_app,
+        conflicts_with_all = ["prefix_for_test", "skip_paging", "skip_links", "link_endpoint"]
+    )]
+    app: Option<(String, String)>,
+
+    /// With --app: the secrets key file that the node is started with.
+    /// Repeatable, during a key change. Its id is printed, never the key.
+    #[arg(long = "secrets-key", value_name = "FILE", requires = "app")]
+    secrets_keys: Vec<std::path::PathBuf>,
 
     /// Where under PREFIX the checks write: each run writes in its own
     /// run-<ms>-<pid>/ folder below it, deleted afterwards, so two runs
@@ -232,15 +254,7 @@ impl Report {
 
     pub(crate) fn to_text(&self, bucket_url: &str, scratch_url: &str) -> String {
         let mut out = format!("Bucket {bucket_url}, writing only under {scratch_url}\n\n");
-        let width = self.checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
-        for c in &self.checks {
-            out.push_str(&format!(
-                "{:<5}  {:<width$}  {}\n",
-                c.status.label(),
-                c.name,
-                c.value
-            ));
-        }
+        out.push_str(&lines(&self.checks));
         out.push('\n');
         out.push_str(&self.cleanup_text(scratch_url));
         out.push('\n');
@@ -254,17 +268,7 @@ impl Report {
         serde_json::json!({
             "bucket": bucket_url,
             "scratch": scratch_url,
-            "checks": self.checks.iter().map(|c| serde_json::json!({
-                "name": c.name,
-                "status": match c.status {
-                    Status::Pass => "pass",
-                    Status::Warn => "warn",
-                    Status::Fail => "fail",
-                    Status::Error => "error",
-                    Status::Skipped => "skipped",
-                },
-                "value": c.value,
-            })).collect::<Vec<_>>(),
+            "checks": objects(&self.checks),
             "cleanup": {
                 "ok": self.cleaned(),
                 "left": self.left,
@@ -279,6 +283,34 @@ impl Report {
             "exit_code": self.exit_code(),
         })
     }
+}
+
+/// One line per check.
+fn lines(checks: &[Check]) -> String {
+    let width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
+    let line = |c: &Check| {
+        let (label, name, value) = (c.status.label(), c.name, &c.value);
+        format!("{label:<5}  {name:<width$}  {value}\n")
+    };
+    checks.iter().map(line).collect()
+}
+
+/// One object per check, for `--json`.
+fn objects(checks: &[Check]) -> Vec<serde_json::Value> {
+    let object = |c: &Check| {
+        serde_json::json!({
+            "name": c.name,
+            "status": match c.status {
+                Status::Pass => "pass",
+                Status::Warn => "warn",
+                Status::Fail => "fail",
+                Status::Error => "error",
+                Status::Skipped => "skipped",
+            },
+            "value": c.value,
+        })
+    };
+    checks.iter().map(object).collect()
 }
 
 /// Why a run did not start.
@@ -1716,6 +1748,48 @@ async fn link_checks(
     out
 }
 
+/// `--app`: the exit code (0 nothing is missing, 1 something is, 2 not
+/// finished).
+fn for_app(
+    args: &DiagnoseArgs,
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    tenant: &str,
+    name: &str,
+) -> anyhow::Result<i32> {
+    let (bucket, _) = wasmkeep_cli::parse_bucket(&args.bucket)?;
+    let app = app::App {
+        store,
+        bucket: format!("s3://{bucket}/"),
+        prefix,
+        tenant,
+        name,
+        key_files: &args.secrets_keys,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let checks = runtime.block_on(app.checks());
+    let (code, summary) = (app::exit_code(&checks), app::summary(&checks));
+    if args.json {
+        let report = serde_json::json!({
+            "bucket": args.bucket,
+            "app": format!("{tenant}/{name}"),
+            "checks": objects(&checks),
+            "summary": summary,
+            "exit_code": code,
+        });
+        println!("{report:#}");
+    } else {
+        println!(
+            "App {tenant}/{name} in {}, reading only\n\n{}\n{summary}",
+            args.bucket,
+            lines(&checks)
+        );
+    }
+    Ok(code)
+}
+
 pub(crate) fn command(args: &DiagnoseArgs) -> i32 {
     let fail = |msg: String| {
         eprintln!("error: {msg}");
@@ -1725,6 +1799,12 @@ pub(crate) fn command(args: &DiagnoseArgs) -> i32 {
         Ok(v) => v,
         Err(e) => return fail(format!("{e:#}")),
     };
+    if let Some((tenant, name)) = &args.app {
+        return match for_app(args, store, &url_prefix, tenant, name) {
+            Ok(code) => code,
+            Err(e) => fail(format!("{e:#}")),
+        };
+    }
     let Some(prefix) = scratch_for(args.prefix_for_test.as_deref(), &run_folder())
         .and_then(|scratch| scratch_prefix(&url_prefix, &scratch))
     else {
