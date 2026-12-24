@@ -1490,6 +1490,94 @@ async fn a_restore_keeps_the_bounds_of_what_was_read_early() {
     assert_eq!(room_taken(), 0);
 }
 
+/// Whether the bucket holds the file a restore replaces is asked last, and never as
+/// one more read than the reads ahead: here they are all under way, and none ends.
+#[tokio::test]
+async fn the_proof_of_a_replaced_file_is_one_of_the_reads_ahead() {
+    use crate::cluster::LeaseHold;
+    use crate::replica::restore::READ_AHEAD;
+    use crate::replica::{Replica, SnapshotKind};
+    use wasmkeep_storage::{ActorFiles, Storage, StorageConfig, files::WAL};
+    let scripted = Scripted::new();
+    *scripted.only.lock().unwrap() = Some("/actors/c/x");
+    let store = scripted.store();
+    let node = node(&store);
+    node.identity().await.unwrap();
+    let x = wasmkeep_runtime::ActorAddress::new("t", "c", "x").unwrap();
+    let hold = LeaseHold::acquire(&node, &x).await.unwrap();
+    let generation = hold.generation().unwrap();
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let storage_in = |dir: &std::path::Path| {
+        let root = wasmkeep_cluster::state_root::StateRoot::new("", "t", "default");
+        Storage::new(StorageConfig::new(dir), crate::state_dir(&root))
+    };
+    let (here, there) = (storage_in(first.path()), storage_in(second.path()));
+    let mut replica = Replica::restore(
+        &node,
+        &x,
+        hold.view(),
+        generation,
+        here.db_path("c", "x"),
+        1 << 30,
+    )
+    .await
+    .unwrap();
+    let mut db = here.open("c", "x").unwrap();
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    let all = db.snapshot().unwrap();
+    replica
+        .ship_snapshot(&all, SnapshotKind::First)
+        .await
+        .unwrap();
+    let write = async |replica: &mut Replica, db: &mut wasmkeep_storage::ActorDb| {
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        let changes = db.take_changes().unwrap().unwrap();
+        replica.ship(&changes).await.unwrap();
+    };
+    write(&mut replica, &mut db).await;
+    // An earlier copy on another disk: below the snapshot that comes next.
+    let (from, to) = (here.db_path("c", "x"), there.db_path("c", "x"));
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    for file in std::fs::read_dir(from.parent().unwrap()).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), to.with_file_name(file.file_name())).unwrap();
+    }
+    let _ = std::fs::remove_file(ActorFiles::new(&to).with(WAL));
+    write(&mut replica, &mut db).await;
+    let all = db.snapshot().unwrap();
+    assert!(
+        replica
+            .ship_snapshot(&all, SnapshotKind::Periodic)
+            .await
+            .unwrap()
+    );
+    for _ in 1..READ_AHEAD {
+        write(&mut replica, &mut db).await;
+    }
+    drop((db, replica));
+
+    scripted.next_gets((0..READ_AHEAD * 2).map(|_| Get::Hang));
+    let restore = {
+        let (node, x, view, to) = (Arc::clone(&node), x.clone(), hold.view(), to.clone());
+        tokio::spawn(async move {
+            Replica::restore(&node, &x, view, generation, to, 1 << 30)
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(scripted.gets(), READ_AHEAD, "one read more than allowed");
+    restore.abort();
+    assert!(restore.await.unwrap_err().is_cancelled());
+    // Let through, it is asked all the same.
+    scripted.next_gets([]);
+    Replica::restore(&node, &x, hold.view(), generation, to, 1 << 30)
+        .await
+        .unwrap();
+    assert_eq!(scripted.gets(), READ_AHEAD + 1);
+}
+
 /// An object whose answer says another second than the listing did is not what
 /// the listing showed.
 #[tokio::test]
