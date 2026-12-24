@@ -765,6 +765,12 @@ def analyze(
         cuts.add(e.lo)
         if e.hi is not None:
             cuts.add(e.hi)
+    # A source at its last step has no range left, and a merge leaves no
+    # boundary in the map: the change alone says where its range began.
+    for _, c in moving:
+        cuts.add(c.lo)
+        if c.hi is not None:
+            cuts.add(c.hi)
     ordered = sorted(cuts)
 
     def asked_again(op: Optional[int], me: str) -> bool:

@@ -49,6 +49,27 @@
 
 ### Fixed
 
+- **`check` on a sharded map could say clean while a shard served old rows.** Since
+  0.17.0, when it learnt to say `stale` (before, it said nothing of this at all). It
+  takes a merge that has done everything but its last step, and its target put back to
+  before the merge. The shard then serves the rows of that time, and the newer ones are
+  only in its history. `check` now says `stale` or `lost`, with what to put back. With
+  the keeper put back too, `repair` waited for ever and asked to keep the map held: it
+  now refuses, and says why.
+  - **Who is concerned:** apps with a sharded key-value map that had a split or merge
+    under way when one of its shards was restored. Nobody else.
+  - **The fix is in the SDKs** (Rust, TypeScript, Go, Python, C and Zig), not in the
+    nodes. Build and deploy, with the new SDK, the app that calls `check` and
+    `repair`, and the app of the map's keeper if you use automatic splits: an old
+    keeper does not see it, and can copy the old rows onward. A new SDK in the shards
+    alone changes nothing.
+  - **If you restored a shard in the past,** run the new `check`. It sees old rows only
+    while that change still has a step to do. Once it has ended nothing can tell, and a
+    clean `check` proves nothing: compare with an export from before the restore.
+  - **Do not put one shard back to before the last split or merge that moved its rows**
+    ([the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+    [#1002](https://github.com/WasmKeep/wasmkeep/pull/1002)).
+
 - **With `--secrets-key`, the files of `wasmkeep feed` that hold an actor's data
   are private whatever the directory's default rights.** In 0.18.0 and 0.18.1
   they could come out readable by other accounts of the machine, against what the
