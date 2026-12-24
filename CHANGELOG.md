@@ -6,6 +6,10 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.
+- Upgrade soon if you run `wasmkeep feed` with `--secrets-key`: its files could be readable by other accounts of the machine. Look once at the ones you have.
+- A client that connects while its actor moves is told to try again, not refused, and a busy actor on a slow bucket answers sooner through another node.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.18.1 (2026-12-23)
