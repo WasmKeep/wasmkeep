@@ -88,3 +88,7 @@
 - **A rollback whose answer from the bucket was lost is no longer reported as
   failed.** Run again, it went two versions back
   ([#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
+- **`cluster drain` could report `drained` for a moment while a release was still
+  being sent,** in every version so far. A node stopped just then left one actor
+  waiting for about 15 s, until another node took it over; nothing was lost
+  ([#1011](https://github.com/WasmKeep/wasmkeep/pull/1011)).
