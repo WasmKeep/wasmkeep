@@ -180,6 +180,35 @@ pub fn prove(
     Proof::Missing
 }
 
+/// Proof 4 (ADR 0035, amendment of 2026-12-24), asked only once the chain has
+/// proven nothing ([`Proof::Missing`]): the floor was collected by the holder
+/// that set it. Proven if the plan starts from snapshot `base` of the stamp's own
+/// generation, past the floor, whose segment is listed: what a collection leaves
+/// ([`crate::replication::collectable`]).
+///
+/// A holder may set a floor and go on (ADR 0046, W7). Its later snapshots make
+/// the object at that head unneeded, and no later generation tells. But it had
+/// verified that head, or written it, and one generation writes one line: what it
+/// holds past the floor's transaction was built on it.
+///
+/// Only the stamp's generation: one below it may have left a snapshot of an
+/// upload that landed late, beside what the stamp's holder built on.
+pub fn collected_by_its_holder(
+    floor: Option<&Requirement>,
+    base: crate::replication::SegmentId,
+    listing: &crate::replication::Listing,
+) -> bool {
+    let Some(Requirement {
+        head: Position::Known { txid, .. },
+        set_at,
+        ..
+    }) = floor
+    else {
+        return false;
+    };
+    base.generation == *set_at && base.txid > *txid && listing.segments.iter().any(|s| s.id == base)
+}
+
 /// Proof 1 beyond the planner's snapshot stop (ADR 0035, section 3): the
 /// plan starts from snapshot `base`, above an exact floor the chain does
 /// not show. Proven if the floor's own position is listed (a segment or a

@@ -361,6 +361,65 @@ fn a_snapshot_above_a_listed_floor_links_back_to_it() {
     assert!(!linked_back(Some(&floor), id(5, 2), &listing));
 }
 
+/// The holder that set the floor went on, and its collection deleted the head:
+/// the snapshot it left proves it, and nothing that resembles it does.
+#[test]
+fn a_floor_its_own_holder_collected_is_proven_by_what_it_left() {
+    use crate::replication::{
+        Listing, Segment, SegmentId, collectable, plan_restore, segment_key, snapshot_key,
+    };
+    let id = |generation, txid| SegmentId { generation, txid };
+    let seg = |g, t, pg| {
+        segment_key(&Segment {
+            id: id(g, t),
+            parent_generation: pg,
+        })
+    };
+    let floor = |generation, txid, set_at| Requirement {
+        head: at(generation, txid),
+        set_at,
+        completeness: Completeness::LowerBound,
+    };
+    let list = |keys: &[String]| Listing::from_keys(keys.iter().map(String::as_str));
+    // Generation 1 wrote 1 and 2, said so in its record, and wrote up to 6; its
+    // snapshot at 5 let it collect the rest.
+    let mut keys: Vec<String> = (1..=6).map(|t| seg(1, t, u64::from(t > 1))).collect();
+    keys.push(snapshot_key(id(1, 5)));
+    let gone = collectable(&list(&keys), 1, id(1, 5));
+    keys.retain(|key| !gone.contains(key));
+    let left = list(&keys);
+    let plan = plan_restore(&left).unwrap();
+    let chain: Vec<_> = plan
+        .snapshot
+        .into_iter()
+        .chain(plan.segments.iter().copied())
+        .map(|i| (i, None))
+        .collect();
+    let base = plan.snapshot.unwrap();
+    let f = floor(1, 2, 1);
+    assert_eq!(prove(Some(&f), &chain), Proof::Missing);
+    assert!(!linked_back(Some(&f), base, &left), "its links went too");
+    assert!(collected_by_its_holder(Some(&f), base, &left));
+    // A snapshot at the floor or below it says nothing of it.
+    assert!(!collected_by_its_holder(Some(&floor(1, 5, 1)), base, &left));
+    assert!(!collected_by_its_holder(Some(&floor(1, 6, 1)), base, &left));
+    // Generation 2 set the floor at its own (2, 5): generation 1's snapshot at
+    // the late (1, 5) or past it hides an acknowledged write. Nor did
+    // generation 1 set a floor of generation 1 that generation 2 stamped.
+    assert!(!collected_by_its_holder(Some(&floor(2, 4, 2)), base, &left));
+    assert!(!collected_by_its_holder(Some(&floor(1, 2, 2)), base, &left));
+    // A collection keeps the segment at its snapshot: without it, a listing
+    // behind.
+    keys.retain(|key| *key != seg(1, 5, 1));
+    assert!(!collected_by_its_holder(Some(&f), base, &list(&keys)));
+    // The head on the chain with another checksum stays a conflict: the
+    // fallback is not asked, and a base past the floor never has it on the chain.
+    let conflict = [(id(1, 2), Some(11)), (id(1, 3), None)];
+    assert_eq!(prove(Some(&f), &conflict), Proof::Conflict);
+    assert!(!collected_by_its_holder(Some(&f), id(1, 2), &left));
+    assert!(!collected_by_its_holder(None, base, &left));
+}
+
 #[test]
 fn combining_follows_the_later_hold_of_the_lineage() {
     let r = |txid| Requirement {

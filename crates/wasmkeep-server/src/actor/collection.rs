@@ -6,8 +6,8 @@ use super::*;
 /// An actor's garbage collection (ADR 0012): at most one pass at a time,
 /// and one pending request while it runs. A newer request replaces the
 /// pending one: its snapshot is newer, so what it collects includes what
-/// the older one would have (nothing is skipped); the shorter window and
-/// an erasure win.
+/// the older one would have (nothing is skipped), and an erasure stays one:
+/// of what its delete ended, and of nothing written since.
 #[derive(Default)]
 pub(super) struct Collection {
     pub(super) state: std::sync::Mutex<CollectionState>,
@@ -22,6 +22,7 @@ pub(super) struct CollectionState {
 pub(super) struct CollectRequest {
     pub(super) collector: crate::replica::Collector,
     pub(super) snapshot: wasmkeep_cluster::replication::SegmentId,
+    /// How old an object must be, but for what an erase deletes.
     pub(super) retention: Duration,
     /// After a delete: retried a few times, since no later pass would come,
     /// and owed to the idle pass if it does not finish ([`Erase`]).
@@ -37,7 +38,8 @@ pub(super) struct Erase {
     pub(super) cluster: Arc<Cluster>,
     /// The actor's ownership record key.
     pub(super) key: String,
-    /// The snapshot at the reset: what is owed, whatever later snapshot a
+    /// The snapshot at the reset: what came before it goes at once, and what
+    /// is owed if it does not, whatever later snapshot a
     /// merged request collects from ([`CollectRequest::merge`]).
     pub(super) reset: wasmkeep_cluster::replication::SegmentId,
 }
@@ -60,7 +62,6 @@ impl Erase {
 
 impl CollectRequest {
     pub(super) fn merge(self, other: Self) -> Self {
-        let retention = self.retention.min(other.retention);
         let (mut newer, older) = if (other.snapshot.generation, other.snapshot.txid)
             >= (self.snapshot.generation, self.snapshot.txid)
         {
@@ -69,9 +70,12 @@ impl CollectRequest {
             (self, other)
         };
         // The newer erase if both are: its reset is the later delete's.
-        // Each keeps its own reset, never the merged snapshot.
+        // Each keeps its own reset, never the merged snapshot, nor a window of
+        // zero for what was written after it: the reset is what says that a
+        // restore asked for before the delete must not run (ADR 0033, section
+        // 6, step 2).
         newer.erase = newer.erase.or(older.erase);
-        Self { retention, ..newer }
+        newer
     }
 }
 
@@ -159,7 +163,11 @@ pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequ
     for attempt in 1..=attempts {
         match request
             .collector
-            .collect(request.snapshot, request.retention)
+            .collect(
+                request.snapshot,
+                request.retention,
+                request.erase.as_ref().map(|erase| erase.reset),
+            )
             .await
         {
             Ok(n) => {
@@ -436,6 +444,43 @@ mod tests {
         assert!(cluster.idle_passes.take_owed(&release_at(&key, 5)));
     }
 
+    /// The same, finished: what the delete ended goes at once; the reset, its
+    /// snapshot and what was written since keep the ordinary window.
+    #[tokio::test]
+    async fn a_merged_erase_leaves_the_reset_and_what_came_after_it() {
+        use futures_util::TryStreamExt as _;
+        let (_dir, _service, cluster) = super::super::idle_sweep::tests::fixture();
+        let address = ActorAddress::new("default", "t", "a").unwrap();
+        let history = history(usize::MAX).await;
+        let request = |snapshot, retention, erase: Option<u64>| CollectRequest {
+            collector: Collector::for_tests(Arc::clone(&history) as _, PREFIX, 1),
+            snapshot: at(snapshot),
+            retention,
+            erase: erase.map(|reset| Erase::of(&cluster, &address, at(reset))),
+        };
+        let left = async || -> Vec<u64> {
+            let listed = history.inner.list(Some(&StorePath::from(PREFIX)));
+            let keys: Vec<_> = listed.try_collect().await.unwrap();
+            let txid = |m: &object_store::ObjectMeta| {
+                u64::from_str_radix(&m.location.filename().unwrap()[..16], 16).unwrap()
+            };
+            let mut left: Vec<u64> = keys.iter().map(txid).collect();
+            left.sort_unstable();
+            left
+        };
+        let hour = Duration::from_secs(3600);
+        for (first, then) in [(true, false), (false, true)] {
+            let one = |erase| match erase {
+                true => request(5, Duration::ZERO, Some(5)),
+                false => request(9, hour, None),
+            };
+            let merged = one(first).merge(one(then));
+            // Its deletes hang once they are all answered: cut then.
+            let _ = collect_or_owe(&address, &merged, Some(Duration::from_millis(200))).await;
+            assert_eq!(left().await, [5, 5, 6, 7, 8, 9, 9, 10]);
+        }
+    }
+
     /// A collection cut at its budget in the middle of a batch still
     /// counts the deletes the bucket answered before.
     #[tokio::test]
@@ -447,7 +492,7 @@ mod tests {
             .load(std::sync::atomic::Ordering::Relaxed);
         let cut = tokio::time::timeout(
             Duration::from_millis(200),
-            collector.collect(at(9), Duration::ZERO),
+            collector.collect(at(9), Duration::ZERO, None),
         )
         .await;
         assert!(cut.is_err(), "the deletes hang");
