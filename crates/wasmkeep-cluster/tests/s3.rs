@@ -82,6 +82,31 @@ async fn conditional_writes_are_enforced() {
     bucket.replace("k", b"four".to_vec(), &v3).await.unwrap();
 }
 
+/// What a node reads during a takeover's wait is used only if the answer's `ETag` is
+/// the listing's (`early_get`): a store that wrote the two in different ways would
+/// turn those reads off without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_and_a_read_give_the_same_etag() {
+    use futures_util::TryStreamExt as _;
+    use object_store::ObjectStoreExt as _;
+    let Some((store, prefix)) = s3("a_listing_and_a_read_give_the_same_etag") else {
+        return;
+    };
+    let at = object_store::path::Path::from(format!("{prefix}/etag/one"));
+    store.put(&at, b"body".to_vec().into()).await.unwrap();
+    let listed: Vec<_> = store
+        .list(Some(&object_store::path::Path::from(format!(
+            "{prefix}/etag"
+        ))))
+        .try_collect()
+        .await
+        .unwrap();
+    let read = store.get(&at).await.unwrap().meta.e_tag.unwrap();
+    let shown = listed[0].e_tag.as_deref().unwrap();
+    assert_eq!(shown.trim_matches('"'), read.trim_matches('"'));
+    assert!(!read.trim_matches('"').is_empty());
+}
+
 /// The check every node runs at start passes against this store.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_start_check_passes() {

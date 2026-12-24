@@ -1578,8 +1578,8 @@ async fn the_proof_of_a_replaced_file_is_one_of_the_reads_ahead() {
     assert_eq!(scripted.gets(), READ_AHEAD + 1);
 }
 
-/// An object whose answer says another second than the listing did is not what
-/// the listing showed.
+/// An object whose answer says another second than the listing did, or gives another
+/// `ETag`, is not what the listing showed.
 #[tokio::test]
 async fn an_early_read_ends_on_an_object_modified_since_its_listing() {
     let bucket = Scripted::new();
@@ -1592,6 +1592,23 @@ async fn an_early_read_ends_on_an_object_modified_since_its_listing() {
         crate::replica::restore::early_get(&store, &at, listed, &time).await
     };
     assert_eq!(read(&listed).await.unwrap(), "bytes");
+    let same = listed.clone();
     listed.last_modified -= std::time::Duration::from_secs(1);
     assert!(matches!(read(&listed).await, Err(ReplicaError::Restore(_))));
+    // As many other bytes within the same second.
+    for tag in [Some("another"), Some(""), None] {
+        let listed = ObjectMeta {
+            e_tag: tag.map(str::to_owned),
+            ..same.clone()
+        };
+        assert!(
+            matches!(read(&listed).await, Err(ReplicaError::Restore(_))),
+            "{tag:?}"
+        );
+    }
+    let quoted = ObjectMeta {
+        e_tag: same.e_tag.as_ref().map(|tag| format!("\"{tag}\"")),
+        ..same
+    };
+    assert_eq!(read(&quoted).await.unwrap(), "bytes");
 }
