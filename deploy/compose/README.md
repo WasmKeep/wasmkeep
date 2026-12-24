@@ -3,7 +3,8 @@
 Three WasmKeep nodes (`a`, `b`, `c`) sharing a MinIO bucket, with mutual TLS
 between them and plain HTTP between nodes refused, as in
 [Three nodes](../../docs/deploy/three-nodes.md). It serves the
-[counter example](../../examples/counter). Use it to try the cluster or as a
+[counter example](../../examples/counter), built with its `durable` feature:
+a `POST` answers only once its write is in the bucket. Use it to try the cluster or as a
 test bed; for production, follow the guide (one node per machine, a real
 bucket, a load balancer).
 
@@ -63,8 +64,9 @@ curl -i -X POST http://127.0.0.1:8081/actor/counter/alice
 curl -i http://127.0.0.1:8083/actor/counter/alice
 ```
 
-Stop the node that answered (say `b`) and ask again: another node answers
-with the value preserved, since a clean stop hands its actors over.
+Stop the node that answered (say `b`) and ask a node that is still up
+(8081 is `a`, 8082 `b`, 8083 `c`): another node answers with the value
+preserved, since a clean stop hands its actors over.
 
 ```bash
 docker compose stop b
@@ -74,10 +76,21 @@ docker compose stop b
 curl -i -X POST http://127.0.0.1:8081/actor/counter/alice
 ```
 
-`docker compose kill b` instead shows a crash: the actor comes back on
+`docker compose kill` instead shows a crash. Add one, note the node that
+answers, and kill that one; then read through a node that is still up:
+
+```bash
+curl -i -X POST http://127.0.0.1:8081/actor/counter/alice
+docker compose kill b                                                             # the x-wasmkeep-node above
+curl -fsS --retry 40 --retry-delay 1 http://127.0.0.1:8081/actor/counter/alice    # 8082 if you killed a
+```
+
+The actor comes back on
 another node 15 to about 21 s after the node's last heartbeat (10 s
 lease plus 5 s grace, up to a watch period more, then a restore from the
-bucket).
+bucket), with the value the last `POST` answered. Until then a request
+waits or gets a `503`; `--retry` asks again. Do it within 30 s of the
+`POST`: an actor left alone longer is asleep, and no node runs it.
 `docker compose start b` brings the node back. Logs:
 `docker compose logs -f a b c` (each node logs `cluster enabled` with its
 cluster address at start).
@@ -208,7 +221,7 @@ On Linux with Podman 6.1 and podman-compose 1.6 (x86-64): the image
 builds, the cluster starts with mutual TLS and plain HTTP refused, the
 counter answers on every node, a stopped owner hands its actor over with
 the value kept, and a killed one's actor comes back on another node after
-about 15 s. CI builds the image with Docker's BuildKit for linux/amd64 and
+about 15 s, with the value of the last `POST` it answered. CI builds the image with Docker's BuildKit for linux/amd64 and
 linux/arm64 and checks each one starts; the cluster itself is not run
 there. Not tested: the cluster on arm64, Docker Compose, and `kill` with
 Docker (whose restart policy may differ from Podman's).

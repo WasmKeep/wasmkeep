@@ -7,12 +7,18 @@
 //! - `POST /` with a text body says something over plain HTTP.
 //! - `GET /` lists the recent messages.
 //!
-//! Messages are kept in the room's SQLite database (the last 100). The host
-//! owns the sockets, so the room can hibernate while people stay connected:
+//! Messages are kept in the room's SQLite database (the last 100). One that
+//! could not be stored is shown to nobody, and its `POST` answers 500. The
+//! write is a plain one: if the node dies, the last messages may be lost.
+//! To promise more, insert with `exec_durable` (docs/what-saved-means.md).
+//!
+//! The host owns the sockets, so the room can hibernate while people stay connected:
 //! the next message wakes it.
 
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{Actor, Message, Value, actors, env, now_ms, params, storage, websockets};
+use wasmkeep_sdk::{
+    Actor, Message, SqlError, Value, actors, env, now_ms, params, storage, websockets,
+};
 
 const HISTORY: i64 = 20;
 const KEEP: i64 = 100;
@@ -40,17 +46,20 @@ fn broadcast(text: &str) {
     }
 }
 
-fn say(text: &str) {
+/// Stores a message, then shows it to the room: nobody sees one that could
+/// not be stored.
+fn say(text: &str) -> Result<(), SqlError> {
     let at = i64::try_from(now_ms()).unwrap_or(i64::MAX);
-    let _ = storage::exec(
+    storage::exec(
         "INSERT INTO messages (at, text) VALUES (?1, ?2)",
         &params![at, text],
-    );
-    let _ = storage::exec(
+    )?;
+    storage::exec(
         "DELETE FROM messages WHERE id <= (SELECT max(id) FROM messages) - ?1",
         &params![KEEP],
-    );
+    )?;
     broadcast(text);
+    Ok(())
 }
 
 /// "* someone joined #lobby (2 online)": the room is this actor's name.
@@ -86,8 +95,10 @@ impl Actor for ChatRoom {
     }
 
     fn on_websocket_message(_conn: u64, msg: Message) {
-        if let Message::Text(text) = msg {
-            say(&text);
+        if let Message::Text(text) = msg
+            && let Err(e) = say(&text)
+        {
+            eprintln!("a message was not stored: {e}");
         }
     }
 
@@ -101,10 +112,13 @@ impl http::Guest for ChatRoom {
         match request.method() {
             Method::Post => {
                 match http::read_body(&request, 4096).and_then(|b| String::from_utf8(b).ok()) {
-                    Some(text) if !text.trim().is_empty() => {
-                        say(text.trim());
-                        http::respond(out, 200, "text/plain", b"sent\n");
-                    }
+                    Some(text) if !text.trim().is_empty() => match say(text.trim()) {
+                        Ok(()) => http::respond(out, 200, "text/plain", b"sent\n"),
+                        Err(e) => {
+                            eprintln!("a message was not stored: {e}");
+                            http::respond(out, 500, "text/plain", b"not sent\n");
+                        }
+                    },
                     _ => http::respond(out, 400, "text/plain", b"send a UTF-8 text body\n"),
                 }
             }

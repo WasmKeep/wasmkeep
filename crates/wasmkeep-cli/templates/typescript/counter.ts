@@ -13,14 +13,13 @@ export default defineActor({
   },
 
   fetch(req) {
-    if (req.method === "GET") {
-      const [row] = storage.query("SELECT value FROM counter WHERE id = 1");
-      return `${row.value}\n`;
-    }
     if (req.method === "POST") {
-      const [row] = storage.query("UPDATE counter SET value = value + 1 WHERE id = 1 RETURNING value");
-      return `${row.value}\n`;
+      // Durable: the caller gets an answer only once the write is safe.
+      storage.execDurable("UPDATE counter SET value = value + 1 WHERE id = 1");
+    } else if (req.method !== "GET") {
+      return { status: 405, body: "use GET or POST\n" };
     }
-    return { status: 405, body: "use GET or POST\n" };
+    const [row] = storage.query("SELECT value FROM counter WHERE id = 1");
+    return `${row.value}\n`;
   },
 });

@@ -31,15 +31,15 @@ impl Actor for Counter {
 
 impl http::Guest for Counter {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
-        let rows = match request.method() {
-            Method::Get => storage::query("SELECT value FROM counter WHERE id = 1", &[]),
-            Method::Post => storage::query(
-                "UPDATE counter SET value = value + 1 WHERE id = 1 RETURNING value",
-                &[],
-            ),
+        let written = match request.method() {
+            Method::Get => Ok(0),
+            // Durable: the caller gets an answer only once the write is safe.
+            Method::Post => {
+                storage::exec_durable("UPDATE counter SET value = value + 1 WHERE id = 1", &[])
+            }
             _ => return http::respond(out, 405, "text/plain", b"use GET or POST\n"),
         };
-        match rows {
+        match written.and_then(|_| storage::query("SELECT value FROM counter WHERE id = 1", &[])) {
             Ok(rows) => {
                 let value = rows.get(0, "value").and_then(|v| v.as_i64()).unwrap_or(0);
                 http::respond(out, 200, "text/plain", format!("{value}\n").as_bytes());

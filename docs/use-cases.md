@@ -88,7 +88,9 @@ leans on. Where the repository has a working example, it is linked.
 - **Keeps**: the session, the cart, the user's settings.
 - **Uses**: durable writes, alarms for expiry or reminders, outbound HTTP.
 - **Why actors**: each user's state is local to its code and touched by
-  one event at a time, so concurrent tabs or retries cannot corrupt it.
+  one event at a time, so two tabs never interleave on it. A request sent
+  twice still runs twice: give each write an id, and
+  [record it with the change](what-saved-means.md#give-retries-an-identity).
 
 ### AI agents
 

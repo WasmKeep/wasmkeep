@@ -93,7 +93,8 @@ impl http::Guest for Visits {
         let path = request.path_with_query().unwrap_or_default();
         let who = path.split_once("who=").map_or("someone", |(_, w)| w);
 
-        let result = storage::exec("INSERT INTO visits (who) VALUES (?1)", &params![who])
+        // Durable: the caller gets an answer only once the visit is safe.
+        let result = storage::exec_durable("INSERT INTO visits (who) VALUES (?1)", &params![who])
             .and_then(|_| storage::query("SELECT count(*) AS n FROM visits", &[]));
         match result {
             Ok(rows) => {

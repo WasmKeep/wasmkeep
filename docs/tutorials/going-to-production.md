@@ -358,7 +358,10 @@ wasmkeep_admission_refused_total{reason="moving"} 0
 
 ## 8. Backups
 
-The bucket is the only durable copy: a node's disk is a cache of it.
+The bucket is the durable copy, and a node's disk is a cache of it, with one
+exception: in a class with `writes = "peer-held"`, a node can hold
+acknowledged writes that the bucket does not have yet
+([how to replace such a node](../what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
 `wasmkeep backup` copies a running app into another bucket, checks the copy and
 restores it; [Back up and restore a cluster's
 bucket](../deploy/backup-and-restore.md) is the guide.

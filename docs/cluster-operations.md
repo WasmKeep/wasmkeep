@@ -292,7 +292,9 @@ one small GET per actor plus the listings and the current components.
 
 The exit code:
 
-- **0**: the bucket is whole, and everything was read.
+- **0**: the bucket is whole, and everything was read. Every actor can be
+  restored; that is [not proof that no write is
+  missing](deploy/operating.md#2-a-cluster-verify).
 - **1**: a problem was found, whether or not the run was complete.
 - **2**: no problem was found, but there is no verdict, because
   something was not read or not checked: an object the bucket refused
