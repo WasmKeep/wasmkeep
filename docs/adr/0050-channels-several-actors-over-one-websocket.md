@@ -194,6 +194,15 @@ said otherwise:
   token as the negotiation above says, never a change to v1. `hello`'s
   `v` is written as 1 and not compared by the client today;
   a v2 node is chosen by the token, not by `v`.
+  Decided (2026-12-24, issue #484, item 6): the readers stay as strict.
+  Relaxing them now would let nobody send a new shape: the nodes and the
+  client libraries released since 0.12 would still close the socket on it,
+  so a sender would first have to know that the other side reads it, which
+  is what the token says. It would only add nested input for every node to
+  parse. `conformance/channels/frames.json` holds the rule: a `hello` with
+  another `v` is read as v1's, one that grows within the shape is read, one
+  that grows out of it closes the socket, and so does an unknown `t` with
+  such a value; a unit test keeps every frame the host writes in the shape.
 - a number that is not a JSON integer without fraction or exponent, or
   out of range: `c` from 1 to 4,294,967,295; `n` and `w` from 1 to
   4,194,304; `m` from 1 to 256; `code` 1000 or 3000 to 4999; a `p` that

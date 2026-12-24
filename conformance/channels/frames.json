@@ -872,6 +872,96 @@
    "expect": {
     "close": 1002
    }
+  },
+  {
+   "name": "hello with another v is read as v1: the token names the version",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"v\":2,\"max\":32,\"pending\":4,\"w\":65536,\"m\":16}",
+   "expect": {
+    "frame": {
+     "t": "hello",
+     "v": 2,
+     "max": 32,
+     "w": 65536
+    }
+   }
+  },
+  {
+   "name": "hello without v",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"max\":32,\"pending\":4,\"w\":65536,\"m\":16}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "hello with v zero",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"v\":0,\"max\":32,\"pending\":4,\"w\":65536,\"m\":16}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "hello grown to eight keys within the shape",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"v\":1,\"max\":32,\"pending\":4,\"w\":65536,\"m\":16,\"x\":1,\"y\":\"z\"}",
+   "expect": {
+    "frame": {
+     "t": "hello",
+     "v": 1,
+     "max": 32
+    }
+   }
+  },
+  {
+   "name": "hello grown to nine keys is a v2 frame",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"v\":1,\"max\":32,\"pending\":4,\"w\":65536,\"m\":16,\"x\":1,\"y\":\"z\",\"q\":2}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "hello grown by a boolean is a v2 frame",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"v\":1,\"max\":32,\"pending\":4,\"w\":65536,\"m\":16,\"x\":true}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "unknown type with an array is a v2 frame",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"later\",\"x\":[1]}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "unknown type with a nested object is a v2 frame",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"later\",\"x\":{}}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "unknown type with a null is a v2 frame",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"later\",\"x\":null}",
+   "expect": {
+    "close": 1002
+   }
   }
  ]
 }
