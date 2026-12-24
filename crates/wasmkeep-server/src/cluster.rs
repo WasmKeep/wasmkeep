@@ -2522,18 +2522,20 @@ impl Cluster {
         // Inside the alarm's event when one hands it off; a drain's or a
         // sweep's hand-off is in no trace and carries nothing.
         let mut hop = crate::traces::hop("hand_off", &self.node_id, peer, &mut req);
-        let response = match tokio::time::timeout(
+        let answer = match tokio::time::timeout(
             HAND_OFF_TIMEOUT,
             // Once: a refused handshake is not waited out on the alarm path.
             async {
-                self.call_once(peer, address, &[], req)
+                let response = self
+                    .call_once(peer, address, &[], req)
                     .await
-                    .map_err(|e| e.message(peer))
+                    .map_err(|e| e.message(peer))?;
+                Ok::<_, String>(NodeAnswer::read(response).await)
             },
         )
         .await
         {
-            Ok(Ok(response)) => response,
+            Ok(Ok(answer)) => answer,
             Ok(Err(e)) => return Err(HandOffError::Failed(e)),
             Err(_) => {
                 return Err(HandOffError::Failed(format!(
@@ -2541,10 +2543,14 @@ impl Cluster {
                 )));
             }
         };
-        hop.answered(Some(response.status()));
-        match response.status() {
-            StatusCode::OK => Ok(()),
-            StatusCode::CONFLICT if response.headers().contains_key(NO_ALARMS) => Err(
+        hop.answered(Some(answer.status));
+        if answer.by_actor {
+            return Err(HandOffError::Failed(answer.not_the_nodes(peer)));
+        }
+        match answer.status {
+            StatusCode::OK if answer.said == ALARM_ARMED => Ok(()),
+            StatusCode::OK => Err(HandOffError::Failed(answer.not_the_nodes(peer))),
+            StatusCode::CONFLICT if answer.headers.contains_key(NO_ALARMS) => Err(
                 HandOffError::NoAlarms(format!("node {peer} fires no alarms")),
             ),
             // Not this peer's actor (another tenant, or a class it does
@@ -2662,25 +2668,32 @@ impl Cluster {
         // A move is in no trace (it carries nothing); a take asked inside
         // a request's is its hop.
         let mut hop = crate::traces::hop("take", &self.node_id, peer, &mut req);
-        let response =
-            match tokio::time::timeout(left, self.call_once(peer, address, &[], req)).await {
-                Ok(Ok(response)) => response,
-                // Never read by the node (it refused this node's certificate,
-                // or the new connection gave the take back unsent): not ready,
-                // not failed. Sent again as after a `503` (issue #655).
-                Ok(Err(CallFailure::HandshakeRefused)) => return Err(TakeRetry::HandshakeRefused),
-                Ok(Err(e)) => return Ok(TakeAnswer::Failed(e.message(peer))),
-                Err(_) => {
-                    return Ok(TakeAnswer::Failed(format!(
-                        "node {peer} did not answer in time"
-                    )));
-                }
-            };
-        hop.answered(Some(response.status()));
-        Ok(match response.status() {
-            StatusCode::OK => TakeAnswer::Held,
+        let sent = async {
+            let response = self.call_once(peer, address, &[], req).await?;
+            Ok::<_, CallFailure>(NodeAnswer::read(response).await)
+        };
+        let answer = match tokio::time::timeout(left, sent).await {
+            Ok(Ok(answer)) => answer,
+            // Never read by the node (it refused this node's certificate,
+            // or the new connection gave the take back unsent): not ready,
+            // not failed. Sent again as after a `503` (issue #655).
+            Ok(Err(CallFailure::HandshakeRefused)) => return Err(TakeRetry::HandshakeRefused),
+            Ok(Err(e)) => return Ok(TakeAnswer::Failed(e.message(peer))),
+            Err(_) => {
+                return Ok(TakeAnswer::Failed(format!(
+                    "node {peer} did not answer in time"
+                )));
+            }
+        };
+        hop.answered(Some(answer.status));
+        if answer.by_actor {
+            return Ok(TakeAnswer::Failed(answer.not_the_nodes(peer)));
+        }
+        Ok(match answer.status {
+            StatusCode::OK if answer.said == TAKE_HELD => TakeAnswer::Held,
+            StatusCode::OK => TakeAnswer::Failed(answer.not_the_nodes(peer)),
             StatusCode::CONFLICT => {
-                match response.headers().get(HOLDER).and_then(|v| v.to_str().ok()) {
+                match answer.headers.get(HOLDER).and_then(|v| v.to_str().ok()) {
                     Some(holder) => TakeAnswer::HeldBy(holder.to_owned()),
                     None => TakeAnswer::Failed(format!("node {peer} answered 409")),
                 }

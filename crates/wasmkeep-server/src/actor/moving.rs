@@ -544,7 +544,7 @@ impl ActorService {
         #[cfg(feature = "test-hooks")]
         self.inner.rebalance.note_take_call();
         match self.take_here(address).await {
-            Taken::Held => text_response(StatusCode::OK, "held\n"),
+            Taken::Held => text_response(StatusCode::OK, crate::cluster::TAKE_HELD),
             Taken::HeldBy(holder) => {
                 let mut r = text_response(StatusCode::CONFLICT, "held by another node\n");
                 if let Ok(v) = hyper::header::HeaderValue::from_str(&holder) {

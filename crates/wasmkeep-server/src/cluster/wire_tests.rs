@@ -144,7 +144,8 @@ async fn answering(status: &'static str) -> (String, Captured) {
 }
 
 /// [`answering`] with each status of `statuses` in turn, the last one for
-/// every request after.
+/// every request after. A status may be followed by header lines, an empty
+/// line and a body.
 async fn answering_in_turn(statuses: Vec<&'static str>) -> (String, Captured) {
     let statuses = Arc::new(statuses);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -192,7 +193,9 @@ async fn answering_in_turn(statuses: Vec<&'static str>) -> (String, Captured) {
                     all.push(buf);
                     statuses[(all.len() - 1).min(statuses.len() - 1)]
                 };
-                let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                let (head, body) = status.split_once("\r\n\r\n").unwrap_or((status, ""));
+                let length = body.len();
+                let answer = format!("HTTP/1.1 {head}\r\ncontent-length: {length}\r\n\r\n{body}");
                 let _ = socket.write_all(answer.as_bytes()).await;
             });
         }
@@ -562,7 +565,7 @@ async fn a_take_answered_503_is_sent_again_within_its_time() {
     let (base, captured) = answering_in_turn(vec![
         "503 Service Unavailable",
         "503 Service Unavailable",
-        "200 OK",
+        "200 OK\r\n\r\nheld\n",
     ])
     .await;
     let me = sender(&base).await;
@@ -600,6 +603,43 @@ async fn a_take_answered_503_is_sent_again_within_its_time() {
         TakeAnswer::Failed(_)
     ));
     assert_eq!(captured.0.lock().unwrap().len(), 1, "not sent again");
+}
+
+/// A take is held, and an alarm armed, only on the node's own word (issue
+/// #484, item 2). An answer an actor gave is not one, whatever its status,
+/// its body and its other headers: the host marks it. Nor is a `200` that
+/// does not say so, from something else at the node's address.
+#[tokio::test]
+async fn an_answer_that_is_not_the_nodes_own_confirms_nothing() {
+    let target = ActorAddress::new("t", "room", "a").unwrap();
+    let ask = async |answer: &'static str| {
+        let (base, _) = answering(answer).await;
+        let me = sender(&base).await;
+        (
+            me.take("owner", &target).await,
+            me.hand_off_alarm("owner", &target, 1).await,
+        )
+    };
+    let (take, _) = ask("200 OK\r\n\r\nheld\n").await;
+    assert_eq!(take, TakeAnswer::Held);
+    let (_, armed) = ask("200 OK\r\n\r\narmed\n").await;
+    assert!(armed.is_ok(), "{armed:?}");
+    for answer in [
+        "200 OK",
+        "200 OK\r\n\r\nok\n",
+        "200 OK\r\nx-wasmkeep-node: owner\r\n\r\nheld\n",
+        "200 OK\r\nx-wasmkeep-node: owner\r\n\r\narmed\n",
+        "404 Not Found\r\nx-wasmkeep-node: owner",
+        "409 Conflict\r\nx-wasmkeep-node: owner\r\nx-wasmkeep-holder: b",
+        "409 Conflict\r\nx-wasmkeep-node: owner\r\nx-wasmkeep-no-alarms: 1",
+    ] {
+        let (take, armed) = ask(answer).await;
+        assert!(matches!(take, TakeAnswer::Failed(_)), "{answer}: {take:?}");
+        assert!(
+            matches!(armed, Err(HandOffError::Failed(_))),
+            "{answer}: {armed:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -869,8 +909,11 @@ async fn a_traced_call_and_forward_add_one_header_and_sign_as_before() {
 
     // An alarm hand-off and a take sent inside a trace are hops of it
     // too: signed as every call, one header more.
-    for kind in ["hand_off", "take"] {
-        let (base, captured) = recorder().await;
+    for (kind, answer) in [
+        ("hand_off", "200 OK\r\n\r\narmed\n"),
+        ("take", "200 OK\r\n\r\nheld\n"),
+    ] {
+        let (base, captured) = answering(answer).await;
         let me = sender(&base).await;
         let marker = if kind == "take" { TAKE } else { ALARM_HANDOFF };
         crate::traces::scope(context, async {
@@ -893,7 +936,7 @@ async fn a_traced_call_and_forward_add_one_header_and_sign_as_before() {
         );
         assert_eq!(mac, hmac_hex(SECRET, &msg), "{kind}");
         // Outside any trace (a drain, a sweep, a move): no header.
-        let (base, captured) = recorder().await;
+        let (base, captured) = answering(answer).await;
         let me = sender(&base).await;
         if kind == "take" {
             assert_eq!(me.take("owner", &target).await, TakeAnswer::Held);

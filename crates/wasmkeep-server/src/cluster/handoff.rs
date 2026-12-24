@@ -61,6 +61,55 @@ pub(super) const TAKE_RETRY_PAUSE: Duration = Duration::from_millis(250);
 /// take's ten.
 pub(super) const TAKE_RETRY_FOR: Duration = Duration::from_secs(2);
 
+/// What a node says to a take it made good, and to an alarm it armed: the
+/// same bytes in every version. The sender believes nothing else
+/// ([`NodeAnswer`]).
+pub(crate) const TAKE_HELD: &str = "held\n";
+pub(crate) const ALARM_ARMED: &str = "armed\n";
+
+/// The answer to a take or an alarm hand-off, read whole: the sender lets go
+/// of the actor, or of its alarm, only on the node's own word (issue #484,
+/// item 2).
+pub(super) struct NodeAnswer {
+    pub(super) status: StatusCode,
+    pub(super) headers: hyper::HeaderMap,
+    /// An actor answered, not the node: the host marks each answer of a guest
+    /// with [`SERVED_BY`], over any the guest set.
+    pub(super) by_actor: bool,
+    /// The body; empty when it is longer than any a node writes here, or cut.
+    pub(super) said: bytes::Bytes,
+}
+
+impl NodeAnswer {
+    /// The longest answer read: a node's are one short line.
+    const MAX: usize = 1_024;
+
+    pub(super) async fn read(response: Response<HyperOutgoingBody>) -> Self {
+        let (head, body) = response.into_parts();
+        let said = http_body_util::Limited::new(body, Self::MAX)
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        Self {
+            status: head.status,
+            by_actor: head.headers.contains_key(SERVED_BY),
+            headers: head.headers,
+            said,
+        }
+    }
+
+    /// Why the answer counts as none.
+    pub(super) fn not_the_nodes(&self, peer: &str) -> String {
+        let why = if self.by_actor {
+            "an actor gave that answer, not the node"
+        } else {
+            "without a node's confirmation"
+        };
+        format!("node {peer} answered {}: {why}", self.status)
+    }
+}
+
 /// The body of a take call.
 pub(crate) fn take_body(tenant: &str) -> String {
     format!("wasmkeep-take 1\n{tenant}\n")
