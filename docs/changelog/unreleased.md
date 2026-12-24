@@ -2,6 +2,10 @@
 
 [All versions](../../CHANGELOG.md)
 
+**Act now if a class of a sharded key-value map has `expire-after-idle`:** first take
+the limit off with a deploy, then upgrade. No format changes: move one node at a time,
+from 0.18.2 or 0.17.6.
+
 ### Breaking changes
 
 ### Added
