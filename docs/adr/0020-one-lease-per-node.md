@@ -3430,7 +3430,9 @@ and reads the record after it. None of the 100 is refused, at either delay.
   whose records carry no head, the release would leave it none: there the node
   keeps the head of a dropped hold for 30 s, past the release, and the next
   acquisition on that node carries it as before. Another node's hold since
-  retires it, as it did.
+  retires it, as it did. The 30 s are a convenience, not a bound that safety
+  rests on: after them the next hold has no head to reach, as after any
+  hibernation in such an app.
 
 `sim/tests/madsim_early_release.rs` asks for the actor at once after a hold
 is given up, with releases that land, land late, lose their answer or meet

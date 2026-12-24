@@ -921,15 +921,20 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // While b waits for the release's answer, each client has a write
-        // sent to b (it waits for that answer, or is refused): none sent
-        // since the release landed is acknowledged there.
+        // sent to b: it waits for that answer, or is refused. Judged by when
+        // b answered, whenever the write was sent: an acknowledgement given
+        // before the release was sent reaches its client within the margin,
+        // and one given after that wait comes 250 ms after the release landed
+        // at the soonest.
+        const MARGIN_MS: u64 = 200;
         let written = written().await;
         let on_b = |r: &Reply| r.status == 200 && r.node.as_deref() == Some("b");
         let landed = held_until - 250;
-        for (sent, _, r) in &written {
+        for (_, answered, r) in &written {
             assert!(
-                *sent <= landed || !on_b(r),
-                "{name}: b acknowledged a write sent after its release landed: {}",
+                *answered <= landed + MARGIN_MS || !on_b(r),
+                "{name}: b acknowledged a write {} ms after its release landed: {}",
+                answered - landed,
                 r.body
             );
         }
