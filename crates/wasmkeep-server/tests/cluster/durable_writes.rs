@@ -111,6 +111,10 @@ enum Lands {
 ///   restore on, whole (a late commit, ADR 0007). A reader in between saw
 ///   the actor without it.
 ///
+/// The node gives the actor up after the cut write, in the background. An
+/// event that comes while that release is on its way may be refused before it
+/// runs, `503` with `Retry-After`: it is sent again, as a client does.
+///
 /// The limits leave room for a machine that stops for two seconds: the
 /// event's (4 s), and the lease's (over 4 s left at any time).
 async fn a_write_cut_mid_upload(lands: Lands) {
@@ -189,7 +193,7 @@ async fn a_write_cut_mid_upload(lands: Lands) {
     let last = match lands {
         Lands::Never => {
             ok(
-                &send_reachable(a.addr, "POST", path, "").await,
+                &send_runnable(a.addr, "POST", path, "").await,
                 "2",
                 "the next write",
             );
@@ -198,7 +202,7 @@ async fn a_write_cut_mid_upload(lands: Lands) {
         Lands::BeforeTheRestore => {
             land().await;
             ok(
-                &send_reachable(a.addr, "POST", path, "").await,
+                &send_runnable(a.addr, "POST", path, "").await,
                 "3",
                 "the next write",
             );
@@ -207,7 +211,7 @@ async fn a_write_cut_mid_upload(lands: Lands) {
         Lands::BeforeTheNextUpload => {
             flaky.hold_wal_puts.send_replace(true);
             let addr = a.addr;
-            let next = tokio::spawn(async move { send_reachable(addr, "POST", path, "").await });
+            let next = tokio::spawn(async move { send_runnable(addr, "POST", path, "").await });
             eventually("the next write's upload is held", async || {
                 flaky.held_wal_puts.load(Ordering::SeqCst) == 1
             })
@@ -219,7 +223,7 @@ async fn a_write_cut_mid_upload(lands: Lands) {
         }
         Lands::AfterTheNextUpload => {
             ok(
-                &send_reachable(a.addr, "POST", path, "").await,
+                &send_runnable(a.addr, "POST", path, "").await,
                 "2",
                 "the next write",
             );
@@ -227,14 +231,10 @@ async fn a_write_cut_mid_upload(lands: Lands) {
             2
         }
         Lands::UnderAReader => {
-            ok(
-                &send_reachable(a.addr, "GET", path, "").await,
-                "1",
-                "a read",
-            );
+            ok(&send_runnable(a.addr, "GET", path, "").await, "1", "a read");
             land().await;
             ok(
-                &send_reachable(a.addr, "GET", path, "").await,
+                &send_runnable(a.addr, "GET", path, "").await,
                 "1",
                 "a second read",
             );
@@ -242,7 +242,7 @@ async fn a_write_cut_mid_upload(lands: Lands) {
         }
     };
     if lands != Lands::UnderAReader {
-        let r = send_reachable(a.addr, "GET", path, "").await;
+        let r = send_runnable(a.addr, "GET", path, "").await;
         ok(&r, &last.to_string(), "read where it was written");
     }
 
