@@ -189,7 +189,7 @@ async fn execute(
     );
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
-    let (export, source, began) = if let Some(archive) = &archive {
+    let (export, source, run) = if let Some(archive) = &archive {
         let mut opens = secrets.clone();
         opens.extend(wasmkeep_cli::load_secrets_keys(&args.from_secrets)?);
         let from = wasmkeep_cli::backup::export_actor(
@@ -220,7 +220,11 @@ async fn execute(
              (`wasmkeep backup restore`). Nothing was changed",
             from.run
         );
-        (from.export, format!("backup {}", from.run), from.began_ms)
+        (
+            from.export,
+            format!("backup {}", from.run),
+            Some(from.began_ms),
+        )
     } else {
         (
             history::export_raw_with(&store, &opener, &address, point, &path, LARGEST).await?,
@@ -279,7 +283,7 @@ async fn execute(
         let list = restore_guard::Changes::of;
         let changes = read_at(&scratch, &store, &opener, &keeper, Point::Head, list).await;
         let mut moment = restore_guard::Moment {
-            ms: moment_of(point, export.timestamp_ms, began),
+            ms: moment_of(point, export.timestamp_ms, run),
             changes: changes.map_err(|e| e.to_string()),
             actor: format!("{}/{}", address.class(), address.name()),
             last: false,
@@ -478,13 +482,16 @@ async fn read_at<T: Send + 'static>(
 
 /// The moment that a restore goes back to. The last state of a backup is that of
 /// the run, however long ago the actor wrote: a directory's last write is a split
-/// or a merge itself, so its own time is always in one. `written`: of the last
-/// write that is put back; `began`: when the backup did.
-fn moment_of(point: Point, written: i64, began: Option<i64>) -> i64 {
+/// or a merge itself, so its own time is always in one. A time after the run puts
+/// the same state back, and is judged as it. `written`: of the last write that is
+/// put back; `run`: of a backup, when it began, if that is known.
+fn moment_of(point: Point, written: i64, run: Option<Option<i64>>) -> i64 {
+    let last = run.flatten().map_or(written, |began| began.max(written));
     match point {
+        Point::At(ms) if run.is_some() => ms.min(last),
         Point::At(ms) => ms,
         Point::Txid(_) => written,
-        Point::Head => began.map_or(written, |began| began.max(written)),
+        Point::Head => last,
     }
 }
 
@@ -577,13 +584,22 @@ mod tests {
     #[test]
     fn the_last_state_of_a_backup_is_of_its_run() {
         let began = 1_797_735_600_000;
-        let run = Some(began);
+        let run = Some(Some(began));
         let earlier = began - 86_400_000;
         assert_eq!(moment_of(Point::Head, earlier, run), began);
         assert_eq!(moment_of(Point::Head, began + 5, run), began + 5);
         assert_eq!(moment_of(Point::Txid(4), earlier, run), earlier);
         assert_eq!(moment_of(Point::At(7), earlier, run), 7);
+        // A time after the run is not in it.
+        assert_eq!(moment_of(Point::At(began + 9), earlier, run), began);
+        assert_eq!(moment_of(Point::At(began + 9), began + 5, run), began + 5);
+        assert_eq!(
+            moment_of(Point::At(began + 9), earlier, Some(None)),
+            earlier
+        );
+        assert_eq!(moment_of(Point::At(began + 9), earlier, None), began + 9);
         assert_eq!(moment_of(Point::Head, earlier, None), earlier);
+        assert_eq!(moment_of(Point::Head, earlier, Some(None)), earlier);
     }
     use crate::sealed_app;
     use clap::Parser;
@@ -934,6 +950,115 @@ mod tests {
         restore_actor(&clear, Some(&plain), &[]).await.unwrap();
         let filed = staged(&clear).await;
         assert!(wasmkeep_storage::ltx::decode(&filed[0].1).is_ok());
+    }
+
+    /// Writes an actor of one transaction, `class/name`, made by `sql`, into `t/a`.
+    async fn put_actor(live: &Store, class: &str, name: &str, sql: &[&str], restored: bool) {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let temp = tempfile::tempdir().unwrap();
+        let state = wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        };
+        let config = wasmkeep_storage::StorageConfig::new(temp.path());
+        let storage = wasmkeep_storage::Storage::new(config, state);
+        let mut db = storage.open(class, name).unwrap();
+        for sql in sql {
+            db.exec(sql, &[]).unwrap();
+        }
+        if restored {
+            let mark = wasmkeep_cluster::incarnation::RESTORE_MARK;
+            db.set_meta(mark, "5 an-old-restore").unwrap();
+        }
+        db.start_capture().unwrap();
+        let ltx = db.snapshot().unwrap().to_ltx(1, 1, 1).unwrap();
+        let file = "snapshot/0000000000000001-0000000000000001.ltx";
+        let key = Path::from(format!("state/t/a/actors/{class}/{name}/{file}"));
+        live.put(&key, ltx.into()).await.unwrap();
+    }
+    const SHARD: [&str; 2] = [
+        "CREATE TABLE wasmkeep_shard_meta (id INTEGER PRIMARY KEY, ended INTEGER)",
+        "INSERT INTO wasmkeep_shard_meta VALUES (1, 0)",
+    ];
+
+    /// `actor restore kv/users.0`, with `more`.
+    async fn restore_shard(
+        live: &Store,
+        archive: Option<&Store>,
+        (point, if_head): (Point, Option<SegmentId>),
+        more: &[&str],
+    ) -> anyhow::Result<()> {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RestoreArgs,
+        }
+        let args = [
+            "restore",
+            "kv/users.0",
+            "--bucket",
+            "s3://live",
+            "--no-wait",
+        ];
+        let cli = Cli::parse_from([&args[..], more].concat());
+        let archive = archive.map(|store| wasmkeep_cli::backup::ActorArchive {
+            store: store.clone(),
+            prefix: String::new(),
+            settle: wasmkeep_server::settle::Settle::new(),
+        });
+        let [t, a, c, n] = ["t", "a", "kv", "users.0"].map(String::from);
+        let (live, none) = (live.clone(), String::new());
+        execute(&cli.args, archive, live, none, t, a, c, n, point, if_head).await
+    }
+
+    /// `--at` a time after the backup puts back what the backup has. A shard that
+    /// was itself put back once has no number of its last change, so only the time
+    /// tells that a merge has moved its rows since the backup.
+    #[tokio::test]
+    async fn a_time_after_the_backup_is_judged_as_the_backup() {
+        for restored in [false, true] {
+            let live = small_app().await;
+            put_actor(&live, "kv", "users.0", &SHARD, restored).await;
+            let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+            back_up(&live, &archive, None).await;
+            // A split and a merge that gives the rows back, both after the backup.
+            let now = restore_guard::now_ms();
+            let rows = [(1, 0, 1, 100_000), (2, 1, 0, 200_000)].map(|(op, from, to, at)| {
+                let (begun, ended) = (now + at, now + at + 1_000);
+                format!(
+                    "INSERT INTO wasmkeep_shard_grants VALUES ({op}, {op}, {begun}, {ended}, \
+                     'kv/users.{from}', 'kv/users.{to}', x'00', {op}, NULL)"
+                )
+            });
+            let keeper = [
+                "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER, \
+                 next_op INTEGER, directory TEXT)",
+                "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL, 3, 'directory/shard:users')",
+                "CREATE TABLE wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, op INTEGER, \
+                 begun INTEGER, ended INTEGER, caller TEXT, target TEXT, change BLOB, \
+                 version INTEGER, answer BLOB)",
+                &rows[0],
+                &rows[1],
+            ];
+            put_actor(&live, "kv", "users", &keeper, false).await;
+            let (from, lost) = (["--from", "s3://archive"], "--accept-lost-writes");
+            // Quiet, and after the merge.
+            let after = Point::At(now + 400_000);
+            for point in [Point::Head, after] {
+                let more = [from[0], from[1], lost];
+                let refused = restore_shard(&live, Some(&archive), (point, None), &more).await;
+                assert!(refused.is_err(), "restored before: {restored}, {point:?}");
+                let refused = refused.unwrap_err().to_string();
+                let says = "in which this shard took rows from kv/users.1";
+                assert!(refused.contains(says), "{refused}");
+                assert!(staged(&live).await.is_empty());
+            }
+            let more = [from[0], from[1], lost, "--accept-old-rows"];
+            let accepted = restore_shard(&live, Some(&archive), (after, None), &more).await;
+            accepted.unwrap();
+            assert_eq!(staged(&live).await.len(), 1);
+        }
     }
 
     /// The time the command waits by default leaves room for the owner's

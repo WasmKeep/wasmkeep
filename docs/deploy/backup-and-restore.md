@@ -1001,9 +1001,12 @@ It does so too where the directory's class has `writes = "peer-held"`: leave tha
 class `strict`, the default.
 
 With `actor restore --from`, the moment is the one at which the backup began, by the
-clock of the archive's bucket. **Of a backup made before 0.19 it is by the clock of the
-machine that made it:** if that was more than 30 s fast, the command can place the
-backup after a split or a merge that it does not hold.
+clock of the archive's bucket, also with an `--at` after it. **Of a backup made before
+0.19 it is by the clock of the machine that made it:** if that was more than 30 s fast,
+the command can place the backup after a split or a merge that it does not hold. **A
+command before 0.19 judges a later `--at` as it stands,** though the rows are the
+backup's: a split that ran during the backup is then not seen. Give no `--at` later than
+the backup there.
 
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. For the keeper and the directory, it says so
