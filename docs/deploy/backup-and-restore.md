@@ -344,8 +344,10 @@ has files.
 **Restoring one:**
 
 - **The credentials for the target** need GET, LIST and PUT on
-  `formats/<tenant>/<app>/`, for any app: a restore that cannot read there whether
-  the app is encrypted is refused.
+  `formats/<tenant>/<app>/`. Where they may not read `state-keys/`, an app that was
+  never encrypted is restored as before, with a warning. A restore of an encrypted
+  run, or into an app that is encrypted or that nobody can tell of, is refused, and
+  the missing right is named.
 - **The app comes back encrypted**, whatever `--deploy` says. Its data keys are
   written before any of its history, wrapped under the key given with
   `--secrets-key`: the one that the target's nodes hold.
@@ -402,8 +404,7 @@ has files.
   bucket before the run was made (no run is completed then), and anything at all
   once the secrets key is lost.
 - `actor restore --from` takes the same two flags. It writes an actor of an
-  encrypted run only into an app that is encrypted, and, as any `actor restore`,
-  nothing at all where the credentials may not read whether the app is.
+  encrypted run only into an app that is encrypted.
 
 **On this machine**, no database of the app is left once the command ends.
 `--cache` keeps the encrypted objects only, and drops the databases it held from

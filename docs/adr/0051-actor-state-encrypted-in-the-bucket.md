@@ -835,10 +835,23 @@ up elsewhere.
 `actor restore --from` an archive opens the archive's objects in the same way,
 and `actor restore` seals what it stages under the live app's current number,
 as the object it is staged as. It refuses to stage an actor of a sealed run in
-an app that is not sealed, or when it may not read whether the app is: that
-would write in the clear what was not. A node
+an app that is not sealed: that would write in the clear what was not. A node
 opens a staged object once it reads sealed history at all; one that does not
 refuses the request, and applies nothing.
+
+**A restore that may not read `state-keys/`** follows the rule of the nodes that
+may not (section 9). An app that was never sealed is restored as before, with a
+warning that names the missing right: the app's upgrade floor has no line
+`state-sealed`, or there is no floor and no history, as in an empty root. The restore
+is refused if the floor has the line, if it cannot be read, if there is none and the
+app has history (a restore sets a floor before it copies any), or if the newest
+object of the first actor listed is sealed. It looks again once the app's nodes are quiet, and before it
+replaces anything, so that an app encrypted meanwhile can still be let go with
+`--abort`. A run that is sealed is refused there in any case, since its
+data keys are to be written. A secrets key that was given changes nothing of this.
+The undo backup of a restore in place is then made without it: it opens nothing.
+Nobody may take a denial for an app that is not sealed on any other ground: a
+failure that is no denial is an error, as everywhere.
 
 **`backup restore` reconciles before it writes anything**, whatever
 `--deploy` says (the in-place default is `--deploy keep`, which skips the

@@ -3,6 +3,7 @@
 //! read there. Until then a node that may not serves the app as before.
 
 use super::*;
+use crate::sealed::{Form, SealedError};
 
 /// A right on the app's data keys folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,5 +78,85 @@ impl StateKeys {
             denied,
             folder: format!("{}/", self.base()),
         })
+    }
+
+    /// How the app stands for a command that is about to write into it, whose
+    /// credentials may not read its data keys folder. An app that was ever
+    /// encrypted says so in its upgrade floor too, before anything else does
+    /// ([`Self::mark`]); one of its history that is encrypted says it by itself.
+    /// Without a floor nothing says that it never was, once it has history (a
+    /// restore sets the floor before it copies any). Reads only.
+    ///
+    /// # Errors
+    /// The bucket gave no answer, for another reason than a denial.
+    pub async fn unread(&self) -> Result<Unread, StateKeyError> {
+        let app = format!("{}/{}", self.tenant, self.app);
+        let Some(missing) = self.rights().await?.missing("") else {
+            return Ok(Unread::Unknown(format!(
+                "whether {app} is encrypted in the bucket is not known: the credentials may read \
+                 how it is now, and could not a moment ago. Run the command again"
+            )));
+        };
+        let sealed = |by: &str| {
+            Unread::Sealed(format!(
+                "{app} is encrypted in the bucket, or a command began to encrypt it: {by} says \
+                 so. {missing}"
+            ))
+        };
+        let unknown = |why: &str| {
+            Unread::Unknown(format!(
+                "whether {app} is encrypted in the bucket is not known: {missing}, and {why}"
+            ))
+        };
+        let floor = match self.marked_record().await? {
+            Some(Marked::Sealed) => return Ok(sealed("its upgrade floor")),
+            Some(Marked::Unclear) => {
+                return Ok(unknown(
+                    "its upgrade floor, which tells it too, cannot be read",
+                ));
+            }
+            Some(Marked::Never) => true,
+            None => false,
+        };
+        Ok(match self.sample().await? {
+            Some((
+                object,
+                Ok(Form::Sealed { .. }) | Err(SealedError::LaterForm(_) | SealedError::CutShort(_)),
+            )) => sealed(&object),
+            Some(_) if !floor => {
+                unknown("it has history and no upgrade floor, which would tell it too")
+            }
+            _ => Unread::Never(missing.clone()),
+        })
+    }
+}
+
+/// What a command knows of an app whose data keys folder it may not read
+/// ([`StateKeys::unread`]). Each has what to say of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    /// It was never encrypted: its history is written as before. What the
+    /// credentials lack.
+    Never(String),
+    /// It is encrypted, or was about to be.
+    Sealed(String),
+    /// Nobody can tell.
+    Unknown(String),
+}
+
+impl Unread {
+    /// What to warn of before history is written in the clear into `app`, which
+    /// was never encrypted.
+    ///
+    /// # Errors
+    /// Why none may be.
+    pub fn plain(self, app: &str) -> Result<String, String> {
+        match self {
+            Self::Never(missing) => Ok(format!(
+                "{missing}. {app} was never encrypted, by its upgrade floor, so it is restored as \
+                 before. Give them before you encrypt it: a restore is refused from then on"
+            )),
+            Self::Sealed(why) | Self::Unknown(why) => Err(why),
+        }
     }
 }

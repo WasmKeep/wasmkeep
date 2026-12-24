@@ -76,11 +76,12 @@
   Where that is denied, it ends with exit code 2
   ([verifying a bucket](../cluster-operations.md#verifying-a-bucket),
   [#957](https://github.com/WasmKeep/wasmkeep/pull/957)).
-- **`backup restore` and `actor restore` need GET and LIST on
-  `formats/<tenant>/<app>/state-keys/` in the bucket they write to**, for any app.
-  Where that is denied they are refused, since they could write in the clear into
-  an encrypted app
-  ([#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
+- **`backup restore` and `actor restore` read
+  `formats/<tenant>/<app>/state-keys/` in the bucket they write to.** Where the
+  credentials may not, an app that was never encrypted is restored as before, with
+  a warning. They refuse an app that is encrypted, or that nobody can tell of
+  ([rights](../deploy/encrypted-state.md#1-rights-on-the-bucket),
+  [#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
 - **`wasmkeep actor restore` refuses to put one shard of a sharded map back to
   before a split or a merge that moved its rows.** It would serve the rows of that
   moment instead of the newer ones, and `check` is clean over them. The command

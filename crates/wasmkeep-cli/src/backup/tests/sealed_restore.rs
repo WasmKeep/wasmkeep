@@ -742,19 +742,270 @@ async fn a_restore_over_an_app_whose_keys_are_lost_is_refused() {
             assert_eq!(everything(&app.archive()).await, archive);
         }
     };
-    for (error, word) in [
-        (denied as fn() -> object_store::Error, "may not read"),
-        (unavailable, "provider request failed"),
-    ] {
-        let silent = Failing::of(&live, "state-keys", error);
-        refused(&silent, &["not known", word]).await;
-    }
+    let silent = Failing::of(&live, "state-keys", denied);
+    refused(&silent, &["is encrypted", "upgrade floor", "s3:ListBucket"]).await;
+    let silent = Failing::of(&live, "state-keys", unavailable);
+    refused(&silent, &["not known", "provider request failed"]).await;
     live.delete(&Key::from(format!("{FORMATS}state-keys/current")))
         .await
         .unwrap();
     refused(&live, &["current is missing"]).await;
     delete_under(&live, &format!("{FORMATS}state-keys/")).await;
     refused(&live, &["nothing says so", ACTORS]).await;
+}
+
+/// Credentials that may not read `state-keys/`, as those from before it may be: a
+/// run that is not encrypted goes into an app that never was, with a secrets key
+/// given or not, into an empty root, where no floor is yet, and in place, where
+/// the state is backed up first. One that was stopped as it copied goes on.
+#[tokio::test]
+async fn an_app_that_was_never_encrypted_is_restored_without_the_right_to_check() {
+    use super::sealed::{Failing, denied, unavailable};
+    let app = App::new(Use::Sealed).await;
+    for (in_place, floor, secrets) in [
+        (false, false, false),
+        (false, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let case = format!("in place {in_place}, floor {floor}, key {secrets}");
+        let live = if in_place {
+            dynamic(&Arc::new(app.plain.fork()))
+        } else {
+            empty()
+        };
+        if floor {
+            set_floor(&live, TEN).await;
+        }
+        let mut args = app.args(&app.app.run, in_place);
+        if !secrets {
+            args.secrets = given(&[]);
+        }
+        let target = Failing::of(&live, "state-keys", denied);
+        if !in_place {
+            // Stopped, and run again: the history there is its own.
+            let part = Failing::of_writes(&target, "shop/current", unavailable);
+            why(app.restore(&args, &part).await, &["503"]);
+            assert_eq!(journal(&live).await.unwrap()["phase"], "copy", "{case}");
+            assert!(forms(&live, "").await.0 > 0, "{case}");
+        }
+        let restored = app.restore(&args, &target).await;
+        restored.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+        assert_eq!(app.state(&live, "", &app.key).await, run_state(), "{case}");
+        assert!(forms(&live, "").await.1.is_empty(), "{case}");
+        let keys = format!("{FORMATS}state-keys/");
+        assert!(list_bounded(&live, &keys).await.unwrap().is_empty());
+    }
+}
+
+/// The same credentials, where plain history would be written into an app that is
+/// encrypted, or that nobody can tell of; and an encrypted run, which needs the
+/// app's data keys. The right that is missing is named, and nothing is changed.
+#[tokio::test]
+async fn without_the_right_to_check_a_restore_refuses_all_but_a_plain_app() {
+    use super::sealed::{Failing, denied};
+    let app = App::new(Use::Sealed).await;
+    let floor = format!("{FORMATS}floor");
+    let lack = "s3:ListBucket";
+    // A plain app, but for its floor.
+    let with = async |body: &[u8]| {
+        let live = dynamic(&Arc::new(app.plain.fork()));
+        put(&live, &floor, body.to_vec(), true).await.unwrap();
+        live
+    };
+    let plain = b"wasmkeep-floor 1\n0.10\n";
+    let sealed = app.moved_on(Use::Sealed).await;
+    put(&sealed, &floor, plain.to_vec(), true).await.unwrap();
+    let begun = with(b"wasmkeep-floor 1\n0.10\nstate-sealed\n").await;
+    let cases = [
+        // `state seal` was stopped once it had drawn a data key and marked the
+        // floor, before its line said `sealed`.
+        (
+            "the line",
+            begun,
+            "state-keys",
+            false,
+            &["its upgrade floor says so", lack][..],
+        ),
+        (
+            // As from before 0.9.
+            "history and no floor",
+            dynamic(&Arc::new(app.plain.fork())),
+            "state-keys",
+            false,
+            &["not known", "no upgrade floor", lack],
+        ),
+        (
+            "an unreadable floor",
+            with(b"?").await,
+            "state-keys",
+            false,
+            &["not known", lack],
+        ),
+        (
+            "a floor denied too",
+            with(plain).await,
+            FORMATS,
+            false,
+            &["not known", lack],
+        ),
+        (
+            "encrypted history",
+            sealed,
+            "state-keys",
+            false,
+            &["is encrypted", ACTORS, lack],
+        ),
+        (
+            "an encrypted run",
+            with(plain).await,
+            "state-keys",
+            true,
+            &["encrypted in backup run", lack],
+        ),
+    ];
+    for (case, live, hidden, encrypted, words) in cases {
+        let run = if encrypted { &app.run } else { &app.app.run };
+        for secrets in [false, true] {
+            // Without the key, the run itself is refused.
+            if encrypted && !secrets {
+                continue;
+            }
+            let before = everything(&live).await;
+            let mut args = app.args(run, true);
+            args.force = true;
+            if !secrets {
+                args.secrets = given(&[]);
+            }
+            let target = Failing::of(&live, hidden, denied);
+            let refused = app.restore(&args, &target).await;
+            let said = why(refused, words);
+            println!("{case}: {said}");
+            assert_eq!(everything(&live).await, before, "{case}");
+        }
+    }
+}
+
+/// `state seal` marks the floor of an app while a restore into it is under way:
+/// as it takes the app, before the wait for its nodes, and as its undo backup
+/// ends. The restore is refused while it can still be let go, and says how.
+#[tokio::test]
+async fn an_app_encrypted_while_it_is_prepared_can_be_let_go() {
+    use super::sealed::{Failing, denied};
+    let app = App::new(Use::Sealed).await;
+    for (case, at) in [
+        ("as it is taken", "/restoring"),
+        ("after the undo", "before-restore/"),
+    ] {
+        for hidden in [true, false] {
+            let live = dynamic(&Arc::new(app.plain.fork()));
+            set_floor(&live, TEN).await;
+            let before = app.state(&live, "", &app.key).await;
+            let hook = |store: &Store| -> Store {
+                Arc::new(Marking {
+                    inner: Arc::clone(store),
+                    at,
+                    app: Arc::clone(&live),
+                })
+            };
+            let (mut target, archive) = (hook(&live), hook(&app.archive()));
+            if hidden {
+                target = Failing::of(&target, "state-keys", denied);
+            }
+            let mut args = app.args(&app.app.run, true);
+            args.force = true;
+            let restored = restore_now(&args, &archive, &target).await;
+            if !hidden {
+                // Its line says nothing yet, and these credentials read that.
+                restored.unwrap();
+                continue;
+            }
+            let words = [
+                "its upgrade floor says so",
+                "still holds acme/shop",
+                "--abort",
+            ];
+            why(restored, &words);
+            assert_eq!(journal(&live).await.unwrap()["phase"], "prepare", "{case}");
+            args.abort = true;
+            args.run = None;
+            app.restore(&args, &live).await.unwrap();
+            let fence = optional(&live, "apps/acme/shop/restoring").await.unwrap();
+            assert!(fence.is_none(), "{case}");
+            assert_eq!(app.state(&live, "", &app.key).await, before, "{case}");
+        }
+    }
+}
+
+/// A bucket that marks the floor of `app` once a key that contains `at` is
+/// written.
+#[derive(Debug)]
+struct Marking {
+    inner: Store,
+    at: &'static str,
+    app: Store,
+}
+impl std::fmt::Display for Marking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Marking")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for Marking {
+    async fn put_opts(
+        &self,
+        path: &Key,
+        payload: object_store::PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let put = self.inner.put_opts(path, payload, options).await?;
+        if path.as_ref().contains(self.at) {
+            let line = b"wasmkeep-floor 1\n0.10\nstate-sealed\n".to_vec();
+            let floor = Key::from(format!("{FORMATS}floor"));
+            self.app.put(&floor, line.into()).await?;
+        }
+        Ok(put)
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &Key,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+    async fn get_opts(
+        &self,
+        path: &Key,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(path, options).await
+    }
+    fn delete_stream(
+        &self,
+        paths: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
 }
 
 /// The other apps of a run are checked by their digests, where their key is not

@@ -25,7 +25,9 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::sealed::{DataKey, Form, ObjectName, seal};
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{Adoption, Bring, Current, StateKeyError, StateKeys, Use};
+use wasmkeep_server::state_keys::{
+    Adoption, Bring, Current, NoAnswer, StateKeyError, StateKeys, Use,
+};
 use wasmkeep_server::{StateRoot, apps};
 
 /// The app that is restored into.
@@ -38,6 +40,16 @@ pub(super) struct Target {
     pub(super) keys: StateKeys,
     /// The secrets keys its nodes hold.
     secrets: Vec<SecretsKey>,
+}
+
+/// How the target stands.
+#[derive(Debug, Default)]
+pub(super) struct Stands {
+    /// If it is encrypted.
+    now: Option<Current>,
+    /// What to warn of, if the credentials may not read that, and the app was
+    /// never encrypted. A run that is encrypted does not go there.
+    pub(super) unread: Option<String>,
 }
 
 /// What the run holds of the app, in the objects that are restored.
@@ -94,30 +106,44 @@ impl Target {
         history::Opener::new(&self.store, &self.root, self.secrets.clone())
     }
 
-    /// How the app stands in the target, if it is encrypted. Reads only. Any
-    /// doubt is an error: a restore that took an encrypted app for another
-    /// would write plain history into it.
-    pub(super) async fn stands(&self) -> anyhow::Result<Option<Current>> {
+    /// The credentials may not read how the app stands: an app that was never
+    /// encrypted is restored all the same.
+    async fn unread(&self) -> anyhow::Result<Stands> {
+        let app = &self.app;
+        let unread = self.keys.unread().await;
+        let unread =
+            unread.with_context(|| format!("whether {app} is encrypted in the target bucket"))?;
+        let unread = unread.plain(app).map_err(anyhow::Error::msg)?;
+        Ok(Stands {
+            now: None,
+            unread: Some(unread),
+        })
+    }
+
+    /// How the app stands in the target. Reads only. Any doubt is an error: a
+    /// restore that took an encrypted app for another would write plain history
+    /// into it.
+    pub(super) async fn stands(&self) -> anyhow::Result<Stands> {
         let app = &self.app;
         // Without a key, a listing too: `current` alone may be gone.
-        let known = if self.secrets.is_empty() {
-            self.keys.current().await.map_err(|e| match e {
-                StateKeyError::Bucket(e) => anyhow::anyhow!(
-                    "whether {app} is encrypted in the target bucket is not known: {e}"
-                ),
-                e => anyhow::anyhow!("{app} is encrypted in the target bucket, or was: {e}"),
-            })?;
-            true
-        } else {
-            false
-        };
+        if self.secrets.is_empty() {
+            match self.keys.current().await {
+                Ok(_) => {}
+                Err(StateKeyError::Bucket(NoAnswer::Denied { .. })) => return self.unread().await,
+                Err(StateKeyError::Bucket(e)) => {
+                    bail!("whether {app} is encrypted in the target bucket is not known: {e}")
+                }
+                Err(e) => bail!("{app} is encrypted in the target bucket, or was: {e}"),
+            }
+        }
         let opener = self.opener();
         match opener.look().await {
-            // It could be read a moment ago.
-            Ok(_) if known && opener.denied().await.is_some() => {
-                bail!("whether {app} is encrypted in the target bucket is not known")
-            }
-            Ok(_) => Ok(opener.stands().await),
+            Ok(_) if opener.denied().await.is_some() => self.unread().await,
+            Err(history::Error::Denied(_)) => self.unread().await,
+            Ok(_) => Ok(Stands {
+                now: opener.stands().await,
+                unread: None,
+            }),
             Err(e @ history::Error::NeedsKey { .. }) => bail!(
                 "{app} is encrypted in the target bucket: {e}. Give the file of the key that its \
                  nodes hold with --secrets-key"
@@ -134,9 +160,11 @@ impl Target {
     /// Refuses to replace the state of an app whose data keys are lost: the
     /// backup that is made of it first could not open it. For one that nothing
     /// says is encrypted, one object of its history may.
-    pub(super) async fn refuse_lost_keys(&self) -> anyhow::Result<()> {
-        if self.stands().await?.is_some() {
-            return Ok(());
+    pub(super) async fn refuse_lost_keys(&self) -> anyhow::Result<Stands> {
+        let stands = self.stands().await?;
+        // An unread one was looked at that way.
+        if stands.now.is_some() || stands.unread.is_some() {
+            return Ok(stands);
         }
         let app = &self.app;
         let sample = self.keys.sample().await;
@@ -149,7 +177,7 @@ impl Target {
                  up the state it replaces, and cannot open it. Restore into another prefix, or \
                  bring the app's formats/{app}/state-keys/ back first"
             ),
-            _ => Ok(()),
+            _ => Ok(stands),
         }
     }
 }
@@ -196,7 +224,10 @@ impl<'a> Plan<'a> {
     /// changes for it. Reads only.
     pub(super) async fn check(&self) -> anyhow::Result<Option<Adoption>> {
         let (app, run) = (&self.target.app, self.run);
-        let stands = self.target.stands().await?;
+        let Stands {
+            now: stands,
+            unread,
+        } = self.target.stands().await?;
         if self.holds.plain > 0 && stands.is_some_and(|now| now.used == Use::SealedOnly) {
             bail!(
                 "{app} takes only encrypted history in the target bucket (it is `sealed-only`), \
@@ -208,6 +239,13 @@ impl<'a> Plan<'a> {
         let Some(held) = self.held else {
             return Ok(None);
         };
+        if unread.is_some() {
+            let missing = self.target.keys.rights().await?.missing("");
+            bail!(
+                "{app} is encrypted in backup run {run}, and is restored encrypted. {}",
+                missing.unwrap_or_else(|| "Run the command again".into())
+            );
+        }
         ensure!(
             !self.target.secrets.is_empty(),
             "{app} is encrypted in backup run {run}, and is restored encrypted: give the file of \
@@ -344,7 +382,12 @@ impl<'a> Plan<'a> {
                 Some(adopted.map_err(|e| self.refused(&e))?)
             }
         };
-        let opener = target.opener();
+        // As its nodes read it: one whose data keys folder may not be read, as an
+        // app that is not encrypted.
+        let mut opener = target.opener();
+        if let Err(history::Error::Denied(_)) = opener.look().await {
+            opener = history::Opener::new(&target.store, &target.root, Vec::new());
+        }
         opener.look().await?;
         Ok(Settled {
             plan: self,
