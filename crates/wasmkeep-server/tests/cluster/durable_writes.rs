@@ -615,8 +615,10 @@ async fn a_database_restored_under_the_alarm_scan_keeps_replicating() {
         wasmkeep_storage::faults::held("alarm_scan"),
         "the restore ran while the scan had the database open"
     );
-    assert!(
-        da.path().join(test_dir("t").join("x.db.replaced")).exists(),
+    let files = wasmkeep_storage::ActorFiles::new(da.path().join(test_dir("t").join("x.db")));
+    assert_eq!(
+        files.copies().unwrap().len(),
+        1,
         "the database was replaced from the bucket"
     );
     while wasmkeep_storage::faults::held("alarm_scan") {

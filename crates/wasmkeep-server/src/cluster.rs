@@ -3087,6 +3087,24 @@ impl Cluster {
         self.lease_valid_now() && self.app_refusal().is_none()
     }
 
+    /// Whether the deploy with this `seq`, under which a map was held for a
+    /// restore, is still the current one. `Err`: it could not be read.
+    pub(crate) async fn hold_stands(&self, hold: Option<u64>) -> Result<bool, ()> {
+        let Some(seq) = hold else {
+            return Ok(true);
+        };
+        let app = crate::apps::AppRef::new(
+            Arc::clone(&self.store),
+            self.root.prefix(),
+            self.root.tenant(),
+            self.root.app(),
+        );
+        match tokio::time::timeout(Duration::from_secs(10), app.current()).await {
+            Ok(Ok(current)) => Ok(current.is_some_and(|current| current.seq == seq)),
+            Ok(Err(_)) | Err(_) => Err(()),
+        }
+    }
+
     /// Bounded request/staged object read, including the streaming body.
     pub(crate) async fn restore_object(&self, key: &str, cap: u64) -> Result<Vec<u8>, String> {
         use futures_util::StreamExt as _;

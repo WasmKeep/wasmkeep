@@ -3,10 +3,11 @@
 kills it on request: the node is this process's own child, so nothing else on
 the machine can be hit.
 
-    node.py --listen IP:PORT --allow IP[,IP...] --log FILE --events FILE -- BINARY serve ...
+    node.py --listen IP:PORT --allow IP[,IP...] --log FILE --events FILE [--data DIR] -- BINARY serve ...
 
 `POST /start`, `/kill` (SIGKILL) and `/stop` (SIGTERM, then wait) answer when
-done; `GET /` says whether the node runs. Each request must come from an
+done; `GET /` says whether the node runs. With --data, `POST /wipe` takes the
+stopped node's data directory away (renamed to DIR.gone-N): a disk lost. Each request must come from an
 address of --allow. Before a signal, the child's executable is checked against
 BINARY. --events gets one JSON line per start, signal and exit; an exit nobody
 asked for is `exit-unasked`, which fails the test. Standard library only.
@@ -52,6 +53,19 @@ class Node:
         code = child.wait()
         self.event("exit" if child.pid in self.asked else "exit-unasked", pid=child.pid, code=code)
 
+    def wipe(self, data):
+        with self.lock:
+            if self.running():
+                return 409, "running"
+            if not data:
+                return 409, "no --data"
+            n = 1
+            while os.path.exists(f"{data}.gone-{n}"):
+                n += 1
+            os.rename(data, f"{data}.gone-{n}")
+            self.event("wipe")
+            return 200, f"{data} is now {data}.gone-{n}"
+
     def signal(self, number, name):
         with self.lock:
             if not self.running():
@@ -73,6 +87,7 @@ def main():
     parser.add_argument("--allow", required=True)
     parser.add_argument("--log", required=True)
     parser.add_argument("--events", required=True)
+    parser.add_argument("--data")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -106,8 +121,10 @@ def main():
                 self.answer(*node.signal(signal.SIGKILL, "kill"))
             elif self.path == "/stop":
                 self.answer(*node.signal(signal.SIGTERM, "stop"))
+            elif self.path == "/wipe":
+                self.answer(*node.wipe(args.data))
             else:
-                self.answer(404, "start, kill or stop")
+                self.answer(404, "start, kill, stop or wipe")
 
         def log_message(self, *_):
             pass
@@ -116,6 +133,8 @@ def main():
     server = http.server.ThreadingHTTPServer((host, int(port)), Handler)
 
     def leave(*_):
+        # Once: a second signal would wait for the lock the first one holds.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         # The service is being stopped: the node goes with it, cleanly.
         node.signal(signal.SIGTERM, "stop")
         os._exit(0)

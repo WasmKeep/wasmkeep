@@ -200,6 +200,13 @@ would need to find the owner, which a request lets the cluster do.
   that lists it deletes it. A request is done long before that unless no
   node of the app serves the class, or none can hold the actor.
 
+**What the command refuses** (0.19), before it writes a request: the keeper of a
+sharded map ([ADR 0049](0049-sharding-on-the-directory.md)) and a directory
+([ADR 0040](0040-directory-broadcast-groups-and-the-reconnecting-room.md)) that name
+an actor whose history is there and is not a delete's own. It tells by the tables of
+the SDKs in the actor's database, not by a name. A node does not check: `app delete`
+and an actor's own `delete-self` are not concerned.
+
 **Who acts**, on each pass, at most 16 requests at a time per node, each
 in its own task:
 

@@ -16,7 +16,8 @@
 //!   own store) serves every acknowledged write.
 //! - The owner and the witness both killed: the actor answers 503 naming
 //!   its witness, then serves what the bucket holds once the loss is
-//!   accepted.
+//!   accepted. The owner back later keeps its file, which has the writes
+//!   given up: in place until the actor wakes there, set aside then.
 //! - The opt-in itself, on a deployed app: a deploy of a `peer-held` class
 //!   is refused until the upgrade is finalized, then accepted; the nodes
 //!   follow it, and the owner killed under writes loses nothing.
@@ -625,6 +626,9 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
         "1",
         "the writes held by both lost nodes are gone"
     );
+    // The history goes on, under the numbers of the writes given up.
+    let r = send(t.node(other).addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
 
     // The witness comes back with its disk: it says that what it has was given
     // up, not that a takeover may need it.
@@ -690,18 +694,22 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     let store: Arc<dyn ObjectStore> = t.flaky[0].clone();
     let a = node_configured("a", &data, &store, idle, &["t"], wasm, wall, "", peer_held).await;
     settle().await;
+    let files = wasmkeep_storage::ActorFiles::new(&own);
+    assert!(own.exists() && files.copies().unwrap().is_empty());
     request_move(&t.shared, "x", "a").await;
     let started = std::time::Instant::now();
     loop {
         let r = poll_get(a.addr, PATH).await;
         if r.status == 200 && r.node.as_deref() == Some("a") {
-            assert_eq!(r.body.trim(), "1", "the bucket's, not the old file's");
+            assert_eq!(r.body.trim(), "2", "the bucket's, not the old file's");
             break;
         }
         assert!(started.elapsed() < Duration::from_secs(20), "never moved");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let aside = folder.join("x.db.replaced");
+    let aside = files.copies().unwrap();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    let aside = files.with(&aside[0].1);
     assert_eq!(count(&aside), copied, "set aside whole");
     assert!(!logged(&["set aside the local database it replaced", "x.db"]).is_empty());
 }

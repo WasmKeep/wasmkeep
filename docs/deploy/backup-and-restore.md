@@ -907,9 +907,9 @@ Without this order, it can lose acknowledged writes, or a range's only copy, and
 is to fix them):
 
 - **Hold the map** (step 1).
-- **Wait 30 s.** A call already on its way can still arrive, and a held shard
+- **Wait 31 s.** A call already on its way can still arrive, and a held shard
   obeys it.
-- **Restore to a moment when no split or merge was running,** at least 30 s away
+- **Restore to a moment when no split or merge was running,** at least 31 s away
   from any begin or end in the keeper's `status`, which lists the last 64: a shard
   finishes its part a little after the keeper has written the end. The hold alone does not protect a shard
   put back in the middle of a change that its other side has finished: `check` is
@@ -941,10 +941,10 @@ is to fix them):
 - **Run `check` once more after the lift.** After a restore of the directory, a
   change that had one step left can end then, and leave a range that no shard
   serves though `check` was clean: it now says `unnamed`. Nothing is lost. Hold
-  the map again, wait 30 s as above, and run `repair`.
+  the map again, wait 31 s as above, and run `repair`.
 
 **To restore several actors of one map, do it one at a time,** under the same
-hold: put one back, run `check` and `repair` until clean, **wait 30 s**, then the
+hold: put one back, run `check` and `repair` until clean, **wait 31 s**, then the
 next. A call that `repair` gave up on can still arrive that late, and a held shard
 obeys it. Wait as long before you put the same actor back again. With
 several put back before one `repair`, an old copy on one shard can hide that
@@ -980,8 +980,8 @@ From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
 of a map in these cases, says why, and writes nothing:
 
 - the deployed configuration of the shards' class does not hold the map;
-- it does, but was deployed less than 30 s ago;
-- a split or a merge ran less than 30 s from the moment you chose, held or not. It
+- it does, but was deployed less than 31 s ago;
+- a split or a merge ran less than 31 s from the moment you chose, held or not. It
   then offers a moment before and one after, if this actor's history has them;
 - from 0.19: it is a shard, and a split, a merge or a move of `repair` has moved
   rows to or from it since the moment you chose, held or not. It then offers the
@@ -993,6 +993,21 @@ of a map in these cases, says why, and writes nothing:
   splits, expect this often:** the list keeps the last 256 requests, and the refused
   ones take places too, so a restore to an older moment will often need
   `--accept-old-rows`.
+  Its last state is let through, since that loses nothing: the request then names
+  that position, and if the shard has written before a node carries it out, it ends
+  as a conflict and changes nothing;
+- from 0.19: it is the directory, and a split or a merge has changed the map since the
+  moment you chose, or nobody can say. The shards do not go back with it: each still
+  serves what the later map gave it, the older one gives that to others, and `repair`
+  then takes healthy ranges out of service. A moment after the last change loses
+  nothing and is not refused. That is also the way out if it was put back already:
+  put it forward again.
+
+From 0.19 an actor that is **named** like a shard or a directory (`users.3`,
+`shard:users`), and whose database could not be read to tell whether it is one, is
+refused too. If the bucket did not answer, run the command again. If the actor is in no
+map, or is damaged and has to go back, give both `--accept-lost-writes` and
+`--accept-old-rows`.
 
 A split or a merge that was cancelled moved no rows, and does not count. The version
 of the map shows it. Where that does not show, as when the directory was itself put
@@ -1000,20 +1015,31 @@ back since, the command says that the change **may** have moved rows, and refuse
 It does so too where the directory's class has `writes = "peer-held"`: leave that
 class `strict`, the default.
 
-**Keep the clock of the machine that runs `wasmkeep backup` right** (NTP). With
-`actor restore --from`, the moment is the one at which the backup began, by that clock.
-More than 30 s fast, it can place a backup after a split or a merge that it does not
-hold.
+**From 0.19, deploy nothing until the restore is done.** The request, which can wait up
+to 50 minutes, is of the deploy that held the map: after another deploy or a rollback of
+the app the node refuses it and replaces nothing, since the hold may have been lifted
+in between. Hold the map and ask again. It does not see a hold that a node's own
+`--env` lifts.
+
+With `actor restore --from`, the moment is the one at which the backup began, by the
+clock of the archive's bucket, also with an `--at` after it. **Of a backup made before
+0.19 it is by the clock of the machine that made it:** if that was more than 31 s fast,
+the command can place the backup after a split or a merge that it does not hold. **A
+command before 0.19 judges a later `--at` as it stands,** though the rows are the
+backup's: a split that ran during the backup is then not seen. Give no `--at` later than
+the backup there.
 
 It knows such an actor by the tables in its database, and the changes by the
-actor's own state and the keeper's list. For the keeper and the directory, it says so
-when it cannot tell whether a change ran at the moment, and goes on. **It does not see a node's own `--env`, nor a secret:** a
+actor's own state and the keeper's list. For the keeper, it says so when it cannot
+tell whether a change ran at the moment, and goes on. So it does for the directory if
+the map of that moment is of a later version than the one it has now. **It does not see a node's own `--env`, nor a secret:** a
 `WASMKEEP_SHARD_HOLD` there wins over the deployed one, and can lift the hold.
 
 `--accept-old-rows` lets a shard go back to before its rows moved. It then serves
 the rows of that moment, or gives them away, and `check` cannot tell: only if what
 was written to them since is of no value, or if you know that no change has moved
-them. A moment within the 30 s before such a change needs `--accept-lost-writes` too.
+them. For the directory it gives the older map described above. A moment within the
+31 s before such a change needs `--accept-lost-writes` too.
 
 `--accept-lost-writes` restores in the other cases. The only restores that need it with
 the map held are those of [what is left to you](#what-is-left-to-you).
@@ -1125,7 +1151,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    other, so it can have the directory from just before a split or a merge was
    committed, and the shards from just after. Such a change ends once the hold is
    gone, and can leave a range that no shard serves. `check` then says `unnamed`.
-   Nothing is lost: hold the map again, wait 30 s, and run `repair`.
+   Nothing is lost: hold the map again, wait 31 s, and run `repair`.
 
 ### What is left to you
 
@@ -1417,10 +1443,9 @@ also delete it. Start the nodes again when the check has passed.
    write the secrets again with `wasmkeep secrets reset`.
 3. **Move each node's data directory aside** (`--data-dir`), or decide to
    keep it knowingly. A node replaces a local database that is not at the
-   bucket's head, keeping the old file as `<name>.db.replaced` (a later
-   copy never replaces it: it is kept as `<name>.db.replaced.1`, then
-   `.2` and on, each with its `-wal`, until the actor is deleted or you
-   remove them); a file that
+   bucket's head, keeping the old file as `<name>.db.replaced.<n>` (`n` is
+   the time in milliseconds; a copy never replaces another, and each stays
+   until the actor is deleted or you remove it); a file that
    is an exact copy of a point of the restored history is removed
    instead, since the bucket holds all of it. But for
    an actor the bucket knows nothing about, the local database becomes
@@ -1428,7 +1453,7 @@ also delete it. Start the nodes again when the check has passed.
    after the backup come back from disk, on whichever node has their
    file (once the app is finalized at 0.15 and its generation floor is
    above 0, as after any removal of an ended actor, such a file is set
-   aside as `<name>.db.replaced` instead).
+   aside as `<name>.db.replaced.<n>` instead).
 4. **Start the nodes** with `--bucket` naming the restored prefix, and
    with the same node ids as before. Not before the copy is complete: until
    `formats/` is there, nothing says that an app is encrypted. For such an

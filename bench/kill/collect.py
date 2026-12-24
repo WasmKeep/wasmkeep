@@ -134,18 +134,22 @@ def get(target, class_, path):
 
 def from_nodes(args):
     found = json.loads(pathlib.Path(args.actors).read_text(encoding="utf-8"))
+
+    def one(out, class_, name, target):
+        def read():
+            if class_ == "t":
+                return [f"{k} {get(target, class_, f'{name}/{k}').strip()}" for k in ("durable", "plain", "fired")]
+            if class_ == "room" or name.startswith("p"):
+                return get(target, class_, name).splitlines()
+            return get(target, class_, f"{name}/export").splitlines()
+        return write(out, class_, name, read)
+
     good = True
     for index, target in enumerate(args.target):
         out = pathlib.Path(args.out) / "abc"[index]
-        for class_, wanted in found.items():
-            for name in wanted:
-                def read(class_=class_, name=name, target=target):
-                    if class_ == "t":
-                        return [f"{k} {get(target, class_, f'{name}/{k}').strip()}" for k in ("durable", "plain", "fired")]
-                    if class_ == "room" or name.startswith("p"):
-                        return get(target, class_, name).splitlines()
-                    return get(target, class_, f"{name}/export").splitlines()
-                good &= write(out, class_, name, read)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            jobs = [pool.submit(one, out, c, n, target) for c, ns in found.items() for n in ns]
+            good &= all([j.result() for j in jobs])
     return good
 
 

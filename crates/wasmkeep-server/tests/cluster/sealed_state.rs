@@ -250,6 +250,44 @@ async fn eventually_some<T>(mut ask: impl AsyncFnMut() -> Option<T>) -> T {
     }
 }
 
+/// The file of an earlier holder is known for a copy of what the bucket holds
+/// by the checksum inside a sealed object, below the snapshot that the restore
+/// starts from: an actor that comes back leaves nothing set aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_object_says_that_the_bucket_holds_an_earlier_holders_file() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, _) = sealed_history(&store, 1, Use::Sealed).await;
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    // Nodes whose actors sleep after 300 ms, and wake where they are asked.
+    let node = async |id: &str, data: &tempfile::TempDir| {
+        let (idle, wall) = (Duration::from_millis(300), Duration::from_secs(30));
+        let sealing = seals(std::slice::from_ref(&key));
+        let adjust = |config: &mut ActorConfig| {
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.placement = false;
+            sealing(cluster);
+        };
+        let (at, wasm) = (data.path(), test_actor_wasm());
+        node_configured(id, at, &store, idle, &["t"], wasm, wall, "", adjust).await
+    };
+    let (a, b) = (node("a", &dirs[0]).await, node("b", &dirs[1]).await);
+    settle().await;
+    super::local_copies::works_on(&store, &a, "a", 1).await;
+    super::local_copies::works_on(&store, &b, "b", 1).await;
+
+    let files = wasmkeep_storage::ActorFiles::new(dirs[0].path().join(test_dir("t")).join("x.db"));
+    let at = wasmkeep_storage::claimed(&files).expect("a kept its file");
+    let above = format!("snapshot/{:016x}-", at.txid + 1);
+    let now = history(&store).await;
+    assert!(
+        now.iter().any(|(k, _)| k.as_ref().contains(&above)),
+        "{at:?}"
+    );
+    assert!(now.iter().all(|(_, body)| body.starts_with(b"WKSEAL")));
+    assert_eq!(x_on(&a).await, ("3".to_owned(), Some("a".to_owned())));
+    assert_eq!(files.copies().unwrap(), []);
+}
+
 /// A node without the key, which is also one with `--no-secrets`, claims
 /// nothing and answers 503; it says which secrets key it lacks, never a key. A
 /// node that has it takes the actors, also those asked of the first.

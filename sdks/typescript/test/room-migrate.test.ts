@@ -286,3 +286,32 @@ test(`a quiet room ${sockets ? "with" : "without"} sockets: ${sockets ? "an idle
     w.alarm("pusher/r");
     assert.equal(acked, 2, "the acknowledged publish reached the edge with no later publish");
 });
+
+/** A new instance per alarm, as on a node that lets the pusher hibernate before
+ * its last round: an empty group makes that round once, then none. */
+test("the pusher of an empty group falls silent though each round is a new instance", () => {
+    db.install(":memory:");
+    alarms.clearAlarm();
+    const w = new World();
+    w.add("directory/bg:r", defineDirectory());
+    w.add("edge/r.e1", defineEdge());
+    w.add("room/r", define());
+    const pusher = () => definePusher({ scaling: { directory: "directory/bg:r", edgeClass: "edge", capacity: 5 } });
+    w.add("pusher/r", pusher());
+    w.add("probe/p", { fetch: () => ({ status: 200 }) });
+    w.as("probe/p", () => new Client("room/r").publish([{ body: "hello" }]));
+    let woken = 0;
+    for (let i = 0; i < 40 && alarms.pending !== undefined; i++) {
+        // Later than the next 20 ms: it hibernates meanwhile.
+        if (alarms.pending > BigInt(Date.now() + 100)) {
+            woken++;
+            w.add("pusher/r", pusher());
+            // The room too: it opens an epoch when it wakes.
+            w.add("room/r", define());
+        }
+        w.alarm("pusher/r");
+    }
+    assert.equal(alarms.pending, undefined, `woken ${woken} times`);
+    assert.equal(woken, 1);
+    db.close();
+});

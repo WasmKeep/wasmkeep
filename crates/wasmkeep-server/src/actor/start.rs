@@ -518,6 +518,10 @@ impl ActorService {
                     witness.set_marker_dir(dir);
                 }
             }
+            tokio::spawn(reclaim::count_copies_loop(
+                Arc::downgrade(&service.inner),
+                storage.config().data_dir.join(&storage.state().dir),
+            ));
             tokio::spawn(reclaim::reclaim_loop(
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),

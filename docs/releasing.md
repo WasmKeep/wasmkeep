@@ -273,14 +273,15 @@ release's upgrade guide may say (below):
 
 ```bash
 ./scripts/mixed-version.sh            # from v0.17.6 to this checkout's version
-./scripts/mixed-version.sh v0.16.1    # or OLD_VERSION=v0.16.1
+./scripts/mixed-version.sh v0.18.2    # or OLD_VERSION=v0.18.2
 ```
 
 The checkout must report a different version from the old release. Each
 release adds its SHA-256, from its signed `SHA256SUMS`, to the script, and
 becomes the default.
 
-The old version must be 0.11.0 or later. It runs in one of two modes, by
+The old version must be 0.17.0 or later: for an older pair, use the script of
+the tag of its newer version. It runs in one of two modes, by
 the minor versions of the old release and of the checkout's build, and
 says which on its first line and in the report:
 
@@ -315,6 +316,15 @@ of nodes, alarms, secrets, env files, WebSocket room delivery, and
 CLIs run `deploy`, `secrets set`, `cluster drain` and `backup create`. Then,
 for the next minor version, every phase counting in the exit status:
 
+- **Writes held by a peer.** Before the rest, and between two patches too, on three
+  nodes of its own ([`peer-held.py`](../scripts/mixed-version/peer-held.py)): a
+  `peer-held` class is written to without a pause while each node is drained,
+  stopped and replaced. An old owner, then a new one, is killed while writes that it
+  acknowledged are on a witness alone, of either version, and a node of the other
+  version takes over from it. Every acknowledged write must be there once, on each node
+  and in the bucket. Then one tail is given up for good, and the check must miss
+  exactly those writes. `MIXED_VERSION_ONLY=peer-held` runs this phase alone, in
+  about five minutes; that is no pass of the check.
 - **Back and forward.** One node returns to the old release and goes up
   again, with the same checks, before anything is finalized.
 - **The gate**, on each format or key that the new minor version brings, if

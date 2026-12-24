@@ -715,6 +715,16 @@ recorded the delete in the bucket; otherwise it exits non-zero and the
 cluster keeps trying until the request is an hour old. Running it again is
 safe ([ADR 0028](adr/0028-actors-that-end.md)).
 
+It refuses the **keeper of a sharded map, and any directory, while an actor that
+they name is still there**: without them nobody finds that actor any more, though its
+rows stay in the bucket. Delete the actors they name first, or the whole app with
+`wasmkeep app delete`, which this does not concern. `--accept-orphans` deletes one all
+the same. To see what an actor is, the command first reads its newest state from the
+bucket, a few requests, unless that is over 16 MiB, which no directory is. A script
+that deletes thousands of ordinary actors saves the time and the traffic with
+`--accept-orphans`. Of an app that is encrypted in the bucket it needs `--secrets-key` for
+that. Where it cannot read, it says that it did not check, and goes on.
+
 Every node of the app reads the requests once per heartbeat (3 s):
 
 - **The node that holds the actor** (resident, or a room that hibernated
@@ -832,9 +842,9 @@ that node starts:
    without those writes, and only its application knows what they mean now.
 
 Once the node runs, the actor may come back to it. Its restore then sets the old
-file aside, whole, as `NAME.db.replaced` (`.replaced.1` and so on if there is one
-already), and logs `set aside the local database it replaced` with the file's path.
-That line is not proof of a loss: an ordinary return leaves such copies too. Keep
+file aside, whole, as `NAME.db.replaced.N` (`N` is the time in milliseconds), and
+logs `set aside the local database it replaced` with the file's path.
+That line is not proof of a loss: an actor back after a long time leaves such copies too. Keep
 one of an actor whose loss was accepted until it was looked at.
 
 ### A tenure that gets its level back

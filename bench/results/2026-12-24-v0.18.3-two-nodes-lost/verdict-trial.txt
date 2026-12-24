@@ -1,0 +1,16 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+110,back,ca,FAIL,3,0,0,0,0,0
+  gate 6: end, node a, ledgerh/r110-0: 134 acknowledged and missing: ['w110-0-363', 'w110-0-364', 'w110-0-365', 'w110-0-366', 'w110-0-367']
+  gate 6: end, node b, ledgerh/r110-0: 134 acknowledged and missing: ['w110-0-363', 'w110-0-364', 'w110-0-365', 'w110-0-366', 'w110-0-367']
+  gate 6: end, node c, ledgerh/r110-0: 134 acknowledged and missing: ['w110-0-363', 'w110-0-364', 'w110-0-365', 'w110-0-366', 'w110-0-367']
+  gate 6: bucket at the end, ledgerh/r110-0: 134 acknowledged and missing: ['w110-0-363', 'w110-0-364', 'w110-0-365', 'w110-0-366', 'w110-0-367']
+111,late,ba,FAIL,5,5,133,3182,1946,92
+  gate 5: end, node a, ledgerh/r111-0: came back after the loss was accepted: ['w111-0-426']
+  gate 5: end, node b, ledgerh/r111-0: came back after the loss was accepted: ['w111-0-426']
+  gate 5: end, node c, ledgerh/r111-0: came back after the loss was accepted: ['w111-0-426']
+  gate 5: bucket at the end, ledgerh/r111-0: came back after the loss was accepted: ['w111-0-426']
+112,back,cb,PASS,2,0,0,0,0,0
+113,gone,ac,PASS,1,1,3,114,76,3
+114,late,ab,PASS,2,2,53,1693,1681,30
+totals: both 13, lost 189, actors_that_lost 8, numbers_given_twice 125, waited_with_one 0, acknowledged 41306
+RESULT FAIL: 2 rounds

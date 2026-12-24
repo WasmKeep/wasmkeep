@@ -149,6 +149,13 @@ pub fn wake_position() -> Option<Position> {
             })
         });
     KEPT.set(Some(p));
+    // It is stored as the pusher goes idle, with an alarm at most `SAFETY_ROUND`
+    // later. If that alarm woke this instance, its round is the safety round: not
+    // to be asked for again, by each instance after the last, while the group is
+    // empty.
+    if p.is_some() {
+        SAFE.set(p);
+    }
     p
 }
 /// Stores or clears the idle position when it changes. A failed write is
@@ -207,7 +214,12 @@ pub(super) fn idle(source: &mut impl Source, result: RoundResult, now: u64) {
                 .is_some_and(|d| d.e != h.e || d.n != h.head)
             {
                 keep(20);
-            } else if result.delivered.is_some() && SAFE.get() != result.delivered {
+            } else if result
+                .delivered
+                .is_some_and(|d| SAFE.get().is_none_or(|s| s.n != d.n))
+            {
+                // By the number alone: a room that wakes opens an epoch, and that
+                // is no message whose poke could be lost.
                 SAFE.set(result.delivered);
                 keep(SAFETY_ROUND.min(idle_ms));
             } else if result.occupied {

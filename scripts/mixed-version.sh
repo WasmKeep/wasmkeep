@@ -12,77 +12,34 @@
 # `cluster status` agree. While the cluster is mixed, both CLIs deploy,
 # seal secrets, drain a node and make a backup.
 #
-# From 0.9.0 it is the proof of ADR 0043 (section 8), and goes on:
+# It is the proof of ADR 0043 (section 8), and goes on:
 # - back and forward: one node returns to the old release and goes up
 #   again, with the same checks, before anything is finalized;
 # - tracing (ADR 0044): two new nodes export to a collector this script
 #   runs, with --trace-sample 0. A client's `traceparent ...-01` forwarded
 #   by a node of the old release is not followed; through a new node that
 #   trusts it, it is, on both nodes;
-# - edges return home (ADR 0040, section 14, from 0.10.0): after every
+# - edges return home (ADR 0040, section 14): after every
 #   step each new node's rebalance pass is paused while a node of the
 #   old release runs a minor version apart, and its moves and
 #   the cold sockets its edges' homes took (old homes included) are noted;
-# - writes held by a peer (ADR 0046, from a new side of 0.12): the app is
-#   switched to the recorded-head format before its first node starts. A
-#   deploy of a class with `writes = "peer-held"` (manifest 9) is refused
-#   beside a node of the old release, naming it; with every node new it is
-#   refused naming the floor; after `cluster upgrade finalize` it is
-#   accepted, and a new tenure of that class names a witness. Until then
-#   no ownership record the old node could meet names one (only strict
-#   writes). The returning old node stops on the floor after the
-#   finalize, and on manifest 9 once it is current (it reads the current
-#   manifest before the floor), as the older release does;
-# - no record written twice before the finalize (ADR 0046, from a new side
-#   of 0.13): a holder writes its own ownership record a second time, or
-#   takes its level back on its witness, only once the app's floor is at
-#   0.13. With an old side of 0.12 the counter's class is deployed
-#   `peer-held` on the old cluster, before the roll, and every later deploy
-#   keeps it so; a few actors of it are written to through each node's
-#   swap, so tenures held by a new node lose their witness and see it
-#   return. Beside a node of the old release, and with every node new
-#   before the finalize, each node's counters of both are at zero, with
-#   records that name a witness (it fails without one rather than pass
-#   empty: a tenure must have kept its holder and generation through a
-#   swap of its witness). After the finalize, the witness of a fresh
-#   tenure is drained under writes: its holder's counters rise (its record
-#   written again, or its level resumed) and the tenure is the same;
-# - move request ids (ADR 0017, amendment of 2026-12-10, from a new side
-#   of 0.14): with every node new, before the finalize, two `actor move`
-#   of one actor exit 0 and leave the key without an id that the old
-#   release reads; after it they exit 0 and leave one key, the second's,
-#   `<target>.<id>`, which the returning old node never reads (it stops on
-#   the floor);
-# - asset names protected across deploys (ADR 0030, amendment of
-#   2026-12-11, from a new side of 0.14): with every node new, before the
-#   finalize, an immutable name whose prefix is dropped can then change
-#   its bytes (0.13.1's check, one version back) and every index stays
-#   `wasmkeep-assets 1`, which the old release reads; after it the change
-#   is refused and the name is carried in a `wasmkeep-assets 2` index,
-#   which the returning old node never reads (it stops on the floor);
-# - ended actors' records removed (ADR 0054, from a new side of 0.15):
-#   with every node new, before the finalize, an actor deleted through
-#   the new CLI leaves no `ended/` entry and keeps its record, which the
-#   old release reads; after it, `cluster records backfill` finds that
-#   actor, the nodes remove its record and last history, and a request
-#   creates it again above the generation it had (the nodes run with a
-#   test age of 45 s, the least the option takes);
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
-#   from a new side of 0.10): beside a node of the old release, the
+#   in every release since 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
 #   keeps one released a minute before;
 # - removal cases: a leftover format-2 heartbeat across the first new
 #   node's start, with both versions serving, and forget deleting it by
 #   key; restore below floor 0.10 into a registered app refuses without
-#   writes; a dormant uncleaned app refuses the new node, then serves
-#   after `cluster markers clean`, above the marker's seed (from a new
-#   side of 0.15, which has no such command: the refusal names 0.14, the
-#   new CLI has no `cluster markers`, and the old CLI cleans);
-# - one change marker per app (ADR 0028, amendment of 2026-12-18, from a
-#   new side of 0.17): in a side app deployed by the old CLI, whose floor
-#   is therefore the old minor version, node d of the new side serves; an
-#   `app delete` by the old CLI, which writes no marker, stops node d
-#   within a few seconds, as before the marker;
+#   writes; a dormant app whose lease markers were never cleaned refuses
+#   the new node, naming the command of 0.14, then serves once they are,
+#   above the marker's seed;
+# - writes held by a peer (ADR 0046): before all that, on three nodes of its
+#   own (scripts/mixed-version/peer-held.py). A `peer-held` class is written to
+#   without a pause, each write with an id, while each node is drained, stopped
+#   and replaced. An old owner and a new one are killed with acknowledged writes
+#   that only a witness holds, of either version, and a node of the other
+#   version takes over from it. Every acknowledged write is there once, on each
+#   node and in the bucket; then a tail is given up, and the check must miss it;
 # - incarnations and `actor restore` (ADR 0049, amendment of 2026-12-22,
 #   from a new side of 0.18): beside a node of the old release, a call
 #   between two new nodes carries the caller's incarnation and one to or
@@ -104,16 +61,15 @@
 # - the skew check (ADR 0043, section 5) with a started node: node d of
 #   the new side, started into a side app beside a live heartbeat two
 #   minor versions below, is never ready, names it and writes no lease;
-# - the finalize with no live node (ADR 0043, "Not settled" 10, from
-#   0.9.2): the side app's only node stopped on the old release refuses
+# - the finalize with no live node (ADR 0043, "Not settled" 10): the side app's only node stopped on the old release refuses
 #   it, naming that node; stopped on the new one, it is accepted, and the
 #   old release then stops on that app's floor.
 #
 # Two modes, by the two binaries' minor versions:
-# - the next minor version (0.12 beside v0.11.x): everything above. A new
+# - the next minor version (0.19 beside v0.18.x): everything above. A new
 #   side two minor versions or more ahead is refused: a cluster is
 #   upgraded one minor version at a time;
-# - the same minor version (a patch release: 0.11.1 beside v0.11.0): the
+# - the same minor version (a patch release: 0.18.2 beside v0.18.1): the
 #   upgrade under load, the four paths below, one node back and up again,
 #   and both CLIs on the mixed cluster. Nothing is gated between two
 #   patches of one minor version, so the gate, the returning old node, the
@@ -123,10 +79,10 @@
 # The new side's version. A gated format is written only by a `wasmkeep`
 # of the next minor version, and a build of this checkout reports the
 # workspace version, which the release's pull request bumps. Until then,
-# MIXED_VERSION_NEW_VERSION=0.12.0 builds the new side with the test-only
+# MIXED_VERSION_NEW_VERSION=0.19.0 builds the new side with the test-only
 # feature `test-version` of wasmkeep-cluster and WASMKEEP_TEST_VERSION
 # (see its build.rs), into its own target directory: it reports
-# `0.12.0+test.<commit>`. Without the variable the plain release build is
+# `0.19.0+test.<commit>`. Without the variable the plain release build is
 # used and nothing is overridden: the next-minor mode once the workspace
 # version is ahead of OLD_VERSION, the same-minor mode otherwise.
 #
@@ -142,7 +98,7 @@
 #
 # Exit status: 0 when every check passed, in every phase; 1 when
 # one failed; 2 when the old version cannot be used (no pinned SHA-256,
-# or more than one minor version below the new side).
+# or older than 0.17, or not the minor version before the new side).
 #
 # Usage: scripts/mixed-version.sh [OLD_VERSION]
 #   OLD_VERSION (argument or variable, default v0.17.6): the release the
@@ -152,36 +108,17 @@
 #   MIXED_VERSION_NEW_VERSION (unset): the version the new side is built
 #   to report, X.Y.Z (the test-only override above). Unset: this
 #   checkout's own version.
-#   MIXED_VERSION_OLDER_VERSION (v0.10.1 when OLD_VERSION is v0.11.x,
-#   else none): an older
-#   release, started once after the finalize (next-minor mode): it must
-#   stop on the gated manifest it cannot read (8 beside v0.8.x, 9 beside
-#   v0.11.x), else on the floor.
-#   It needs a pinned SHA-256.
-#   MIXED_VERSION_CONNECTOR (default enabled, as this build carries it): whether the new side carries
-#   the connector of ADR 0032 (`enabled`) or only reads its manifest lines
-#   and secrets scope (`absent`). From 0.13 beside 0.12.x, a deploy with
-#   `[connections]` and a `secrets set --connection` are refused beside
-#   the old node, naming it and `connect`; before the finalize they are
-#   refused naming the floor (enabled) or the release that carries the
-#   connector (absent); after it the deploy is accepted in manifest format
-#   10 and the returning old node stops on it (enabled), or refused again
-#   naming the release (absent). From 0.14 beside 0.13.x (enabled), a
-#   deploy with a `kind = "redis"` connection is refused beside the old
-#   node, naming it, then before the finalize naming the floor, and
-#   accepted after it. From 0.15 beside 0.14.x (enabled), the same for a
-#   `kind = "mysql"` connection and a `kind = "nats"` one, and for a
-#   postgres connection with `transaction-timeout-ms` (the binding of
-#   transactions across calls, a connection key of 0.15).
-#   From 0.15 to 0.16 the same for `pool-total` and `allow-connection`:
-#   after the finalize every node shows its pool claim for the first
-#   deploy and runs the version with the narrowed list for the second.
+#   MIXED_VERSION_OLDER_VERSION (unset): a release two minor versions below
+#   the new side, started once after the finalize (next-minor mode): it must
+#   stop on the floor. It needs a pinned SHA-256.
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
-#   of the side app), moto BASE+50, BASE+60 for the env file probe and
-#   BASE+70 for the trace collector.
+#   of the side app), moto BASE+50, BASE+60 for the env file probe,
+#   BASE+70 for the trace collector and BASE+81..89 for the peer-held nodes.
 #   MIXED_VERSION_IDLE_SECS (default 15): the nodes' --idle-timeout-secs,
 #   short so that a room and its pusher leave memory within a minute.
+#   MIXED_VERSION_ONLY=peer-held: that phase alone, about five minutes. It is
+#   no pass of the check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -189,14 +126,6 @@ root=$PWD
 # The SHA-256 of each known release's wasmkeep-<v>-x86_64-unknown-linux-gnu.tar.gz,
 # as its SHA256SUMS asset lists it. Add the next release here.
 declare -A PINNED_SHA256=(
-  [v0.10.1]=3318e487bb698616d621aad8ac6a906a36d2012b8eaaa6aa56067c93a005e7ce
-  [v0.11.0]=cdbd9c745696db0461622bf5938d967845d755f7cc259d529be8588eed53d0a8
-  [v0.12.0]=62c8f3f1aeadb7472ad3d216377e0b879c1bfa73ea9ec4c78e9002feca87e513
-  [v0.13.1]=11f0e561829fc076e9a9ca1a3fb6637fce166b9ebb77dd568b92061e6bec71c1
-  [v0.14.0]=d0ce05565719fbc681290610f1124bebce23db9563e7c437eed41d5d70c0c62a
-  [v0.14.1]=270bb4cdba7050ab41765da287593dd82477b4ceab0dbf20f76ec72fe1e1f34f
-  [v0.15.0]=5fbdae7cec10dee46b8d6784877f3f3b8ceec83f0ec08ca03edef80cc2baef09
-  [v0.15.1]=8e017d24e8341c4765de9bd9cbb657af29c9d6a104864ace10d581d48924270d
   [v0.16.0]=a19399b54eb1d0e81fe43e4c54ac49a9c55a58a92ea1cd942d708811faf9c5ad
   [v0.16.1]=f591939bfac09531690ca86c2e49b3144f7393c9b355562d0b7d86e0c93e93f7
   [v0.17.0]=d9878d5b1a7e35ac16e5fa7f768030a5ed15e6125774989312ece005276a29c9
@@ -221,9 +150,6 @@ if [ -z "$OLD_SHA256" ]; then
     "OLD_SHA256=<the hash of $OLD_ASSET from the release's SHA256SUMS>" >&2
   exit 2
 fi
-# Whether VERSION is older than 0.8.0, which first refused an env file
-# its group can read.
-before_080() { [ "$(printf '%s\n0.8.0\n' "$1" | sort -V | head -1)" != 0.8.0 ]; }
 MOTO_VERSION=5.2.5
 idle_secs=${MIXED_VERSION_IDLE_SECS:-15}
 APP=mv/test
@@ -253,7 +179,11 @@ done
 port[d]=$((base + 4)); cport[d]=$((base + 14)); mport[d]=$((base + 24))
 moto_port=$((base + 50))
 sink_port=$((base + 70))
-for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port"; do
+held_base=$((base + 80))
+only=${MIXED_VERSION_ONLY:-}
+case $only in ''|peer-held) ;; *) echo "MIXED_VERSION_ONLY is peer-held or unset, not '$only'" >&2; exit 2 ;; esac
+for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port" \
+  $(seq $((held_base + 1)) $((held_base + 9))); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
     echo "port $p is in use: set MIXED_VERSION_PORT_BASE" >&2; exit 1
   fi
@@ -354,111 +284,25 @@ if [ $gated = 1 ]; then
     echo "the new side is $new_minor, not the minor version after $old_minor ($old_next):" \
       "a cluster is upgraded one minor version at a time" >&2; exit 2; }
 fi
-# Gate the format introduced by the new minor version.
-gate_manifest=0
-gate_peer_held=0
-gate_connect=0
-gate_redis=0
-gate_mysql=0
-gate_nats=0
-gate_pgtx=0
-gate_hosts=0
-gate_pooltotal=0
-gate_allowconnection=0
-connector=${MIXED_VERSION_CONNECTOR:-enabled}
-case $connector in enabled|absent) ;; *) echo "MIXED_VERSION_CONNECTOR is enabled or absent, not '$connector'" >&2; exit 2 ;; esac
-if [ $gated = 1 ]; then
-  minor_ge "$old_minor" 0.9 || gate_manifest=1
-  # Writes held by a peer (ADR 0046, manifest 9): from 0.12.
-  if minor_ge "$new_minor" 0.12 && ! minor_ge "$old_minor" 0.12; then gate_peer_held=1; fi
-  # Connections (ADR 0032, manifest 10 and the `_connection` scope): from
-  # 0.13.
-  if minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13; then gate_connect=1; fi
-  # The Redis connector (ADR 0032, section 4, the word `connect-redis`):
-  # from 0.14, when the new side carries connectors.
-  if minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14 && [ "$connector" = enabled ]; then
-    gate_redis=1
-  fi
-  # The MySQL connector (ADR 0032, section 4, the word `connect-mysql`):
-  # from 0.15, when the new side carries connectors.
-  if minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15 && [ "$connector" = enabled ]; then
-    gate_mysql=1
-  fi
-  # The NATS connector (the word `connect-nats`): from 0.15, the same.
-  if minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15 && [ "$connector" = enabled ]; then
-    gate_nats=1
-  fi
-  # Transactions across calls (the word `connect-postgres-transactions`,
-  # and a binding's `transaction-timeout-ms`, a connection key of 0.15):
-  # from 0.15, the same.
-  if minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15 && [ "$connector" = enabled ]; then
-    gate_pgtx=1
-  fi
-  # A connection URL with several hosts (ADR 0032, amendment of
-  # 2026-12-12): from 0.15, when the new side carries connectors.
-  if minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15 && [ "$connector" = enabled ]; then
-    gate_hosts=1
-  fi
-  # A pool total for the whole cluster (ADR 0055, the connection key
-  # `pool-total` and the word `pool-total`): from 0.16, when the new side
-  # carries connectors.
-  if minor_ge "$new_minor" 0.16 && ! minor_ge "$old_minor" 0.16 && [ "$connector" = enabled ]; then
-    gate_pooltotal=1
-    # A binding's allow-connection (ADR 0032, amendment of 2026-12-15)
-    # has the same floor, with just the word `connect`.
-    gate_allowconnection=1
-  fi
-fi
-# A holder's second write of its record (ADR 0046): from a floor of 0.13.
-gate_rewrite=0
-if [ $gated = 1 ] && minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13; then gate_rewrite=1; fi
-# A move request's id in its key (ADR 0017, amendment of 2026-12-10):
-# from a floor of 0.14.
-gate_move_ids=0
-if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14; then gate_move_ids=1; fi
-# Asset names protected across deploys, `wasmkeep-assets 2` (ADR 0030,
-# amendment of 2026-12-11): from a floor of 0.14.
-gate_protected=0
-if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14; then gate_protected=1; fi
-# The removal of ended actors' records (ADR 0054): from a floor of 0.15.
-gate_removed=0
-if [ $gated = 1 ] && minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15; then gate_removed=1; fi
-# One change marker per app (ADR 0028, amendment of 2026-12-18): nodes
-# rely on it from a floor of 0.17.
-gate_marker=0
-if [ $gated = 1 ] && minor_ge "$new_minor" 0.17 && ! minor_ge "$old_minor" 0.17; then gate_marker=1; fi
-# Incarnations on calls, and operator restores that count in them (ADR
-# 0049, amendment of 2026-12-22): a capability word, from 0.18.
+# What a minor version brings is checked beside the one before it. A new
+# format gets its `gate_` here, and its phases below; the gates of 0.10 to
+# 0.17 went once no old side could meet them (they are in the script of
+# v0.18.2).
 # A restored actor's wait (ADR 0058, section 1.2): a capability word and the
 # request's third version, from 0.19.
 gate_restore_wait=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.19 && ! minor_ge "$old_minor" 0.19; then gate_restore_wait=1; fi
+# Incarnations on calls, and operator restores that count in them (ADR
+# 0049, amendment of 2026-12-22): a capability word, from 0.18.
 gate_incarnations=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.18 && ! minor_ge "$old_minor" 0.18; then gate_incarnations=1; fi
-# Then the old side is 0.12, which has `peer-held`: the counter's class is
-# deployed so on the old cluster and stays so through the roll. An older
-# old side keeps its path: the class turns `peer-held` after the finalize.
-held_flag=()
-if [ $gate_rewrite = 1 ] && minor_ge "$old_minor" 0.12; then held_flag=(--writes t=peer-held); fi
-held_early() { [ ${#held_flag[@]} -gt 0 ]; }
-# This checkout's nodes read no per-actor marker, whatever version they
-# report (ADR 0045, section 6, as built in 0.11): they refuse an app whose
-# markers are not cleaned, so `cluster markers clean` runs before the first
-# node is upgraded, as `cluster upgrade status` says, and an uncleaned app
-# is refused at the end. The supported old side is 0.11 or later.
-markers_required=1
-minor_ge "$old_minor" 0.11 || {
-  echo "the old side is $old_minor: this checkout's nodes read no per-actor marker and start" \
-    "only on an app whose markers were cleaned, which needs the floor 0.10. Start from" \
-    "v0.11.x" >&2; exit 2; }
-# v0.10.1 remains the older release beside v0.11.x: after the finalize
-# it must stop on the floor before any gated manifest is deployed.
+# A node of this checkout starts beside the minor version before its own
+# (ADR 0043, section 5), and serves an app finalized there: 0.17 at least.
+minor_ge "$old_minor" 0.17 || {
+  echo "the old side is $old_minor: this checkout runs beside 0.17 or later. For an older pair," \
+    "use the script of the newer version's tag" >&2; exit 2; }
 older_bin=""; older_short=""
-case $OLD_VERSION in
-  v0.11.*) older_default=v0.10.1 ;;
-  *) older_default="" ;;
-esac
-OLDER_VERSION=${MIXED_VERSION_OLDER_VERSION-$older_default}
+OLDER_VERSION=${MIXED_VERSION_OLDER_VERSION:-}
 if [ $gated = 1 ] && [ -n "$OLDER_VERSION" ]; then
   [ -n "${PINNED_SHA256[$OLDER_VERSION]:-}" ] || {
     echo "no SHA-256 pinned for MIXED_VERSION_OLDER_VERSION $OLDER_VERSION" >&2; exit 2; }
@@ -513,18 +357,20 @@ guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling"
 guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front"
 guest crates/wasmkeep-server/tests/guests/room-scaling
 guest crates/wasmkeep-server/tests/guests/test-actor
+guest bench/ledger
 rel=target/wasm32-wasip2/release
 old_room=$old_src/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scaling_guest.wasm
 old_front=$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front/$rel/room_scaling_front.wasm
 new_room=$root/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scaling_guest.wasm
 test_actor=$root/crates/wasmkeep-server/tests/guests/test-actor/$rel/test_actor.wasm
+ledger=$root/bench/ledger/$rel/ledger.wasm
 
 # ---------------------------------------------------------------- the run
 : > "$report"
-moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=; held_writer=
+moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=; held_pid=
 cleanup() {
   local n
-  for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid $held_writer; do kill "$p" 2>/dev/null || true; done
+  for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid $held_pid; do kill "$p" 2>/dev/null || true; done
   for n in "${NODES[@]}" d; do
     [ -z "${pid[$n]:-}" ] || kill -9 "${pid[$n]}" 2>/dev/null || true
   done
@@ -590,11 +436,6 @@ declare -A extra_new=(
   [c]="")
 # Between two patches of one minor version the tracing phase is not run.
 [ $gated = 1 ] || extra_new=([a]="" [b]="" [c]="")
-# Ended records old after 45 s, not a day, so a removal is seen here: the
-# least the hidden option takes is the late-request bound, 40 s (#611).
-if [ $gate_removed = 1 ]; then
-  for n in a b c; do extra_new[$n]="${extra_new[$n]} --ended-record-age-ms-for-tests 45000"; done
-fi
 start_node() { # start_node ID BINARY
   local n=$1 b=$2 more=""
   [ "$b" != "$new_bin" ] || more=${extra_new[$n]}
@@ -726,69 +567,11 @@ pin_actor() { # pin_actor NAME ID
 }
 pin() { pin_actor "at-$1" "$1"; }
 
-# The last key segment of each move request of test-actor NAME (`t/NAME`),
-# listed from moto: `<target>`, or `<target>.<id>` from the floor at 0.14.
-move_keys() { # move_keys NAME
-  local hex; hex=$(printf %s "$1" | od -An -tx1 | tr -d ' \n')
-  curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=state/mv/test/moves/t/$hex/" \
-    | grep -o '<Key>[^<]*</Key>' | sed 's/<\/Key>$//; s/.*\///' | sort | tr '\n' ' '
-}
-# Two `actor move` of test-actor NAME, one after the other, to a node id
-# nobody has (`--force`: no node acts on it; it expires in 5 minutes):
-# their exit statuses in MV1 and MV2, the keys left in MVKEYS.
-move_twice() { # move_twice NAME
-  run_cli "move-$1-1" new actor move --app "$APP" --bucket "$BUCKET" "t/$1" --to mv-nobody --force
-  MV1=$RC
-  run_cli "move-$1-2" new actor move --app "$APP" --bucket "$BUCKET" "t/$1" --to mv-nobody --force
-  MV2=$RC
-  MVKEYS=$(move_keys "$1")
-}
-
 # The keys under PREFIX (from the bucket's root), listed from moto, on one
 # line.
 bucket_keys() { # bucket_keys PREFIX
   curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=$1" \
     | grep -o '<Key>[^<]*</Key>' | sed 's/^<Key>//; s/<\/Key>$//' | tr '\n' ' '
-}
-# Line N of the object KEY, read from moto (signed, as `s3` explains).
-bucket_line() { # bucket_line KEY N
-  s3obj "$1" | sed -n "$2p"
-}
-
-# An assets-only deploy by the new CLI of one file, `static/NAME.js`
-# holding BODY, under the immutable prefix `static/` or not.
-assets_deploy() { # assets_deploy STEP NAME BODY IMMUTABLE (0 or 1)
-  local dir="$run/assets/$1" imm=()
-  mkdir -p "$dir/static"
-  printf '%s\n' "$3" > "$dir/static/$2.js"
-  [ "$4" = 0 ] || imm=(--assets-immutable static/)
-  run_cli "$1" new deploy --no-project --app "$APP" --bucket "$BUCKET" --assets "$dir" "${imm[@]}" --yes
-}
-# How many of the app's assets indexes are of the first form and of the
-# second (`wasmkeep-assets 1`, `2`), listed and read from moto: "N1 N2".
-# The listing may be unsigned; each object is read signed (`s3obj`), or
-# moto answers 403 and no index is counted.
-index_forms() {
-  local key one=0 two=0
-  for key in $(curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=apps/mv/test/_assets/index/" \
-      | grep -o '<Key>[^<]*</Key>' | sed 's/^<Key>//; s/<\/Key>$//'); do
-    case $(s3obj "$key" | head -n 1) in
-      "wasmkeep-assets 1") one=$((one + 1)) ;;
-      "wasmkeep-assets 2") two=$((two + 1)) ;;
-    esac
-  done
-  echo "$one $two"
-}
-# Three assets deploys of `static/NAME.js` (#487): immutable with `one`,
-# then without the prefix and the same bytes, then other bytes: their
-# exit statuses in PN, the third's message in OUT, and the indexes of
-# each form after them in PN1 and PN2.
-protected_name() { # protected_name STEP NAME
-  local forms
-  assets_deploy "$1-1" "$2" one 1; PN=$RC
-  assets_deploy "$1-2" "$2" one 0; PN="$PN|$RC"
-  assets_deploy "$1-3" "$2" two 0; PN="$PN|$RC"
-  forms=$(index_forms); PN1=${forms% *}; PN2=${forms#* }
 }
 
 # ---------------------------------------------------------------- checks
@@ -849,7 +632,6 @@ words() { status_json | jq -r --arg n "$1" '.nodes[] | select(.id == $n and .liv
 # finalized: the old CLI is then judged in its own step): three live, each
 # node serving on the version it runs.
 status_clis="new old"
-retired_heartbeat_present=0
 check_status() {
   local cli out
   for cli in $status_clis; do
@@ -858,11 +640,7 @@ check_status() {
     local live who
     who="$( [ "$cli" = new ] && echo "new CLI" || echo "$old_short CLI")"
     live=$(printf '%s\n' "$out" | grep -Eo '^[0-9]+ of [0-9]+ nodes live' || true)
-    local expected="3 of 3 nodes live"
-    if [ "$cli" = old ] && [ "$old_minor" = 0.11 ] && [ "$retired_heartbeat_present" = 1 ]; then
-      expected="3 of 4 nodes live"
-    fi
-    if [ "$live" = "$expected" ]; then pass "cluster status ($who): $live"
+    if [ "$live" = "3 of 3 nodes live" ]; then pass "cluster status ($who): $live"
     else fail "cluster status ($who): '${live:-no summary}'"; fi
     for n in "${NODES[@]}"; do
       local line v
@@ -1192,98 +970,12 @@ bg_pub_stop() {
 }
 
 # Drain, stop, swap, start, ready, undrain, status.
-# Writes to six actors of the peer-held class, each by a loop of its own
-# (one write, at most 3 s, then 1 s), through a node other than ID, from
-# before ID drains until it serves again: their tenures stay resident (an
-# idle one is released after 15 s, and its next tenure would name a
-# witness that is there), so those held on another node that name ID lose
-# their witness under writes and see it return. Answers are not judged
-# here (a hand-over answers 503): what a tenure went through is read from
-# its record, before and after ([`held_tenure`]).
-held_prefix=roll
-held_writers=()
-held_writes_start() { # held_writes_start ID
-  local n via="" prefix=$held_prefix k
-  for n in "${NODES[@]}"; do [ "$n" = "$1" ] || { via=$n; break; }; done
-  for k in 1 2 3 4 5 6; do
-    # Its request or its sleep runs as a child it waits for, so a SIGTERM
-    # is handled at once: the loop ends that child and reaps it before it
-    # exits, and nothing of it outlives the stop.
-    ( child=
-      trap '[ -z "$child" ] || { kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; }; exit 0' TERM
-      while :; do
-        curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:${port[$via]}/actor/t/$prefix-$k/durable" &
-        child=$!; wait "$child" || true
-        sleep 1 &
-        child=$!; wait "$child" || true
-      done ) &
-    held_writers+=($!); held_writer="${held_writers[*]}"
-  done
-}
-# Each loop, which ends and reaps the request or sleep it is in.
-held_writes_stop() {
-  local p
-  for p in "${held_writers[@]}"; do kill "$p" 2>/dev/null || true; done
-  for p in "${held_writers[@]}"; do wait "$p" 2>/dev/null || true; done
-  held_writers=(); held_writer=
-}
-# The record of t/NAME while it is held, whatever it names: "HOLDER
-# GENERATION WITNESS", the witness `-` for none.
-held_record() { # held_record NAME
-  s3obj "state/$APP/owners/t/$1" | awk '
-    NR == 2 { holder = $1 } NR == 3 { generation = $1 }
-    $1 == "witness" && $2 != "-" { witness = $2 }
-    END { if (holder != "" && holder != "-") print holder, generation, (witness == "" ? "-" : witness) }'
-}
-# A tenure of the peer-held class as its record says: "HOLDER GENERATION
-# WITNESS" of t/NAME, or nothing if it is not held or names no witness.
-held_tenure() { # held_tenure NAME
-  s3obj "state/$APP/owners/t/$1" | awk '
-    NR == 1 && $0 != "wasmkeep-owner 3" { exit }
-    NR == 2 { holder = $1 } NR == 3 { generation = $1 }
-    $1 == "witness" && $2 != "-" { witness = $2 }
-    END { if (holder != "" && holder != "-" && witness != "") print holder, generation, witness }'
-}
-# The tenures of the six actors that name ID as their witness and are
-# held on another node: "NAME HOLDER GENERATION" lines.
-held_naming() { # held_naming ID
-  local k t
-  for k in 1 2 3 4 5 6; do
-    t=$(held_tenure "$held_prefix-$k")
-    [ -z "$t" ] || { set -- "$1" $t; [ "$4" != "$1" ] || [ "$2" = "$1" ] || echo "$held_prefix-$k $2 $3"; }
-  done
-}
-# How many tenures held on a node of the new release kept their holder and
-# generation through a swap of the node they named as witness, so far: what
-# the zero counters before the finalize are worth.
-held_survived=0
-held_survivors=""
-# The second writes of a record that landed and the levels resumed, as
-# node ID counts them.
-levels_back() { # levels_back ID
-  echo $(( $(metric "$1" wasmkeep_witness_rewrites_total 'outcome="written"') + $(metric "$1" wasmkeep_witness_resumes_total) ))
-}
 swap() { # swap ID BINARY
   local n=$1 b=$2 from; from=$(label "${bin[$n]}")
   log "---- step $step: node $n $from -> $(label "$b")"
   arm_alarms "$step-after" 45000
   arm_alarms "$step-handover" 6000
   bg_pub_start "$n"
-  local tracked="" name holder generation now keeper="" k
-  if held_early; then
-    # Held, before the drain, by a node of the new release that stays up,
-    # if there is one (each then names one of the two others as witness:
-    # this node, for about half of them), and written to throughout.
-    for k in "${NODES[@]}"; do
-      [ "$k" = "$n" ] || [ "${bin[$k]}" != "$new_bin" ] || { keeper=$k; break; }
-    done
-    for name in 1 2 3 4 5 6; do
-      [ -z "$keeper" ] || pin_actor "$held_prefix-$name" "$keeper" || true
-      req_retry 10 POST "${keeper:-$n}" "/actor/t/$held_prefix-$name/durable"
-    done
-    held_writes_start "$n"
-    tracked=$(held_naming "$n")
-  fi
   if ! new cluster drain "$n" --bucket "$BUCKET" >/dev/null; then fail "drain $n refused"; fi
   wait_state "$n" drained 90 || true
   stop_node "$n"
@@ -1297,23 +989,10 @@ swap() { # swap ID BINARY
   done
   start_probe "$n"
   if wait_ready "$n" 90; then pass "node $n ($(label "$b")) ready $((SECONDS - t0))s after its start"
-  else end_probe "$n"; bg_pub_stop; held_writes_stop; return 1; fi
+  else end_probe "$n"; bg_pub_stop; return 1; fi
   wait_state "$n" serving 60 || true
   end_probe "$n"
   bg_pub_stop
-  if held_early; then
-    # Read while the writers still run: the same holder at the same
-    # generation is the same tenure, which lost its witness and saw it back.
-    while read -r name holder generation; do
-      [ -n "$name" ] || continue
-      now=$(held_tenure "$name")
-      if [ "${now% *}" = "$holder $generation" ] && [ "${bin[$holder]}" = "$new_bin" ]; then
-        held_survived=$((held_survived + 1)); held_survivors="$held_survivors t/$name@$generation on $holder (witness $n)"
-      fi
-    done <<< "$tracked"
-    note "tenures naming $n as witness through its swap: ${tracked:-none}; kept by a node of the new release so far: $held_survived"
-    held_writes_stop
-  fi
   check_all
   check_alarms
   retries
@@ -1508,22 +1187,10 @@ drain_room() { # drain_room ID
 # left it (the file is the whole truth: a class or a rule it does not name
 # is removed), without the keys, or with them: `fan` kept apart from
 # `feed`, and `leaf` spread. With the keys the version is manifest format
-# 8, the first format behind the upgrade floor (ADR 0043, section 2).
-project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0, 1, redis, mysql, nats, pgtx, pooltotal or allowconnection)]
-  local apart="" spread="" held="" connection=""
+# 8 (ADR 0043, section 2).
+project_file() { # project_file DIR KEYS (0 or 1)
+  local apart="" spread=""
   [ "$2" = 0 ] || { apart='apart-from = "feed"'; spread='spread = true'; }
-  [ "${3:-0}" = 0 ] || held='writes = "peer-held"'
-  case ${4:-0} in
-    0) ;;
-    redis) connection=$'[connections.cache]\nkind = "redis"\nclasses = ["t"]' ;;
-    mysql) connection=$'[connections.orders]\nkind = "mysql"\nclasses = ["t"]' ;;
-    nats) connection=$'[connections.events]\nkind = "nats"\nclasses = ["t"]' ;;
-    pgtx) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\ntransaction-timeout-ms = 2000' ;;
-    pooltotal) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\npool-total = 8' ;;
-    allowconnection) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\nallow-connection = ["10.0.1.0/24"]' ;;
-    *) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]' ;;
-  esac
-  ! held_early || held='writes = "peer-held"'
   mkdir -p "$1"
   cat > "$1/wasmkeep.toml" <<EOF
 [app]
@@ -1537,7 +1204,6 @@ component = "$old_front"
 component = "$test_actor"
 access = "open"
 config = "$run/etc/t.config"
-$held
 
 [classes.feed]
 component = "$test_actor"
@@ -1569,203 +1235,7 @@ component = "$new_room"
 
 [classes.relay]
 component = "$new_room"
-
-$connection
 EOF
-}
-# A deploy of the file with the keys, which must be refused and change
-# nothing: its message in OUT.
-gated_refused() { # gated_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/keys" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with apart-from and spread is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with apart-from and spread on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A deploy of the file with `writes = "peer-held"` on the counter's class
-# (manifest 9, ADR 0046), which must be refused and change nothing: its
-# message in OUT.
-held_refused() { # held_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/held" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with writes = \"peer-held\" is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with writes = \"peer-held\" on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A deploy of the file with a connection (manifest 10, ADR 0032), which
-# must be refused and change nothing: its message in OUT.
-connection_refused() { # connection_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/connection" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with [connections] is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with [connections] on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A deploy of the file with a Redis connection (ADR 0032, section 4), which
-# must be refused and change nothing: its message in OUT.
-redis_refused() { # redis_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/redis" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with a redis connection is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with a redis connection on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A deploy of the file with a MySQL connection (ADR 0032, section 4), which
-# must be refused and change nothing: its message in OUT.
-mysql_refused() { # mysql_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/mysql" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with a mysql connection is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with a mysql connection on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A deploy of the file with a NATS connection (ADR 0032, section 4), which
-# must be refused and change nothing: its message in OUT.
-nats_refused() { # nats_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/nats" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with a nats connection is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with a nats connection on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A deploy of the file with a postgres connection whose `pool-total` is
-# set (ADR 0055, section 10), which must be refused and change nothing:
-# its message in OUT.
-pooltotal_refused() { # pooltotal_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/pooltotal" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with pool-total is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with pool-total on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A deploy of the file with a postgres connection whose `allow-connection` is
-# set (ADR 0032, amendment of 2026-12-15), which must be refused and
-# change nothing: its message in OUT.
-allowconnection_refused() { # allowconnection_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/allowconnection" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with allow-connection is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with allow-connection on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# The claims of the app's binding `main`, one per live node (`null` for a
-# node that shows none), from `cluster status --json`.
-pool_claims() {
-  status_json | jq -r --arg a "$APP" \
-    '[.apps[] | select(.app == $a) | .pool_totals[] | select(.binding == "main") | .claims[] | tostring] | join(" ")' \
-    2>/dev/null
-}
-# A deploy of the file with a postgres connection whose
-# `transaction-timeout-ms` is set (ADR 0032, section 6), which must be
-# refused and change nothing: its message in OUT.
-pgtx_refused() { # pgtx_refused NAME
-  local before after
-  before=$(current)
-  run_cli "$1" new deploy --project "$run/project/pgtx" --bucket "$BUCKET" --yes
-  after=$(current)
-  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
-    pass "a deploy with transaction-timeout-ms is refused on a cluster of $(versions), nothing deployed: $OUT"
-  else
-    fail "a deploy with transaction-timeout-ms on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
-  fi
-}
-# A `secrets set --connection` (the `_connection` scope, ADR 0032), which
-# must be refused and seal nothing: its message in OUT.
-connection_secret_refused() { # connection_secret_refused NAME
-  printf 'postgres://mv:mv-secret@127.0.0.1:5432/mv?sslmode=disable\n' > "$run/connection.in"
-  RUN_STDIN="$run/connection.in" run_cli "$1" new secrets set --app "$APP" --bucket "$BUCKET" \
-    --key "$run/etc/secrets.key" --connection main
-  if [ "$RC" != 0 ]; then pass "secrets set --connection is refused on a cluster of $(versions): $OUT"
-  else fail "secrets set --connection was accepted on a cluster of $(versions): $OUT"; fi
-  case $OUT in *mv-secret*) fail "the refusal of secrets set --connection shows the URL's password" ;; esac
-}
-# A `secrets set --connection` whose URL lists two hosts (ADR 0032,
-# amendment of 2026-12-12): RC and OUT for the caller to judge; the URL's
-# password is never shown.
-hosts_secret_set() { # hosts_secret_set NAME
-  printf 'postgres://mv:mv-secret@127.0.0.1:5432,127.0.0.2:5432/mv?sslmode=disable\n' > "$run/hosts.in"
-  RUN_STDIN="$run/hosts.in" run_cli "$1" new secrets set --app "$APP" --bucket "$BUCKET" \
-    --key "$run/etc/secrets.key" --connection hosts
-  case $OUT in *mv-secret*) fail "secrets set with several hosts shows the URL's password" ;; esac
-}
-# The refusal of a connection before the finalize, with every node new:
-# the floor and `finalize` with the connector, the release that carries it
-# without.
-connection_unfinalized_ok() { # connection_unfinalized_ok WHAT
-  if [ "$connector" = enabled ]; then
-    if [[ $OUT == *"upgrade floor at $new_minor, and it is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the $1 refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the $1 refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  elif [[ $OUT == *"does not carry connections"* ]] && [[ $OUT == *"arrive with WasmKeep"* ]]; then
-    pass "connector absent: with every node new the $1 refusal names the release that carries it"
-  else fail "connector absent: the $1 refusal does not name the release that carries it: $OUT"; fi
-}
-# Only strict writes so far (ADR 0046): no ownership record of the counter
-# class names a witness, nor carries one (version 3), so a node of the old
-# release meets none.
-strict_only() { # strict_only WHEN
-  local key head bad="" n=0
-  for key in $(s3 "?list-type=2&prefix=state/$APP/owners/t/" 2>/dev/null \
-    | grep -o '<Key>[^<]*</Key>' | sed 's/<Key>\(.*\)<\/Key>/\1/'); do
-    n=$((n + 1))
-    head=$(s3obj "$key" | head -1)
-    [ "$head" != "wasmkeep-owner 3" ] || bad="$bad ${key##*/}"
-  done
-  if [ "$n" -gt 0 ] && [ -z "$bad" ]; then pass "only strict writes $1: none of the $n ownership records of class t listed (a listing's first page) names a witness"
-  else fail "ownership records of class t $1: $n read, version 3 (a witness) in:${bad:- none}"; fi
-}
-# No record rewritten by its holder so far (ADR 0046): below a floor of
-# 0.13 a new node holds its tenures as the old release does. Its counters
-# of second writes (every why and outcome) and of resumed levels are at
-# zero; a node of the old release serves neither, which reads as zero.
-# The counters prove something only if a tenure could have moved them:
-# one held on a node of the new release, the same holder at the same
-# generation before and after a swap of the node its record names as
-# witness, written to throughout (`swap` counts them). Without one this
-# fails rather than pass empty.
-no_second_write() { # no_second_write WHEN [NEEDS (1: a tenure must have been through it)]
-  local n rewrites resumes bad=""
-  for n in "${NODES[@]}"; do
-    rewrites=$(metric "$n" wasmkeep_witness_rewrites_total)
-    resumes=$(metric "$n" wasmkeep_witness_resumes_total)
-    [ "$rewrites" = 0 ] && [ "$resumes" = 0 ] || bad="$bad $n:$rewrites/$resumes"
-  done
-  if [ -n "$bad" ]; then fail "a holder wrote its record again, or resumed its level, $1 (node:rewrites/resumes):$bad"
-  elif [ "$held_survived" = 0 ] && [ "${2:-1}" = 0 ]; then note "no record rewritten by its holder $1: the counters are at zero, and no tenure held on a node of the new release has been through a swap of its witness yet"
-  elif [ "$held_survived" = 0 ]; then fail "no record rewritten by its holder $1: not shown, no tenure held on a node of the new release kept its holder and generation through a swap of the node it names as witness"
-  else pass "no record rewritten by its holder $1: every node's counters of second writes and of resumed levels are at zero, and $held_survived tenures held on a new node went through a swap of their witness under writes:$held_survivors"; fi
 }
 # feed/NAME then fan/NAME, each woken by a request through node R: where
 # each ran, in FEED_ON and FAN_ON.
@@ -1991,20 +1461,17 @@ archive_list() { # archive_list ARCHIVE FILE
 }
 # What a refused `backup create` left in an archive, from its listings
 # before and after: ADDED and GONE (objects new, and objects removed or
-# rewritten), and STARTED, the new objects that are a run's `started`
-# record. A run is in an archive once its `complete` record is; a
-# `started` alone is a run that did not finish, as after any interruption.
+# rewritten), and COMPLETED, the new objects that make a run count: a run is
+# in an archive once its `complete` record is.
 archive_diff() { # archive_diff BEFORE AFTER
   ADDED=$(comm -13 "$1" "$2" | wc -l); GONE=$(comm -23 "$1" "$2" | wc -l)
-  STARTED=$(comm -13 "$1" "$2" | grep -c '<Key>[^<]*runs/[^/<]*/started</Key>')
   COMPLETED=$(comm -13 "$1" "$2" | grep -c '<Key>[^<]*\(runs/[^/<]*/complete\|latest\)</Key>')
 }
 # A command of the old CLI on the finalized cluster that either works or
 # is refused: 0 when it was refused. A refusal passes only with the
 # message it is known by (PATTERN, an extended regular expression); what a
 # command that worked wrote is checked by the caller.
-# What a CLI that checks the floor says (0.9 and later); 0.8.1 has no such
-# check, and is refused only by what it cannot read.
+# What a CLI older than the floor says.
 older_cli='older than the cluster'
 old_cli_refused() { # old_cli_refused WHAT PATTERN (after run_cli)
   [ "$RC" != 0 ] || return 1
@@ -2015,25 +1482,13 @@ old_cli_refused() { # old_cli_refused WHAT PATTERN (after run_cli)
 
 # ---------------------------------------------------------------- the returning old node
 # Node c is stopped and started on an older release, which must stop
-# itself, for the reason REASON names, without ever answering a request or
-# writing a lease; the counter goes on through a and b, and c comes back on
-# the new version.
-# - floor: the current manifest is one it reads, so what stops it is the
-#   app's upgrade floor, and its log says so. Once the protected-name
-#   deploys of #487 wrote an assets index of the second form (an old side
-#   below 0.14), such a node reads that index before the floor and stops
-#   on it as unreadable: that reason stands too;
-# - manifest: the gated format is current. A node of 0.8.1 reads the
-#   current manifest before the floor, and one of 0.8.0 reads no floor:
-#   both stop on a manifest they cannot read.
-old_node_returns() { # old_node_returns WHEN REASON (floor or manifest) [BINARY]
-  local b=${3:-$old_bin} name its_label want log_from t0 answered="" rc="" secs said path code c_version up
+# itself on the app's upgrade floor, which its log names, without ever
+# answering a request or writing a lease; the counter goes on through a and
+# b, and c comes back on the new version.
+old_node_returns() { # old_node_returns WHEN [BINARY]
+  local b=${2:-$old_bin} name its_label want log_from t0 answered="" rc="" secs said path code c_version up
   name=$(label "$b"); its_label=$("$b" --version | cut -d' ' -f2)
-  case $2 in
-    floor) want='older than the floor|upgrade was finalized at'
-      if [ "$gate_protected" = 1 ] && [ "${finalized:-0}" = 1 ]; then want="$want|unreadable _assets/index/"; fi ;;
-    *) want='unreadable .*manifest' ;;
-  esac
+  want='older than the floor|upgrade was finalized at'
   log "---- step $step: node c new -> $name $1, which must not serve"
   if ! new cluster drain c --bucket "$BUCKET" >/dev/null; then fail "drain c refused"; fi
   wait_state c drained 90 || true
@@ -2121,10 +1576,43 @@ side_state() {
 # ---------------------------------------------------------------- 0. all old
 # From here on a failed command is a check's to report, not a reason to stop.
 set +e
-begin deploy
+begin mode
 note "mode: $mode"
+
+# ---------------------------------------------------------------- writes held by a peer
+# Its lines are counted here; one that ends without `END` was cut short.
+phase=held
+mkdir -m 700 "$run/held"
+: > "$run/held.txt"
+held_args=()
+[ $gated = 0 ] || held_args=(--finalize)
+python3 -I scripts/mixed-version/peer-held.py --old "$old_bin" --old-label "$old_short" --new "$new_bin" \
+  --endpoint "$AWS_ENDPOINT" --bucket "$BUCKET/held" --guest "$ledger" --secrets-key "$run/etc/secrets.key" \
+  --port-base "$held_base" --dir "$run/held" "${held_args[@]}" > "$run/held.txt" 2>&1 &
+held_pid=$!
+held_ended=0
+while IFS= read -r line; do
+  case $line in
+    'STEP '*) begin "${line#STEP }" ;;
+    'PASS '*) pass "${line#PASS }" ;;
+    'FAIL '*) fail "${line#FAIL }" ;;
+    'NOTE '*) note "${line#NOTE }" ;;
+    END) held_ended=1 ;;
+    *) note "$line" ;;
+  esac
+done < <(tail -n +1 -f --pid="$held_pid" "$run/held.txt")
+wait "$held_pid"; held_rc=$?; held_pid=
+[ $held_ended = 1 ] || fail "peer-held.py ended before its end (exit $held_rc)"
+if [ -n "$only" ]; then
+  log "$OLD_VERSION -> $new_label, $only alone: $fails checks failed. This is no pass of the check."
+  [ "$fails" -eq 0 ]; exit
+fi
+
+phase=upgrade
+upgrade_t0=$SECONDS
+begin deploy
 # The 0640 env file an install may have (owned by the service user,
-# group-readable): 0.8.0 and later refuse it, older releases start.
+# group-readable), which both refuse.
 (umask 027; printf 'MV_ENV=x\n' > "$run/etc/t-0640.env"); chmod 640 "$run/etc/t-0640.env"
 mkdir -m 700 "$run/probe-env"
 envprobe() { # envprobe BINARY: the exit status within 5 s (124: still running)
@@ -2139,12 +1627,10 @@ envprobe() { # envprobe BINARY: the exit status within 5 s (124: still running)
 }
 rc_old=$(envprobe "$old_bin"); rc_new=$(envprobe "$new_bin")
 refuses() { [ "$1" != 124 ] && [ "$1" != 0 ]; }
-if before_080 "$old_short"; then old_ok() { [ "$rc_old" = 124 ]; }; old_want="starts"
-else old_ok() { refuses "$rc_old"; }; old_want="refuses"; fi
-if old_ok && refuses "$rc_new"; then
-  pass "env file 0640 owner-readable: $old_short $old_want (exit $rc_old), new refuses (exit $rc_new: $(grep -i 'env' "$run/probe-env/new.log" | head -1 | cut -c1-200))"
+if refuses "$rc_old" && refuses "$rc_new"; then
+  pass "env file 0640 owner-readable: $old_short refuses (exit $rc_old), new refuses (exit $rc_new: $(grep -i 'env' "$run/probe-env/new.log" | head -1 | cut -c1-200))"
 else
-  fail "env file 0640: $old_short exit '$rc_old' (want: $old_want), new exit '$rc_new' (want non-zero): $(tail -n 2 "$run/probe-env/new.log" | tr '\n' ' ')"
+  fail "env file 0640: $old_short exit '$rc_old', new exit '$rc_new' (want both non-zero): $(tail -n 2 "$run/probe-env/new.log" | tr '\n' ' ')"
 fi
 
 # The pusher class is open to outside requests (its guest answers 403 to
@@ -2163,14 +1649,6 @@ old deploy --no-project --app "$APP" --bucket "$BUCKET" \
 printf 'sealed-value\n' | old secrets set --app "$APP" --bucket "$BUCKET" \
   --key "$run/etc/secrets.key" --class t MV_SECRET >/dev/null 2>&1 \
   || { echo "secrets set failed" >&2; exit 1; }
-
-# Writes held by a peer need the app on the recorded-head format (ADR 0035,
-# section 5): switched on now, while no node of the app has run.
-if [ $gate_peer_held = 1 ] || held_early; then
-  if old app format --app "$APP" --bucket "$BUCKET" --enable > "$run/app-format.txt" 2>&1; then
-    pass "the app switched to the recorded-head format before its first node: $(tail -n 1 "$run/app-format.txt")"
-  else fail "app format --enable before the first node: $(tail -n 3 "$run/app-format.txt" | tr '\n' ' ')"; fi
-fi
 
 begin "start-$old_short"
 for n in "${NODES[@]}"; do start_node "$n" "$old_bin"; done
@@ -2196,34 +1674,6 @@ for spec in "97 10" "120 10"; do
   note "actors.call $old_short -> $old_short with $hn headers of $hv bytes: $RS '$RB'"
 done
 
-# With an old side that has it, the counter's class is `peer-held` from
-# here on: its ownership records name a witness during the roll.
-if held_early; then
-  begin "peer-held-$old_short"
-  run_cli deploy-held-old old deploy --no-project --app "$APP" --bucket "$BUCKET" \
-    --actor "t=$test_actor" "${own[@]}" \
-    --actor "room=$old_room" --actor "pusher=$old_room" --actor "edge=$old_room" \
-    --actor "directory=$old_room" --actor "relay=$old_room" --front "$old_front" \
-    --access room=internal --access pusher=open --access edge=internal \
-    --access directory=internal --access relay=internal --writes pusher=batched \
-    "${held_flag[@]}"
-  if [ "$RC" = 0 ]; then pass "$old_short CLI deploy of the counter's class as peer-held on a cluster of $(versions): $(tail -n 1 "$run/deploy-held-old.txt")"
-  else fail "$old_short CLI deploy with writes = \"peer-held\" on the old cluster: exit $RC: $OUT"; fi
-  sleep 8
-  named=""
-  for k in 1 2 3 4 5 6; do
-    req_retry 20 POST a "/actor/t/roll-$k/durable"
-    rec=$(s3obj "state/$APP/owners/t/roll-$k")
-    w=$(printf '%s\n' "$rec" | sed -n 's/^witness \([^ -][^ ]*\) .*/\1/p')
-    if [ "$RS" = 200 ] && [ "$(printf '%s\n' "$rec" | head -1)" = "wasmkeep-owner 3" ] && [ -n "$w" ]; then
-      named="t/roll-$k on ${RNODE}, witness $w"; break
-    fi
-  done
-  if [ -n "$named" ]; then pass "on the old cluster a tenure of the peer-held class names a witness: $named"
-  else fail "on the old cluster no tenure of the peer-held class named a witness in 6 actors"; fi
-  check_all
-fi
-
 # The control: the old pusher and room on old nodes.
 begin "idle-$old_short"
 idle_check 0 "$old_short pusher, $old_short room, all $old_short"
@@ -2244,19 +1694,15 @@ done
 
 # ---------------------------------------------------------------- 1..3 upgrade
 phase=upgrade
-if [ $markers_required = 1 ]; then
-  # Apps born on the supported previous release are already cleaned.
-  begin markers-before-upgrade
-  run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
-  st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
-  if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status before the upgrade: $APP, born on $old_short, cleaned, exit 0"
-  else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
-fi
-# A leftover pre-lease heartbeat must not keep either supported version
-# from serving. Leave it across the first 0.12 start to exercise the skew
-# check's unreadable-object wait, then delete it by key with the new CLI.
+# An app born on the old release is cleaned already.
+begin markers-before-upgrade
+run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
+st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
+if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status before the upgrade: $APP, born on $old_short, cleaned, exit 0"
+else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
+# A leftover pre-lease heartbeat must not keep either version from serving.
+# Leave it across the first new node's start to exercise the skew check's unreadable-object wait, then delete it by key with the new CLI.
 begin retired-heartbeat
-retired_heartbeat_present=1
 s3 nodes/retired -X PUT --data-binary $'wasmkeep-node 2\nretired\nhttp://retired\n0.3.0\n1\nmv/test\n' >/dev/null \
   || fail "writing the retired heartbeat failed"
 begin upgrade-a; swap a "$new_bin" || exit 1
@@ -2274,7 +1720,6 @@ run_cli retired-forget new cluster forget retired --bucket "$BUCKET"
 if [ "$RC" = 0 ] && [[ $OUT == *"unreadable object nodes/retired"* ]] && [ -z "$(s3obj nodes/retired)" ]; then
   pass "forget removes the retired heartbeat by its key: $OUT"
 else fail "forget of the retired heartbeat: exit $RC: $OUT"; fi
-retired_heartbeat_present=0
 check_status
 
 # Both CLIs on the mixed cluster (a new; b, c old). The new CLI deploys the
@@ -2285,7 +1730,7 @@ begin cli-skew
 if new deploy --no-project --app "$APP" --bucket "$BUCKET" \
   --actor "t=$test_actor" "${own[@]}" \
   --actor "room=$old_room" --actor "pusher=$new_room" --actor "edge=$old_room" \
-  --actor "directory=$old_room" --actor "relay=$old_room" "${held_flag[@]}" \
+  --actor "directory=$old_room" --actor "relay=$old_room" \
   > "$run/deploy-2.txt" 2>&1; then
   pass "new CLI deploy on a cluster of $(versions): $(tail -n 1 "$run/deploy-2.txt")"
 else fail "new CLI deploy: $(tr '\n' ' ' < "$run/deploy-2.txt")"; fi
@@ -2295,7 +1740,7 @@ if old deploy --no-project --app "$APP" --bucket "$BUCKET" \
   --actor "t=$test_actor" "${own[@]}" \
   --actor "room=$old_room" --actor "pusher=$new_room" --actor "edge=$old_room" \
   --actor "directory=$old_room" --actor "relay=$old_room" --config "t=$run/etc/t.config" \
-  "${held_flag[@]}" > "$run/deploy-3.txt" 2>&1; then
+  > "$run/deploy-3.txt" 2>&1; then
   pass "$old_short CLI deploy on a cluster of $(versions): $(tail -n 1 "$run/deploy-3.txt")"
 else fail "$old_short CLI deploy: $(tr '\n' ' ' < "$run/deploy-3.txt")"; fi
 seal old MV_SECRET3 old-sealed
@@ -2384,7 +1829,7 @@ begin room-new-sdk
 if new deploy --no-project --app "$APP" --bucket "$BUCKET" \
   --actor "t=$test_actor" "${own[@]}" \
   --actor "room=$new_room" --actor "pusher=$new_room" --actor "edge=$new_room" \
-  --actor "directory=$new_room" --actor "relay=$new_room" "${held_flag[@]}" \
+  --actor "directory=$new_room" --actor "relay=$new_room" \
   > "$run/deploy-4.txt" 2>&1; then
   pass "new CLI deploy of every room class on a cluster of $(versions): $(tail -n 1 "$run/deploy-4.txt")"
 else fail "new CLI deploy: $(tr '\n' ' ' < "$run/deploy-4.txt")"; fi
@@ -2402,39 +1847,36 @@ apart_sent c
 apart_refused c a
 check_placement
 
-if minor_ge "$new_minor" 0.10; then
-  # ADR 0020, amendment of 2026-11-27: the lowest-id live node of the app,
-  # a (new), removes a released node lease a day after its release, once
-  # the app is finalized at 0.9 (it was born there) and no live node is
-  # older than 0.9: here beside a node of $old_short. A lease released two
-  # days ago, of a node z that no record names, must go, with the steps
-  # of `cluster forget` (its mark, then its delete).
-  begin lease-removal
-  removed_before=$(metric a wasmkeep_node_lease_removals_total 'outcome="removed"')
-  put_lease z released $(( $(now_ms) - 2 * 86400000 )) "$old_label" "$APP" \
-    || fail "writing a released lease for z to moto failed"
-  # The control: y, released a minute ago, stays (removed by hand after).
-  put_lease y released $(( $(now_ms) - 60000 )) "$old_label" "$APP" \
-    || fail "writing a released lease for y to moto failed"
-  [[ $(s3obj nodes/y) == "wasmkeep-node 3"$'\n'"released "* ]] || fail "y's lease reads back as '$(s3obj nodes/y | head -2 | tr '\n' ' ')'"
-  deadline=$((SECONDS + 90)); gone=0
-  while [ $SECONDS -lt $deadline ]; do
-    [ -n "$(s3obj nodes/z)" ] || { gone=1; break; }
-    sleep 1
-  done
-  removed_after=$(metric a wasmkeep_node_lease_removals_total 'outcome="removed"')
-  if [ $gone = 1 ] && [ "$removed_after" -gt "$removed_before" ]; then
-    pass "a removed z's lease, released two days before, on a cluster of $(versions) (a's removals: $removed_before -> $removed_after)"
-  else
-    fail "z's released lease on a cluster of $(versions): $( [ $gone = 1 ] && echo gone || echo 'still there after 90 s'), a's removals $removed_before -> $removed_after; outcomes: $(curl -s "http://127.0.0.1:${mport[a]}/metrics" | grep '^wasmkeep_node_lease_removals_total' | tr '\n' ' ')"
-  fi
-  del_obj nodes/z
-  if [[ $(s3obj nodes/y) == "wasmkeep-node 3"$'\n'"released "* ]]; then pass "y's lease, released a minute before, is kept"
-  else fail "y's lease, released a minute before: '$(s3obj nodes/y | head -2 | tr '\n' ' ')'"; fi
-  del_obj nodes/y
-  note "a's lease removal: $(curl -s "http://127.0.0.1:${mport[a]}/metrics" | grep '^wasmkeep_node_lease_removals_total' | tr '\n' ' ')"
-  check_status
+# ADR 0020, amendment of 2026-11-27: the lowest-id live node of the app,
+# a (new), removes a released node lease a day after its release, once
+# the app is finalized at 0.9: here beside a node of $old_short. A lease released two
+# days ago, of a node z that no record names, must go, with the steps
+# of `cluster forget` (its mark, then its delete).
+begin lease-removal
+removed_before=$(metric a wasmkeep_node_lease_removals_total 'outcome="removed"')
+put_lease z released $(( $(now_ms) - 2 * 86400000 )) "$old_label" "$APP" \
+  || fail "writing a released lease for z to moto failed"
+# The control: y, released a minute ago, stays (removed by hand after).
+put_lease y released $(( $(now_ms) - 60000 )) "$old_label" "$APP" \
+  || fail "writing a released lease for y to moto failed"
+[[ $(s3obj nodes/y) == "wasmkeep-node 3"$'\n'"released "* ]] || fail "y's lease reads back as '$(s3obj nodes/y | head -2 | tr '\n' ' ')'"
+deadline=$((SECONDS + 90)); gone=0
+while [ $SECONDS -lt $deadline ]; do
+  [ -n "$(s3obj nodes/z)" ] || { gone=1; break; }
+  sleep 1
+done
+removed_after=$(metric a wasmkeep_node_lease_removals_total 'outcome="removed"')
+if [ $gone = 1 ] && [ "$removed_after" -gt "$removed_before" ]; then
+  pass "a removed z's lease, released two days before, on a cluster of $(versions) (a's removals: $removed_before -> $removed_after)"
+else
+  fail "z's released lease on a cluster of $(versions): $( [ $gone = 1 ] && echo gone || echo 'still there after 90 s'), a's removals $removed_before -> $removed_after; outcomes: $(curl -s "http://127.0.0.1:${mport[a]}/metrics" | grep '^wasmkeep_node_lease_removals_total' | tr '\n' ' ')"
 fi
+del_obj nodes/z
+if [[ $(s3obj nodes/y) == "wasmkeep-node 3"$'\n'"released "* ]]; then pass "y's lease, released a minute before, is kept"
+else fail "y's lease, released a minute before: '$(s3obj nodes/y | head -2 | tr '\n' ' ')'"; fi
+del_obj nodes/y
+note "a's lease removal: $(curl -s "http://127.0.0.1:${mport[a]}/metrics" | grep '^wasmkeep_node_lease_removals_total' | tr '\n' ' ')"
+check_status
 
 if [ $gated = 1 ]; then
   # ---------------------------------------------------------------- the gate, one old node live
@@ -2443,14 +1885,6 @@ if [ $gated = 1 ]; then
   begin "gate-beside-$old_short"
   project_file "$run/project/plain" 0
   project_file "$run/project/keys" 1
-  project_file "$run/project/held" 1 1
-  project_file "$run/project/connection" 0 0 1
-  project_file "$run/project/redis" 0 0 redis
-  project_file "$run/project/mysql" 0 0 mysql
-  project_file "$run/project/nats" 0 0 nats
-  project_file "$run/project/pgtx" 0 0 pgtx
-  project_file "$run/project/pooltotal" 0 0 pooltotal
-  project_file "$run/project/allowconnection" 0 0 allowconnection
   # The file without the keys is the app as it is: accepted beside the old
   # node, in a format it reads.
   run_cli deploy-file-plain new deploy --project "$run/project/plain" --bucket "$BUCKET" --yes
@@ -2460,97 +1894,6 @@ if [ $gated = 1 ]; then
   sleep 8
   check_counter
   gate_names=""
-  if [ $gate_manifest = 1 ]; then
-    gated_refused deploy-keys-mixed
-    case $OUT in *"c ($old_label"*) gate_names="the deploy's refusal" ;; esac
-    if [[ $OUT == *"needs every node at $new_minor"* ]] && [[ $OUT == *"upgrade floor is $old_minor"* ]]; then
-      pass "the refusal is the floor's: the format needs every node at $new_minor, and the floor is $old_minor"
-    else fail "the refusal is not the floor's (needs every node at $new_minor, upgrade floor is $old_minor): $OUT"; fi
-  fi
-  if [ $gate_peer_held = 1 ]; then
-    # Manifest 9 beside the old node: refused, naming it (not the floor,
-    # which is always below 0.12 beside it) and the word it lacks.
-    held_refused deploy-held-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"witness"* ]]; then
-      pass "the peer-held deploy's refusal names node c ($old_label) and the word \`witness\`"
-      gate_names=${gate_names:+$gate_names and }"the peer-held deploy's refusal"
-    else fail "the peer-held deploy's refusal beside c ($old_label) does not name it and \`witness\`: $OUT"; fi
-    strict_only "beside a live $old_short node"
-  fi
-  if [ $gate_connect = 1 ]; then
-    # Manifest 10 and the `_connection` scope beside the old node: refused,
-    # naming it and the word it lacks, whether or not the new side carries
-    # the connector.
-    connection_refused deploy-connection-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connect"* ]]; then
-      pass "the connection deploy's refusal names node c ($old_label) and the word \`connect\`"
-      gate_names=${gate_names:+$gate_names and }"the connection deploy's refusal"
-    else fail "the connection deploy's refusal beside c ($old_label) does not name it and \`connect\`: $OUT"; fi
-    connection_secret_refused secrets-connection-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connect"* ]]; then
-      pass "the _connection secret's refusal names node c ($old_label) and the word \`connect\`"
-    else fail "the _connection secret's refusal beside c ($old_label) does not name it and \`connect\`: $OUT"; fi
-  fi
-  if [ $gate_redis = 1 ]; then
-    # A Redis connection beside the old node, which reads the kind as one
-    # it does not carry: refused, naming it.
-    redis_refused deploy-redis-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection kind redis"* ]]; then
-      pass "the redis deploy's refusal names node c ($old_label) and the redis connection"
-    else fail "the redis deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
-  fi
-  if [ $gate_mysql = 1 ]; then
-    # A MySQL connection beside the old node, which reads the kind as one
-    # it does not carry: refused, naming it.
-    mysql_refused deploy-mysql-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection kind mysql"* ]]; then
-      pass "the mysql deploy's refusal names node c ($old_label) and the mysql connection"
-    else fail "the mysql deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
-  fi
-  if [ $gate_nats = 1 ]; then
-    # A NATS connection beside the old node, which reads the kind as one
-    # it does not carry: refused, naming it.
-    nats_refused deploy-nats-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection kind nats"* ]]; then
-      pass "the nats deploy's refusal names node c ($old_label) and the nats connection"
-    else fail "the nats deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
-  fi
-  if [ $gate_pgtx = 1 ]; then
-    # A connection line with `transaction-timeout-ms` beside the old node,
-    # which refuses the line and the manifest with it: refused, naming it.
-    pgtx_refused deploy-pgtx-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection keys"* ]]; then
-      pass "the transaction-timeout-ms deploy's refusal names node c ($old_label) and the connection keys"
-    else fail "the transaction-timeout-ms deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
-  fi
-  if [ $gate_pooltotal = 1 ]; then
-    # A connection line with `pool-total` beside the old node, which
-    # refuses the line and the manifest with it: refused, naming it.
-    pooltotal_refused deploy-pooltotal-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection total"* ]]; then
-      pass "the pool-total deploy's refusal names node c ($old_label) and the connection total"
-    else fail "the pool-total deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
-  fi
-  if [ $gate_allowconnection = 1 ]; then
-    # A connection line with `allow-connection` beside the old node, which
-    # refuses the line and the manifest with it: refused, naming it.
-    allowconnection_refused deploy-allowconnection-mixed
-    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection allow"* ]]; then
-      pass "the allow-connection deploy's refusal names node c ($old_label) and the format \`connection allow\`"
-    else fail "the allow-connection deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
-  fi
-  if [ $gate_hosts = 1 ]; then
-    # A URL of several hosts beside the old node, which refuses it: not
-    # sealed, naming the node.
-    hosts_secret_set secrets-hosts-mixed
-    if [ "$RC" != 0 ] && [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection url hosts"* ]]; then
-      pass "a URL with several hosts is refused beside c ($old_label), naming it"
-    else fail "a URL with several hosts beside c ($old_label): exit $RC: $OUT"; fi
-  fi
-  # One swap so far with a node of the new release up: its six tenures may
-  # all have named the other node. The reading before the finalize, three
-  # swaps later, must have one.
-  if [ $gate_rewrite = 1 ]; then no_second_write "beside a live $old_short node" 0; fi
   if [ $gate_incarnations = 1 ]; then
     begin "incarnations-beside-$old_short"
     incarnations_mixed
@@ -2657,7 +2000,7 @@ req_retry 20 POST b /actor/t/sqlx/sql --data-binary "SELECT count(*) FROM plain_
 if [ "$RS" = 200 ] && [[ $RB == ok:* ]]; then pass "$old_short database read and written on new"
 else fail "$old_short database on new: $RS $RB"; fi
 
-upgrade_secs=$((SECONDS - started_at))
+upgrade_secs=$((SECONDS - upgrade_t0))
 
 # ---------------------------------------------------------------- back and forward
 # Before anything is finalized, one node back to the old release and up
@@ -2673,93 +2016,8 @@ if [ $gated = 1 ]; then
   up=$(upgrade_state)
   if [[ $up == "finalize pending|$old_minor|"* ]]; then pass "cluster upgrade status: finalize pending, floor $old_minor ($up)"
   else fail "cluster upgrade status with every node new: '$up' (want finalize pending, floor $old_minor)"; fi
-  if [ $gate_manifest = 1 ]; then
-    gated_refused deploy-keys-unfinalized
-    if [[ $OUT == *"needs every node at $new_minor"* ]] && [[ $OUT == *"upgrade floor is $old_minor"* ]] \
-      && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_peer_held = 1 ]; then
-    held_refused deploy-held-unfinalized
-    if [[ $OUT == *"upgrade floor at $new_minor, and it is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the peer-held deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the peer-held deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
-    strict_only "before the finalize"
-  fi
-  if [ $gate_connect = 1 ]; then
-    connection_refused deploy-connection-unfinalized
-    connection_unfinalized_ok "connection deploy's"
-    connection_secret_refused secrets-connection-unfinalized
-    connection_unfinalized_ok "_connection secret's"
-  fi
-  if [ $gate_redis = 1 ]; then
-    redis_refused deploy-redis-unfinalized
-    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the redis deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the redis deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_mysql = 1 ]; then
-    mysql_refused deploy-mysql-unfinalized
-    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the mysql deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the mysql deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_nats = 1 ]; then
-    nats_refused deploy-nats-unfinalized
-    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the nats deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the nats deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_pooltotal = 1 ]; then
-    pooltotal_refused deploy-pooltotal-unfinalized
-    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the pool-total deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the pool-total deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_allowconnection = 1 ]; then
-    allowconnection_refused deploy-allowconnection-unfinalized
-    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the allow-connection deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the allow-connection deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_pgtx = 1 ]; then
-    pgtx_refused deploy-pgtx-unfinalized
-    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new the transaction-timeout-ms deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new the transaction-timeout-ms deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_hosts = 1 ]; then
-    hosts_secret_set secrets-hosts-unfinalized
-    if [ "$RC" != 0 ] && [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-      pass "with every node new a URL with several hosts is refused, naming the floor ($old_minor) and \`cluster upgrade finalize\`"
-    else fail "with every node new a URL with several hosts: exit $RC, want the floor $old_minor and finalize: $OUT"; fi
-  fi
-  if [ $gate_rewrite = 1 ]; then no_second_write "before the finalize"; fi
   if [ $gate_incarnations = 1 ]; then incarnations_new; fi
   if [ $gate_restore_wait = 1 ]; then restore_wait_new; fi
-  if [ $gate_move_ids = 1 ]; then
-    move_twice ids-before
-    if [ "$MV1|$MV2|$MVKEYS" = "0|0|mv-nobody " ]; then
-      pass "before the finalize, two moves exit 0 and leave the key without an id"
-    else fail "before the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, 'mv-nobody ')"; fi
-  fi
-  if [ $gate_removed = 1 ]; then
-    req_retry 30 POST a /actor/t/rm1/durable
-    run_cli removed-delete new actor delete --app "$APP" --bucket "$BUCKET" t/rm1
-    # Released, and an entry would have been written by now.
-    sleep $((idle_secs + 8))
-    if [ "$RC" = 0 ] && [ -z "$(bucket_keys state/mv/test/ended/)" ] \
-        && [ -n "$(bucket_keys state/mv/test/owners/t/rm1)" ]; then
-      pass "before the finalize, a delete writes no ended entry and its record stays"
-    else fail "before the finalize, the delete of t/rm1: exit $RC, ended keys '$(bucket_keys state/mv/test/ended/)' (want none), record '$(bucket_keys state/mv/test/owners/t/rm1)': $OUT"; fi
-  fi
-  if [ $gate_protected = 1 ]; then
-    protected_name protected-before before
-    if [ "$PN|$PN2" = "0|0|0|0" ] && [ "$PN1" -ge 3 ]; then
-      pass "before the finalize, an immutable name's prefix dropped then its bytes changed is accepted (0.13.1's check), and all $PN1 indexes are of the first form"
-    else fail "before the finalize, the three assets deploys: exits '$PN', indexes of the first form $PN1, of the second $PN2 (want 0|0|0, at least 3, 0): $OUT"; fi
-  fi
   # Without the keys a fan wakes beside its feed: the control of what the
   # keys change.
   beside=""
@@ -2783,118 +2041,28 @@ if [ $gated = 1 ]; then
   up=$(upgrade_state)
   if [[ $up == "one version|$new_minor|"* ]]; then pass "cluster upgrade status: one version, floor $new_minor ($up)"; finalized=1
   else fail "cluster upgrade status after the finalize: '$up' (want one version, floor $new_minor)"; fi
-  if [ $gate_move_ids = 1 ] && [ $finalized = 1 ]; then
-    move_twice ids-after
-    if [ "$MV1|$MV2" = "0|0" ] && [[ $MVKEYS =~ ^mv-nobody\.[0-9a-f]{16}\ $ ]]; then
-      pass "after the finalize, two moves exit 0 and leave one key with an id ($MVKEYS)"
-    else fail "after the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, one 'mv-nobody.<id>')"; fi
-  fi
-  if [ $gate_removed = 1 ] && [ $finalized = 1 ]; then
-    run_cli removed-backfill new cluster records backfill --app "$APP" --bucket "$BUCKET" --age-ms-for-tests 1000 --yes
-    # The record unwritten for the age (45 s), then a pass (every 45 s here).
-    removed_by=$((SECONDS + 180))
-    while [ -n "$(bucket_keys state/mv/test/owners/t/rm1)" ] && [ $SECONDS -lt $removed_by ]; do sleep 2; done
-    if [ "$RC" = 0 ] && [ -z "$(bucket_keys state/mv/test/owners/t/rm1)" ] \
-        && [ -z "$(bucket_keys state/mv/test/actors/t/rm1/)" ]; then
-      pass "after the finalize, t/rm1 (deleted before it) is found by the backfill and removed"
-    else fail "after the finalize, t/rm1: backfill exit $RC, record '$(bucket_keys state/mv/test/owners/t/rm1)', history '$(bucket_keys state/mv/test/actors/t/rm1/)' (want none): $OUT"; fi
-    # Created again above the floor only once removed: a record that stays
-    # goes on from its own generation, whatever the floor (ADR 0045), and
-    # the line above has failed already.
-    if [ -z "$(bucket_keys state/mv/test/owners/t/rm1)" ]; then
-      rm_floor=$(bucket_line state/mv/test/generation-floor 2)
-      req_retry 30 POST a /actor/t/rm1/durable
-      rm_gen=$(bucket_line state/mv/test/owners/t/rm1 3)
-      if [ "$RS|$(printf %s "$RB" | tr -d ' \n')" = "200|1" ] && [ "${rm_gen:-0}" -gt "${rm_floor:-0}" ]; then
-        pass "the removed t/rm1 is created again at generation $rm_gen, above the floor $rm_floor"
-      else fail "t/rm1 created again: $RS '$RB', generation '$rm_gen', floor '$rm_floor' (want 200 1, above the floor)"; fi
-    else note "t/rm1 was not removed: its creation again is not checked"; fi
-  fi
-  if [ $gate_protected = 1 ] && [ $finalized = 1 ]; then
-    protected_name protected-after after
-    if [[ $PN == "0|0|"[1-9]* ]] && [[ $OUT == *'immutable asset "static/after.js" changed contents'* ]] && [ "$PN2" -ge 1 ]; then
-      pass "after the finalize, the name keeps its bytes across the deploy that dropped its prefix: refused ($OUT), carried in $PN2 second-form index(es)"
-    else fail "after the finalize, the three assets deploys: exits '$PN', $PN2 second-form indexes (want 0|0|non-zero, at least 1): $OUT"; fi
-  fi
   # The old CLI is judged in its own step from here on.
   status_clis=new
 
-  # The floor is raised and nothing behind it is written yet: a node of the
-  # old release reads every manifest, and must stop on the floor alone.
+  # A node of the old release reads every manifest here, and must stop on
+  # the floor alone.
   phase=old-node
   begin "returning-$old_short-floor"
-  old_node_returns "after the finalize, before the gated deploy" floor
+  old_node_returns "after the finalize"
   check_all
-
-  # ---------------------------------------------------------------- a level that comes back
-  # ADR 0046, above the floor: tenures acquired now are tended. One more
-  # swap of a node that such a tenure names as its witness, under writes:
-  # that witness drains, stops and serves again, and the tenure gets its
-  # level back, resumed on it or on another its owner writes into the
-  # record. Either moves a counter that stayed at zero before the finalize.
-  if [ $gate_rewrite = 1 ] && held_early && [ $finalized = 1 ]; then
-    phase=gate
-    begin level-back
-    # Every node reads the floor again within the 10 s its gate stands.
-    sleep 12
-    held_prefix=back
-    for k in 1 2 3 4 5 6; do req_retry 20 POST a "/actor/t/back-$k/durable"; done
-    back=""
-    for k in 1 2 3 4 5 6; do
-      t=$(held_tenure "back-$k")
-      [ -z "$t" ] || { back="back-$k $t"; break; }
-    done
-    if [ -z "$back" ]; then fail "after the finalize no tenure of the peer-held class named a witness in 6 actors"
-    else
-      read -r back_name back_holder back_generation back_witness <<< "$back"
-      # Nothing restarts: the counters read are the holder's own, before
-      # and after. The witness drains under writes: it refuses the
-      # tenure's next write, the level ends, and the holder, which sees it
-      # draining, writes its record again once the tenure is 10 s old.
-      back_before=$(levels_back "$back_holder")
-      held_writes_start "$back_witness"
-      new cluster drain "$back_witness" --bucket "$BUCKET" >/dev/null || fail "drain $back_witness refused"
-      # This tenure's own record must say so: the same holder at the same
-      # generation, no longer naming the node that drains (another, or
-      # none), beside its holder's counters. The six actors are all
-      # written to, so the counters alone could be another's.
-      deadline=$((SECONDS + 120)); back_now=""; back_after=$back_before
-      while [ $SECONDS -lt $deadline ]; do
-        back_now=$(held_record "$back_name"); back_after=$(levels_back "$back_holder")
-        if [ "${back_now% *}" = "$back_holder $back_generation" ] && [ "${back_now##* }" != "$back_witness" ] \
-          && [ "$back_after" -gt "$back_before" ]; then break; fi
-        sleep 2
-      done
-      held_writes_stop
-      if [ "${back_now% *}" = "$back_holder $back_generation" ] && [ "${back_now##* }" != "$back_witness" ] \
-        && [ "$back_after" -gt "$back_before" ]; then
-        pass "above the floor a tenure whose witness drained had its record written again, with no release: t/$back_name@$back_generation on $back_holder named $back_witness, now names ${back_now##* } ($back_holder's resumed levels and second writes: $back_before -> $back_after)"
-      else fail "above the floor t/$back_name@$back_generation on $back_holder, witness $back_witness draining: within 120 s its record reads '${back_now:-not held}' (holder generation witness) and its holder's resumed levels and second writes went $back_before -> $back_after"; fi
-      note "the counters that moved on $back_holder: $(curl -s "http://127.0.0.1:${mport[$back_holder]}/metrics" | grep '^wasmkeep_witness_\(rewrites\|resumes\)' | grep -v ' 0$' | tr '\n' ' ' || true)"
-      new cluster undrain "$back_witness" --bucket "$BUCKET" >/dev/null 2>&1 || fail "undrain $back_witness refused"
-      wait_state "$back_witness" serving 60 || true
-    fi
-    held_prefix=roll
-    check_all
-    retries
-  fi
   retries
 
-  # Manifest 8 after the finalize: gated until now beside v0.8.1; beside
-  # v0.9.x a format of the floor already in force, deployed here on the
-  # finalized cluster so that the older release below meets it.
+  # `apart-from` and `spread` (manifest 8), on the finalized cluster.
   phase=gate
-  if [ $gate_manifest = 1 ]; then begin gated-deploy; else begin deploy-keys; fi
+  begin deploy-keys
   gated=0
   before=$(current); marks=$(log_marks)
   run_cli deploy-keys new deploy --project "$run/project/keys" --bucket "$BUCKET" --yes
   after=$(current)
-  # With the counter's class peer-held from the start its manifest is 9.
-  keys_format=8; ! held_early || keys_format=9
-  if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = $keys_format ] && [ "$after" != "$before" ]; then
-    pass "after the finalize the same deploy is accepted, in manifest format $keys_format: $(tail -n 1 "$run/deploy-keys.txt")"; gated=1
+  if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 8 ] && [ "$after" != "$before" ]; then
+    pass "after the finalize a deploy with apart-from and spread is accepted, in manifest format 8: $(tail -n 1 "$run/deploy-keys.txt")"; gated=1
   else fail "the deploy with apart-from and spread after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-  note "the plan of the gated deploy: $(grep -v '^ *$' "$run/deploy-keys.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
+  note "the plan of that deploy: $(grep -v '^ *$' "$run/deploy-keys.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
   if [ $gated = 1 ]; then wait_running "${after% *}" 90 "$marks" || true; else sleep 8; fi
   # Placement follows the keys: a fan no longer wakes beside its feed.
   sent_before=$(metric a wasmkeep_placement_apart_total 'outcome="sent"')
@@ -2908,214 +2076,21 @@ if [ $gated = 1 ]; then
   sent_after=$(metric a wasmkeep_placement_apart_total 'outcome="sent"')
   if [ $gated = 1 ] && [ $apart -gt 0 ] && [ -z "$together" ] && [ "$sent_after" -gt "$sent_before" ]; then
     pass "placement follows the keys: $apart fans woken through a, which held their feeds, ran on another node (a's apart wake-ups sent on: $sent_before -> $sent_after)"
-  else fail "placement after the gated deploy: $apart fans apart from their feed on a; beside it:${together:- none}; a's sent $sent_before -> $sent_after"; fi
+  else fail "placement after that deploy: $apart fans apart from their feed on a; beside it:${together:- none}; a's sent $sent_before -> $sent_after"; fi
   check_all
   retries
 
-  # ---------------------------------------------------------------- writes held by a peer
-  # ADR 0046: after the finalize, the counter's class deployed `peer-held`
-  # (manifest 9) is accepted; a new tenure of it names a witness, and the
-  # counter keeps every acknowledged write.
-  if [ $gate_peer_held = 1 ]; then
-    phase=gate
-    begin peer-held-deploy
-    before=$(current); marks=$(log_marks)
-    run_cli deploy-held new deploy --project "$run/project/held" --bucket "$BUCKET" --yes
-    after=$(current)
-    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 9 ] && [ "$after" != "$before" ]; then
-      pass "after the finalize the peer-held deploy is accepted, in manifest format 9: $(tail -n 1 "$run/deploy-held.txt")"
-    else fail "the peer-held deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-    note "the plan of the peer-held deploy: $(grep -v '^ *$' "$run/deploy-held.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
-    if [ "$after" != "$before" ] && [ -n "$after" ]; then wait_running "${after% *}" 90 "$marks" || true; else sleep 8; fi
-    named=""
-    for k in 1 2 3; do
-      req_retry 20 POST a "/actor/t/held-$k/durable"
-      rec=$(s3obj "state/$APP/owners/t/held-$k")
-      w=$(printf '%s\n' "$rec" | sed -n 's/^witness \([^ -][^ ]*\) .*/\1/p')
-      if [ "$RS" = 200 ] && [ "$(printf '%s\n' "$rec" | head -1)" = "wasmkeep-owner 3" ] && [ -n "$w" ]; then
-        named="t/held-$k on ${RNODE}, witness $w"; break
-      fi
-      note "t/held-$k: $RS '$RB' on ${RNODE}; its record: $(printf '%s' "$rec" | tr '\n' ' ')"
-    done
-    if [ -n "$named" ]; then pass "a new tenure of the peer-held class names a witness: $named"
-    else fail "no new tenure of the peer-held class named a witness in 3 actors"; fi
-    note "witness metrics: $(for n in "${NODES[@]}"; do printf '%s ' "$n:$(metric "$n" wasmkeep_witness_bytes)B"; done)"
-    check_all
-    retries
-    phase="old-node"
-    begin "returning-$old_short-peer-held"
-    # A node of 0.11 reads the current manifest before the floor: with
-    # manifest 9 current it stops on the manifest, never serving (it was
-    # shown above to stop on the floor before the deploy).
-    old_node_returns "after the peer-held deploy" manifest
-    check_all
-    retries
-  fi
-
-  # ---------------------------------------------------------------- connections
-  # ADR 0032: after the finalize, a deploy with a connection is accepted in
-  # manifest format 10 when the new side carries the connector, and a
-  # returning old node stops on that manifest, never ready; without the
-  # connector it is still refused, naming the release that carries it.
-  if [ $gate_connect = 1 ]; then
-    phase=gate
-    begin connection-deploy
-    if [ "$connector" = enabled ]; then
-      before=$(current)
-      run_cli deploy-connection new deploy --project "$run/project/connection" --bucket "$BUCKET" --yes
-      after=$(current)
-      if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
-        pass "after the finalize the connection deploy is accepted, in manifest format 10"
-      else fail "the connection deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-      check_all
-      retries
-      phase="old-node"
-      begin "returning-$old_short-connection"
-      old_node_returns "after the connection deploy" manifest
-      check_all
-      retries
-    else
-      connection_refused deploy-connection-finalized
-      if [[ $OUT == *"does not carry connections"* ]] && [[ $OUT == *"arrive with WasmKeep"* ]]; then
-        pass "connector absent: after the finalize the connection deploy is refused, naming the release that carries it"
-      else fail "connector absent: after the finalize the connection deploy's refusal does not name the release: $OUT"; fi
-    fi
-  fi
-
-  # ADR 0032, section 4: after the finalize at 0.14, a deploy with a Redis
-  # connection is accepted.
-  if [ $gate_redis = 1 ]; then
-    phase=gate
-    begin redis-deploy
-    before=$(current)
-    run_cli deploy-redis new deploy --project "$run/project/redis" --bucket "$BUCKET" --yes
-    after=$(current)
-    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
-      pass "after the finalize the redis deploy is accepted, in manifest format 10"
-    else fail "the redis deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-    check_all
-    retries
-  fi
-  # ADR 0032, section 4: after the finalize at 0.15, a deploy with a MySQL
-  # connection is accepted.
-  if [ $gate_mysql = 1 ]; then
-    phase=gate
-    begin mysql-deploy
-    before=$(current)
-    run_cli deploy-mysql new deploy --project "$run/project/mysql" --bucket "$BUCKET" --yes
-    after=$(current)
-    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
-      pass "after the finalize the mysql deploy is accepted, in manifest format 10"
-    else fail "the mysql deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-    check_all
-    retries
-  fi
-  # ADR 0032, section 4: after the finalize at 0.15, a deploy with a NATS
-  # connection is accepted.
-  if [ $gate_nats = 1 ]; then
-    phase=gate
-    begin nats-deploy
-    before=$(current)
-    run_cli deploy-nats new deploy --project "$run/project/nats" --bucket "$BUCKET" --yes
-    after=$(current)
-    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
-      pass "after the finalize the nats deploy is accepted, in manifest format 10"
-    else fail "the nats deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-    check_all
-    retries
-  fi
-  # ADR 0032, section 6: after the finalize at 0.15, a deploy whose
-  # postgres connection sets `transaction-timeout-ms` is accepted.
-  if [ $gate_pgtx = 1 ]; then
-    phase=gate
-    begin pgtx-deploy
-    before=$(current)
-    run_cli deploy-pgtx new deploy --project "$run/project/pgtx" --bucket "$BUCKET" --yes
-    after=$(current)
-    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
-      pass "after the finalize the transaction-timeout-ms deploy is accepted, in manifest format 10"
-    else fail "the transaction-timeout-ms deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-    check_all
-    retries
-  fi
-  # ADR 0055, section 10: after the finalize at 0.16, a deploy whose
-  # connection states `pool-total` is accepted, and every live node of the
-  # app shows a claim for it.
-  if [ $gate_pooltotal = 1 ]; then
-    phase=gate
-    begin pooltotal-deploy
-    before=$(current)
-    run_cli deploy-pooltotal new deploy --project "$run/project/pooltotal" --bucket "$BUCKET" --yes
-    after=$(current)
-    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "$after" != "$before" ]; then
-      pass "after the finalize the pool-total deploy is accepted"
-    else fail "the pool-total deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-    claims=""
-    for _ in $(seq 1 60); do
-      claims=$(pool_claims)
-      if [ -n "$claims" ] && [[ $claims != *null* ]] && [ "$(wc -w <<<"$claims")" -ge 3 ]; then break; fi
-      sleep 0.5
-    done
-    if [ -n "$claims" ] && [[ $claims != *null* ]] && [ "$(wc -w <<<"$claims")" -ge 3 ]; then
-      sum=0; for n in $claims; do sum=$((sum + n)); done
-      if [ "$sum" -le 8 ]; then pass "every live node shows a claim for main ($claims), summing to $sum of 8"
-      else fail "the claims for main sum to $sum, above the total of 8: $claims"; fi
-    else fail "not every live node shows a claim for main after the pool-total deploy: '$claims'"; fi
-    check_all
-    retries
-  fi
-  # ADR 0032, amendment of 2026-12-15: check the list in the manifest
-  # and wait for every node to run that very version.
-  if [ $gate_allowconnection = 1 ]; then
-    phase=gate
-    begin allowconnection-deploy
-    before=$(current); marks=$(log_marks)
-    run_cli deploy-allowconnection new deploy --project "$run/project/allowconnection" --bucket "$BUCKET" --yes
-    after=$(current)
-    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
-      pass "after the finalize the allow-connection deploy is accepted in manifest format 10"
-      binding=$(s3obj "apps/$APP/${after% *}/manifest" | grep '^connection main ')
-      if [[ $binding == "connection main postgres "*" t allow-connection=10.0.1.0/24" ]] \
-          && wait_running "${after% *}" 90 "$marks"; then
-        pass "every node runs ${after% *} with main narrowed to 10.0.1.0/24"
-      else fail "not every node runs ${after% *} with main narrowed to 10.0.1.0/24: '$binding'"; fi
-    else fail "the allow-connection deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
-    check_all
-    retries
-  fi
-  # ADR 0032, amendment of 2026-12-12: after the finalize at 0.15, a URL
-  # with several hosts is sealed.
-  if [ $gate_hosts = 1 ]; then
-    phase=gate
-    begin hosts-secret
-    hosts_secret_set secrets-hosts-finalized
-    if [ $finalized = 1 ] && [ "$RC" = 0 ]; then pass "after the finalize a URL with several hosts is sealed"
-    else fail "a URL with several hosts after the finalize: exit $RC: $OUT"; fi
-  fi
-
   # ---------------------------------------------------------------- the returning old node, again
-  # The gated format is written: the same, on a manifest it cannot read.
-  # A node of v0.9.x reads manifest 8, and was shown above to stop on the
-  # floor: nothing it cannot read is written by 0.10.
+  # ADR 0043, section 8, 4, second half: a release two minor versions below
+  # the new side, if one is given.
   phase=old-node
-  if [ $gate_manifest = 1 ]; then
-    begin "returning-$old_short-format"
-    old_node_returns "after the gated deploy" manifest
-    check_all
-    retries
-  fi
-  # ADR 0043, section 8, 4, second half: a release that reads no floor
-  # (0.8.0), or two minor versions below the new side (0.8.1, 0.10.1).
-  # It stops on manifest 8 while that is the gated format (0.8.x), on
-  # manifest 9 once that is current (beside v0.11.x), else on the floor.
   if [ -n "$older_bin" ]; then
-    begin "returning-$older_short-format"
-    if [ $gate_manifest = 1 ] || [ $gate_peer_held = 1 ]; then older_reason=manifest; else older_reason=floor; fi
-    old_node_returns "after the gated deploy" "$older_reason" "$older_bin"
+    begin "returning-$older_short"
+    old_node_returns "after the finalize" "$older_bin"
     check_all
     retries
   else
-    note "no release from before the floor is started (MIXED_VERSION_OLDER_VERSION)"
+    note "no release two minor versions back is started (MIXED_VERSION_OLDER_VERSION)"
   fi
 
   # ---------------------------------------------------------------- the old CLI, finalized cluster
@@ -3154,56 +2129,30 @@ if [ $gated = 1 ]; then
       new cluster undrain b --bucket "$BUCKET" >/dev/null 2>&1; wait_state b serving 60 || true
     fi
   fi
-  # A backup by the new CLI now carries the app's floor (run format 2). The
-  # old CLI must refuse that archive and add no run to it: nothing there is
-  # removed or rewritten, and what it leaves is at most the `started` record
-  # of the run it gave up (0.8.1 writes it before it reads the last run's
-  # format), which the new CLI reads past.
-  # From v0.9.x the app was born with a floor, so every run of both
-  # archives is of format 2 already, which the old CLI reads: its run into
-  # the new CLI's archive, now carrying the floor of the new minor
-  # version, works or is refused with the floor's message and completes
-  # nothing, and the new CLI adds a run after it.
+  # The app was born with a floor, so every run of both archives carries one
+  # (backup format 2), which the old CLI reads: its run into the new CLI's
+  # archive, now carrying the floor of the new minor version, works, or is
+  # refused with the floor's message and completes nothing, and the new CLI
+  # adds a run after it.
   backup_by new new backup-new-finalized
-  if [ $gate_manifest = 0 ]; then
-    if [ "$RC" = 0 ]; then pass "new CLI backup create after the finalize: $(tail -n 1 "$run/backup-new-finalized.txt")"
-    else fail "new CLI backup create after the finalize: exit $RC: $OUT"; fi
-    archive_list new "$run/archive-new-before.txt"
-    backup_by old new backup-old-floor
-    archive_list new "$run/archive-new-after.txt"
-    archive_diff "$run/archive-new-before.txt" "$run/archive-new-after.txt"
-    # With manifest 9 current (from 0.12), the old CLI cannot read it.
-    if old_cli_refused "backup create (the new CLI's archive)" "invalid deploy manifest|$older_cli"; then
-      if [ "$GONE" = 0 ] && [ "$COMPLETED" = 0 ]; then pass "the refused backup completed no run in that archive and touched nothing there"
-      else fail "the refused backup left that archive with $GONE objects removed or rewritten, $COMPLETED \`complete\` or \`latest\`"; fi
-    elif [ "$RC" = 0 ] && [ "$COMPLETED" -gt 0 ]; then
-      pass "$old_short CLI backup create into the new CLI's archive, after a run carrying the floor $new_minor: $(tail -n 1 "$run/backup-old-floor.txt")"
-    else fail "$old_short CLI backup create into the new CLI's archive: exit $RC, $COMPLETED \`complete\` or \`latest\` written: $OUT"; fi
-    backup_by new new backup-new-after-old
-    if [ "$RC" = 0 ]; then pass "new CLI backup create into that archive after the $old_short CLI's run: $(tail -n 1 "$run/backup-new-after-old.txt")"
-    else fail "new CLI backup create into that archive after the $old_short CLI's run: exit $RC: $OUT"; fi
-  elif [ "$RC" = 0 ] && grep -q 'backup format 2' "$run/backup-new-finalized.txt"; then
-    pass "new CLI backup create after the finalize: a run of backup format 2 in the archive of the mixed run"
-    archive_list new "$run/archive-new-before.txt"
-    backup_by old new backup-old-format2
-    archive_list new "$run/archive-new-after.txt"
-    archive_diff "$run/archive-new-before.txt" "$run/archive-new-after.txt"
-    if [ "$RC" != 0 ] && [[ $OUT =~ unknown\ or\ inconsistent\ backup\ format|$older_cli ]]; then
-      pass "$old_short CLI backup create into the archive holding a format 2 run is refused (exit $RC): $OUT"
-    else fail "$old_short CLI backup create into the archive holding a format 2 run: exit $RC: $OUT"; fi
-    if [ -s "$run/archive-new-before.txt" ] && [ "$GONE" = 0 ] && [ "$COMPLETED" = 0 ] && [ "$ADDED" = "$STARTED" ] && [ "$ADDED" -le 1 ]; then
-      pass "the refused backup added no run to that archive: of $(wc -l < "$run/archive-new-before.txt") objects none removed or rewritten, $ADDED added (the \`started\` record of the run it gave up)"
-    else
-      fail "the archive holding a format 2 run after the refused backup: $GONE objects removed or rewritten, $ADDED added ($STARTED \`started\` records, $COMPLETED \`complete\` or \`latest\`): $(comm -13 "$run/archive-new-before.txt" "$run/archive-new-after.txt" | head -3 | tr '\n\t' ' |')"
-    fi
-    backup_by new new backup-new-after-refusal
-    if [ "$RC" = 0 ]; then pass "new CLI backup create into that archive after the refusal: $(tail -n 1 "$run/backup-new-after-refusal.txt")"
-    else fail "new CLI backup create into that archive after the $old_short CLI's refused run: exit $RC: $OUT"; fi
-  else fail "new CLI backup create after the finalize: exit $RC, no run of backup format 2 to try the $old_short CLI on: $OUT"; fi
-  # Its own archive, with runs of format 1 only: the app's current manifest
-  # is what it cannot read, and it stops part-way through a run. That run
-  # must not be completed nor anything before it touched, and the new CLI
-  # must still read that archive and add a run to it.
+  if [ "$RC" = 0 ]; then pass "new CLI backup create after the finalize: $(tail -n 1 "$run/backup-new-finalized.txt")"
+  else fail "new CLI backup create after the finalize: exit $RC: $OUT"; fi
+  archive_list new "$run/archive-new-before.txt"
+  backup_by old new backup-old-floor
+  archive_list new "$run/archive-new-after.txt"
+  archive_diff "$run/archive-new-before.txt" "$run/archive-new-after.txt"
+  if old_cli_refused "backup create (the new CLI's archive)" "invalid deploy manifest|$older_cli"; then
+    if [ "$GONE" = 0 ] && [ "$COMPLETED" = 0 ]; then pass "the refused backup completed no run in that archive and touched nothing there"
+    else fail "the refused backup left that archive with $GONE objects removed or rewritten, $COMPLETED \`complete\` or \`latest\`"; fi
+  elif [ "$RC" = 0 ] && [ "$COMPLETED" -gt 0 ]; then
+    pass "$old_short CLI backup create into the new CLI's archive, after a run carrying the floor $new_minor: $(tail -n 1 "$run/backup-old-floor.txt")"
+  else fail "$old_short CLI backup create into the new CLI's archive: exit $RC, $COMPLETED \`complete\` or \`latest\` written: $OUT"; fi
+  backup_by new new backup-new-after-old
+  if [ "$RC" = 0 ]; then pass "new CLI backup create into that archive after the $old_short CLI's run: $(tail -n 1 "$run/backup-new-after-old.txt")"
+  else fail "new CLI backup create into that archive after the $old_short CLI's run: exit $RC: $OUT"; fi
+  # The same in its own archive. A run that it gives up part-way must not be
+  # completed, nor anything before it touched, and the new CLI must still
+  # read that archive and add a run to it.
   archive_list old "$run/archive-old-before.txt"
   backup_by old old backup-old-finalized
   archive_list old "$run/archive-old-after.txt"
@@ -3224,7 +2173,7 @@ if [ $gated = 1 ]; then
   run_cli old-deploy old deploy --no-project --app "$APP" --bucket "$BUCKET" \
     --actor "t=$test_actor" "${own[@]}" \
     --actor "room=$new_room" --actor "pusher=$new_room" --actor "edge=$new_room" \
-    --actor "directory=$new_room" --actor "relay=$new_room" "${held_flag[@]}"
+    --actor "directory=$new_room" --actor "relay=$new_room"
   after=$(current)
   if old_cli_refused "deploy" "unreadable [0-9a-f]+/manifest|$older_cli"; then
     if [ -n "$before" ] && [ "$after" = "$before" ]; then pass "the refused deploy changed nothing (current $after)"
@@ -3332,155 +2281,72 @@ if [ $gated = 1 ]; then
 
 fi
 
-# Below the floor, each poll reads the tombstone before current. Require
-# two successful reads after readiness: the first is unconditional even
-# with premature marker gating. No other client uses this app until delete.
-marker_ready() {
-  local code
-  tail -n +"$1" "$run/moto.log" | awk -v path="/mixed-version/apps/$SIDE_APP/" '
-    index($0, "GET " path "changed ") { gated=1 }
-    index($0, "GET " path "current ") && /" 200 / { reads++ }
-    END { exit gated || reads < 2 }' || return 1
-  code=$(s3 "apps/$SIDE_APP/changed" --no-fail -o /dev/null -w '%{http_code}') || return 1
-  [ "$code" = 404 ]
-}
-deleted_exit() {
-  [ "$1" = 1 ] && tail -n +"$2" "$run/d.log" | grep -F 'the app was deleted (wasmkeep app delete)' >/dev/null
-}
-
-if [ $gate_marker = 1 ]; then
-  # ---------------------------------------------------------------- a delete by the old CLI
-  # ADR 0028, amendment of 2026-12-18: a node of 0.17 reads an app's
-  # tombstone on its change marker only once the app's floor is 0.17. A
-  # side app deployed by the old CLI has its floor at $old_minor, so node
-  # d of the new side reads the tombstone every period, and a delete by
-  # the old CLI, which writes no marker, stops it within a few seconds.
-  phase=marker
-  begin marker-old-delete
-  SIDE_APP=mv/gone
-  run_cli gone-deploy old deploy --no-project --app "$SIDE_APP" --bucket "$BUCKET" --actor "t=$test_actor"
-  [ "$RC" = 0 ] || fail "$old_short CLI deploy of $SIDE_APP: exit $RC: $OUT"
-  start_side "$new_bin"
-  if wait_ready d 90; then
-    req POST d /actor/t/kept/durable
-    [ "$RS" = 200 ] || fail "t/kept on node d (new) in $SIDE_APP: $RS $RB"
-    moto_from=$(( $(wc -l < "$run/moto.log") + 1 ))
-    ready=0
-    for _ in {1..60}; do
-      if marker_ready "$moto_from"; then ready=1; break; fi
-      sleep 0.25
-    done
-    if [ "$ready" != 1 ]; then
-      fail "$SIDE_APP: expected repeated full reads and HTTP 404 for the change marker"
-    else
-      pass "$SIDE_APP polled twice with no change marker"
-      log_from=$(( $(wc -l < "$run/d.log") + 1 ))
-      old app delete --app "$SIDE_APP" --bucket "$BUCKET" --wait 60 > "$run/gone-delete.txt" 2>&1 &
-      del_pid=$!
-      t0=$SECONDS
-      while [ $((SECONDS - t0)) -lt 30 ] && kill -0 "${pid[d]}" 2>/dev/null; do sleep 0.2; done
-      took=$((SECONDS - t0))
-      if ! kill -0 "${pid[d]}" 2>/dev/null && [ "$took" -le 10 ]; then
-        wait "${pid[d]}"; RC=$?
-        if deleted_exit "$RC" "$log_from"; then
-          pass "node d (new) stopped ${took}s after the $old_short CLI's app delete began, with no marker"
-        else fail "node d (new) exited unexpectedly (exit $RC, see d.log)"; fi
-      else fail "node d (new) still served $SIDE_APP ${took}s after the $old_short CLI's app delete began"; fi
-      wait "$del_pid"; RC=$?
-      if [ "$RC" = 0 ]; then pass "$old_short CLI app delete of $SIDE_APP: $(tail -n 1 "$run/gone-delete.txt")"
-      else fail "$old_short CLI app delete of $SIDE_APP: exit $RC: $(tr '\n' ' ' < "$run/gone-delete.txt" | cut -c1-400)"; fi
-    fi
-  fi
-  if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
-  sleep 26
-  run_cli gone-forget new cluster forget d --bucket "$BUCKET"
-  [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
-  SIDE_APP=mv/side
-  check_status
+# ---------------------------------------------------------------- an uncleaned app
+# ADR 0045, section 6, as built in 0.11: node d of the new side refuses
+# an app whose generation floor does not say `markers none`, names
+# `wasmkeep cluster markers clean`, writes no live lease and cleans
+# nothing. The app ran on $old_short (an actor created there), and a
+# restore's marker, the only carrier of its actor's generation, is
+# left in it. The app got `markers none` at its first node, so its
+# generation floor is removed by hand: the app as a dormant one last served
+# before its markers were cleaned. No side has `cluster markers clean` (0.14
+# was the last), so what it leaves is written by hand too; then d serves the
+# app, and that actor starts above the removed marker's number.
+phase=markers
+begin markers-refused
+SIDE_APP=mv/marks
+run_cli marks-deploy old deploy --no-project --app "$SIDE_APP" --bucket "$BUCKET" --actor "t=$test_actor"
+[ "$RC" = 0 ] || fail "$old_short CLI deploy of $SIDE_APP: exit $RC: $OUT"
+start_side "$old_bin"
+if wait_ready d 90; then
+  req POST d /actor/t/ran/durable
+  [ "$RS" = 200 ] || fail "t/ran on node d ($old_short) in $SIDE_APP: $RS $RB"
 fi
-
-if [ $markers_required = 1 ]; then
-  # ---------------------------------------------------------------- an uncleaned app
-  # ADR 0045, section 6, as built in 0.11: node d of the new side refuses
-  # an app whose generation floor does not say `markers none`, names
-  # `wasmkeep cluster markers clean`, writes no live lease and cleans
-  # nothing. The app ran on $old_short (an actor created there), and a
-  # restore's marker, the only carrier of its actor's generation, is
-  # left in it. From an old side of 0.11 the app got `markers none` at
-  # its first node, so its generation floor is removed by hand: the app
-  # as a dormant one last served before its markers were cleaned. After
-  # the cleanup d serves it, and that actor starts above the removed
-  # marker's number.
-  phase=markers
-  begin markers-refused
-  SIDE_APP=mv/marks
-  run_cli marks-deploy old deploy --no-project --app "$SIDE_APP" --bucket "$BUCKET" --actor "t=$test_actor"
-  [ "$RC" = 0 ] || fail "$old_short CLI deploy of $SIDE_APP: exit $RC: $OUT"
-  start_side "$old_bin"
-  if wait_ready d 90; then
-    req POST d /actor/t/ran/durable
-    [ "$RS" = 200 ] || fail "t/ran on node d ($old_short) in $SIDE_APP: $RS $RB"
-  fi
-  stop_node d
-  s3 "state/$SIDE_APP/leases/t/gone" -X PUT --data-binary $'wasmkeep-lease 2\n41\n' >/dev/null \
-    || fail "writing a restore's marker for $SIDE_APP's t/gone to moto failed"
-  del_obj "state/$SIDE_APP/generation-floor"
-  run_cli marks-status new cluster upgrade status --bucket "$BUCKET" --app "$SIDE_APP" --json
-  st=$(jq -r '.markers[0].state' "$run/marks-status.txt" 2>/dev/null)
-  if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status names $SIDE_APP not cleaned (exit 1)"
-  else fail "new CLI cluster upgrade status of $SIDE_APP: exit $RC, '$st' (want not cleaned, exit 1): $OUT"; fi
-  log_from=$(( $(wc -l < "$run/d.log") + 1 ))
-  start_side "$new_bin"; t0=$SECONDS; answered=""
-  while [ $((SECONDS - t0)) -lt 40 ] && kill -0 "${pid[d]}" 2>/dev/null; do
-    code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port[d]}/_wasmkeep/ready" || true)
-    [ "$code" != 200 ] || answered="ready@$((SECONDS - t0))s"
-    sleep 0.5
-  done
-  said=$(tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | head -1 | cut -c1-400)
-  if [ -z "$answered" ] && [ -n "$said" ]; then pass "node d (new) refuses the uncleaned $SIDE_APP, naming the cleanup: $said"
-  else fail "node d (new) on the uncleaned $SIDE_APP: ${answered:-never ready}, $( [ -n "$said" ] && echo 'cleanup named' || echo 'cleanup not named'): $(tail -n +"$log_from" "$run/d.log" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"; fi
-  if [ "$(s3obj nodes/d | sed -n 2p | cut -d' ' -f1)" != live ]; then pass "node d wrote no live lease"
-  else fail "node d wrote a live lease on the uncleaned $SIDE_APP"; fi
-  if [ -n "$(s3obj "state/$SIDE_APP/leases/t/gone")" ]; then pass "nothing was cleaned at start"
-  else fail "the marker of t/gone was removed by the refused start"; fi
-  if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
-  # `cluster markers clean` was removed in 0.15: the cleanup is run by a
-  # side whose binary still has it (the old one, 0.14, from a new side of
-  # 0.15). A new side without it names the cleanup of 0.14 and refuses the
-  # command; with neither side having it, 0.14's end state is written by
-  # hand (the marker folded into the floor, deleted, `markers none`).
-  has_markers() { "$1" cluster markers --help >/dev/null 2>&1; }
-  clean_side=""
-  if has_markers "$new_bin"; then clean_side=new; elif has_markers "$old_bin"; then clean_side=old; fi
-  if ! has_markers "$new_bin"; then
-    if tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | grep -qF 'with a `wasmkeep` of 0.14'; then pass "node d (new) names the cleanup of 0.14"
-    else fail "node d (new) on the uncleaned $SIDE_APP does not name the cleanup of 0.14: $said"; fi
-    run_cli marks-gone new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
-    if [ "$RC" = 2 ] && grep -qi 'unrecognized subcommand' "$run/marks-gone.txt"; then pass "the new CLI has no cluster markers (exit 2, unrecognized subcommand)"
-    else fail "the new CLI's cluster markers clean: exit $RC (want 2, unrecognized subcommand): $OUT"; fi
-  fi
-  if [ -n "$clean_side" ]; then
-    run_cli marks-clean "$clean_side" cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
-    [ "$RC" = 0 ] || fail "$clean_side CLI cluster markers clean of $SIDE_APP: exit $RC: $OUT"
-  else
-    s3 "state/$SIDE_APP/generation-floor" -X PUT --data-binary $'wasmkeep-generation-floor 1\n41\nmarkers none\n' >/dev/null \
-      || fail "writing the cleaned generation floor of $SIDE_APP failed"
-    del_obj "state/$SIDE_APP/leases/t/gone"
-  fi
-  start_side "$new_bin"
-  if wait_ready d 90; then
-    req POST d /actor/t/gone/durable
-    g=$(s3obj "state/$SIDE_APP/owners/t/gone" | sed -n 3p)
-    if [ "$RS" = 200 ] && [ "${g:-0}" -gt 41 ]; then pass "after the cleanup node d serves $SIDE_APP; t/gone starts at generation $g, above its removed marker's 41"
-    else fail "t/gone after the cleanup: $RS, generation '${g:-?}' (want above 41)"; fi
-  else fail "node d (new) never ready on $SIDE_APP after the cleanup"; fi
-  stop_node d
-  sleep 26
-  run_cli marks-forget new cluster forget d --bucket "$BUCKET"
-  [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
-  SIDE_APP=mv/side
-  check_status
-fi
+stop_node d
+s3 "state/$SIDE_APP/leases/t/gone" -X PUT --data-binary $'wasmkeep-lease 2\n41\n' >/dev/null \
+  || fail "writing a restore's marker for $SIDE_APP's t/gone to moto failed"
+del_obj "state/$SIDE_APP/generation-floor"
+run_cli marks-status new cluster upgrade status --bucket "$BUCKET" --app "$SIDE_APP" --json
+st=$(jq -r '.markers[0].state' "$run/marks-status.txt" 2>/dev/null)
+if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status names $SIDE_APP not cleaned (exit 1)"
+else fail "new CLI cluster upgrade status of $SIDE_APP: exit $RC, '$st' (want not cleaned, exit 1): $OUT"; fi
+log_from=$(( $(wc -l < "$run/d.log") + 1 ))
+start_side "$new_bin"; t0=$SECONDS; answered=""
+while [ $((SECONDS - t0)) -lt 40 ] && kill -0 "${pid[d]}" 2>/dev/null; do
+  code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port[d]}/_wasmkeep/ready" || true)
+  [ "$code" != 200 ] || answered="ready@$((SECONDS - t0))s"
+  sleep 0.5
+done
+said=$(tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | head -1 | cut -c1-400)
+if [ -z "$answered" ] && [ -n "$said" ]; then pass "node d (new) refuses the uncleaned $SIDE_APP, naming the cleanup: $said"
+else fail "node d (new) on the uncleaned $SIDE_APP: ${answered:-never ready}, $( [ -n "$said" ] && echo 'cleanup named' || echo 'cleanup not named'): $(tail -n +"$log_from" "$run/d.log" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"; fi
+if [ "$(s3obj nodes/d | sed -n 2p | cut -d' ' -f1)" != live ]; then pass "node d wrote no live lease"
+else fail "node d wrote a live lease on the uncleaned $SIDE_APP"; fi
+if [ -n "$(s3obj "state/$SIDE_APP/leases/t/gone")" ]; then pass "nothing was cleaned at start"
+else fail "the marker of t/gone was removed by the refused start"; fi
+if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
+if tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | grep -qF 'with a `wasmkeep` of 0.14'; then pass "node d (new) names the cleanup of 0.14"
+else fail "node d (new) on the uncleaned $SIDE_APP does not name the cleanup of 0.14: $said"; fi
+run_cli marks-gone new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
+if [ "$RC" = 2 ] && grep -qi 'unrecognized subcommand' "$run/marks-gone.txt"; then pass "the new CLI has no cluster markers (exit 2, unrecognized subcommand)"
+else fail "the new CLI's cluster markers clean: exit $RC (want 2, unrecognized subcommand): $OUT"; fi
+# What 0.14's command left: the marker folded into the floor, and deleted.
+s3 "state/$SIDE_APP/generation-floor" -X PUT --data-binary $'wasmkeep-generation-floor 1\n41\nmarkers none\n' >/dev/null \
+  || fail "writing the cleaned generation floor of $SIDE_APP failed"
+del_obj "state/$SIDE_APP/leases/t/gone"
+start_side "$new_bin"
+if wait_ready d 90; then
+  req POST d /actor/t/gone/durable
+  g=$(s3obj "state/$SIDE_APP/owners/t/gone" | sed -n 3p)
+  if [ "$RS" = 200 ] && [ "${g:-0}" -gt 41 ]; then pass "after the cleanup node d serves $SIDE_APP; t/gone starts at generation $g, above its removed marker's 41"
+  else fail "t/gone after the cleanup: $RS, generation '${g:-?}' (want above 41)"; fi
+else fail "node d (new) never ready on $SIDE_APP after the cleanup"; fi
+stop_node d
+sleep 26
+run_cli marks-forget new cluster forget d --bucket "$BUCKET"
+[ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
+SIDE_APP=mv/side
+check_status
 
 phase=end
 begin end

@@ -19,6 +19,8 @@
 
 ### Added
 
+- `wasmkeep_local_copies` and `wasmkeep_local_copies_bytes`: the copies set aside on a
+  node's disk, and the bytes they take.
 - **`wasmkeep serve --project PATH` puts a project on one server without a bucket.**
   Copy `wasmkeep.toml` and the built components, and start it. The app's rules are the
   file's, so a class without `access` is closed. The data goes on when you add a bucket
@@ -79,6 +81,17 @@
 
 ### Changed
 
+- `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy
+  that holds the map.
+- A database that a restore sets aside is named `<name>.db.replaced.<n>`, `n` being the
+  time in milliseconds.
+- **`wasmkeep actor delete` refuses the keeper of a sharded map, and a directory,
+  while an actor that they name is still there.** Without them nobody finds that actor
+  any more, though its rows stay in the bucket. Delete the actors they name first, or
+  the whole app with `wasmkeep app delete`. `--accept-orphans` deletes one all the same:
+  add it to a script that relies on that, or that deletes many ordinary actors, since
+  the command now reads each one first
+  ([deleting one actor](../cluster-operations.md#deleting-one-actor)).
 - Every option of `wasmkeep --help` says what it does. About 30 of them, in `backup`,
   `feed`, `actor` and `deploy`, said nothing.
 - `wasmkeep new --lang rust` pins the SDK to its exact version (`=`). In a project you
@@ -153,6 +166,39 @@
 
 ### Fixed
 
+- **`wasmkeep actor restore` is refused, or changes nothing, in more cases where it could
+  have taken newer writes with it:**
+  - With `--from RUN --at T` and a time after the backup, it is judged as of the backup,
+    and refused for a shard whose rows a split or a merge has moved since.
+  - Of a shard's last state, it ends as a conflict if the shard has written since the
+    command looked.
+  - The directory of a sharded map is not put back to before a split or a merge that
+    changed the map, unless `--accept-old-rows` is given.
+  - An actor that is named like a shard or a directory of a sharded map is refused when
+    the command cannot read whether it is one, unless both acceptances are given.
+  - An actor of a held sharded map is refused if the app is deployed again before the
+    restore is carried out: hold the map and ask again.
+- `wasmkeep actor restore --if-head` no longer ends as a conflict each time a node first
+  has to take the actor over. It still can if a node, or an answer of the bucket, is lost
+  at that moment: if the actor has not changed, ask again with the head that the conflict
+  names.
+- A failed `wasmkeep actor restore` gives its operation ID and the command to ask what
+  became of it, instead of taking the request back.
+- **`wasmkeep actor restore --from` no longer trusts the clock of the machine that
+  made the backup.** If that clock was more than 30 s fast, the command could take a
+  backup for one made after a split or a merge of a sharded map that it does not hold,
+  and put a shard back to before its rows moved. A backup made by this version says
+  when it began by the bucket's clock; one made before is judged as before
+  ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **An actor that comes back to a node, as in a rolling upgrade, no longer leaves a
+  full copy of its old database there,** as long as the bucket still lists the position
+  that file is at (one hour by default). In an encrypted app, a copy is still left if
+  the bucket's object at that position is larger than 8 MiB. Copies already there stay:
+  [which may be removed](../cluster.md#copies-a-restore-set-aside).
+- **The pusher of a large room that everyone has left no longer wakes every few
+  seconds for ever** on a node with `--idle-timeout-secs` under 5 (the default is 30).
+  It cost requests to the bucket, and no data. Build the class that runs the pusher
+  again, with the Rust or the TypeScript SDK of this release, to get the fix.
 - **`wasmkeep actor delete` can no longer delete an actor created after it answered
   "nothing was deleted".** If the actor was just being removed when you asked, and a
   client used the same name again at once, a second node could still carry the delete

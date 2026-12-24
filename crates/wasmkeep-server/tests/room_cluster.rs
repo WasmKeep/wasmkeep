@@ -1347,9 +1347,7 @@ async fn room_cluster_the_parts_of_an_idle_room_do_not_expire() {
     let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
     let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
     let node = node_opts("a", store, wasm, front, false, false, |config| {
-        // Over the 3 s after which this room's pusher makes its last round: it
-        // remembers only in memory that it made it.
-        config.mailbox.idle_timeout = Duration::from_secs(4);
+        config.mailbox.idle_timeout = Duration::from_secs(1);
         for part in ["edge", "pusher", "directory"] {
             let limit = Duration::from_secs(8);
             config.expire_after_idle.insert(part.into(), limit);
@@ -1413,5 +1411,43 @@ async fn room_cluster_the_parts_of_an_idle_room_do_not_expire() {
             panic!("{id}: closed");
         });
         heard.await.unwrap_or_else(|_| panic!("{id} hears nothing"));
+    }
+}
+
+/// The pusher of a room that everyone has left makes one last round and falls
+/// silent, also on a node that lets it hibernate before that round. Before, each
+/// instance asked for the last round anew, and the pusher woke for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_cluster_the_pusher_of_an_empty_room_falls_silent() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+    let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
+    let node = node_opts("a", store, wasm, front, false, false, |config| {
+        // This room's last round comes 3 s after its pusher went idle.
+        config.mailbox.idle_timeout = Duration::from_secs(1);
+    })
+    .await;
+    assert_eq!(
+        get(node.addr, "/r6/publish?room=quiet").await,
+        (200, "1".into())
+    );
+    let url = format!("ws://{}/r6/join?c=client0&n=1&room=quiet", node.addr);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let socket = loop {
+        if let Ok((socket, _)) = tokio_tungstenite::connect_async(&url).await {
+            break socket;
+        }
+        assert!(Instant::now() < deadline, "cannot join");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    drop(socket);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut silent = Instant::now();
+    while silent.elapsed() < Duration::from_secs(8) {
+        if node.service.resident() > 0 {
+            silent = Instant::now();
+        }
+        assert!(Instant::now() < deadline, "it wakes for ever");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

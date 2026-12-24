@@ -984,7 +984,8 @@ stays `--full` only.
   alarm**, at most 60 s out, which the sweep delivers on a live node
   after a takeover: an acknowledged publish reaches the edges within that
   time even if nothing else ever comes. After delivering something new it
-  keeps it 5 s out instead, so a recent burst recovers sooner. An empty
+  keeps it 5 s out instead, once, so a recent burst recovers sooner; new
+  means a higher message number, not a new epoch (0.19). An empty
   group keeps none. This is the heartbeat the Alternatives below set
   aside, bounded to rooms with clients: one alarm write and one
   header-only round a minute per idle room.

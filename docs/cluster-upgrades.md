@@ -40,6 +40,16 @@ it is the rule for that release, and this page does not override it.
   nothing between the last stop and the first start, so plan a short
   window.
 
+**Classes with `writes = "peer-held"` during a roll.** From 0.19, the
+[mixed-version check](releasing.md#the-mixed-version-check) of a release covers them:
+under a small, steady load, it replaces three nodes one at a time, and kills an owner
+of each version while writes that it acknowledged are on its witness only. The witness
+is of the old version for some actors and of the new one for others, and a node of the
+other version takes over. Every acknowledged write must then be there once, on each
+node and in the bucket. **Not tested:** an owner and its witness lost together, which
+[can lose writes](what-saved-means.md#opt-in-to-writes-held-by-a-peer) in any version,
+and a roll while the bucket is slow or fails.
+
 ## Versions, the upgrade floor and `finalize`
 
 The tools for an upgrade one node at a time are in the binary

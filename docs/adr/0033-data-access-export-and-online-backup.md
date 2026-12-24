@@ -476,7 +476,7 @@ backup guide already asks.
 | `runs/<run id>/started` | Written first, with the source bucket and prefix (no credential) and the app's `recreated` marker as read at the start. |
 | `runs/<run id>/actors/<chunk>` | The run's manifest, bounded by serialized bytes below 64 MiB, with ordered fragments for oversized actors: for each object, its source key and its digest. |
 | `runs/<run id>/app/<tenant>/<app>` | The deploy version and the secrets version the run copied for that app, with their keys. |
-| `runs/<run id>/complete` | Written last: the run's summary and the SHA-256 of every chunk. A run is **restorable** only if this object exists and its chunks match it. From 0.19 its `written_by` is the version that wrote it, in every format: information, by which nothing is refused. An older version passes over it, as over any field that it does not know (ADR 0043, section 2). |
+| `runs/<run id>/complete` | Written last: the run's summary and the SHA-256 of every chunk. A run is **restorable** only if this object exists and its chunks match it. From 0.19 its `written_by` is the version that wrote it, in every format: information, by which nothing is refused. Its `began_ms` is when `started` was written, by the clock of the archive's bucket, before any actor was listed: `actor restore` takes a backup's last state for that of this time, or of the actor's last write if that is later. An older version passes over both, as over any field that it does not know (ADR 0043, section 2). |
 | `latest` | The id and completion record SHA-256 of the newest complete run (a checked hint; `backup list` lists `runs/`). |
 | `prunes/<id>` | Permanent marker written by `prune` before scanning or deleting (below). |
 | `prune-done/<id>` | Closes the corresponding marker after pending requests drain. |
@@ -999,6 +999,14 @@ exact `--if-head` comparison through socket draining and retries.
    with the current head and no replacement. Sockets may already have been
    closed. Without `--if-head`, replace whatever is there; history retains
    the intervening writes for its normal retention window.
+   *(Since 0.19)* The fence that a node writes when it has just taken the actor
+   is no movement: the node compares the head, writes the fence once the staged
+   object is validated, and keeps the head that it leaves, in each pass that finds
+   the actor under a new hold. Before, a conditional restore of an actor whose node
+   was gone always ended as a conflict. Two ends still give one though nobody else
+   wrote: a fence that landed while its answer was lost, and a node lost after its
+   fence. Nothing is replaced then. The cure is to ask again with the head that the
+   conflict names, once you have seen that the actor has not changed.
 6. **Build the replacement**, in scratch space beside the database (as
    `delete-self-durable` builds its empty database). The staged database, with its host meta
    set for this actor now, not then:

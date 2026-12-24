@@ -79,30 +79,6 @@ fetch_release v1.2.3 "$pin"
 '''.replace('VERSION', version))
             self.assertEqual(result.returncode, expected, result.stderr)
 
-    def test_periodic_reads_before_delete(self):
-        current = 'GET /mixed-version/apps/mv/gone/current HTTP/1.1" 200 -\n'
-        marker = 'GET /mixed-version/apps/mv/gone/changed HTTP/1.1" 404 -\n'
-        for log, code, ok in [(current * 2, '404', True), (current, '404', False),
-                              (marker + current + marker, '404', False), (marker + current * 2, '404', False),
-                              (current * 2, '500', False), (current * 2, '000', False)]:
-            result = self.helper('marker_ready', f'''
-run=. SIDE_APP=mv/gone
-printf '%s' '{log}' > moto.log
-s3() {{ echo {code}; }}
-marker_ready 1
-''')
-            self.assertEqual(result.returncode == 0, ok, result.stderr)
-
-    def test_deletion_exit(self):
-        reason = 'the app was deleted (wasmkeep app delete): this node no longer serves it'
-        for status, message, ok in [(1, reason, True), (139, reason, False), (1, 'panic', False)]:
-            result = self.helper('deleted_exit', f'''
-run=.
-echo "{message}" > d.log
-deleted_exit {status} 1
-''')
-            self.assertEqual(result.returncode == 0, ok, result.stderr)
-
 
 if __name__ == '__main__':
     unittest.main()

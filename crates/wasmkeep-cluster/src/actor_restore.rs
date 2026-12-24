@@ -5,8 +5,9 @@ use crate::replication::SegmentId;
 /// refuses and deletes a request under any other header (ADR 0043,
 /// section 2).
 ///
-/// Every version has the same fields. The number says what the node that
-/// carries it out must do besides:
+/// Every version has the same fields, but for [`Request::hold`], which only
+/// version 3 has. The number says what the node that carries it out must do
+/// besides:
 ///
 /// - 2: count the restore in the actor's incarnation
 ///   ([`crate::incarnation`]). A node before 0.18 would not.
@@ -43,18 +44,24 @@ pub struct Request {
     pub checksum: u64,
     /// Optional compare-and-replace head.
     pub if_head: Option<SegmentId>,
+    /// Of an actor of a sharded map: the deploy (`seq` of the app's `current`)
+    /// under which the map was held. Every deploy and rollback raises it, so
+    /// another one is found out, whether or not it held the map again.
+    pub hold: Option<u64>,
 }
 impl Request {
     /// Stable, bounded text format.
     pub fn encode(&self) -> Vec<u8> {
+        let hold = self.hold.map(|seq| format!("hold {seq}\n"));
         format!(
-            "{HEADER}\n{}\n{} {} {}\n{}\n",
+            "{HEADER}\n{}\n{} {} {}\n{}\n{}",
             self.source,
             self.size,
             self.page_size,
             self.checksum,
             self.if_head
-                .map_or_else(|| "-".into(), |p| format!("{}:{}", p.generation, p.txid))
+                .map_or_else(|| "-".into(), |p| format!("{}:{}", p.generation, p.txid)),
+            hold.unwrap_or_default(),
         )
         .into_bytes()
     }
@@ -95,6 +102,11 @@ impl Request {
                 txid: txid.parse().ok()?,
             })
         };
+        let hold = match lines.next() {
+            None => None,
+            Some(line) if header == HEADER => Some(line.strip_prefix("hold ")?.parse().ok()?),
+            Some(_) => return None,
+        };
         if lines.next().is_some() {
             return None;
         }
@@ -104,6 +116,7 @@ impl Request {
             page_size,
             checksum,
             if_head,
+            hold,
         })
     }
 }
@@ -149,8 +162,27 @@ mod tests {
                 generation: 5,
                 txid: 10,
             }),
+            hold: None,
         };
         assert_eq!(Request::decode(&request.encode()), Some(request.clone()));
+        let held = Request {
+            hold: Some(7),
+            ..request.clone()
+        };
+        let body = String::from_utf8(held.encode()).unwrap();
+        assert!(body.ends_with("\n5:10\nhold 7\n"), "{body}");
+        assert_eq!(Request::decode(body.as_bytes()), Some(held));
+        for (was, is) in [
+            ("hold 7", "hold"),
+            ("hold 7", "hold x"),
+            ("hold 7", "held 7"),
+            ("hold 7\n", "hold 7\nhold 8\n"),
+            // Before version 3 there is no such line.
+            (HEADER, EARLIER_HEADERS[0]),
+        ] {
+            let other = body.replace(was, is);
+            assert!(Request::decode(other.as_bytes()).is_none(), "{other}");
+        }
         let mut bad = request.clone();
         bad.page_size = 1000;
         assert!(Request::decode(&bad.encode()).is_none());

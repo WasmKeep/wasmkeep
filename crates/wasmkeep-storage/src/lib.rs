@@ -30,6 +30,6 @@ pub use db::{
 };
 pub use error::{SqlError, SqlErrorKind, StorageError};
 pub use files::ActorFiles;
-pub use local::local_is_at;
+pub use local::{claimed, local_is_at};
 pub use path::{decode_segment, encode_segment};
 pub use value::{Rows, SqlValue};

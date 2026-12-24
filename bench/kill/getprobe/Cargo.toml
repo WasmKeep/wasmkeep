@@ -1,0 +1,14 @@
+# Its own workspace, like the bench guests: built by hand for one measurement,
+# never by CI. The versions are the node's.
+[package]
+name = "getprobe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

@@ -137,6 +137,12 @@ pub(super) struct State {
     opens_held: tokio::sync::watch::Sender<bool>,
     #[cfg(feature = "test-hooks")]
     opens_waiting: AtomicU64,
+    /// Delete requests found pending, for an actor this node does not hold,
+    /// wait while this holds `true`; how many reached that wait (test hooks).
+    #[cfg(feature = "test-hooks")]
+    deletes_held: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "test-hooks")]
+    deletes_waiting: AtomicU64,
     /// Take calls received here answered `503`, which their sender sends
     /// again (test hooks).
     #[cfg(feature = "test-hooks")]
@@ -198,6 +204,10 @@ impl Default for State {
             opens_held: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-hooks")]
             opens_waiting: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            deletes_held: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-hooks")]
+            deletes_waiting: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             takes_refused: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
@@ -555,6 +565,29 @@ impl State {
     #[cfg(feature = "test-hooks")]
     pub(super) fn opens_waiting(&self) -> u64 {
         self.opens_waiting.load(Ordering::Relaxed)
+    }
+
+    /// Delete requests found pending wait from now on while `held` (let go
+    /// at once when it turns `false`).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn hold_deletes(&self, held: bool) {
+        self.deletes_held.send_replace(held);
+    }
+
+    /// A delete request found pending: waits while they are held.
+    #[cfg(feature = "test-hooks")]
+    pub(super) async fn delete_gate(&self) {
+        let mut held = self.deletes_held.subscribe();
+        if *held.borrow() {
+            self.deletes_waiting.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = held.wait_for(|h| !*h).await;
+    }
+
+    /// The delete requests that waited while they were held, so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn deletes_waiting(&self) -> u64 {
+        self.deletes_waiting.load(Ordering::Relaxed)
     }
 
     /// The upgrades that started waiting for a cold take another one

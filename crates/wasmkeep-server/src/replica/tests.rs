@@ -15,30 +15,41 @@ use super::*;
 fn set_aside_never_leaves_an_older_wal_beside_the_newer_copy() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("a.db");
-    let set_aside = |db: &Path| wasmkeep_storage::ActorFiles::new(db).set_aside();
+    let set_aside = |db: &Path| wasmkeep_storage::ActorFiles::new(db).set_aside_from(1);
     let at = |suffix: &str| dir.path().join(format!("a.db{suffix}"));
     // The first replacement sets aside a database with its WAL.
     std::fs::write(&db, "first").unwrap();
     std::fs::write(at("-wal"), "first wal").unwrap();
     set_aside(&db).unwrap();
     assert_eq!(
-        std::fs::read_to_string(at(".replaced-wal")).unwrap(),
+        std::fs::read_to_string(at(".replaced.1-wal")).unwrap(),
         "first wal"
     );
     // The second sets aside one without a WAL under a new name: the first
     // one's WAL is kept with it, never next to the newer copy.
     std::fs::write(&db, "second").unwrap();
     set_aside(&db).unwrap();
-    assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(at(".replaced.1")).unwrap(), "first");
     assert_eq!(
-        std::fs::read_to_string(at(".replaced-wal")).unwrap(),
+        std::fs::read_to_string(at(".replaced.1-wal")).unwrap(),
         "first wal"
     );
     assert_eq!(
-        std::fs::read_to_string(at(".replaced.1")).unwrap(),
+        std::fs::read_to_string(at(".replaced.2")).unwrap(),
         "second"
     );
-    assert!(!at(".replaced.1-wal").exists());
+    assert!(!at(".replaced.2-wal").exists());
+}
+
+/// The object that says whether the bucket holds the file being replaced is
+/// asked for its last bytes whatever its size, but read whole, in an app that
+/// may be encrypted, only up to 8 MiB.
+#[test]
+fn a_large_sealed_object_is_not_read_to_prove_a_local_file() {
+    use super::restore::worth_asking;
+    assert!(worth_asking(false, 200 << 20));
+    assert!(worth_asking(true, 8 << 20));
+    assert!(!worth_asking(true, (8 << 20) + 1));
 }
 
 /// What a restore removes rather than sets aside: only a file at a

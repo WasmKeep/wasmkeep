@@ -15,6 +15,7 @@ mod actor_cmd;
 mod assets;
 mod build_cmd;
 mod cluster_cmd;
+mod delete_guard;
 mod deploy;
 mod dev;
 mod dev_project;

@@ -243,7 +243,10 @@ sockets close with 1012 and upgrades receive 503 (`Retry-After: 1`). Before
 that, normal handshake validation applies, including 400 for an incomplete
 upgrade. `--if-head` is checked again after draining and across retries: any
 head movement, including close-callback writes, is a conflict and preserves
-the current data, even though sockets may already be closed. Without
+the current data, even though sockets may already be closed. Rarely, a conflict is
+the cluster's own doing: a node was lost, or an answer of the bucket, just as it took
+the actor over. If the actor has not changed, ask again with the head that the
+conflict names. Without
 `--if-head`, the replacement still replaces whatever is there.
 Restored alarms get fresh index entries before the upload
 and can fire again. Effects outside the actor's database are not undone.

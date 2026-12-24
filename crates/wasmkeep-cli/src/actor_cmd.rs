@@ -21,7 +21,8 @@ pub(super) enum ActorCommand {
     /// its data and alarm, and records the delete in the bucket. The next
     /// event to the address starts a new, empty actor. Waits until the
     /// delete is recorded (60 s by default); the request stays for an
-    /// hour otherwise. Cannot be undone.
+    /// hour otherwise. Refused for the keeper of a sharded map, and for a
+    /// directory, while an actor they name is still there. Cannot be undone.
     Delete(DeleteArgs),
     /// Restore historical state as a new write by the current owner.
     Restore(actor_restore::RestoreArgs),
@@ -79,6 +80,15 @@ pub(super) struct DeleteArgs {
     /// Write the request and return at once.
     #[arg(long)]
     no_wait: bool,
+
+    /// Delete the keeper of a sharded map, or a directory, though actors that it
+    /// names are still there: nobody finds them any more, and their rows stay in
+    /// the bucket.
+    #[arg(long)]
+    accept_orphans: bool,
+
+    #[command(flatten)]
+    secrets: wasmkeep_cli::SecretsKeyArgs,
 }
 
 #[derive(Debug, Args)]
@@ -405,6 +415,12 @@ pub(super) fn actor_delete_on(
             !rt.block_on(keys.list_keys(&history))?.is_empty(),
             "no such actor: {actor} has nothing in the bucket (nothing was written)"
         );
+        if !args.accept_orphans {
+            let root = wasmkeep_cluster::state_root::StateRoot::new(&app_prefix, &tenant, &app);
+            let address = wasmkeep_runtime::ActorAddress::new(&tenant, &class, &name)?;
+            let check = crate::delete_guard::check(&app_store, &root, &args.secrets, &address);
+            rt.block_on(check)?;
+        }
         rt.block_on(keys.put_empty(&key))?;
 
         // Deleted meanwhile (ADR 0028): the request is taken back.

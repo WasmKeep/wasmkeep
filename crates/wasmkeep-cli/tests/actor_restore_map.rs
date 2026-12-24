@@ -200,6 +200,18 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
         let filed = |k: &&String| k.starts_with("prod/state/acme/shop/restores/");
         keys.iter().filter(filed).count()
     };
+    // Those filed that name the deploy that held the map.
+    let bound = async || {
+        let mut bound = 0;
+        for key in live.keys().await {
+            if key.starts_with("prod/state/acme/shop/restores/") && !key.ends_with(".ltx") {
+                let body = live.store.get(&key.into()).await.unwrap();
+                let body = body.bytes().await.unwrap();
+                bound += usize::from(String::from_utf8_lossy(&body).contains("\nhold "));
+            }
+        }
+        bound
+    };
     let map = [
         ("kv/users.0", "is a shard of"),
         ("kv/users.1", "is a shard of"),
@@ -239,6 +251,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
         "{text}"
     );
     assert!(requests().await > before);
+    assert_eq!(bound().await, 0, "no hold to bind it to");
     // Held since a moment ago: a call from before may still arrive.
     hold("carts,users");
     let before = requests().await;
@@ -246,11 +259,23 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     assert!(!done && text.contains("s ago"), "{text}");
     assert_eq!(requests().await, before);
     tokio::time::sleep(Duration::from_secs(31)).await;
-    for (actor, _) in &map[2..] {
-        let (done, text) = asked(actor, &[]);
+    // The keeper may go back; the directory not to before the split, which the
+    // shards have made, whatever is accepted about lost writes.
+    let (keeper, directory) = (map[2].0, map[3].0);
+    let before = requests().await;
+    for more in [&[][..], &["--accept-lost-writes"]] {
+        let (done, text) = asked(directory, more);
+        let says = "is before a split or a merge that gave rows of kv/users.0 to kv/users.1";
+        assert!(!done && text.contains(says), "{text}");
+        assert!(text.contains("healthy ranges out of service"), "{text}");
+    }
+    assert_eq!(requests().await, before);
+    for (actor, more) in [(keeper, &[][..]), (directory, &["--accept-old-rows"])] {
+        let (done, text) = asked(actor, more);
         assert!(done && text.contains("which is held"), "{actor}: {text}");
         assert!(text.contains("Operation ID: "), "{actor}: {text}");
     }
+    assert_eq!(bound().await, 2);
     // A quiet moment, but the split has moved rows of this shard since: refused
     // under the hold, whatever is accepted about lost writes.
     let before = requests().await;

@@ -6,6 +6,17 @@ use super::*;
 
 /// The value of counter `name` on the node's metrics page.
 pub(super) async fn counter(name: &str) -> u64 {
+    let page = metrics_page().await;
+    page.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no {name} in\n{page}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// This process's metrics page.
+pub(super) async fn metrics_page() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let metrics = listener.local_addr().unwrap();
     tokio::spawn(wasmkeep_server::serve_metrics(
@@ -15,12 +26,7 @@ pub(super) async fn counter(name: &str) -> u64 {
     ));
     let (status, page) = get_raw(metrics, "/metrics").await;
     assert_eq!(status, 200);
-    page.lines()
-        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
-        .unwrap_or_else(|| panic!("no {name} in\n{page}"))
-        .trim()
-        .parse()
-        .unwrap()
+    page
 }
 
 /// How many snapshot uploads the node counts as not acknowledged.

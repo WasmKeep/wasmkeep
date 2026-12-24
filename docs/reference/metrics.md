@@ -97,6 +97,8 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_records_removed_total` | counter | `by` (`pass`, `expiry`, `finisher`) | Ownership records of ended actors removed with their last history (ADR 0054). |
 | `wasmkeep_local_reclaimed_total` | counter | none | Removed actors whose local files this node reclaimed (ADR 0054, amendment 25). |
 | `wasmkeep_local_reclaimed_bytes_total` | counter | none | Bytes those reclaimed files held. |
+| `wasmkeep_local_copies` | gauge | app | Older databases of the app's actors that restores set aside on this node's disk, counted at the start and every hour (ADR 0054, amendment 33). |
+| `wasmkeep_local_copies_bytes` | gauge | app | Bytes those copies take. |
 
 ## Cluster, leases and failover
 

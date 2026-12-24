@@ -18,6 +18,16 @@ run on 0.18.2, are in
 - `tamper.sh`, as `KILL_TAMPER` of a run of 360 s, takes acknowledged writes
   away near its end: the verdict must then be FAIL.
 
+- `pairs.py` is another test on the same nodes: it kills an actor's node and its
+  witness together, round after round, and `pairs_check.py` judges the rounds
+  ([gates](../results/2026-12-24-v0.18.3-two-nodes-lost/gates.md)).
+- `getprobe` (small GETs through the node's own bucket client), `sample.py` (its CPU
+  limit and connections) and `reads.py` look for why a restore's reads get slower
+  ([plan](../results/2026-12-24-v0.18.3-restore-reads/gates.md)).
+- `relay.py` is a TCP relay to put before a test node's cluster port, or before
+  the bucket: it can stall, reset or delay what one address sends, without a
+  firewall rule. No test uses it yet.
+
 ## Run
 
 1. Build `ledgerload`, the harness (`cargo test --release --no-run -p

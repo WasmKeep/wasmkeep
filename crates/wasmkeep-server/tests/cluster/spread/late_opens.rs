@@ -46,6 +46,35 @@ fn client_through(node: &Node, edge: &str) -> tokio::task::JoinHandle<String> {
     })
 }
 
+/// Three nodes on which nothing moves by itself, whose leases last through a
+/// test machine that stops for seconds. With the second the other tests' leases
+/// last, a node that took an actor lets it go again after such a pause, and a
+/// test that looks at the record now and then never sees that it had it.
+async fn three_that_keep_their_leases(
+    store: &Arc<dyn ObjectStore>,
+    dirs: &[tempfile::TempDir],
+) -> Vec<Node> {
+    // Together: each waits at its start for as long as a lease lasts.
+    let start = |(id, dir): (&'static str, &tempfile::TempDir)| {
+        let (store, dir) = (Arc::clone(store), dir.path().to_owned());
+        async move {
+            room_node(id, &dir, &store, |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.lease = LeaseConfig::new(6_000, 200, 200, 100).unwrap();
+                cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
+            })
+            .await
+        }
+    };
+    let nodes = ["a", "b", "c"].into_iter().zip(dirs).map(start);
+    let nodes = futures_util::future::join_all(nodes).await;
+    for id in ["a", "b", "c"] {
+        wait_drain_line(store, id, "serving").await;
+    }
+    settle().await;
+    nodes
+}
+
 /// Two edges held on b, and a client of each whose socket waits on b, past
 /// the check that b owns the edge: one opened on b, one relayed by c.
 async fn two_wait_on_b(
@@ -112,7 +141,7 @@ async fn a_socket_that_opens_after_a_move_released_its_actor_is_told_to_reconnec
     for in_gap in [true, false] {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let nodes = three_with(&store, &dirs, Some(nothing_moves)).await;
+        let nodes = three_that_keep_their_leases(&store, &dirs).await;
         let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
         let edges = homed_on_a();
         let clients = two_wait_on_b(b, c, &edges).await;
@@ -142,7 +171,7 @@ async fn a_socket_that_opens_after_a_move_released_its_actor_is_told_to_reconnec
 async fn a_socket_that_opens_after_a_drain_released_its_actor_is_told_to_reconnect() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let nodes = three_with(&store, &dirs, Some(nothing_moves)).await;
+    let nodes = three_that_keep_their_leases(&store, &dirs).await;
     let (b, c) = (&nodes[1], &nodes[2]);
     let edges = homed_on_a();
     let clients = two_wait_on_b(b, c, &edges).await;
@@ -190,7 +219,7 @@ async fn a_socket_that_opens_after_a_rebalance_moved_its_actor_is_told_to_reconn
 async fn a_node_its_actor_moved_on_from_is_not_suspected_by_a_relayed_upgrade() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let nodes = three_with(&store, &dirs, Some(nothing_moves)).await;
+    let nodes = three_that_keep_their_leases(&store, &dirs).await;
     let (b, c) = (&nodes[1], &nodes[2]);
     let edge = edge_on("a", &[]);
     asked_on(c, "c", &edge).await;
@@ -271,4 +300,51 @@ async fn a_socket_that_opens_after_its_nodes_lease_lapsed_is_told_to_retry() {
     })
     .await;
     drop(node);
+}
+
+/// A node's lease runs out while it holds an idle actor: nobody holds it then,
+/// and no event looks at it. A move asked for it meanwhile, or after, is
+/// carried out all the same, by its target.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_of_an_actor_whose_nodes_lease_ran_out_is_carried_out() {
+    let asked = async |while_cut: bool| {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let down = Arc::new(AtomicBool::new(false));
+        let cut: Arc<dyn ObjectStore> = Arc::new(Flaky::new(Arc::clone(&store), Arc::clone(&down)));
+        let still = |config: &mut ActorConfig| {
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
+        };
+        let a = room_node("a", dirs[0].path(), &cut, still).await;
+        let b = room_node("b", dirs[1].path(), &store, |config| {
+            still(config);
+            // It keeps the actor once it has it.
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.lease = LeaseConfig::new(6_000, 200, 200, 100).unwrap();
+        })
+        .await;
+        for id in ["a", "b"] {
+            wait_drain_line(&store, id, "serving").await;
+        }
+        settle().await;
+        let edge = edge_on("a", &[]);
+        asked_on(&a, "a", &edge).await;
+        down.store(true, Ordering::SeqCst);
+        // Its lease lasts 0.8 s from its last write.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if while_cut {
+            request_move_of(&store, "edge", &edge, "b").await;
+        }
+        down.store(false, Ordering::SeqCst);
+        if !while_cut {
+            request_move_of(&store, "edge", &edge, "b").await;
+        }
+        eventually("b took the actor", async || {
+            holder(&store, "edge", &edge).await.as_deref() == Some("b")
+        })
+        .await;
+        drop((a, b));
+    };
+    tokio::join!(asked(false), asked(true));
 }

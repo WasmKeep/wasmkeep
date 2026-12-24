@@ -141,6 +141,8 @@ mod legacy_layout;
 mod listings;
 #[path = "load_moves.rs"]
 mod load_moves;
+#[path = "local_copies.rs"]
+mod local_copies;
 #[path = "node_leases.rs"]
 mod node_leases;
 #[path = "placement.rs"]
@@ -1263,9 +1265,6 @@ async fn durable_write_survives_failover(name: &str) {
 #[derive(Debug)]
 struct HeldListing {
     prefix: String,
-    /// Held after the bucket answered it (what it says is as old as the
-    /// hold), not before the bucket sees it.
-    answered: bool,
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
 }
@@ -2139,20 +2138,11 @@ impl ObjectStore for Flaky {
             }
         };
         if let Some(HeldListing {
-            answered,
-            entered,
-            release,
-            ..
+            entered, release, ..
         }) = held
         {
             let (inner, prefix) = (Arc::clone(&self.inner), prefix.cloned());
             return futures_util::stream::once(async move {
-                if answered {
-                    let listed: Vec<_> = inner.list(prefix.as_ref()).collect().await;
-                    let _ = entered.send(());
-                    let _ = release.await;
-                    return futures_util::stream::iter(listed).boxed();
-                }
                 let _ = entered.send(());
                 let _ = release.await;
                 inner.list(prefix.as_ref())

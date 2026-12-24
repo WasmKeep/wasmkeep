@@ -53,7 +53,7 @@ pub(crate) struct RestoreArgs {
     /// Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range.
     #[arg(long)]
     accept_lost_writes: bool,
-    /// Restore a shard of a sharded map to a moment before a split or a merge that moved its rows: it then serves the rows of that moment instead of the newer ones, and nothing in the map can tell.
+    /// Restore a shard or the directory of a sharded map to a moment before a split or a merge it was in: old rows are then served instead of newer ones, or healthy shards lose their ranges, and nothing in the map can tell.
     #[arg(long)]
     accept_old_rows: bool,
     #[command(flatten)]
@@ -127,7 +127,7 @@ async fn execute(
     class: String,
     name: String,
     point: Point,
-    if_head: Option<SegmentId>,
+    mut if_head: Option<SegmentId>,
 ) -> anyhow::Result<()> {
     let root = StateRoot::new(&prefix, &tenant, &app);
     let address = wasmkeep_runtime::ActorAddress::new(&tenant, &class, &name)?;
@@ -136,6 +136,10 @@ async fn execute(
     if let Some(id) = &args.resume {
         let key = control::checked_restore_key(&root, &class, &name, id)?;
         println!("Operation ID: {id}");
+        // The command that asked for it may have failed before it told the nodes.
+        if keys.get_body(&key).await?.is_some() {
+            let _ = crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY).await;
+        }
         return wait(args, &keys, &key, id, None).await;
     }
     // Every registered node of the app, offline ones included, through
@@ -189,7 +193,7 @@ async fn execute(
     );
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
-    let (export, source, run_id) = if let Some(archive) = &archive {
+    let (export, source, run) = if let Some(archive) = &archive {
         let mut opens = secrets.clone();
         opens.extend(wasmkeep_cli::load_secrets_keys(&args.from_secrets)?);
         let from = wasmkeep_cli::backup::export_actor(
@@ -220,7 +224,11 @@ async fn execute(
              (`wasmkeep backup restore`). Nothing was changed",
             from.run
         );
-        (from.export, format!("backup {}", from.run), Some(from.run))
+        (
+            from.export,
+            format!("backup {}", from.run),
+            Some(from.began_ms),
+        )
     } else {
         (
             history::export_raw_with(&store, &opener, &address, point, &path, LARGEST).await?,
@@ -268,40 +276,77 @@ async fn execute(
             }
         }
     };
-    let member = member.unwrap_or_else(|e| {
-        let actor = address.to_string();
-        eprintln!("{}", restore_guard::unknown(&actor, &e.to_string()));
-        None
-    });
+    let member = match member {
+        Ok(member) => member,
+        Err(e) => {
+            let actor = format!("{}/{}", address.class(), address.name());
+            let accepted = args.accept_lost_writes && args.accept_old_rows;
+            restore_guard::unknown(&actor, address.name(), &format!("{e:#}"), accepted)?;
+            None
+        }
+    };
+    let mut hold = None;
     if let Some(member) = member {
+        // Before anything is read of the map: whatever is deployed from here on is
+        // found out by the node that carries the request out.
+        let deploy = app_ref.current().await.ok().flatten().map(|c| c.seq);
         let (class, map) = member.keeper();
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
         let list = restore_guard::Changes::of;
         let changes = read_at(&scratch, &store, &opener, &keeper, Point::Head, list).await;
         let mut moment = restore_guard::Moment {
-            ms: moment_of(point, export.timestamp_ms, run_id.as_deref()),
+            ms: moment_of(point, export.timestamp_ms, run),
             changes: changes.map_err(|e| e.to_string()),
             actor: format!("{}/{}", address.class(), address.name()),
             last: false,
+            ahead: false,
         };
-        // Whether the map took a change that the keeper does not say: its
-        // directory tells. One that does not answer leaves it open, and so does
+        // Whether the map took a change that the keeper does not say, or whether the
+        // directory is put forward, where the keeper cannot say: the directory
+        // tells. One that does not answer leaves it open, and so does
         // one whose writes may be on another node and not in the bucket yet: read
         // here, it could show the version from before a change that it took.
-        if let Ok(changes) = &mut moment.changes
-            && let Some((class, name)) = changes.asks(&moment.actor)
+        let itself = member.is_directory() && moment.untold(&member).is_some();
+        let asks = match &moment.changes {
+            _ if itself => moment.actor.split_once('/'),
+            Ok(changes) => changes.asks(&moment.actor),
+            Err(_) => None,
+        };
+        if let Some((class, name)) = asks
             && let Ok(at) = wasmkeep_runtime::ActorAddress::new(&tenant, class, name)
             && let Ok(Some(Writes::Strict | Writes::Batched)) = app_ref.deployed_writes(class).await
         {
             let of = restore_guard::Directory::of;
             match read_at(&scratch, &store, &opener, &at, Point::Head, of).await {
-                Ok(directory) => changes.settle(&directory),
+                Ok(directory) => {
+                    moment.ahead = itself && member.version > Some(directory.version);
+                    if let Ok(changes) = &mut moment.changes {
+                        changes.settle(&directory);
+                    }
+                }
                 Err(e) => eprintln!("warning: the map's directory could not be read: {e}"),
             }
         }
-        if archive.is_none() && moment.needs_old_rows(&member) {
+        if archive.is_none() && !args.accept_old_rows && moment.needs_old_rows(&member) {
             let head = head_of(&scratch, &store, &opener, &address).await;
             moment.last = head.is_ok_and(|head| head == export.position);
+        }
+        // It loses nothing only while it is the last: the node that carries the
+        // request out looks again, since the map may run on until then.
+        if moment.last {
+            let last = export.position;
+            let at = format!("{}:{}", last.generation, last.txid);
+            ensure!(
+                if_head.is_none_or(|asked| asked == last),
+                "--if-head names another position than {at}, where the actor is. What has changed \
+                 in the map since cannot be told, so it is put back only while it is there. \
+                 Nothing was changed."
+            );
+            if_head = Some(last);
+            println!(
+                "Asked for only while the actor is still at {at}: if it has written since, this \
+                 ends as a conflict and changes nothing. Run the command again then."
+            );
         }
         // Offered only if this actor's history has it, and by its database
         // too no change ran then. An archive's history is another.
@@ -329,8 +374,11 @@ async fn execute(
             others,
             accepted: args.accept_lost_writes,
             accepts_old: args.accept_old_rows,
+            directory: member.is_directory(),
         };
-        restore_guard::check(&asked, &member).await?;
+        if restore_guard::check(&asked, &member).await? {
+            hold = Some(deploy.context("the deploy that holds the map could not be read")?);
+        }
     }
     let id = control::new_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
@@ -349,12 +397,16 @@ async fn execute(
         page_size,
         checksum,
         if_head,
+        hold,
     };
     // The database first: a node may read the request as soon as it is there.
+    if let Err(e) = keys.put_large(&staged, bytes).await {
+        let _ = keys.delete(&staged).await;
+        return Err(anyhow::Error::from(e).context("sending the staged database"));
+    }
+    // Before the request: whatever fails from here on, a node may carry it out.
+    println!("Operation ID: {id}");
     let filed = async {
-        keys.put_large(&staged, bytes)
-            .await
-            .context("sending the staged database")?;
         keys.put_body(&key, request.encode())
             .await
             .context("writing the restore request")?;
@@ -365,14 +417,20 @@ async fn execute(
             .map_err(|e| anyhow::anyhow!("announcing restore failed: {e}"))
     }
     .await;
-    if let Err(e) = filed {
-        // Whichever failed, a write without an answer may have landed. The
-        // request first, never left without its data.
-        let _ = keys.delete(&key).await;
+    // Not taken back: a node that has read it carries it out all the same. Only the
+    // data of a request that is not there goes, and one that lands later without it
+    // changes nothing.
+    if filed.is_err() && matches!(keys.get_body(&key).await, Ok(None)) {
         let _ = keys.delete(&staged).await;
-        return Err(e);
     }
-    println!("Operation ID: {id}");
+    filed.with_context(|| {
+        format!(
+            "this restore may have been asked for all the same, and may still be carried out. Do \
+             not ask for another: it could replace what is written after the first. Ask what \
+             became of it: `wasmkeep actor restore {} --app {served} --bucket {} --resume {id}`",
+            args.actor, args.bucket
+        )
+    })?;
     wait(args, &keys, &key, &id, Some(export.position)).await
 }
 
@@ -478,15 +536,16 @@ async fn read_at<T: Send + 'static>(
 
 /// The moment that a restore goes back to. The last state of a backup is that of
 /// the run, however long ago the actor wrote: a directory's last write is a split
-/// or a merge itself, so its own time is always in one. `written`: of the last
-/// write that is put back; `run`: the backup's id, which begins with its time.
-fn moment_of(point: Point, written: i64, run: Option<&str>) -> i64 {
+/// or a merge itself, so its own time is always in one. A time after the run puts
+/// the same state back, and is judged as it. `written`: of the last write that is
+/// put back; `run`: of a backup, when it began, if that is known.
+fn moment_of(point: Point, written: i64, run: Option<Option<i64>>) -> i64 {
+    let last = run.flatten().map_or(written, |began| began.max(written));
     match point {
+        Point::At(ms) if run.is_some() => ms.min(last),
         Point::At(ms) => ms,
         Point::Txid(_) => written,
-        Point::Head => run
-            .and_then(wasmkeep_cli::backup::run_began_ms)
-            .map_or(written, |began| began.max(written)),
+        Point::Head => last,
     }
 }
 
@@ -496,6 +555,15 @@ fn waiting() -> String {
         "Waiting. Just after an upgrade, or after the actor's node started, that node first \
          waits until every node of the app has been on this version for {} seconds.",
         wasmkeep_server::actor_restore_settle().as_secs()
+    )
+}
+
+/// What the command says of a restore that was done some time before it asked.
+fn answered_again() -> String {
+    format!(
+        "After a restore the actor does not run for about {} seconds, and may already do so again. \
+         While it waits it answers 503, and Retry-After says for how long.",
+        wasmkeep_server::restored_actor_waits().as_secs()
     )
 }
 
@@ -533,17 +601,19 @@ async fn wait(
                 if suffix != "done" {
                     bail!("restore {suffix}: {}", String::from_utf8_lossy(&body));
                 }
-                if let Some(source) = source {
+                let after = if let Some(source) = source {
                     println!(
                         "Restored to txid {} of generation {}, now {}",
                         source.txid,
                         source.generation,
                         String::from_utf8_lossy(&body)
                     );
+                    answers_again()
                 } else {
                     println!("Restore {id} done: now {}", String::from_utf8_lossy(&body));
-                }
-                println!("{}", answers_again());
+                    answered_again()
+                };
+                println!("{after}");
                 return Ok(());
             }
         }
@@ -578,17 +648,23 @@ mod tests {
     /// A backup is of the time of its run, or of a write after it began.
     #[test]
     fn the_last_state_of_a_backup_is_of_its_run() {
-        let run = Some("20261220T030000Z-1f0c2d3e");
         let began = 1_797_735_600_000;
+        let run = Some(Some(began));
         let earlier = began - 86_400_000;
         assert_eq!(moment_of(Point::Head, earlier, run), began);
         assert_eq!(moment_of(Point::Head, began + 5, run), began + 5);
         assert_eq!(moment_of(Point::Txid(4), earlier, run), earlier);
         assert_eq!(moment_of(Point::At(7), earlier, run), 7);
+        // A time after the run is not in it.
+        assert_eq!(moment_of(Point::At(began + 9), earlier, run), began);
+        assert_eq!(moment_of(Point::At(began + 9), began + 5, run), began + 5);
+        assert_eq!(
+            moment_of(Point::At(began + 9), earlier, Some(None)),
+            earlier
+        );
+        assert_eq!(moment_of(Point::At(began + 9), earlier, None), began + 9);
         assert_eq!(moment_of(Point::Head, earlier, None), earlier);
-        for not_one in ["", "20261220", "x0261220T030000Z-1f0c2d3e"] {
-            assert_eq!(moment_of(Point::Head, earlier, Some(not_one)), earlier);
-        }
+        assert_eq!(moment_of(Point::Head, earlier, Some(None)), earlier);
     }
     use crate::sealed_app;
     use clap::Parser;
@@ -941,6 +1017,341 @@ mod tests {
         assert!(wasmkeep_storage::ltx::decode(&filed[0].1).is_ok());
     }
 
+    /// Writes an actor of one transaction, `class/name`, made by `sql`, into `t/a`.
+    async fn put_actor(live: &Store, class: &str, name: &str, sql: &[&str], restored: bool) {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let temp = tempfile::tempdir().unwrap();
+        let state = wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        };
+        let config = wasmkeep_storage::StorageConfig::new(temp.path());
+        let storage = wasmkeep_storage::Storage::new(config, state);
+        let mut db = storage.open(class, name).unwrap();
+        for sql in sql {
+            db.exec(sql, &[]).unwrap();
+        }
+        if restored {
+            let mark = wasmkeep_cluster::incarnation::RESTORE_MARK;
+            db.set_meta(mark, "5 an-old-restore").unwrap();
+        }
+        db.start_capture().unwrap();
+        let ltx = db.snapshot().unwrap().to_ltx(1, 1, 1).unwrap();
+        let file = "snapshot/0000000000000001-0000000000000001.ltx";
+        let key = Path::from(format!("state/t/a/actors/{class}/{name}/{file}"));
+        live.put(&key, ltx.into()).await.unwrap();
+    }
+    const SHARD: [&str; 2] = [
+        "CREATE TABLE wasmkeep_shard_meta (id INTEGER PRIMARY KEY, ended INTEGER)",
+        "INSERT INTO wasmkeep_shard_meta VALUES (1, 0)",
+    ];
+
+    /// `actor restore kv/users.0`, with `more`.
+    async fn restore_shard(
+        live: &Store,
+        archive: Option<&Store>,
+        at: (Point, Option<SegmentId>),
+        more: &[&str],
+    ) -> anyhow::Result<()> {
+        restore_part(live, archive, ("kv", "users.0"), at, more).await
+    }
+    /// `actor restore` of an actor of the map, with `more`.
+    async fn restore_part(
+        live: &Store,
+        archive: Option<&Store>,
+        (class, name): (&str, &str),
+        (point, if_head): (Point, Option<SegmentId>),
+        more: &[&str],
+    ) -> anyhow::Result<()> {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RestoreArgs,
+        }
+        let actor = format!("{class}/{name}");
+        let args = ["restore", &actor, "--bucket", "s3://live", "--no-wait"];
+        let cli = Cli::parse_from([&args[..], more].concat());
+        let archive = archive.map(|store| wasmkeep_cli::backup::ActorArchive {
+            store: store.clone(),
+            prefix: String::new(),
+            settle: wasmkeep_server::settle::Settle::new(),
+        });
+        let [t, a, c, n] = ["t", "a", class, name].map(String::from);
+        let (live, none) = (live.clone(), String::new());
+        execute(&cli.args, archive, live, none, t, a, c, n, point, if_head).await
+    }
+
+    /// `--at` a time after the backup puts back what the backup has. A shard that
+    /// was itself put back once has no number of its last change, so only the time
+    /// tells that a merge has moved its rows since the backup.
+    #[tokio::test]
+    async fn a_time_after_the_backup_is_judged_as_the_backup() {
+        for restored in [false, true] {
+            let live = small_app().await;
+            put_actor(&live, "kv", "users.0", &SHARD, restored).await;
+            let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+            back_up(&live, &archive, None).await;
+            // A split and a merge that gives the rows back, both after the backup.
+            let now = restore_guard::now_ms();
+            let rows = [(1, 0, 1, 100_000), (2, 1, 0, 200_000)].map(|(op, from, to, at)| {
+                let (begun, ended) = (now + at, now + at + 1_000);
+                format!(
+                    "INSERT INTO wasmkeep_shard_grants VALUES ({op}, {op}, {begun}, {ended}, \
+                     'kv/users.{from}', 'kv/users.{to}', x'00', {op}, NULL)"
+                )
+            });
+            let keeper = [
+                "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER, \
+                 next_op INTEGER, directory TEXT)",
+                "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL, 3, 'directory/shard:users')",
+                "CREATE TABLE wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, op INTEGER, \
+                 begun INTEGER, ended INTEGER, caller TEXT, target TEXT, change BLOB, \
+                 version INTEGER, answer BLOB)",
+                &rows[0],
+                &rows[1],
+            ];
+            put_actor(&live, "kv", "users", &keeper, false).await;
+            let (from, lost) = (["--from", "s3://archive"], "--accept-lost-writes");
+            // Quiet, and after the merge.
+            let after = Point::At(now + 400_000);
+            for point in [Point::Head, after] {
+                let more = [from[0], from[1], lost];
+                let refused = restore_shard(&live, Some(&archive), (point, None), &more).await;
+                assert!(refused.is_err(), "restored before: {restored}, {point:?}");
+                let refused = refused.unwrap_err().to_string();
+                let says = "in which this shard took rows from kv/users.1";
+                assert!(refused.contains(says), "{refused}");
+                assert!(staged(&live).await.is_empty());
+            }
+            let more = [from[0], from[1], lost, "--accept-old-rows"];
+            let accepted = restore_shard(&live, Some(&archive), (after, None), &more).await;
+            accepted.unwrap();
+            assert_eq!(staged(&live).await.len(), 1);
+        }
+    }
+
+    /// Where nobody can say whether a shard's rows have moved, putting its last
+    /// state back is let through, since that loses nothing. The request then says
+    /// so: a node does not carry it out over what was written since.
+    #[tokio::test]
+    async fn the_last_state_is_put_back_only_while_it_is_the_last() {
+        let live = small_app().await;
+        // It has no keeper.
+        put_actor(&live, "kv", "users.0", &SHARD, false).await;
+        let head = |generation| SegmentId {
+            generation,
+            txid: 1,
+        };
+        let asked = async || {
+            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+            let mut found = Vec::new();
+            for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
+                let body = keys.get_body(&key).await.unwrap().unwrap();
+                if !key.ends_with(".ltx") {
+                    let request = wasmkeep_cluster::actor_restore::Request::decode(&body);
+                    found.push(request.unwrap().if_head);
+                }
+                keys.delete(&key).await.unwrap();
+            }
+            found
+        };
+        let more = ["--txid", "1", "--accept-lost-writes"];
+        for if_head in [None, Some(head(1))] {
+            let at = (Point::Txid(1), if_head);
+            restore_shard(&live, None, at, &more).await.unwrap();
+            assert_eq!(asked().await, [Some(head(1))]);
+        }
+        // Another condition than the one it is let through on.
+        let at = (Point::Txid(1), Some(head(2)));
+        let refused = restore_shard(&live, None, at, &more).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("--if-head"), "{refused}");
+        assert_eq!(asked().await, []);
+        // Accepted: what is there then is replaced, as without a map.
+        let more = [&more[..], &["--accept-old-rows"]].concat();
+        let at = (Point::Txid(1), None);
+        restore_shard(&live, None, at, &more).await.unwrap();
+        assert_eq!(asked().await, [None]);
+    }
+
+    /// The directory put back to before a split is older than its shards: refused.
+    /// Put back all the same, it goes forward to after the split with no acceptance,
+    /// as `check` and `repair` say to do.
+    #[tokio::test]
+    async fn a_directory_goes_forward_and_not_back() {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let live = small_app().await;
+        // A split from second 1000 to 1001.
+        let keeper = [
+            "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER, \
+             next_op INTEGER, directory TEXT)",
+            "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL, 2, 'directory/shard:users')",
+            "CREATE TABLE wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, op INTEGER, \
+             begun INTEGER, ended INTEGER, caller TEXT, target TEXT, change BLOB, \
+             version INTEGER, answer BLOB)",
+            "INSERT INTO wasmkeep_shard_grants VALUES (1, 1, 1000000, 1001000, 'kv/users.0', \
+             'kv/users.1', x'00', 2, NULL)",
+        ];
+        put_actor(&live, "kv", "users", &keeper, false).await;
+        let temp = tempfile::tempdir().unwrap();
+        let state = wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        };
+        let config = wasmkeep_storage::StorageConfig::new(temp.path());
+        let storage = wasmkeep_storage::Storage::new(config, state);
+        let mut db = storage.open("directory", "shard:users").unwrap();
+        for sql in [
+            "CREATE TABLE wasmkeep_directory_map (id INTEGER PRIMARY KEY, owner TEXT, \
+             version INTEGER)",
+            "INSERT INTO wasmkeep_directory_map VALUES (1, 'kv/users', 1)",
+            "CREATE TABLE wasmkeep_directory_entries (lo BLOB PRIMARY KEY, target TEXT)",
+            "INSERT INTO wasmkeep_directory_entries VALUES (x'00', 'kv/users.0')",
+        ] {
+            db.exec(sql, &[]).unwrap();
+        }
+        db.start_capture().unwrap();
+        let folder = wasmkeep_server::history_folder(
+            &StateRoot::new("", "t", "a"),
+            "directory",
+            "shard:users",
+        )
+        .trim_end_matches('/')
+        .to_owned();
+        let put = async |file: &str, ltx: Vec<u8>| {
+            let key = Path::from(format!("{folder}/{file}.ltx"));
+            live.put(&key, ltx.into()).await.unwrap();
+        };
+        let first = db.snapshot().unwrap().to_ltx(1, 1, 500_000).unwrap();
+        put("snapshot/0000000000000001-0000000000000001", first).await;
+        // The split, then what a restore to before it leaves.
+        for (txid, sql, at) in [
+            (
+                2,
+                "UPDATE wasmkeep_directory_map SET version = 2",
+                1_000_500,
+            ),
+            (
+                3,
+                "UPDATE wasmkeep_directory_map SET version = 1",
+                5_000_000,
+            ),
+        ] {
+            db.exec(sql, &[]).unwrap();
+            let changes = db.take_changes().unwrap().unwrap();
+            let file = format!("wal/{txid:016x}-0000000000000001-0000000000000001");
+            put(&file, changes.to_ltx(txid, txid, at).unwrap()).await;
+        }
+        let lost = "--accept-lost-writes";
+        let restore = async |seconds: i64, more: &[&str]| {
+            let at = (Point::At(seconds * 1_000), None);
+            let directory = ("directory", "shard:users");
+            restore_part(&live, None, directory, at, more).await
+        };
+        let refused = restore(900, &[lost]).await.unwrap_err().to_string();
+        for says in [
+            "gave rows of kv/users.0 to kv/users.1",
+            "healthy ranges out of service",
+            "--at 1970-01-01T00:17:12Z is after it, and loses nothing",
+        ] {
+            assert!(refused.contains(says), "{refused}");
+        }
+        assert!(staged(&live).await.is_empty());
+        restore(1_032, &[lost]).await.unwrap();
+        assert_eq!(staged(&live).await.len(), 1);
+        restore(900, &[lost, "--accept-old-rows"]).await.unwrap();
+        assert_eq!(staged(&live).await.len(), 2);
+        // The keeper may go back.
+        let at = (Point::Txid(1), None);
+        let keeper = restore_part(&live, None, ("kv", "users"), at, &[lost]).await;
+        keeper.unwrap();
+        assert_eq!(staged(&live).await.len(), 3);
+    }
+
+    /// A bucket in which no node can be told of a request.
+    #[derive(Debug)]
+    struct Untold(Store);
+    impl std::fmt::Display for Untold {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bucket that takes no announcement")
+        }
+    }
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Untold {
+        async fn put_opts(
+            &self,
+            at: &object_store::path::Path,
+            body: object_store::PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if at.as_ref() == control::CHANGED {
+                return Err(denied());
+            }
+            self.0.put_opts(at, body, options).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(at, options).await
+        }
+        async fn get_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.0.get_opts(at, options).await
+        }
+        fn delete_stream(
+            &self,
+            all: Stream<object_store::path::Path>,
+        ) -> Stream<object_store::path::Path> {
+            self.0.delete_stream(all)
+        }
+        fn list(
+            &self,
+            under: Option<&object_store::path::Path>,
+        ) -> Stream<object_store::ObjectMeta> {
+            self.0.list(under)
+        }
+        async fn list_with_delimiter(
+            &self,
+            under: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(under).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A request that is in the bucket may be carried out, whatever fails after:
+    /// it stays whole, and the operator gets its number, not a reason to ask again.
+    #[tokio::test]
+    async fn a_request_that_may_be_there_is_named_and_kept() {
+        let live = small_app().await;
+        let untold: Store = std::sync::Arc::new(Untold(live.clone()));
+        let failed = restore_actor(&untold, None, &[]).await.unwrap_err();
+        let failed = format!("{failed:#}");
+        let kept = staged(&live).await;
+        let [(tail, object, size)] = kept.as_slice() else {
+            panic!("{} kept: {failed}", kept.len())
+        };
+        assert_eq!(object.len() as u64, *size);
+        let id = tail.strip_suffix(".ltx").unwrap();
+        let id = id.rsplit_once('/').unwrap().1;
+        assert!(failed.contains(&format!("--resume {id}")), "{failed}");
+        assert!(failed.contains("announcing restore failed"), "{failed}");
+    }
+
     /// The time the command waits by default leaves room for the owner's
     /// own wait, for the listing that finds the last node (ten periods),
     /// and for the restore.
@@ -957,6 +1368,7 @@ mod tests {
         assert!(cli.args.wait >= (owner + listing).as_secs() + 30);
         assert!(waiting().contains(&format!("{} seconds", owner.as_secs())));
         assert!(answers_again().contains("about 31 seconds"));
+        assert!(answered_again().contains("may already do so again"));
     }
 
     #[tokio::test]
@@ -1056,7 +1468,8 @@ mod tests {
 
     /// Put back to before the map knew it, a shard's staged database has
     /// none of the shard tables: its latest state says what it is. When that
-    /// cannot be read, the restore, which may be the way to mend it, goes on.
+    /// cannot be read, the restore, which may be the way to mend it, goes on only
+    /// once the operator accepts both losses.
     #[tokio::test]
     async fn a_shard_put_back_to_before_its_map_is_known_by_its_latest_state() {
         // Its staged database holds none of the tables, or one of the app's
@@ -1100,7 +1513,7 @@ mod tests {
         let second = db.take_changes().unwrap().unwrap();
         let second_file = "wal/0000000000000002-0000000000000001-0000000000000001";
         put(second_file, second.to_ltx(2, 2, 2).unwrap()).await;
-        let args = RestoreArgs {
+        let mut args = RestoreArgs {
             resume: None,
             actor: "kv/users.1".into(),
             app: Some(("t".into(), "a".into())),
@@ -1118,28 +1531,16 @@ mod tests {
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
-        let restore = async || {
+        let restore = async |args: &RestoreArgs| {
             let (kv, name) = ("kv".into(), "users.1".into());
             let (t, a, none) = ("t".into(), "a".into(), String::new());
             let point = Point::Txid(1);
-            execute(
-                &args,
-                None,
-                store.clone(),
-                none,
-                t,
-                a,
-                kv,
-                name,
-                point,
-                None,
-            )
-            .await
+            execute(args, None, store.clone(), none, t, a, kv, name, point, None).await
         };
         let keys =
             wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), String::new());
         let requests = async || keys.list_keys("state/t/a/restores/").await.unwrap().len();
-        let refused = restore().await.unwrap_err().to_string();
+        let refused = restore(&args).await.unwrap_err().to_string();
         assert!(
             refused.contains("kv/users.1 is a shard of the sharded map users"),
             "{refused}"
@@ -1147,7 +1548,15 @@ mod tests {
         assert!(!refused.contains("At the moment you chose"), "{refused}");
         assert_eq!(requests().await, 0);
         put(second_file, b"not a database".to_vec()).await;
-        restore().await.unwrap();
+        for (lost, old) in [(false, false), (true, false), (false, true)] {
+            (args.accept_lost_writes, args.accept_old_rows) = (lost, old);
+            let refused = restore(&args).await.unwrap_err().to_string();
+            assert!(refused.contains("could not be told"), "{refused}");
+            assert!(refused.contains("--accept-old-rows"), "{refused}");
+            assert_eq!(requests().await, 0);
+        }
+        (args.accept_lost_writes, args.accept_old_rows) = (true, true);
+        restore(&args).await.unwrap();
         assert!(requests().await > 0);
     }
 

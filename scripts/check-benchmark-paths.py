@@ -90,7 +90,10 @@ REVIEWED_PATHS = {
     "bench/kill/README.md": {"/start"},
     "bench/kill/collect.py": {"/actor/class_/{path}"},
     "bench/kill/extra.py": {"/actor/class_/{actor}?t={op}", "/actor/room/"},
-    "bench/kill/node.py": {"/start", "/kill", "/stop"},
+    "bench/kill/relay.py": {"/pass", "/rule", "/rule?from=IP&how=HOW"},
+    "bench/kill/sample.py": {"/metrics"},
+    "bench/kill/pairs.py": {"/actor/class_/{path}", "/kill"},
+    "bench/kill/node.py": {"/start", "/kill", "/stop", "/wipe"},
     "bench/channels-room/README.md": {
         "/channels", "/r/*", "/r/R/join?name=U", "/r/R/publish?name=P",
         "/r/R/history?name=U", "/r/R/stats?name=U", "/r/R/revoke?name=U",
