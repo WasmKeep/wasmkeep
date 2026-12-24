@@ -1,0 +1,6 @@
+Package {
+    name: "guest"
+    // sdks/blood/build.sh puts the SDK beside the app.
+    deps: [Dep { name: "wasmkeep", source: .Path { path: "../wasmkeep" }, allow_ffi: true }]
+    ffi: Ffi { symbols: ["actor_*"] }
+}

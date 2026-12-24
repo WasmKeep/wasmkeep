@@ -185,6 +185,9 @@ if [ "${CHECK_CSHARP:-}" = 1 ] && command -v dotnet >/dev/null 2>&1; then
 else
   skip_lang 'C# (CHECK_CSHARP=1 with dotnet: restores ~800 MB of packages)' 'test(csharp)'
 fi
+# Blood: its tests are ignored here and run in a nightly job of their own,
+# with the compiler scripts/install-blood.sh pins.
+skip_lang 'Blood (the nightly runs it: scripts/install-blood.sh, sdks/blood/README.md)' 'test(=blood)'
 for ex in examples/zig-*/; do
   echo "-- $ex"
   ZIG="${ZIG:-zig}" "$ex/build.sh"

@@ -1,0 +1,244 @@
+// The WasmKeep SDK for Blood: actors as a few exported functions, over the C
+// SDK (sdks/c) through glue.c. README.md has the API and the traps.
+namespace wasmkeep
+
+// What glue.c defines. Only scalars and byte slices cross.
+pub extern service Host {
+    fn take(mut into: [u8]) = "wkb_take"
+    fn given() -> std.ffi.CSize = "wkb_given"
+    fn error_kind() -> std.ffi.CSize = "wkb_error_kind"
+    fn error_text() -> std.ffi.CSize = "wkb_error"
+    fn param_null() = "wkb_param_null"
+    fn param_int(v: i64) = "wkb_param_int"
+    fn param_real(v: f64) = "wkb_param_real"
+    fn param_text(v: [u8]) = "wkb_param_text"
+    fn param_blob(v: [u8]) = "wkb_param_blob"
+    fn exec(sql: [u8]) -> i64 = "wkb_exec"
+    fn query(sql: [u8]) -> i32 = "wkb_query"
+    fn row_count(set: u32) -> u32 = "wkb_row_count"
+    fn column_count(set: u32) -> u32 = "wkb_column_count"
+    fn cell_type(set: u32, row: u32, column: u32) -> u32 = "wkb_cell_type"
+    fn cell_int(set: u32, row: u32, column: u32) -> i64 = "wkb_cell_int"
+    fn cell_real(set: u32, row: u32, column: u32) -> f64 = "wkb_cell_real"
+    fn cell_bytes(set: u32, row: u32, column: u32) -> std.ffi.CSize = "wkb_cell_bytes"
+    fn alarm_set(at_ms: i64) = "wkb_alarm_set"
+    fn alarm_clear() = "wkb_alarm_clear"
+    fn alarm_get() -> i64 = "wkb_alarm_get"
+    fn now_ms() -> i64 = "wkb_now_ms"
+    fn self_part(part: u32) -> std.ffi.CSize = "wkb_self"
+    fn env(name: [u8]) -> bool = "wkb_env"
+    fn fail_event(message: [u8]) = "wkb_fail"
+    fn log(line: [u8]) = "wkb_log"
+    fn method() -> std.ffi.CSize = "wkb_method"
+    fn path() -> std.ffi.CSize = "wkb_path"
+    fn header(name: [u8]) -> bool = "wkb_header"
+    fn body() -> bool = "wkb_body"
+    fn reply(status: u32, content_type: [u8], body: [u8]) = "wkb_reply"
+    fn reply_header(name: [u8], value: [u8]) = "wkb_reply_header"
+    fn fetch_header(name: [u8], value: [u8]) = "wkb_fetch_header"
+    fn fetch(method: [u8], url: [u8], body: [u8], timeout_ms: u32, limit: u32) -> i32 = "wkb_fetch"
+    fn fetched_status(i: u32) -> u32 = "wkb_fetched_status"
+    fn fetched_body(i: u32) -> std.ffi.CSize = "wkb_fetched_body"
+    fn fetched_header(i: u32, name: [u8]) -> bool = "wkb_fetched_header"
+}
+
+// ------------------------------------------------------------- failures
+
+// Why a call failed. `kind`: a statement's (syntax, constraint, bind, ...),
+// `body` or `fetch`.
+@derive(Show)
+pub struct Error {
+    kind: str
+    message: str
+}
+
+fn taken(n: std.ffi.CSize) -> std.bytes.Bytes needs { Host } {
+    let len = n.to_u64()
+    let b = std.bytes.Bytes.zeroed(len)
+    Host.take(mut b.slice_mut(0, len))
+    b
+}
+
+fn taken_str(n: std.ffi.CSize) -> str needs { Host } {
+    std.bytes.Bytes.into_str_lossy(move taken(n))
+}
+
+fn last_error() -> Error needs { Host } {
+    Error { kind: taken_str(Host.error_kind()), message: taken_str(Host.error_text()) }
+}
+
+// -------------------------------------------------------------- storage
+
+// A value bound to a `?` of a statement.
+pub enum Value {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+fn bind(params: [Value]) needs { Host } {
+    for p in params {
+        match p {
+            .Null => Host.param_null()
+            .Int(v) => Host.param_int(v)
+            .Real(v) => Host.param_real(v)
+            .Text(v) => Host.param_text(std.bytes.of_str(v))
+            .Blob(v) => Host.param_blob(v)
+        }
+    }
+}
+
+// Runs a statement that returns no rows; the number of rows changed.
+pub fn exec(sql: str, params: [Value]) -> u64 needs { Host } fails { Error } {
+    bind(params)
+    let changed = Host.exec(std.bytes.of_str(sql))
+    if changed < 0 { fail last_error() }
+    changed.to_u64()
+}
+
+// A query's rows, held until the event ends.
+@derive(Copy)
+pub struct Rows { priv set: u32 }
+
+pub fn query(sql: str, params: [Value]) -> Rows needs { Host } fails { Error } {
+    bind(params)
+    let set = Host.query(std.bytes.of_str(sql))
+    if set < 0 { fail last_error() }
+    Rows { set: set.to_u32() }
+}
+
+// The first column of the first row; 0 without a row.
+pub fn query_int(sql: str, params: [Value]) -> i64 needs { Host } fails { Error } {
+    query(sql, params)?.int(0, 0)
+}
+
+pub fn Rows.len(r: Rows) -> u64 needs { Host } { Host.row_count(r.set).to_u64() }
+pub fn Rows.columns(r: Rows) -> u64 needs { Host } { Host.column_count(r.set).to_u64() }
+pub fn Rows.is_null(r: Rows, row: u32, column: u32) -> bool needs { Host } { Host.cell_type(r.set, row, column) == 0 }
+pub fn Rows.int(r: Rows, row: u32, column: u32) -> i64 needs { Host } { Host.cell_int(r.set, row, column) }
+pub fn Rows.real(r: Rows, row: u32, column: u32) -> f64 needs { Host } { Host.cell_real(r.set, row, column) }
+pub fn Rows.text(r: Rows, row: u32, column: u32) -> str needs { Host } { taken_str(Host.cell_bytes(r.set, row, column)) }
+pub fn Rows.blob(r: Rows, row: u32, column: u32) -> Vec<u8> needs { Host } {
+    std.bytes.Bytes.into_vec(move taken(Host.cell_bytes(r.set, row, column)))
+}
+
+// ------------------------------------------- alarm, clock, who and env
+
+// The actor's single alarm, in ms since the Unix epoch.
+pub fn set_alarm(at_ms: i64) needs { Host } { Host.alarm_set(at_ms) }
+pub fn clear_alarm() needs { Host } { Host.alarm_clear() }
+pub fn alarm() -> Option<i64> needs { Host } {
+    let at = Host.alarm_get()
+    if at < 0 { .None } else { .Some(at) }
+}
+pub fn now_ms() -> i64 needs { Host } { Host.now_ms() }
+
+pub struct Address {
+    tenant: str
+    class_name: str
+    name: str
+}
+pub fn self_address() -> Address needs { Host } {
+    Address {
+        tenant: taken_str(Host.self_part(0))
+        class_name: taken_str(Host.self_part(1))
+        name: taken_str(Host.self_part(2))
+    }
+}
+
+// A configuration value or secret of the class.
+pub fn env(name: str) -> Option<str> needs { Host } {
+    if Host.env(std.bytes.of_str(name)) { .Some(taken_str(Host.given())) } else { .None }
+}
+
+// A line in the node's log.
+pub fn log(line: str) needs { Host } { Host.log(std.bytes.of_str("$line\n")) }
+
+// ----------------------------------------------------- request, response
+
+@derive(Copy)
+pub struct Request { priv event: u32 }
+
+pub fn Request.method(r: Request) -> str needs { Host } { taken_str(Host.method()) }
+// With the query, relative to the actor.
+pub fn Request.path(r: Request) -> str needs { Host } { taken_str(Host.path()) }
+// Names are in lower case.
+pub fn Request.header(r: Request, name: str) -> Option<str> needs { Host } {
+    if Host.header(std.bytes.of_str(name)) { .Some(taken_str(Host.given())) } else { .None }
+}
+pub fn Request.body(r: Request) -> Vec<u8> needs { Host } fails { Error } {
+    if !Host.body() { fail last_error() }
+    std.bytes.Bytes.into_vec(move taken(Host.given()))
+}
+
+pub struct Response {
+    status: u32
+    content_type: str = "text/plain; charset=utf-8"
+    headers: Vec<(str, str)> = []
+    body: Vec<u8>
+}
+
+pub fn reply(status: u32, body: str) -> Response {
+    Response { status, body: std.bytes.of_str(body) }
+}
+
+// -------------------------------------------------------- outbound HTTP
+
+pub struct Fetch {
+    method: str = "GET"
+    url: str
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    // For connecting, the first byte and each gap between bytes; 0: 10 s.
+    timeout_ms: u32 = 0
+    // Bytes of the body kept, the rest dropped unread; 0: 16 MiB.
+    limit: u32 = 0
+}
+
+// A response, held until the event ends. Any status is one, 500 included.
+@derive(Copy)
+pub struct Fetched { priv i: u32 }
+
+pub fn Fetched.status(f: Fetched) -> u32 needs { Host } { Host.fetched_status(f.i) }
+pub fn Fetched.body(f: Fetched) -> Vec<u8> needs { Host } { std.bytes.Bytes.into_vec(move taken(Host.fetched_body(f.i))) }
+pub fn Fetched.text(f: Fetched) -> str needs { Host } { taken_str(Host.fetched_body(f.i)) }
+pub fn Fetched.header(f: Fetched, name: str) -> Option<str> needs { Host } {
+    if Host.fetched_header(f.i, std.bytes.of_str(name)) { .Some(taken_str(Host.given())) } else { .None }
+}
+
+// Sends one request and waits. Fails when no response came, or when its
+// body broke before its end.
+pub fn fetch(r: Fetch) -> Fetched needs { Host } fails { Error } {
+    for h in r.headers { Host.fetch_header(std.bytes.of_str(h.0), std.bytes.of_str(h.1)) }
+    let i = Host.fetch(std.bytes.of_str(r.method), std.bytes.of_str(r.url), r.body, r.timeout_ms, r.limit)
+    if i < 0 { fail last_error() }
+    Fetched { i: i.to_u32() }
+}
+
+// ---------------------------------------------------------------- hooks
+
+// The request of the current event, for the export "actor_fetch".
+pub fn request() -> Request { Request { event: 0 } }
+
+// Sends the response: `answer(try handle(request()))`. A failure is logged,
+// and the caller gets a 500 that does not tell it.
+pub fn answer<E: Show>(r: Result<Response, E>) needs { Host } {
+    match r {
+        .Ok(r) => {
+            Host.reply(r.status, std.bytes.of_str(r.content_type), r.body)
+            for h in r.headers { Host.reply_header(std.bytes.of_str(h.0), std.bytes.of_str(h.1)) }
+        }
+        .Err(e) => {
+            log("fetch failed: $e")
+            Host.reply(500, std.bytes.of_str(""), std.bytes.of_str("actor error\n"))
+        }
+    }
+}
+
+// Ends the export "actor_init" or "actor_alarm": `finish(try setup())`. A
+// failure fails the event, which is tried again.
+pub fn finish<E: Show>(r: Result<(), E>) needs { Host } {
+    if r is .Err(e) { Host.fail_event(std.bytes.of_str("$e")) }
+}
