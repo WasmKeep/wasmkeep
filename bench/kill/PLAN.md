@@ -37,9 +37,9 @@ as long as the history is kept, so nothing that needs an old tenure could show.
   too, not only in the other one.
 - A third of the actors write steadily, once a second; a third write the same but
   pause for 30 s every 3 minutes; a third pause once, at half of the tenure. Steady
-  writes are not enough: on 0.18.4 a `peer-held` actor takes no snapshot while they
-  last, so nothing of its history is collected, and a first attempt at this cell
-  found nothing for that reason.
+  writes are not enough: on 0.18.4 a `peer-held` actor hardly ever takes a snapshot
+  while they last, so nothing of its history is collected, and a first attempt at
+  this cell found nothing for that reason.
 - **Shown, not assumed:** just before each kill, the listing of the history of every
   actor on that node is kept. The kill counts for an actor only if its tenure is
   older than the retention, a snapshot was taken in it **and** no object of the first

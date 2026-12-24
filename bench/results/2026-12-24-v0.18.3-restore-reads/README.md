@@ -95,13 +95,27 @@ of their tenure asked for a position whose objects the history collection had si
 removed. `cluster verify --deep` called them whole. The other cells could not show it:
 their history was kept longer than any tenure lasted. [Verdict](b-verdict.txt).
 
-## Found on the way: `peer-held` actors that take no snapshot
+Made again on purpose on 0.18.4: 12 actors of each write mode, a retention of 300 s,
+one node killed after 5.5 minutes and back a minute later, another killed after 11.5.
+Three `peer-held` actors on the second node were refused by all three nodes from then
+on: those of which the listing just before the kill showed that the start of their
+history had been collected, down to the position their record asked for. The 33 others
+answered with every acknowledged write. Two of the three had taken a snapshot when
+their witness was away. The third had not: its witness was there all the time, and it
+took one snapshot at a moment that happened to suit. So this needs no fault before the
+owner's death.
+`wasmkeep actor accept-loss` on one of the three brought it back in 17 s with all 690
+of its acknowledged writes: here it gives up nothing, in spite of its name. In a
+first attempt, without the first kill, nothing had been collected and no actor was
+stuck.
+
+## Found on the way: `peer-held` actors that hardly ever take a snapshot
 
 An actor is meant to take a snapshot every 64 segments, so that a restore replays
 fewer than that. In the four cells no strict or batched ledger replayed more than 64,
 in 1,496 restores. Of 710 restores of `peer-held` ones 571 did, up to 1,140 segments: under steady writes such an actor always has a segment on its way to the
-bucket, and a snapshot waits for a moment without one. Its history is not collected
-either while that lasts.
+bucket right after a write, and a snapshot waits for a moment without one. Until then
+its history is not collected either.
 
 ## Not shown
 
