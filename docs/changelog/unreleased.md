@@ -79,6 +79,13 @@
 
 ### Changed
 
+- **`wasmkeep actor delete` refuses the keeper of a sharded map, and a directory,
+  while an actor that they name is still there.** Without them nobody finds that actor
+  any more, though its rows stay in the bucket. Delete the actors they name first, or
+  the whole app with `wasmkeep app delete`. `--accept-orphans` deletes one all the same:
+  add it to a script that relies on that, or that deletes many ordinary actors, since
+  the command now reads each one first
+  ([deleting one actor](../cluster-operations.md#deleting-one-actor)).
 - Every option of `wasmkeep --help` says what it does. About 30 of them, in `backup`,
   `feed`, `actor` and `deploy`, said nothing.
 - `wasmkeep new --lang rust` pins the SDK to its exact version (`=`). In a project you
@@ -153,6 +160,10 @@
 
 ### Fixed
 
+- **The pusher of a large room that everyone has left no longer wakes every few
+  seconds for ever** on a node with `--idle-timeout-secs` under 5 (the default is 30).
+  It cost requests to the bucket, and no data. Build the class that runs the pusher
+  again, with the Rust or the TypeScript SDK of this release, to get the fix.
 - **`wasmkeep actor delete` can no longer delete an actor created after it answered
   "nothing was deleted".** If the actor was just being removed when you asked, and a
   client used the same name again at once, a second node could still carry the delete
