@@ -2946,7 +2946,9 @@ async fn export_actor_in(
         "state/{tenant}/{app}/actors/{class}/{}/",
         wasmkeep_storage::encode_segment(name)
     );
-    let expected_prefix = key(source_prefix, &suffix);
+    // As the run names it: the bucket's client encodes the `%` in the name of
+    // the folder again.
+    let expected_prefix = format!("{}/", Key::from(key(source_prefix, &suffix)));
     let tmp = crate::private_tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
