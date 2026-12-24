@@ -19,6 +19,8 @@
 
 ### Added
 
+- The [Watch example](../../examples/watch/README.md) has a private board behind a log-in, and
+  a probe that checks web, certificates, mail, SSH, DNS, ports and ping from your servers.
 - **One shard, the keeper or the directory of a sharded map can be put back**
   (Rust classes, preview). A restored shard notices it, serves only what the map
   gives it now, and keeps the rest aside. Before, two shards could serve one range
@@ -40,6 +42,9 @@
   page from the download to a restored backup, in Rust or TypeScript, with nothing to
   clone. Every command on it is run nightly.
 - New page: [What it costs to run](../deploy/cost.md).
+- The [Watch example](../../examples/watch/README.md) has a second app: a private board
+  behind a log-in, and a probe that checks web pages, certificates, mail, SSH, DNS and
+  ping from several places. It reads Uptime Kuma's monitors.
 - **Actors in Goose (experimental)**: the [Goose SDK](../../sdks/goose/README.md), a
   counter and a pinned installer, for Goose v2026.6. Storage, alarms and outbound HTTP;
   no WebSockets, actor calls or pattern clients yet. A growing array holds up to 4 MB
@@ -208,6 +213,18 @@
 
 ### Fixed
 
+- **`wasmkeep actor restore` of a shard, a keeper or a directory of a held map is refused if
+  a repair changed that part of the map before the restore was carried out.** Run `check`,
+  and ask again if it is still needed. Run no `repair` and no `clear_aside` until a restore
+  is done. Of two such requests for one member only the one that is carried out first counts:
+  the other is refused, and can be asked again.
+- `wasmkeep actor restore` no longer asks for `--accept-old-rows` because of a split or a
+  merge that was cancelled and shut out by the directory.
+- **A restore asked for before an actor deleted itself can no longer bring the deleted data
+  back.** It took a `wasmkeep actor restore` that had to wait, a clean-up of the actor's old
+  history held up by the bucket, and an actor that wrote again at once after its delete. In
+  the same case the history of the actor's new life was deleted at once instead of after the
+  retention window, so that no restore could go back to a moment in it.
 - **`wasmkeep actor restore` that answered "refused" or "absent" can no longer restore the
   actor later.** If the node that answered died just then, before it removed the request,
   another node could still carry it out within 50 minutes and replace what the actor had

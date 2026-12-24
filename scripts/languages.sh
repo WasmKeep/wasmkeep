@@ -50,6 +50,7 @@ rust_examples=(
   'chat-room||actor'
   'watch/monitor|watch_monitor|actor'
   'watch/hub|watch_hub|actor'
+  'watch/board|watch_board|actor'
   'agent||actor'
   'jobs/kv|jobs_kv|actor'
   'jobs/queue|jobs_queue|actor'
@@ -92,6 +93,18 @@ for entry in "${rust_examples[@]}"; do
   if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::group::examples/$dir"; else echo "-- examples/$dir"; fi
   (check_rust_example "$dir" "$name" "$world") || failed+=("$dir")
   if [ -n "${GITHUB_ACTIONS:-}" ]; then echo '::endgroup::'; fi
+done
+# Watch's own tests: the board's rules, the list they share, and the probe, a
+# program for this machine, against servers of its own.
+check_watch() { # directory
+  cd "$root/examples/watch/$1" &&
+    cargo fmt --check &&
+    cargo clippy --all-targets --locked "${quiet[@]}" -- -D warnings &&
+    cargo nextest run --locked "${threads[@]}"
+}
+for dir in checks board probe; do
+  echo "-- examples/watch/$dir (tests)"
+  (check_watch "$dir") || failed+=("watch/$dir")
 done
 if [ "${#failed[@]}" -gt 0 ]; then
   printf 'examples/%s failed\n' "${failed[@]}" >&2

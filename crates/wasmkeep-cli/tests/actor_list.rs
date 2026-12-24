@@ -292,7 +292,8 @@ fn snapshot(name: &str, sql: &[&str]) -> PutPayload {
 }
 
 /// The keeper of a map with a shard that is still there is not deleted, however
-/// many objects come before that shard in the listing.
+/// many objects come before that shard in the listing, nor while a restore of that
+/// shard waits.
 #[test]
 fn a_keeper_is_not_deleted_before_its_shards_on_a_real_bucket() {
     let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
@@ -352,8 +353,25 @@ fn a_keeper_is_not_deleted_before_its_shards_on_a_real_bucket() {
     assert!(!refused.status.success(), "{said}");
     assert!(said.contains("kv/Users.9 is still there"), "{said}");
     assert_eq!(requests(), 0);
+    // The shard is gone, and a restore of it waits, then ends.
+    rt.block_on(store.delete(&at("Users.9", &object))).unwrap();
+    let relative = StateRoot::new("", "acme", "shop");
+    let id = "0123456789abcdef";
+    let request = wasmkeep_cluster::control::checked_restore_key(&relative, "kv", "Users.9", id);
+    let request = root.whole(&request.unwrap());
+    rt.block_on(store.put(&Path::from(request.as_str()), "".into()))
+        .unwrap();
+    let refused = delete(&[]);
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains("brings back kv/Users.9 has not"), "{said}");
+    assert_eq!(requests(), 0);
     ok(&delete(&["--accept-orphans"]));
     assert_eq!(requests(), 1);
+    let ended = Path::from(format!("{request}.refused"));
+    rt.block_on(store.put(&ended, "".into())).unwrap();
+    ok(&delete(&[]));
+    assert_eq!(requests(), 2);
     for (key, _) in rt.block_on(keys(&store, &prefix)) {
         rt.block_on(store.delete(&Path::from(key))).unwrap();
     }

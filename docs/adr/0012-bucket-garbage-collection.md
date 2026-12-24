@@ -617,3 +617,26 @@ deleted actor's reset segment and the snapshot at it are no longer kept
 for good. They go with its ownership record once the record was not
 written for `ended_record_age`, the app's generation floor raised first
 to carry the generation they did.
+
+## Amendment of 2026-12-24: an erase ends at its reset
+
+One pass runs at a time for an actor, and requests that come meanwhile are
+merged into one. An erase after a delete, merged with the collection of a later
+snapshot, gave it its window of zero: the pass deleted at once everything below
+the later snapshot, the reset too, and what the actor's new life had written.
+
+The reset is what says when the delete came. Without it, a restore asked for
+before the delete took it for an older one, collected long ago ([ADR
+0033](0033-data-access-export-and-online-backup.md), section 6, step 2), and
+brought the deleted data back. A delete request that waits is ordered by the same
+time. It takes a pass that hangs or fails for as long as an actor needs to delete
+itself and write up to its next snapshot, and a request that waits meanwhile.
+
+So the window of zero is for what came before the reset, and for nothing else
+(`replication::split_erased`). The promise of an erase is unchanged: the data
+is gone at once, since the reset and the snapshot at it hold no row. They, and
+what was written since, keep the ordinary window.
+
+Checked by `a_restore_asked_for_before_a_delete_stays_superseded_after_a_merged_erase`
+(`tests/cluster/restore.rs`) and, on the merged request,
+`a_merged_erase_leaves_the_reset_and_what_came_after_it`.

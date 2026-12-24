@@ -488,6 +488,11 @@ async fn actor_restore_refuses_absent_conflicting_corrupt_and_other_page_size() 
 }
 
 /// Construct a real, checksum-valid historical snapshot, also returning its head.
+/// A map held at the deploy `seq`, of whose part nothing is known.
+fn held_at(seq: u64) -> wasmkeep_cluster::actor_restore::Hold {
+    wasmkeep_cluster::actor_restore::Hold { seq, part: None }
+}
+
 pub(super) async fn actor_restore_stage(
     store: &Arc<dyn ObjectStore>,
     name: &str,
@@ -783,6 +788,81 @@ async fn a_restore_request_without_its_database_is_refused() {
     let why = actor_restore_outcome(&store, &key, "refused").await;
     assert!(why.contains("the staged database is missing"), "{why}");
     assert_eq!(super::deletes::read(a.addr, "lost").await, "2");
+}
+
+/// A restore asked for before the actor deleted itself never brings its data
+/// back, whatever became of the objects that say when the delete came: a
+/// collection's listing hangs, the actor deletes itself, and writes until its next
+/// snapshot, so that the delete's erase and that snapshot's collection run as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_asked_for_before_a_delete_stays_superseded_after_a_merged_erase() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(60);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "merged", 3).await;
+    let stage = actor_restore_stage(&store, "merged").await;
+    // Pending until the gate goes.
+    let gate = Key::from("apps/default/default/restoring");
+    let busy = b"whole-app-restore".to_vec();
+    store.put(&gate, busy.into()).await.unwrap();
+    let key = actor_restore_submit(&store, "merged", "9999999999999999", &stage).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let write = async |n: u32| {
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            while send(a.addr, "POST", "/actor/t/merged/durable", "")
+                .await
+                .status
+                != 200
+            {
+                assert!(started.elapsed() < Duration::from_secs(30), "no write");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let history = "state/default/default/actors/t/merged";
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *flaky.hold_next_list_of.lock().unwrap() = Some(HeldListing {
+        prefix: history.into(),
+        entered,
+        release: released,
+    });
+    write(70).await;
+    let held = tokio::time::timeout(Duration::from_secs(10), held).await;
+    held.expect("no collection").unwrap();
+    let r = send(a.addr, "POST", "/actor/t/merged/delete", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    write(70).await;
+    release.send(()).unwrap();
+    // The erase: nothing from before the delete is left.
+    let left = async || super::history_of(&store, "merged").await;
+    let label = actor_restore_meta(&store, "merged", "replaced")
+        .await
+        .unwrap();
+    let reset: u64 = label.split(' ').nth(1).unwrap().parse().unwrap();
+    eventually("the deleted data is erased", async || {
+        let (snapshots, segments) = left().await;
+        snapshots.iter().chain(&segments).all(|&txid| txid >= reset)
+    })
+    .await;
+    let (_, segments) = left().await;
+    store.delete(&gate).await.unwrap();
+    super::removal::within("the request ends", Duration::from_secs(20), async || {
+        store.head(&Key::from(key.clone())).await.is_err()
+    })
+    .await;
+    let done = store.head(&Key::from(format!("{key}.done"))).await.is_ok();
+    assert!(!done, "the deleted data is back");
+    actor_restore_outcome(&store, &key, "superseded").await;
+    assert_eq!(read(a.addr, "merged").await, "70");
+    // The new life keeps its window of history too: nothing of it is an hour old.
+    let kept = (reset..=*segments.iter().max().unwrap()).all(|txid| segments.contains(&txid));
+    assert!(kept, "from {reset} on: {segments:?}");
 }
 
 /// Sockets that stay open end a restore as refused. If the bucket does not take
@@ -1393,7 +1473,7 @@ async fn actor_restore_is_not_carried_out_after_another_deploy() {
         let key = Key::from("apps/default/default/current");
         store.put(&key, body.into()).await.unwrap();
     };
-    stage.1.hold = Some(4);
+    stage.1.hold = Some(held_at(4));
     current("v1 5 3\n").await;
     let key = actor_restore_submit(&store, "held", "1111111111111111", &stage).await;
     let why = actor_restore_outcome(&store, &key, "refused").await;
@@ -1433,7 +1513,7 @@ async fn actor_restore_finds_a_deploy_out_until_it_replaces() {
     assert_eq!(write.body.trim(), "2");
     let current = Key::from("apps/default/default/current");
     store.put(&current, "v1 4 3\n".into()).await.unwrap();
-    stage.1.hold = Some(4);
+    stage.1.hold = Some(held_at(4));
     let url = format!("ws://{}/actor/t/lifted", a.addr);
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let key = actor_restore_submit(&store, "lifted", "3333333333333333", &stage).await;

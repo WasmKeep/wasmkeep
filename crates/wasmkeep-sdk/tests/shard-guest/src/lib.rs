@@ -699,6 +699,26 @@ fn held_repair() -> Result<(), String> {
     )?;
     Ok(())
 }
+/// The directory of `users` was put back to before its split: what an operator does to
+/// keep the older map, held. The range that shard 1 serves beside it is set aside,
+/// opened again there, and moved to shard 0. A step or two for each call.
+fn move_back() -> Result<(), String> {
+    let admin = Admin::new("kv", "users");
+    match admin.repair(1) {
+        Err(shard::Error::Newer(list, _)) => {
+            admin.repair_accepting(1, &list).map_err(err)?;
+        }
+        r => drop(r.map_err(err)?),
+    }
+    let report = admin.check(Some(1)).map_err(err)?;
+    let aside =
+        |l: &shard::Line| matches!(l, shard::Line::Aside { shard: 1, lo, .. } if *lo == HALF);
+    if report.lines.iter().any(aside) {
+        let how = shard::AsideHow::Reopen;
+        admin.clear_aside(1, 1, HALF, how).map_err(err)?;
+    }
+    Ok(())
+}
 /// The hold lifted: every key reads its current value, from shard 1.
 fn after_repair() -> Result<(), String> {
     let c = Client::on_map("kv", "back");
@@ -1133,6 +1153,7 @@ impl http::Guest for Guest {
                 "held-check" => held_check(),
                 "held-repair" => held_repair(),
                 "after-repair" => after_repair(),
+                "move-back" => move_back(),
                 cmd if cmd.starts_with("kept/") => {
                     let (status, body) = match kept_during_copy(&cmd[5..]) {
                         Ok(body) => (200, body),

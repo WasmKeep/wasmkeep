@@ -421,6 +421,32 @@ pub fn checked_restore_key(
     }
     Ok(restore_key(root, class, name, id))
 }
+
+/// The actors of `class` for which a restore request is pending: its key is there,
+/// with no outcome beside it. One that is past its lifetime counts until a node
+/// drops it.
+///
+/// # Errors
+///
+/// The listing's.
+pub async fn pending_restores<K: Keys>(
+    keys: &K,
+    root: &StateRoot,
+    class: &str,
+) -> Result<BTreeSet<String>, BucketError> {
+    let folder = format!("{}/", root.key(Family::Restores, class));
+    let listed = keys.list_keys(&folder).await?;
+    let there: BTreeSet<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
+    let pending = listed.iter().filter(|(key, _)| {
+        let ended = |outcome: &&str| there.contains(format!("{key}.{outcome}").as_str());
+        !RESTORE_OUTCOMES.iter().any(ended)
+    });
+    Ok(pending
+        .filter_map(|(key, at)| parse_restore(key.strip_prefix(STATE_PREFIX)?, *at))
+        .map(|request| request.name)
+        .collect())
+}
+
 fn restore_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {
     root.key(
         Family::Restores,

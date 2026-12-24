@@ -5,6 +5,7 @@ use super::restore::{
 };
 use super::shard_target::{ShardNode, get, http, operator, shard_node_held};
 use super::*;
+use object_store::ObjectStoreExt as _;
 
 const KEYS: u32 = 24;
 const HALF: u64 = 1 << 63;
@@ -44,8 +45,12 @@ impl Map {
             assert_eq!(r.0, 200, "{r:?}");
         }
         let mut before = Vec::new();
-        for name in ["users.0", "users"] {
-            before.push((name, actor_restore_stage_of(&map.store, "kv", name).await));
+        for (class, name) in [
+            ("kv", "users.0"),
+            ("kv", "users"),
+            ("directory", "shard:users"),
+        ] {
+            before.push((name, actor_restore_stage_of(&map.store, class, name).await));
         }
         let split = format!("/admin/split?lo=0&at={HALF}");
         assert_eq!(map.operator(&split).await.0, 200);
@@ -213,4 +218,105 @@ async fn a_restored_keeper_is_not_confirmed_whatever_its_first_event_is() {
         let grants = "SELECT 1 FROM wasmkeep_shard_grants WHERE state = 'granted'";
         assert!(!map.has("users", grants).await, "{first}: a change began");
     }
+}
+
+/// A restore of a shard waits, asked for under a hold, and a repair moves a range to
+/// that shard meanwhile, under the same hold and the same deploy. The range is on no
+/// other shard then: the restore is refused, and its rows stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_that_a_repair_overtook_is_refused() {
+    let (mut map, before) = Map::split_since().await;
+    let quiet = actor_restore_stage_of(&map.store, "kv", "users.0").await;
+    let keys = given_away();
+    for key in &keys {
+        let (put, path) = (reqwest::Method::PUT, format!("/kv/{key}"));
+        let r = http(&map.client, map.node.addr, "app/writer", put, &path, "new").await;
+        assert_eq!(r.0, 200, "{r:?}");
+    }
+    let current = object_store::path::Path::from("apps/default/default/current");
+    map.store.put(&current, "v1 4 3\n".into()).await.unwrap();
+    // The same map, held.
+    map.node.kill();
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    map.node = shard_node_held("b", map.store.clone(), guest, Some("users")).await;
+    let id = "00000000000000d1";
+    let key = actor_restore_submit_of(&map.store, "directory", "shard:users", id, &before[2].1);
+    actor_restore_outcome(&map.store, &key.await, "done").await;
+    // What the command would file now; no node is told of it yet.
+    let mut waits = quiet;
+    let head = wasmkeep_server::history::Point::Head;
+    let (.., mut now) = actor_restore_stage_at(&map.store, "kv", "users.0", head).await;
+    waits.1.hold = Some(wasmkeep_cluster::actor_restore::Hold {
+        seq: 4,
+        part: Some(wasmkeep_server::map_state::of(&mut now).unwrap()),
+    });
+
+    let new = "SELECT 1 FROM wasmkeep_shard_kv WHERE value = CAST('new' AS BLOB)";
+    let last = std::cell::RefCell::new(String::new());
+    let moved = within_a_minute(async || {
+        let r = get(
+            &map.client,
+            map.node.addr,
+            "driver/moves",
+            "/test/move-back",
+        )
+        .await;
+        *last.borrow_mut() = format!("{r:?}");
+        map.has("users.0", new).await && !map.has("users.1", new).await
+    });
+    assert!(moved.await, "{}", last.borrow());
+    let key = actor_restore_submit_of(&map.store, "kv", "users.0", "00000000000000d2", &waits);
+    let key = key.await;
+    let ended = async |how: &str| {
+        let outcome = object_store::path::Path::from(format!("{key}.{how}"));
+        map.store.head(&outcome).await.is_ok()
+    };
+    assert!(within_a_minute(async || ended("done").await || ended("refused").await).await);
+    let left = map.has("users.0", new).await;
+    assert!(
+        left,
+        "carried out: the only copy of acknowledged rows is gone"
+    );
+    let why = actor_restore_outcome(&map.store, &key, "refused").await;
+    assert!(why.contains("repair"), "{why}");
+}
+/// Two restores of one shard wait, both asked for as it was: the one that is carried
+/// out makes it another, though it has the same counters again, and the second is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_restores_of_a_held_shard_one_is_carried_out() {
+    let (map, _) = Map::split_since().await;
+    let current = object_store::path::Path::from("apps/default/default/current");
+    map.store.put(&current, "v1 4 3\n".into()).await.unwrap();
+    let mut stage = actor_restore_stage_of(&map.store, "kv", "users.0").await;
+    let counters = async || {
+        let head = wasmkeep_server::history::Point::Head;
+        let (.., mut now) = actor_restore_stage_at(&map.store, "kv", "users.0", head).await;
+        wasmkeep_server::map_state::of(&mut now).unwrap()
+    };
+    let part = counters().await;
+    stage.1.hold = Some(wasmkeep_cluster::actor_restore::Hold {
+        seq: 4,
+        part: Some(part.clone()),
+    });
+    let id = "00000000000000e1";
+    let first = actor_restore_submit_of(&map.store, "kv", "users.0", id, &stage).await;
+    actor_restore_outcome(&map.store, &first, "done").await;
+    let bare = |word: &str| word.split(":life=").next().unwrap().to_owned();
+    assert_eq!(bare(&counters().await), bare(&part), "other counters");
+    let id = "00000000000000e2";
+    let second = actor_restore_submit_of(&map.store, "kv", "users.0", id, &stage).await;
+    let why = actor_restore_outcome(&map.store, &second, "refused").await;
+    assert!(why.contains("was put back"), "{why}");
+}
+/// Whether `true_now` holds within a minute.
+async fn within_a_minute(true_now: impl AsyncFn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
+        if true_now().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    false
 }

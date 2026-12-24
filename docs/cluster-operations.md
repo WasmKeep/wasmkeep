@@ -716,8 +716,8 @@ cluster keeps trying until the request is an hour old. Running it again is
 safe ([ADR 0028](adr/0028-actors-that-end.md)).
 
 It refuses the **keeper of a sharded map, and any directory, while an actor that
-they name is still there**: without them nobody finds that actor any more, though its
-rows stay in the bucket. Delete the actors they name first, or the whole app with
+they name is still there**, or has an `actor restore` that has not ended: without
+them nobody finds that actor any more, though its rows stay in the bucket. Delete the actors they name first, or the whole app with
 `wasmkeep app delete`, which this does not concern. `--accept-orphans` deletes one all
 the same. To see what an actor is, the command first reads its newest state from the
 bucket, a few requests, unless that is over 16 MiB, which no directory is. A script

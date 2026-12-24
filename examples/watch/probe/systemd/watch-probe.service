@@ -1,0 +1,47 @@
+# One round of Watch's checks (examples/watch/README.md). Started by
+# watch-probe.timer, never twice at once.
+
+[Unit]
+Description=Watch probe, one round
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# A user that exists while the round runs, with no home and no files.
+DynamicUser=yes
+# Read by systemd as root and shown to the probe alone: keep both 0600.
+LoadCredential=config:/etc/watch-probe/config.json
+LoadCredential=key:/etc/watch-probe/key
+ExecStart=/usr/local/bin/watch-probe run ${CREDENTIALS_DIRECTORY}/config ${CREDENTIALS_DIRECTORY}/key
+# A round ends within a minute: 20 s of starts, 30 s of waiting, the report.
+TimeoutStartSec=90
+
+# No capability at all: ping uses an ordinary ICMP socket, which Linux gives
+# to the groups in net.ipv4.ping_group_range (everyone, where systemd's own
+# sysctl file is installed). Where it does not, ping says "cannot".
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+MemoryMax=128M

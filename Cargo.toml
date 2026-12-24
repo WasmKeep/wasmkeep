@@ -130,6 +130,17 @@ opt-level = 3
 [profile.dev.package.regalloc2]
 opt-level = 3
 
+# SQLite too: without it the shard model's walks (crates/wasmkeep-sdk/src/shard/)
+# take minutes each, on a hosted runner past their limit.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.rusqlite]
+opt-level = 3
+
+[profile.dev.package.wasmkeep-sdk]
+opt-level = 1
+
 # SQLite as rusqlite bundles it, with more places where a statement can be
 # stopped (vendor/libsqlite3-sys/stops.rs).
 [patch.crates-io]

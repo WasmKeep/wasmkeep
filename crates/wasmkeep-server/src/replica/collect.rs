@@ -1,6 +1,7 @@
 //! Collecting the history a snapshot makes unneeded.
 
 use super::*;
+use wasmkeep_cluster::replication::split_erased;
 
 /// Deletes per batch in a collection pass; the lease is checked before each,
 /// and one under way is given up as it ends.
@@ -46,12 +47,15 @@ impl Collector {
     /// `snapshot` (the caller checks that): lists the prefix, and deletes
     /// what `collectable` allows that is older than `retention` (by the
     /// bucket's `last_modified`), in batches, while the lease is valid.
+    /// Of a delete whose reset is at `erase`, what came before it goes whatever
+    /// its age, and only that ([`split_erased`]).
     /// Returns how many objects were deleted (objects already gone count
     /// as deleted).
     pub(crate) async fn collect(
         &self,
         snapshot: SegmentId,
         retention: std::time::Duration,
+        erase: Option<SegmentId>,
     ) -> Result<usize, ReplicaError> {
         if !self.lease.is_valid() {
             return Ok(0);
@@ -59,10 +63,16 @@ impl Collector {
         let listed = self.list().await?;
         let listing = Listing::from_keys(listed.iter().map(|(k, _)| k.as_str()));
         let gone = collectable(&listing, self.generation, snapshot);
-        Ok(self
-            .delete_older(&listed, gone, retention, COLLECT_BATCH, &|| false)
-            .await?
-            .deleted)
+        let (at_once, gone) = match erase {
+            Some(reset) => split_erased(gone, reset),
+            None => (Vec::new(), gone),
+        };
+        let mut deleted = 0;
+        for (keys, window) in [(at_once, std::time::Duration::ZERO), (gone, retention)] {
+            let done = self.delete_older(&listed, keys, window, COLLECT_BATCH, &|| false);
+            deleted += done.await?.deleted;
+        }
+        Ok(deleted)
     }
 
     /// The collector of an idle pass (ADR 0042, section 3): `generation`
