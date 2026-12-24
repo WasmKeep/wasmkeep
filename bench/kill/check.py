@@ -109,24 +109,22 @@ def check_ids(folder, class_, sent, acked):
 
 def longest_silence(log):
     """For each actor, the longest it went without an acknowledgement, in seconds,
-    from the first write sent to it to the end of the load."""
-    first, last, longest, end = {}, {}, collections.Counter(), 0.0
+    from the first write sent to it to the last attempt made on it."""
+    first, last, longest, tried = {}, {}, collections.Counter(), {}
     with open(log, encoding="utf-8") as lines:
         for line in lines:
             words = line.split()
             if len(words) < 4:
                 continue
             at, actor = float(words[1]), words[2]
+            tried[actor] = at
             if words[0] == "sent":
-                # The load ends with its last write; retries of an actor that does
-                # not answer go on after it.
-                end = max(end, at)
                 first.setdefault(actor, at)
             elif words[0] == "ack":
                 longest[actor] = max(longest[actor], at - last.get(actor, first.get(actor, at)))
                 last[actor] = at
     for actor, at in first.items():
-        longest[actor] = max(longest[actor], end - last.get(actor, at))
+        longest[actor] = max(longest[actor], tried[actor] - last.get(actor, at))
     return longest
 
 
