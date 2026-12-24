@@ -27,7 +27,10 @@ On `SIGTERM` or Ctrl-C a node:
 
 1. stops accepting connections, so a load balancer's check of
    `/_wasmkeep/ready` fails from then on;
-2. lets requests under way finish, for up to 10 s;
+2. lets requests under way finish, for up to 10 s. A connection whose request
+   it had not begun to read is closed, and so is one whose request takes
+   longer: neither gets an answer, and the second
+   [may have run](what-saved-means.md);
 3. closes its WebSockets with code 1012;
 4. lets each actor finish its queued events, for up to 10 s, and gives
    each actor up, waiting up to 3 s for those releases to reach the

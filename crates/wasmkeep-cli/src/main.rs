@@ -779,6 +779,7 @@ fn main() -> anyhow::Result<()> {
     // Configure before logging, runtimes or any worker threads are started.
     let arena_configured = wasmkeep_runtime::configure_malloc_arena_max(cli.malloc_arena_max);
     quiet_broken_pipes();
+    wasmkeep_server::note_panics();
     // All commands reserve stdout for their output (including JSON).
     // Logs go to stderr, with plain text when it is a file or a pipe.
     tracing_subscriber::fmt()

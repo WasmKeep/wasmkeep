@@ -93,3 +93,20 @@ async fn a_whole_answer_is_passed_on_as_it_is() {
     assert!(got.contains("one") && got.contains("two"), "{got:?}");
     assert!(got.ends_with("0\r\n\r\n"), "{got:?}");
 }
+
+/// A body that panics once its first bytes are out is an answer cut short,
+/// not a task that ends with what it had written.
+#[tokio::test]
+async fn a_body_that_panics_later_is_seen_cut_short() {
+    let bad = futures_util::stream::iter([1, 2]).map(|n| {
+        assert!(n == 1, "planted in a body");
+        data("one")
+    });
+    let bad = http_body_util::StreamBody::new(bad).boxed_unsync();
+    let got = answered(bad, true).await;
+    assert!(
+        got.starts_with("HTTP/1.1 200 ") && got.contains("one"),
+        "{got:?}"
+    );
+    assert!(!got.ends_with("0\r\n\r\n"), "{got:?}");
+}

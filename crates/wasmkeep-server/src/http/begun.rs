@@ -14,6 +14,7 @@
 //! only once what was written has gone out ([`Begun`]): the client sees an
 //! answer cut short.
 
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -74,7 +75,20 @@ impl http_body::Body for Begun {
         }
         let frame = match this.first.take() {
             Some(frame) => frame,
-            None => std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx)),
+            None => {
+                let inner = Pin::new(&mut this.inner);
+                let polled = AssertUnwindSafe(|| inner.poll_frame(cx));
+                match std::panic::catch_unwind(polled) {
+                    Ok(polled) => std::task::ready!(polled),
+                    // The head may be out: an answer cut short.
+                    Err(panic) => {
+                        panicked::report(&*panic, "sending an answer's body");
+                        Some(Err(wasmtime_wasi_http::Error::InternalError(Some(
+                            "the node panicked".into(),
+                        ))))
+                    }
+                }
+            }
         };
         if let Some(Err(e)) = frame {
             this.failed = Some(e);
