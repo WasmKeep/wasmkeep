@@ -139,3 +139,7 @@
   the class that makes the call, and give the real number if it gave a made-up one
   ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
   [#1018](https://github.com/WasmKeep/wasmkeep/pull/1018)).
+- **`cluster drain` could report `drained` for a moment while a release was still
+  being sent,** in every version so far. A node stopped just then left one actor
+  waiting for about 15 s, until another node took it over; nothing was lost
+  ([#1011](https://github.com/WasmKeep/wasmkeep/pull/1011)).
