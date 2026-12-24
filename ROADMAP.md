@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.18.2](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.2).
+published release is [0.18.3](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.3).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
@@ -17,7 +17,7 @@ a guarantee that every item will ship in the next version.
 **0.18 is the current line; 0.19 is being built.** 0.18.0 brought restores that
 check first and limits that hold, with no new storage format:
 [upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says what can stop a node or
-an app that worked on 0.17. Two patches followed, both worth having soon:
+an app that worked on 0.17. Three patches followed, all worth having soon:
 
 - **[0.18.1](docs/changelog/0.18.1.md):** a write with `RETURNING` that answered an
   error could be there all the same, and a group of writes under a `SAVEPOINT`
@@ -25,6 +25,9 @@ an app that worked on 0.17. Two patches followed, both worth having soon:
 - **[0.18.2](docs/changelog/0.18.2.md):** `check` on a sharded map no longer says
   clean while a shard serves old rows (the fix is in the SDKs: build your app
   again), and the files of `wasmkeep feed` with `--secrets-key` are private.
+- **[0.18.3](docs/changelog/0.18.3.md):** an idle limit no longer deletes the parts
+  of a sharded map; if you set `expire-after-idle` on one, take it off first.
+  `actor restore --from` finds every actor of a backup.
 
 What 0.18.0 itself changed:
 

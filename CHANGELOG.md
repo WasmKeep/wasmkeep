@@ -8,6 +8,14 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/unreleased.md)
 
+## 0.18.3 (2026-12-24)
+
+- Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.
+- `wasmkeep actor restore --from` finds an actor whatever its name, and puts back the directory and the keeper of a sharded map. Before, it refused them from any backup.
+- `Admin::clear_aside` deletes no more rows than you say, and on macOS the command that `wasmkeep feed` prints works.
+
+[Full notes](docs/changelog/0.18.3.md)
+
 ## 0.18.2 (2026-12-24)
 
 - Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.
@@ -165,17 +173,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.12.0.md)
 
-## 0.11.0 (2026-12-01)
-
-- **Breaking:** run `wasmkeep cluster markers clean` for every app before you upgrade a node. A 0.11 node does not start without it.
-- Apps can count and sum across many actors (preview).
-- `wasmkeep feed` can write to PostgreSQL.
-- An idle actor's history is compacted even after the node that held it restarted.
-
-[Full notes](docs/changelog/0.11.0.md)
-
 ## Older versions
 
+- [0.11.0](docs/changelog/0.11.0.md) (2026-12-01, breaking): Run `wasmkeep cluster markers clean` for every app before you upgrade a node. A 0.11 node does not start without it. Apps can count and sum across many actors (preview).
 - [0.10.1](docs/changelog/0.10.1.md) (2026-11-30): An actor is less likely to run on two nodes at once when the bucket returns out-of-date data.
 - [0.10.0](docs/changelog/0.10.0.md) (2026-11-30, breaking): An edge of a big room that you move by hand goes back to its home node after a minute. Start nodes with `--no-rebalance` to place edges yourself. One slow renewal no longer makes a node lose its actors, and a late `wasmkeep cluster fence` no longer frees those of a running node.
 - [0.9.2](docs/changelog/0.9.2.md) (2026-11-28): `wasmkeep cluster upgrade finalize` works with every node stopped. Only the `wasmkeep` that runs it needs 0.9.2.
