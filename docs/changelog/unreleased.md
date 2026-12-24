@@ -81,6 +81,8 @@
 
 ### Changed
 
+- `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy
+  that holds the map.
 - A database that a restore sets aside is named `<name>.db.replaced.<n>`, `n` being the
   time in milliseconds.
 - **`wasmkeep actor delete` refuses the keeper of a sharded map, and a directory,
@@ -164,6 +166,24 @@
 
 ### Fixed
 
+- **`wasmkeep actor restore` is refused, or changes nothing, in more cases where it could
+  have taken newer writes with it:**
+  - With `--from RUN --at T` and a time after the backup, it is judged as of the backup,
+    and refused for a shard whose rows a split or a merge has moved since.
+  - Of a shard's last state, it ends as a conflict if the shard has written since the
+    command looked.
+  - The directory of a sharded map is not put back to before a split or a merge that
+    changed the map, unless `--accept-old-rows` is given.
+  - An actor that is named like a shard or a directory of a sharded map is refused when
+    the command cannot read whether it is one, unless both acceptances are given.
+  - An actor of a held sharded map is refused if the app is deployed again before the
+    restore is carried out: hold the map and ask again.
+- `wasmkeep actor restore --if-head` no longer ends as a conflict each time a node first
+  has to take the actor over. It still can if a node, or an answer of the bucket, is lost
+  at that moment: if the actor has not changed, ask again with the head that the conflict
+  names.
+- A failed `wasmkeep actor restore` gives its operation ID and the command to ask what
+  became of it, instead of taking the request back.
 - **`wasmkeep actor restore --from` no longer trusts the clock of the machine that
   made the backup.** If that clock was more than 30 s fast, the command could take a
   backup for one made after a split or a merge of a sharded map that it does not hold,
