@@ -145,7 +145,12 @@ impl Request {
 }
 
 /// Replay ordering: a repeated restore is fenced, a later restore or delete
-/// supersedes it. Equal bucket timestamps only identify the same request.
+/// supersedes it.
+///
+/// An id is one request, whatever its time: a key written again has a later one.
+/// Requests are in the order of their time, then of their id, since some buckets
+/// give whole seconds: `marker` only ever moves on in that order, so none that it
+/// has passed is carried out again.
 pub fn replay(
     marker: Option<&str>,
     replaced: Option<&str>,
@@ -155,10 +160,10 @@ pub fn replay(
     if let Some((time, done)) = marker.and_then(|s| s.split_once(' '))
         && let Ok(time) = time.parse::<u64>()
     {
-        if time == at && done == id {
+        if done == id {
             return Some("done");
         }
-        if time > at {
+        if (time, done) > (at, id) {
             return Some("superseded");
         }
     }
@@ -174,6 +179,28 @@ pub fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the order in which nodes find some requests, and however often, none
+    /// is carried out twice: also of one second, where the bucket's clock has whole
+    /// ones, and also if its key was written again and has a later time.
+    #[test]
+    fn no_order_of_requests_carries_one_out_twice() {
+        let requests = [(5, "a"), (5, "b"), (5, "c"), (6, "a2")];
+        // Each word of six visits, in base four.
+        for word in 0..4_u32.pow(6) {
+            let (mut marker, mut done) = (None::<String>, Vec::new());
+            for visit in 0..6 {
+                let (at, id) = requests[(word / 4_u32.pow(visit) % 4) as usize];
+                if replay(marker.as_deref(), None, at, id).is_none() {
+                    assert!(!done.contains(&id), "{id} twice: {word}, after {done:?}");
+                    done.push(id);
+                    marker = Some(format!("{at} {id}"));
+                }
+            }
+        }
+        // Written again, by a client that got no answer.
+        assert_eq!(replay(Some("5 a"), None, 9, "a"), Some("done"));
+    }
     #[test]
     fn actor_restore_request_roundtrip_and_validation() {
         let request = Request {

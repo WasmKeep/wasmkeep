@@ -1562,6 +1562,37 @@ async fn actor_restore_if_head_holds_on_a_node_that_takes_the_actor_over() {
     assert_eq!(read(b.addr, "cold").await, "1");
 }
 
+/// A request is carried out, and nobody can say so; the client that filed it had no
+/// answer and writes it again, which gives it a later time. It is the same request:
+/// what the actor wrote since stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_whose_request_is_written_again_is_carried_out_once() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "once", 1).await;
+    let stage = actor_restore_stage(&store, "once").await;
+    let write = async |n: &str| {
+        let r = send(a.addr, "POST", "/actor/t/once/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, n));
+    };
+    write("2").await;
+    write("3").await;
+    let id = "00000000000000f1";
+    let key = format!("state/default/default/restores/t/6f6e6365/{id}");
+    *flaky.fail_puts_of.lock().unwrap() = Some(format!("{key}.done"));
+    assert_eq!(actor_restore_submit(&store, "once", id, &stage).await, key);
+    eventually("carried out", async || read(a.addr, "once").await == "1").await;
+    write("2").await;
+    actor_restore_submit(&store, "once", id, &stage).await;
+    *flaky.fail_puts_of.lock().unwrap() = None;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "once").await, "2", "carried out again");
+}
+
 /// The head of an actor of `t`, by its history.
 async fn head_of(
     store: &Arc<dyn ObjectStore>,

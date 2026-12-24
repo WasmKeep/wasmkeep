@@ -188,7 +188,11 @@ impl ActorState {
             Err(e) => return Deleted::Refused(e),
         };
         use wasmkeep_cluster::actor_restore::replay;
-        let later_restore = replay(marker.as_deref(), None, at_ms, &id) == Some("superseded");
+        // By the time alone: the ids of deletes and of restores have no order.
+        let restored_ms = marker
+            .as_deref()
+            .and_then(|m| m.split(' ').next()?.parse().ok());
+        let later_restore = restored_ms.is_some_and(|ms: u64| ms > at_ms);
         let replaced = if !later_restore
             && replaced
                 .as_deref()

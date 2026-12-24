@@ -440,7 +440,7 @@ async fn execute(
             hold = Some(wasmkeep_cluster::actor_restore::Hold { seq, part });
         }
     }
-    let id = control::new_request_id();
+    let id = control::new_ordered_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
     let staged = format!("{key}.ltx");
     let bytes = if encrypted {
@@ -467,7 +467,7 @@ async fn execute(
     // Before the request: whatever fails from here on, a node may carry it out.
     println!("Operation ID: {id}");
     let filed = async {
-        keys.put_body(&key, request.encode())
+        keys.create_request(&key, request.encode())
             .await
             .context("writing the restore request")?;
         app_ref.check_not_deleted().await?;

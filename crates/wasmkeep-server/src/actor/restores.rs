@@ -372,7 +372,8 @@ impl ActorState {
         if let Some(outcome) = replayed {
             // Its reset landed and this node (or one lost since) could not
             // say so: the wait is this node's to end now.
-            let mark = mark_of(intent);
+            // By the marker, whose time is not the request's if it was written again.
+            let mark = marker.clone().unwrap_or_default();
             if outcome == "done"
                 && self.restore_meta(wasmkeep_cluster::restore_wait::KEY).await
                     == Ok(Some(wasmkeep_cluster::restore_wait::waiting(&mark)))
@@ -1026,7 +1027,8 @@ mod tests {
     fn actor_restore_replay_and_delete_supersession() {
         assert_eq!(replay(Some("10 a"), None, 10, "a"), Some("done"));
         assert_eq!(replay(Some("11 b"), None, 10, "a"), Some("superseded"));
-        assert_eq!(replay(Some("10 b"), None, 10, "a"), None);
+        assert_eq!(replay(Some("10 b"), None, 10, "a"), Some("superseded"));
+        assert_eq!(replay(Some("10 a"), None, 10, "b"), None);
         assert_eq!(
             replay(None, Some("delete 8 11"), 10, "a"),
             Some("superseded")

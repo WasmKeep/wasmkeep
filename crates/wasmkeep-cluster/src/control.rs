@@ -297,6 +297,17 @@ pub fn new_request_id() -> String {
     format!("{:016x}", h.finish())
 }
 
+/// A fresh id for a request that is told from another of the same actor by its time,
+/// then by its id: 16 hex digits, 11 of this clock's milliseconds and 5 at random. Two
+/// asked for one after the other within a second of the bucket's clock stay in that
+/// order.
+pub fn new_ordered_request_id() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let ms = now.map_or(0, |t| t.as_millis() & 0xfff_ffff_ffff);
+    let random = new_request_id();
+    format!("{ms:011x}{}", &random[11..])
+}
+
 fn request_id(id: &str) -> bool {
     (1..=32).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -992,6 +1003,10 @@ mod tests {
             let (_, expired) = parse(&[(done.clone(), 1_000)], 1_001 + DELETE_TTL_MS);
             assert_eq!(expired, [done]);
         }
+        let first = new_ordered_request_id();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let then = new_ordered_request_id();
+        assert!(request_id(&first) && first.len() == 16 && first < then);
         let (a, b) = (new_request_id(), new_request_id());
         assert!(request_id(&a) && a.len() == 16 && a != b, "{a} {b}");
     }

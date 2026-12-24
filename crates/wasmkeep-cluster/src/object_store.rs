@@ -482,6 +482,24 @@ impl crate::store::Store for ObjectStoreBucket {
     }
 }
 
+impl ObjectStoreBucket {
+    /// Writes the request `key`, which nobody else writes, once: a client that had no
+    /// answer sends it again, and one written over would have a later time, by which a
+    /// node takes it for another request. One that is there with this body is this one.
+    ///
+    /// # Errors
+    ///
+    /// [`BucketError::Conflict`]: another body is there. [`BucketError::Unavailable`]:
+    /// it may have been written or not.
+    pub async fn create_request(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+        match self.put_mode(key, body.clone(), PutMode::Create).await {
+            Ok(_) => Ok(()),
+            Err(BucketError::Conflict) if self.get_body(key).await? == Some(body) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl Keys for ObjectStoreBucket {
     async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, BucketError> {
         use futures_util::TryStreamExt;
@@ -552,6 +570,24 @@ mod tests {
     fn clock(t: u64) -> (At, Arc<std::sync::atomic::AtomicU64>) {
         let cell = Arc::new(std::sync::atomic::AtomicU64::new(t));
         (At(Arc::clone(&cell)), cell)
+    }
+
+    /// A request sent twice is written once, and keeps its time.
+    #[tokio::test]
+    async fn a_request_is_written_once() {
+        let store = Arc::new(InMemory::new());
+        let bucket = ObjectStoreBucket::new(store, "p");
+        let time = async || bucket.list_keys("k").await.unwrap()[0].1;
+        for body in [b"".to_vec(), b"a request".to_vec()] {
+            let key = format!("k/{}", body.len());
+            bucket.create_request(&key, body.clone()).await.unwrap();
+            let first = time().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            bucket.create_request(&key, body).await.unwrap();
+            assert_eq!(time().await, first);
+            let other = bucket.create_request(&key, b"other".to_vec()).await;
+            assert_eq!(other, Err(BucketError::Conflict));
+        }
     }
 
     /// Keys a [`Store`](crate::store::Store) listing gives come back as
