@@ -43,7 +43,7 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
     // (`sqlite3VdbeHalt`).
     (
         "  u64 nProgressLimit;        /* Invoke xProgress() when nVmStep reaches this */\n",
-        "  u32 nPeriod = 1000;        /* Steps between two calls of sqlite3Stopped() */
+        "  u32 nPeriod = 100;         /* Steps between two calls of sqlite3Stopped() */
   u32 nSet;                  /* What nLeft was last set to */
   u32 nLeft;                 /* Steps before the next call */\n",
     ),
