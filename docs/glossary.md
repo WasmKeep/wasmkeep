@@ -22,7 +22,7 @@ events instead of before the next one. Faster, with a bounded window of unacknow
 [What saved means](what-saved-means.md#opt-in-to-batched-plain-writes).
 
 **change feed**: a read-only export of changed actor states from the bucket's history to local
-Parquet files, with `wasmkeep feed`. It contacts no node. [Querying the change feed](change-feed.md).
+Parquet files or to PostgreSQL, with `wasmkeep feed`. It contacts no node. [Querying the change feed](change-feed.md).
 
 **class**: one compiled component, given a name when it is served or deployed. Each actor belongs to
 one class. [Concepts](concepts.md#addresses).

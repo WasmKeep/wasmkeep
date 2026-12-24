@@ -127,6 +127,10 @@ name = "operations"
 harness = false
 
 [[bench]]
+name = "takeover_load"
+harness = false
+
+[[bench]]
 name = "workflow"
 harness = false
 

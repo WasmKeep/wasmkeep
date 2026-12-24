@@ -22,7 +22,7 @@
 There is no "create" step: the first event to an address creates the actor
 and its database. For rooms and counters that is the point. For classes
 whose actors another actor manages, it is a hole, found building Watch
-([dogfood](../dogfood.md), frictions 8 and 9):
+([dogfood](https://github.com/WasmKeep/wasmkeep/blob/v0.17.6/docs/dogfood.md), frictions 8 and 9):
 
 - `GET /actor/monitor/<anything>` created an empty monitor: a database on
   disk and, in a cluster, a lease and a snapshot in the bucket. Leases are

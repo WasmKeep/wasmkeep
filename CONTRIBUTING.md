@@ -35,7 +35,8 @@ Run `./scripts/check.sh` before committing:
   under Node against `sdks/test/fake-http.mjs`), plus the Rust suite, since
   the examples build on it. A missing toolchain (no `go`, no `wit-bindgen`,
   no MoonBit core bundled, or no `node_modules` until `npm ci`) is skipped
-  with a note. The Zig SDK (`sdks/zig`) wraps the C SDK;
+  with a note. The Blood SDK (`sdks/blood`) is tested by the nightly only;
+  its README says how to run those tests. The Zig SDK (`sdks/zig`) wraps the C SDK;
   `sdks/zig/test/run.sh` runs its clients over the C SDK natively (with
   Zig 0.17, on a change to either).
 
@@ -135,9 +136,10 @@ repository rules, not elapsed time:
 
 - **On a pull request**: format, clippy, MSRV, the simulations, the
   examples, dependency and licence checks, the docs site, the
-  publication backstop described below, and the workspace tests on Linux
-  x86_64 in ten shards (`test (ubuntu-latest)` passes when every shard
-  did; a test that fails once is run again and reported as flaky). The
+  publication backstop described below, the LTX conformance, the workspace
+  tests on Linux x86_64 in ten shards (`test (ubuntu-latest)` passes when
+  every shard did), and the cluster suites built as the next minor release.
+  A test that fails once is run again and reported as flaky. The
   dependency check reads the security advisories only when the pull
   request changes a `Cargo.lock` or `deny.toml`. A pull request that
   changes only documentation, benchmark result files, the two release
@@ -161,7 +163,8 @@ repository rules, not elapsed time:
   request labelled `bench`.
 - **CodeQL**: weekly and by hand, with results in test code dropped
   before the upload (`scripts/filter-sarif.py`).
-- **Nightly only**: the tutorials, run as written. `./scripts/test-tutorials.sh`
+- **Nightly only**: every simulation for 20,000 seeds, the toolchain image,
+  and the tutorials, run as written. `./scripts/test-tutorials.sh`
   runs each page in `docs/tutorials/` that has a test in
   `scripts/tutorials/` (the blocks marked `<!-- test: ID -->`, as a reader
   pastes them) and checks the output the page promises. Run it when you

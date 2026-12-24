@@ -9,16 +9,10 @@ or a run-time check saying so. You will run it with `wasmkeep dev` and
 Vite's dev server side by side, then deploy the built page as static
 assets, and the actor, to a local bucket and a node.
 
-Applies to: WasmKeep `0.6.0` and later (static assets are new in `0.6.0`;
-`wasmkeep-ts` builds an actor that imports `@wasmkeep/sdk/contracts` from
-`0.6.0` on). Commands assume Linux and one terminal: what you start runs in
+Commands assume Linux and one terminal: what you start runs in
 its background, and the variables you set stay set. The finished app is
 [`examples/react-todos`](../../examples/react-todos),
 and `scripts/tutorials/react.sh` runs this page's commands as written.
-Until `0.9.0` is on npm, install the SDK from a clone in step 2 instead
-(`npm install --save-exact <clone>/sdks/typescript`, after `npm ci` in the
-clone's `sdks/typescript`), as in
-[starting a project](../tutorials/first-actor.md#starting-a-project-with-wasmkeep-new).
 
 ## 1. Before you start
 
@@ -63,14 +57,15 @@ cat > package.json <<'EOF'
 EOF
 ```
 
-Install the dependencies, pinned to exact versions. The SDK builds the
+Install the dependencies, pinned to exact versions; for the SDK, use the
+version `wasmkeep --version` prints. The SDK builds the
 actor (`wasmkeep-ts`) and has the contract and client types. React and
 Vite make the page. `@types/react` and `@types/react-dom` are the
 types TypeScript needs for React; there is no UI library:
 
 <!-- test: install -->
 ```bash
-npm install --save-exact @wasmkeep/sdk@0.9.0 react@19.3.1 react-dom@19.3.1
+npm install --save-exact @wasmkeep/sdk@0.18.3 react@19.3.1 react-dom@19.3.1
 npm install --save-dev --save-exact typescript@7.0.2 vite@8.4.1 \
   @vitejs/plugin-react@6.3.1 @types/react@19.3.3 @types/react-dom@19.3.0
 ```
@@ -759,7 +754,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/assets/missing.js
 ### Errors are typed
 
 The actor refuses an empty item. The answer is the error envelope, which
-the page's client turns into `declared` failure with the message the
+the page's client turns into a `declared` failure with the message the
 actor wrote:
 
 <!-- test: error -->

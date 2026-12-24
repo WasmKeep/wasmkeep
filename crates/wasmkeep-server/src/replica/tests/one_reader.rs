@@ -1318,3 +1318,44 @@ async fn a_cancelled_restore_gives_back_its_places_and_its_reads_stop() {
     after_cancel("discovery's pause").await;
     drop(hold);
 }
+
+/// A node with many actors dies and all are asked for here: their histories are
+/// listed 16 at a time, not all at once beside the restores, and none is listed
+/// while the node has no room for what would be read.
+#[tokio::test]
+async fn early_reads_list_a_few_actors_at_once_and_none_without_room() {
+    let bucket = Scripted::new();
+    bucket.next_lists((0..200).map(|_| List::Hang));
+    let early = crate::replica::EarlyReads::default();
+    let ask = |n: usize| {
+        let address = wasmkeep_runtime::ActorAddress::new("default", "t", format!("x{n}")).unwrap();
+        early.read(&address, &bucket.store(), format!("actors/t/x{n}/"));
+    };
+    let room = super::super::early::take_all_room();
+    (0..50).for_each(ask);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(bucket.lists(), 0, "no room");
+    // Room again: those actors were not given up.
+    drop(room);
+    (0..200).for_each(ask);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(bucket.lists(), 16);
+}
+
+/// An object whose answer says another second than the listing did is not what
+/// the listing showed.
+#[tokio::test]
+async fn an_early_read_ends_on_an_object_modified_since_its_listing() {
+    let bucket = Scripted::new();
+    let store = bucket.store();
+    let at = StorePath::from("actors/t/x/wal/1");
+    store.put(&at, "bytes".into()).await.unwrap();
+    let mut listed = store.head(&at).await.unwrap();
+    let time = ReadTime::new(listed.size, None);
+    let read = async |listed: &ObjectMeta| {
+        crate::replica::restore::early_get(&store, &at, listed, &time).await
+    };
+    assert_eq!(read(&listed).await.unwrap(), "bytes");
+    listed.last_modified -= std::time::Duration::from_secs(1);
+    assert!(matches!(read(&listed).await, Err(ReplicaError::Restore(_))));
+}

@@ -59,6 +59,41 @@ jobs:
         working-directory: sdks/typescript
       - run: ./scripts/test-tutorials.sh
 
+  # The Experimental languages whose compilers change every few days, each in
+  # a job of its own: one that breaks reddens neither the other nor the
+  # "every language" job of ci.yml, where their tests are ignored. Here a
+  # component that is missing fails.
+  blood:
+    name: Blood (the shared counter, its SDK and outbound HTTP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: small-languages
+          workspaces: |
+            .
+            crates/wasmkeep-server/tests/guests/test-actor
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151,wasm-tools@1.264.0,wit-bindgen-cli@0.64.0
+      # Both checked by the SHA-256 their scripts pin.
+      - name: toolchains (Blood, wasi-sdk)
+        run: |
+          blood=$(scripts/install-blood.sh "$RUNNER_TEMP")
+          sdk=$(scripts/install-wasi-sdk.sh "$RUNNER_TEMP")
+          echo "BLOOD=$blood" >> "$GITHUB_ENV"
+          echo "WASI_SDK=$sdk" >> "$GITHUB_ENV"
+      - name: build the counter and the SDK's test guest
+        run: |
+          examples/blood-counter/build.sh
+          crates/wasmkeep-server/tests/guests/blood-sdk/build.sh
+      - name: the shared tests
+        run: cargo nextest run -p wasmkeep-server --test languages --test fetch_langs --locked --run-ignored only --no-fail-fast -E 'test(/^blood/)'
+
   # The toolchain image built and tested (deploy/toolchain/test.sh) on
   # linux/amd64, nothing pushed: release.yml does that for both platforms
   # on a tag or a pull request that changes it. This catches what moves

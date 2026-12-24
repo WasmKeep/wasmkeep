@@ -98,21 +98,14 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         Some(limit) => {
             let (sockets, limit) = wasmkeep_server::fds::connector_reserve(limit, file.apps.len());
             connector_sockets = sockets;
-            wasmkeep_server::fds::budget_with_socket_priority(
-                limit,
-                requested,
-                file.limits.max_sockets_per_node.is_some(),
-            )
+            let sockets_asked = file.limits.max_sockets_per_node.is_some();
+            let effective =
+                wasmkeep_server::fds::budget_with_socket_priority(limit, requested, sockets_asked);
+            crate::serve::say_budget(limit, requested, effective, sockets_asked);
+            effective
         }
         None => requested,
     };
-    if effective != requested {
-        tracing::warn!(
-            ?requested,
-            ?effective,
-            "descriptor admission estimate reduced requested limits; raise LimitNOFILE to admit more"
-        );
-    }
     let socket_budget = wasmkeep_server::SocketBudget::with_queued_bytes(
         requested_sockets,
         effective.socket_sessions,

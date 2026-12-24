@@ -761,22 +761,6 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
-/// The kinds ADR 0032 plans that this build does not carry, each with the
-/// release that adds it: the manifest and the URL parser refuse them by
-/// name. A kind's own change removes its row: 0.15 carries every kind the
-/// record plans, so none is listed.
-pub const PLANNED_KINDS: &[(&str, &str)] = &[];
-
-/// The release that adds `kind`, if it is a planned kind this build does
-/// not carry.
-#[must_use]
-pub fn planned_kind(kind: &str) -> Option<&'static str> {
-    PLANNED_KINDS
-        .iter()
-        .find(|(k, _)| *k == kind)
-        .map(|(_, release)| *release)
-}
-
 /// [`check_connection_url`], returning the parts the connector opens.
 ///
 /// # Errors
@@ -799,14 +783,6 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         return parse_nats_url(binding, rest, true);
     } else if let Some(rest) = url.strip_prefix("tls://") {
         return parse_nats_url(binding, rest, false);
-    } else if let Some((kind, release)) = url
-        .split_once("://")
-        .and_then(|(scheme, _)| planned_kind(scheme).map(|r| (scheme, r)))
-    {
-        return Err(refuse(&format!(
-            "is a {kind} URL, a kind this version does not carry yet: WasmKeep {release} adds \
-             it (this version carries postgres, redis, mysql and nats)"
-        )));
     } else {
         return Err(refuse(
             "is not a postgres://, postgresql://, redis://, rediss://, mysql://, nats:// or \

@@ -125,11 +125,10 @@ and scratch recovery removes leftovers after a crash. Allow disk space for
 the serialized keys and metadata as well as restored actors.
 
 The first poll has no saved heads and lists sequentially. Uneven history
-sizes or many new actors in one range can limit later speedups. The previous
-sequential implementation measured 51.4 s at rest for 100,000 actors with two
-objects each ([benchmarks](benchmarks.md#the-change-feed-at-100000-actors)).
-The parallel implementation targets under 10 s for that workload; a new
-real-bucket measurement is still required. Lag includes the scheduling
+sizes or many new actors in one range can limit later speedups. The sequential
+listing of 0.6.0 took 51.4 s at rest for 100,000 actors with two
+objects each ([benchmarks](benchmarks.md#the-change-feed-at-100000-actors));
+the parallel one is not measured on a real bucket. Lag includes the scheduling
 interval, listing, local metadata I/O and restore time.
 
 ## PostgreSQL target
@@ -178,7 +177,7 @@ Rebases replace rows even at a lower txid. Deleted actors have no data rows;
 empty tables replace their old rows with none. There is no cross-actor snapshot
 and no row-level event history. Batch limits remain 10,000 actors or 1 GiB of
 row data, with a single larger actor kept whole.
-Rows are inserted one statement at a time; batching row inserts is a later change.
+Rows are inserted one statement at a time.
 
 Data rows carry `_wk_tenant`, `_wk_app`, `_wk_name`, `_wk_seq`,
 `_wk_generation`, `_wk_txid` and `_wk_committed_at` (a PostgreSQL timestamp

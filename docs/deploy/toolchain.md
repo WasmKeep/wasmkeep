@@ -1,18 +1,18 @@
 # The toolchain image
 
 `ghcr.io/wasmkeep/toolchain:<version>` holds `wasmkeep` and the build
-tools of every Recommended and Supported language
+tools of every Supported language but standard Go
 ([Languages](../languages.md)), at the versions CI builds the examples
 with. With it, a project builds with nothing installed but Podman or
 Docker: no rustup, Node.js, Python or TinyGo on your machine.
 
-It is published from `0.4.2` on, for linux/amd64 and
+It is published for linux/amd64 and
 linux/arm64, signed like the server image, and tagged with the release's
 version: use the image of the version your nodes run. The examples below
 set it once:
 
 ```bash
-v=0.18.3   # the version your nodes run, 0.4.2 or later
+v=0.18.3   # the version your nodes run
 ```
 
 ## What is in it
@@ -104,13 +104,13 @@ in single quotes, keeps the double quotes as they are):
 ```toml
 [classes.counter]
 component = "counter/target/wasm32-wasip2/release/counter.wasm"
-build = 'podman run --rm -v "$PWD:/src" -w /src/counter ghcr.io/wasmkeep/toolchain:0.9.0 cargo build --release --target wasm32-wasip2'
+build = 'podman run --rm -v "$PWD:/src" -w /src/counter ghcr.io/wasmkeep/toolchain:VERSION cargo build --release --target wasm32-wasip2'
 watch = ["counter/src", "counter/Cargo.toml"]
 ```
 
 `wasmkeep dev` and `wasmkeep deploy` then run on your machine, and only
-the builds in the container. Name the version in the file (the shell
-does not see `$v`), and the same one in every `build`.
+the builds in the container. Write the version your nodes run in place of
+`VERSION` (the shell does not see `$v`), the same one in every `build`.
 
 ## Build the image yourself
 

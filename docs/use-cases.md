@@ -78,8 +78,7 @@ leans on. Where the repository has a working example, it is linked.
 - **Why actors**: the schedule lives with the state it acts on; there is
   no cron, job table or lock to keep consistent.
 - **Example**: [Watch](../examples/watch), an uptime monitor with one actor
-  per URL and a hub that delivers alerts to a webhook; what building it
-  taught us is in [dogfood](dogfood.md). Workflows:
+  per URL and a hub that delivers alerts to a webhook. Workflows:
   [`examples/workflows`](../examples/workflows) and
   [`examples/ts-workflows`](../examples/ts-workflows).
 
@@ -166,7 +165,8 @@ a tool or a person, then acting again. That is an actor.
   event, a memory cap per actor, access rules per class.
 - **Why actors**: isolation of code and data per customer, from any
   language that compiles to a Wasm component.
-- **Caveat**: today a process serves one tenant, and the sandbox protects
+- **Caveat**: one process can serve the apps of several tenants, but only
+  tenants you trust: the sandbox protects
   the host from buggy code, not yet from a determined attacker
   ([security model](security.md)).
 

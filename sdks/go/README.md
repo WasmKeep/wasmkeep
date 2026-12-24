@@ -104,9 +104,7 @@ on, as above (`go get github.com/wasmkeep/wasmkeep/sdks/go@v0.18.3`, then
 `go mod tidy` once the app imports a package).
 
 The module carries the same version number as the server (in the
-repository, the module's own tag is `sdks/go/v0.9.0`). The `wasmkeep`
-package starts at `v0.2.0`: `v0.1.0` has only the `kv`, `queue` and
-`workflow` clients.
+repository, the module's own tag is `sdks/go/v<version>`).
 
 The examples in this repository reference the checkout with a `replace`
 directive instead:
@@ -206,7 +204,7 @@ their tests run on the host against a fake one.
 
 ## Aggregation trees and sharded maps
 
-The callers of the scaling patterns (ADR 0047, ADR 0049), from 0.16. The
+The callers of the scaling patterns (ADR 0047, ADR 0049). The
 node classes stay Rust or TypeScript; these speak their frozen `v1` wire,
 and their tests read the shared vectors in
 [`conformance/patterns`](../../conformance/patterns/README.md).
@@ -253,3 +251,7 @@ The `wasmkeep` package keeps to packages TinyGo handles well (no `fmt` or
 reflection). The module's one dependency is the runtime package of
 the generated bindings, `go.bytecodealliance.org/pkg` (standard Go's, which
 needs Go 1.27.1); TinyGo builds use the patched copy in `internal/wit`.
+
+## License
+
+Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is alpha.

@@ -81,7 +81,7 @@ after `npm ci` in `sdks/typescript`).
 | `json(value, status?)` | a JSON response |
 | `caller(req)` | who sent the request: `{ kind: "front" }`, `{ kind: "actor", address }` or `{ kind: "outside" }` (see [Writing a front](#writing-a-front)) |
 | `host(req)`, `scheme(req)`, `unavailable(err)` | the request's authority, `"https"` or `"http"`, and the answer to a failed call (see [Writing a front](#writing-a-front)) |
-| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, `kv.defineMapped()` class and `shard.Admin` ([usage](../../docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
+| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, `kv.defineMapped()` class and `shard.Admin` ([usage](https://github.com/WasmKeep/wasmkeep/blob/v0.18.3/docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
 | `new kv.Client(class, shards)` | key-value over Rust shard actors: `get`, `getFresh`, `put`, `putWith`, `compareAndSet`, `delete`, `deleteIf`, `list`, `withReadCache` |
 | `new queue.Client("class/name")` | a Rust queue actor: `send`, `sendDelayed`, `sendBatch`, `lease`, `ack`, `retry`, `settle`, `stats`, `deadLetters` |
 | `queue.isDelivery(req)`, `queue.handleDelivery(req, handle)` | answer a queue's push delivery, one outcome per message |
@@ -219,7 +219,7 @@ and the request helpers, which `@wasmkeep/sdk` exports too, for actors:
   the detail; do not send it to the client).
 
 Sockets through the front (ADR 0027,
-`docs/adr/0027-sockets-through-the-front.md`, from 0.4.1), from
+`docs/adr/0027-sockets-through-the-front.md`), from
 `@wasmkeep/sdk/front` only:
 
 - `isWebSocket(req)`: the host marked the request as a client's WebSocket
@@ -240,7 +240,7 @@ if (req.path.startsWith("/rooms/") && isWebSocket(req)) {
 }
 ```
 
-Channels (ADR 0050, from 0.12.0) carry several actors over one socket.
+Channels (ADR 0050) carry several actors over one socket.
 The front accepts the socket with `acceptChannels(req, paths, keep)` when
 `isChannelHandshake(req)`, then decides each channel, which reaches it as
 a request `isChannel(req)` is true for (`isWebSocket` is false for it):
@@ -334,8 +334,7 @@ the Rust classes; the differences from the Rust API are listed in the
 
 `db` makes one actor the owner of an app's shared tables, like a
 Cloudflare D1 database
-(the guide is `docs/database.md` in the repository, the design ADR 0029;
-new in `0.4.2`).
+(the guide is `docs/database.md` in the repository, the design ADR 0029).
 The class is one call; deploy it `internal`:
 
 ```ts
@@ -378,7 +377,7 @@ answers than a Rust one; prefer the Rust class for large answers.
 
 `@wasmkeep/sdk/pg` reaches an external PostgreSQL through a binding the
 app declares in `[connections]` (the guide is `docs/connect-postgres.md`
-in the repository, the design ADR 0032; new in `0.13.0`). The node holds
+in the repository, the design ADR 0032). The node holds
 the URL and its password; the code names the binding. Actors and fronts
 alike:
 
@@ -416,7 +415,7 @@ pg.batch("main", [                                    // one transaction: all ke
   the call reached the server: `unavailable`) and `unknownOutcome` (what
   it changes may have been kept: `timeout`, `unknown-outcome`, and
   `too-large` after `query` or `exec`; after `batch`, nothing was kept).
-- **Transactions across calls** (`0.15.0`) are `@wasmkeep/sdk/pg-transactions`,
+- **Transactions across calls** are `@wasmkeep/sdk/pg-transactions`,
   a module of its own so that only a component that uses them imports
   `wasmkeep:connect/postgres-transactions` (deployed once every node
   carries it): `const tx = pgTransactions.begin("main")`, `tx.query`,
@@ -440,7 +439,7 @@ vectors (`crates/wasmkeep-sdk/src/pg/*-vectors.txt`).
 
 `@wasmkeep/sdk/redis` reaches an external Redis or Valkey through a
 binding of `kind = "redis"` in `[connections]` (the guide is
-`docs/connect-redis.md` in the repository; new in `0.14.0`). Actors and
+`docs/connect-redis.md` in the repository). Actors and
 fronts alike:
 
 ```ts
@@ -488,7 +487,7 @@ functions.
 
 `@wasmkeep/sdk/mysql` reaches an external MySQL or MariaDB through a
 binding of `kind = "mysql"` in `[connections]` (the guide is
-`docs/connect-mysql.md` in the repository; new in `0.15.0`). The shape of
+`docs/connect-mysql.md` in the repository). The shape of
 `@wasmkeep/sdk/pg`, with `?` parameters:
 
 ```ts
@@ -521,7 +520,7 @@ SDK's `mysql` module has the same functions.
 
 `@wasmkeep/sdk/nats` reaches an external NATS server or cluster through a
 binding of `kind = "nats"` in `[connections]` (the guide is
-`docs/connect-nats.md` in the repository; new in `0.15.0`): publish, and
+`docs/connect-nats.md` in the repository): publish, and
 request with one reply. No subscribe.
 
 ```ts
@@ -589,8 +588,9 @@ devDependencies (the SDK is checked with 7.0.2), and run
 
 In a clone of the repository, not from the installed package: `npm run sync` copies the WIT world from `crates/wasmkeep-wit` and regenerates
 `types/`; CI fails if they differ from the committed copies. `npm run check`
-type-checks the SDK and its tests. `npm run build` also bundles all five public
-entries without emitting files (the package ships sources). `npm test` runs the unit tests (the kv
+type-checks the SDK and its tests. `npm run build` also bundles five of the
+public entries (the main one, `front`, `blobs`, `contracts` and `room-client`)
+without emitting files (the package ships sources). `npm test` runs the unit tests (the kv
 and queue framing, the shard hash against values from the Rust SDK, and the
 clients against fake actors) with node's test runner, bundled by esbuild;
 no other dependency.
@@ -632,7 +632,7 @@ override in your root `package.json`:
 {
   "overrides": {
     "@bytecodealliance/jco-std": {
-      "minimatch": "11.0.1"
+      "minimatch": "11.0.10"
     }
   }
 }
@@ -657,8 +657,7 @@ outcome with the same op id **before submitting another change**: only
 the latest operation's result is retained. The Rust SDK speaks the same
 binary protocol and uses the same point hash.
 
-This implements R1 of the proposed ADR only; broadcast groups and rooms
-are not provided by this module.
+Broadcast groups and rooms are in `broadcast` (below), not in this module.
 
 ## Aggregation trees (ADR 0047, preview)
 

@@ -30,6 +30,11 @@ acquisition, and a rule that every later one would have to keep (no read used
 across a hold by the same process, or a stale read back passes for one's own
 write).
 
+A takeover whose actor somebody asked for while the dead node's lease ran out
+lists the history twice, before and after. Each object is still read once: the
+last segment by the restore, the others early. A test of its own holds that, since
+how often the actor's record is read meanwhile depends on the time.
+
 | Operation | In sequence | Before the answer | After the answer |
 | --- | --- | --- | --- |
 | create, the first actor of an app | 17 | 4 GET apps, 2 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 2 LIST history, 1 LIST nodes, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |

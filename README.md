@@ -56,7 +56,7 @@ own machines.**
   different languages calling each other. SDK capabilities and runtime
   tradeoffs vary. Rust, TypeScript, Python, C, Zig and Go (TinyGo and
   standard Go) have SDKs and pass the same
-  tests; D and MoonBit are experimental, and a C# counter
+  tests; D, MoonBit and Blood are experimental, and a C# counter
   builds through componentize-dotnet; more are next ([languages](docs/languages.md)). An
   actor imports WasmKeep's own interfaces (`wasmkeep:actor`, for storage,
   alarms, calls and sockets) besides WASI, so it runs on a host that
@@ -76,7 +76,7 @@ own machines.**
   takes its actors over (15 to about 21 s after the node's last write,
   then the restore). Writes made with `exec-durable` are
   acknowledged only once they are in the bucket, so they survive the node
-  (from 0.12.0 a class may opt in to an acknowledgement once a second node
+  (a class may opt in to an acknowledgement once a second node
   holds the write, the bucket's upload right behind:
   [writes held by a peer](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer));
   ordinary writes are replicated right after the event and can be lost with
@@ -186,8 +186,7 @@ curl localhost:8080/actor/counter/bob             # 0, a separate actor
 Each name is its own actor with its own SQLite database under `.wasmkeep/data/`.
 Restart the server and the counts are still there.
 
-The same counter comes prebuilt in the other Recommended and Supported
-languages too, each signed the same way: `counter-typescript.wasm`,
+The same counter comes prebuilt in five other languages too, each signed the same way: `counter-typescript.wasm`,
 `counter-python.wasm`, `counter-go.wasm` (TinyGo), `counter-c.wasm` and
 `counter-zig.wasm`. Serve any of them in place of `counter.wasm`; they
 answer the same requests. The release's
@@ -215,8 +214,7 @@ To develop with hot reload (rebuilds and swaps on every save, keeping data;
 wasmkeep dev examples/counter   # from a clone
 ```
 
-To start a project of your own (from `0.4.2` on),
-`wasmkeep new` writes one that builds and runs as it is, in Rust or
+To start a project of your own, `wasmkeep new` writes one that builds and runs as it is, in Rust or
 TypeScript, with a front or without:
 
 ```bash
@@ -287,7 +285,7 @@ deploy, and Prometheus and Grafana on the same cluster;
   blocks; also [in TypeScript](examples/ts-redis)), a
   [counter built for WASI 0.3](examples/counter-p3) (experimental, opt-in per node), and
   the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter,
-  chat room and jobs app in D and MoonBit, a counter in C#,
+  chat room and jobs app in D and MoonBit, a counter in C# and in Blood,
   [workflows](examples/workflows) and [Watch](examples/watch), an uptime monitor (`examples/`)
 - [Running a cluster](docs/cluster.md): replication, failover, forwarding, `wasmkeep deploy`
 - [When a node dies, and how it scales](docs/failover-and-scaling.md): what callers get meanwhile, what adding a node does, what does not happen, and when to keep a database

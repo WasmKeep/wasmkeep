@@ -1,0 +1,28 @@
+// A counter actor in Blood, with the WasmKeep Blood SDK (sdks/blood). GET
+// returns the value, POST increments it; each actor name is its own counter,
+// kept in its SQLite database.
+namespace counter
+
+fn setup() needs { wasmkeep.Host } fails { wasmkeep.Error } {
+    let _ = wasmkeep.exec("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)", [])?
+    let _ = wasmkeep.exec("INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)", [])?
+}
+
+fn handle(req: wasmkeep.Request) -> wasmkeep.Response needs { wasmkeep.Host } fails { wasmkeep.Error } {
+    let method = req.method()
+    let sql = if method == "GET" {
+        "SELECT value FROM counter WHERE id = 1"
+    } else if method == "POST" {
+        "UPDATE counter SET value = value + 1 WHERE id = 1 RETURNING value"
+    } else {
+        return wasmkeep.reply(405, "use GET or POST\n")
+    }
+    let value = wasmkeep.query_int(sql, [])?
+    wasmkeep.reply(200, "$value\n")
+}
+
+@export("actor_init")
+pub fn init() needs { wasmkeep.Host } { wasmkeep.finish(try setup()) }
+
+@export("actor_fetch")
+pub fn fetch() needs { wasmkeep.Host } { wasmkeep.answer(try handle(wasmkeep.request())) }

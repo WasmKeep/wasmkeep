@@ -7,12 +7,10 @@ backups, upgrades and maintenance, and what to watch the first week. Do
 each step and check it before the next. Each step is short and links to
 the page that covers it in depth.
 
-This follows [From one node to three](one-node-to-three.md). Applies to:
-WasmKeep `0.4.0` and later. Steps or flags that `0.3.0` does not have
-are marked **0.4.0 and later**. A build from a git checkout reports the
-release it follows and its commit, such as `0.9.0+4f1c2a9e7b3d`
-(`wasmkeep --version`, and the VERSION column of `cluster status`); the
-release reports `0.9.0` alone.
+This follows [From one node to three](one-node-to-three.md). A build from a
+git checkout reports the release it follows and its commit, such as
+`0.18.2+4f1c2a9e7b3d` (`wasmkeep --version`, and the VERSION column of
+`cluster status`); the release reports `0.18.2` alone.
 
 > **Alpha.** The cluster is tested in simulation, with real processes
 > against an S3 API, and against real buckets with nodes killed under load
@@ -83,7 +81,7 @@ thing to get right:
 - [ ] **Credentials for the nodes** that read, write, list and delete
   under the cluster's prefix, and nothing else; set as `AWS_*` variables
   ([by provider](../deploy/three-nodes.md#connection-settings-by-provider)).
-- [ ] **It passes `cluster diagnose`** (**0.4.0 and later**), run from one of
+- [ ] **It passes `cluster diagnose`**, run from one of
   the nodes with their credentials:
 
 <!-- test: diagnose -->
@@ -153,15 +151,15 @@ wasmkeep cluster status --bucket "$BUCKET"
 Cluster s3://demo (live: heartbeat within 10.0s)
 
 NODE  LIVE  AGE   STATE    ACTORS  SOCKETS  EV/MIN  FRONT/MIN  FILL  AWAY  VERSION              APP        ADDRESS                CLUSTER ADDRESS         TLS     WORDS
-a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.10.0+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs place apart genfloor
-b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.10.0+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs place apart genfloor
-c     yes   2.0s  serving  0       0        -       -          0.0%  0     0.10.0+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs place apart genfloor
+a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush ...
+b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush ...
+c     yes   2.0s  serving  0       0        -       -          0.0%  0     0.18.2+4f1c2a9e7b3d  demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush ...
 
 APP        DEPLOYED VERSION  SEQ  ACTORS  FRONT  FORMAT  REBALANCE
 demo/shop  7973128b9d723db8  1    1       no     1       balanced
 
-3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.10.0+4f1c2a9e7b3d
-upgrade of demo/shop: floor 0.10, one version: every live node runs 0.10
+3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.18.2+4f1c2a9e7b3d
+upgrade of demo/shop: floor 0.18, one version: every live node runs 0.18
 ```
 
 Each node is live, has a `CLUSTER ADDRESS` and shows `pinned` under TLS;
@@ -169,8 +167,7 @@ the summary counts every node with a cluster listener and none plain,
 and no `warning:` line follows. A node started with `--cluster-plaintext
 accept` and no listener shows `plain`, with a warning: move such a
 cluster to TLS in two rounds, as
-[Operating it](../deploy/three-nodes.md#operating-it) says. (The ACTORS,
-SOCKETS, EV/MIN, FRONT/MIN and FRONT columns are **0.4.0 and later**.)
+[Operating it](../deploy/three-nodes.md#operating-it) says.
 
 ## 4. The front door
 
@@ -198,13 +195,13 @@ configurations; whichever you use, check:
   proxy_set_header X-Forwarded-For $remote_addr;     # replace, never append
   ```
 
-  The SDKs' `host()` and `scheme()` helpers (**0.4.0 and later**) read them:
+  The SDKs' `host()` and `scheme()` helpers read them:
   `scheme()` is `https` when the first `X-Forwarded-Proto` value is.
   `X-Forwarded-For` is the [client address](../deploy/front-door.md#client-addresses),
   which the load balancer must replace, never append to.
 - [ ] **The per-client queued-byte ceiling off**: behind the load balancer
   every WebSocket has its address, so start the nodes with
-  `--max-queued-bytes-per-client 0` (**0.13.0 and later**), or every client
+  `--max-queued-bytes-per-client 0`, or every client
   shares an eighth of the app's queued bytes
   ([queued bytes](../reference/socket-limits.md#queued-bytes)).
 - [ ] **A WAF or rate limits**, if you want them, in front of the load
@@ -254,7 +251,7 @@ demo/shop: seq 2
   counter: ADMIN_TOKEN
 ```
 
-`--class` sets a class's secret, `--front` (**0.4.0 and later**) the front's.
+`--class` sets a class's secret, `--front` the front's.
 Nodes pick a change up within a few seconds, with no deploy and no
 restart. `secrets list` shows names, never values. Then delete the files
 the values came from.
@@ -325,10 +322,11 @@ wasmkeep_admission_refused_total{reason="capacity"} 0
 wasmkeep_admission_refused_total{reason="overloaded"} 0
 wasmkeep_admission_refused_total{reason="unavailable"} 0
 wasmkeep_admission_refused_total{reason="wrong_app"} 0
+wasmkeep_admission_refused_total{reason="moving"} 0
 ```
 
   Counters with a fixed set of labels are on the page from the start, at
-  0 (**0.4.0 and later**; `0.3.0` adds a series at its first count):
+  0:
   `wasmkeep_bucket_requests_total{status="error"}`,
   `wasmkeep_failover_waits_total{kind,outcome}`, and
   `wasmkeep_not_ready{reason}` with one series per reason, 1 for the
@@ -345,14 +343,14 @@ wasmkeep_admission_refused_total{reason="wrong_app"} 0
 | --- | --- | --- |
 | Not-ready nodes: `wasmkeep_ready`, `wasmkeep_not_ready{reason}`, `up` | A node out of the load balancer: shutting down, cut off from the bucket, out of disk, or down | `WasmKeepNodeNotReady`, `WasmKeepNodeDown` |
 | Bucket errors: `wasmkeep_bucket_requests_total{status="error"}`, `wasmkeep_node_lease_failures_total` | The bucket refusing or not answering; two lease writes failing in a row and a node drops its actors | `WasmKeepBucketErrors`, `WasmKeepNodeLeaseWriteFailing` |
-| Failover waits: `wasmkeep_failover_waits_total{outcome}` | Requests kept while a node died; `expired` and `over_cap` are callers who got a 503 ([what each outcome means](../monitoring.md#metrics)) | `WasmKeepFailoverWaitsFailed` (**0.4.0 and later**) |
-| Refused admissions: `wasmkeep_admission_refused_total{reason}` | Requests refused before they ran: `capacity` and `overloaded` (the node is full), `unavailable` (a required value not set, secrets the node cannot open), `wrong_app` (**0.4.0 and later**) | `WasmKeepAdmissionRefused` (5 minutes of `capacity`, `overloaded` or `wrong_app`), `WasmKeepAdmissionUnavailable` (15 minutes of `unavailable`, which ticks briefly while nodes catch up with a deploy or a secrets change) (**0.4.0 and later**) |
+| Failover waits: `wasmkeep_failover_waits_total{outcome}` | Requests kept while a node died; `expired` and `over_cap` are callers who got a 503 ([what each outcome means](../monitoring.md#metrics)) | `WasmKeepFailoverWaitsFailed` |
+| Refused admissions: `wasmkeep_admission_refused_total{reason}` | Requests refused before they ran: `capacity` and `overloaded` (the node is full), `unavailable` (a required value not set, secrets the node cannot open), `wrong_app` | `WasmKeepAdmissionRefused` (5 minutes of `capacity`, `overloaded` or `wrong_app`), `WasmKeepAdmissionUnavailable` (15 minutes of `unavailable`, which ticks briefly while nodes catch up with a deploy or a secrets change) |
 
   Thresholds and durations are starting points: adjust them to your
   traffic in the file. The rules also fire on fences and failovers (`WasmKeepNodeFenced`,
   `WasmKeepFailover`), slow durable writes and failing events. The
   dashboard charts the last two rows in its "Failover waits and
-  refusals" row (**0.4.0 and later**).
+  refusals" row.
 - [ ] **An alert seen once**: stop one node (`systemctl stop
   wasmkeep`) at a quiet hour, check that `WasmKeepNodeDown` reaches
   whoever is paged after a minute (a stopped node exports nothing, so
@@ -361,22 +359,34 @@ wasmkeep_admission_refused_total{reason="wrong_app"} 0
 ## 8. Backups
 
 The bucket is the only durable copy: a node's disk is a cache of it.
-WasmKeep has no backup command yet; [Back up and restore a cluster's
+`wasmkeep backup` copies a running app into another bucket, checks the copy and
+restores it; [Back up and restore a cluster's
 bucket](../deploy/backup-and-restore.md) is the guide.
 
-- [ ] **A copy made with the cluster stopped**, the only kind established
-  as restorable so far
-  ([with the cluster stopped](../deploy/backup-and-restore.md#with-the-cluster-stopped-restorable);
-  a copy of a running cluster is
-  [not established](../deploy/backup-and-restore.md#with-the-cluster-running-not-established)),
-  kept in another account or at another provider, with credentials the
-  nodes do not have.
-- [ ] **The secrets key kept with it**, apart from the bucket: the copy's
-  secrets are sealed with it.
-- [ ] **A restore drill done**, on a scratch bucket, before you need it
-  and after every upgrade
-  ([a restore drill](../deploy/backup-and-restore.md#a-restore-drill)).
-  Write down how long it took: that is your restore time.
+- [ ] **`backup create` on a schedule**, for each app (or `--all`), from a
+  machine that is not a node, into a bucket in another account or at another
+  provider, with credentials the nodes do not have
+  ([online archives](../deploy/backup-and-restore.md#online-archives)):
+
+  ```bash
+  wasmkeep backup create --bucket "$BUCKET" --app "$APP" \
+    --to s3://archive/prod --to-env backup.env
+  ```
+
+  Each actor is copied at its own moment: there is no one moment for the whole
+  app.
+- [ ] **Each copy checked** with `wasmkeep backup verify`, with the archive's
+  credentials, and old ones removed with `wasmkeep backup prune`.
+- [ ] **The secrets key kept too**, apart from the bucket and from the archive:
+  the secrets in both are sealed with it.
+- [ ] **A restore done once**, into an empty prefix of a scratch bucket,
+  of the same name (sealed secrets open under no other)
+  ([restore an online archive](../deploy/backup-and-restore.md#restore-an-online-archive)),
+  before you need it and after every upgrade. A node on that copy fires the
+  actors' alarms and calls out: start it with `--no-alarms`, on a machine that
+  reaches only the bucket ([a restore
+  drill](../deploy/backup-and-restore.md#a-restore-drill)). Write down how long
+  it took: that is your restore time.
 
 ## 9. Upgrades
 
@@ -384,26 +394,17 @@ Two kinds, with different rules:
 
 - **Your app**: `wasmkeep deploy`, step 6. It rolls from node to node
   with no stop.
-- **WasmKeep itself** (the `wasmkeep` binary): read the release's notes
-  first. Its "Upgrading" section, in its full notes (the
-  [changelog](../../CHANGELOG.md) links to each version's) and the GitHub release,
-  says whether its upgrade is rolling (one node at a time) or stops the
-  cluster. From 0.8.1 to 0.9.0 rolling is
-  supported and safe for data, and stopping every node is recommended
-  ([Upgrade a cluster to 0.9.0](../deploy/upgrading-to-0.9.md); for 0.9.x to
-  0.10.0, [Upgrade a cluster to 0.10.0](../deploy/upgrading-to-0.10.md)). Every
-  upgrade before that stops the cluster: stop
-  every node, wait until `cluster status` exits with 1, install the new
-  binary everywhere, start them all
-  ([Upgrading WasmKeep](../cluster-upgrades.md#upgrading-wasmkeep)). `0.4.0` also
-  migrates the bucket once, offline:
-  [Upgrade a cluster to 0.4.0](../deploy/upgrading-to-0.4.md).
+- **WasmKeep itself** (the `wasmkeep` binary): read the upgrading page of the
+  release first ([which page](../cluster-upgrades.md#upgrading-wasmkeep)). It says
+  what can stop working, from which versions the upgrade goes one node at a
+  time, and whether it stops the cluster instead. From 0.17.6 to 0.18 it goes
+  one node at a time ([upgrading to 0.18](../deploy/upgrading-to-0.18.md),
+  [walked through](../deploy/operating.md)).
 
-- [ ] **A maintenance window** planned for each upgrade that stops the
-  cluster, deploys and secret changes frozen during it, and a backup made
-  while it is stopped.
-- [ ] **The rollback read** before you start: it is not always possible
-  (the 0.4.0 migration is one-way after the first start).
+- [ ] **A backup made** before each upgrade, and a maintenance window for one that
+  stops the cluster, with deploys and secret changes frozen during it.
+- [ ] **The way back read** before you start: a node can go back until you run
+  `wasmkeep cluster upgrade finalize`, and not after it.
 
 ## 10. Maintenance on one node
 

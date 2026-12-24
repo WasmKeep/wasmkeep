@@ -3,10 +3,13 @@
 // The package ships TypeScript sources; build output is a disposable check.
 import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const check = spawnSync(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '-p', root], { stdio: 'inherit' });
 if (check.status !== 0) process.exit(check.status ?? 1);
-await build({ entryPoints: ['index', 'front', 'blobs', 'pure', 'room-client'].map(n => join(root, 'src', n + '.ts')), outdir: join(root, 'dist'), bundle: true, write: false, format: 'esm', platform: 'neutral', target: 'es2022', external: ['wasmkeep:*', 'wasi:*'] });
-console.log('Built 5 public SDK entries (validation only; package ships sources).');
+// Every entry of package.json's `exports`, so that a new one is checked too.
+const entries = Object.values(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).exports);
+await build({ entryPoints: entries.map(entry => join(root, entry)), outdir: join(root, 'dist'), bundle: true, write: false, format: 'esm', platform: 'neutral', target: 'es2022', external: ['wasmkeep:*', 'wasi:*'] });
+console.log(`Built ${entries.length} public SDK entries (validation only; package ships sources).`);

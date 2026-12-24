@@ -24,7 +24,7 @@ libraries compiled into them in `THIRD_PARTY_NOTICES-components.txt`.
 a clone instead.
 
 ```bash
-# $v: the version of your wasmkeep binary, 0.2.0 or later
+# $v: the version of your wasmkeep binary
 curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/kv.wasm"
 curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/queue.wasm"
 wasmkeep serve --actor kv=kv.wasm --actor queue=queue.wasm --actor app=your-app.wasm \
@@ -82,10 +82,10 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
 
 ### A store on a map (preview)
 
-From 0.12.0, a store can also spread its keys over a **map** of shards
+A store can also spread its keys over a **map** of shards
 instead of a fixed count, and an operator or the app can split and merge
 the map's ranges while it serves
-([ADR 0049](adr/0049-sharding-on-the-directory.md)). From 0.17 a map
+([ADR 0049](adr/0049-sharding-on-the-directory.md)). A map
 can also reshard itself by size, once given a policy (below). The map is published in a directory actor; each shard serves a
 key only from a range its own database says it serves, and refuses
 otherwise, so a key is served by at most one shard at any time. A worked
@@ -153,13 +153,13 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   the class, `kv.Client.onMap("kv", "users")` and `new shard.Admin("kv",
   "users")`, with versions and hash points as `bigint`
   ([the TypeScript SDK](../sdks/typescript/README.md)).
-- **Go** calls a map from 0.16: `kv.NewMapped("kv", "users", ...)` and
+- **Go** calls a map: `kv.NewMapped("kv", "users", ...)` and
   `shard.NewAdmin("kv", "users", ...)` ([Go](#go)). The classes stay Rust
   or TypeScript.
-- **Python** calls a map from 0.16: `kv.MapClient("kv", "users")` and
+- **Python** calls a map: `kv.MapClient("kv", "users")` and
   `shard.Admin("kv", "users")` ([Python](#python)). The classes stay Rust
   or TypeScript.
-- **C and Zig** call a map from 0.17: `wk_kv_map_client("kv", "users")`
+- **C and Zig** call a map: `wk_kv_map_client("kv", "users")`
   and `wk_shard_admin_of("kv", "users")` ([C](#c)), `wk.kv.MapClient` and
   `wk.shard.Admin` ([Zig](#zig)). The classes stay Rust or TypeScript.
 - **Versions**: from 0.16 the map's wire (`wasmkeep-shard/v1/`) is frozen,
@@ -169,7 +169,7 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   A refusal may name the shard a range went to, and the 0.16 client then
   tries that shard first; a 0.16 shard names it only at the end of a
   change.
-- **By size, by itself** (0.17, off by default):
+- **By size, by itself** (off by default):
   `admin.auto(Policy::default())?` has the keeper read every shard's size
   every 5 minutes, split a shard above 64 MiB and merge two neighbours
   under 16 MiB together for 6 readings, one change at a time, 10 minutes
@@ -274,9 +274,11 @@ dead messages; `Client::dead_letters` lists the dead ones with the reason.
 
 ## TypeScript
 
-The TypeScript SDK (`@wasmkeep/sdk`) has the **client side** only: the
+For queues and a store with a fixed shard count, the TypeScript SDK
+(`@wasmkeep/sdk`) has the **client side** only: the
 `kv` client, the `queue` client and `queue.handleDelivery` for push
-consumers. The shard and queue classes stay Rust: deploy them as the
+consumers. (The class of a [store on a map](#a-store-on-a-map-preview) can be
+written in TypeScript.) The shard and queue classes stay Rust: deploy them as the
 components from [`examples/jobs`](../examples/jobs), `kv`
 ([`examples/jobs/kv`](../examples/jobs/kv), the SDK's ready-made shard)
 and `queue` ([`examples/jobs/queue`](../examples/jobs/queue), or your own
@@ -404,8 +406,10 @@ with these differences:
   `in_flight`, `failed_at`).
 - **Keys and values** are `str` (sent as UTF-8, so the same key reaches the
   same shard from Rust) or `bytes`; values come back as `bytes`.
+- **A raising delivery handler** makes `fetch` answer 500: the queue
+  retries the whole batch with its backoff.
 
-From 0.16 the Python SDK also calls a [store on a map](#a-store-on-a-map-preview)
+The Python SDK also calls a [store on a map](#a-store-on-a-map-preview)
 and an aggregation tree, whose classes stay Rust or TypeScript: deploy
 those, and call them from Python. `kv.MapClient` is the mapped client,
 `shard.Admin` the operator's calls, `directory.Client` reads a map, and
@@ -436,8 +440,6 @@ refusal is retried: a failed call is never sent again. An add the leaf
 never ran (its queue full, or `503` without the host's
 `x-wasmkeep-outcome: unknown`) goes to the next leaf once; one that may
 have run is never resent.
-- **A raising delivery handler** makes `fetch` answer 500: the queue
-  retries the whole batch with its backoff.
 
 ## Go
 
@@ -514,7 +516,7 @@ The names and semantics follow the Rust ones (`GetFresh`,
   `fmt`), so they suit TinyGo's `wasip2` target, and their unit tests run
   with plain `go test`.
 
-From 0.16 the Go SDK also calls a [store on a map](#a-store-on-a-map-preview)
+The Go SDK also calls a [store on a map](#a-store-on-a-map-preview)
 and an aggregation tree, whose classes stay Rust or TypeScript: deploy
 those, and call them from Go. `kv.NewMapped` is the mapped client,
 `shard.NewAdmin` the operator's calls, `directory.New` reads a map, and
@@ -625,7 +627,7 @@ differences:
 `wk_response_header(&r, "etag", v)` adds a header to a response (the
 jobs app's `etag`).
 
-From 0.17 the C SDK also calls a [store on a map](#a-store-on-a-map-preview)
+The C SDK also calls a [store on a map](#a-store-on-a-map-preview)
 and an aggregation tree (declared in `wasmkeep_patterns.h`), whose classes
 stay Rust or TypeScript: `wk_kv_map` is the mapped client, `wk_shard_admin`
 the operator's calls, `wk_directory` reads a map, and `wk_aggregate` adds
@@ -709,7 +711,7 @@ The differences from Rust are the C ones, in Zig terms:
   an error makes `handleDelivery` return it, so `fetch` answers 500 and the
   queue retries the batch with its backoff.
 
-From 0.17 the Zig SDK also wraps the C SDK's pattern callers:
+The Zig SDK also wraps the C SDK's pattern callers:
 `wk.kv.MapClient` (with `error.Closed`), `wk.shard.Admin`,
 `wk.directory.Client` and `wk.aggregate.Client`
 ([`examples/zig-sharded-kv`](../examples/zig-sharded-kv)):
@@ -864,10 +866,8 @@ The differences from Rust:
   of one and no retries.
 - **Failover**: a shard or queue is one actor, unavailable while another
   node takes it over: 15 to about 21 s after its node's last heartbeat,
-  then a restore ([how](cluster.md#how-it-works); on actors, before ADR
-  0020: 15.5 to 17.0 s at the median with nodes next to their bucket,
-  and 18.2 s on node leases,
-  [measured](benchmarks.md#three-nodes-against-a-real-bucket)). Pending
+  then a restore ([how](cluster.md#how-it-works),
+  [measured on actors](benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)). Pending
   push deliveries and expiry are alarms, fired after a failover as for
   any actor ([Alarms](concepts.md#alarms)).
 

@@ -102,7 +102,13 @@ old owner asks the target to take it:
   calls, and honoured only on a verified, single-use call; any other
   request carrying it is refused with 503 on every port (amended
   2026-12-18, issue #484: before, it was stripped and the request served
-  as a client's, whose 200 the sender read as "held"). Time limit: 10 s (a restore can take a few).
+  as a client's, whose 200 the sender read as "held"). The sender
+  believes the node's own word only (amended 2026-12-24): a `200` whose
+  body is `held`, as every version writes it, and no answer that carries
+  `x-wasmkeep-node`, which the host sets on each answer an actor gave.
+  Anything else is a failed take. The answer to an alarm hand-off (`armed`,
+  [ADR 0014](0014-draining-a-node-and-moving-an-actor.md)) is read the same
+  way. Time limit: 10 s (a restore can take a few).
 - **At the target, a job in the actor's mailbox:**
   1. Refuse, without acquiring, while it is draining or cannot open the
      app's secrets (503), for another tenant (403), or for a class it

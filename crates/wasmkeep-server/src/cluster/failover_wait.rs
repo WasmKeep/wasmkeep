@@ -10,7 +10,7 @@
 //! ordinary path, so every takeover is still an ordinary acquisition, at
 //! the moment one would succeed for a client that retried just then.
 
-use wasmkeep_cluster::failover::{OwnerWatch, Seen, Step, Waiter};
+use wasmkeep_cluster::failover::{OwnerWatch, Seen, Step, Verdict, Waiter};
 
 use super::*;
 
@@ -215,6 +215,29 @@ fn jitter_ms(address: &ActorAddress, node: &str) -> u64 {
 }
 
 impl Cluster {
+    /// Somebody asks here for `address`, which `owner` (another node) holds,
+    /// whether or not the request can be kept. If the owner looks dead or gone
+    /// and its actors are not free yet, its history is read meanwhile, for the
+    /// restore that follows if this node takes it (ADR 0007, amendment of
+    /// 2026-12-24).
+    pub(crate) fn read_history_early(&self, owner: &str, address: &ActorAddress) {
+        let now = now_ms();
+        if !self.failover.enabled()
+            || *self.failover.closed.borrow()
+            || !self.validity.get().valid(now)
+        {
+            return;
+        }
+        let verdict = self.failover.watch().verdict(owner, now, None);
+        if matches!(
+            verdict,
+            Verdict::Suspect | Verdict::Stale { .. } | Verdict::Stopping { .. }
+        ) {
+            let prefix = format!("{}/", self.history_key(address));
+            self.early_reads.read(address, &self.store, prefix);
+        }
+    }
+
     /// Keeps a request for `address`, which `owner` (another node) holds
     /// and which arrived with `deadline_ms` ([`FailoverWait::deadline_ms`]),
     /// if waiting can serve it: this node's lease is valid, the owner is

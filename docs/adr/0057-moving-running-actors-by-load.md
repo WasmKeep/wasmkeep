@@ -835,12 +835,12 @@ difference, it is said here.
   out and stops; a rejoining node is filled and nothing moves back; a
   drain asked during a move holds every actor once with no write lost
   and starts no more moves; off, or toward a node without the word,
-  nothing moves. Not yet as cluster tests: the long event, the deleted
-  actor's take, the take's record over time, sockets closed with
-  `1012`, the pool share, an operator's move within the rest time; the
-  rule's unit tests cover their decisions. They are tracked in
-  [issue #799](https://github.com/WasmKeep/wasmkeep/issues/799), and are
-  needed before the setting can be on by default.
+  nothing moves. Since then (issue #799, needed before the setting can be
+  on by default): the long event, the deleted actor's take, the take's
+  record over time, the pool share, an operator's move within the rest
+  time, and sockets closed with `1012` that reconnect to the target, the
+  moves of one period sharing one budget: past it no move starts, and what
+  the last one took over it is missing from the next.
 - **Off is inert.** With the setting off the pass returns before the
   rule: no count, no `above=` key, no metrics, and take records pruned at
   the stay as before. On, the actors are read only once the node has

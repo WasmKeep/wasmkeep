@@ -1,5 +1,5 @@
 //! Load generator for one big WebSocket room (`bench/room`, driven by
-//! `bench/room.sh`; see docs/benchmarks.md, "One big room").
+//! `bench/room.sh`; see bench/README.md, "One big room").
 //!
 //! ```text
 //! roomload run    --url ws://HOST:PORT/actor/room/NAME --sockets N --senders S

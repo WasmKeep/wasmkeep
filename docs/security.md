@@ -13,7 +13,7 @@ limits below are enforced by the code (each has a test), not aspirations.
 | Party | Can | Cannot |
 | --- | --- | --- |
 | Anyone who reaches the HTTP port | Send requests and open WebSockets to actors of `open` classes (creating actors by naming them), and to existing actors of `existing` classes | Reach `internal` classes; pass for another actor or node; create actors of `existing` classes; hold connections, bodies or sockets past the limits below |
-| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits (**except in SQL:** no time limit stops the computation of a single row, or a sort before its end, see the SQLite sandbox below) |
+| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits (**up to 0.18, except in SQL:** no time limit stops the computation of a single row, or a sort before its end, see the SQLite sandbox below) |
 | A node of the cluster | Sign calls to other nodes; take leases; write the bucket | (Trusted: nodes and the bucket's owner control the cluster) |
 | Whoever can write the bucket | Everything: data, deploys, the cluster secret | (Trusted) |
 
@@ -498,10 +498,10 @@ never from the command line, and are never printed or logged.
   once no node holds the old key, which deletes the objects it sealed)
   does not change the values. Whoever held the old key, or a copy of the
   bucket from before, can still open them: after a key compromise, rotate
-  the values themselves too ([Changing the key](cluster.md)). Finish with
+  the values themselves too ([Changing the key](cluster-deploying.md#secrets-in-the-bucket)). Finish with
   the version of `wasmkeep` that ran the first step: an older one does not
   look at an app's data keys
-  ([Finishing a key change](cluster-deploying.md)).
+  ([Finishing a key change](cluster-deploying.md#secrets-in-the-bucket)).
 - **A node that cannot open the current secrets** (no key, another key, an
   altered object at once; 30 s without reaching the current set) refuses
   the app's events with 503, hands its actors to a node that can, takes
@@ -668,13 +668,7 @@ returns 429 with `Retry-After: 1` and the capacity outcome.
 
 If its current or pending version has policies, a node that cannot apply the
 deployment refuses public intake with 503, including direct actor requests.
-Undecodable manifests also fail closed in rate-limit-aware binaries.
-
-Offline or later-joining older binaries are not protected by the live-reader
-check: they may treat format 6 as corrupt and serve without limits. Before
-enabling policies, stop and upgrade every node, including offline nodes;
-prevent an older binary from rejoining. Fail-closed handling of undecodable
-manifests is a guarantee of rate-limit-aware binaries only.
+Undecodable manifests also fail closed.
 
 With neither current nor pending policies, ingress admission returns immediately:
 it does not change response ordering, capture a front snapshot, or increment rate
@@ -709,12 +703,12 @@ app admission runs.
   not charged to any CPU budget; it is small per call, and the wall clock
   bounds it.
 - In a cluster, a deleted actor of an `existing` class can be woken from
-  outside (as an empty actor).
+  outside (as an empty actor) until its ownership record is removed, a day
+  after its last write by default (`--ended-record-age-secs`).
 - Limits are per node unless the table above says per app or per actor.
-  A process serves one tenant (several tenants per process is planned but
-  not started); within a tenant, one class or actor can use the node's whole
+  Within an app, one class or actor can use the node's whole
   share (instance pool, connections, sockets), bounded per actor only where
-  noted above. Apps of one process share the process's limits, and per-app
+  noted above. Apps of one process, of one tenant or of several, share the process's limits, and per-app
   limits keep one app from using another's share, not from a hostile one.
 
 ## Audits

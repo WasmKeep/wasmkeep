@@ -65,7 +65,8 @@ pub(crate) enum ClientFrame {
     },
     /// The client can take `n` more bytes and `m` more messages on `c`.
     Credit { c: u32, n: u32, m: u32 },
-    /// An unknown type: ignored, so version 1 can gain frames.
+    /// An unknown type: ignored, so version 1 can gain frames of the shape
+    /// [`parse_object`] takes, and no other (ADR 0050, section 2).
     Ignored,
 }
 
@@ -295,7 +296,9 @@ fn quote(s: &str) -> String {
 }
 
 /// Parses one flat JSON object: string keys, each once, at most eight;
-/// every value a string or an integer (no fraction, no exponent).
+/// every value a string or an integer (no fraction, no exponent). Every
+/// reader of `wasmkeep.channels.v1` closes the socket on anything else, so
+/// a frame of another shape belongs to a v2, under a token of its own.
 fn parse_object(text: &str) -> Result<Vec<(String, Value)>, Violation> {
     if text.len() > MAX_CONTROL {
         return Err(Violation::Protocol("a control frame over 16384 bytes"));
@@ -509,6 +512,44 @@ mod tests {
             ServerFrame::Credit { c: 3, n: 0, m: 4 }.to_json(),
             r#"{"t":"credit","c":3,"m":4}"#
         );
+    }
+
+    /// What the host writes keeps the shape every v1 reader takes, whatever
+    /// its values: a frame that outgrows it is a v2 (ADR 0050, section 2).
+    #[test]
+    fn every_frame_written_keeps_the_v1_shape() {
+        let (c, n) = (u32::MAX, u32::MAX);
+        let r = "\u{1}\"\\é".repeat(60);
+        for frame in [
+            ServerFrame::Hello {
+                max: n,
+                pending: n,
+                w: n,
+                m: n,
+            },
+            ServerFrame::Open { c },
+            ServerFrame::Refused {
+                c,
+                s: 503,
+                a: n,
+                r: r.clone(),
+            },
+            ServerFrame::Closed { c, code: 4999, r },
+            ServerFrame::Credit { c, n, m: n },
+            ServerFrame::Going { d: n },
+        ] {
+            // A new frame is added here, and above.
+            match &frame {
+                ServerFrame::Hello { .. }
+                | ServerFrame::Open { .. }
+                | ServerFrame::Refused { .. }
+                | ServerFrame::Closed { .. }
+                | ServerFrame::Credit { .. }
+                | ServerFrame::Going { .. } => {}
+            }
+            let text = frame.to_json();
+            assert!(parse_object(&text).is_ok(), "{text}");
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@
   the node lease is valid).
 - Amended by [ADR 0022](0022-app-owned-state-and-the-one-time-migration.md) (planned, 0.4.0): history keys move under the app's root, `state/<tenant>/<app>/`.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): in a class with batched writes a segment carries the commits of several events, one segment is in flight per actor, and snapshots and resets are taken only at the acknowledged head with nothing in flight. The checkpoint sentence under Capture is corrected in place (2026-11-15).
+- Amended 2026-12-24: a node reads the history of an actor it is asked for while its owner is only suspected dead; the restore lists and plans as before. See the amendment at the end.
 - Date: 2026-11-02
 - Milestone: [M2](../../ROADMAP.md#m2-cluster-and-durability)
 - Amended by [ADR 0035](0035-a-recorded-head-on-hand-over.md) (2026-11-17, per app once enabled): a release records the acknowledged head in the ownership record, and a restore must prove it (the exact position on the selected chain, a later generation on it, or a listed floor the snapshot base links back to) before activation; a miss is listed again within a bound, then refused with 503. Strongly consistent listing remains the contract for crash recovery.
@@ -234,3 +235,65 @@ window, never on the write path.
 - The simulation found a harness bug on the way: restarted nodes reused reply
   tags, so a dead process's late reply could answer a new request. Tags now
   start at a random offset per client.
+
+## Amendment of 2026-12-24: the history is read while its owner is only suspected dead
+
+A dead node's actors are free once its lease ran out, some 15 s after its last
+write. The survivors waited for that, then each restored everything at once: 30
+to 50 actors with some 38 objects each, through the 32 reads a node makes at a
+time. In the two-hour kill test of 0.18.2 the median restore took about 6 s.
+
+- **A node now reads during the wait.** When somebody asks it for an actor whose
+  owner looks dead or is stopping, it lists the actor's history, plans the
+  restore and reads the plan's objects into memory (`replica/early.rs`). Being
+  asked is enough: a write, which is refused at once, counts as a kept `GET`
+  does.
+- **What was read decides nothing.** After the acquisition the history is listed
+  and the restore planned exactly as before, and every proof is made on that
+  listing. An object read early stands in for its read only if that listing shows
+  it with the same key, size, date and `ETag` as the earlier listing did
+  (`EarlyObjects::take`); everything else is read. The two listings are compared
+  with each other, never with the answer to a read, since a bucket may give the
+  same bytes another `ETag` there. A store that names no `ETag`, or an empty one,
+  gets nothing from this. The read itself is dropped if its answer gives another
+  size than the listing, or another date.
+- **The checksums stand behind that.** Applying an object checks the database's
+  checksum before it, the file's own and the database's after it
+  (`Restorer::apply`). An object of another history in the middle of the chain
+  so fails the restore, and the next one has nothing read early and reads
+  everything. They cannot tell for the last segment of a chain, which nothing
+  follows: it is therefore never read early, and the restore asks the bucket for
+  it first, while it applies the others. For a plan that is a snapshot alone,
+  whose one read would be the whole restore, the comparison of the two listings
+  is all there is.
+- **So every rule above holds as it is.** An upload of the dying owner that lands
+  before the second listing is in it, and is read; one that lands later is the
+  late upload of "Why every acknowledged write is on that chain". An owner that
+  was alive after all, another node that took the actor first, a collection or an
+  object written anew in between cost reads, and change nothing.
+- **Nothing is opened early.** The bytes are kept as the bucket gave them; those
+  of an encrypted app stay sealed until the restore opens them (ADR 0051).
+  Nothing is written to the disk.
+- **Bounds.** 64 MiB on a node and 8 MiB for an actor. 16 actors and 16 requests
+  at once on a node, listings included, which wait while restores use more than
+  half of their reads. Without room left on the node nothing is begun. The
+  objects go after 45 s, and an actor is read early once in ten minutes, unless
+  the node restored it since. Each surviving node may read the same actor, and
+  one of them does so for nothing.
+- **Measured** by `benches/takeover_load.rs`: 40 actors with 37 segments each, the
+  bucket 90 ms away, three runs. The median restore went from 4.2 s to 0.2 s, and
+  an actor took a write again some 16.3 s after the death at the median, not
+  20.2 s. A
+  real bucket lists a long history in several pages, which this bench has not.
+- **What it does not help:** an actor nobody asked for during the wait, a database
+  above the bounds in part, and a machine that goes silent instead of refusing
+  connections, which is suspected 5 to 10 s later.
+
+Checked by `sim/tests/madsim_early_reads.rs`: the restore applies the bytes the
+bucket held at the second listing, for that listing's chain, with every
+acknowledged event, whatever happens between the two. Using an object without the
+comparison is caught, and so is restoring the early plan. On real nodes:
+`a_restore_uses_the_history_read_while_its_owner_was_suspected`,
+`an_object_that_changed_since_it_was_read_early_is_read_again`, and
+`a_sealed_history_read_early_is_opened_by_the_restore`, also with a new data key
+drawn in between.

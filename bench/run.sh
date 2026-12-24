@@ -16,7 +16,7 @@ rustc=$(rustc --version | cut -d' ' -f2)
 host=${BENCH_HOST:-unspecified}
 # The kernel's transparent huge page setting (the bracketed word), last
 # column of every row: memory per actor depended on it before the server
-# turned them off for itself (docs/benchmarks.md#reproduce).
+# turned them off for itself (bench/README.md#reproduce).
 thp=$(sed -n 's/.*\[\(.*\)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true)
 [ -n "$thp" ] || thp=unknown
 

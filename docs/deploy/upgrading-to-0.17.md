@@ -103,9 +103,8 @@ another shard serves the whole range. Supply the row count from `check`
 (ignored up to 0.18.2: run `check` again just before you drop).
 
 The remaining restore-safety cases in
-[#835](https://github.com/WasmKeep/wasmkeep/issues/835) and
-[#836](https://github.com/WasmKeep/wasmkeep/issues/836) are still open in
-every 0.17 release so far. None makes restoring an unheld map safe; keep the
+[#835](https://github.com/WasmKeep/wasmkeep/issues/835) are open in
+every 0.17 release. None makes restoring an unheld map safe; keep the
 hold, check and repair procedure above.
 
 To let a Rust keeper split and merge shards by size, call

@@ -1,0 +1,122 @@
+// A test guest for tests/fetch_langs.rs and tests/small_sdks.rs: the Blood
+// SDK's calls behind the routes those tests ask for.
+namespace guest
+
+fn setup() needs { wasmkeep.Host } fails { wasmkeep.Error } {
+    let _ = wasmkeep.exec("CREATE TABLE IF NOT EXISTS t (k TEXT PRIMARY KEY, v)", [])?
+}
+
+// The value of `key` in the query, percent-decoded; "" without one.
+fn param(path: str, key: str) -> str {
+    let q = path.find("?") ?? return ""
+    let query = path[q + 1..path.len()].clone()
+    let pairs = query.split("&")
+    for pair in pairs {
+        if pair.starts_with("$key=") {
+            let raw = std.bytes.of_str(pair[key.len() + 1..pair.len()].clone())
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < raw.len() {
+                if raw[i] == 37 && i + 2 < raw.len() {
+                    out.push_byte((hex(raw[i + 1]) * 16 + hex(raw[i + 2])).to_u8())
+                    i += 3
+                } else {
+                    out.push_byte(raw[i])
+                    i += 1
+                }
+            }
+            return std.bytes.Bytes.into_str_lossy(move out)
+        }
+    }
+    ""
+}
+
+fn hex(c: u8) -> u64 {
+    let c = c.to_u64()
+    if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 }
+}
+
+fn repeat(c: u8, n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.resize(n, c)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn fetched(path: str) -> str needs { wasmkeep.Host } {
+    let url = param(path, "url")
+    let send = std.num.parse_u64(param(path, "send")) ?? 0
+    let method = if send > 0 { "POST" } else { "GET" }
+    try {
+        let r = wasmkeep.fetch(wasmkeep.Fetch { method, url, body: repeat(120, send), timeout_ms: 5000, limit: 4096 })?
+        "${r.status()}:${r.text()}"
+    } catch {
+        wasmkeep.Error { message, .. } => "error: $message"
+    }
+}
+
+fn values() -> str needs { wasmkeep.Host } fails { wasmkeep.Error } {
+    let r = wasmkeep.query("SELECT ?, ?, ?, ?, ?", [
+        .Null,
+        .Int(-9007199254740993),
+        .Real(1.5),
+        .Text("d\u{e9}j\u{e0} vu, plus long que vingt-trois octets"),
+        .Blob([0, 255, 7]),
+    ])?
+    let blob = r.blob(0, 4)
+    "${r.len()} ${r.columns()} ${r.is_null(0, 0)} ${r.int(0, 1)} ${r.real(0, 2)} ${r.text(0, 3)} ${blob.len()}:${blob[1]}"
+}
+
+fn handle(req: wasmkeep.Request) -> wasmkeep.Response needs { wasmkeep.Host } fails { wasmkeep.Error } {
+    let path = req.path()
+    if path.starts_with("/fetch?") { return wasmkeep.reply(200, fetched(path)) }
+    if path == "/values" { return wasmkeep.reply(200, values()?) }
+    if path == "/syntax" {
+        let kind = try { let _ = wasmkeep.exec("NOT SQL", [])?; "none" } catch { wasmkeep.Error { kind, .. } => kind }
+        return wasmkeep.reply(200, kind)
+    }
+    // Two rows with one key: the failure is not caught here.
+    if path == "/fails" {
+        let _ = wasmkeep.exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)", [])?
+    }
+    if path == "/who" {
+        let a = wasmkeep.self_address()
+        return wasmkeep.reply(200, "${a.tenant}/${a.class_name}/${a.name}")
+    }
+    if path == "/env" { return wasmkeep.reply(200, wasmkeep.env("NOT_SET") ?? "none") }
+    if path == "/echo" {
+        return wasmkeep.Response {
+            status: 201
+            content_type: req.header("content-type") ?? "none"
+            headers: [("x-method", req.method())]
+            body: req.body()?
+        }
+    }
+    if path == "/alarm" {
+        wasmkeep.set_alarm(wasmkeep.now_ms() + 50)
+        let set = wasmkeep.alarm() is .Some(_)
+        return wasmkeep.reply(200, "$set")
+    }
+    if path == "/fired" { return wasmkeep.reply(200, "${wasmkeep.query_int("SELECT count(*) FROM t WHERE k = 'fired'", [])?}") }
+    // Many results in one event: the SDK frees them when it ends.
+    if path == "/many" {
+        let sum: i64 = 0
+        for i in 0..2000 {
+            sum += wasmkeep.query_int("SELECT length(?)", [.Blob(repeat(1, 1000))])?
+        }
+        return wasmkeep.reply(200, "$sum")
+    }
+    wasmkeep.reply(404, "no such route\n")
+}
+
+fn fired() needs { wasmkeep.Host } fails { wasmkeep.Error } {
+    let _ = wasmkeep.exec("INSERT OR REPLACE INTO t VALUES ('fired', ?)", [.Int(wasmkeep.now_ms())])?
+}
+
+@export("actor_init")
+pub fn init() needs { wasmkeep.Host } { wasmkeep.finish(try setup()) }
+
+@export("actor_fetch")
+pub fn fetch() needs { wasmkeep.Host } { wasmkeep.answer(try handle(wasmkeep.request())) }
+
+@export("actor_alarm")
+pub fn alarm() needs { wasmkeep.Host } { wasmkeep.finish(try fired()) }

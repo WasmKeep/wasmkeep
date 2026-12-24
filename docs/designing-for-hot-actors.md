@@ -3,8 +3,7 @@
 A hot actor receives work faster than it can finish it. Adding nodes
 helps independent actors run in parallel; it does not make the same
 actor run events concurrently. Start by deciding which state must share
-an order, then split everything else. This guide covers tools available
-today and labels the planned scaling patterns separately.
+an order, then split everything else.
 
 ## Identify the limit
 
@@ -35,18 +34,21 @@ broadcast size, event rate and slow clients can become limiting sooner.
 
 Watch tail latency, refusals, event duration, CPU, SQL errors and socket
 backpressure together ([Monitoring](monitoring.md)). Low CPU with growing
-latency can mean an actor is waiting for storage. The room benchmark notes that actor queue depth
-is not exported; a WebSocket reader waits for its message's event
+latency can mean an actor is waiting for storage. The depth of an actor's
+queue is not exported; `wasmkeep_mailbox_wait_seconds` shows how long events
+wait in it. A WebSocket reader waits for its message's event
 before reading the next frame, so WebSocket overload can appear as
 latency and unacknowledged messages instead of HTTP `429`.
 
 ## Budget for the bucket round trip
 
-Today, committed changes from a writing event are uploaded before that
+In a class with `strict` writes, the default, committed changes from a
+writing event are uploaded before that
 actor starts its next event. For the ordinary path with a single
 replication point, that is **one segment PUT per writing event**, not
 per SQL statement. Plain `exec` can answer before upload but does not
-remove this wait. Multiple durable calls in an event can introduce more
+remove this wait; a class with
+[batched writes](what-saved-means.md#opt-in-to-batched-plain-writes) does. Multiple durable calls in an event can introduce more
 uploads; snapshots, ownership and alarms add bucket work too.
 
 The historical node-lease soak on three OVH VPS next to their bucket
@@ -78,9 +80,9 @@ segment uploads to the bucket developed a long tail, and the room's
 events waited on uploads older than `--max-unsent-age` (the event-start
 rule, [ADR 0034 section 3](adr/0034-batched-plain-writes.md#3-when-an-event-may-start-and-the-loss-bound)).
 With the pusher on another node, on three 4-vCPU nodes and a real
-bucket, 4,500 clients at 10 messages/s got every message with delivery
-p99 under 1 s, none lost or repeated; 6,000 is the measured edge, where
-p99 passed 1 s ([measured](../bench/results/2026-11-22-43119bd-room-group-ovh-bhs-3vps-r07-room-apart.json)). Treat a room as large when its node shows upload
+bucket, 0.10.0 delivered 10 messages/s to 3,000, 4,500 and 6,000 clients
+with p99 under 1 s and none missed or repeated, one run each
+([measured](benchmarks.md#a-big-room-on-three-nodes-0100)). Treat a room as large when its node shows upload
 tails near `--max-unsent-age`.
 
 **It happens by default.** A node keeps the classes `room` and `pusher`
@@ -105,7 +107,7 @@ apart-from = "feed"   # fan/<name> and feed/<name> wake on different nodes
 
 The rule is the same one. A class is in one pair at most, and
 `apart-from = false` on a class named `room` or `pusher` turns the
-default off. The key needs every node on 0.9 and the upgrade finalized
+default off
 ([the project file](project-file.md#front-and-classes)).
 
 With one node alive, or every other node draining, both wake where they
@@ -115,7 +117,6 @@ stays together until moved:
 
 - two wake-ups of the pair at the same moment on one node;
 - a takeover after a node died;
-- a node of an older version;
 - a cluster of two nodes after a rolling restart (while one restarts,
   the other holds both).
 
@@ -175,8 +176,7 @@ more ([edges return home](adr/0040-directory-broadcast-groups-and-the-reconnecti
 With one node alive the edges wake where they are called; `--no-placement`
 turns it all off, and `--no-rebalance` only the moves home. For a class with another name, write
 `spread = true` in its `[classes.<name>]` table (`false` turns the
-default off for a class named `edge`); it needs every node on 0.9, as
-`apart-from` does. List the edges with the same command:
+default off for a class named `edge`). List the edges with the same command:
 
 ```bash
 wasmkeep actor where --app acme/chat edge/lobby.e1 edge/lobby.e2 edge/lobby.e3 --bucket s3://acme-wasmkeep/prod
@@ -205,10 +205,10 @@ coordinator touched by every request can become the next hot actor.
 The [database pattern](database.md) remains a single writer per named
 database. The [KV pattern](kv-and-queues.md#key-value) already hashes
 keys to shard actors, but all callers must agree on the shard count;
-changing it requires migrating the data. From 0.12.0, a
+changing it requires migrating the data. A
 [store on a map](kv-and-queues.md#a-store-on-a-map-preview) (a preview)
 lets an operator or the app split a busy range onto a new shard and merge
-it back while the store serves. From 0.17, a Rust keeper can also split
+it back while the store serves. A Rust keeper can also split
 and merge by size with `Admin::auto(policy)`, **off by default**. The
 policy's limits and stop conditions are described in the
 [map guide](kv-and-queues.md#a-store-on-a-map-preview). The map remains a
@@ -281,9 +281,10 @@ what happens to the allowance if the work call fails.
 Make protected classes `internal` so clients cannot bypass front
 checks through `/actor/`. For WebSockets, front admission covers the
 upgrade only; after hand-off, messages go directly to the actor. Bound
-message rates there too. Keep flood protection and broad ingress rate
-limits at the proxy or CDN. Declarative per-node rate limits in
-`wasmkeep.toml` are **planned**, not a current front setting.
+message rates there too. Per-node rate limits by path, for each client
+address or header value, are declared in `wasmkeep.toml`
+([limits](project-file.md#ingress-limits)). Keep flood protection at the proxy or
+CDN.
 
 ## Use the reconnecting room for one ordered stream
 
@@ -330,8 +331,8 @@ even queue the behind notification, it closes that socket with **4802**.
 A room's edges wake spread over the live nodes
 ([above](#place-a-large-rooms-pusher-on-another-node)); the relays wake
 beside the pusher. Spreading moves only fan-out CPU: the room remains the
-sequencer. Running edges are not rebalanced when a node joins; they move
-only through a drain, a split or merge, or a cold wake.
+sequencer. After a node joins or comes back, the running edges whose home it
+is move to it, a few at a time ([above](#place-a-large-rooms-pusher-on-another-node)).
 
 The per-event bound limits frame construction; copying a large replay to
 hundreds of sockets still consumes CPU in each host send. The 500-socket
@@ -375,12 +376,8 @@ Use `RoomClient` or implement all of the ADR's client rules:
 
 The [reconnecting-room harness](benchmarks.md#reconnecting-room-harness)
 records delivery and reconnect latency, recovery and topology on a deployed
-cluster. Its small smoke check is correctness evidence only. The real-bucket
-growth and slow-client benchmark at 3,000 to 10,000 clients is
-[measured on 0.6.0](benchmarks-archive.md#a-big-room-on-three-nodes-preview), where
-the pattern was a preview: delivery p99 of 5 to 15 s, held by the room's
-publish path. 0.7.0 moves delivery off that path, to the pusher: with the
-pusher on another node, 4,500 clients got delivery p99 under 1 s
-([above](#place-a-large-rooms-pusher-on-another-node),
-[measured](../bench/results/2026-11-22-43119bd-room-group-ovh-bhs-3vps-r07-room-apart.json)). Node loss is not measured. The older single-actor room trial above is a
+cluster. Its small smoke check is correctness evidence only. The latest
+real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
+[0.10.0](benchmarks.md#a-big-room-on-three-nodes-0100). A big room that loses a
+node, and 10,000 clients, are not measured. The older single-actor room trial above is a
 separate workload, not evidence for this pattern's capacity.

@@ -42,8 +42,6 @@ use crate::lease::BucketError;
 use crate::membership::validate_node_id;
 use crate::state_root::{Family, STATE_PREFIX, StateRoot};
 
-/// Key prefix of every intent.
-pub const CONTROL_PREFIX: &str = "control/";
 const DRAIN: &str = "control/drain/";
 
 /// Rewritten with a new body after every intent written or deleted: nodes

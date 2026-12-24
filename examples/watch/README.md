@@ -1,9 +1,8 @@
 # Watch: an uptime monitor on WasmKeep
 
-Our dogfood application: one actor per monitored URL, checking on its own
+One actor per monitored URL, checking on its own
 alarm, and one hub that keeps the list, delivers alerts to a webhook with
-retries, and serves a live dashboard. What building it taught us is in
-[docs/dogfood.md](../../docs/dogfood.md).
+retries, and serves a live dashboard.
 
 | Class | Actors | Role |
 | --- | --- | --- |
@@ -81,5 +80,23 @@ monitor and its database.
 `--access hub=existing:main` does the same for hubs, except that
 `hub/main` itself may be created from outside (nothing else would create
 it): any other `hub/<name>` answers 404.
+
+## Alert delivery
+
+A monitor keeps the alert for a state change in the same transaction as the
+change, durable before the alert is sent, and sends what it keeps to the hub on
+every alarm until the hub takes it: a failed call delays an alert, but does not
+lose it. The hub takes each of a monitor's numbers once, and skips a report of
+the state it recorded last.
+
+The webhook gets each alert at least once. A crash after the receiver took it,
+but before the hub recorded that durably, sends it again; so does an answer that
+was lost. A receiver that must act once needs its own check.
+
+## Known limits
+
+- `GET /monitors` calls one monitor after another: fine for tens, slow for
+  thousands.
+- A monitor cannot set request headers of its own, or the statuses it accepts.
 
 Tested end to end in `crates/wasmkeep-server/tests/watch.rs`.

@@ -1,7 +1,7 @@
 # Upgrading to 0.15.0
 
 This page is for an operator moving a cluster from 0.14.x. The previous
-page is [upgrading to 0.14.0](upgrading-to-0.14.md).
+page is [upgrading before 0.15](upgrading-before-0.15.md).
 
 The supported pair is **0.14.x to 0.15.0**, one node at a time:
 start with every served app finalized at 0.14, and use a 0.14.1 or later

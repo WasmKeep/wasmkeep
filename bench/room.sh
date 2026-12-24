@@ -2,7 +2,7 @@
 # One big WebSocket room (bench/room, driven by bench/roomload): how far one
 # room actor goes. Writes bench/results/<date>-<commit>-room-<label>.csv in
 # bench/run.sh's columns, only once the run has finished. Numbers in docs
-# must come from these files. See docs/benchmarks.md, "One big room".
+# must come from these files. See bench/README.md, "One big room".
 #
 #   bench/room.sh [local]   one node and the load on this machine, the whole
 #                           matrix (sizes x write modes x rates)

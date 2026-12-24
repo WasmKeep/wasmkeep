@@ -119,12 +119,14 @@ async fn write_app(store: &Arc<dyn ObjectStore>, prefix: &str, root: &StateRoot)
     }
 }
 
-/// Restores the app of `<base>/live` from `<base>/archive`, into another prefix
-/// and in place, as the release that seals state does: the version of this one
-/// may still be the one before, whose own command refuses.
+/// Backs up the app of `<base>/live` to `<base>/archive`, and restores it into
+/// another prefix and in place, as the release that seals state does: the version
+/// of this one may still be the one before, whose own command refuses. An
+/// encrypted app has that release as its upgrade floor, and so has a run of it.
+/// Without `bucket` nothing makes a client of its own, and any store does.
 async fn restored(
     store: &Arc<dyn ObjectStore>,
-    bucket: &str,
+    bucket: Option<&str>,
     base: &str,
     (key, file): (&SecretsKey, &str),
 ) {
@@ -138,23 +140,29 @@ async fn restored(
         format!("{base}/archive"),
         format!("{base}/copy"),
     );
-    let url = |prefix: &str| format!("s3://{bucket}/{prefix}");
+    let url = |prefix: &str| format!("s3://{}/{prefix}", bucket.unwrap_or("memory"));
     let floor = Key::from(format!("{live}/formats/acme/shop/floor"));
     let floored = wasmkeep_cluster::app_format::floor::encode(STATE_SEALING_RELEASE);
     store.put(&floor, floored.into()).await.unwrap();
-    let run = async |args: &[&str], target: &str| {
+    let parsed = |args: &[&str]| {
         let args = [&["wasmkeep"], args].concat();
         let cli = <Cli as clap::Parser>::parse_from(args);
-        let command = cli.command.as_version(STATE_SEALING_RELEASE);
-        if target == live {
+        cli.command.as_version(STATE_SEALING_RELEASE)
+    };
+    let run = async |args: &[&str], from: &str, to: &str| {
+        let command = parsed(args);
+        if [from, to].contains(&live.as_str()) && bucket.is_some() {
             // All that the command does, its two clients included.
             let ran = tokio::task::spawn_blocking(move || wasmkeep_cli::backup::run(&command));
             return ran.await.unwrap().map(|()| None);
         }
         let late = std::time::Duration::ZERO;
-        wasmkeep_cli::backup::execute_with_stores(&command, store, &archive, store, target, late)
-            .await
+        wasmkeep_cli::backup::execute_with_stores(&command, store, from, store, to, late).await
     };
+    let (from, to) = (url(&live), url(&archive));
+    let create = ["create", "--bucket", &from, "--to", &to];
+    let create = [&create[..], &["--app", "acme/shop", "--secrets-key", file]].concat();
+    run(&create, &live, &archive).await.unwrap();
     // Another prefix is a copy, which draws a data key of its own. Where the run
     // was made, by what the two commands read of the environment, none is drawn.
     for (target, in_place, number) in [(&copy, false, 1), (&live, true, 0)] {
@@ -164,14 +172,14 @@ async fn restored(
         if in_place {
             args.push("--in-place");
         }
-        let refused = run(&args, target).await.unwrap_err();
+        let refused = run(&args, &archive, target).await.unwrap_err();
         let refused = format!("{refused:#}");
         assert!(
             refused.contains(key.id()) && refused.contains("--secrets-key"),
             "{refused}"
         );
         args.extend(["--secrets-key", file]);
-        run(&args, target)
+        run(&args, &archive, target)
             .await
             .unwrap_or_else(|e| panic!("{target}: {e:#}"));
         let keys = StateKeys::new(Arc::clone(store), target, "acme", "shop");
@@ -186,6 +194,18 @@ async fn restored(
             assert!(!shows(&body), "{at}");
         }
     }
+}
+
+/// What the S3 test below does with [`restored`], on every run of the tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encrypted_app_is_restored_as_a_copy_and_in_place() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let root = StateRoot::new("base/live", "acme", "shop");
+    write_app(&store, "base/live", &root).await;
+    let files = tempfile::tempdir().unwrap();
+    let (key, file) = secrets_key(files.path(), "key");
+    seal_app(&store, &root, &key, Use::SealedOnly).await;
+    restored(&store, None, "base", (&key, file.to_str().unwrap())).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -401,7 +421,7 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
         }
     }
 
-    restored(&store, &bucket, &base, (&key, file)).await;
+    restored(&store, Some(&bucket), &base, (&key, file)).await;
 
     // It fails.
     let (at, mut body) = objects(&store, &format!("{prefix}/state")).await.remove(0);

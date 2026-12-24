@@ -10,8 +10,9 @@ starts a CI run by hand for a release.
 
 | Part | Where | Made by |
 | --- | --- | --- |
-| Linux binaries (x86_64, aarch64), SBOMs, checksums, Sigstore bundles | the GitHub release | `.github/workflows/release.yml`, on the tag |
+| Linux binaries (x86_64, aarch64), SBOMs, prebuilt example components, the C and Zig SDK archives, checksums, Sigstore bundles | the GitHub release | `.github/workflows/release.yml`, on the tag |
 | The image, linux/amd64 and linux/arm64, signed | `ghcr.io/wasmkeep/wasmkeep:<version>` | `release.yml` |
+| The [toolchain image](deploy/toolchain.md), linux/amd64 and linux/arm64, signed | `ghcr.io/wasmkeep/toolchain:<version>` | `release.yml` |
 | The Rust SDK | crates.io, `wasmkeep-sdk` | `.github/workflows/publish.yml`, when the release is published |
 | The TypeScript SDK | npm, `@wasmkeep/sdk` | `publish.yml` |
 | The Python SDK | PyPI, `wasmkeep` | `publish.yml` |
@@ -25,7 +26,8 @@ every SDK manifest carries (`scripts/check-versions.py`).
 
 Every push to `main` or to a `release/**` branch runs the full suite but
 macOS: the tests on Linux x86_64 (ten shards) and arm64 (four shards), the
-advisories, every language, the S3 suites and the PostgreSQL suites. The
+cluster suites as the next minor release, the simulations, the advisories,
+every language, the S3 suites and the PostgreSQL suites. The
 CI job `full suite` passes when every one of those jobs passed (a skipped
 job counts against it). `release.yml`, `publish.yml` and
 `scripts/release.sh tag` apply one rule, `scripts/ci-gate.sh`: among the
@@ -77,8 +79,7 @@ latest attempt.
 
 ## Steps
 
-The SDKs are published with every release from 0.2.0 on; 0.1.0 is on no
-registry. `scripts/release.sh` needs `git`, `gh` (logged in), Python 3.11
+`scripts/release.sh` needs `git`, `gh` (logged in), Python 3.11
 or later, `cargo` (for `prepare`), `jq`, `curl`, `sha256sum` and `npm` (for `verify`).
 Install cosign 3 on your `PATH` before running `tag`, `verify` or
 `scripts/mixed-version.sh`. All three verify the signature on `SHA256SUMS`.
@@ -279,17 +280,16 @@ The checkout must report a different version from the old release. Each
 release adds its SHA-256, from its signed `SHA256SUMS`, to the script, and
 becomes the default.
 
-The old version must be 0.8.1 or later. It runs in one of two modes, by
+The old version must be 0.11.0 or later. It runs in one of two modes, by
 the minor versions of the old release and of the checkout's build, and
 says which on its first line and in the report:
 
-- **The next minor version** (0.10.0 after v0.9.x, as 0.9.0 after
-  v0.8.1): every phase below. It is the proof of
+- **The next minor version** (0.19.0 after v0.18.x): every phase below. It is the proof of
   [ADR 0043, section 8](adr/0043-rolling-upgrades.md#8-how-the-mixed-version-check-becomes-the-proof),
   and the old release must be the last of its minor version. A new side
   two minor versions ahead is refused (exit 2): a cluster is upgraded one
   minor version at a time.
-- **The same minor version** (a patch: 0.9.1 after v0.9.0): the upgrade
+- **The same minor version** (a patch: 0.18.2 after v0.18.1): the upgrade
   under load, one node back and up again, the four paths at the end of
   this section and both CLIs on the mixed cluster. Nothing is gated
   between two patches, so the gate, the returning old node, the tracing
@@ -309,11 +309,6 @@ the script completed for that release. An existing directory without
 `.complete` is refused. Each build sets its own target directory regardless
 of `CARGO_TARGET_DIR`.
 
-For the 0.16 to 0.17 check, the new node must read the side app's
-`current` twice after readiness without polling the change marker. The
-script checks for HTTP 404 on the marker before the old CLI deletes the
-app, then checks the node's exit status and deletion message.
-
 After each step it checks durable writes, `actors.call` between every pair
 of nodes, alarms, secrets, env files, WebSocket room delivery, and
 `cluster status` from both versions' CLIs. While the cluster is mixed, both
@@ -322,42 +317,16 @@ for the next minor version, every phase counting in the exit status:
 
 - **Back and forward.** One node returns to the old release and goes up
   again, with the same checks, before anything is finalized.
-- **The gate**, on the format the new minor version brings: deploy
-  manifest 8 (a `wasmkeep.toml` with `apart-from` and `spread`) after
-  v0.8.1, and `cluster markers clean` (the generation floor,
-  [ADR 0045](adr/0045-the-generation-floor-of-a-restored-app.md)) after
-  v0.9.x. It is refused while a node of the old release is live, and so
-  is `cluster upgrade finalize`, which names that node. With every node
-  new it is still refused, naming the floor. After `cluster upgrade
-  finalize` it is accepted. The deploy with the keys is accepted after
-  the finalize either way, and a class kept apart from another wakes on
-  another node.
-- **Connection keys** (0.15 to 0.16, with connectors). Separate deploys
-  with `pool-total` and a binding's [`allow-connection`](connections.md#where-a-bindings-credentials-may-go-allow-connection)
-  are refused without changing the current version, naming the old node
-  while it is live and then the floor and `cluster upgrade finalize`.
-  After the finalize both succeed. The first checks that all three nodes
-  claim shares within the pool total. The second checks the narrowed list
-  in the manifest and that all three nodes run that version.
-- **The generation floor** (from a new side of 0.10). Before the
-  finalize, an actor a new node creates has the marker 0.9 writes, and
-  the old node takes it over; after it, an actor created on a node that
-  served through the finalize has none, and after `cluster markers
-  clean` an actor whose marker was the only carrier of its generation
-  starts above it, with `cluster verify` counting no marker left.
-- **Released node leases removed** (from a new side of 0.10). Beside a
-  node of the old release, the lowest-id new node removes a lease
-  released two days before and keeps one released a minute before
-  ([ADR 0020, amendment of 2026-11-27](adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)).
+- **The gate**, on each format or key that the new minor version brings, if
+  it brings one: refused while a node of the old release is live, naming
+  it, and so is `cluster upgrade finalize`; with every node new, still
+  refused, naming the floor; accepted after `cluster upgrade finalize`. The
+  head of the script lists what it checks for each new minor version, and
+  what else changes at that finalize.
 - **The returning old node.** After the finalize, a node of the old
   release is started: it stops itself on the app's upgrade floor, which it
-  names. Once manifest 8 is current, a node that cannot read it stops on
-  that manifest: 0.8.1 started again after v0.8.1 (it reads the current
-  manifest before the floor), and the older release
-  (`MIXED_VERSION_OLDER_VERSION`): v0.8.0, which reads no floor, after
-  v0.8.1; v0.8.1, two minor versions below the new side, after v0.9.x.
-  Each must stop itself with that reason in its log, answer no request
-  and write no lease, and the counter goes on through the others.
+  names in its log, answers no request and writes no lease, and the counter
+  goes on through the others.
 - **Tracing.** Two new nodes export to a collector the script runs
   (`scripts/mixed-version/otlp-sink.mjs`), with `--trace-sample 0`. A
   client's sampled `traceparent` forwarded by the node of the old release
@@ -368,14 +337,8 @@ for the next minor version, every phase counting in the exit status:
 - **The old CLI on the finalized cluster.** `cluster status`, `secrets
   set`, `cluster drain`, `backup create` and `deploy`: each works, and what
   it wrote is read by the new nodes, or it is refused with the message it
-  is known by and changes nothing. `backup create` into an archive that
-  holds a run with the app's floor (backup format 2) must be refused and
-  add no run to it: nothing there is removed or rewritten, and at most
-  the `started` record of the run it gave up is left, which the new CLI
-  reads past. After v0.9.x every run already carries the floor, which
-  the old CLI reads: its run into that archive works, or is refused with
-  the floor's message and completes nothing, and the new CLI adds a run
-  after it.
+  is known by and changes nothing. After the old CLI's `backup create`, the
+  archives hold every run they held, and the new CLI adds one after it.
 - **The skew check, with a started node**
   ([ADR 0043, section 5](adr/0043-rolling-upgrades.md#5-the-skew-check)).
   A fourth node, of the new side, is started into a side app beside a
@@ -396,12 +359,12 @@ uses the release build and overrides nothing.
 Before the bump, the next-minor phases can still be run:
 
 ```bash
-MIXED_VERSION_NEW_VERSION=0.10.0 ./scripts/mixed-version.sh
+MIXED_VERSION_NEW_VERSION=0.19.0 ./scripts/mixed-version.sh v0.18.2
 ```
 
 That builds the new side with the cargo feature `test-version` of
 `wasmkeep-cluster` and `WASMKEEP_TEST_VERSION` in the build's environment,
-read by its `build.rs` alone. The binary reports `0.10.0+test.<commit>`,
+read by its `build.rs` alone. The binary reports `0.19.0+test.<commit>`,
 warns at every `serve`, and is built into `target/mixed-version/build`,
 never `target/release`. No release build sets the feature, without it the
 variable is ignored, and nothing changes the version of a built binary;
@@ -415,7 +378,7 @@ server and CLI crates, as the next minor release before
 the bump: `./scripts/next-release-suites.sh` (CI's "cluster suites as the
 next release" jobs, and without the TLS copy in `./scripts/check.sh --full`).
 Its nodes create a fresh app's upgrade floor at the next minor version
-(0.17.0 while 0.16 is built, and from the 0.16 release on), so every
+(0.19 while the workspace version is 0.18.x), so every
 format the release turns on is in force there, as it will be on the
 release's pull request. A test that fails only there blocks the release:
 fix it on `main` first.

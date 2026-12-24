@@ -40,9 +40,7 @@ for (const info of blobs.listAll("photos/")) console.log(info.key, info.size);
 ```
 
 The TypeScript calls are buffered (a whole file, up to 16 MiB); streams
-are in the Rust SDK only for now. A component that never imports the
-module imports no `wasmkeep:actor/blobs`, and runs on a node of any
-release. Python has no files yet. Both SDKs' examples above are the ones
+are in the Rust SDK only for now. The other SDKs have no files yet. Both SDKs' examples above are the ones
 their contract tests run against the host.
 
 A **key** is 1 to 512 bytes of `A-Z a-z 0-9 . _ ~ -` and `/`, in
@@ -114,7 +112,7 @@ const up = blobs.linkUpload("uploads/7f3a9c", { size, contentType: "image/jpeg" 
   from the bucket, with the type, disposition and caching the link
   signed, whatever headers the object was stored with. Otherwise it is a
   node link (below).
-- **Uploads are node links, in 0.6.0, on every node.** The library that
+- **Uploads are node links, on every node.** The library that
   signs bucket URLs cannot sign the `Content-Length` header, so a
   presigned upload could not hold the browser to the size the app
   allowed. A node link checks it: the node refuses, before reading the
@@ -193,8 +191,7 @@ repairs neither case: the app does, in this order.
 An actor's files end with it: `delete-self`, `delete-self-durable`,
 `wasmkeep actor delete` and idle expiry all remove them. A new actor at
 the same address starts with no file, even before the old ones are
-gone, and even if one is never removed (from 0.17.6 also when the actor
-is created more than a day after the old one ended): each life of an
+gone, and even if one is never removed: each life of an
 address has its own namespace (its *incarnation*), and a sweep removes
 the old one's files within about 25 hours, checking first that the actor
 really moved on. `wasmkeep app delete` removes every file of the app, and
@@ -260,5 +257,3 @@ the bucket allowing `GET` from the app's origin.
 - `backup create` copies files and assets, `backup restore` writes them
   back: [files and assets in backups](deploy/backup-and-restore.md#files-and-assets).
 - The `wasmkeep_blob_*` series are listed in [monitoring](monitoring.md).
-- Before deploying a version that uses files, upgrade every node:
-  [upgrading to 0.6.0](deploy/upgrading-to-0.6.md#files).

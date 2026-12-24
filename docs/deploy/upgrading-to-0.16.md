@@ -3,12 +3,6 @@
 This page is for an operator moving a cluster from 0.15.x. The previous
 page is [upgrading to 0.15.0](upgrading-to-0.15.md).
 
-Sections are added here as the features land: the rebuild order for the
-scaling patterns, `check` after a restore, `pool-total` and a binding's
-`allow-connection`.
-
-## What 0.16.0 changes for an operator
-
 ## Rebuild order for the scaling patterns
 
 From 0.16 the wires of aggregation trees (`wasmkeep-aggregate/v1/`) and
@@ -165,7 +159,3 @@ It writes an entry only for a record not written for a day (its
 upgrade. In a class with an
 idle limit, the next idle-expiry visit by a 0.16 node writes the entry
 too.
-
-## Before you start
-
-## Removed in 0.16

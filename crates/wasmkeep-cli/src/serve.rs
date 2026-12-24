@@ -123,8 +123,8 @@ pub(super) struct ServeArgs {
 
     /// Never remove released node leases (ADR 0020, amendment of
     /// 2026-11-27). By default the lowest-id live node of an app removes
-    /// its app's `released` node leases a day after their release, once
-    /// the app's upgrade to 0.9 is finalized, as `cluster forget` would.
+    /// its app's `released` node leases a day after their release, as
+    /// `cluster forget` would.
     /// `[process] lease-removal = false` in a node file says the same.
     #[arg(long)]
     pub(super) no_lease_removal: bool,
@@ -132,9 +132,8 @@ pub(super) struct ServeArgs {
     /// Seconds the ownership record of an ended actor (deleted, or never
     /// written) stays unwritten before it is removed with its last history
     /// (ADR 0054): a day by default, two hours at least. Under `existing`
-    /// access a deleted name is unknown again after this. Removals start
-    /// once the app's upgrade to 0.15 is finalized.
-    #[arg(long, value_name = "SECS", default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(7_200..))]
+    /// access a deleted name is unknown again after this.
+    #[arg(long, value_name = "SECS", default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(wasmkeep_cluster::removal::MIN_AGE_MS / 1000..))]
     pub(super) ended_record_age_secs: u64,
 
     /// Tests only (the mixed-version check): `--ended-record-age-secs` in
@@ -668,54 +667,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 requested,
                 args.max_sockets_per_node.is_some(),
             );
-            if limit <= wasmkeep_server::fds::RESERVED + 8 {
-                tracing::warn!(
-                    open_files = limit,
-                    ?effective,
-                    "degraded startup: minimum service slots retained without reserved descriptor headroom; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE)"
-                );
-            }
-            // A default socket request cut by the limit alone is the
-            // INFO below, not a warning about the node's setup.
-            if (wasmkeep_server::fds::Budget {
-                socket_sessions: requested.socket_sessions,
-                ..effective
-            }) != requested
-                || (args.max_sockets_per_node.is_some()
-                    && effective.socket_sessions < requested.socket_sessions)
-            {
-                tracing::warn!(
-                    open_files = limit,
-                    ?requested,
-                    ?effective,
-                    "descriptor admission estimate reduced requested limits; raise LimitNOFILE to admit more"
-                );
-            }
-            match wasmkeep_server::fds::socket_clamp(
+            say_budget(
+                limit,
                 requested,
                 effective,
                 args.max_sockets_per_node.is_some(),
-            ) {
-                wasmkeep_server::fds::SocketClamp::None => {}
-                wasmkeep_server::fds::SocketClamp::Default => {
-                    tracing::info!(
-                        effective_sockets = effective.socket_sessions,
-                        default_sockets = requested.socket_sessions,
-                        open_files = limit,
-                        "socket session capacity limited by the open-files limit: this node admits {} WebSockets (default request {}); raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more",
-                        effective.socket_sessions,
-                        requested.socket_sessions
-                    );
-                }
-                wasmkeep_server::fds::SocketClamp::Requested => {
-                    tracing::warn!(
-                        requested_sockets = requested.socket_sessions,
-                        effective_sockets = effective.socket_sessions,
-                        open_files = limit,
-                        "socket session capacity reduced by descriptor budget; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more WebSockets"
-                    );
-                }
-            }
+            );
             effective
         }
         None => {
@@ -1501,4 +1458,58 @@ pub(super) fn ended_record_age(args: &ServeArgs) -> std::time::Duration {
         || std::time::Duration::from_secs(args.ended_record_age_secs),
         std::time::Duration::from_millis,
     )
+}
+
+/// Says in the log what the open-files limit made of the limits asked for.
+/// `sockets_asked`: whether the operator set the number of sockets, whose
+/// default is cut without a warning.
+pub(super) fn say_budget(
+    limit: u64,
+    requested: wasmkeep_server::fds::Budget,
+    effective: wasmkeep_server::fds::Budget,
+    sockets_asked: bool,
+) {
+    if limit <= wasmkeep_server::fds::RESERVED + 8 {
+        tracing::warn!(
+            open_files = limit,
+            ?effective,
+            "degraded startup: minimum service slots retained without reserved descriptor headroom; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE)"
+        );
+    }
+    // A default socket request cut by the limit alone is the
+    // INFO below, not a warning about the node's setup.
+    if (wasmkeep_server::fds::Budget {
+        socket_sessions: requested.socket_sessions,
+        ..effective
+    }) != requested
+        || (sockets_asked && effective.socket_sessions < requested.socket_sessions)
+    {
+        tracing::warn!(
+            open_files = limit,
+            ?requested,
+            ?effective,
+            "descriptor admission estimate reduced requested limits; raise LimitNOFILE to admit more"
+        );
+    }
+    match wasmkeep_server::fds::socket_clamp(requested, effective, sockets_asked) {
+        wasmkeep_server::fds::SocketClamp::None => {}
+        wasmkeep_server::fds::SocketClamp::Default => {
+            tracing::info!(
+                effective_sockets = effective.socket_sessions,
+                default_sockets = requested.socket_sessions,
+                open_files = limit,
+                "socket session capacity limited by the open-files limit: this node admits {} WebSockets (default request {}); raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more",
+                effective.socket_sessions,
+                requested.socket_sessions
+            );
+        }
+        wasmkeep_server::fds::SocketClamp::Requested => {
+            tracing::warn!(
+                requested_sockets = requested.socket_sessions,
+                effective_sockets = effective.socket_sessions,
+                open_files = limit,
+                "socket session capacity reduced by descriptor budget; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more WebSockets"
+            );
+        }
+    }
 }

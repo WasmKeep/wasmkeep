@@ -6,7 +6,7 @@
 # root, which stands for the reader's machine.
 #
 # Differences from a reader's run: `wasmkeep` is the one built from the
-# clone, and `@wasmkeep/sdk@<version>` (the release the page names, 0.6.0) is
+# clone, and `@wasmkeep/sdk@<version>` (the release the page names) is
 # replaced by the clone's SDK, as `npm install` of a path does (run `npm ci`
 # in sdks/typescript first). Not run: the page in a browser (curl asks for
 # the same files and the same API).

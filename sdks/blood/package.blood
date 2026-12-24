@@ -1,0 +1,8 @@
+Package {
+    name: "wasmkeep"
+    ffi: Ffi {
+        symbols: ["wkb_*"]
+        // build.sh writes lib.
+        common: Link { ld_flags: ["-Llib"], libs: ["wasmkeep", "c", "builtins"] }
+    }
+}

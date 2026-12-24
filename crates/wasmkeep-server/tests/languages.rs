@@ -5,7 +5,8 @@
 //! Rust always runs (it is built here). Other languages run when their
 //! component has been built (`examples/<lang>-counter`, see each README);
 //! with `WASMKEEP_REQUIRE_LANGS=1` (CI) a missing one fails instead of being
-//! skipped.
+//! skipped. Blood is ignored here and runs in its own nightly job
+//! (.github/workflows/nightly.yml), where a missing component fails too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -158,6 +159,67 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
     );
 }
 
+/// What the small SDKs (sdks/blood) offer beside the counter: a guest of
+/// theirs answers the same routes (tests/guests/blood-sdk).
+async fn small_sdk_contract(lang: &str, wasm: &[u8]) {
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), wasm).await;
+    let addr = server.addr;
+    for (path, want) in [
+        (
+            "values",
+            "1 5 true -9007199254740993 1.5 d\u{e9}j\u{e0} vu, plus long que vingt-trois octets 3:255",
+        ),
+        ("syntax", "syntax"),
+        ("who", "default/counter/a"),
+        ("env", "none"),
+        ("many", "2000000"),
+        ("alarm", "true"),
+    ] {
+        let got = send(addr, "GET", &format!("/actor/counter/a/{path}")).await;
+        assert_eq!(got, (200, want.into()), "{lang}: /{path}");
+    }
+    // A failure the app does not catch is logged, not sent to the caller,
+    // and the statement that failed left nothing.
+    assert_eq!(
+        send(addr, "GET", "/actor/counter/a/fails").await,
+        (500, "actor error".into()),
+        "{lang}: must not expose sdk-test-secret"
+    );
+    let started = std::time::Instant::now();
+    while send(addr, "GET", "/actor/counter/a/fired").await.1 != "1" {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{lang}: the alarm never fired"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A body with a NUL in it, longer than one write, and headers both ways.
+    let mut body = vec![b'x'; 100_000];
+    body[7] = 0;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /actor/counter/a/echo HTTP/1.1\r\nHost: t\r\nContent-Type: a/b\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(raw[..split].to_vec())
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 201"), "{lang}: {head}");
+    assert!(head.contains("content-type: a/b"), "{lang}: {head}");
+    assert!(head.contains("x-method: post"), "{lang}: {head}");
+    // The body, whatever its chunks.
+    let echoed = raw[split..].iter().filter(|b| **b == b'x').count();
+    assert_eq!(echoed, body.len() - 1, "{lang}: the body");
+    assert_eq!(raw[split..].iter().filter(|b| **b == 0).count(), 1);
+    server.stop().await;
+}
+
 /// Uncaught SDK handler exceptions are logged, never sent to the caller.
 /// The Python and MoonBit fixtures throw a secret-bearing error here.
 async fn exception_contract(lang: &str, wasm: &[u8]) {
@@ -254,6 +316,27 @@ async fn d() {
     if let Some(wasm) = prebuilt("d", "examples/d-counter/counter.wasm") {
         counter_contract("d", &wasm).await;
     }
+}
+
+/// A component a nightly job of its own has built: it must be there.
+fn built(relative: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (run its build.sh)", path.display()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Blood compiler: examples/blood-counter/build.sh first; the nightly's Blood job runs it"]
+async fn blood() {
+    counter_contract("blood", &built("examples/blood-counter/counter.wasm")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Blood compiler: its guest's build.sh first; the nightly's Blood job runs it"]
+async fn blood_sdk() {
+    let wasm = built("crates/wasmkeep-server/tests/guests/blood-sdk/blood_sdk.wasm");
+    small_sdk_contract("blood", &wasm).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

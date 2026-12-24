@@ -166,6 +166,10 @@ pub(super) struct State {
     /// Moves by load started here (test hooks).
     #[cfg(feature = "test-hooks")]
     load_starts: AtomicU64,
+    /// While `true`, no period refills the socket budget: one period, as
+    /// long as a test needs (test hooks).
+    #[cfg(feature = "test-hooks")]
+    refills_held: std::sync::atomic::AtomicBool,
     /// How many residents the last pass counted as leaving (test hooks).
     #[cfg(feature = "test-hooks")]
     load_leaving: AtomicU64,
@@ -220,6 +224,8 @@ impl Default for State {
             above: AtomicU64::new(u64::MAX),
             #[cfg(feature = "test-hooks")]
             load_starts: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            refills_held: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             load_leaving: AtomicU64::new(0),
         }
@@ -579,6 +585,18 @@ impl State {
         claim
     }
 
+    /// The socket budget is refilled no more while `held`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn hold_refills(&self, held: bool) {
+        self.refills_held.store(held, Ordering::Relaxed);
+    }
+
+    /// What is left of the period's socket budget.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn sockets_left(&self) -> i64 {
+        self.pass().sockets_left
+    }
+
     /// Whether moves by load leave out `peer` as a target (ADR 0057,
     /// section 3): suspected, backed off after a failed move or cold take,
     /// or in placement's backoff after a failed forward (`placing`). It
@@ -676,7 +694,13 @@ pub(super) fn tick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: 
     let settings = cluster.rebalance_settings();
     {
         let mut pass = inner.rebalance.pass();
-        pass.refill_sockets();
+        #[cfg(feature = "test-hooks")]
+        let held = inner.rebalance.refills_held.load(Ordering::Relaxed);
+        #[cfg(not(feature = "test-hooks"))]
+        let held = false;
+        if !held {
+            pass.refill_sockets();
+        }
         // Ended backoffs keep their next wait until a move succeeds, but
         // one older than the longest wait is forgotten.
         pass.backoff

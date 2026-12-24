@@ -80,21 +80,21 @@ Relative paths are read from the file's directory.
 | `id` | The process's name: its cluster certificate is named for it, and each of its node ids publishes `process=<id>` in its heartbeat. |
 | `data-dir` | Every app's data directory unless its entry names its own (default `.wasmkeep/data`, as `--data-dir`). |
 | `placement` | `false` turns placement at wake-up off for every app of the process, as `--no-placement` ([ADR 0041](../adr/0041-placement-at-wake-up.md)): its node ids keep every actor they wake and do not announce `place`. Default `true`. |
-| `experimental-wasi-0-3` | `true` runs actor classes built for WASI 0.3, an experimental world, for every app of the process, as `--experimental-wasi-0-3` ([WASI 0.3](../wasi-0-3.md)): for code the operator trusts. The node then announces `wasi3`. Default `false`. New in 0.14.0: an older `serve` refuses the key. |
-| `rebalance` | `false` stops spread actors (a big room's edges) being moved to their home node after a node rejoins, for every app of the process, as `--no-rebalance` ([ADR 0040, section 14](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)). Default `true`; off anyway with `placement = false`. New in 0.10.0: a 0.9 `serve` refuses the key, so remove it before going back. |
-| `rebalance-by-load` | `true` moves running actors from a node that has stayed well above its app's fill for 300 s to lighter nodes, one at a time, for every app of the process, as `--rebalance-by-load` ([ADR 0057](../adr/0057-moving-running-actors-by-load.md)). Its nodes announce `load-moves`, and only nodes announcing it receive such moves. Default `false`; off anyway with `placement = false` or `rebalance = false`. New in 0.17.0: an older `serve` refuses the key, so remove it before going back. |
-| `witness` | `false` withholds the capability word `witness` for every app of the process, as `--no-witness`: its nodes hold no other node's writes, and while one is live no new tenure of its app names a witness (a `peer-held` class's next tenures acknowledge at the bucket) and a deploy of such a class is refused ([ADR 0046](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md), [cluster operations](../cluster-operations.md#an-actor-that-waits-for-its-witness)). Default `true`: announced by a node with a cluster listener. New in 0.12.0: a 0.11 `serve` refuses the key, so remove it before going back. |
+| `experimental-wasi-0-3` | `true` runs actor classes built for WASI 0.3, an experimental world, for every app of the process, as `--experimental-wasi-0-3` ([WASI 0.3](../wasi-0-3.md)): for code the operator trusts. The node then announces `wasi3`. Default `false`. |
+| `rebalance` | `false` stops spread actors (a big room's edges) being moved to their home node after a node rejoins, for every app of the process, as `--no-rebalance` ([ADR 0040, section 14](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)). Default `true`; off anyway with `placement = false`. |
+| `rebalance-by-load` | `true` moves running actors from a node that has stayed well above its app's fill for 300 s to lighter nodes, one at a time, for every app of the process, as `--rebalance-by-load` ([ADR 0057](../adr/0057-moving-running-actors-by-load.md)). Its nodes announce `load-moves`, and only nodes announcing it receive such moves. Default `false`; off anyway with `placement = false` or `rebalance = false`. |
+| `witness` | `false` withholds the capability word `witness` for every app of the process, as `--no-witness`: its nodes hold no other node's writes, and while one is live no new tenure of its app names a witness (a `peer-held` class's next tenures acknowledge at the bucket) and a deploy of such a class is refused ([ADR 0046](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md), [cluster operations](../cluster-operations.md#an-actor-that-waits-for-its-witness)). Default `true`: announced by a node with a cluster listener. |
 | `idle-compaction` | `false` turns idle compaction off for every app of the process, as `--no-idle-compaction` ([ADR 0042](../adr/0042-compacting-an-idle-actors-history.md)): no snapshot at the head when an actor hibernates, and no idle pass a retention window later. Default `true`. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
-| `idle-sweep` | `false` disables recovery of lost first idle passes from ownership records, as `--no-idle-sweep`. Default `true`; also disabled by `idle-compaction = false`. New in 0.11: remove this key before going back to an older server. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
-| `lease-removal` | `false` keeps released node leases for every app of the process, as `--no-lease-removal` ([ADR 0020](../adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)): by default the lowest-id live node of an app removes them a day after their release. Default `true`. New in 0.10.0: a 0.9 `serve` refuses the key, so remove it before going back. |
-| `otlp-endpoint` | The OTLP/HTTP collector base URL traces are exported to, as `--otlp-endpoint` ([traces](../monitoring.md#traces), [ADR 0044](../adr/0044-traces.md)). Not set by default: no traces. New in 0.10.0. |
-| `trace-sample` | The fraction (0 to 1) of what starts a trace on a node that is traced, as `--trace-sample`. Default `0.01`. New in 0.10.0. |
-| `trace-trust-incoming` | `true` honours both values of an incoming `traceparent`'s sampled flag, as `--trace-trust-incoming`. Default `false`. New in 0.10.0. |
+| `idle-sweep` | `false` disables recovery of lost first idle passes from ownership records, as `--no-idle-sweep`. Default `true`; also disabled by `idle-compaction = false`. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
+| `lease-removal` | `false` keeps released node leases for every app of the process, as `--no-lease-removal` ([ADR 0020](../adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)): by default the lowest-id live node of an app removes them a day after their release. Default `true`. |
+| `otlp-endpoint` | The OTLP/HTTP collector base URL traces are exported to, as `--otlp-endpoint` ([traces](../monitoring.md#traces), [ADR 0044](../adr/0044-traces.md)). Not set by default: no traces. |
+| `trace-sample` | The fraction (0 to 1) of what starts a trace on a node that is traced, as `--trace-sample`. Default `0.01`. |
+| `trace-trust-incoming` | `true` honours both values of an incoming `traceparent`'s sampled flag, as `--trace-trust-incoming`. Default `false`. |
 
-With `serve --node-file`, set tracing under `[process]`. Since 0.17.1,
+With `serve --node-file`, set tracing under `[process]`:
 `serve` rejects `--otlp-endpoint`, `--trace-sample` and
 `--trace-trust-incoming` alongside `--node-file`, even if the file omits
-the corresponding key. Earlier versions silently preferred the file.
+the corresponding key.
 
 `[listen]`: `public`, `public-advertise`, `cluster`, `cluster-advertise`,
 `metrics` and `metrics-hosts`, as `--listen`, `--advertise`,
@@ -109,11 +109,9 @@ sockets may hold queued toward their clients, default 1 GiB, see
 [socket limits](socket-limits.md#queued-bytes)), `max-queued-bytes-per-client`,
 as `--max-queued-bytes-per-client` (bytes one client address may hold
 queued, default an eighth of each app's, 0 for none: behind a load
-balancer; added in 0.13.0, remove it before going back to an earlier
-version), `max-channels-per-socket`
+balancer), `max-channels-per-socket`
 and `max-channel-bytes-per-socket`, as their flags (channels, see
-[socket limits](socket-limits.md#channels); remove them before going back
-to a version before 0.12), and
+[socket limits](socket-limits.md#channels)), and
 `sqlite-heap-bytes`, as `--sqlite-heap-bytes`: SQLite's heap for the whole
 process, temporary data included, in bytes (default 4 GiB, at least
 64 MiB; past it a statement that needs more fails with `quota-exceeded`,
@@ -131,6 +129,7 @@ app of the file.
 | `env` (table by class), `front-env` | `--env CLASS=FILE`, `--front-env` |
 | `access` (table by class) | `--access CLASS=MODE`, until access rules are deployed |
 | `allow-outbound`, `allow-outbound-port`, `outbound-ca` | the egress flags. `allow-outbound` also opens an address of the node's own, public or not, to this app's outbound HTTP ([security](../security.md)) |
+| `connection` (table by name) | `--connection NAME=FILE`: the file with the URL of the app's connection NAME on this node ([connections](../connections.md)) |
 | `allow-connection` | `--allow-connection`: what this app's connections may reach beyond public addresses ([ADR 0032](../adr/0032-external-databases-and-brokers.md)) |
 | `no-alarms` | `--no-alarms` |
 | `max-front-requests`, `front-cpu-budget-ms` | the front limits |
@@ -192,7 +191,7 @@ process's limit; two apps whose local roots overlap; two apps of one tenant
 over a data directory still in the layout from before 0.4.0; a second app
 without a cluster listener; several apps with `--cluster-plaintext
 accept`; and, with several apps, any live node of the cluster that does
-not announce `multi-app` (an older version). Errors name the file, line
+not announce `multi-app` (a version too old to run beside). Errors name the file, line
 and field.
 
 Several apps share one process, one engine and one address space: the

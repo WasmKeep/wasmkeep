@@ -22,7 +22,7 @@ From the repository root:
 ```bash
 (cd sdks/typescript && npm ci)
 (cd examples/ts-page-views && npm ci && npm run build)
-cargo run -j 4 -p wasmkeep-cli -- serve examples/ts-page-views/front.wasm \
+cargo run -p wasmkeep-cli -- serve examples/ts-page-views/front.wasm \
   --actor leaf=examples/ts-page-views/leaf.wasm \
   --actor sum=examples/ts-page-views/sum.wasm \
   --actor directory=examples/ts-page-views/directory.wasm \

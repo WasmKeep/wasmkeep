@@ -12,7 +12,7 @@ named here, see the [metrics reference](reference/metrics.md); for what to alert
 | A response | The status, the short text body (`not ready`, `actor unavailable`, ...), `Retry-After`, and `x-wasmkeep-outcome: unknown` when the request may have run. |
 | The node's log | Warnings with the reason (`event not run`, `a signed hop refused`, `checking for a new deploy failed`); more at `RUST_LOG=debug`. What guests print is logged as target `wasmkeep::guest`. |
 | The metrics page | `wasmkeep_not_ready{reason}`, `wasmkeep_admission_refused_total{reason}`, `wasmkeep_failover_waits_total`, and the series named below. It is on `--metrics-listen`, a private port. |
-| `wasmkeep cluster status` and `wasmkeep cluster diagnose` | The nodes, their leases and what each is doing, read through the bucket ([Checking a cluster](cluster-operations.md#checking-a-cluster)). |
+| `wasmkeep cluster status` and `wasmkeep cluster diagnose` | The nodes, their leases and what each is doing, and whether the bucket does what a cluster needs, read through the bucket ([Checking a cluster](cluster-operations.md#checking-a-cluster)). |
 
 The public readiness answer gives no reason (the port faces clients); the reason is on the metrics
 page.
@@ -162,10 +162,12 @@ same words.
 | `shutting down` | A clean stop has begun | Nothing: the node leaves the balancer. |
 | `checking that no other process runs with this node id` | Start-up, a check against the bucket | Wait a heartbeat period or two. If it does not end, check the bucket. |
 | `another process runs with this node id` (for good) | Two processes share a node id | Give each process its own `--node-id`; stop the twin. |
-| `this node was fenced` (for good) | A peer fenced its lease after it stopped renewing, or an operator ran `wasmkeep cluster fence`. At start, with "first lease write ... without an answer": the node's first write may have reached the bucket with its reply lost, and was fenced or replaced before a retry got through (the same reason can come with another verdict, such as a twin's) | Find why it stopped renewing, or could not reach the bucket while starting (the bucket, a stalled host). The process exits; a supervisor starts the next one, under an instance of its own: systemd's `Restart=on-failure` ([one server](deploy/single-node.md#2-run-it-with-systemd)) or `serve --node-file`, which starts the app's runtime again in place. With no supervisor, start it again by hand: since 0.10.1 a node that hits this at start stays down, where it used to go on. |
+| `this node was fenced` (for good) | A peer fenced its lease after it stopped renewing, or an operator ran `wasmkeep cluster fence`. At start, with "first lease write ... without an answer": the node's first write may have reached the bucket with its reply lost, and was fenced or replaced before a retry got through (the same reason can come with another verdict, such as a twin's) | Find why it stopped renewing, or could not reach the bucket while starting (the bucket, a stalled host). The process exits; a supervisor starts the next one, under an instance of its own: systemd's `Restart=on-failure` ([one server](deploy/single-node.md#2-run-it-with-systemd)) or `serve --node-file`, which starts the app's runtime again in place. With no supervisor, start it again by hand: a node that hits this at start stays down. |
 | `this node's lease was released by another process` (for good) | Another process stopped cleanly under this id | As for a twin. |
 | `this node's lease object was deleted` (for good) | `nodes/<id>` was removed | Do not delete it by hand; restart the node. |
-| `an older version of WasmKeep runs with this node id`, `a node of an older WasmKeep version runs in this cluster`, `a live node of an older version (no multi-app) runs in this cluster` | A mixed-version cluster | Finish the upgrade, in the order of [Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep). |
+| `a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized` (for good) | A live node of the app is more than one minor version away, or the app's upgrade floor is more than one below this binary | Upgrade one minor version at a time, and finalize each: the log names the node, or the floor ([how](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize)). |
+| ``the app's generation floor does not say `markers none`: ...`` (for good) | An app of a bucket from before 0.10 whose per-actor markers were never cleaned | Clean it with a `wasmkeep` of 0.14: the log has the command ([more](cluster-operations.md#before-the-upgrade-to-011)). |
+| `a live node of an older version (no multi-app) runs in this cluster` | A node too old for a process of several apps is live | Finish the upgrade, in the order of [Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep). |
 | `this node's lease object holds something this version cannot read` | An unreadable object under this id | Check that the bucket prefix is the cluster's own; see the version notes under [Upgrade](cluster-upgrades.md#upgrading-wasmkeep). |
 | `this node's lease is being removed by cluster forget` (for good) | A `wasmkeep cluster forget` of this node id replaced its released lease with a mark and did not delete it | Run `wasmkeep cluster forget <node>` again, then start the node. |
 | `this node holds no lease` | The node has not written a lease yet | Wait; if it lasts, the bucket refuses writes. |
@@ -216,9 +218,9 @@ app no longer has. A bucket outage does not make a node behind: every node keeps
 | `sealed with key <id>, which this node does not hold` | The key is not the one that sealed the set | Give the right key, or both during a key change ([Secrets in the bucket](cluster-deploying.md#secrets-in-the-bucket)). |
 | `--access cannot be used with --app` | The app's access rules come with its deploys | Deploy the rules, then start without `--access`. |
 | `... with --app, the front comes with the app's deploy` | A front path was given with `--app` | Deploy the front: `wasmkeep deploy --front PATH`. |
-| `bucket <url>: ...` migration in progress, or no answer while checking its layout | The bucket is being migrated, or did not answer | Wait for the migration to end; check the bucket. See [Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep). |
+| `bucket <url>: ...` migration in progress, or no answer while checking its layout | The bucket is being migrated, or did not answer | Wait for the migration to end; check the bucket. A migration is of a bucket from before 0.4.0 ([upgrading before 0.15](deploy/upgrading-before-0.15.md)). |
 | A cluster node without `--cluster-listen` | The default `--cluster-plaintext refuse` needs a cluster listener | Add `--cluster-listen` and `--cluster-advertise`, or accept plaintext on a private network on purpose ([Running a cluster](cluster.md#flags)). |
-| A newer node started while a node of an older version is live on the prefix | A mixed-version cluster | Stop the older nodes first. |
+| A node of a version more than one minor away from a live node of the app, or from its upgrade floor | A skipped minor version | [Node not ready](#node-not-ready). |
 | `--blob-links presigned` and the bucket's start proof failed | The bucket cannot presign downloads as asked | Use `auto`, or fix the bucket ([Files](files.md)). |
 
 Every flag and its default is in the [CLI reference](reference/cli.md).
@@ -238,17 +240,9 @@ restored under another actor's name`.
   open (it reads the database's delete and alarm marks), and a move of Y answers busy on every
   attempt.
 - **Do:** remove the copied objects from Y's prefix in the bucket. Once Y's hold has ended (it
-  hibernates once idle, or drain the node), the next restore finds an empty history:
-  - With the app's upgrade floor at 0.15 or later (the floor that turns on the removal of ended
-    actors, [ADR 0054](adr/0054-ownership-records-that-are-removed.md)), that restore sets the
-    local copy aside itself, as `Y.db.replaced`, and Y serves again, empty.
-  - Below that floor, a restore over an empty history keeps the node's local database (as for one
-    from before the node joined a cluster), and that database is the copy. On every node that
-    restored Y, while Y is not held there, remove exactly these four files, the first being the
-    database file the log line names: `Y.db`, `Y.db-wal`, `Y.db-shm` and `Y.db.replica`. Never
-    remove the files named `Y.db.replaced*`: they are earlier copies a restore set aside and may
-    hold data found nowhere else; keep them, or move them out of the data directory. Never match
-    the files by a prefix of the name: another actor's file name can start with Y's.
+  hibernates once idle, or drain the node), the next restore finds an empty history: it sets the
+  node's local copy aside, as `Y.db.replaced`, and Y serves again, empty. Do not remove the files
+  named `Y.db.replaced*` without a look: they may hold data found nowhere else.
 
 ## Signature refusals
 

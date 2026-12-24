@@ -20,8 +20,8 @@ and in-place option. Its existing journal and
 exclusive-lock recovery rules still apply: stop the previous CLI and allow
 its outstanding bucket requests to expire before clearing an abandoned lock.
 
-Actor outcomes remain beside their request keys for the request TTL (one hour),
-then the node expires them. Reading an outcome does not consume it. After
+Actor outcomes remain beside their request keys for as long as a request may
+wait (one hour for a delete, 50 minutes for a restore), then the node expires them. Reading an outcome does not consume it. After
 expiry, an ID is unknown and nothing is filed. Unknown IDs never imply success
 and never authorize a new delete or restore.
 
@@ -36,11 +36,6 @@ Backup restore resumes must match the active journal nonce. Once the journal
 is gone, `apps/TENANT/APP/restored` answers done only if it holds that nonce;
 a missing or different marker makes the ID unknown. These app markers follow
 their existing lifecycle, rather than the actor request TTL.
-
-A 0.5.0 CLI reports a superseded delete as dropped and fails closed. A 0.5.0
-node neither recognises nor expires the `.superseded` key; an upgraded node
-is needed to expire it. Request bindings, capability negotiation and durable
-completion receipts are deferred to 0.6.0.
 
 ## Allocator policy
 

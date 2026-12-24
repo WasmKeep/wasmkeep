@@ -662,28 +662,6 @@ fn a_url_may_list_several_hosts_each_with_its_port() {
     assert!(!shown.contains("db"), "{shown}");
 }
 
-/// ADR 0032, section 2: the planned kinds are refused by name, naming the
-/// release that adds them, by the URL parser and by the manifest alike.
-#[test]
-fn a_planned_kind_is_refused_naming_its_release() {
-    use crate::secrets::{PLANNED_KINDS, planned_kind};
-    for (kind, release) in PLANNED_KINDS {
-        assert_eq!(planned_kind(kind), Some(*release));
-        let e = check_connection_url("main", &format!("{kind}://zq7user:Zq7Secret@zq7host/x"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains(&format!("a {kind} URL")) && e.contains(&format!("WasmKeep {release} adds")),
-            "{e}"
-        );
-        assert!(!e.contains("zq7") && !e.contains("Zq7"), "{e}");
-    }
-    assert_eq!(planned_kind("postgres"), None);
-    assert_eq!(planned_kind("oracle"), None);
-    // 0.15 carries every kind ADR 0032 plans.
-    assert_eq!(planned_kind("nats"), None);
-}
-
 /// ADR 0032, sections 4 and 9: the closed grammar of a MySQL URL, the
 /// parts the connector opens, and refusals that never quote the URL.
 #[test]

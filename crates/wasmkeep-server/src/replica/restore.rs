@@ -30,6 +30,31 @@ pub(super) fn history_bytes(
         .fold(0, u64::saturating_add)
 }
 
+/// The keys of `plan`'s objects among those `listed`, in the order they are
+/// applied.
+pub(super) fn plan_keys(plan: &Plan, listed: &[String]) -> Result<Vec<String>, ReplicaError> {
+    let mut keys = Vec::with_capacity(plan.segments.len() + 1);
+    if let Some(id) = plan.snapshot {
+        keys.push(snapshot_key(id));
+    }
+    if !plan.segments.is_empty() {
+        let listed: std::collections::HashMap<SegmentId, &String> = listed
+            .iter()
+            .filter_map(|k| {
+                let l = Listing::from_keys([k.as_str()]);
+                l.segments.first().map(|s| (s.id, k))
+            })
+            .collect();
+        for id in &plan.segments {
+            let key = listed
+                .get(id)
+                .ok_or_else(|| ReplicaError::Restore(format!("segment {id:?} vanished")))?;
+            keys.push((*key).clone());
+        }
+    }
+    Ok(keys)
+}
+
 /// A restore's reads are bounded, so one request the bucket leaves hanging
 /// cannot hold a takeover (one held a restore for 19.8 s in the
 /// real-bucket soak, under the client's 30 s per-request timeout). A read
@@ -581,15 +606,16 @@ struct Reading {
     /// Its listed size.
     size: u64,
     /// Whether it has its place under the node's limits on reads
-    /// ([`Turn`]).
-    has_turn: tokio::sync::watch::Receiver<bool>,
+    /// ([`Turn`]). `None`: it needs none, its bytes were read early.
+    has_turn: Option<tokio::sync::watch::Receiver<bool>>,
     /// Its time, as the read counts it.
     time: Arc<ReadTime>,
     task: AbortOnDrop<Result<bytes::Bytes, ReplicaError>>,
 }
 
 /// A task aborted when dropped (a restore that ends early, or is cut).
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+#[derive(Debug)]
+pub(super) struct AbortOnDrop<T>(pub(super) tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -638,6 +664,31 @@ pub(super) async fn bounded_get(
         time,
         turn,
         expected: false,
+        modified: None,
+        pause: READ_PAUSE,
+        last: String::new(),
+    };
+    bucket::read(store.as_ref(), location, rules).await
+}
+
+/// Reads the object at `location` that a listing showed as `listed`, before its
+/// actor is taken over ([`super::early`]): [`bounded_get`] of that size, ended
+/// also if the answer says that the object was modified at another second.
+pub(super) async fn early_get(
+    store: &Arc<dyn ObjectStore>,
+    location: &StorePath,
+    listed: &object_store::ObjectMeta,
+    time: &ReadTime,
+) -> Result<bytes::Bytes, ReplicaError> {
+    let rules = RestoreRead {
+        location,
+        max_object: listed.size,
+        cap: listed.size,
+        listed: Some(listed.size),
+        time,
+        turn: None,
+        expected: false,
+        modified: Some(listed.last_modified.timestamp()),
         pause: READ_PAUSE,
         last: String::new(),
     };
@@ -665,6 +716,7 @@ pub(super) async fn get_expected(
         time: &time,
         turn: None,
         expected: true,
+        modified: None,
         pause: READ_PAUSE,
         last: String::new(),
     };
@@ -682,6 +734,9 @@ struct RestoreRead<'a> {
     /// A read-back ([`get_expected`]): a body longer than declared ends
     /// the read.
     expected: bool,
+    /// An early read ([`early_get`]): when the listing says the object was last
+    /// modified (Unix seconds, all that an answer's header says).
+    modified: Option<i64>,
     /// The pause before the next resend of a refused attempt: twice as
     /// long each time.
     pause: std::time::Duration,
@@ -710,6 +765,14 @@ impl bucket::ReadRules for RestoreRead<'_> {
 
     fn accept(&self, answered: &object_store::ObjectMeta) -> Result<(), ReplicaError> {
         let (location, size) = (self.location, answered.size);
+        if self
+            .modified
+            .is_some_and(|at| at != answered.last_modified.timestamp())
+        {
+            return Err(ReplicaError::Restore(format!(
+                "{location}: modified since it was listed"
+            )));
+        }
         if let Some(listed) = self.listed
             && size != listed
         {
@@ -1016,8 +1079,8 @@ impl Replica {
         let listed = list_listed(&store, &prefix, Some(READ_IDLE)).await?;
         let keys: Vec<String> = listed.iter().map(|(k, _)| k.clone()).collect();
         let sizes: std::collections::HashMap<String, u64> = listed
-            .into_iter()
-            .map(|(key, meta)| (key, meta.size))
+            .iter()
+            .map(|(key, meta)| (key.clone(), meta.size))
             .collect();
         let listing = Listing::from_keys(keys.iter().map(String::as_str));
         let plan = plan_restore(&listing).map_err(|e| match e {
@@ -1138,7 +1201,7 @@ impl Replica {
             }
         }
         replica.checksum = replica
-            .download(&plan, &keys, &sizes, cluster, floor)
+            .download(&plan, &keys, &sizes, &listed, cluster, floor)
             .await?;
         Ok(replica)
     }
@@ -1215,10 +1278,10 @@ impl Replica {
         plan: &Plan,
         listed: &[String],
         sizes: &std::collections::HashMap<String, u64>,
+        metas: &[(String, object_store::ObjectMeta)],
         cluster: &Cluster,
         floor: Option<&Requirement>,
     ) -> Result<DbChecksum, ReplicaError> {
-        let mut keys = Vec::with_capacity(plan.segments.len() + 1);
         // Each object's position, and the database checksum after it once
         // applied: the replay's proof of an exact floor (ADR 0035).
         let mut chain: Vec<(SegmentId, Option<u64>)> = plan
@@ -1228,24 +1291,19 @@ impl Replica {
             .map(|id| (id, None))
             .collect();
         let mut applied_objects = 0usize;
-        if let Some(id) = plan.snapshot {
-            keys.push(snapshot_key(id));
-        }
-        if !plan.segments.is_empty() {
-            let listed: std::collections::HashMap<SegmentId, &String> = listed
+        let keys = plan_keys(plan, listed)?;
+        // What was read while the last owner was only suspected dead: each
+        // object stands in for its read if this listing shows the very same
+        // one, and decides nothing (ADR 0007, amendment of 2026-12-24).
+        let mut early = cluster.early_reads.take(&self.address);
+        let metas: std::collections::HashMap<&str, &object_store::ObjectMeta> = if early.is_some() {
+            metas
                 .iter()
-                .filter_map(|k| {
-                    let l = Listing::from_keys([k.as_str()]);
-                    l.segments.first().map(|s| (s.id, k))
-                })
-                .collect();
-            for id in &plan.segments {
-                let key = listed
-                    .get(id)
-                    .ok_or_else(|| ReplicaError::Restore(format!("segment {id:?} vanished")))?;
-                keys.push((*key).clone());
-            }
-        }
+                .map(|(key, meta)| (key.as_str(), meta))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
 
         // The time its reads are allowed; the deadline is moved back,
         // below, by what does not count against it ([`RESTORE_BUDGET`]).
@@ -1292,57 +1350,98 @@ impl Replica {
         // Its clock starts here, with its first read: creating the file
         // above is local work, not a wait for the bucket.
         let mut deadline = tokio::time::Instant::now() + allowed;
+        // Asks the bucket for one object, `ahead` the bytes read ahead with it.
+        let ask = |key: String, ahead: u64| {
+            let listed = sizes.get(&key).copied();
+            let size = listed.unwrap_or(0);
+            let store = Arc::clone(&self.store);
+            let location = StorePath::from(format!("{}{key}", self.prefix));
+            // Its time counts every byte read alongside it.
+            let time = Arc::new(ReadTime::new(ahead, Some(Arc::clone(&in_flight))));
+            let (has, has_turn) = tokio::sync::watch::channel(false);
+            let its_time = Arc::clone(&time);
+            let mut turn = Turn::new(size, Arc::clone(&in_flight), has, Arc::clone(&self.app));
+            let task = tokio::spawn(async move {
+                turn.take().await?;
+                let read = std::time::Instant::now();
+                // A sealed one is that much longer than its LTX file,
+                // which is held to the limit once it is known to be one.
+                let got = bounded_get(
+                    &store,
+                    &location,
+                    max_object.saturating_add(crate::sealed::OVERHEAD as u64),
+                    max,
+                    listed,
+                    &its_time,
+                    Some(&mut turn),
+                )
+                .await;
+                crate::metrics::METRICS
+                    .restore_read_seconds
+                    .observe(read.elapsed());
+                got
+            });
+            Reading {
+                key,
+                size,
+                has_turn: Some(has_turn),
+                time,
+                task: AbortOnDrop(task),
+            }
+        };
+        // The last segment of a chain is never one read early: no checksum
+        // after it would tell that it is another one from the same state. It is
+        // asked for now, while the early objects are applied.
+        let mut last = None;
+        if let Some(early) = early.as_mut()
+            && !plan.segments.is_empty()
+            && let Some(key) = keys.last()
+        {
+            early.leave(key);
+            last = Some(ask(key.clone(), sizes.get(key).copied().unwrap_or(0)));
+        }
         // Reads on tasks of their own, so they go on while an object is
         // applied; aborted if the restore ends early.
         let mut pending = keys.into_iter().peekable();
         let mut reading: std::collections::VecDeque<Reading> = std::collections::VecDeque::new();
         let mut ahead = 0u64;
+        // Those of `reading` that are read from the bucket: what was read
+        // early takes nothing of the read-ahead.
+        let mut asked = 0usize;
         loop {
             while let Some(key) = pending.peek() {
                 let listed = sizes.get(key).copied();
                 let size = listed.unwrap_or(0);
-                if !reading.is_empty()
-                    && (reading.len() >= READ_AHEAD
-                        || ahead.saturating_add(size) > READ_AHEAD_BYTES)
+                if let Some(asked_first) = last.take_if(|last| last.key == *key) {
+                    pending.next();
+                    ahead = ahead.saturating_add(size);
+                    asked += 1;
+                    reading.push_back(asked_first);
+                    continue;
+                }
+                let there = metas
+                    .get(key.as_str())
+                    .filter(|meta| meta.size <= max_object)
+                    .and_then(|meta| early.as_mut()?.take(key, meta));
+                if let Some(bytes) = there {
+                    reading.push_back(Reading {
+                        key: pending.next().unwrap_or_default(),
+                        size: 0,
+                        has_turn: None,
+                        time: Arc::new(ReadTime::new(size, None)),
+                        task: AbortOnDrop(tokio::spawn(async move { Ok(bytes) })),
+                    });
+                    continue;
+                }
+                if asked > 0
+                    && (asked >= READ_AHEAD || ahead.saturating_add(size) > READ_AHEAD_BYTES)
                 {
                     break;
                 }
                 let key = pending.next().unwrap_or_default();
                 ahead = ahead.saturating_add(size);
-                let store = Arc::clone(&self.store);
-                let location = StorePath::from(format!("{}{key}", self.prefix));
-                // Its time counts every byte read alongside it.
-                let time = Arc::new(ReadTime::new(ahead, Some(Arc::clone(&in_flight))));
-                let (has, has_turn) = tokio::sync::watch::channel(false);
-                let its_time = Arc::clone(&time);
-                let mut turn = Turn::new(size, Arc::clone(&in_flight), has, Arc::clone(&self.app));
-                let task = tokio::spawn(async move {
-                    turn.take().await?;
-                    let read = std::time::Instant::now();
-                    // A sealed one is that much longer than its LTX file,
-                    // which is held to the limit once it is known to be one.
-                    let got = bounded_get(
-                        &store,
-                        &location,
-                        max_object.saturating_add(crate::sealed::OVERHEAD as u64),
-                        max,
-                        listed,
-                        &its_time,
-                        Some(&mut turn),
-                    )
-                    .await;
-                    crate::metrics::METRICS
-                        .restore_read_seconds
-                        .observe(read.elapsed());
-                    got
-                });
-                reading.push_back(Reading {
-                    key,
-                    size,
-                    has_turn,
-                    time,
-                    task: AbortOnDrop(task),
-                });
+                asked += 1;
+                reading.push_back(ask(key, ahead));
             }
             let Some(Reading {
                 key,
@@ -1356,15 +1455,19 @@ impl Replica {
             };
             // What it waits for this object, its read having its place.
             let mut waited = std::time::Duration::ZERO;
-            // The read ended, or is about to: its place says no more.
-            let mut ended = false;
+            if has_turn.is_some() {
+                asked = asked.saturating_sub(1);
+            }
+            // The read ended, or is about to: its place says no more. So
+            // from the start for one that needs none.
+            let mut ended = has_turn.is_none();
             let read = loop {
                 // Waiting for the node's limit on reads is not the
                 // restore's time ([`RESTORE_BUDGET`]): before the read is
                 // asked for, or again after the pause before a resend
                 // ([`Turn`]). An error means the task ended, which the
                 // wait below reports.
-                if !ended {
+                if let Some(has_turn) = has_turn.as_mut().filter(|_| !ended) {
                     let queued = tokio::time::Instant::now();
                     ended = has_turn.wait_for(|has| *has).await.is_err();
                     deadline += queued.elapsed();
@@ -1378,11 +1481,17 @@ impl Replica {
                 // under way are aborted as `reading` is dropped.
                 let since = tokio::time::Instant::now();
                 let until = deadline + time.lifted();
+                let lost = async {
+                    match has_turn.as_mut() {
+                        Some(has_turn) => has_turn.wait_for(|has| !*has).await.is_err(),
+                        None => std::future::pending().await,
+                    }
+                };
                 let read = tokio::select! {
                     biased;
                     read = &mut task.0 => Some(read),
-                    lost = has_turn.wait_for(|has| !*has), if !ended => {
-                        ended = lost.is_err();
+                    over = lost, if !ended => {
+                        ended = over;
                         None
                     }
                     () = tokio::time::sleep_until(until) => None,

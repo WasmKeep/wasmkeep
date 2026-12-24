@@ -21,8 +21,8 @@ The tiers, the build classes and the WASI 0.3 states are defined in the
 
 | Tier | What WasmKeep promises |
 | --- | --- |
-| **Supported** | A full SDK; the counter, chat room and jobs app pass the shared tests in CI on every change, with pinned tools; measured numbers; no breaking SDK change without a deprecation. One Supported language is **Recommended**: the one to pick when you have no preference. |
-| **Experimental** | A counter passes the shared tests in nightly CI, but something Supported requires is missing; the row says what. No compatibility promise. |
+| **Supported** | A full SDK; the counter, chat room and jobs app pass the shared tests in CI, with pinned tools, on every push to `main` and before every release ([when each runs](language-support.md#supported)); measured numbers; no breaking SDK change without a deprecation. One Supported language is **Recommended**: the one to pick when you have no preference. |
+| **Experimental** | A counter passes the shared tests in the same CI job, but something Supported requires is missing; the row says what. No compatibility promise. |
 | **Partial / community** | A recipe or community SDK that passed the counter test once, with a named maintainer. Not in WasmKeep's CI. None today. |
 | **Unlisted (watch)** | No working actor today; the entry says what blocks it. |
 
@@ -44,7 +44,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 
 | Language | Tier | Class | How it becomes a component | WASI 0.3 | Why this tier |
 | --- | --- | --- | --- | --- | --- |
-| **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 81 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
+| **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 99 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
 | **TypeScript / JavaScript** | Supported (embedded runtime) | T | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | QuickJS: upstream (componentize-qjs 0.6; WasmKeep pins 0.5, built sync). StarlingMonkey: in progress | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
 | **Go (TinyGo)** | Supported | N | [Go SDK](../sdks/go); TinyGo 0.45 or newer `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 192 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
 | **Python** | Supported (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass, and outbound HTTP (`http.fetch`, `http.fetch_all`) passes the shared fetch tests. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)) |
@@ -54,6 +54,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 | **D** | Experimental | W | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Unknown | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. Missing for Supported: the batch helper for outbound HTTP, and numbers from `bench/run.sh` (see [D](#d)) |
 | **MoonBit** | Experimental | M | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | In progress upstream | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. Missing for Supported: the batch helper, numbers from `bench/run.sh`, and a year without a breaking upstream change (the language is pre-1.0) (see [MoonBit](#moonbit)) |
 | **C# / .NET** | Experimental (spike; embedded runtime) | N | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | In progress upstream | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK or chat room, and no published numbers yet (`bench/run.sh` measures it as `wasmkeep-csharp` when .NET is installed); every tool is preview (see [C#](#c-spike)) |
+| **Blood** | Experimental | W | [Blood SDK](../sdks/blood) over the C SDK; Blood 0.0.22 exactly (`scripts/install-blood.sh`, pinned), wasi-sdk, the WASI 0.1 adapter | None (its bindings have no async) | The [counter](../examples/blood-counter) passes, and so does its outbound HTTP, nightly; 69 KB. Missing for Supported: a chat room and a jobs app, WebSockets, actor calls, the batch helper and the pattern clients in its SDK, numbers from `bench/run.sh`, and a stable language: Blood is early pre-alpha, with known gaps in its ownership checker (see [Blood](#blood)) |
 
 ### WASI 0.3
 
@@ -76,7 +77,7 @@ Each SDK has the version of the server it is released with
 | C / C++ | `wasmkeep-c-sdk-0.18.3.tar.gz`, a file of the [release](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.3) | The build command in the archive's README ([C SDK](../sdks/c/README.md)) |
 | Zig | `wasmkeep-zig-sdk-0.18.3.tar.gz`, a file of the release | The build command in the archive's README ([Zig SDK](../sdks/zig/README.md)) |
 | Go (standard) | The same module as Go (TinyGo) | `componentize-go build` in the app's directory ([README](../sdks/go/README.md#standard-go)) |
-| D, MoonBit, C# | The repository's source at the release's tag | Each example's `build.sh` |
+| D, MoonBit, C#, Blood | The repository's source at the release's tag | Each example's `build.sh` |
 
 **Fronts** (an app's stateless `wasi:http` component, the
 `wasmkeep:actor/front` world, [ADR 0023](adr/0023-the-front.md)): Rust
@@ -125,7 +126,7 @@ the sum. Request bodies are written one after the other. Past the host's
 result is what a single fetch gives, in input order, and one failure
 does not fail the others. `fetch_langs` checks each helper against the
 same requests sent one at a time, and that the server has its requests
-open together. The helpers are new in `0.4.1`.
+open together.
 
 | Language | Several outbound requests at once |
 | --- | --- |
@@ -133,7 +134,7 @@ open together. The helpers are new in `0.4.1`.
 | TypeScript (both engines) | `http.fetchAll` |
 | Go (TinyGo) | `FetchAll` |
 | Python | `http.fetch_all` |
-| D, MoonBit | One request at a time (`fetchUrl`, `fetch_url`); no batch helper yet |
+| D, MoonBit, Blood | One request at a time (`fetchUrl`, `fetch_url`, `fetch`); no batch helper yet |
 | C, Zig | `wk_http_fetch_all`, `wk.fetchAll` |
 
 ### A database kept by one actor
@@ -143,7 +144,7 @@ The database pattern ([guide](database.md),
 handler (the class that owns the tables, with its migrations) and a
 client. Both speak one JSON format, byte for byte the same in every SDK
 that has it, and `db_langs` runs every client against every handler, on
-both TypeScript engines. New in `0.4.2`.
+both TypeScript engines.
 
 | Language | Database handler | Database client |
 | --- | --- | --- |
@@ -167,15 +168,15 @@ built, so they are unlisted until a counter passes
 
 ### Unlisted (watch)
 
-No working actor today. Rows were checked on 2026-12-15, except
-AssemblyScript, Lua and Javy, carried over from earlier checks, and Blood and
-Goose, whose documentation was read on 2026-12-24.
+No supported way today. Rows were checked on 2026-12-15, except
+AssemblyScript, Lua and Javy, carried over from earlier checks, and Goose
+and Rattle, looked at on 2026-12-24.
 
 | Language | What blocks it | What would unblock it |
 | --- | --- | --- |
 | Nim, Odin, Haskell | Nobody has built a counter. Nim compiles to C; Odin (LLVM) and Haskell (a WASI 0.1 backend) would call the C bindings through their foreign-function interface | A counter that passes the shared test, with a maintainer |
-| [Blood](https://github.com/anomalyco/blood) | Nobody has built a counter. It compiles to core WebAssembly modules, not components, and calls C, so the C bindings are the likely way. Early pre-alpha: no compatibility before its 1.0, and known gaps in its ownership checker | A counter that passes the shared test, then a language that stops changing under it |
-| [Goose](https://github.com/aardappel/goose) | Nobody has built a counter. It compiles to one C file, which could use the C SDK, but reserves 2 GB of address space for each of its data stacks by default, and a WebAssembly memory has 4 GB in all; its documentation names no WebAssembly target | A counter that passes the shared test with small stacks (`--stack-reserve`) |
+| [Goose](https://github.com/aardappel/goose) | It stops a data stack that outgrows its space with a protected memory page, which WebAssembly has not: 1.5 MB went into a 1 MB stack without an error. A counter over the C SDK passed the shared test once, with v2026.6; it is not in this repository | A limit on data stacks that does not need `mprotect` |
+| [Rattle](https://github.com/anthropics/rattle) | Its compiler and its proofs target x86-64 Linux only, and its authors call it a research preview that is not maintained. WebAssembly exists in [a community fork](https://github.com/davesnx/rattle-wasm) that builds without the proofs, for JavaScript hosts. Read on 2026-12-24, not tried | A maintained WebAssembly target that can import and export functions as a component needs |
 | Kotlin | Kotlin 2.4 has experimental component support, but its sample builds a WASI 0.1 module with the adapter, on a forked bindings generator, and it compiles to garbage-collected Wasm with exceptions | JetBrains shipping WASI 0.2 with an upstream generator, and WasmKeep enabling Wasm GC |
 | Java | No maintained path to a component: TeaVM removed its WASI backend, `wit-bindgen` removed its Java generator, GraalVM's Wasm output targets browsers and Node | A maintained compiler and bindings generator |
 | Scala, OCaml | Compile to garbage-collected Wasm; WasmKeep's Wasmtime is built without Wasm GC, and the component model cannot pass GC data yet | Enabling Wasm GC in WasmKeep (its own decision: an ADR, benchmarks, pool sizing) |
@@ -196,10 +197,11 @@ The same counter, as built by each example's `build.sh` (sizes on disk; see
 | --- | --- |
 | Zig | 30 KB |
 | MoonBit | 49 KB |
-| Rust | 81 KB |
+| C | 63 KB |
+| Blood | 69 KB |
 | D | 88 KB |
+| Rust | 99 KB |
 | Go (TinyGo) | 192 KB |
-| C | 170 KB |
 | C# | 929 KB (NativeAOT, debug sections stripped) |
 | TypeScript | 1.7 MB (QuickJS engine, the default) |
 | Go (standard) | 2.75 MB (componentize-go; Go's runtime) |
@@ -261,9 +263,6 @@ What does not work, or works differently, on QuickJS:
   JavaScript work ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)).
   The counter spends little time in JavaScript, so there QuickJS wins on
   instantiation and the host.
-- **Not covered by the shared tests:** `execDurable` from TypeScript on
-  either engine (`actors.call` is, through the jobs app's key-value and
-  queue clients). Alarms were checked by hand on QuickJS.
 
 ## Go
 
@@ -282,8 +281,7 @@ provides them inert (no directories).
 
 An app adds the module with `go get
 github.com/wasmkeep/wasmkeep/sdks/go@v0.18.3`: the module carries the
-server's version number. The `wasmkeep` package starts at `v0.2.0`
-(`v0.1.0` has only the clients); see the SDK's
+server's version number; see the SDK's
 [Install](../sdks/go/README.md#install).
 
 The [counter](../examples/go-counter), [chat room](../examples/go-chat-room)
@@ -299,7 +297,7 @@ Trade-offs:
 - **TinyGo, not Go.** TinyGo compiles most of the standard library, not
   all of it (its documentation lists which packages build); the SDK keeps
   to packages it handles well (no `fmt` or reflection).
-- **Size.** 192 KB for the counter, a little over twice Rust's;
+- **Size.** 192 KB for the counter, about twice Rust's;
   `strconv`'s number parsing alone adds about 50 KB, so the SDK reads
   integers from SQLite without it.
 - **What the host writes is copied.** Strings, lists and rows the host
@@ -460,6 +458,23 @@ What is missing:
   (`wasm-tools strip --all`, which `build.sh` runs): NativeAOT compiles
   the runtime and the garbage collector in.
 
+## Blood
+
+[Blood](https://github.com/anomalyco/blood) compiles to a WASI 0.1 module and
+links C, so the [Blood SDK](../sdks/blood) goes through the C SDK, as Zig's
+does; a small C file between the two passes only numbers and byte slices.
+The SDK has storage, the alarm, the actor's address, `env` and outbound HTTP
+(`fetch`). Its [README](../sdks/blood/README.md) starts from nothing and
+lists the traps.
+
+The [counter](../examples/blood-counter) passes the shared test and `fetch`
+gives the Rust SDK's answers, in a nightly job of their own. Use it to try
+the language, not for data you need to keep: Blood is early pre-alpha, a new
+release comes every day or so and may break your code, and its authors say
+the ownership checker still accepts some unsafe programs. Such a bug can
+damage the data of the actor it runs in, but not another actor's nor the
+node's: each has its own WebAssembly sandbox.
+
 ## Versions
 
 The SDKs carry the server's version: one number for the `wasmkeep` binary,
@@ -467,54 +482,26 @@ the Rust crate and every other SDK manifest, changed together. Use the SDK
 with the same version as the server you run: other pairings are not
 tested.
 
-| SDK | Server | WIT package |
-| --- | --- | --- |
-| 0.9.0 | 0.9.0 | `wasmkeep:actor@0.2.0` (same package version) |
-| 0.8.1 | 0.8.1 | `wasmkeep:actor@0.2.0` (same package version) |
-| 0.8.0 | 0.8.0 | `wasmkeep:actor@0.2.0` (same package version) |
-| 0.7.0 | 0.7.0 | `wasmkeep:actor@0.2.0` (same package version; `on-alarm` keeps the alarm it sets) |
-| 0.6.0 | 0.6.0 | `wasmkeep:actor@0.2.0` (same package version; `blobs` added as an interface) |
-| 0.5.1 | 0.5.1 | `wasmkeep:actor@0.2.0` |
-| 0.5.0 | 0.5.0 | `wasmkeep:actor@0.2.0` |
-| 0.4.2 | 0.4.2 | `wasmkeep:actor@0.2.0` |
-| 0.4.1 | 0.4.1 | `wasmkeep:actor@0.2.0` |
-| 0.4.0 | 0.4.0 | `wasmkeep:actor@0.2.0` |
-| 0.3.0 | 0.3.0 | `wasmkeep:actor@0.2.0` |
-| 0.2.0 | 0.2.0 | `wasmkeep:actor@0.2.0` |
-| 0.1.0 | 0.1.0 | `wasmkeep:actor@0.2.0` |
-
-`0.2.0` is the first version on the registries (crates.io, npm, PyPI);
-`0.1.0` was used from a clone of the repository. That the SDK and the WIT
-package both read `0.2.0` in the `0.2.0` row is a coincidence.
+Every release so far targets `wasmkeep:actor@0.2.0`. That one SDK version
+was also `0.2.0` is a coincidence.
 
 The WIT package version is another number: it is the version of the
 interface between a component and the host
 ([`actor.wit`](../crates/wasmkeep-wit/wit/actor.wit)), and changes only when
-what it already has changes. An addition keeps it: `0.4.0` added the
-worlds `front` and `front-core` and the interface `calls` under
-`wasmkeep:actor@0.2.0`, `0.4.2` the function
-`storage.delete-self-durable`, and `0.5.0` the function
-`storage.flush`; a component built before links as it did
-([ADR 0023](adr/0023-the-front.md),
-[ADR 0025](adr/0025-calling-several-actors-at-once.md),
-[ADR 0028](adr/0028-actors-that-end.md),
-[ADR 0034](adr/0034-batched-plain-writes.md)). A component that imports an
-addition needs a host that has it: TypeScript and Python components
-import the whole `storage` interface, so those built with the `0.4.2`
-SDK need a `0.4.2` node even when they never call the new function, and
-those built with the `0.5.0` SDK a `0.5.0` node. Rust, Go, C and Zig
-components import only what they call.
+what it already has changes. An addition keeps it, and a component built
+before the addition links as it did. A component that imports an addition
+needs a node that has it. TypeScript and Python components import the
+whole `storage` interface, so they import a new storage function even when
+they never call it; Rust, Go, C and Zig components import only what they
+call.
 
-From `0.5.0` on, `wasmkeep deploy` checks this before it
-writes anything: it reads each component of the version, and refuses one
-that imports `storage.flush` while a live node of the app does not
-announce the capability word `flush`, or one that imports
-`storage.delete-self-durable` while a live node does not announce `ends`
-(nodes of `0.4.1` and before), naming those nodes. Upgrade every node of
-the app, then deploy. What the check cannot see is in
+`wasmkeep deploy` checks this before it writes anything: it reads each
+component of the version, and refuses one that imports what a live node of
+the app does not have, naming that node. Upgrade every node of the app,
+then deploy. What the check cannot see is in
 [cluster](cluster-upgrades.md#rolling-upgrades-and-new-storage-functions).
 
-`wasmkeep new` (from `0.4.2` on) writes Rust and TypeScript
+`wasmkeep new` writes Rust and TypeScript
 projects, pinned to its own version
 ([Starting a project](tutorials/first-actor.md#starting-a-project-with-wasmkeep-new));
 the other languages are to come, and start from their examples until then.
@@ -559,11 +546,11 @@ one language. The other SDKs keep no pattern tables of their own.
 ([ADR 0047](adr/0047-aggregation-trees-on-the-directory.md)) and the
 sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) keep their
 node classes (leaf, sum, shard, keeper, directory) in Rust or TypeScript.
-From 0.16 the Go and Python SDKs also have their callers: `directory` (a
+The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 (`kv.NewMapped` in Go, `kv.MapClient` in Python) and `shard.Admin`
-([Go](kv-and-queues.md#go), [Python](kv-and-queues.md#python)); from 0.17
-the C and Zig SDKs too (`wk_directory`, `wk_aggregate`, `wk_kv_map` and
+([Go](kv-and-queues.md#go), [Python](kv-and-queues.md#python)), and so do
+the C and Zig SDKs (`wk_directory`, `wk_aggregate`, `wk_kv_map` and
 `wk_shard_admin` in C; `wk.directory`, `wk.aggregate`, `wk.kv.MapClient`
 and `wk.shard.Admin` in Zig: [C](kv-and-queues.md#c),
 [Zig](kv-and-queues.md#zig)). An app in these languages deploys the Rust or
@@ -615,12 +602,12 @@ WasmKeep-specific in the binary format. Generate bindings from
 
 If your toolchain only builds WASI 0.1 core modules, build a **reactor**
 module (no `_start`) that already contains those bindings, and turn it
-into a component with
-[`scripts/componentize-core.sh`](../scripts/componentize-core.sh), which
-applies the WASI 0.1 adapter of the Wasmtime version WasmKeep uses; that
-is how the Zig and D SDKs build (C and C++ link with wasi-sdk's `wasm32-wasip2` target instead, which writes the component itself). The adapter serves your language's
+into a component with `wasmkeep build module.wasm -o actor.wasm`. It
+applies the WASI 0.1 adapter the binary carries, then runs the checks a
+deploy runs on the result
+([what it does and does not do](language-support.md#4-tools-are-open-to-every-language)).
+The Zig and D SDKs build with a script that applies the same adapter,
+[`scripts/componentize-core.sh`](../scripts/componentize-core.sh) (C and C++ link with wasi-sdk's `wasm32-wasip2` target instead, which writes the component itself). The adapter serves your language's
 own system calls only: it does not add the actor's hooks or imports, and
-nothing stubs what is missing. A `wasmkeep build` command that does this
-and checks the result against the world is planned
-([what it will and will not do](language-support.md#4-tools-are-open-to-every-language)).
+nothing stubs what is missing.
 `wasmkeep deploy` checks every component, however it was built.

@@ -81,6 +81,18 @@ pub fn skew<'a>(this: Minor, live: impl IntoIterator<Item = &'a NodeInfo>) -> Ve
 /// floor is below N-1, since the upgrade before this one was never
 /// finalized. An app with no registered node passes: nothing ran it.
 ///
+/// So a node may meet the data of any older version, in an app that no node
+/// is registered for, and what reads or refuses it stays although no node of
+/// that version can run beside this one:
+/// - the layout before 0.4.0 ([`crate::legacy_layout`], the server's
+///   `local_layout`, the CLI's `require_rooted`);
+/// - `cluster forget` without a mark, below the floor 0.9 ([`forget_gate`]);
+/// - the gates of this module on the floors 0.10 to 0.17, and their words,
+///   which the nodes of the version before this one read too;
+/// - move requests without an id (before 0.14, [`crate::control`]), the
+///   assets index `wasmkeep-assets 1`, and the empty entries of `ended/`
+///   (0.15, [`crate::removal`]).
+///
 /// `live_at_this` names the live nodes of the app that run `this` minor
 /// version (the asking node left out). One is there when the app's first
 /// node of `this` started with nothing registered (an app with state but

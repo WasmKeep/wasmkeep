@@ -1,4 +1,4 @@
-//! Watch (examples/watch), the dogfood app, end to end on one node: a
+//! Watch (examples/watch) end to end on one node: a
 //! monitor checks a target over outbound HTTP on its alarm, goes down and
 //! up with it, and the hub delivers one alert per change to a webhook.
 

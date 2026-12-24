@@ -62,9 +62,7 @@ creates. `serve` creates a missing `--data-dir` with mode 0700 and warns at
 start when an existing one is open to other accounts; it never changes the
 mode of a directory that exists. The cache directory holds native code the
 server runs: it loads from it only while the directory and its files belong
-to the service's user and no one else can write to them. To tighten an
-install made before 0.8, see
-[Upgrading an existing install to 0.8](#upgrading-an-existing-install-to-08).
+to the service's user and no one else can write to them.
 
 Copy your components (built as in each SDK's README) into
 `/var/lib/wasmkeep/classes/`. The unit below serves two: the counter, which
@@ -182,8 +180,7 @@ created above). If you move `--data-dir` or `--cache-dir`, change
 `ReadWritePaths` with it; to listen on port 80 or 443 yourself, without
 the proxy, add `AmbientCapabilities=CAP_NET_BIND_SERVICE` and the same
 capability to `CapabilityBoundingSet`. `systemd-analyze security wasmkeep`
-shows what the unit still allows. Units written from an earlier version
-of this page can take these lines as they are.
+shows what the unit still allows.
 
 ## 3. Put a reverse proxy in front
 
@@ -228,7 +225,7 @@ CLASS=internal` keeps a class away from outside requests entirely.
 
 Actors' outbound HTTP reaches public addresses only, and not this
 machine's own, even public: a service closed only by the provider's
-firewall would answer them. With the proxy below on this machine, that
+firewall would answer them. With the proxy above on this machine, that
 includes the app's own public URL. If they must call a
 service on this machine or your private network, allow it explicitly, as
 narrowly as you can: `--allow-outbound 10.0.5.20` (repeatable; ranges like
@@ -243,7 +240,7 @@ opens one, for a mail relay your actors call over HTTP.
 
 Each actor is one SQLite file:
 `<data-dir>/state/<tenant>/<app>/actors/<class>/<name>.db` (`default/default`
-without `--app`; `<data-dir>/actors/<tenant>/...` before 0.4.0). Two ways to
+without `--app`). Two ways to
 keep copies:
 
 **Continuous, to a bucket (recommended).** Run the node as a one-node
@@ -290,7 +287,7 @@ backup, which is safe while the server runs:
 
 ```bash
 cd /var/lib/wasmkeep/data
-find actors -name '*.db' | while read -r db; do
+find state -name '*.db' | while read -r db; do
   mkdir -p "/backup/$(dirname "$db")"
   sqlite3 "$db" ".backup '/backup/$db'"
 done
@@ -308,28 +305,6 @@ A plain `cp` of a live database can produce a corrupt copy.
   within seconds, actor by actor (see [Running a cluster](../cluster-deploying.md#deploying)).
 - **New WasmKeep binary**: install it and restart. Open WebSockets are
   closed; clients reconnect.
-
-### Upgrading an existing install to 0.8
-
-0.8.0 refuses files and directories that
-other accounts can reach. An install made from an earlier version of this
-page needs these once, before the first start of the new binary (the
-service stopped):
-
-```bash
-# data and cache: the service's alone
-sudo chown -R wasmkeep:wasmkeep /var/lib/wasmkeep/data /var/lib/wasmkeep/cache
-sudo chmod 700 /var/lib/wasmkeep/data /var/lib/wasmkeep/cache
-# env files: root's, readable by the service's group, never writable by it
-sudo chown root:wasmkeep /etc/wasmkeep/*.env
-sudo chmod 640 /etc/wasmkeep/*.env
-# the secrets key, if you use one: the service's, 0600
-sudo chmod 600 /etc/wasmkeep/secrets.key
-```
-
-Then add `UMask=0077` to the unit (as above), `sudo systemctl daemon-reload`,
-and restart. An env file the server will not accept stops the start. The full list of changes is in
-[upgrading to 0.8.0](upgrading-to-0.8.md).
 
 ## Sizing
 

@@ -253,7 +253,7 @@ impl ActorService {
         self.inner.note_handed(address, at);
         // An earlier time already registered here stays.
         self.inner.alarms.set_if_earlier(address.clone(), at);
-        text_response(StatusCode::OK, "armed\n")
+        text_response(StatusCode::OK, crate::cluster::ALARM_ARMED)
     }
 }
 

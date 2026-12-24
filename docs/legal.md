@@ -40,7 +40,7 @@ inherit when they build actors. The dependency list is kept current by
 
 ## Dependencies
 
-All Rust dependencies (`Cargo.lock`, about 400 crates) are under permissive
+All Rust dependencies (`Cargo.lock`, about 470 crates) are under permissive
 licenses: MIT, MIT-0, Apache-2.0 (some WITH LLVM-exception), BSD-2/3-Clause,
 0BSD, ISC, Zlib, Unicode-3.0, Unlicense, BSL-1.0, CC0-1.0 and
 CDLA-Permissive-2.0 (the Mozilla CA list in `webpki-roots`). None is
@@ -49,8 +49,11 @@ copyleft. SQLite (bundled by `rusqlite`) is in the public domain.
 `scripts/licenses.sh` lists every crate with its license and fails on one
 outside that set. `cargo deny check` ([deny.toml](../deny.toml)) checks the
 same set, refuses crates from other registries or git, and fails on known
-vulnerabilities (RustSec); its one accepted advisory is `bincode` being
-unmaintained, reached only by the simulation tool. Run both before a
+vulnerabilities (RustSec), but for the advisories `deny.toml` accepts, each
+with its reason: `bincode`, `chrono` and `humantime` are unmaintained (the
+first is reached only by the simulation tool, the others through the bucket
+client).
+Run both before a
 release. The list is an inventory: it does not contain the notices
 themselves. A binary distribution must also carry each dependency's
 copyright lines, NOTICE contents and license texts (Apache-2.0 and MIT
@@ -85,13 +88,13 @@ target. SQLite is built from a copy of `libsqlite3-sys` with a few changes
 ([`vendor/libsqlite3-sys`](../vendor/libsqlite3-sys/README.md)): the SBOM has
 it under the published release's address, with the changes named as a patch.
 
-The CLI alone uses `parquet` 60.1.0 (Apache-2.0) for the change-feed
-writer (ADR 0039, slice F1): it writes Parquet, the file format DuckDB
+The CLI alone uses `parquet` 60.2.0 (Apache-2.0) for the change-feed
+writer (ADR 0039): it writes Parquet, the file format DuckDB
 and every warehouse read; no smaller maintained writer exists.
 It sets `default-features = false` and enables **no optional features**:
 the column writer and reader need neither Arrow arrays nor a compression
 codec. Files are uncompressed; no Arrow array crates or codec dependencies
-are added. The licence allow-list is unchanged. The `wasmkeep feed` command uses this writer.
+are added.
 
 Development-only tools, never part of WasmKeep: workerd (Apache-2.0, in
 `bench/workerd`), the Go LTX conformance tool, wasm-tools and wit-bindgen
@@ -109,9 +112,10 @@ running it on your own servers) carries that runtime's license:
 | TypeScript (default) | QuickJS-ng and componentize-qjs's runtime crates, via componentize-qjs | MIT (QuickJS-ng); Apache-2.0 (componentize-qjs); MIT, Apache-2.0, BSD-3-Clause, ISC, Unicode-3.0, Zlib (the crates) |
 | TypeScript (`--engine starlingmonkey`) | SpiderMonkey, via StarlingMonkey and ComponentizeJS | **MPL-2.0** (SpiderMonkey): distributing the component requires making SpiderMonkey's source available; Apache-2.0 (StarlingMonkey, ComponentizeJS) |
 | Python | CPython (with expat, libmpdec, HACL*, zlib and SQLite) and componentize-py's runtime crates, via componentize-py | PSF License (keep its notice); MIT, BSD-2-Clause, Zlib, public domain (SQLite); Apache-2.0 and MIT (the crates) |
-| C, Zig | wasi-libc | MIT / Apache-2.0 / CC0 |
-| Go | the TinyGo runtime | BSD-3-Clause |
-| All (except Rust and Go) | the WASI 0.1 adapter (Wasmtime) | Apache-2.0 WITH LLVM-exception |
+| C, Zig, D | wasi-libc | MIT / Apache-2.0 / CC0 |
+| Go (TinyGo) | the TinyGo runtime | BSD-3-Clause |
+| Go (standard) | the Go runtime and standard library | BSD-3-Clause |
+| TypeScript, Python, Go (standard), Zig, D | the WASI 0.1 adapter (Wasmtime) | Apache-2.0 WITH LLVM-exception |
 
 Running components on your own servers (the normal use of WasmKeep) is not
 distribution.

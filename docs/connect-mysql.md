@@ -20,7 +20,7 @@ In the [project file](project-file.md):
 
 ```toml
 [connections.main]
-kind = "mysql"                  # 0.15 and later
+kind = "mysql"
 classes = ["orders", "_front"]  # who may call it; "_front" is the front
 pool = 5                        # connections per node (default 5)
 max-rows = 10000                # optional, at most the default
@@ -40,13 +40,6 @@ Anything else is refused when the secret is set, naming the binding and
 the reason, never a part of the URL. Up to eight hosts may be listed,
 separated by commas (`user:password@db1:3306,db2/shop`): see
 [Failover](#failover).
-
-`kind = "mysql"`, a `mysql://` URL and a component that calls the
-connector (it imports `wasmkeep:connect/mysql`) are accepted only once
-every node of the app runs 0.15 or later, announces `connect-mysql`, and
-the app's upgrade floor is at 0.15 (`wasmkeep cluster upgrade finalize`):
-a node of 0.14 cannot read such a version at all, nor link such a
-component. Before that the deploy is refused, naming what blocks.
 
 ## Call it
 

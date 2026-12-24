@@ -114,7 +114,7 @@ node's actors with `actors.call`:
   (unknown class, invalid name, the actor's own error) reaches the client
   as an HTTP error (404, 400, 403 with the actor's reason), never as a
   socket that opens and closes. Sockets at `/actor/<class>/<name>` are
-  outside, as before: an actor whose class is `internal` therefore knows
+  outside: an actor whose class is `internal` therefore knows
   every socket it has came through the front.
 - **Channels** ([ADR 0050](adr/0050-channels-several-actors-over-one-websocket.md),
   see [WebSockets](#channels-several-actors-over-one-socket)). A
@@ -268,8 +268,7 @@ Each actor owns one SQLite database. Nothing else can read or write it.
   for all of them (none when nothing is pending), or one fsync on a single
   node. It is refused with `not-allowed` inside a transaction, and an
   `internal` means those writes are not known to be durable: fail the
-  request. A component that imports it needs a node of the release that
-  has it ([languages](languages.md#versions)).
+  request.
 - **A class's mode of writes.** By default (`strict`) an event's plain
   writes are uploaded before the actor's next event starts. A class
   deployed with `writes = "batched"` (or `deploy --writes CLASS=batched`)
@@ -283,8 +282,9 @@ Each actor owns one SQLite database. Nothing else can read or write it.
   `exec-durable` and `flush` keep their guarantee and cost up to one more
   round trip; their `internal` starting `not durable: still uploading`
   means the wait ran out at the event's wall less one second while the
-  upload went on, the writes kept here. Batched writes are available in
-  every build; a class stays strict unless its version says `batched`.
+  upload went on, the writes kept here. A third mode, `peer-held`,
+  acknowledges a durable write once a second node holds it
+  ([what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
 - A database is capped at 1 GB by default; past that, writes fail with
   `quota-exceeded` and reads still work.
 - Values (text and blobs) are capped at 16 MiB. Each `query` also has a
@@ -539,8 +539,9 @@ Several nodes can share one S3-compatible bucket. Each actor then runs on
 exactly one node at a time, recorded in the bucket and kept by that node's
 own lease; requests that reach another node are forwarded, and each actor's
 writes are replicated to the bucket after every event. A node that stops
-cleanly hands its actors over at once; if a node dies, they move to another
-node in about 15 to 21 s, with no acknowledged durable write lost. See
+cleanly hands its actors over at once; if a node dies, they are free 15 to
+about 21 s after its last heartbeat and are then restored on another node, with
+no acknowledged durable write lost. See
 [Running a cluster](cluster.md) for how it works,
 [When a node dies, and how it scales](failover-and-scaling.md) for what
 callers see meanwhile and what adding nodes does, and
@@ -608,7 +609,8 @@ tenant's actors. Many toolchains import `wasi:filesystem` and
 `wasi:sockets` whether or not the code uses them, so components that do
 still load, but those interfaces reach nothing: no directory is opened to
 the guest, and every socket and name lookup is refused (tested from inside
-a guest). The only way out is outbound HTTP.
+a guest). The only ways out are outbound HTTP and the
+[connections](connections.md) the app declares to its databases and brokers.
 
 Outbound HTTP reaches **public addresses only**. Loopback, private networks
 (`10/8`, `172.16/12`, `192.168/16`), IPv6 outside global unicast,

@@ -41,7 +41,8 @@ const utf8 = new TextEncoder();
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Parses one flat JSON object as the protocol allows it: string keys,
- * each once, at most eight; every value a string or an integer. */
+ * each once, at most eight; every value a string or an integer. A frame of
+ * another shape is a v2's, under a token of its own (ADR 0050, section 2). */
 function parseObject(text: string): Map<string, string | number> {
     if (utf8.encode(text).length > MAX_CONTROL) throw protocolError("a control frame over 16384 bytes");
     let i = 0;

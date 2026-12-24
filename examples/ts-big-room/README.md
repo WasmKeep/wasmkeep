@@ -14,7 +14,7 @@ From the repository root:
 ```bash
 (cd sdks/typescript && npm ci)
 (cd examples/ts-big-room && npm ci && npm run build)
-cargo run -j 4 -p wasmkeep-cli -- serve examples/ts-big-room/front.wasm \
+cargo run -p wasmkeep-cli -- serve examples/ts-big-room/front.wasm \
   --actor room=examples/ts-big-room/room.wasm \
   --actor pusher=examples/ts-big-room/pusher.wasm \
   --actor edge=examples/ts-big-room/edge.wasm \
@@ -85,4 +85,5 @@ time cargo nextest run --build-jobs 4 --test-threads 4 -p wasmkeep-server \
 
 The fixture uses one-second scaling hysteresis to keep the test bounded; it
 checks every retained number and 4801/4802 recovery. This is a correctness test,
-not a throughput benchmark or the real-bucket 10,000-client proof (R7/R8).
+not a throughput benchmark: rooms of 3,000 to 6,000 clients on a real bucket
+are [measured apart](../../docs/benchmarks.md#a-big-room-on-three-nodes-0100).

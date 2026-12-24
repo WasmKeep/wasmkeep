@@ -14,7 +14,7 @@ One small JSON document, a minute after the node starts and then once a
 day, as an HTTP POST:
 
 ```json
-{"schema":1,"version":"0.9.0","os":"linux","arch":"x86_64","cluster":true,"classes":"1-9","resident_actors":"10-99"}
+{"schema":1,"version":"0.18.2","os":"linux","arch":"x86_64","cluster":true,"classes":"1-9","resident_actors":"10-99"}
 ```
 
 | Field | Meaning |
@@ -38,7 +38,7 @@ is logged at debug level and never affects serving.
 
 ## Where it goes
 
-Nowhere yet: the project does not run a collector, so in current builds
+Nowhere: the project does not run a collector, so
 `--usage-ping` logs that it has no endpoint and sends nothing. When a
 collector exists, its address will be built into the release and listed
 here.

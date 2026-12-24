@@ -608,6 +608,9 @@ pub(crate) struct Metrics {
     /// One object a restore read from the bucket (a segment or a
     /// snapshot), from its request to its last byte, resends included.
     pub(crate) restore_read_seconds: Histogram,
+    /// Objects read before their actor was taken over, by `outcome`: `read`,
+    /// then `used` by a restore or `dropped`.
+    pub(crate) early_objects: Family<AtomicU64>,
     /// Restores from the bucket that failed or ran out of time: the event
     /// that woke the actor was refused, and the next one restores again.
     pub(crate) restore_failures: AtomicU64,
@@ -1663,13 +1666,15 @@ pub(crate) const BLOB_SWEEP_OUTCOMES: [&str; 6] = [
     "old_epoch",
 ];
 /// `outcome` of `wasmkeep_blob_node_link_requests_total`.
-pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 6] = [
+pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 8] = [
     "ok",
     "expired",
     "bad_token",
     "wrong_app",
     "exists",
     "wrong_size",
+    "busy",
+    "slow",
 ];
 
 /// Counts a sweep record of the app `app` names acted on.
@@ -1880,7 +1885,7 @@ pub(crate) const FRONT_CALL_OUTCOMES: [&str; 4] = ["ok", "busy", "timeout", "fai
 /// [`crate::ActorService::not_ready`], of the cluster's readiness and the
 /// words of a stopped node. A reason not listed here is still rendered
 /// while it holds; a test keeps the list complete.
-pub(crate) const NOT_READY_REASONS: [&str; 23] = [
+pub(crate) const NOT_READY_REASONS: [&str; 25] = [
     "shutting down",
     "checking that no other process runs with this node id",
     "another process runs with this node id",
@@ -1892,6 +1897,8 @@ pub(crate) const NOT_READY_REASONS: [&str; 23] = [
     "this node holds no lease",
     "the bucket does not enforce conditional writes",
     "the app's upgrade floor is above this node's version, or unreadable",
+    "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
+    "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",
     "cluster secret not loaded",
     "a live node of an older version (no multi-app) runs in this cluster",
     "bucket unreachable (node lease not renewed)",
@@ -1918,6 +1925,9 @@ impl Metrics {
                 m.failover_waits
                     .get(&[("kind", kind), ("outcome", outcome)]);
             }
+        }
+        for outcome in ["read", "used", "dropped"] {
+            m.early_objects.get(&[("outcome", outcome)]);
         }
         for outcome in ["ok", "error"] {
             m.trace_exports.get(&[("outcome", outcome)]);

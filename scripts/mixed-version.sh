@@ -567,7 +567,7 @@ export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1 \
   AWS_ENDPOINT=http://127.0.0.1:$moto_port AWS_ALLOW_HTTP=true
 
 # Env file and secrets key in the documented layout: mode 600, the
-# service's own (docs/deploy/three-nodes.md, upgrading-to-0.8.md).
+# service's own (docs/deploy/three-nodes.md).
 mkdir -m 700 "$run/etc"
 # chmod as well as the umask: a default ACL on the directory wins over it.
 (umask 077; printf 'MV_ENV=from-env-file\n' > "$run/etc/t.env"); chmod 600 "$run/etc/t.env"

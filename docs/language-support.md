@@ -40,7 +40,7 @@ How a toolchain produces a component decides what a developer has to do and what
 | **N: native target** | The compiler or its linker writes a component, and the language's runtime calls WASI 0.2 (or 0.3) directly | The language toolchain | Rust (`wasm32-wasip2`), C / C++ (wasi-sdk's `wasm32-wasip2`), Go on TinyGo (`-target=wasip2`), C# (componentize-dotnet, NativeAOT-LLVM) |
 | **T: component-aware tool** | One tool embeds a runtime or wraps the build, and emits the component and its bindings. Several run the preview1 adapter **internally** | The tool's maintainers | TypeScript (componentize-qjs, ComponentizeJS), Python (componentize-py), standard Go (componentize-go) |
 | **M: no-WASI module** | The toolchain builds a core module with no WASI imports; `wasm-tools component embed` and `component new` wrap it without an adapter. It still needs bindings and the WIT metadata | The language toolchain plus `wasm-tools` | MoonBit |
-| **W: WasmKeep-wrapped** | The toolchain builds a WASI 0.1 reactor module that already contains the bindings; **WasmKeep's tooling** applies the preview1 adapter it pins and checks the result | WasmKeep: the adapter is pinned per release and its output is covered by the shared tests in CI | Zig, D (the SDKs' build scripts over `scripts/componentize-core.sh`); `wasmkeep build` will replace the scripts |
+| **W: WasmKeep-wrapped** | The toolchain builds a WASI 0.1 reactor module that already contains the bindings; **WasmKeep's tooling** applies the preview1 adapter it pins and checks the result | WasmKeep: the adapter is pinned per release and its output is covered by the shared tests in CI | Zig, D (the SDKs' build scripts over `scripts/componentize-core.sh`; `wasmkeep build` applies the same adapter) |
 | **A: user-run adapter** | The same conversion, but the **developer** obtains the adapter, chooses its version and runs the step | The developer | Any recipe outside WasmKeep's tooling |
 
 Precedence: when WasmKeep's tooling supplies and pins the adapter, the path is **W**; it is **A** only when the developer supplies or versions the adapter. A language whose toolchain gains a native target moves from W to N when its SDK switches (C and C++ did, with wasi-sdk's `wasm32-wasip2`).
@@ -57,11 +57,10 @@ These limits show in a language's WASI 0.3 column and its stated limits, not in 
 
 WasmKeep's build tooling is not tied to a tier. The WIT files of the WasmKeep world, the pinned adapter and the build command work for any language, Unlisted ones included.
 
-**Bring your own module or component.** The build tooling (`scripts/componentize-core.sh` today, `wasmkeep build` when it ships):
-- **validates** a component you built, and does not rewrite it;
+**Bring your own module or component.** A component you built needs no build step: `wasmkeep deploy` checks it as it is, and `wasmkeep build` refuses it rather than rewrite it. For a core module, `wasmkeep build MODULE -o OUT`:
 - **componentizes** a WASI 0.1 **reactor** core module that **already implements the actor bindings** (built from the WasmKeep WIT with a bindings generator or equivalent glue), with the pinned adapter;
-- **checks** the result against the WasmKeep world: typed imports and exports, interface versions, the core WebAssembly features the node enables, memory and ABI constraints, and the capabilities of the target node (the check `wasmkeep deploy` already runs);
-- **reports** what is missing by name: an import the node does not provide and, when it comes from the adapter, the WASI 0.1 call that pulled it in; an export the world requires.
+- **checks** the result as `wasmkeep deploy` checks a class: its imports, the compile with the core WebAssembly features the node enables, and the link against the WasmKeep world. What depends on the live nodes is judged at deploy;
+- **refuses** with a named error (`missing-bindings`, `unresolved-imports`, `deploy-check-failed`, ...), and then writes nothing.
 
 What it never does:
 - create missing behaviour: no stubbed or trapping imports, no generated exports;
@@ -89,7 +88,7 @@ Four states. A language (or, where they differ, one of its build paths) is in ex
 6. **Numbers**: component size, CPU per request and memory per resident actor, measured by `bench/run.sh` and published with the conditions to reproduce them. Measured and stated; **no threshold** (section 9).
 
 **What WasmKeep promises:**
-- CI on **every change** with pinned tool versions; a red language blocks the merge like any other test.
+- CI with pinned tool versions, in one job that builds every language and runs the shared tests against each. It runs on **every push to `main` and to a release branch, nightly, and by hand**, and a release is built only from a commit where it passed. **It does not run on a pull request**, nor in the merge queue: those run the Rust tests, the server's tests that build TypeScript guests, every Rust example, and the C SDK's unit tests. So a change that breaks another language is found after it is merged, and is fixed before the next release.
 - Examples and docs kept current, with the language's limits stated.
 - No breaking change to its SDK without a deprecation: the old form keeps working, with a note in the release notes, for at least one minor release before it is removed. From `1.0`, the `1.x` rules apply.
 - Bugs triaged like any other bug.
@@ -102,10 +101,10 @@ Four states. A language (or, where they differ, one of its build paths) is in ex
 
 ### Experimental
 
-**Entry:** a counter built with WasmKeep's SDK or bindings passes the shared counter test in WasmKeep's nightly CI, and the language does not meet every Supported criterion. The page says which criteria are missing.
+**Entry:** a counter built with WasmKeep's SDK or bindings passes the shared counter test in WasmKeep's CI, and the language does not meet every Supported criterion. The page says which criteria are missing.
 
 **What WasmKeep promises:**
-- CI **nightly**, not on every change; a red nightly is an issue, not a block.
+- The same CI job, so a red one holds the next release until it is fixed or the case is taken out.
 - Examples and the limits, stated with numbers where they exist.
 - **No compatibility promise**: the SDK may change in any release.
 
@@ -141,7 +140,7 @@ A Supported language may be 0.2-only. If the 1.0 decision record makes 0.3 the d
 | **Unlisted -> Experimental** | A counter passes the shared test in nightly CI | A pull request adding the SDK or example and the nightly case |
 | **Unlisted -> Partial** | A recipe's counter passes once and a maintainer is named | A pull request adding the recipe and the recorded version |
 | **Partial -> Experimental** | WasmKeep (or the maintainer, by pull request) adds the nightly case | As above |
-| **Experimental -> Supported** | Every Supported criterion holds | Stated in the release notes; the CI case moves to every change |
+| **Experimental -> Supported** | Every Supported criterion holds | Stated in the release notes |
 | **Supported -> Experimental** | A criterion stops holding and no exception is granted or its deadline passes | Announced in the release notes one minor release before it takes effect, with the reason |
 | **Experimental -> Partial or Unlisted** | The nightly case has been red for 30 days because of the language's toolchain or its SDK, with no fix in sight | Stated in the release notes; the example stays as a recipe (Partial) if it still builds and someone maintains it, otherwise it is removed with a watch note |
 | **Partial -> Unlisted** | The recipe no longer builds, or its maintainer has not answered for 60 days | Removed from the docs with a watch note |
@@ -171,7 +170,7 @@ Rules:
 - **Licences.** A WasmKeep release lists the adapter it bundles and that adapter's licence. A component that embeds a runtime carries that runtime's licence; the language page names each runtime so you can check its terms before distributing a component.
 - **Measurements.** For each language with numbers, the docs publish component size, cold start, CPU per request (median and tail), memory per resident actor and peak memory, as far as `bench/run.sh` measures them, with the machine, the versions and the command to reproduce them. They are measured values, not thresholds or budgets: no tier requires a number to be below a limit, and limits are a property of the node, not of the tier.
 
-## 10. Placement (2026-12-18)
+## 10. Placement (2026-12-24)
 
 | Language | Class | Tier | WASI 0.3 | Reason and stated limits |
 |---|---|---|---|---|
@@ -186,6 +185,7 @@ Rules:
 | D | W | **Experimental** | Unknown | Missing the batch helper (criterion 4) and numbers (criterion 6); `-betterC` only |
 | MoonBit | M | **Experimental** | In progress (its bindings model `future` and `stream`; untried) | Missing the batch helper and numbers; a breaking upstream change in 2026 (criterion 3) |
 | C# / .NET | N | **Experimental** (embedded runtime) | In progress | A counter on the raw bindings; no SDK, and every upstream release is a preview (criteria 3 to 6) |
+| Blood | W | **Experimental** | None (its bindings have no async) | The counter and outbound HTTP, over the C SDK. No WebSockets, calls, batch helper or pattern clients (criterion 4), no chat room or jobs app (criterion 5), no numbers (criterion 6); early pre-alpha, no compatibility between releases (criterion 3) |
 | Nim, Odin, Haskell | - | **Unlisted (watch)** | - | No counter has been built. Nim compiles to C and could use the C SDK; Odin (LLVM) and Haskell (a WASI 0.1 backend) would need the C bindings through their foreign-function interface and class W |
 | Kotlin, Java, Scala, Dart, OCaml | - | **Unlisted (watch)** | - | Garbage-collected WebAssembly (section 7); Kotlin's prototype also needs a forked generator and exceptions; Java and Dart have no maintained WASI component path |
 | Swift | - | **Unlisted (watch)** | - | No WASI 0.2 target and no guest bindings generator |
@@ -209,6 +209,7 @@ No language is Partial / community today.
 | 2026-12-18 | Python | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper (criterion 4 met) |
 | 2026-12-18 | C / C++ | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper (criterion 4 met) |
 | 2026-12-18 | Zig | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper, over the C SDK's (criterion 4 met) |
+| 2026-12-24 | Blood | Unlisted (watch) to Experimental | A counter passes the shared test in nightly CI, on an SDK over the C SDK |
 
 ## 12. Review of this policy
 

@@ -173,6 +173,82 @@ async fn a_sealed_app_is_restored_taken_over_and_moved() {
     assert!(now.iter().all(|(_, body)| body.starts_with(b"WKSEAL")));
 }
 
+/// The history of a sealed app read while its owner is only suspected dead (ADR
+/// 0007, amendment of 2026-12-24) stays sealed until the restore opens it, with
+/// the keys the app has by then: also when a new data key was drawn in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_history_read_early_is_opened_by_the_restore() {
+    use super::failover_wait::early_objects;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics = listener.local_addr().unwrap();
+    let forever = std::future::pending();
+    tokio::spawn(wasmkeep_server::serve_metrics(listener, None, forever));
+    let path = "/actor/t/x/durable";
+    for rotated in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (key, state_keys) = sealed_history(&store, 3, Use::Sealed).await;
+        let sealed = history(&store).await;
+        assert!(sealed.iter().all(|(_, body)| body.starts_with(b"WKSEAL")));
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let down = Arc::new(AtomicBool::new(false));
+        let cut: Arc<dyn ObjectStore> = Arc::new(Flaky::new(Arc::clone(&store), down.clone()));
+        let keys = std::slice::from_ref(&key);
+        // Time enough between the early read and the takeover.
+        let slower = |cluster: &mut ClusterConfig| {
+            seals(keys)(cluster);
+            cluster.lease = LeaseConfig::new(3_000, 500, 500, 100).unwrap();
+            cluster.failover_wait = Some(Duration::from_secs(10));
+        };
+        let a = node_that("a", &dirs[0], &cut, slower).await;
+        let b = node_that("b", &dirs[1], &store, slower).await;
+        settle().await;
+        // a restores it, and holds it: nothing is written.
+        assert_eq!(x_on(&a).await, ("3".into(), Some("a".into())));
+
+        let (read, used) = (
+            early_objects(metrics, "read").await,
+            early_objects(metrics, "used").await,
+        );
+        down.store(true, Ordering::SeqCst);
+        stop_listening(a).await;
+        let mut early = 0;
+        let taken = eventually_some(async || {
+            let r = send(b.addr, "POST", path, "").await;
+            if r.status == 200 {
+                return Some(r.body.trim().to_owned());
+            }
+            assert_eq!(r.status, 503, "{}", r.body);
+            let now = early_objects(metrics, "read").await - read;
+            if early == 0 && now >= sealed.len() as u64 - 1 {
+                early = now;
+                if rotated {
+                    state_keys.rotate(keys, 0).await.unwrap();
+                }
+            }
+            None
+        })
+        .await;
+        assert_eq!(taken, "4", "rotated: {rotated}");
+        assert!(early > 0, "taken before it was read early");
+        let used = early_objects(metrics, "used").await - used;
+        assert_eq!(used, early, "rotated: {rotated}");
+        let now = history(&store).await;
+        assert!(sealed.iter().all(|object| now.contains(object)));
+    }
+}
+
+/// What `ask` gives once it gives something, within 20 s.
+async fn eventually_some<T>(mut ask: impl AsyncFnMut() -> Option<T>) -> T {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(got) = ask().await {
+            return got;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "never");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A node without the key, which is also one with `--no-secrets`, claims
 /// nothing and answers 503; it says which secrets key it lacks, never a key. A
 /// node that has it takes the actors, also those asked of the first.

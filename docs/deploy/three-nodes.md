@@ -63,11 +63,9 @@ desktop to R2: [measured](../benchmarks.md#three-nodes-against-a-real-bucket)).
 soak passed against it. Every node also checks conditional writes at
 start, whatever the provider, and `wasmkeep cluster diagnose` checks the
 rest of what WasmKeep needs from a bucket before you use it
-([buckets](buckets.md)). Requests cost money on R2 and S3 (before
-[ADR 0020](../adr/0020-one-lease-per-node.md), per-actor lease renewals
-were most of them: see the
-[benchmarks](../benchmarks.md#three-nodes-against-a-real-bucket); node
-leases removed them), none on OVHcloud.
+([buckets](buckets.md)). Requests cost money on R2 and S3
+([what an idle cluster asks](../cluster.md#what-an-idle-cluster-asks-of-the-bucket)),
+none on OVHcloud.
 
 The bucket is the cluster's source of truth and its root of trust: whoever
 can write to it can run code on the cluster (deployed components live
@@ -211,8 +209,8 @@ it exits with 1 if no node is live. See
 - **Upgrading WasmKeep** (the binary, not your app): read the target
   release's upgrading page first. It names the supported version pairs,
   whether they can roll one node at a time, and the required finalization
-  and rollback steps. For example, [upgrading to 0.17](upgrading-to-0.17.md)
-  lists the versions a rolling upgrade can start from. Follow
+  and rollback steps. For example, [upgrading to 0.18](upgrading-to-0.18.md)
+  names the version a rolling upgrade can start from. Follow
   [Upgrading WasmKeep](../cluster-upgrades.md#upgrading-wasmkeep) for the
   guide index and the stopped-cluster procedure when the target release
   requires it. A stopped-cluster upgrade interrupts service between the
@@ -231,8 +229,8 @@ it exits with 1 if no node is live. See
 - **Adding a node**: start it with a new id and add it to the load
   balancer. An actor in memory on another node stays there, and the new
   node forwards its requests; once it hibernates, its node gives it up,
-  and its next request starts it on whichever node that request reaches,
-  the new one included (see
+  and its next request starts it on the node that request reaches, the new
+  one included, or on a clearly lighter one (see
   [How it scales](../failover-and-scaling.md#how-it-scales)).
 - **Secrets**: keep them in the bucket rather than in each node's `--env`
   files. Create a key once (`wasmkeep secrets new-key --out secrets.key`),

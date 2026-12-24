@@ -69,6 +69,7 @@ PINNED = [
     'github.com/WasmKeep/wasmkeep/tree/v{v}/',
     'github.com/WasmKeep/wasmkeep/releases/download/v{v}/',
     'github.com/wasmkeep/wasmkeep/sdks/go@v{v}',
+    '@wasmkeep/sdk@{v} ',
     'ghcr.io/wasmkeep/wasmkeep:{v}',
     'github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v{v}',
     'wasmkeep-{v}-x86_64-unknown-linux-gnu',
@@ -82,7 +83,7 @@ PINNED = [
     '\nv={v}\n',
     '\nv={v}   # the version your nodes run',
 ]
-PINNED_SKIP = re.compile(r'^(CHANGELOG\.md|docs/changelog/.*|docs/adr/.*|docs/deploy/upgrading-to-.*|bench/.*)$')
+PINNED_SKIP = re.compile(r'^(CHANGELOG\.md|docs/changelog/.*|docs/adr/.*|docs/deploy/upgrading-(to|before)-.*|bench/.*)$')
 
 # Copies of the version that check-versions.py does not list.
 PYTHON_VERSION = ('sdks/python/wasmkeep/__init__.py', re.compile(r'^__version__ = "([^"]*)"$', re.M))

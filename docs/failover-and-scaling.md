@@ -87,9 +87,9 @@ For an actor the dead node held, until the fence:
 | Caller | Gets |
 | --- | --- |
 | An HTTP request that reached the dead node | A broken connection, or none: the load balancer's check of `/_wasmkeep/ready` takes the node out |
-| An HTTP request that reached another node | `503` with `Retry-After: 1`. While the dead node's heartbeat still counts as live (10 s) the request is forwarded and the body says `the actor's node did not answer; retry`: at once if the connection is refused, after up to 5 s if nothing answers the connection attempt. After that it is not forwarded: `the actor's node is not reachable; retry`, at once |
+| A `GET` or `HEAD` without a body, or a WebSocket upgrade, from outside, that reached another node | Once that node knows that the owner is gone (its heartbeat left its view, 10 s, or a connection to it could not be opened), it **keeps the request and answers it after the takeover**, for up to 25 s (`--failover-wait-secs`; 0 turns it off). Before that, the `503` of the next line. [All the cases](cluster.md#when-a-node-dies-what-a-caller-sees) |
+| Any other HTTP request that reached another node | `503` with `Retry-After: 1`. While the dead node's heartbeat still counts as live (10 s) the request is forwarded and the body says `the actor's node did not answer; retry`: at once if the connection is refused, after up to 5 s if nothing answers the connection attempt. After that it is not forwarded: `the actor's node is not reachable; retry`, at once |
 | `actors.call` from another actor | The error `failed`, with a text naming the node (`node b is not reachable`, or the connection error), or `timeout` when the caller's call deadline passes first (its event's wall less 5 s) |
-| A WebSocket upgrade | The same `503` with `Retry-After: 1` |
 | An open WebSocket | No close frame from a node that was killed or lost power. A socket to that node itself breaks at once if the process was killed, and otherwise ends only when the client's own keepalive or TCP notices. One relayed through a live node over mutual TLS is cut by that node at the latest when it stops trusting the dead one, about 10 s after its last heartbeat ([cluster](cluster.md)); the relay passes bytes on and writes no close frame of its own (read from the code, not tested). One relayed over plain HTTP (`--cluster-plaintext accept`) is not cut by the relaying node: it ends when the connection to the dead node breaks, or when the client's own keepalive notices |
 
 One case is slower and is not a 503. A request forwarded on a connection
@@ -112,15 +112,15 @@ acknowledged is in the bucket and survives. A plain `exec` whose upload
 had not finished when the node died can be lost
 ([replication](cluster.md#replication)): the one event uploading in a
 class with strict writes (the default); in a class with batched writes,
-for a batched class what a node's death can lose is the segment in flight plus the commits not yet captured: with a healthy bucket about two upload round trips plus one event (2r + e), and with a stalled bucket up to about `--max-unsent-age` (500 ms by default) plus two events after the stall began. Durable writes (`exec-durable`, `flush`) are never lost ([ADR 0034](adr/0034-batched-plain-writes.md), section 3). Measured on three OVH VPS, 2 h and 39 kills per mode ([strict](../bench/results/2026-11-16-57b76c2-soak-ovh-bhs-3vps-2h-strict-57b76c2.csv) and [batched](../bench/results/2026-11-16-57b76c2-soak-ovh-bhs-3vps-2h-batched-57b76c2-batched.csv)): durable writes lost 0 in both; plain writes lost 2 of 208,101 acknowledged in strict and 785 of 1,237,008 in batched (about 20 per kill, at about 172 plain writes a second across the cluster); durable write p50 and p99 78.8 ms and 999 ms in strict, 76.8 ms and 920 ms in batched; failover p99 22.5 s and 21.9 s; no alarm missed. These are aggregate counts over all actors and kills: evidence, not a proof of the per-actor bound.
+what a node's death can lose is the segment in flight plus the commits not yet captured: with a healthy bucket about two upload round trips plus one event (2r + e), and with a stalled bucket up to about `--max-unsent-age` (500 ms by default) plus two events after the stall began. Durable writes (`exec-durable`, `flush`) are never lost ([ADR 0034](adr/0034-batched-plain-writes.md), section 3). Measured on three OVH VPS, 2 h and 39 kills per mode ([strict](../bench/results/2026-11-16-57b76c2-soak-ovh-bhs-3vps-2h-strict-57b76c2.csv) and [batched](../bench/results/2026-11-16-57b76c2-soak-ovh-bhs-3vps-2h-batched-57b76c2-batched.csv)): durable writes lost 0 in both; plain writes lost 2 of 208,101 acknowledged in strict and 785 of 1,237,008 in batched (about 20 per kill, at about 172 plain writes a second across the cluster); durable write p50 and p99 78.8 ms and 999 ms in strict, 76.8 ms and 920 ms in batched; failover p99 22.5 s and 21.9 s; no alarm missed. These are aggregate counts over all actors and kills: evidence, not a proof of the per-actor bound.
 
 After the fence, the first request for the actor makes the node it
 reaches take it: that node rebuilds the database from the bucket, then
 runs the request. Clients that retry on `503`, with a bound, get through
 without doing anything else.
 
-Requests are refused during the window, not held. Holding them until the
-takeover is on the [roadmap](../ROADMAP.md).
+Requests with a body and calls between actors are refused during the window,
+never kept: a write is not run late for a caller that gave up.
 
 ### Alarms
 
@@ -167,6 +167,7 @@ node.
   nodes also send it their wake-ups while they are clearly fuller, so it
   fills as actors wake, even from calls between actors and a balancer
   that does not hash.
+- **Removing a node.** Drain it, then stop it.
 
 ### Placement at wake-up
 
@@ -199,11 +200,10 @@ last heartbeats ([ADR 0041](adr/0041-placement-at-wake-up.md)):
 `--no-placement` (or `[process] placement = false`) turns it off for a
 process. The `wasmkeep_placement*` metrics count what it did
 ([monitoring](monitoring.md#placement-at-wake-up)).
-- **Removing a node.** Drain it, then stop it.
 
 ### Moving running actors by load
 
-From 0.17, `--rebalance-by-load` (or `[process] rebalance-by-load = true`)
+`--rebalance-by-load` (or `[process] rebalance-by-load = true`)
 lets a node move running actors to lighter nodes after five minutes of
 sustained imbalance. It is **off by default** while its acceptance checks
 remain incomplete ([roadmap](../ROADMAP.md#next)). Only nodes with it on
@@ -283,10 +283,10 @@ table answers. Actors do not see each other's data, there is no way to
 list or query across them, and asking each one in turn is a call per
 actor.
 
-Keep a database for those questions. A component reaches it over outbound
-HTTP, the only way out of the sandbox: a database with an HTTP API, or
-your own service in front of one. There are no raw sockets, so a
-database's own wire protocol is not reachable from a component. Outbound
+Keep a database for those questions. A component reaches it through a
+[connection](connections.md) (PostgreSQL, MySQL, Redis or NATS, over the
+node's own pool), or over outbound HTTP. There are no raw sockets, so another
+wire protocol is not reachable from a component. Outbound
 HTTP reaches public addresses only unless the operator opens a range with
 `--allow-outbound`, refuses the ports browsers block, and allows 16
 requests in flight per actor and 256 per node

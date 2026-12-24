@@ -1137,6 +1137,20 @@ impl ActorService {
         self.inner.rebalance.above()
     }
 
+    /// Tests: the socket budget of this node's moves is not refilled while
+    /// `held`: one period, however slow the machine.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_socket_refills_for_tests(&self, held: bool) {
+        self.inner.rebalance.hold_refills(held);
+    }
+
+    /// Tests: what is left of that budget, less what moves under way
+    /// reserved.
+    #[cfg(feature = "test-hooks")]
+    pub fn move_sockets_left_for_tests(&self) -> i64 {
+        self.inner.rebalance.sockets_left()
+    }
+
     /// Tests: how many rebalance passes of this node found a spread actor
     /// held here so far.
     #[cfg(feature = "test-hooks")]
