@@ -119,7 +119,7 @@ a tool or a person, then acting again. That is an actor.
   costs disk, not memory; the history lives next to the code that uses it.
   Tool code you did not write (a plugin, or code a model produced) runs in
   the Wasm sandbox with CPU and memory limits, with the
-  [pre-alpha caveat](security.md) given for customer code below.
+  [alpha caveat](security.md) given for customer code below.
 - **Sovereignty**: model calls can stay on your network, and the history
   stays on your servers and in your bucket, for teams that cannot send
   conversations to a third party's runtime.
@@ -188,7 +188,7 @@ a tool or a person, then acting again. That is an actor.
 
 ## Status
 
-WasmKeep is pre-alpha. What exists and what is measured is in the
+WasmKeep is alpha. What exists and what is measured is in the
 [ROADMAP](../ROADMAP.md) and [benchmarks](benchmarks.md). Clustering has
 been soaked against Cloudflare R2 and OVHcloud Object Storage: three
 nodes, one killed every 3 minutes under load, 36 kills over four

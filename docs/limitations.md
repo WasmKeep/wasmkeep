@@ -5,7 +5,7 @@ the target release's [upgrade guide](deploy/upgrading-to-0.18.md) before changin
 a deployment. The [changelog](../CHANGELOG.md) records released changes;
 the [roadmap](../ROADMAP.md) tracks work still to do.
 
-WasmKeep remains pre-alpha. Use it for evaluation and staging with code you
+WasmKeep is alpha: a good fit for side projects, internal tools and staging, with code you
 trust; it does not yet promise production readiness or isolation against a
 determined hostile tenant. See the [security model](security.md).
 

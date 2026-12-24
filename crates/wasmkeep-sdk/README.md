@@ -476,7 +476,7 @@ WIT files are in `wit/`, a copy of the ones the server is built from.
 
 ## License
 
-Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is pre-alpha.
+Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is alpha.
 
 ## Directory (ADR 0040, R1)
 

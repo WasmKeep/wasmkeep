@@ -130,4 +130,4 @@ golden bytes. It needs what the examples need, Node and a host linker.
 
 ## License
 
-Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is pre-alpha.
+Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is alpha.

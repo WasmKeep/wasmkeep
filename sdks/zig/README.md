@@ -178,4 +178,4 @@ Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-
 
 ## License
 
-Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is pre-alpha.
+Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is alpha.

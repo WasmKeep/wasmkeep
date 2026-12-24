@@ -5,7 +5,7 @@ run by systemd. This is the right setup for most projects: one node serves
 thousands of requests per second (see [benchmarks](../benchmarks.md)), and
 adding a bucket gives it continuous off-machine backups.
 
-> **Pre-alpha.** Fine for side projects and staging; keep a backup of any
+> **Alpha.** Fine for side projects and staging; keep a backup of any
 > data you care about.
 
 ## 1. Install the binary

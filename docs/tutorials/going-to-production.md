@@ -14,7 +14,7 @@ release it follows and its commit, such as `0.9.0+4f1c2a9e7b3d`
 (`wasmkeep --version`, and the VERSION column of `cluster status`); the
 release reports `0.9.0` alone.
 
-> **Pre-alpha.** The cluster is tested in simulation, with real processes
+> **Alpha.** The cluster is tested in simulation, with real processes
 > against an S3 API, and against real buckets with nodes killed under load
 > ([measured](../benchmarks.md#three-nodes-against-a-real-bucket)), but
 > not yet under production load. Read the [security model](../security.md)
