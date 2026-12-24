@@ -1494,3 +1494,128 @@ What the build found, and what it changed in the record above.
     still never overlap, each waiting a period after the one before ended,
     and one that outlasted its period is logged. The removal pass already
     examined a round before it looked at the time.
+
+## Amendment of 2026-12-24
+
+33. **A restore removes the file it replaces if the bucket holds exactly
+    that** (issue #484, item 5). A node keeps the database of every actor it
+    ran until the actor is removed ([amendment 25](#amendment-of-0161-2026-12-17)).
+    When the actor comes back, the restore puts a new file in its place.
+    The old one was removed only if the chain just replayed held its
+    position. That chain starts at the newest snapshot, and an actor that
+    slept after a write elsewhere has one at its head
+    ([ADR 0042](0042-compacting-an-idle-actors-history.md)): so nearly every
+    return set the old file aside, and a copy set aside never replaces
+    another. Measured on `0d7ae5e4`, four rolling upgrades of three nodes and
+    one actor at work on the next node meanwhile: four full copies on one
+    node, three on each other.
+
+    **The proof.** The file's sidecar names a position and a checksum. The
+    file holds nothing the bucket does not hold if:
+    - its WAL is empty or absent, and its own checksum is the sidecar's;
+    - the position is on the chain of the history the restore plans: replayed
+      just now, or below the snapshot it starts from, reached from there by
+      each listed segment's parent. A position that is merely listed is not
+      enough: an upload that landed after its hold ended stays listed, off
+      the chain, until a later snapshot passes it;
+    - the bucket's object at that position ends with the same checksum. So a
+      bucket put back to an earlier point, whose generations rise again over
+      the same numbers, proves nothing.
+
+    It compares content: no time, no count, and nothing remembered between
+    two restores. It works on files of any version. Below the snapshot it
+    costs one GET of 16 bytes, asked alongside the last objects of the
+    restore. In an app that may be encrypted, the object is read whole, for
+    its checksum is sealed too, and only up to 8 MiB: a larger one, a first
+    snapshot say, would be downloaded at every return to compare 8 bytes, so
+    the file is set aside instead. A restore waits 2 s for that answer past its
+    own reads. Without one, the file is set aside, as is any file not proven.
+
+    So an actor back while the bucket still lists the position its file is
+    at (the retention window, one hour by default) leaves nothing: that is a
+    rolling upgrade, and the same four now leave none. One back later still
+    leaves a copy each time.
+
+    **What is never removed so**: a write only a witness held and
+    `actor accept-loss` gave up ([ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)).
+    The later history was not built on it, so the file stays while the actor
+    is elsewhere, and is set aside when it wakes on that node.
+
+    **Setting a file aside.** The copy is `<name>.db.replaced.<n>`, `n` being
+    the time in milliseconds, with no listing of the class's folder. The name
+    is made by a hard link, which fails if it exists: two in one millisecond,
+    or a clock put back, take the next number. The steps, each fsynced before
+    the next:
+    1. the sidecar goes: no restore uses the file from then on, so nothing
+       writes to it under two names;
+    2. the database, then its WAL, are linked under the copy's names;
+    3. the database's own name goes;
+    4. the WAL's own name goes.
+
+    A crash leaves the database and its WAL together under one name or the
+    other, so the start's scan for alarms opens none without its WAL. A file
+    with a second link tells of a run cut short: the next restore looks for
+    the other name, by a listing in that case only, and goes on. If a start
+    checkpointed the WAL meanwhile, the copy's older link to it goes. Where no
+    link can be made, the restore does as before: a listing, the next number,
+    two renames. The removal of a proven file takes the sidecar last, so a
+    crash leaves an exact copy or a sidecar alone, never a file to set aside.
+
+    What is left, for a node put back on `0.18` after a crash in the middle
+    of these steps. Nothing is lost in either:
+    - between steps 3 and 4, it finds a WAL alone beside a copy that has its
+      own, and refuses the actor there until the WAL without a database is
+      removed;
+    - in step 2, once the database is linked and before its WAL is, it renames
+      both to the next number. `.replaced.<n>` is then the database without
+      its WAL, beside a whole copy numbered `n + 1`: whoever recovers takes
+      the one that has a `-wal`.
+
+    The proof rests on the file's checksum covering every page of it, which
+    it does (`WalCapture::start`; but the one page at 1 GiB that SQLite never
+    uses), and copies are never opened by the start's scan, which takes only
+    names that end in `.db` (`db_files`).
+
+    **Counted**: `wasmkeep_local_copies` and `wasmkeep_local_copies_bytes`,
+    the copies set aside on this node's disk, from a listing at the start and
+    once an hour. Copies already there stay, and
+    [cluster.md](../cluster.md#copies-a-restore-set-aside) says which may be
+    removed.
+
+    **Considered and dropped: proof by descent**, for an actor back after the
+    window: a later generation wrote, and it built on whatever the bucket had
+    acknowledged. It needs the sidecar to say who acknowledged (the word `b`,
+    [ADR 0043](0043-rolling-upgrades.md)), and it needs the bucket never to
+    have been put back in between. A counter object raised by each node, times
+    of files, and times not watched were each added for that, and each reading
+    found one more order of a stop, a rollback and a start that they missed.
+    It was the only part that would have deleted a file by something other
+    than its content. With it go the option to drop copies of actors that
+    moved away under disk pressure, which rested on it, and dropping copies by
+    age, which costs downloads and proves nothing. Nothing reads the word `b`.
+
+    **Next, in a release of its own: collection says what it collects.** A
+    node lets an actor go at the last position it wrote or installed, which is
+    nearly always the last of a generation. Before collection deletes below a
+    snapshot, it would write the last position of each generation it removes,
+    with its checksum, into one small object of the actor's history, the last
+    64 at most. An old file is then judged by the same proof against that
+    list: the same position, the same checksum.
+    - No word, no counter and no clock, and files of any version.
+    - Right after a bucket is put back: the list goes back with it, and
+      generations that rise again have other checksums.
+    - A tail given up is never on the chain, so never in the list.
+
+    To settle first:
+    - older versions list the history and must skip the object's name;
+    - collection has a position's checksum only from the object: a GET for
+      each generation, or the checksum kept from the restore and the uploads;
+    - the list is written before the deletes, by a holder whose lease is
+      valid, and a second writer must not lose entries;
+    - the removal of an ended actor deletes the object with the others, and
+      a backup and a restore carry it;
+    - in an encrypted app the checksums are sealed too;
+    - a file older than 64 generations stays;
+    - a file last written in the middle of a generation (its node cut off
+      before its last uploads were acknowledged) is not in the list, and
+      stays.
