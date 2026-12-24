@@ -69,10 +69,11 @@ pub struct Export {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Ownership hint did not match the listed head.
-    #[error(
-        "owner generation unavailable or differs from listed head; --require-owner-match refused publication"
-    )]
-    OwnerMismatch,
+    #[error("--require-owner-match refused publication: {why}")]
+    OwnerMismatch {
+        /// What does not match, and what it means.
+        why: String,
+    },
     /// Local file failure.
     #[error("export file: {0}")]
     Io(#[from] std::io::Error),
@@ -320,14 +321,33 @@ async fn export_mode(
                     .is_some_and(|r| vouches_for(r, result.listed_head));
                 // A witness or a tail (ADR 0046): the bucket may lack
                 // acknowledged writes, whatever the generations say.
-                let pointed = record.as_ref().is_some_and(|r| r.carries());
+                let pointed = record
+                    .as_ref()
+                    .and_then(wasmkeep_cluster::takeover::pointer);
                 result.owner_recorded = record.and_then(|owner| owner.recorded);
                 if options.require_owner_match
-                    && (pointed
+                    && (pointed.is_some()
                         || (result.owner_generation != Some(result.listed_head.generation)
                             && !vouched))
                 {
-                    return Err(Error::OwnerMismatch);
+                    let listed = result.listed_head.generation;
+                    let why = match (pointed, result.owner_generation) {
+                        (Some((node, _, generation)), _) => format!(
+                            "the actor's ownership record names a witness, node {}, which may \
+                             have acknowledged writes of generation {generation} that this \
+                             history lacks (`wasmkeep actor where` says whether the actor waits \
+                             for it)",
+                            node.as_str()
+                        ),
+                        (None, Some(owner)) => format!(
+                            "the owner's generation is {owner} and the listed head's {listed}: \
+                             the newest segment may never have been acknowledged"
+                        ),
+                        (None, None) => "the actor's ownership record is not there or was not \
+                                         read, so nothing vouches for the listed head"
+                            .to_owned(),
+                    };
+                    return Err(Error::OwnerMismatch { why });
                 }
                 publish(&staged, output, |from, to| std::fs::hard_link(from, to))?;
                 std::fs::File::open(parent)?.sync_all()?;

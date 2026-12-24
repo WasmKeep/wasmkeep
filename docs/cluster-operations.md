@@ -758,7 +758,8 @@ the witness may hold.
 The caller's 503 says that the actor waits for a node that may have its last
 writes, and names no node. `wasmkeep actor where` names it, when its lease was
 last written, and what ends the wait; `wasmkeep cluster verify` lists every actor
-that waits. Both only read, with the rights they had. They cannot say when the
+that waits. `wasmkeep cluster status` reads no actor's record, and does not count
+them. All only read, with the rights they had. They cannot say when the
 wait began: the record is written again at every try. The date of the witness's
 lease is the nearest thing to it.
 
@@ -767,7 +768,10 @@ its store keeps its id across restarts, and the next try resolves.
 
 If that node is lost for good, together with the owner it witnessed,
 the writes acknowledged on it and not yet in the bucket are gone (at most
-4 MiB and 2 s of each actor's writes). Give them up with:
+4 MiB and 2 s of each actor's writes). The 2 s are how far an actor's
+acknowledged writes may run ahead of the bucket, not how old they are: if
+the upload hung before the nodes were lost, the last writes acknowledged,
+and so the ones lost, can be older than that. Give them up with:
 
 ```bash
 wasmkeep actor accept-loss --app acme/shop cart/u-1842 --bucket s3://acme-wasmkeep/prod
@@ -803,6 +807,14 @@ bucket not answering, say) still shows every change already made; run
 the command again for the rest. The actor's next event serves what the
 bucket holds. It cannot be undone: if the node comes back after all, its
 store drops the bytes given up about an hour later.
+
+A record that cannot be read while the actors are shown is named and left alone,
+also if it reads a moment later: run the command again.
+
+A witness that comes back after its writes were given up logs a warning a few
+seconds after its start, `… whose loss was accepted while the node was away`, for
+each actor it still has writes of. It cannot tell any more once the actor was
+released since.
 
 **The writes given up may still be in a file.** The node that ran the actor wrote
 them to its own database first. If its disk turns up later, take them out before

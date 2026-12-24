@@ -87,7 +87,9 @@ hint. A different or unavailable owner generation prints a warning; a
 matching generation still does not prove acknowledgement. Add
 `--require-owner-match` to either command to refuse a mismatched or unavailable
 owner generation with exit code **3**, before publishing an export or emitting
-SQL results. Other runtime failures exit 1; argument errors exit 2. This checks
+SQL results. The error says what does not match; one reason is a record that names
+a [witness](cluster-operations.md#an-actor-that-waits-for-its-witness), which may
+have writes the bucket lacks. Other runtime failures exit 1; argument errors exit 2. This checks
 the listed head even for historical selections; it does not prove durability.
 Every acquisition raises the owner generation, so an actor last woken without
 writing, or compacted by an idle pass (below), reads a generation past its

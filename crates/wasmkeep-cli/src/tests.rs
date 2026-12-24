@@ -2060,6 +2060,7 @@ fn actor_where_shows_the_owner_and_writes_nothing() {
         inner: std::sync::Arc::clone(&store),
         key: Path::from("none"),
         no_list: Some("wk/state/"),
+        once: None,
     });
     let super::Cli {
         command: super::Command::Actor(super::ActorCommand::Where(args)),
@@ -2463,6 +2464,83 @@ fn an_actor_that_waits_for_a_lost_witness_is_said_to() {
     }
 }
 
+/// A record that could not be read while the others were shown, and reads at its
+/// turn, is not given up: nobody saw it, or was asked about it.
+#[test]
+fn accept_loss_gives_up_only_what_it_showed() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("n3").unwrap(),
+                store: StoreId([3; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    rt.block_on(async {
+        for name in ["a", "b"] {
+            inner.put(&key(name), record.encode().into()).await.unwrap();
+        }
+    });
+    let super::Command::Actor(super::ActorCommand::AcceptLoss(args)) =
+        super::Cli::try_parse_from([
+            "wasmkeep",
+            "actor",
+            "accept-loss",
+            "--app",
+            "acme/shop",
+            "--node",
+            "n3",
+            "--bucket",
+            "s3://b/wk",
+        ])
+        .unwrap()
+        .command
+    else {
+        unreachable!()
+    };
+    let refuses = std::sync::Arc::new(FailingGet {
+        inner: inner.clone(),
+        key: key("b"),
+        no_list: None,
+        once: Some(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let (mut lines, mut said) = (Vec::new(), String::new());
+    rt.block_on(super::accept_loss_on(
+        &args,
+        refuses,
+        "wk",
+        &mut super::actor_cmd::Operator {
+            out: &mut |l| {
+                lines.push(l.to_owned());
+                Ok(())
+            },
+            say: &mut |l| said.push_str(l),
+            ask: Some(&mut || Ok(true)),
+        },
+    ))
+    .unwrap();
+    assert!(said.contains("c/b: its record could not be read"), "{said}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("c/a: gave up"), "{lines:?}");
+    assert!(
+        lines[1].contains("c/b") && lines[1].contains("left alone"),
+        "{lines:?}"
+    );
+    let now = rt.block_on(async { inner.get(&key("b")).await.unwrap().bytes().await.unwrap() });
+    assert_eq!(OwnerRecord::decode(&now).unwrap(), record);
+}
+
 /// `actor accept-loss` on `store` (prefix `wk`), its lines collected.
 fn accept_loss_lines(
     rt: &tokio::runtime::Runtime,
@@ -2489,6 +2567,8 @@ struct FailingGet {
     inner: std::sync::Arc<dyn object_store::ObjectStore>,
     key: object_store::path::Path,
     no_list: Option<&'static str>,
+    /// Set: only the first read fails.
+    once: Option<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Display for FailingGet {
@@ -2519,7 +2599,10 @@ impl object_store::ObjectStore for FailingGet {
         path: &object_store::path::Path,
         opts: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if *path == self.key {
+        let fails = |once: &std::sync::atomic::AtomicBool| {
+            once.swap(false, std::sync::atomic::Ordering::SeqCst)
+        };
+        if *path == self.key && self.once.as_ref().is_none_or(fails) {
             return Err(object_store::Error::Generic {
                 store: "test",
                 source: "injected read failure".into(),
@@ -2595,6 +2678,7 @@ fn accept_loss_reports_each_change_before_a_later_error() {
         inner,
         key: key("b"),
         no_list: None,
+        once: None,
     });
     let super::Cli {
         command: super::Command::Actor(super::ActorCommand::AcceptLoss(args)),

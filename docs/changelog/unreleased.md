@@ -64,6 +64,15 @@
 
 ### Changed
 
+- **An actor that waits for a lost witness is no longer called whole.** `cluster
+  verify` names each one, and `actor where` says for which node it waits, when that
+  node was last heard of, and which command ends the wait. Exit codes are as before
+  ([how](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **`actor accept-loss` shows what it is about to give up and asks,** at a terminal.
+  `--yes` answers for you; a script without a terminal is not asked, as before. A
+  node that comes back holding writes given up meanwhile says so in its log.
+- The `503` of an actor that waits for its witness says that it waits for a node that
+  may have its last writes.
 - **Actors come back sooner after a busy node dies.** The surviving nodes read the
   history of the actors they are asked for while they wait for the dead node's
   lease to run out, instead of after it. With 40 actors at once and a bucket 90 ms

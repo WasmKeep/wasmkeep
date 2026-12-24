@@ -436,7 +436,10 @@ async fn owner_match_is_enforced_before_publication() {
             assert!(result.is_ok(), "{result:?}");
             assert!(out.exists());
         } else {
-            assert!(matches!(result, Err(Error::OwnerMismatch)), "{result:?}");
+            assert!(
+                matches!(result, Err(Error::OwnerMismatch { .. })),
+                "{result:?}"
+            );
             assert!(!out.exists());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
@@ -485,7 +488,10 @@ async fn a_record_with_a_tail_never_matches_the_owner() {
         },
     )
     .await;
-    assert!(matches!(result, Err(Error::OwnerMismatch)), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::OwnerMismatch { .. })),
+        "{result:?}"
+    );
     assert!(!out.exists());
     // One generation past a head it records exactly: without the tail it
     // vouches, with it it does not.

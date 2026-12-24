@@ -683,10 +683,17 @@ pub(super) async fn accept_loss_on(
         }
         say(
             "How many writes cannot be known from here: only that node, or the one that ran the \
-             actor, can tell. At most 4 MiB and 2 s of an actor's last writes; none, if they had \
-             all reached the bucket. If either node's data directory still exists, start that node \
-             instead.",
+             actor, can tell. At most 4 MiB and 2 s of each actor's writes; none, if they had all \
+             reached the bucket. The 2 s are how far an actor's acknowledged writes may run ahead \
+             of the bucket, not how old they are. If the witness's data directory still exists, \
+             start that node instead.",
         );
+        for key in &unread {
+            say(&format!(
+                "  {}: its record could not be read: left alone",
+                key.strip_prefix(&owners).unwrap_or(key)
+            ));
+        }
         if let Some(ask) = ask
             && !ask()?
         {
@@ -725,7 +732,15 @@ pub(super) async fn accept_loss_on(
                      witness itself, or `wasmkeep cluster fence {node}` first)."
                 ))?;
             }
-            Loss::NotNamed if was.is_some() || unread.contains(&key) => {
+            // It reads now: given up only once it was shown, and asked about.
+            Loss::NotNamed if unread.contains(&key) => {
+                named += 1;
+                out(format!(
+                    "{actor}: its record could not be read when the others were shown: left alone; \
+                     run the command again."
+                ))?;
+            }
+            Loss::NotNamed if was.is_some() => {
                 named += 1;
                 out(format!(
                     "{actor}: its record is not the one shown: left alone; run the command again."

@@ -626,6 +626,38 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
         "the writes held by both lost nodes are gone"
     );
 
+    // The witness comes back with its disk: it says that what it has was given
+    // up, not that a takeover may need it.
+    let i = t.index(witness);
+    let back = t.nodes.remove(i);
+    stop_listening(back).await;
+    let data = t._dirs[i].path().to_owned();
+    after_stopped(&data).await;
+    t.flaky[i].down.store(false, Ordering::SeqCst);
+    let store: Arc<dyn ObjectStore> = t.flaky[i].clone();
+    let peer_held = |config: &mut ActorConfig| {
+        no_placement(config);
+        config.peer_held.insert("t".into());
+    };
+    let (idle, wall) = (Duration::from_secs(30), Duration::from_secs(30));
+    let wasm = test_actor_wasm();
+    let _back = node_configured(
+        witness,
+        &data,
+        &store,
+        idle,
+        &["t"],
+        wasm,
+        wall,
+        "",
+        peer_held,
+    );
+    let _back = _back.await;
+    eventually("the witness says what was given up", async || {
+        !logged(&["whose loss was accepted while the node was away", "t/x"]).is_empty()
+    })
+    .await;
+
     // The node that ran the actor comes back with its disk: its own file still
     // has the writes given up, and once the actor is back there, that file is
     // set aside whole beside the new one, and the log says so.
@@ -656,21 +688,7 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     t.flaky[0].down.store(false, Ordering::SeqCst);
     t.flaky[0].hold_wal_puts.send_replace(false);
     let store: Arc<dyn ObjectStore> = t.flaky[0].clone();
-    let a = node_configured(
-        "a",
-        &data,
-        &store,
-        Duration::from_secs(30),
-        &["t"],
-        test_actor_wasm(),
-        Duration::from_secs(30),
-        "",
-        |config| {
-            no_placement(config);
-            config.peer_held.insert("t".into());
-        },
-    )
-    .await;
+    let a = node_configured("a", &data, &store, idle, &["t"], wasm, wall, "", peer_held).await;
     settle().await;
     request_move(&t.shared, "x", "a").await;
     let started = std::time::Instant::now();
