@@ -567,7 +567,7 @@ impl Replica {
         self.head = position;
         self.needs_snapshot = false;
         self.snapshot_taken();
-        if let Err(e) = self.record(all.post_apply).await {
+        if let Err(e) = self.record(all.post_apply, AckedBy::Bucket).await {
             self.fail(e.to_string());
             return Err(e);
         }

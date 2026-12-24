@@ -902,6 +902,7 @@ mod tests {
                 generation,
                 txid: 7,
                 checksum: checksum.unwrap_or(sum),
+                in_bucket: true,
             },
             false,
         )

@@ -1577,7 +1577,7 @@ impl Replica {
             // no file for it to vouch for, and one after leaves the new
             // file vouched for (an exact copy of the history), which the
             // next restore can remove rather than keep as a copy.
-            write_sidecar(&path, head, sum, true)?;
+            write_sidecar(&path, head, sum, super::AckedBy::Bucket, true)?;
             std::fs::rename(&tmp, &path).map_err(|e| ReplicaError::Local(e.to_string()))?;
             wasmkeep_storage::files::sync_parent(&path)
                 .map_err(|e| ReplicaError::Local(e.to_string()))?;

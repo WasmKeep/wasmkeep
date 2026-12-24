@@ -90,15 +90,13 @@ async fn land(r: &mut Replica) -> Result<Applied, ReplicaError> {
 
 /// What the sidecar names: generation, txid, checksum.
 fn sidecar_of(r: &Replica) -> (u64, u64, u64) {
-    let text = std::fs::read_to_string(
-        wasmkeep_storage::ActorFiles::new(&r.db_path).with(wasmkeep_storage::files::SIDECAR),
-    )
-    .unwrap();
-    let v: Vec<u64> = text
-        .split_whitespace()
-        .map(|p| p.parse().unwrap())
-        .collect();
-    (v[0], v[1], v[2])
+    let at = wasmkeep_storage::files::sidecar::read(&wasmkeep_storage::ActorFiles::new(&r.db_path))
+        .unwrap();
+    assert!(
+        at.in_bucket,
+        "a batched write is the bucket's to acknowledge"
+    );
+    (at.generation, at.txid, at.checksum)
 }
 
 /// The sidecar naming `r`'s acknowledged head.
@@ -424,7 +422,9 @@ async fn a_completion_after_a_reacquire_does_not_apply() {
     new.head = head;
     new.checksum = sum;
     new.db_path = db.path().to_owned();
-    new.record(sum).await.unwrap();
+    new.record(sum, crate::replica::AckedBy::Bucket)
+        .await
+        .unwrap();
     let sidecar = sidecar_of(&new);
     // The old PUT lands now.
     store.open_gate();

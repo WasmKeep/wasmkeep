@@ -625,7 +625,8 @@ impl Replica {
         // Acknowledged by the bucket with nothing on the witness: a
         // release names no witness (ADR 0046, rule 5).
         self.bucket_acknowledged(Some(segment.id));
-        self.shipped(segment.id, changes.post_apply).await
+        self.shipped(segment.id, changes.post_apply, AckedBy::Bucket)
+            .await
     }
 
     /// After `segment` was acknowledged: the head, the count towards the
@@ -634,10 +635,11 @@ impl Replica {
         &mut self,
         segment: SegmentId,
         post_apply: DbChecksum,
+        by: AckedBy,
     ) -> Result<(), ReplicaError> {
         self.head = segment;
         self.since_snapshot += 1;
-        if let Err(e) = self.record(post_apply).await {
+        if let Err(e) = self.record(post_apply, by).await {
             self.fail(e.to_string());
             return Err(e);
         }
@@ -738,10 +740,14 @@ impl Replica {
         self.target().put_once(object, bound).await
     }
 
-    pub(super) async fn record(&mut self, sum: DbChecksum) -> Result<(), ReplicaError> {
+    pub(super) async fn record(
+        &mut self,
+        sum: DbChecksum,
+        by: AckedBy,
+    ) -> Result<(), ReplicaError> {
         self.checksum = sum;
         let (path, head) = (self.db_path.clone(), self.head);
-        tokio::task::spawn_blocking(move || write_sidecar(&path, head, sum, false))
+        tokio::task::spawn_blocking(move || write_sidecar(&path, head, sum, by, false))
             .await
             .map_err(|e| ReplicaError::Local(e.to_string()))?
     }

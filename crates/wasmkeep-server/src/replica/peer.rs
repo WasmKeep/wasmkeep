@@ -724,7 +724,8 @@ impl Peer {
     }
 
     /// Queues `segment`, asks the witness to hold it, and waits for its
-    /// acknowledgement: at the witness's answer, or at its landing.
+    /// acknowledgement: at the witness's answer, or at its landing. Which
+    /// of the two.
     async fn hold(
         &self,
         lease: &LeaseView,
@@ -732,7 +733,7 @@ impl Peer {
         object: HistoryObject,
         position: Position,
         permit: BudgetPermit,
-    ) -> Result<(), ReplicaError> {
+    ) -> Result<AckedBy, ReplicaError> {
         let txid = segment.id.txid;
         let append = object.append(
             self.actor.clone(),
@@ -855,7 +856,8 @@ impl Peer {
         }
         loop {
             match decision {
-                Decision::PeerHeld | Decision::Bucket => return Ok(()),
+                Decision::PeerHeld => return Ok(AckedBy::Witness),
+                Decision::Bucket => return Ok(AckedBy::Bucket),
                 Decision::Invalid => return Err(ReplicaError::Late),
                 Decision::Wait => {}
             }
@@ -1520,11 +1522,14 @@ impl Replica {
             .hold(&self.lease, segment, object, position, permit)
             .await;
         self.in_flight = None;
-        if let Err(e) = held {
-            self.fail(e.to_string());
-            return Err(e);
-        }
-        self.shipped(segment.id, changes.post_apply).await
+        let by = match held {
+            Ok(by) => by,
+            Err(e) => {
+                self.fail(e.to_string());
+                return Err(e);
+            }
+        };
+        self.shipped(segment.id, changes.post_apply, by).await
     }
 }
 
