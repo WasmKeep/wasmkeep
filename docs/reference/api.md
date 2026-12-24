@@ -2,7 +2,7 @@
 
 <!-- Generated from crates/wasmkeep-wit/wit/actor.wit by crates/wasmkeep-wit/tests/api_reference.rs. Do not edit: run `WASMKEEP_BLESS=1 cargo nextest run -p wasmkeep-wit --test api_reference`. -->
 
-`wasmkeep:actor@0.2.0`, the interface between WasmKeep and every actor, in any language. Each entry gives the WIT definition, then its name in each SDK ([Rust](../../crates/wasmkeep-sdk), [TypeScript](../../sdks/typescript), [Python](../../sdks/python), [C](../../sdks/c), [Zig](../../sdks/zig)). The SDKs add conveniences (typed rows, JSON, broadcast); see each SDK's README.
+`wasmkeep:actor@0.2.0`, the interface between WasmKeep and every actor, in any language. Each entry gives the WIT definition, then its name in each SDK ([Rust](../../crates/wasmkeep-sdk), [TypeScript](../../sdks/typescript), [Python](../../sdks/python), [Go](../../sdks/go), [C](../../sdks/c), [Zig](../../sdks/zig)). The SDKs add conveniences (typed rows, JSON, broadcast); see each SDK's README.
 
 The `wasmkeep:actor` package: everything an actor can call on the host, and
 everything the host calls on an actor.
@@ -18,7 +18,7 @@ docs/adr/0003-websockets-wit-v0.2.md.
 
 ## What an actor implements
 
-HTTP requests arrive through the standard `wasi:http/incoming-handler` export (`handle`), which the TypeScript, Python, C and Zig SDKs expose as their `fetch` handler and the Rust SDK as `http::Guest::handle`. The world adds:
+HTTP requests arrive through the standard `wasi:http/incoming-handler` export (`handle`), which the TypeScript, Python, Go, C and Zig SDKs expose as their `fetch` handler and the Rust SDK as `http::Guest::handle`. The world adds:
 
 ### `on-init`
 
@@ -31,9 +31,9 @@ version: once for a new actor, and again after each deploy. Use it to
 create or migrate tables. An error fails the event; it is retried with
 the next event.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `Actor::on_init` | `init()` | `Actor.init` | `wk_init` | `pub fn init` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `Actor::on_init` | `init()` | `Actor.init` | `Actor.Init` | `wk_init` | `pub fn init` |
 
 ### `on-alarm`
 
@@ -47,9 +47,9 @@ cleared, unless the handler set or cleared the alarm itself. What the
 handler set stands, even the delivered time again (it runs again at
 once); a `set-alarm` rolled back with its transaction does not count.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `Actor::on_alarm` | `alarm()` | `Actor.alarm` | `wk_alarm` | `pub fn alarm` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `Actor::on_alarm` | `alarm()` | `Actor.alarm` | `Actor.Alarm` | `wk_alarm` | `pub fn alarm` |
 
 ### `on-websocket-open`
 
@@ -70,9 +70,9 @@ A socket the app's front handed to the actor (ADR 0027) has the path
 the front named, and a refusal reaches its client as an HTTP 403 with
 the error as body instead.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `Actor::on_websocket_open` | `websocket.open()` | `Actor.websocket_open` | `wk_ws_open` | `pub fn wsOpen` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `Actor::on_websocket_open` | `websocket.open()` | `Actor.websocket_open` | `Actor.Open` | `wk_ws_open` | `pub fn wsOpen` |
 
 ### `on-websocket-message`
 
@@ -82,9 +82,9 @@ on-websocket-message: func(conn: u64, msg: message);
 
 A message arrived on one of this actor's connections.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `Actor::on_websocket_message` | `websocket.message()` | `Actor.websocket_message` | `wk_ws_message` | `pub fn wsMessage` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `Actor::on_websocket_message` | `websocket.message()` | `Actor.websocket_message` | `Actor.Message` | `wk_ws_message` | `pub fn wsMessage` |
 
 ### `on-websocket-close`
 
@@ -94,9 +94,9 @@ on-websocket-close: func(conn: u64, code: u16, reason: string);
 
 A connection closed (by the client, by `close`, or by the host).
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `Actor::on_websocket_close` | `websocket.close()` | `Actor.websocket_close` | `wk_ws_close` | `pub fn wsClose` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `Actor::on_websocket_close` | `websocket.close()` | `Actor.websocket_close` | `Actor.Close` | `wk_ws_close` | `pub fn wsClose` |
 
 ## Interface `storage`
 
@@ -123,9 +123,9 @@ Its upload follows: when the event ends in a class with strict writes
 (the default) or `peer-held` ones, behind later events in one with
 batched writes.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `storage::exec` | `storage.exec` | `storage.exec` | `wk_exec` | `wk.exec` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `storage::exec` | `storage.exec` | `storage.exec` | `wasmkeep.Exec` | `wk_exec` | `wk.exec` |
 
 ### `exec-durable`
 
@@ -151,9 +151,9 @@ answering, waits for the bucket as a strict class does. Such a write
 is lost only if this node and the witness are both lost before its
 upload lands.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `storage::exec_durable` | `storage.execDurable` | `storage.exec_durable` | `wk_exec_durable` | `wk.execDurable` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `storage::exec_durable` | `storage.execDurable` | `storage.exec_durable` | `wasmkeep.ExecDurable` | `wk_exec_durable` | `wk.execDurable` |
 
 ### `query`
 
@@ -163,9 +163,9 @@ query: func(sql: string, params: list<value>) -> result<rows, sql-error>;
 
 Runs a statement and returns its rows.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `storage::query` | `storage.query` | `storage.query` | `wk_query` | `wk.query` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `storage::query` | `storage.query` | `storage.query` | `wasmkeep.Query` | `wk_query` | `wk.query` |
 
 ### `delete-self`
 
@@ -177,9 +177,9 @@ Deletes this actor: its database is removed once the current event
 ends, and its pending alarm is cleared. The next event to this address
 starts a fresh actor.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `storage::delete_self` | `storage.deleteSelf` | `storage.delete_self` | `wk_delete_self` | `wk.deleteSelf` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `storage::delete_self` | `storage.deleteSelf` | `storage.delete_self` | `wasmkeep.DeleteSelf` | `wk_delete_self` | `wk.deleteSelf` |
 
 ### `delete-self-durable`
 
@@ -198,9 +198,9 @@ changing nothing. `internal` means the delete is not known to be
 durable (it may still land): the actor is restored from the bucket
 by its next event, and calling this again is safe.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `storage::delete_self_durable` | `storage.deleteSelfDurable` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `storage::delete_self_durable` | `storage.deleteSelfDurable` | not yet | not yet | not yet | not yet |
 
 ### `flush`
 
@@ -221,9 +221,9 @@ the actor's state is then whatever the bucket holds. Its meaning does
 not change in a class with `peer-held` writes: it waits for the
 bucket, which is how such a class asks for the bucket by name.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `storage::flush` | `storage.flush` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `storage::flush` | `storage.flush` | not yet | not yet | not yet | not yet |
 
 ## Interface `alarms`
 
@@ -241,9 +241,9 @@ Schedules `on-alarm` at `at` (milliseconds since the Unix epoch),
 replacing any pending alarm. A time in the past fires as soon as
 possible.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `alarms::set_alarm` | `alarms.set` | `alarms.set` | `wk_alarm_set` | `wk.setAlarm` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `alarms::set_alarm` | `alarms.set` | `alarms.set` | `wasmkeep.SetAlarm` | `wk_alarm_set` | `wk.setAlarm` |
 
 ### `get-alarm`
 
@@ -255,9 +255,9 @@ The pending alarm time, if any. Inside `on-alarm` the alarm being
 delivered is consumed: none until the handler calls `set-alarm` or
 `clear-alarm`, then what it set (none after a clear).
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `alarms::get_alarm` | `alarms.get` | `alarms.get` | `wk_alarm_get` | `wk.getAlarm` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `alarms::get_alarm` | `alarms.get` | `alarms.get` | `wasmkeep.GetAlarm` | `wk_alarm_get` | `wk.getAlarm` |
 
 ### `clear-alarm`
 
@@ -267,9 +267,9 @@ clear-alarm: func();
 
 Cancels the pending alarm, if any.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `alarms::clear_alarm` | `alarms.clear` | `alarms.clear` | `wk_alarm_clear` | `wk.clearAlarm` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `alarms::clear_alarm` | `alarms.clear` | `alarms.clear` | `wasmkeep.ClearAlarm` | `wk_alarm_clear` | `wk.clearAlarm` |
 
 ## Interface `actors`
 
@@ -333,9 +333,9 @@ with `x-wasmkeep-caller: <tenant>/_front/main`, which is never an
 actor (`_front` is not a class). The host removes that header from
 requests coming from outside, so the callee can trust it.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `actors::call` | `actors.call` | `actors.call` | `wk_call` | `wk.call` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `actors::call` | `actors.call` | `actors.call` | `wasmkeep.Call` | `wk_call` | `wk.call` |
 
 ### `self-address`
 
@@ -348,9 +348,9 @@ or class (requests arrive with `/actor/<class>/<name>` removed, and
 alarms carry nothing). For links to itself, for telling other actors
 who it is, and for anything keyed by its name.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `actors::self_address` | `actors.self()` | `actors.self_address` | `wk_self_address` | `wk.selfAddress` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `actors::self_address` | `actors.self()` | `actors.self_address` | `wasmkeep.Self` | `wk_self_address` | `wk.selfAddress` |
 
 ## Interface `calls`
 
@@ -386,9 +386,9 @@ Entries of one batch are not in each other's chain: if two callees
 of a batch call each other, both wait until their deadline and end
 in `timeout`.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `calls::call_many` | `actors.callMany` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `calls::call_many` | `actors.callMany` | not yet | not yet | not yet | not yet |
 
 ## Interface `websockets`
 
@@ -422,9 +422,9 @@ send: func(conn: u64, msg: message) -> result<_, send-error>;
 
 Queues `msg` on the connection.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `websockets::send` | `sockets.send` | `sockets.send` | `wk_send, wk_send_binary` | `wk.send, wk.sendBinary` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `websockets::send` | `sockets.send` | `sockets.send` | `wasmkeep.Send, wasmkeep.SendBinary` | `wk_send, wk_send_binary` | `wk.send, wk.sendBinary` |
 
 ### `close`
 
@@ -434,9 +434,9 @@ close: func(conn: u64, code: u16, reason: string);
 
 Closes the connection with a close code (1000 = normal) and reason.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `websockets::close` | `sockets.close` | `sockets.close` | `wk_close` | `wk.close` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `websockets::close` | `sockets.close` | `sockets.close` | `wasmkeep.Close` | `wk_close` | `wk.close` |
 
 ### `connections`
 
@@ -446,9 +446,9 @@ connections: func() -> list<u64>;
 
 This actor's open connections, oldest first.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `websockets::connections` | `sockets.connections` | `sockets.connections` | `wk_connections` | `wk.connections` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `websockets::connections` | `sockets.connections` | `sockets.connections` | `wasmkeep.Connections` | `wk_connections` | `wk.connections` |
 
 ## Interface `env`
 
@@ -470,9 +470,9 @@ get: func(name: string) -> option<string>;
 
 The value of `name`, or none if it is not set.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `env::get` | `env.get` | `env.get` | `wk_env` | `wk.env` |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `env::get` | `env.get` | `env.get` | `wasmkeep.Env` | `wk_env` | `wk.env` |
 
 ## Interface `blobs`
 
@@ -573,9 +573,9 @@ headers, and a body of exactly the size given.
 head: func(key: string) -> result<option<blob-info>, blob-error>;
 ```
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::head` | `blobs.head` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::head` | `blobs.head` | not yet | not yet | not yet | not yet |
 
 ### `get`
 
@@ -585,9 +585,9 @@ get: func(key: string) -> result<option<tuple<blob-info, list<u8>>>, blob-error>
 
 The whole file, up to 16 MiB (else `too-large`; use `open-read`).
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::get` | `blobs.get` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::get` | `blobs.get` | not yet | not yet | not yet | not yet |
 
 ### `put`
 
@@ -597,9 +597,9 @@ put: func(key: string, body: list<u8>, options: write-options) -> result<blob-in
 
 Writes the whole file, up to 16 MiB. Returns once it is durable.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::put` | `blobs.put` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::put` | `blobs.put` | not yet | not yet | not yet | not yet |
 
 ### `open-read`
 
@@ -612,9 +612,9 @@ most 16 streams are open at once (else `not-allowed`): a stream is
 open until it is dropped or read to its end, and every stream closes
 when the event ends.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::open_read` | not yet | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::open_read` | not yet | not yet | not yet | not yet | not yet |
 
 ### `open-write`
 
@@ -626,9 +626,9 @@ Starts a streamed write; nothing is visible until `finish`. At most
 16 are open at once (else `not-allowed`), and one left open is
 abandoned when the event ends.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::open_write` | not yet | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::open_write` | not yet | not yet | not yet | not yet | not yet |
 
 ### `upload.body`
 
@@ -638,9 +638,9 @@ body: func(self: borrow<upload>) -> result<output-stream, blob-error>;
 
 The stream to write the body to; only once.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::Writer (io::Write)` | not yet | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::Writer (io::Write)` | not yet | not yet | not yet | not yet | not yet |
 
 ### `upload.finish`
 
@@ -651,9 +651,9 @@ finish: static func(this: upload) -> result<blob-info, blob-error>;
 Ends the body and makes the file durable, with its condition.
 Dropping an upload without `finish` abandons it.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::Writer::finish` | not yet | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::Writer::finish` | not yet | not yet | not yet | not yet | not yet |
 
 ### `delete`
 
@@ -663,9 +663,9 @@ delete: func(key: string) -> result<_, blob-error>;
 
 Removes the file if it exists. Durable when it returns.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::delete` | `blobs.delete` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::delete` | `blobs.delete` | not yet | not yet | not yet | not yet |
 
 ### `list`
 
@@ -679,9 +679,9 @@ after the key `after`, at most `limit` (1 to 1,000). `prefix` is
 empty or over the key alphabet and may end with `/`; `after` is a
 key.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::list, blobs::list_all` | `blobs.list, blobs.listAll` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::list, blobs::list_all` | `blobs.list, blobs.listAll` | not yet | not yet | not yet | not yet |
 
 ### `link-download`
 
@@ -691,9 +691,9 @@ link-download: func(key: string, options: download-options) -> result<string, bl
 
 A link a browser downloads the file from, without this code.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::link_download` | `blobs.linkDownload` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::link_download` | `blobs.linkDownload` | not yet | not yet | not yet | not yet |
 
 ### `link-upload`
 
@@ -703,9 +703,9 @@ link-upload: func(key: string, options: upload-options) -> result<upload-link, b
 
 A link a browser uploads one new file to, without this code.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `blobs::link_upload` | `blobs.linkUpload` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `blobs::link_upload` | `blobs.linkUpload` | not yet | not yet | not yet | not yet |
 
 ## Interface `types`
 
@@ -878,9 +878,9 @@ query: func(binding: string, sql: string, params: list<value>, options: options)
 
 One statement that returns rows, on a pooled connection.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::query` | `pg.query` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::query` | `pg.query` | not yet | not yet | not yet | not yet |
 
 ### `exec`
 
@@ -890,9 +890,9 @@ exec: func(binding: string, sql: string, params: list<value>, options: options) 
 
 One statement that returns no rows; returns the rows changed.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::exec` | `pg.exec` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::exec` | `pg.exec` | not yet | not yet | not yet | not yet |
 
 ### `batch`
 
@@ -903,9 +903,9 @@ batch: func(binding: string, statements: list<statement>, options: options) -> r
 Several statements in one transaction, in order, with no code
 between them: all kept, or none. One outcome per statement.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::batch` | `pg.batch` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::batch` | `pg.batch` | not yet | not yet | not yet | not yet |
 
 ## Interface `connect/postgres-transactions`
 
@@ -946,9 +946,9 @@ query: func(self: borrow<transaction>, sql: string, params: list<value>, options
 
 One statement that returns rows, inside the transaction.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::Transaction::query` | `Transaction.query` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::Transaction::query` | `Transaction.query` | not yet | not yet | not yet | not yet |
 
 ### `transaction.exec`
 
@@ -959,9 +959,9 @@ exec: func(self: borrow<transaction>, sql: string, params: list<value>, options:
 One statement that returns no rows, inside the transaction;
 returns the rows changed.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::Transaction::exec` | `Transaction.exec` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::Transaction::exec` | `Transaction.exec` | not yet | not yet | not yet | not yet |
 
 ### `transaction.commit`
 
@@ -973,9 +973,9 @@ Commits, and returns the connection to the pool. A `sql` error
 (a deferred constraint, or a transaction an earlier statement's
 error aborted) means nothing was kept.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::Transaction::commit` | `Transaction.commit` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::Transaction::commit` | `Transaction.commit` | not yet | not yet | not yet | not yet |
 
 ### `transaction.rollback`
 
@@ -985,9 +985,9 @@ rollback: func(self: borrow<transaction>) -> result<_, error>;
 
 Rolls back, and returns the connection to the pool.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::Transaction::rollback` | `Transaction.rollback` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::Transaction::rollback` | `Transaction.rollback` | not yet | not yet | not yet | not yet |
 
 ### `begin`
 
@@ -998,9 +998,9 @@ begin: func(binding: string, options: options) -> result<transaction, error>;
 Begins a transaction on a connection of `binding`; `options` bound
 the wait for a connection and the `BEGIN`.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `pg::begin` | `pg.begin` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `pg::begin` | `pg.begin` | not yet | not yet | not yet | not yet |
 
 ## Interface `connect/redis`
 
@@ -1080,9 +1080,9 @@ command: func(binding: string, args: list<list<u8>>, options: options) -> result
 
 One command: `["SET", "k", "v", "NX"]`.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `redis::command` | `redis.command` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `redis::command` | `redis.command` | not yet | not yet | not yet | not yet |
 
 ### `pipeline`
 
@@ -1095,9 +1095,9 @@ client's command can run between two of them. One result each: its
 reply, or the server's error. A refused command refuses the whole
 call before anything is sent.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `redis::pipeline` | `redis.pipeline` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `redis::pipeline` | `redis.pipeline` | not yet | not yet | not yet | not yet |
 
 ### `atomic`
 
@@ -1115,9 +1115,9 @@ queueing (`not-allowed`: a wrong number of arguments, no
 permission, out of memory). `unknown-outcome` and `timeout` mean
 the whole block ran or none of it did, never a part.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `redis::atomic` | `redis.atomic` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `redis::atomic` | `redis.atomic` | not yet | not yet | not yet | not yet |
 
 ## Interface `connect/mysql`
 
@@ -1225,9 +1225,9 @@ query: func(binding: string, sql: string, params: list<value>, options: options)
 
 One statement that returns rows, on a pooled connection.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `mysql::query` | `mysql.query` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `mysql::query` | `mysql.query` | not yet | not yet | not yet | not yet |
 
 ### `exec`
 
@@ -1237,9 +1237,9 @@ exec: func(binding: string, sql: string, params: list<value>, options: options) 
 
 One statement that returns no rows.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `mysql::exec` | `mysql.exec` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `mysql::exec` | `mysql.exec` | not yet | not yet | not yet | not yet |
 
 ### `batch`
 
@@ -1250,9 +1250,9 @@ batch: func(binding: string, statements: list<statement>, options: options) -> r
 Several statements in one transaction, in order, with no code
 between them: all kept, or none. One outcome per statement.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `mysql::batch` | `mysql.batch` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `mysql::batch` | `mysql.batch` | not yet | not yet | not yet | not yet |
 
 ## Interface `connect/nats`
 
@@ -1331,9 +1331,9 @@ Publishes one message: `none` without `jetstream`, the stream's
 acknowledgement with it. A message over the server's largest
 payload is `too-large`, and not sent.
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `nats::publish` | `nats.publish` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `nats::publish` | `nats.publish` | not yet | not yet | not yet | not yet |
 
 ### `request`
 
@@ -1344,9 +1344,9 @@ request: func(binding: string, subject: string, headers: list<header>, payload: 
 Publishes one message with a reply subject the node owns, and waits
 for the first reply under the timeout (`timeout` if none came).
 
-| Rust | TypeScript | Python | C | Zig |
-| --- | --- | --- | --- | --- |
-| `nats::request` | `nats.request` | not yet | not yet | not yet |
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `nats::request` | `nats.request` | not yet | not yet | not yet | not yet |
 
 ## Also available
 

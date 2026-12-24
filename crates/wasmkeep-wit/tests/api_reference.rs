@@ -17,50 +17,67 @@ use wit_parser::{
     Docs, Function, Interface, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey,
 };
 
-/// Each WIT function's name in every SDK: Rust, TypeScript, Python, C, Zig.
+/// Each WIT function's name in every SDK: Rust, TypeScript, Python, Go, C, Zig.
 /// A new function in the WIT fails `every_function_has_sdk_names` until it is
 /// listed here (and implemented in the SDKs). An empty name: that SDK does
 /// not have it yet.
-const SDK_NAMES: &[(&str, [&str; 5])] = &[
+const SDK_NAMES: &[(&str, [&str; 6])] = &[
     // Connectors (ADR 0032): Rust and TypeScript first (`@wasmkeep/sdk/pg`,
     // `@wasmkeep/sdk/redis`).
     (
         "connect/postgres.query",
-        ["pg::query", "pg.query", "", "", ""],
+        ["pg::query", "pg.query", "", "", "", ""],
     ),
-    ("connect/postgres.exec", ["pg::exec", "pg.exec", "", "", ""]),
+    (
+        "connect/postgres.exec",
+        ["pg::exec", "pg.exec", "", "", "", ""],
+    ),
     (
         "connect/postgres.batch",
-        ["pg::batch", "pg.batch", "", "", ""],
+        ["pg::batch", "pg.batch", "", "", "", ""],
     ),
     (
         "connect/redis.command",
-        ["redis::command", "redis.command", "", "", ""],
+        ["redis::command", "redis.command", "", "", "", ""],
     ),
     (
         "connect/redis.pipeline",
-        ["redis::pipeline", "redis.pipeline", "", "", ""],
+        ["redis::pipeline", "redis.pipeline", "", "", "", ""],
     ),
     (
         "connect/redis.atomic",
-        ["redis::atomic", "redis.atomic", "", "", ""],
+        ["redis::atomic", "redis.atomic", "", "", "", ""],
     ),
     // PostgreSQL transactions across calls (ADR 0032, section 6).
     (
         "connect/postgres-transactions.begin",
-        ["pg::begin", "pg.begin", "", "", ""],
+        ["pg::begin", "pg.begin", "", "", "", ""],
     ),
     (
         "connect/postgres-transactions.transaction.query",
-        ["pg::Transaction::query", "Transaction.query", "", "", ""],
+        [
+            "pg::Transaction::query",
+            "Transaction.query",
+            "",
+            "",
+            "",
+            "",
+        ],
     ),
     (
         "connect/postgres-transactions.transaction.exec",
-        ["pg::Transaction::exec", "Transaction.exec", "", "", ""],
+        ["pg::Transaction::exec", "Transaction.exec", "", "", "", ""],
     ),
     (
         "connect/postgres-transactions.transaction.commit",
-        ["pg::Transaction::commit", "Transaction.commit", "", "", ""],
+        [
+            "pg::Transaction::commit",
+            "Transaction.commit",
+            "",
+            "",
+            "",
+            "",
+        ],
     ),
     (
         "connect/postgres-transactions.transaction.rollback",
@@ -70,47 +87,51 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "",
             "",
             "",
+            "",
         ],
     ),
     // MySQL (`@wasmkeep/sdk/mysql`) and NATS (`@wasmkeep/sdk/nats`).
     (
         "connect/mysql.query",
-        ["mysql::query", "mysql.query", "", "", ""],
+        ["mysql::query", "mysql.query", "", "", "", ""],
     ),
     (
         "connect/mysql.exec",
-        ["mysql::exec", "mysql.exec", "", "", ""],
+        ["mysql::exec", "mysql.exec", "", "", "", ""],
     ),
     (
         "connect/mysql.batch",
-        ["mysql::batch", "mysql.batch", "", "", ""],
+        ["mysql::batch", "mysql.batch", "", "", "", ""],
     ),
     (
         "connect/nats.publish",
-        ["nats::publish", "nats.publish", "", "", ""],
+        ["nats::publish", "nats.publish", "", "", "", ""],
     ),
     (
         "connect/nats.request",
-        ["nats::request", "nats.request", "", "", ""],
+        ["nats::request", "nats.request", "", "", "", ""],
     ),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
     // streams; "" is "not yet".
-    ("blobs.head", ["blobs::head", "blobs.head", "", "", ""]),
-    ("blobs.get", ["blobs::get", "blobs.get", "", "", ""]),
-    ("blobs.put", ["blobs::put", "blobs.put", "", "", ""]),
-    ("blobs.open-read", ["blobs::open_read", "", "", "", ""]),
-    ("blobs.open-write", ["blobs::open_write", "", "", "", ""]),
+    ("blobs.head", ["blobs::head", "blobs.head", "", "", "", ""]),
+    ("blobs.get", ["blobs::get", "blobs.get", "", "", "", ""]),
+    ("blobs.put", ["blobs::put", "blobs.put", "", "", "", ""]),
+    ("blobs.open-read", ["blobs::open_read", "", "", "", "", ""]),
+    (
+        "blobs.open-write",
+        ["blobs::open_write", "", "", "", "", ""],
+    ),
     (
         "blobs.upload.body",
-        ["blobs::Writer (io::Write)", "", "", "", ""],
+        ["blobs::Writer (io::Write)", "", "", "", "", ""],
     ),
     (
         "blobs.upload.finish",
-        ["blobs::Writer::finish", "", "", "", ""],
+        ["blobs::Writer::finish", "", "", "", "", ""],
     ),
     (
         "blobs.delete",
-        ["blobs::delete", "blobs.delete", "", "", ""],
+        ["blobs::delete", "blobs.delete", "", "", "", ""],
     ),
     (
         "blobs.list",
@@ -120,15 +141,16 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "",
             "",
             "",
+            "",
         ],
     ),
     (
         "blobs.link-download",
-        ["blobs::link_download", "blobs.linkDownload", "", "", ""],
+        ["blobs::link_download", "blobs.linkDownload", "", "", "", ""],
     ),
     (
         "blobs.link-upload",
-        ["blobs::link_upload", "blobs.linkUpload", "", "", ""],
+        ["blobs::link_upload", "blobs.linkUpload", "", "", "", ""],
     ),
     // Exports: what an actor implements.
     (
@@ -137,6 +159,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "Actor::on_init",
             "init()",
             "Actor.init",
+            "Actor.Init",
             "wk_init",
             "pub fn init",
         ],
@@ -147,6 +170,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "Actor::on_alarm",
             "alarm()",
             "Actor.alarm",
+            "Actor.Alarm",
             "wk_alarm",
             "pub fn alarm",
         ],
@@ -157,6 +181,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "Actor::on_websocket_open",
             "websocket.open()",
             "Actor.websocket_open",
+            "Actor.Open",
             "wk_ws_open",
             "pub fn wsOpen",
         ],
@@ -167,6 +192,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "Actor::on_websocket_message",
             "websocket.message()",
             "Actor.websocket_message",
+            "Actor.Message",
             "wk_ws_message",
             "pub fn wsMessage",
         ],
@@ -177,6 +203,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "Actor::on_websocket_close",
             "websocket.close()",
             "Actor.websocket_close",
+            "Actor.Close",
             "wk_ws_close",
             "pub fn wsClose",
         ],
@@ -188,6 +215,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "storage::exec",
             "storage.exec",
             "storage.exec",
+            "wasmkeep.Exec",
             "wk_exec",
             "wk.exec",
         ],
@@ -198,6 +226,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "storage::exec_durable",
             "storage.execDurable",
             "storage.exec_durable",
+            "wasmkeep.ExecDurable",
             "wk_exec_durable",
             "wk.execDurable",
         ],
@@ -208,6 +237,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "storage::query",
             "storage.query",
             "storage.query",
+            "wasmkeep.Query",
             "wk_query",
             "wk.query",
         ],
@@ -218,6 +248,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "storage::delete_self",
             "storage.deleteSelf",
             "storage.delete_self",
+            "wasmkeep.DeleteSelf",
             "wk_delete_self",
             "wk.deleteSelf",
         ],
@@ -230,11 +261,12 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "",
             "",
             "",
+            "",
         ],
     ),
     (
         "storage.flush",
-        ["storage::flush", "storage.flush", "", "", ""],
+        ["storage::flush", "storage.flush", "", "", "", ""],
     ),
     (
         "alarms.set-alarm",
@@ -242,6 +274,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "alarms::set_alarm",
             "alarms.set",
             "alarms.set",
+            "wasmkeep.SetAlarm",
             "wk_alarm_set",
             "wk.setAlarm",
         ],
@@ -252,6 +285,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "alarms::get_alarm",
             "alarms.get",
             "alarms.get",
+            "wasmkeep.GetAlarm",
             "wk_alarm_get",
             "wk.getAlarm",
         ],
@@ -262,6 +296,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "alarms::clear_alarm",
             "alarms.clear",
             "alarms.clear",
+            "wasmkeep.ClearAlarm",
             "wk_alarm_clear",
             "wk.clearAlarm",
         ],
@@ -272,6 +307,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "actors::call",
             "actors.call",
             "actors.call",
+            "wasmkeep.Call",
             "wk_call",
             "wk.call",
         ],
@@ -282,6 +318,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "actors::self_address",
             "actors.self()",
             "actors.self_address",
+            "wasmkeep.Self",
             "wk_self_address",
             "wk.selfAddress",
         ],
@@ -289,11 +326,18 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
     // Adopted SDK by SDK (ADR 0025): "" is "not yet".
     (
         "calls.call-many",
-        ["calls::call_many", "actors.callMany", "", "", ""],
+        ["calls::call_many", "actors.callMany", "", "", "", ""],
     ),
     (
         "env.get",
-        ["env::get", "env.get", "env.get", "wk_env", "wk.env"],
+        [
+            "env::get",
+            "env.get",
+            "env.get",
+            "wasmkeep.Env",
+            "wk_env",
+            "wk.env",
+        ],
     ),
     (
         "websockets.send",
@@ -301,6 +345,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "websockets::send",
             "sockets.send",
             "sockets.send",
+            "wasmkeep.Send, wasmkeep.SendBinary",
             "wk_send, wk_send_binary",
             "wk.send, wk.sendBinary",
         ],
@@ -311,6 +356,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "websockets::close",
             "sockets.close",
             "sockets.close",
+            "wasmkeep.Close",
             "wk_close",
             "wk.close",
         ],
@@ -321,13 +367,14 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
             "websockets::connections",
             "sockets.connections",
             "sockets.connections",
+            "wasmkeep.Connections",
             "wk_connections",
             "wk.connections",
         ],
     ),
 ];
 
-const LANGUAGES: [&str; 5] = ["Rust", "TypeScript", "Python", "C", "Zig"];
+const LANGUAGES: [&str; 6] = ["Rust", "TypeScript", "Python", "Go", "C", "Zig"];
 
 fn page_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/api.md")
@@ -548,7 +595,7 @@ fn generate() -> String {
          language. Each entry gives the WIT definition, then its name in each \
          SDK ([Rust](../../crates/wasmkeep-sdk), \
          [TypeScript](../../sdks/typescript), [Python](../../sdks/python), \
-         [C](../../sdks/c), [Zig](../../sdks/zig)). The SDKs add conveniences \
+         [Go](../../sdks/go), [C](../../sdks/c), [Zig](../../sdks/zig)). The SDKs add conveniences \
          (typed rows, JSON, broadcast); see each SDK's README.\n",
         package.name.namespace,
         package.name.name,
@@ -561,7 +608,7 @@ fn generate() -> String {
         out,
         "## What an actor implements\n\n\
          HTTP requests arrive through the standard `wasi:http/incoming-handler` \
-         export (`handle`), which the TypeScript, Python, C and Zig SDKs expose \
+         export (`handle`), which the TypeScript, Python, Go, C and Zig SDKs expose \
          as their `fetch` handler and the Rust SDK as `http::Guest::handle`. \
          The world adds:\n"
     )
