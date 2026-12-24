@@ -667,54 +667,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 requested,
                 args.max_sockets_per_node.is_some(),
             );
-            if limit <= wasmkeep_server::fds::RESERVED + 8 {
-                tracing::warn!(
-                    open_files = limit,
-                    ?effective,
-                    "degraded startup: minimum service slots retained without reserved descriptor headroom; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE)"
-                );
-            }
-            // A default socket request cut by the limit alone is the
-            // INFO below, not a warning about the node's setup.
-            if (wasmkeep_server::fds::Budget {
-                socket_sessions: requested.socket_sessions,
-                ..effective
-            }) != requested
-                || (args.max_sockets_per_node.is_some()
-                    && effective.socket_sessions < requested.socket_sessions)
-            {
-                tracing::warn!(
-                    open_files = limit,
-                    ?requested,
-                    ?effective,
-                    "descriptor admission estimate reduced requested limits; raise LimitNOFILE to admit more"
-                );
-            }
-            match wasmkeep_server::fds::socket_clamp(
+            say_budget(
+                limit,
                 requested,
                 effective,
                 args.max_sockets_per_node.is_some(),
-            ) {
-                wasmkeep_server::fds::SocketClamp::None => {}
-                wasmkeep_server::fds::SocketClamp::Default => {
-                    tracing::info!(
-                        effective_sockets = effective.socket_sessions,
-                        default_sockets = requested.socket_sessions,
-                        open_files = limit,
-                        "socket session capacity limited by the open-files limit: this node admits {} WebSockets (default request {}); raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more",
-                        effective.socket_sessions,
-                        requested.socket_sessions
-                    );
-                }
-                wasmkeep_server::fds::SocketClamp::Requested => {
-                    tracing::warn!(
-                        requested_sockets = requested.socket_sessions,
-                        effective_sockets = effective.socket_sessions,
-                        open_files = limit,
-                        "socket session capacity reduced by descriptor budget; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more WebSockets"
-                    );
-                }
-            }
+            );
             effective
         }
         None => {
@@ -1500,4 +1458,58 @@ pub(super) fn ended_record_age(args: &ServeArgs) -> std::time::Duration {
         || std::time::Duration::from_secs(args.ended_record_age_secs),
         std::time::Duration::from_millis,
     )
+}
+
+/// Says in the log what the open-files limit made of the limits asked for.
+/// `sockets_asked`: whether the operator set the number of sockets, whose
+/// default is cut without a warning.
+pub(super) fn say_budget(
+    limit: u64,
+    requested: wasmkeep_server::fds::Budget,
+    effective: wasmkeep_server::fds::Budget,
+    sockets_asked: bool,
+) {
+    if limit <= wasmkeep_server::fds::RESERVED + 8 {
+        tracing::warn!(
+            open_files = limit,
+            ?effective,
+            "degraded startup: minimum service slots retained without reserved descriptor headroom; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE)"
+        );
+    }
+    // A default socket request cut by the limit alone is the
+    // INFO below, not a warning about the node's setup.
+    if (wasmkeep_server::fds::Budget {
+        socket_sessions: requested.socket_sessions,
+        ..effective
+    }) != requested
+        || (sockets_asked && effective.socket_sessions < requested.socket_sessions)
+    {
+        tracing::warn!(
+            open_files = limit,
+            ?requested,
+            ?effective,
+            "descriptor admission estimate reduced requested limits; raise LimitNOFILE to admit more"
+        );
+    }
+    match wasmkeep_server::fds::socket_clamp(requested, effective, sockets_asked) {
+        wasmkeep_server::fds::SocketClamp::None => {}
+        wasmkeep_server::fds::SocketClamp::Default => {
+            tracing::info!(
+                effective_sockets = effective.socket_sessions,
+                default_sockets = requested.socket_sessions,
+                open_files = limit,
+                "socket session capacity limited by the open-files limit: this node admits {} WebSockets (default request {}); raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more",
+                effective.socket_sessions,
+                requested.socket_sessions
+            );
+        }
+        wasmkeep_server::fds::SocketClamp::Requested => {
+            tracing::warn!(
+                requested_sockets = requested.socket_sessions,
+                effective_sockets = effective.socket_sessions,
+                open_files = limit,
+                "socket session capacity reduced by descriptor budget; raise RLIMIT_NOFILE (ulimit -n or LimitNOFILE) to admit more WebSockets"
+            );
+        }
+    }
 }
