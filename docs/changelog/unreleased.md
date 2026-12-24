@@ -19,6 +19,11 @@
 
 ### Added
 
+- **Actors in Blood (experimental)**: the [Blood SDK](../../sdks/blood/README.md), a
+  counter and a pinned installer, for Blood 0.0.22. Storage, alarms and outbound HTTP;
+  no WebSockets, actor calls or pattern clients yet. Its counter passes the shared
+  test every night. Blood is early pre-alpha: each of its releases may break your
+  code ([tiers](../languages.md)).
 - **An actor can tell that it was restored:** `env.get("WASMKEEP_HOST_INCARNATION")`
   answers its [incarnation](../concepts.md#incarnations) in every event, from every
   SDK that reads the environment. It changes with each restore
