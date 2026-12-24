@@ -153,6 +153,11 @@
 
 ### Fixed
 
+- **`wasmkeep actor delete` can no longer delete an actor created after it answered
+  "nothing was deleted".** If the actor was just being removed when you asked, and a
+  client used the same name again at once, a second node could still carry the delete
+  out, and writes already acknowledged were lost. In every version since 0.15; during an
+  upgrade, until every node runs this one.
 - **Build your C and D actors again.** The build command given for C since 0.1.0, in the
   C SDK's archive too, and the one for D let a call stack that overflows run over the
   actor's own static data without an error, with wasi-sdk 29 and other linkers that put
