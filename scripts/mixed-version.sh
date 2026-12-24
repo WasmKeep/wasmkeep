@@ -33,6 +33,13 @@
 #   writes; a dormant app whose lease markers were never cleaned refuses
 #   the new node, naming the command of 0.14, then serves once they are,
 #   above the marker's seed;
+# - writes held by a peer (ADR 0046): before all that, on three nodes of its
+#   own (scripts/mixed-version/peer-held.py). A `peer-held` class is written to
+#   without a pause, each write with an id, while each node is drained, stopped
+#   and replaced. An old owner and a new one are killed with acknowledged writes
+#   that only a witness holds, of either version, and a node of the other
+#   version takes over from it. Every acknowledged write is there once, on each
+#   node and in the bucket; then a tail is given up, and the check must miss it;
 # - incarnations and `actor restore` (ADR 0049, amendment of 2026-12-22,
 #   from a new side of 0.18): beside a node of the old release, a call
 #   between two new nodes carries the caller's incarnation and one to or
@@ -106,10 +113,12 @@
 #   stop on the floor. It needs a pinned SHA-256.
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
-#   of the side app), moto BASE+50, BASE+60 for the env file probe and
-#   BASE+70 for the trace collector.
+#   of the side app), moto BASE+50, BASE+60 for the env file probe,
+#   BASE+70 for the trace collector and BASE+81..89 for the peer-held nodes.
 #   MIXED_VERSION_IDLE_SECS (default 15): the nodes' --idle-timeout-secs,
 #   short so that a room and its pusher leave memory within a minute.
+#   MIXED_VERSION_ONLY=peer-held: that phase alone, about five minutes. It is
+#   no pass of the check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -170,7 +179,11 @@ done
 port[d]=$((base + 4)); cport[d]=$((base + 14)); mport[d]=$((base + 24))
 moto_port=$((base + 50))
 sink_port=$((base + 70))
-for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port"; do
+held_base=$((base + 80))
+only=${MIXED_VERSION_ONLY:-}
+case $only in ''|peer-held) ;; *) echo "MIXED_VERSION_ONLY is peer-held or unset, not '$only'" >&2; exit 2 ;; esac
+for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port" \
+  $(seq $((held_base + 1)) $((held_base + 9))); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
     echo "port $p is in use: set MIXED_VERSION_PORT_BASE" >&2; exit 1
   fi
@@ -344,18 +357,20 @@ guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling"
 guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front"
 guest crates/wasmkeep-server/tests/guests/room-scaling
 guest crates/wasmkeep-server/tests/guests/test-actor
+guest bench/ledger
 rel=target/wasm32-wasip2/release
 old_room=$old_src/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scaling_guest.wasm
 old_front=$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front/$rel/room_scaling_front.wasm
 new_room=$root/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scaling_guest.wasm
 test_actor=$root/crates/wasmkeep-server/tests/guests/test-actor/$rel/test_actor.wasm
+ledger=$root/bench/ledger/$rel/ledger.wasm
 
 # ---------------------------------------------------------------- the run
 : > "$report"
-moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=
+moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=; held_pid=
 cleanup() {
   local n
-  for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid; do kill "$p" 2>/dev/null || true; done
+  for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid $held_pid; do kill "$p" 2>/dev/null || true; done
   for n in "${NODES[@]}" d; do
     [ -z "${pid[$n]:-}" ] || kill -9 "${pid[$n]}" 2>/dev/null || true
   done
@@ -1561,8 +1576,41 @@ side_state() {
 # ---------------------------------------------------------------- 0. all old
 # From here on a failed command is a check's to report, not a reason to stop.
 set +e
-begin deploy
+begin mode
 note "mode: $mode"
+
+# ---------------------------------------------------------------- writes held by a peer
+# Its lines are counted here; one that ends without `END` was cut short.
+phase=held
+mkdir -m 700 "$run/held"
+: > "$run/held.txt"
+held_args=()
+[ $gated = 0 ] || held_args=(--finalize)
+python3 -I scripts/mixed-version/peer-held.py --old "$old_bin" --old-label "$old_short" --new "$new_bin" \
+  --endpoint "$AWS_ENDPOINT" --bucket "$BUCKET/held" --guest "$ledger" --secrets-key "$run/etc/secrets.key" \
+  --port-base "$held_base" --dir "$run/held" "${held_args[@]}" > "$run/held.txt" 2>&1 &
+held_pid=$!
+held_ended=0
+while IFS= read -r line; do
+  case $line in
+    'STEP '*) begin "${line#STEP }" ;;
+    'PASS '*) pass "${line#PASS }" ;;
+    'FAIL '*) fail "${line#FAIL }" ;;
+    'NOTE '*) note "${line#NOTE }" ;;
+    END) held_ended=1 ;;
+    *) note "$line" ;;
+  esac
+done < <(tail -n +1 -f --pid="$held_pid" "$run/held.txt")
+wait "$held_pid"; held_rc=$?; held_pid=
+[ $held_ended = 1 ] || fail "peer-held.py ended before its end (exit $held_rc)"
+if [ -n "$only" ]; then
+  log "$OLD_VERSION -> $new_label, $only alone: $fails checks failed. This is no pass of the check."
+  [ "$fails" -eq 0 ]; exit
+fi
+
+phase=upgrade
+upgrade_t0=$SECONDS
+begin deploy
 # The 0640 env file an install may have (owned by the service user,
 # group-readable), which both refuse.
 (umask 027; printf 'MV_ENV=x\n' > "$run/etc/t-0640.env"); chmod 640 "$run/etc/t-0640.env"
@@ -1952,7 +2000,7 @@ req_retry 20 POST b /actor/t/sqlx/sql --data-binary "SELECT count(*) FROM plain_
 if [ "$RS" = 200 ] && [[ $RB == ok:* ]]; then pass "$old_short database read and written on new"
 else fail "$old_short database on new: $RS $RB"; fi
 
-upgrade_secs=$((SECONDS - started_at))
+upgrade_secs=$((SECONDS - upgrade_t0))
 
 # ---------------------------------------------------------------- back and forward
 # Before anything is finalized, one node back to the old release and up

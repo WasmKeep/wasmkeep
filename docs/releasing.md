@@ -316,6 +316,15 @@ of nodes, alarms, secrets, env files, WebSocket room delivery, and
 CLIs run `deploy`, `secrets set`, `cluster drain` and `backup create`. Then,
 for the next minor version, every phase counting in the exit status:
 
+- **Writes held by a peer.** Before the rest, and between two patches too, on three
+  nodes of its own ([`peer-held.py`](../scripts/mixed-version/peer-held.py)): a
+  `peer-held` class is written to without a pause while each node is drained,
+  stopped and replaced. An old owner, then a new one, is killed while writes that it
+  acknowledged are on a witness alone, of either version, and a node of the other
+  version takes over from it. Every acknowledged write must be there once, on each node
+  and in the bucket. Then one tail is given up for good, and the check must miss
+  exactly those writes. `MIXED_VERSION_ONLY=peer-held` runs this phase alone, in
+  about five minutes; that is no pass of the check.
 - **Back and forward.** One node returns to the old release and goes up
   again, with the same checks, before anything is finalized.
 - **The gate**, on each format or key that the new minor version brings, if
