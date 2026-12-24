@@ -1051,3 +1051,79 @@ fn restores_of_each_actor_to_each_earlier_step() {
     );
     eprintln!("restores ({histories} of each history): {outcomes:?}");
 }
+
+/// A split, then the merge back, whose source is at its last step: it has
+/// deleted its rows, holds no range any more, and waits for `done`. Its target
+/// is put back to before the split, alone or with the keeper, and serves the
+/// rows of that point. The merged map has no boundary where the range began, and
+/// `check` says `stale` all the same: it was clean, and with the keeper put back
+/// `repair` never ended. What `stale` says to do ends: the target put back to
+/// after it opened the range.
+#[test]
+fn a_target_put_back_beside_a_source_at_its_last_step_is_told() {
+    let seed = 81;
+    let mut r = Run::new(seed, small());
+    let before = r.w.frame();
+    split_half(&mut r);
+    assert!(r.go(5_000, 1));
+    r.w.faults(true);
+    r.w.f.borrow_mut().p = Probs::default();
+    r.w.f.borrow_mut().script = Some(Box::new(|_, _, op, _| match op {
+        "done" => Fate::LostBefore,
+        _ => Fate::Deliver,
+    }));
+    let keep = directory::Keep::Left;
+    r.start(HALF, Kind::Merge { keep }).unwrap();
+    let (target, source) = (shard(0), shard(1));
+    let step = |w: &World, n: &str| w.change_row(n).map(|c| c.step);
+    let mut opened = None;
+    for _ in 0..5_000 {
+        r.go(1, 1);
+        if opened.is_none() && step(&r.w, &target) == Some(change::Step::Open) {
+            opened = Some(r.w.frame());
+        }
+        if step(&r.w, &source) == Some(change::Step::Finishing) {
+            break;
+        }
+    }
+    let (opened, last) = (opened.unwrap(), r.w.frame());
+    let live = restored(seed, &last, &[]);
+    assert_eq!(step(&live, &source), Some(change::Step::Finishing));
+    assert_eq!(live.map().entries.len(), 1);
+    let names = Names::new("kv", "m");
+    let repair = |w: &World| {
+        w.set_hold(Some("m"));
+        let mut io = Io {
+            w,
+            waits: 0,
+            moved_pages: 0,
+            steps: Vec::new(),
+            baseline: doubled(w),
+        };
+        repair::run(&names, &mut io).map(|r| (r.clean(), io.steps))
+    };
+    for keeper in [None, Some((KEEPER, &before))] {
+        let mut back = vec![(target.as_str(), &before)];
+        back.extend(keeper);
+        let w = restored(seed, &last, &back);
+        let report = w.report(Some(SHARDS - 1));
+        assert!(!report.clean(), "{:?}", report.lines);
+        let stale = format!("stale 1 2 {HALF:x}-max");
+        assert!(report.lines.iter().any(|l| l.to_string() == stale));
+        let rows = w.rows();
+        match repair(&w) {
+            Err(Error::Refused(m)) => assert!(m.starts_with(&stale), "{m}"),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(w.rows(), rows, "nothing was touched");
+
+        // As it says: the target to after it opened the range.
+        let mut back = vec![(target.as_str(), &opened)];
+        back.extend(keeper);
+        let w = restored(seed, &last, &back);
+        let (clean, steps) = repair(&w).unwrap();
+        assert!(clean, "{steps:?}");
+        lifted(&w, &r.c, "after the remedy");
+        assert!(w.report(Some(SHARDS - 1)).clean());
+    }
+}
