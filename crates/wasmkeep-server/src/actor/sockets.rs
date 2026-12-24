@@ -855,20 +855,12 @@ impl ServiceInner {
                     }
                     break;
                 }
-                // The client's close, or the client gone (1006): what it
-                // queued is not delivered.
-                close = &mut client_close => {
-                    if let Ok((c, r)) = close {
-                        (code, reason) = (c, r);
-                    }
-                    break;
-                }
                 () = closing.notified() => {
                     // Its close is on the way to the writer.
                     continue;
                 }
-                next = from_client.recv() => match next {
-                    Some(crate::channels::LegIn::Message(msg)) => {
+                next = crate::channels::from_client(&mut client_close, from_client.recv()) => match next {
+                    Ok(crate::channels::LegIn::Message(msg)) => {
                         let size = msg.len();
                         let msg = match msg {
                             WsMessage::Text(t) => WsMessageWit::Text(t.to_string()),
@@ -893,8 +885,14 @@ impl ServiceInner {
                                 .close(&address, id, c, "actor unavailable".into());
                         }
                     }
-                    // The channel socket went: a client gone.
-                    None => break,
+                    // The client's close, or the client gone (1006): what
+                    // it queued is not delivered.
+                    Err(said) => {
+                        if let Some(said) = said {
+                            (code, reason) = said;
+                        }
+                        break;
+                    }
                 }
             }
         }

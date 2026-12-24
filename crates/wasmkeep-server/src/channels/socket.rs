@@ -1080,8 +1080,7 @@ async fn carry(shared: &Arc<Shared>, c: u32, ctl: &Notify, mut leg: LegEnd) {
             });
         tokio::select! {
             biased;
-            close = &mut leg.close => {
-                let (code, reason) = close.unwrap_or((1006, String::new()));
+            ((code, reason), done) = leg::closed(&mut leg.close, &mut leg.done) => {
                 // What waits and the window covers now is sent first.
                 flush_covered(shared, c, ctl, &mut leg).await;
                 let metric = if code == 1012 {
@@ -1103,12 +1102,9 @@ async fn carry(shared: &Arc<Shared>, c: u32, ctl: &Notify, mut leg: LegEnd) {
                     st.terminal(c, ServerFrame::Closed { c, code, r: reason }, &shared.wake);
                 }
                 discard(&mut leg);
-                let _ = (&mut leg.done).await;
-                return;
-            }
-            _ = &mut leg.done => {
-                crate::metrics::channel_close("actor");
-                shared.lock().terminal(c, ServerFrame::Closed { c, code: 1006, r: String::new() }, &shared.wake);
+                if !done {
+                    let _ = (&mut leg.done).await;
+                }
                 return;
             }
             () = ctl.notified() => {}
