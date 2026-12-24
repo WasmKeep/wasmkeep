@@ -558,19 +558,31 @@ automatic merge stops there until somebody clears them.
 
 ### A source whose target has ended the change
 
-A target takes no page of a change that it has ended. `repair` can leave a source beside one: it ends the
-copy at the target first, then the change at the source, and it can be cut off between the two. Then:
+A target takes no page of a change that it has ended. Until 0.18.5 `repair` ended the copy at the target first,
+then the change at the source. Cut off between the two, it left the source beside a target that takes nothing:
 
-- A source that still copies, or is closed without a seal of that round, **cancels its change** when it hears
-  that. Nothing was committed, and it asks the map before a closed range serves again.
-- `repair`, run again, cancels a change that still copies, or is fenced and not committed, beside such a target; if
-  the map gives this shard none of the range, its rows go aside. That also ends it for a class in TypeScript or of an
-  SDK before 0.19. **One that is `sealed` loses rows otherwise**: once the hold is lifted it commits, takes "ended" for
-  opened, and deletes the only rows that a shard could serve. The target's copy is aside, and need not be whole.
+- One that still copied tried again until it gave up: after an hour by default, never with `give_up_after_ms`
+  at 0. It served all along, but no other change of the map could begin. A longer run of the random histories
+  found this (seed 7600377, now always run).
+- One that was `sealed`, with a class in TypeScript or of an SDK before 0.19, **lost rows**. Once the hold was lifted it
+  committed, took "ended" for opened, and deleted the only rows that a shard could serve. The target's copy was aside,
+  and need not be whole. A second `repair` planned nothing for it.
 
-Without this the source tried again until it gave up: after an hour by default, never with `give_up_after_ms`
-at 0. It served all along and no row was lost, but no other change of the map could begin. A longer run of the
-random histories found it (seed 7600377, now always run).
+**Now the source ends first, with `forget`; then the copy goes aside; the next round ends the grant that nobody is in.**
+A `forget` asks the target nothing, so it cannot delete the copy. That was the reason for the other order. It serves
+the range again, or sets it aside where the map gives this shard none of it. Every shard since 0.16 takes that step.
+Cut off after any step, and the hold lifted at once, nothing commits, opens or deletes: the keeper's grant stands until
+a `repair` runs again, and no other change begins. `check` is not clean in that state: it says `grant`, and
+`incoming` with `orphan`, or `aside`. In the old order it was clean.
+
+Two rules stay, for what an older `repair` has left:
+
+- A Rust source that copies, or is closed without a seal of that round, cancels its change when it hears that the target
+  has ended it. It asks the map before a closed range serves again.
+- `repair` cancels a change that is not committed beside such a target, or sets the source's rows aside by the map.
+
+One case needs the hold for another reason. Before the source's step nothing is done, and the map is as the restore left
+it: with those older classes, a source put back behind its target's copy empties that copy once the hold is lifted.
 
 **Rows aside in the way of a change that a repair has taken on.** The keeper can be put back to before it
 granted that change. `check` then says `blocked` and `ungranted`, and `repair` stops at once, since it cannot

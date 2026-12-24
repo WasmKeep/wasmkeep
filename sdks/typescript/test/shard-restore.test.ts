@@ -187,7 +187,7 @@ test('the repair loop on a clean report', () => {
     // An acting plan is applied, then the next report, raise only, returned.
     let r = run([CLEAN_ACTING, CLEAN_RAISE]);
     assert.deepEqual(r.last().shards, report(CLEAN_RAISE).shards);
-    assert.deepEqual(r.applied, ['raise op=6 shard=2', 'aside 1 8000000000000000-max end 6', 'adopt 0 6 cancel']);
+    assert.deepEqual(r.applied, ['raise op=6 shard=2', 'adopt 0 6 forget', 'aside 1 8000000000000000-max end 6']);
     assert.equal(r.reports.length, 0);
     // Raise only: returned, nothing applied.
     r = run([CLEAN_RAISE]);

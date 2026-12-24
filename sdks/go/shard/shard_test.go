@@ -583,7 +583,7 @@ func TestRepairLoopOnACleanReport(t *testing.T) {
 	}
 	// An acting plan is applied, then the next report, raise only, returned.
 	r, last, err := loop([]string{cleanActing, cleanRaise}, nil)
-	want := "raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel"
+	want := "raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6"
 	if err != nil || strings.Join(r.applied, ";") != want || len(r.reports) != 0 || len(last.Shards) != 2 || last.Shards[1].Change != nil {
 		t.Fatalf("acting: %v %q %d", err, r.applied, len(r.reports))
 	}

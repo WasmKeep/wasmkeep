@@ -960,7 +960,9 @@ through the map what only the export has.
 
 If `repair` stops before its end, by an error, a time-out or your own hand, keep the map held and
 run it again. Between two of its steps two shards can serve one range: only the hold keeps
-clients away from it.
+clients away from it. **Call `repair` from an app that is built with an SDK of this version**, whatever the
+shards' class is built with. One of an SDK from 0.17.0 to 0.18.5 that stops there can cost rows, also when it runs again
+and `check` is clean: the node does not change that.
 
 #### A whole app from a backup
 
@@ -1169,15 +1171,12 @@ protocol, and nothing is deleted outside it.
 - An `incoming` range no change brings is never dropped: it can be the
   only copy left. Sealed by its last page and named by the directory,
   it is opened; otherwise it is set aside.
-- **If a repair stops half way, keep the map held and run it again until it ends.** It ends a change at the target
-  first, then at the source. Between the two, `check` says `blocked` and `change`. Lift the hold there with a class in
-  TypeScript, or in Rust before 0.19, and a source that had sent all its rows deletes them, while no shard serves the copy.
 - The keeper's grant whose source has no change is ended; a change the
   keeper does not hold is cancelled, or, past its commit, finished; the
   keeper's counters are raised past every operation and shard number
   the shards and the bucket know.
-- A change it cancels never drops its target's copy: the copy
-  the target has not opened is set `aside` first. If the source was
+- A change it ends never drops its target's copy: the source forgets the
+  change, then the copy the target has not opened is set `aside`. If the source was
   put back, that copy can hold writes newer than the source's restore
   point, and `repair` cannot tell that from a keeper put back. Export
   the aside rows and compare them with what the source serves; the
@@ -1186,7 +1185,7 @@ protocol, and nothing is deleted outside it.
   `Admin::clear_aside`.
 - A change still copying, or still asking for its grant, whose target
   holds a copy of it is cancelled (or its ask forgotten) the same way,
-  the copy set aside first, though `check` reads it as a change in
+  the copy set aside after it, though `check` reads it as a change in
   progress. Once the hold was lifted, the source would find that
   copy ahead of it and empty it. A change running when the map was
   held, with nothing restored, is cancelled too: rerun it after the

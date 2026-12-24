@@ -53,6 +53,9 @@ before the upgrade, and nobody can say what came of it. The shards go on serving
 one that was put back too, and no split or merge runs. Hold the map, wait 31 s and run
 `Admin::repair` once ([how](backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
+**Build the app that calls `Admin::repair` again, too, also if the shards' class stays on an older SDK.** The
+repair's rules are in that app, not in the node: one of an SDK from 0.17.0 to 0.18.5 that stops half way can cost rows.
+
 **A map whose classes are written in TypeScript is not covered.** Its shards do not notice that they
 were put back, in 0.19 as before: after a restore two of them can serve one range. Hold the map, restore, check and
 repair, as [the procedure](backup-and-restore.md#a-sharded-key-value-store-hold-then-check) says,

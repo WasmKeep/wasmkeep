@@ -1071,6 +1071,9 @@ struct End {
     advised: Option<String>,
     /// How many repairs had an actor put back between two of their steps.
     between: u64,
+    /// A repair stopped before its end. What it leaves stands still until the
+    /// next one.
+    half: bool,
     /// A source was put back to before it ever served.
     unborn: bool,
     /// The third shard was put back on a map with a policy.
@@ -1288,7 +1291,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     // What the source held just before each of its restores: a call from
     // before the first can land after the second.
     let mut held_then = Vec::<Held>::new();
-    let mut between = 0;
+    let (mut between, mut half) = (0, false);
     let (mut unborn, mut third_back) = (false, false);
     let steps = if cut {
         rng.below(40)
@@ -1580,6 +1583,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 MEANWHILE.with_borrow_mut(|m| *m = None);
                 restored = did.borrow().iter().any(|d| d.ends_with("put back"));
                 between += u64::from(restored);
+                half |= r.is_err();
                 let r = r.map_or_else(
                     |e| e.to_string().chars().take(60).collect(),
                     |r| format!("clean {}", r.clean()),
@@ -1764,6 +1768,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
         repaired,
         advised,
         between,
+        half,
         unborn,
         third: third_back,
         trace,
@@ -2290,7 +2295,7 @@ fn restores_with_no_hold_cost_no_row_and_end() {
             }
             let ok = e.repaired.starts_with("ok");
             assert!(ok || target, "{} {}", e.repaired, context());
-            if restores == (0, 0, 0) && e.between == 0 {
+            if restores == (0, 0, 0) && e.between == 0 && !e.half {
                 assert_eq!(e.repaired, "ok, 0 repairs", "{}", context());
                 let none = Answers::default();
                 assert_eq!(e.answers, none, "{}", context());
@@ -2574,6 +2579,100 @@ fn a_repair_over_shards_of_an_older_sdk_ends_as_it_did() {
     }
     eprintln!("older shards: {ends:?}, {told} times not compared");
     assert!(told > 0 && ends.contains_key("clean"), "{ends:?}");
+}
+
+/// A repair is cut off after each of its steps, and the operator lifts the hold at
+/// once: no row goes that would have stayed without that repair. The source and the
+/// target are put back to any two moments of a change, on a map at any later one; the
+/// shards are of this SDK, or do not know of restores, as a class in TypeScript.
+/// Then the hold comes back, and a repair ends what is left.
+///
+/// Reversed, the source's change ending last, it loses rows of a sealed source of an
+/// SDK before 0.19; that code is not here, but in the TypeScript SDK's test.
+#[test]
+fn a_repair_cut_off_after_any_step_loses_no_row_once_the_hold_is_lifted() {
+    let stories = stories();
+    let (parts, part) = part_of(97);
+    let (mut n, mut cuts) = (0, 0);
+    let run = |w: &World| {
+        w.set_hold(None);
+        for _ in 0..600 {
+            if w.quiescent() {
+                break;
+            }
+            let Some((at, name)) = w.next_alarm() else {
+                break;
+            };
+            w.now.set(w.now.get().max(at) + 7);
+            w.fire(&name);
+        }
+    };
+    for (i, story) in stories.iter().enumerate() {
+        // One moment of each pair of steps that the two shards were at.
+        let mut seen = BTreeSet::new();
+        let of_it = story.frames.iter().skip(story.first);
+        let sides = [shard(story.source), shard(story.target)];
+        let f: Vec<_> = std::iter::once(&story.frames[0])
+            .chain(of_it)
+            .filter(|f| seen.insert(sides.each_ref().map(|s| step_in(&f.buckets[s]))))
+            .collect();
+        for l in 1..f.len() {
+            for a in 0..=l {
+                for b in 0..=l {
+                    n += 1;
+                    if n % parts != part {
+                        continue;
+                    }
+                    for old in [false, true] {
+                        let back = [(&*shard(story.source), f[a]), (&*shard(story.target), f[b])];
+                        let world = || {
+                            if !old {
+                                return super::repairs::restored(5, f[l], &back);
+                            }
+                            let w = super::repairs::left(5, f[l], &back);
+                            w.older.borrow_mut().extend((0..3).map(shard));
+                            w
+                        };
+                        // What goes if nobody repairs, or not before the hold is
+                        // lifted, is the restore's.
+                        let w = world();
+                        let before = w.rows();
+                        run(&w);
+                        let without = super::repairs::gone(&w, &before);
+                        let _ = super::repairs::repair_once(&w);
+                        run(&w);
+                        let late = super::repairs::gone(&w, &before);
+                        for cut in 2.. {
+                            let w = world();
+                            CUT.with(|c| c.set(cut));
+                            let end = super::repairs::repair_once(&w);
+                            CUT.with(|c| c.set(0));
+                            run(&w);
+                            let context = format!(
+                                "story {i}, map at {l}, source {a}, target {b}, old {old}, \
+                                 cut after {cut}"
+                            );
+                            let lost = super::repairs::gone(&w, &before);
+                            let lost: Vec<_> = lost.difference(&without).collect();
+                            assert!(lost.is_empty(), "{context}: {lost:?}");
+                            w.never_two(&context);
+                            if !matches!(&end, Err(Error::Call(e)) if e.contains("cut off")) {
+                                break;
+                            }
+                            cuts += 1;
+                            let _ = super::repairs::repair_once(&w);
+                            run(&w);
+                            let lost = super::repairs::gone(&w, &before);
+                            let lost: Vec<_> = lost.difference(&late).collect();
+                            assert!(lost.is_empty(), "{context}, and repaired: {lost:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{} of {n} cases, {cuts} cuts", n / parts);
+    assert!(cuts > 0);
 }
 
 // ---- the operator's way out ----

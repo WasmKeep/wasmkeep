@@ -8,7 +8,7 @@
 # the same with a third shard, and a change to cancel
 2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;-;c000000000000000-max:serving|0-max:0|-/3|raise op=4 shard=3;aside 2 c000000000000000-max;adopt 0 4 cancel
 # ... the map names another shard: the source's rows go aside instead
-2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:0:0:r2;c000000000000000-max:serving|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:2|-/3|raise op=4 shard=3;aside 1 8000000000000000-max end 4;adopt 0 4 forget-aside
+2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:0:0:r2;c000000000000000-max:serving|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:2|-/3|raise op=4 shard=3;adopt 0 4 forget-aside;aside 1 8000000000000000-max end 4
 # a change between two shards of which the map, put back, names neither: the
 # keeper would refuse its commit, and its source serve beside the third
 2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;-;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:2|4:0/3|raise op=4 shard=3;adopt 0 4 forget-aside

@@ -468,8 +468,8 @@ test('repair: a source behind a target of a later round is cancelled, not commit
     try {
         const held = newer(w, 1);
         const [last, steps] = repairHeld(w, false);
-        const aside = steps.findIndex(s => s.startsWith('aside 1 ')), cancel = steps.findIndex(s => s.startsWith('adopt 0 ') && s.endsWith(' cancel'));
-        assert(aside >= 0 && aside < cancel, `the target's copy set aside, then the change cancelled: ${steps}`);
+        const aside = steps.findIndex(s => s.startsWith('aside 1 ')), cancel = steps.findIndex(s => s.startsWith('adopt 0 ') && s.includes(' forget'));
+        assert(cancel >= 0 && cancel < aside, `the change forgotten, then the target's copy set aside: ${steps}`);
         assert(!steps.some(s => s.includes(' committed ')), `${steps}`);
         assert.equal(newer(w, 1), held, "the target's newer rows are kept");
         assert(last.lines.some(l => l.kind === 'unserved'), `${last.lines.map(lineText)}`);
@@ -478,13 +478,14 @@ test('repair: a source behind a target of a later round is cancelled, not commit
         w.close();
     }
 });
-/** A repair ends the target's copy first, then the change at the source. Cut
- * off between the two, it leaves a source whose target takes nothing any
- * more: not sealed yet, its range has no server until it reopens; sealed, it
- * would commit once the hold is lifted, take the target's "ended" for opened,
- * and delete the only rows. The repair, run again, cancels it. */
-for (const step of ['closed', 'sealed'] as const)
-    test(`repair: cut off between the target and a ${step} source, it ends the change when it is run again`, () => {
+/** A repair cut off after any of its steps, and the hold lifted at once: no
+ * row goes. The source is put back behind a copy of a later round: forgotten
+ * first, it asks the target nothing, commits nothing and deletes nothing.
+ * Before 0.18.6 the target's copy ended first: a sealed source then took the
+ * target's "ended" for opened, and deleted the only rows. Run again under the
+ * hold, a repair ends what is left. */
+for (const step of ['copying', 'closed', 'sealed'] as const)
+    test(`repair: cut off after any step beside a ${step} source, the hold lifted, it loses no row`, () => {
         const w0 = new World(77, 16), s0 = names.shard(0), s1 = names.shard(1);
         w0.config = { ...w0.config, pageRows: 1 };
         let back: Frame | undefined, ahead: Frame | undefined;
@@ -498,57 +499,71 @@ for (const step of ['closed', 'sealed'] as const)
             const first = frame(w0);
             w0.start(split);
             // Its last page lost, the source stays closed; its commit, sealed.
-            w0.script = (_f, _t, op, b) => op === 'page' && step === 'closed' && decodePage(b).last > 0n || op === 'commit' ? 'before' : 'deliver';
-            until(step, () => at(s0)?.step === step);
+            w0.script = (_f, _t, op, b) => op === 'page' && step !== 'sealed' && decodePage(b).last > 0n || op === 'commit' ? 'before' : 'deliver';
+            until(step, () => at(s0)?.step === step && at(s0)!.pages >= 1n);
             back = frame(w0);
             w0.script = (_f, _t, op, b) => op === 'page' && decodePage(b).last > 0n ? 'before' : 'deliver';
             // The next round: after the close budget, or for a target put back.
-            if (step === 'closed') {
+            if (step === 'sealed')
+                w0.putBack(s1, first.buckets.get(s1)!);
+            else {
+                until('closed', () => at(s0)?.step === 'closed');
                 w0.now += w0.config.closeBudgetMs + 1000n;
                 until('reopened', () => at(s0)?.step === 'copying' && at(s0)!.round === 2n);
                 for (const k of upperKeys().slice(0, 4))
                     w0.put(k, toBytes('newer'));
             }
-            else
-                w0.putBack(s1, first.buckets.get(s1)!);
             until('a copy of the second round', () => at(s1)?.step === 'incoming' && at(s1)!.round === 2n && (at(s1)!.have ?? 0n) >= 1n && at(s1)!.sealed === 0n);
             ahead = frame(w0);
         }
         finally {
             w0.close();
         }
-        const w = restored(77, ahead, [[s0, back]]);
-        w.config = { ...w.config, pageRows: 1 };
-        try {
-            w.hold = 'm';
-            assert.throws(() => repairRun(names, {
-                report: () => report(w),
-                apply: (s: RepairStep) => {
-                    if (s.kind === 'adopt')
-                        throw new Error('cut off');
-                    const r = s.kind === 'raise' ? w.deliver(DRIVER, KEEPER, 'raise', encodeRaise(s.op, s.shard)) : w.deliver(DRIVER, names.shard(stepShard(s)!), 'repair', encodeStep(s)!);
-                    assert.equal(r.status, 200, `${stepText(s)}: ${new TextDecoder().decode(r.body)}`);
-                },
-                wait: () => false,
-            }), /cut off/);
-            assert.equal(loadChange(w.env(s1)), undefined, 'ended at the target');
-            assert.equal(loadChange(w.env(s0))?.step, step);
-            assert(report(w).lines.some(l => l.kind === 'blocked'), `${report(w).lines.map(lineText)}`);
-            const [, steps] = repairHeld(w, false);
-            // Past the commit, the map gives the range to the target: the rows
-            // stay aside, on both.
-            const how = step === 'closed' ? ' cancel' : ' forget-aside';
-            assert(steps.some(s => s.startsWith('adopt 0 ') && s.endsWith(how)), `${steps}`);
-            if (step === 'closed')
-                return lifted(w, 'cut off, closed');
-            const before = rows(w);
-            w.hold = undefined;
-            for (let i = 0; i < 2000 && w.step(); i++) { /* settle */ }
-            noWriteLost(w, before, 'after the lift');
-        }
-        finally {
-            w.close();
-        }
+        for (const again of [false, true])
+            // After the counters alone nothing is done yet: the map is as the
+            // restore left it, and the hold must stay.
+            for (let cut = 2, off = true; off; cut++) {
+                const w = restored(77, ahead, [[s0, back]]), steps: string[] = [];
+                w.config = { ...w.config, pageRows: 1 };
+                try {
+                    const before = rows(w), context = `${step}, cut after ${cut} steps`;
+                    w.hold = 'm';
+                    try {
+                        repairRun(names, {
+                            report: () => report(w),
+                            apply: (s: RepairStep) => {
+                                if (steps.length === cut)
+                                    throw new Error('cut off');
+                                steps.push(stepText(s));
+                                const [to, op, body] = s.kind === 'raise' ? [KEEPER, 'raise', encodeRaise(s.op, s.shard)]
+                                    : s.kind === 'abandon' ? [KEEPER, 'abandon', new Writer().u64(s.op).finish()]
+                                        : [names.shard(stepShard(s)!), 'repair', encodeStep(s)!];
+                                const r = w.deliver(DRIVER, to, op, body);
+                                assert.equal(r.status, 200, `${stepText(s)}: ${new TextDecoder().decode(r.body)}`);
+                            },
+                            wait: () => w.step(),
+                        });
+                        off = false;
+                    }
+                    catch (e) {
+                        assert(e instanceof Error && e.message === 'cut off', `${e}`);
+                    }
+                    if (again)
+                        repairHeld(w, false);
+                    w.hold = undefined;
+                    for (let i = 0; i < 2000 && w.step(); i++) { /* settle */ }
+                    noWriteLost(w, before, `${context}: ${steps}`);
+                    assert(off || steps.some(s => s.startsWith('aside 1 ')), `the copy is kept aside: ${steps}`);
+                    if (again || !off) {
+                        for (const n of [0, 1])
+                            assert.equal(loadChange(w.env(names.shard(n))), undefined, `${context}: still changing after ${steps}`);
+                        assert(!keeperBusy(w), context);
+                    }
+                }
+                finally {
+                    w.close();
+                }
+            }
     });
 /** Restores of each actor (the source, the target, the keeper and the
  * directory) to each earlier step of a split, of a merge and of a split
