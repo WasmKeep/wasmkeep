@@ -485,7 +485,12 @@ async fn remove_released(env: SimEnv, after_ms: u64, seen: Arc<Mutex<Seen>>) {
     loop {
         match bucket.get("nodes/n1").await {
             Ok(Some((body, _))) if body == mark => {
-                let _ = bucket.delete("nodes/n1").await;
+                // Sent again only once the first can no longer land, as the mark's age has
+                // it: two on their way at once are a limit ADR 0020 names (amendment of
+                // 2026-11-27), whatever the lease that was removed said.
+                if bucket.delete("nodes/n1").await.is_err() {
+                    sleep(Duration::from_millis(UNRESOLVED_WAIT_MS)).await;
+                }
             }
             Ok(_) if env.now() >= until => break,
             Ok(_) => {}
