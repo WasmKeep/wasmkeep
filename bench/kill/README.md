@@ -15,6 +15,7 @@ run on 0.18.2, are in
   request.
 - `run.sh` runs all of it and the reads (`collect.py`); `check.py` gives the
   verdict.
+- [`PLAN.md`](PLAN.md) says what a kill test must contain, from 0.19 on.
 - `tamper.sh`, as `KILL_TAMPER` of a run of 360 s, takes acknowledged writes
   away near its end: the verdict must then be FAIL.
 
