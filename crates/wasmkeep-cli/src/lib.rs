@@ -220,6 +220,19 @@ pub fn private_tempdir_in(
     private_builder().tempdir_in(parent)
 }
 
+/// Creates `dir` and what is missing above it for this account alone (0700 on
+/// Unix), whatever the default rights of the directory they are created in. A
+/// directory that is there keeps its rights.
+pub(crate) fn private_dir_all(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)
+}
+
 fn private_builder() -> tempfile::Builder<'static, 'static> {
     #[allow(unused_mut)] // only Unix sets a mode
     let mut builder = tempfile::Builder::new();
@@ -391,6 +404,32 @@ mod collector_store_tests {
     }
 }
 
+/// A directory whose default rights let every account do everything, for the
+/// tests of what is private all the same.
+#[cfg(all(test, target_os = "linux"))]
+mod default_rights {
+    #![allow(clippy::unwrap_used, clippy::panic)] // test code
+    use rustix::{fs::XattrFlags, io::Errno};
+
+    /// False where the file system knows no default rights.
+    pub(crate) fn open_to_all(dir: &std::path::Path) -> bool {
+        // The kernel's form (linux/posix_acl_xattr.h): version 2, then a tag,
+        // the rights and no id, for the owner, the group and others.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for tag in [0x01u16, 0x04, 0x20] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(7u16.to_le_bytes());
+            acl.extend(u32::MAX.to_le_bytes());
+        }
+        let name = "system.posix_acl_default";
+        match rustix::fs::setxattr(dir, name, &acl, XattrFlags::empty()) {
+            Ok(()) => true,
+            Err(Errno::OPNOTSUPP) => false,
+            Err(e) => panic!("{name}: {e}"),
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod private_tempdir_tests {
     #![allow(clippy::unwrap_used)] // test code
@@ -408,5 +447,29 @@ mod private_tempdir_tests {
             mode(&super::private_tempdir_in(parent.path()).unwrap()),
             0o700
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_directories_do_not_take_default_rights() {
+        let parent = tempfile::tempdir().unwrap();
+        if !super::default_rights::open_to_all(parent.path()) {
+            eprintln!("skipped: no default rights on this file system");
+            return;
+        }
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let open = parent.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o777, "the default rights count");
+        super::private_dir_all(&open).unwrap();
+        assert_eq!(mode(&open), 0o777, "one that is there keeps its rights");
+        super::private_dir_all(&open.join("a/b")).unwrap();
+        assert_eq!(
+            (mode(&open.join("a")), mode(&open.join("a/b"))),
+            (0o700, 0o700)
+        );
+        let scratch = super::private_tempdir_in(&open).unwrap();
+        assert_eq!(mode(scratch.path()), 0o700);
     }
 }

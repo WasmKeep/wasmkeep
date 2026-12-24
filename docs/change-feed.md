@@ -37,10 +37,13 @@ the ones before it stay.
 
 **The output is in the clear**: Parquet files under `--out`, or rows in
 PostgreSQL. With `--secrets-key`, the feed creates its files `0600` and its
-directories `0700`, under `--state` too, and `feed compact` keeps them so. To
-let another account read them, open them on purpose. Files from before keep
-their mode, and a directory of yours that is open to other accounts is named
-in a warning. Without `--secrets-key`, see
+directories `0700`, under `--state` too, whatever the default rights of the
+directory they are in. The feed remembers it: a later poll without the key and
+`feed compact` create private files too. To let another account read them, open
+them on purpose. What is there already keeps its mode: if `--out` or `--state` is
+open to other accounts, each poll with a key says so and gives the `chmod` that
+closes it. In 0.18.0 and 0.18.1, files could come out open where the directory
+had default rights of its own. Without `--secrets-key`, see
 [Who can read the output](#who-can-read-the-output).
 
 Credentials that may not read `formats/TENANT/APP/state-keys/` still poll an
