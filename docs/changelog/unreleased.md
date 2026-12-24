@@ -97,6 +97,8 @@
 
 ### Changed
 
+- [What "saved" means](../what-saved-means.md) says when a node closes a connection
+  without an answer, and whether the request ran.
 - [Failover and scaling](../failover-and-scaling.md) says when a `503` may be sent again:
   with `Retry-After` the request did not run, so that is safe for a write too.
 - **A sharded map with Rust classes needs 0.19 on every node** before you deploy
@@ -219,6 +221,9 @@
 
 ### Fixed
 
+- **A bug of the node that panicked while it answered a request closed the connection
+  without a reply.** The client now gets `500` with `x-wasmkeep-outcome: unknown`, and the
+  log has an error with where it happened.
 - **A request forwarded between nodes could end in a connection closed without an answer,**
   when the node that ran it stopped being trusted right as it answered. The client now gets
   `503` with `x-wasmkeep-outcome: unknown`: the request may have run.
