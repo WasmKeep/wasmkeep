@@ -785,6 +785,81 @@ async fn a_restore_request_without_its_database_is_refused() {
     assert_eq!(super::deletes::read(a.addr, "lost").await, "2");
 }
 
+/// A restore asked for before the actor deleted itself never brings its data
+/// back, whatever became of the objects that say when the delete came: a
+/// collection's listing hangs, the actor deletes itself, and writes until its next
+/// snapshot, so that the delete's erase and that snapshot's collection run as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_asked_for_before_a_delete_stays_superseded_after_a_merged_erase() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(60);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "merged", 3).await;
+    let stage = actor_restore_stage(&store, "merged").await;
+    // Pending until the gate goes.
+    let gate = Key::from("apps/default/default/restoring");
+    let busy = b"whole-app-restore".to_vec();
+    store.put(&gate, busy.into()).await.unwrap();
+    let key = actor_restore_submit(&store, "merged", "9999999999999999", &stage).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let write = async |n: u32| {
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            while send(a.addr, "POST", "/actor/t/merged/durable", "")
+                .await
+                .status
+                != 200
+            {
+                assert!(started.elapsed() < Duration::from_secs(30), "no write");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let history = "state/default/default/actors/t/merged";
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *flaky.hold_next_list_of.lock().unwrap() = Some(HeldListing {
+        prefix: history.into(),
+        entered,
+        release: released,
+    });
+    write(70).await;
+    let held = tokio::time::timeout(Duration::from_secs(10), held).await;
+    held.expect("no collection").unwrap();
+    let r = send(a.addr, "POST", "/actor/t/merged/delete", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    write(70).await;
+    release.send(()).unwrap();
+    // The erase: nothing from before the delete is left.
+    let left = async || super::history_of(&store, "merged").await;
+    let label = actor_restore_meta(&store, "merged", "replaced")
+        .await
+        .unwrap();
+    let reset: u64 = label.split(' ').nth(1).unwrap().parse().unwrap();
+    eventually("the deleted data is erased", async || {
+        let (snapshots, segments) = left().await;
+        snapshots.iter().chain(&segments).all(|&txid| txid >= reset)
+    })
+    .await;
+    let (_, segments) = left().await;
+    store.delete(&gate).await.unwrap();
+    super::removal::within("the request ends", Duration::from_secs(20), async || {
+        store.head(&Key::from(key.clone())).await.is_err()
+    })
+    .await;
+    let done = store.head(&Key::from(format!("{key}.done"))).await.is_ok();
+    assert!(!done, "the deleted data is back");
+    actor_restore_outcome(&store, &key, "superseded").await;
+    assert_eq!(read(a.addr, "merged").await, "70");
+    // The new life keeps its window of history too: nothing of it is an hour old.
+    let kept = (reset..=*segments.iter().max().unwrap()).all(|txid| segments.contains(&txid));
+    assert!(kept, "from {reset} on: {segments:?}");
+}
+
 /// Sockets that stay open end a restore as refused. If the bucket does not take
 /// that word, the next round only writes it: it does not close the sockets that
 /// clients have opened since.

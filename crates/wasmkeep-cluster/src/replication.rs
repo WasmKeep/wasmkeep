@@ -198,6 +198,19 @@ pub fn collectable(listing: &Listing, owner_generation: u64, snapshot: SegmentId
     segments.chain(snapshots).collect()
 }
 
+/// Splits `gone`, which [`collectable`] gave: first what a delete with its
+/// reset at `reset` made unneeded, which an erase deletes whatever the retention
+/// window (ADR 0012); then the rest, which keeps it: the reset itself and the
+/// snapshot at it, which hold no row and say when the delete came, and what was
+/// written since.
+pub fn split_erased(gone: Vec<String>, reset: SegmentId) -> (Vec<String>, Vec<String>) {
+    let before = |id: SegmentId| id.txid < reset.txid || id.generation < reset.generation;
+    gone.into_iter().partition(|key| {
+        let one = Listing::from_keys([key.as_str()]);
+        one.segments.iter().any(|s| before(s.id)) || one.snapshots.iter().any(|id| before(*id))
+    })
+}
+
 /// The idle pass's deletion rule (ADR 0042, section 3): for a holder that
 /// acquired a *released* ownership record of generation
 /// `released_generation` unchanged, and uploads nothing, the snapshot it
