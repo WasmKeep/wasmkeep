@@ -48,3 +48,6 @@
 - An `actor delete` is no longer carried out twice, on the actor created since, when the
   bucket did not answer the command's request and the node that carried it out stopped
   before it could say so.
+- `actor restore` of a shard, a keeper or a directory of a held map is refused when the
+  time of the deploy that holds it cannot be read: it went on without the 30 s that a
+  call from before the hold may take.

@@ -846,7 +846,7 @@ From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
 of a map in three cases, says why, and writes nothing:
 
 - the deployed configuration of the shards' class does not hold the map;
-- it does, but was deployed less than 30 s ago;
+- it does, but was deployed less than 30 s ago, or at a time that cannot be read;
 - a split or a merge ran less than 30 s from the moment you chose, held or not. It
   then offers a moment before and one after, if this actor's history has them.
 
