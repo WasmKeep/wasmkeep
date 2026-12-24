@@ -5,8 +5,10 @@
 > against Cloudflare R2 and OVHcloud Object Storage, with nodes killed
 > under load and no acknowledged durable writes lost
 > ([measured](benchmarks.md#three-nodes-against-a-real-bucket)). Plain writes
-> may be lost. Not yet under production load or against AWS S3. Do not
-> trust a cluster with data you care about yet (see the [roadmap](../ROADMAP.md)).
+> may be lost; a durable one is answered once it is in the bucket (or on another
+> node, where a class asks for that). Not yet run under heavy production traffic
+> or against AWS S3. Set up [backups](deploy/backup-and-restore.md) and try a
+> restore once, and see the [current limits](limitations.md).
 
 Nodes share one S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, ...) that
 supports conditional writes (`If-None-Match` / `If-Match`). There is nothing

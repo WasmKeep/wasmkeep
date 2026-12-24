@@ -3,7 +3,7 @@
 The `wasmkeep` binary for Linux (glibc 2.28 or newer), from
 <https://github.com/WasmKeep/wasmkeep>. WasmKeep is a self-hosted platform
 for actors: WebAssembly components, each with its own SQLite database.
-Pre-alpha: for trying it, side projects and staging, not production.
+Pre-alpha: a good fit for side projects, internal tools and staging.
 
 In this directory:
 

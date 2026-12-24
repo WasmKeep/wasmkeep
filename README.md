@@ -24,8 +24,10 @@ own machines.**
 > an app. Soaked against Cloudflare R2 and OVHcloud Object Storage with
 > nodes killed under load, no acknowledged durable writes lost
 > ([measured](docs/benchmarks.md#three-nodes-against-a-real-bucket)). Plain
-> writes may be lost. Not yet carrying real users' traffic: not
-> production-ready. See [Status](#status) and the [roadmap](ROADMAP.md).
+> writes may be lost; a durable one is answered once it is in the bucket (or on
+> another node, where a class asks for that).
+> [What it is good for today](#what-it-is-good-for-today), and the
+> [roadmap](ROADMAP.md).
 >
 > **Scale, as measured so far** (before 0.1.0, builds of 2026-11-05; one
 > workstation, data in RAM, in-memory bucket; [benchmarks](docs/benchmarks.md#restart-and-alarm-recovery-against-actor-count)):
@@ -330,7 +332,21 @@ for the restrictions and acceptance work that remain open.
   ([benchmarks](docs/benchmarks.md#two-hours-on-060-two-apps-per-process)).
 - **Not yet**: weeks of real traffic, a run against AWS S3. What is left is on the [roadmap](ROADMAP.md).
 
-Do not trust it with data you care about yet.
+### What it is good for today
+
+- **Side projects, internal tools, prototypes and staging,** on one server or
+  three, with code you wrote or trust. Set up
+  [backups](docs/deploy/backup-and-restore.md) and try a restore once, as for
+  any database; use durable writes for what must not be lost.
+- **Not yet:** the only copy of data you cannot lose, or code from people you do
+  not trust. Before 1.0 a minor version may change the interface or a format;
+  each comes with an [upgrade guide](docs/deploy/upgrading-to-0.18.md).
+- **Read first** if you restore a part of a sharded map: outside its documented
+  steps, that can lose acknowledged writes
+  ([current limits](docs/limitations.md)).
+
+If you run WasmKeep for something real, I would like to hear what worked and
+what did not: [open an issue](https://github.com/WasmKeep/wasmkeep/issues/new).
 
 ## Contributing
 
