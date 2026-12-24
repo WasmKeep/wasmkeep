@@ -5138,6 +5138,40 @@ async fn a_run_says_which_version_wrote_it() {
     }
 }
 
+/// `verify` says who wrote a run also when it refuses it: of a part that is
+/// damaged, and of a format it does not know. Of a run whose `complete` is not
+/// what its root names, or that has none, it says nothing.
+#[tokio::test]
+async fn who_wrote_a_run_is_known_though_it_is_refused() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let run = load(&f.dest, "", &id).await.unwrap();
+    let says = Some(format!("written by {}", wasmkeep_cluster::VERSION));
+    let chunk = text(&run.complete["chunks"][0], "key").unwrap().to_owned();
+    put(&f.dest, &chunk, b"[]".to_vec(), true).await.unwrap();
+    assert!(verify_now(&f.dest, "", &id, None).await.is_err());
+    assert_eq!(writer_of(&f.dest, "", &id).await, says);
+
+    let write = async |complete: &Value| {
+        let at = format!("runs/{id}/complete");
+        json_put(&f.dest, &at, complete, true).await.unwrap()
+    };
+    let mut later = run.complete.clone();
+    later["format"] = json!(4);
+    let hash = write(&later).await;
+    // Not yet what the root names.
+    assert_eq!(writer_of(&f.dest, "", &id).await, None);
+    let root = json!({"run":id,"sha256":hash});
+    let at = format!("runs/{id}/root");
+    json_put(&f.dest, &at, &root, true).await.unwrap();
+    assert!(verify_now(&f.dest, "", &id, None).await.is_err());
+    assert_eq!(writer_of(&f.dest, "", &id).await, says);
+
+    f.dest.delete(&Key::from(at)).await.unwrap();
+    assert_eq!(writer_of(&f.dest, "", &id).await, None);
+    assert_eq!(writer_of(&f.dest, "", "../other").await, None);
+}
+
 /// A run carries the floor of an app that has one, and only then is format
 /// 2: a `wasmkeep` of 0.8 reads every other run, and refuses this one
 /// instead of restoring the app without its floor.

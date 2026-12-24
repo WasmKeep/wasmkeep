@@ -1470,6 +1470,10 @@ async fn verify(
         Some(n) => files::Bodies::Sample(n),
         None => files::Bodies::All,
     };
+    // First, so that it is said of a run that is refused below, too.
+    if let Some(writer) = writer_of(store, prefix, id).await {
+        println!("{id}: {writer}");
+    }
     let verified = async {
         let run = load_in(store, prefix, id, lanes).await?;
         let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
@@ -1494,9 +1498,18 @@ async fn verify(
     {
         eprintln!("warning: writing the refusal to the run's report: {e:#}; an earlier one stands");
     }
-    let run = verified?;
-    println!("{id}: {}", written_by(&run.complete));
-    Ok(())
+    verified.map(drop)
+}
+/// [`written_by`] of a run whose `complete` is as its `root` says, whatever else
+/// is wrong with it. `None`: it has none that can be believed.
+async fn writer_of(store: &Store, prefix: &str, id: &str) -> Option<String> {
+    safe_id(id).ok()?;
+    let run = key(prefix, &format!("runs/{id}"));
+    let root = read(store, &key(&run, "root"), META_MAX).await.ok()?;
+    let root: Value = serde_json::from_slice(&root).ok()?;
+    let hash = text(&root, "sha256").ok()?;
+    let complete = checked_json(store, &key(&run, "complete"), hash).await;
+    Some(written_by(&complete.ok()?))
 }
 
 /// Whether a verification ended on its way to the archive and not on what
@@ -2913,7 +2926,7 @@ async fn create_undo(
     let mut complete = json!({"format":format,"started_sha256":started_hash,"run":id,"source":args.bucket,"incarnations":starts,"actors":actor_count,"chunks":chunks,"apps":app_records,"failed":failures,"history":if args.history==History::All{"all"}else{"head"}});
     complete[WRITTEN_BY] = json!(wasmkeep_cluster::VERSION);
     // Which of two buckets of one name: a restore into the other makes a copy,
-    // which draws a data key of its own. Any other run stays as it was.
+    // which draws a data key of its own. Only format 3 has it.
     if format == RUN_FORMAT_SEALED && let Some(endpoint) = &args.endpoint {
         complete[reading::SOURCE_ENDPOINT] = json!(endpoint);
     }

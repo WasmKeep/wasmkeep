@@ -76,6 +76,11 @@
   256 places: a restore to an older moment will often need `--accept-old-rows`
   ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
   [#1008](https://github.com/WasmKeep/wasmkeep/pull/1008)).
+- **`backup list` and `backup verify` print more:** each complete run in the list
+  ends with `, written by VERSION`, and `verify` begins with a line `RUN: written by
+  VERSION`. Change a script that matches the end of a line of `list`, or takes the
+  first line of `verify`
+  ([#1013](https://github.com/WasmKeep/wasmkeep/pull/1013)).
 
 ### Fixed
 

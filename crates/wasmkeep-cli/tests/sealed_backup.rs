@@ -316,7 +316,11 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     ] {
         let (code, text) = given(&verify, more);
         assert_eq!(code, Some(wanted), "{text}");
-        assert!(text.starts_with("Checked 0/60 actors"), "{text}");
+        // Who wrote the run is said first, with or without a verdict.
+        let (writer, rest) = text.split_once('\n').unwrap();
+        let says = format!(": written by {}", wasmkeep_cluster::VERSION);
+        assert!(writer.ends_with(&says), "{text}");
+        assert!(rest.starts_with("Checked 0/60 actors"), "{text}");
         assert!(text.contains("NOT opened"), "{text}");
         assert!(text.contains(said), "{text}");
     }
