@@ -651,6 +651,9 @@ impl Cluster {
                 // later for this node's actors may be kept (`keep`). This
                 // one is answered as ever.
                 self.failover.connect_failed(owner, &e);
+                if never_read_by_peer(&base, &e) {
+                    self.distrusted_by(owner);
+                }
                 tracing::warn!(owner, error = %e, "forwarding failed");
                 failed_forward(&base, &e)
             }

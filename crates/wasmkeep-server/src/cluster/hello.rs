@@ -26,7 +26,7 @@ const HELLO_AGAIN_MAX: Duration = Duration::from_secs(1);
 /// 0011, amendment of 2026-12-24). Everything here is of one publication of it:
 /// the moment ([`Cluster::published_ms`]) its first heartbeat landed, or its
 /// first after an outage.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Known {
     /// The publication after which a whole listing of `nodes/` was begun and
     /// applied to the view (0: none).
@@ -42,6 +42,71 @@ pub(super) struct Known {
     not: std::sync::Mutex<HashMap<String, (Option<String>, u64)>>,
     /// One such question at a time to each peer.
     asking: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The peers to ask with nobody waiting ([`ask_loop`]).
+    ask: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl Known {
+    /// None yet, and the questions [`ask_loop`] puts.
+    pub(super) fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (ask, questions) = tokio::sync::mpsc::unbounded_channel();
+        let known = Self {
+            listed: std::sync::atomic::AtomicU64::default(),
+            by_all: std::sync::atomic::AtomicU64::default(),
+            by: std::sync::Mutex::default(),
+            not: std::sync::Mutex::default(),
+            asking: std::sync::Mutex::default(),
+            ask,
+        };
+        (known, questions)
+    }
+
+    /// How many nodes anything is kept of, at most.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        let by = self.by.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let not = self.not.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let asking = self.asking.lock().unwrap_or_else(|p| p.into_inner());
+        by.max(not).max(asking.len())
+    }
+
+    /// Forgets every node that is not among `nodes`.
+    fn keep(&self, nodes: &[String]) {
+        let there = |id: &String| nodes.contains(id);
+        let mut by = self.by.lock().unwrap_or_else(|p| p.into_inner());
+        by.retain(|id, _| there(id));
+        drop(by);
+        let mut not = self.not.lock().unwrap_or_else(|p| p.into_inner());
+        not.retain(|id, _| there(id));
+        drop(not);
+        let mut asking = self.asking.lock().unwrap_or_else(|p| p.into_inner());
+        asking.retain(|id, _| there(id));
+    }
+}
+
+/// Asks the peers named in `questions` whether they trust this node's certificate
+/// ([`Cluster::before_a_forward`]), each at once and on a task of its own.
+pub(super) async fn ask_loop(
+    cluster: std::sync::Weak<Cluster>,
+    mut questions: tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let mut asked: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    while let Some(peer) = questions.recv().await {
+        asked.retain(|_, task| !task.is_finished());
+        if asked.contains_key(&peer) {
+            continue;
+        }
+        let (cluster, to) = (cluster.clone(), peer.clone());
+        let task = tokio::spawn(async move {
+            let Some(c) = cluster.upgrade() else {
+                return;
+            };
+            if let Some(base) = c.address_of(&to) {
+                c.before_a_forward(&to, &base).await;
+            }
+        });
+        asked.insert(peer, task);
+    }
 }
 
 /// Why a hello got no answer.
@@ -79,6 +144,10 @@ pub(crate) const HELLO_PATH: &str = "/_wasmkeep/hello";
 /// its own.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a peer that does not answer a hello may hold up a forward
+/// ([`Cluster::before_a_forward`]): only a refusal is worth waiting for.
+pub(super) const HELLO_ANSWER: Duration = Duration::from_secs(1);
+
 /// How long a received hello's body may take when its head declares no
 /// length: it must be empty, so its sender has nothing left to send.
 const HELLO_BODY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -95,6 +164,8 @@ impl Cluster {
         self.known
             .listed
             .store(publication, std::sync::atomic::Ordering::Release);
+        let nodes = self.known_nodes.lock().unwrap_or_else(|p| p.into_inner());
+        self.known.keep(&nodes);
     }
 
     /// The peers whose requests this node may get: the live ones of its app in
@@ -115,6 +186,13 @@ impl Cluster {
     pub(super) fn trusted_by(&self, peer: &str, instance: Option<String>, publication: u64) {
         let mut by = self.known.by.lock().unwrap_or_else(|p| p.into_inner());
         by.insert(peer.to_owned(), (instance, publication));
+    }
+
+    /// `peer` refused a connection: whatever it took before, it does not trust this
+    /// node's certificate now.
+    pub(super) fn distrusted_by(&self, peer: &str) {
+        let mut by = self.known.by.lock().unwrap_or_else(|p| p.into_inner());
+        by.remove(peer);
     }
 
     fn known_by(&self, peer: &str, instance: Option<&str>, publication: u64) -> bool {
@@ -183,24 +261,39 @@ impl Cluster {
             .is_some_and(|(process, after)| process.as_deref() == instance && *after == publication)
     }
 
+    /// Whether nothing is to be asked of `peer` at `base` before a request goes there:
+    /// it trusts this node's certificate, was asked and did not say so, or is reached
+    /// without one. Asks it otherwise, with nobody waiting: for a placement, which
+    /// takes another node meanwhile.
+    pub(super) fn asked_or_ask(&self, peer: &str, base: &str) -> bool {
+        let publication = self.publication();
+        // Before this node's own first heartbeat nobody can know it.
+        if publication == 0 || !base.starts_with("https://") {
+            return true;
+        }
+        let instance = self.peer_instance(peer);
+        let asked = self.known_by(peer, instance.as_deref(), publication)
+            || self.did_not_know(peer, instance.as_deref(), publication);
+        if !asked {
+            let _ = self.known.ask.send(peer.to_owned());
+        }
+        asked
+    }
+
     /// Before a client's request goes to `peer` at `base`: over TLS, has a peer that
     /// never showed that it trusts this node's certificate say so first, as one that
     /// is just starting does not yet. The request streams, so it could not be sent
-    /// again after a refused handshake. Once per process of the peer, for a period
-    /// and a half at most, and only while the peer answers with a refusal: whatever
-    /// else fails is the forward's own to meet.
+    /// again after a refused handshake. Once per process of the peer and publication
+    /// of this node's identity, for a period and a half at most, and only while the
+    /// peer refuses the connection: one that does not answer within [`HELLO_ANSWER`],
+    /// or fails otherwise, is the forward's own to meet.
     pub(super) async fn before_a_forward(&self, peer: &str, base: &str) {
-        if !base.starts_with("https://") {
-            return;
-        }
         let (instance, publication) = (self.peer_instance(peer), self.publication());
         let instance_ref = instance.as_deref();
-        let asked = || {
-            self.known_by(peer, instance_ref, publication)
-                || self.did_not_know(peer, instance_ref, publication)
-        };
+        let known = || self.known_by(peer, instance_ref, publication);
+        let asked = || known() || self.did_not_know(peer, instance_ref, publication);
         // Before this node's own first heartbeat nobody can know it.
-        if publication == 0 || asked() {
+        if publication == 0 || !base.starts_with("https://") || asked() {
             return;
         }
         let one = {
@@ -208,19 +301,23 @@ impl Cluster {
             Arc::clone(asking.entry(peer.to_owned()).or_default())
         };
         let until = tokio::time::Instant::now() + Duration::from_millis(self.identity_wait_ms());
-        let _ = tokio::time::timeout_at(until, async {
-            let _one = one.lock().await;
-            let mut pause = HELLO_AGAIN;
-            while !asked() {
-                match self.hello(peer).await {
-                    Err(e) if e.refused => {}
-                    _ => return,
-                }
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(HELLO_AGAIN_MAX);
+        // Another request asks already: its answer is this one's too.
+        let Ok(_one) = tokio::time::timeout_at(until, one.lock()).await else {
+            return;
+        };
+        let mut pause = HELLO_AGAIN;
+        while !asked() {
+            let said = tokio::time::timeout(HELLO_ANSWER, self.hello(peer)).await;
+            if known() {
+                return;
             }
-        })
-        .await;
+            let refused = matches!(said, Ok(Err(e)) if e.refused);
+            if !refused || tokio::time::Instant::now() + pause >= until {
+                break;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(HELLO_AGAIN_MAX);
+        }
         if !asked() {
             tracing::debug!(%peer, "forwarding to a peer that did not take a hello");
             let mut not = self.known.not.lock().unwrap_or_else(|p| p.into_inner());
@@ -231,8 +328,10 @@ impl Cluster {
     /// Says hello to each live peer until it takes it, so that this node can be
     /// ready before the wait is over ([`Self::peers_know`]): the first is usually
     /// refused at the handshake, which makes the peer read this node's heartbeat.
-    /// Ends once every peer knows, or with the wait; `failed` is then set if some
-    /// did not take one, for the rounds that follow.
+    /// It is sent again after whatever outcome but that one. A peer without a cluster
+    /// listener, whose answer proves nothing, gets one, so that it reads this node at
+    /// once. Ends once every peer knows, or with the wait; `failed` is then set if
+    /// some did not take one, for the rounds that follow.
     pub(super) async fn hello_until_known(
         cluster: std::sync::Weak<Self>,
         failed: Arc<std::sync::atomic::AtomicBool>,
@@ -255,7 +354,8 @@ impl Cluster {
             }
             let now = tokio::time::Instant::now();
             for (peer, instance, tls) in c.peers_to_know() {
-                if !tls
+                let to_this_process = next.get(&peer).is_some_and(|(p, ..)| *p == instance);
+                if (!tls && to_this_process)
                     || c.known_by(&peer, instance.as_deref(), publication)
                     || waiting.get(&peer).is_some_and(|sent| !sent.is_finished())
                 {
@@ -486,6 +586,10 @@ impl Cluster {
         // join), and a listing as before.
         if let Some(sender) = &signed.sender {
             self.read_soon(sender);
+            // It just started: asked in turn, before a request has to wait for it.
+            if let Some(base) = self.address_of(sender) {
+                self.asked_or_ask(sender, &base);
+            }
         }
         self.want_listing();
         StatusCode::OK

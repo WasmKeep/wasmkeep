@@ -1197,6 +1197,7 @@ impl Cluster {
         let store = crate::counted_store::counted(Arc::clone(&config.store));
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (known, questions) = hello::Known::new();
         let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone());
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
@@ -1339,7 +1340,7 @@ impl Cluster {
             transport,
             joined,
             published_ms: std::sync::atomic::AtomicU64::new(0),
-            known: hello::Known::default(),
+            known,
             secret: tokio::sync::OnceCell::new(),
             ttl: Duration::from_millis(config.lease.ttl_ms()),
             store,
@@ -1488,6 +1489,7 @@ impl Cluster {
         tokio::spawn(control_loop(Arc::downgrade(&cluster), config.heartbeat));
         tokio::spawn(listing_loop(Arc::downgrade(&cluster), config.heartbeat));
         tokio::spawn(join_read_loop(Arc::downgrade(&cluster), reads_wanted_rx));
+        tokio::spawn(hello::ask_loop(Arc::downgrade(&cluster), questions));
         tokio::spawn(fence_loop(Arc::downgrade(&cluster), fences_due_rx));
         tokio::spawn(lease_removal_task::lease_removal_loop(Arc::downgrade(
             &cluster,
@@ -1995,6 +1997,7 @@ impl Cluster {
                 // within two periods.
                 Ok(Err(e)) if first && never_read_by_peer(&base, &e) => {
                     first = false;
+                    self.distrusted_by(owner);
                     tracing::info!(
                         owner,
                         "the owner did not read an upgrade (it refused the handshake, or the \
@@ -2501,7 +2504,10 @@ impl Cluster {
             // Never read by the peer, so sent again once this node's
             // heartbeat is live there: a refused handshake, or a TLS
             // connection the refusal closed before the request was written.
-            Ok(Err(e)) if never_read_by_peer(&base, &e) => Err(CallFailure::HandshakeRefused),
+            Ok(Err(e)) if never_read_by_peer(&base, &e) => {
+                self.distrusted_by(owner);
+                Err(CallFailure::HandshakeRefused)
+            }
             Ok(Err(e)) => {
                 self.failover.connect_failed(owner, &e);
                 Err(CallFailure::Other(format!("node {owner}: {e}")))

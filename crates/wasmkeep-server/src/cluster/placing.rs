@@ -293,7 +293,14 @@ impl Cluster {
         let rows: Vec<(String, Peer, bool, String)> = view
             .into_iter()
             .map(|(id, peer)| {
-                let reachable = id != self.node_id && self.address_of(&id).is_some();
+                // Not one that may still refuse this node's connections: it is
+                // asked, and another node taken meanwhile (ADR 0011, amendment of
+                // 2026-12-24).
+                let reachable = id != self.node_id
+                    && peer.app == self.serves
+                    && self
+                        .address_of(&id)
+                        .is_some_and(|base| self.asked_or_ask(&id, &base));
                 let beat = peer.seen.as_ref().map_or_else(String::new, |s| {
                     format!("{}/{}", s.beat.0.as_deref().unwrap_or("-"), s.beat.1)
                 });
@@ -499,7 +506,10 @@ impl Cluster {
                 Some(r) => Hop::Answered(r),
                 None => Hop::Failed(format!("node {node} is no longer trusted")),
             },
-            Ok(Err(e)) if never_read_by_peer(&base, &e) => Hop::Unsent,
+            Ok(Err(e)) if never_read_by_peer(&base, &e) => {
+                self.distrusted_by(node);
+                Hop::Unsent
+            }
             Ok(Err(e)) => {
                 self.failover.connect_failed(node, &e);
                 Hop::Failed(format!("node {node}: {e}"))
