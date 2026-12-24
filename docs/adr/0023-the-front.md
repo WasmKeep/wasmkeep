@@ -234,6 +234,12 @@ front's paths (see "The WebSocket hand-off").
     which counted it twice. A guest's answer over a hop always carries
     `x-wasmkeep-node`, so a remote callee cannot pass the name on, and a
     local callee's is still dropped; a forged one could only stop a retry.
+  - Note (2026-12-23): the caller's node sends a call once more when the
+    node it asked refuses it with `x-wasmkeep-owner-seen`, for an owner it
+    is no more (the name is remembered for a second, prolonged by its answers:
+    [ADR 0020](0020-one-lease-per-node.md), amendment (2) of
+    2026-12-23). It counts only on an answer without `x-wasmkeep-node`,
+    so no callee can ask for it.
 - **Requests to actors from outside**: an unsigned request to
   `/actor/...` (a client's, or one a node forwarded) loses the whole
   range too, but the forwarded mark the host reads to forward a request

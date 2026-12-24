@@ -8,6 +8,10 @@
 
 ### Changed
 
+- **Fewer bucket reads for a busy actor behind a load balancer, and fewer `503`s
+  right after it moves:** a request with no body, or a call, that the former
+  owner refuses goes on to the new one
+  ([#988](https://github.com/WasmKeep/wasmkeep/pull/988)).
 - **After a restore of an app with a sharded map, run `check` again once the hold
   is gone** ([guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
   Only the guide changes ([#996](https://github.com/WasmKeep/wasmkeep/pull/996)).

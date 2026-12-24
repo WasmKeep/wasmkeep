@@ -354,12 +354,12 @@ impl ActorService {
                     }
                 }
             };
-            let past_hints = route == super::routing::Cold::Reread;
+            let past_hints = matches!(route, super::routing::Cold::Reread { .. });
             let remote = match &route {
                 super::routing::Cold::Owner(owner) => Some(owner.clone()),
                 super::routing::Cold::Nobody
                 | super::routing::Cold::Here
-                | super::routing::Cold::Reread => None,
+                | super::routing::Cold::Reread { .. } => None,
             };
             if let Some(owner) = remote
                 && let Some(cluster) = &self.inner.cluster
@@ -384,7 +384,7 @@ impl ActorService {
                 {
                     Held::Retry => continue,
                     Held::Answer(response) => return response,
-                    Held::Forward => {}
+                    Held::Forward { .. } => {}
                 }
                 let Some(permit) = self.session_for(&req) else {
                     crate::metrics::refused(crate::metrics::Refusal::Capacity);
@@ -522,7 +522,7 @@ impl ActorService {
                         {
                             Held::Retry => continue,
                             Held::Answer(response) => return response,
-                            Held::Forward => {}
+                            Held::Forward { .. } => {}
                         }
                         let Some(permit) = self.session_for(&req) else {
                             crate::metrics::refused(crate::metrics::Refusal::Capacity);
@@ -551,7 +551,7 @@ impl ActorService {
                         {
                             Held::Retry => continue,
                             Held::Answer(response) => return response,
-                            Held::Forward => {}
+                            Held::Forward { .. } => {}
                         }
                         // A hand-off this node does not send (the peer is
                         // of an older version) says nothing of the peer.

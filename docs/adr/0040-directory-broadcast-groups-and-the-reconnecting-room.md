@@ -1179,7 +1179,8 @@ refused is not sent straight back to it. So:
   wake-up is never refused**: with no eligible peer, the edge wakes where
   it lands.
 - **A stale hint is not a failed peer.** A node keeps the owner it last
-  read for an actor for one second (`HINT_MS`). A receiver whose hint
+  read for an actor for one second (`HINT_MS`; for requests and calls
+  prolonged by its answers since 2026-12-23, ADR 0020). A receiver whose hint
   still names the node that released the edge a moment ago would answer
   "ownership is changing", and its sender would suspect it, leaving every
   other edge woken in that window beside the pusher. So a receiver of
@@ -1193,6 +1194,9 @@ refused is not sent straight back to it. So:
   relayed WebSocket upgrade's `503` when the actor's mailbox is full; the
   relaying node drops it before the client sees the answer. A node of
   0.13.0 does not send it, and is suspected for that refusal as before.)
+  (2026-12-23: a forwarded request with no body, or a call, that is refused
+  with this mark is sent once more by its sender, by a new read of the
+  record: ADR 0020, amendment (2) of that day.)
 - **The same choice from every node.** The set does not depend on which
   node wakes the edge (the pusher's, a relay's, the sweep's), so two
   nodes waking one edge agree, and a test can say in advance where each
