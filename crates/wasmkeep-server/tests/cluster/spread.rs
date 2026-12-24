@@ -2818,6 +2818,15 @@ async fn three_live_past_their_load(
     store: &Arc<dyn ObjectStore>,
     dirs: &[tempfile::TempDir],
 ) -> (Vec<Node>, Arc<Flaky>, Arc<Flaky>) {
+    three_live_past_their_load_with(store, dirs, |_, _| {}).await
+}
+
+/// [`three_live_past_their_load`], with `adjust` for each node by id.
+async fn three_live_past_their_load_with(
+    store: &Arc<dyn ObjectStore>,
+    dirs: &[tempfile::TempDir],
+    adjust: impl Fn(&str, &mut ActorConfig),
+) -> (Vec<Node>, Arc<Flaky>, Arc<Flaky>) {
     let flaky = || Arc::new(Flaky::new(Arc::clone(store), Arc::default()));
     let (of_a, of_c) = (flaky(), flaky());
     let mut nodes = Vec::new();
@@ -2832,6 +2841,7 @@ async fn three_live_past_their_load(
                 let cluster = config.cluster.as_mut().unwrap();
                 cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
                 cluster.lease = LeaseConfig::new(1_000, 4_000, 200, 2_000).unwrap();
+                adjust(id, config);
             })
             .await,
         );
@@ -2917,9 +2927,30 @@ async fn as_load_grows_old(c: &Node) {
     );
 }
 
-/// Opens a socket to `edge` through c, which wakes the edge itself: a gets
-/// no take call from it, not even one that fails.
+/// b lets an idle actor go soon ([`left_by_b`]).
+fn b_lets_go_soon(id: &str, config: &mut ActorConfig) {
+    if id == "b" {
+        config.mailbox.idle_timeout = Duration::from_millis(200);
+    }
+}
+
+/// Wakes `edge` on b and waits until b, idle, released it: the edge exists
+/// and nobody holds it. No move of it was asked for: the request of one
+/// stands until the move ends, and whichever node holds the edge meanwhile
+/// acts on it, whatever that node thinks of the target's load.
+async fn left_by_b(store: &Arc<dyn ObjectStore>, b: &Node, edge: &str) {
+    asked_on(b, "b", edge).await;
+    eventually("b released the edge", async || {
+        holder(store, "edge", edge).await.is_none()
+    })
+    .await;
+}
+
+/// Opens a socket through c to `edge`, which nobody holds and nobody asked
+/// to move ([`left_by_b`]): c wakes the edge itself, and a, whose takes are
+/// held, gets no take call from it, not even one that fails.
 async fn c_wakes_it_unasked(store: &Arc<dyn ObjectStore>, a: &Node, c: &Node, edge: &str) {
+    a.service.hold_takes_for_tests(true);
     let (asked, failed) = (a.service.takes_held_for_tests(), metric(HOME_FAILED));
     socket_through(c, edge).await.unwrap().unwrap();
     assert_eq!(holder(store, "edge", edge).await.as_deref(), Some("c"));
@@ -2928,6 +2959,7 @@ async fn c_wakes_it_unasked(store: &Arc<dyn ObjectStore>, a: &Node, c: &Node, ed
         (asked, failed),
         "c asked a"
     );
+    a.service.hold_takes_for_tests(false);
 }
 
 /// A home whose last heartbeat, still live, is older than its load counts
@@ -3022,10 +3054,10 @@ async fn a_home_that_saw_another_owner_is_not_suspected_by_a_relayed_upgrade() {
 async fn a_full_home_is_not_asked_from_an_old_load() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, of_a, of_c) = three_live_past_their_load(&store, &dirs).await;
+    let (nodes, of_a, of_c) = three_live_past_their_load_with(&store, &dirs, b_lets_go_soon).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let edge = edge_on("a", &[]);
-    asked_on(b, "b", &edge).await;
+    left_by_b(&store, b, &edge).await;
     *of_a.frozen_node_load.lock().unwrap() = Some(
         "load actors=128 sockets=0 events_per_min=- front_per_min=- actor_room=0 \
          socket_room=50000"
@@ -3036,11 +3068,9 @@ async fn a_full_home_is_not_asked_from_an_old_load() {
         wait_until(full, Duration::from_secs(10)).await,
         "c never read a full"
     );
-    open_a_moves_gap(&store, a, &edge).await;
     *of_c.fail_gets_of.lock().unwrap() = Some("nodes/a".to_owned());
     as_load_grows_old(c).await;
     c_wakes_it_unasked(&store, a, c, &edge).await;
-    a.service.hold_takes_for_tests(false);
     drop(nodes);
 }
 
@@ -3052,17 +3082,16 @@ async fn a_full_home_is_not_asked_from_an_old_load() {
 async fn a_home_past_its_horizon_in_a_view_not_refreshed_is_not_asked() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, _, of_c) = three_live_past_their_load(&store, &dirs).await;
+    let (nodes, _, of_c) = three_live_past_their_load_with(&store, &dirs, b_lets_go_soon).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let edge = edge_on("a", &[]);
-    asked_on(b, "b", &edge).await;
+    left_by_b(&store, b, &edge).await;
     of_c.fail_node_list.store(true, Ordering::SeqCst);
     of_c.fail_node_gets.store(true, Ordering::SeqCst);
     assert!(
         wait_until(|| !c.service.reaches_node("a"), Duration::from_secs(10)).await,
         "a's heartbeat never expired on c"
     );
-    open_a_moves_gap(&store, a, &edge).await;
     assert_eq!(
         (
             c.service
@@ -3074,7 +3103,61 @@ async fn a_home_past_its_horizon_in_a_view_not_refreshed_is_not_asked() {
         "c's view of a: serving, its load fresh; with room"
     );
     c_wakes_it_unasked(&store, a, c, &edge).await;
+    drop(nodes);
+}
+
+/// A move's target is judged by its heartbeat's own horizon, not only by
+/// the mover's view, which keeps a silent node while no read lands (ADR
+/// 0017, amendment of 2026-12-23). An operator asks for an edge held on c to
+/// move to a while c, in whose view a still serves, has read no heartbeat of
+/// a's within its horizon: c keeps the edge, which takes sockets, and a gets
+/// no take call. Once c reads a again, the standing request is done. Before,
+/// c refused the edge's sockets and released it to a node perhaps dead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_a_target_past_its_horizon() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, of_c) = three_live_past_their_load(&store, &dirs).await;
+    let (a, c) = (&nodes[0], &nodes[2]);
+    let edge = edge_on("a", &[]);
+    asked_on(c, "c", &edge).await;
+    of_c.fail_node_list.store(true, Ordering::SeqCst);
+    of_c.fail_node_gets.store(true, Ordering::SeqCst);
+    assert!(
+        wait_until(|| !c.service.reaches_node("a"), Duration::from_secs(10)).await,
+        "a's heartbeat never expired on c"
+    );
+    assert!(
+        c.service
+            .peer_seen_for_tests("a")
+            .is_some_and(|(_, serving, _)| serving),
+        "a left c's view"
+    );
+    // A move c started would stay marked: its job is held.
+    c.service.hold_move_jobs_for_tests(true);
+    a.service.hold_takes_for_tests(true);
+    let asked = a.service.takes_held_for_tests();
+    request_move_of(&store, "edge", &edge, "a").await;
+    let moving = || c.service.marked_closing_for_tests("edge", &edge);
+    let passes = c.service.rebalance_passes_holding();
+    let looked = || moving() || c.service.rebalance_passes_holding() >= passes + 15;
+    assert!(
+        wait_until(looked, Duration::from_secs(20)).await,
+        "c made no pass"
+    );
+    assert!(!moving(), "c moves the edge to a node it may have lost");
+    socket_through(c, &edge).await.unwrap().unwrap();
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
+    assert_eq!(a.service.takes_held_for_tests(), asked, "c asked a");
+
+    c.service.hold_move_jobs_for_tests(false);
     a.service.hold_takes_for_tests(false);
+    of_c.fail_node_list.store(false, Ordering::SeqCst);
+    of_c.fail_node_gets.store(false, Ordering::SeqCst);
+    eventually("c moved the edge once it read a again", async || {
+        holder(&store, "edge", &edge).await.as_deref() == Some("a")
+    })
+    .await;
     drop(nodes);
 }
 
