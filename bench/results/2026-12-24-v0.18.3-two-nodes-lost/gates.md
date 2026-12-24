@@ -1,11 +1,13 @@
 # An actor's node and its witness lost together: the gates
 
 Written before any run; they do not change once a run on the servers has started.
-(One line was corrected before that. Line 4 first asked that each missing write
+(Two things were corrected before that. Line 4 first asked that each missing write
 was acknowledged at most 2 s before the kill, which is not what the contract says.
 A trial on one workstation showed it: its disk hung for some seconds, the node
 stopped acknowledging after 0.23 s of writes, as it should, and those were 8 s old
-when it was killed.) In the
+when it was killed. And the clients first wrote without a pause: on the servers
+the backlog reached its 2 s within seconds, the next write waited, as documented,
+and nobody was writing when the nodes died.) In the
 [two hours on 0.18.2](../../../docs/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)
 one node died at a time, and in 387 of 388 takeovers of `peer-held` actors the
 bucket already had everything. This test kills the node and its witness
@@ -31,8 +33,11 @@ From [What saved means](../../../docs/what-saved-means.md) and
 ## A round
 
 Three nodes of the published 0.18.3 binary, a new set of actors each round: 12
-in a `peer-held` class and 4 in a strict one, each written to by one client that
-sends the next write, with an id of its own, as soon as the last is answered.
+in a `peer-held` class and 4 in a strict one, each written to by one client, 25
+writes a second, each with an id of its own. That is close to what one actor can
+upload (a write takes about 30 ms to reach the bucket and 6 ms to be
+acknowledged), so at any moment there is likely to be a write that only the two
+nodes hold.
 
 1. After 20 s of writes, two of the three nodes are killed with SIGKILL, in the
    middle of the writes. The pairs take turns, and so does which of the two goes

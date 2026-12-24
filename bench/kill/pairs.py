@@ -129,7 +129,7 @@ class Round:
         if "exit -9" not in entry["said"]:
             raise RuntimeError(f"kill {entry['node']}: {entry['said']}")
 
-    async def write(self, client, class_, name, op, timeout=5):
+    async def write(self, client, class_, name, op, timeout=10):
         """Sends one write, once; whether it was acknowledged, and by whom."""
         entry = {"actor": f"{class_}/{name}", "id": op, "sent": time.time(), "acked": None, "seq": None}
         self.out["ops"].append(entry)
@@ -141,15 +141,20 @@ class Round:
         return status == 200, node
 
     async def writer(self, class_, name, index, stop):
-        """Writes without a pause to the actor's own node, until a failure."""
+        """Writes to the actor's own node, one every --every seconds, until a
+        failure. Without a pause a `peer-held` actor is answered faster than
+        its uploads go, and at the backlog's bound it stops being answered."""
         client = Client(self.target("abc"[index % 3]))
         n = 0
+        due = time.monotonic()
         while not stop.is_set():
+            await asyncio.sleep(max(0, due - time.monotonic()))
+            due = max(due + self.args.every, time.monotonic())
             good, node = await self.write(client, class_, name, f"{self.prefix}-{index}-{n}")
             n += 1
             if not good:
                 # Before the kill a refusal is an actor on its way to a node.
-                if self.out["kills"] or n > 200:
+                if self.out["kills"]:
                     break
                 await asyncio.sleep(0.2)
             elif self.target(letter(node)) != client.target:
@@ -327,6 +332,8 @@ class Round:
         last = max(o["acked"] for o in self.out["ops"] if o["actor"] == actor and o["acked"] and "wait" not in o["id"])
         at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last - 5))
         await self.operator("actor", "restore", "--app", "kill/held", actor, "--at", at, "--wait", "60")
+        if self.out["operator"][-1]["exit"]:
+            raise RuntimeError("the write could not be taken away: nothing is proven")
         self.out["tampered"] = actor
 
     async def send_again(self):
@@ -342,6 +349,7 @@ class Round:
                 client.close()
                 self.out["tampered"] = actor
                 return
+        raise RuntimeError("nothing was lost, so nothing could be sent again: nothing is proven")
 
 
 def record_of(text):
@@ -371,6 +379,7 @@ async def main():
     parser.add_argument("--held", type=int, default=12)
     parser.add_argument("--strict", type=int, default=4)
     parser.add_argument("--load", type=float, default=20)
+    parser.add_argument("--every", type=float, default=0.04, help="seconds from one write of an actor to the next")
     parser.add_argument("--wait", type=float, default=40)
     args = parser.parse_args()
     args.nodes = dict(n.split("=") for n in args.node)
