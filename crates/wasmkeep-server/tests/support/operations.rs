@@ -454,6 +454,11 @@ const ROOM: &str = "chat";
 impl Bed {
     /// Starts both nodes and waits until each has seen the other.
     pub(crate) async fn start(settings: Settings) -> Self {
+        Self::start_on(Arc::new(InMemory::new()), settings).await
+    }
+
+    /// [`Self::start`] on a bucket that holds something already.
+    async fn start_on(store: Arc<dyn ObjectStore>, settings: Settings) -> Self {
         static TRACING: std::sync::Once = std::sync::Once::new();
         // Only what carries this client's `traceparent` is sampled.
         TRACING.call_once(|| {
@@ -463,7 +468,6 @@ impl Bed {
             // Dropping its guard would end the tracing.
             std::mem::forget(wasmkeep_server::traces::install(provider, 0.0, true).unwrap());
         });
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let log = Arc::new(Log {
             pace: settings.pace,
             sent: Mutex::default(),
@@ -836,28 +840,34 @@ pub(crate) async fn asleep(bed: &Bed, name: &str) -> Vec<Observed> {
 pub(crate) const LEFTOVER: &str = "sweep, an alarm entry with nothing left";
 
 /// A sweep's delivery of an entry of the alarm index left of an actor that is
-/// gone, `name`: its record names nobody and it has no history. What each try
-/// costs until the entry may be removed (ADR 0009, second amendment of
+/// gone, on a new bed: its record names nobody and it has no history. What each
+/// try costs until the entry may be removed (ADR 0009, second amendment of
 /// 2026-12-23): reads, and no write.
-pub(crate) async fn leftover(bed: &Bed, name: &str) -> Observed {
+///
+/// The entry is there before the nodes are, due 10 s after: they sweep every
+/// 10 s, or once it is theirs, so the first sweep that finds it overdue (by a
+/// lease and its grace) comes before it is three times that, when each node
+/// would try it.
+pub(crate) async fn leftover(settings: Settings) -> Observed {
     let root = StateRoot::new("", "default", "default");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let record = OwnerRecord {
         holder: None,
         generation: 3,
         recorded: None,
     };
-    let owners = root.bucket_key(Family::Owners, &format!("{STRICT}/{name}"));
-    let due = std::time::SystemTime::now() - Duration::from_secs(60);
+    let owners = root.bucket_key(Family::Owners, &format!("{STRICT}/gone"));
+    let body = record.encode().into();
+    store.put(&Path::from(owners), body).await.unwrap();
+    let due = std::time::SystemTime::now() + Duration::from_secs(10);
     let due = due.duration_since(std::time::UNIX_EPOCH).unwrap();
-    let hex = wasmkeep_cluster::alarm_index::encode_name(name);
+    let hex = wasmkeep_cluster::alarm_index::encode_name("gone");
     let entry = format!("{:015}/{STRICT}.t/{hex}/{:020}-ab", due.as_millis(), 1);
-    let entry = root.bucket_key(Family::Alarms, &entry);
+    let entry = Path::from(root.bucket_key(Family::Alarms, &entry));
+    store.put(&entry, PutPayload::new()).await.unwrap();
+
+    let bed = Bed::start_on(store, settings).await;
     let run = async |_| {
-        let put = async |key: String, body: PutPayload| {
-            bed.store.put(&Path::from(key), body).await.unwrap();
-        };
-        put(owners, record.encode().into()).await;
-        put(entry, PutPayload::new()).await;
         until("a sweep delivers it", async || {
             lock(&bed.log.sent).iter().any(|s| s.own)
         })
@@ -865,7 +875,7 @@ pub(crate) async fn leftover(bed: &Bed, name: &str) -> Observed {
         // Nobody waits for an answer: its end is its last request's.
         bed.log.over(Instant::now()).await;
     };
-    bed.observe(LEFTOVER, (STRICT, name), run).await.0
+    bed.observe(LEFTOVER, (STRICT, "gone"), run).await.0
 }
 
 /// The operation [`takeovers`] runs.

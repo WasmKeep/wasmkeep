@@ -190,7 +190,6 @@ async fn requests_of_an_actor_in_use() {
     let mut seen = vec![operations::first(&bed).await];
     seen.extend(operations::awake(&bed, "x").await);
     seen.push(operations::slow(&bed, "slow").await);
-    seen.push(operations::leftover(&bed, "gone").await);
     check(&seen);
 }
 
@@ -199,6 +198,11 @@ async fn requests_of_an_actor_that_sleeps_and_wakes() {
     let bed = Bed::start(settings(Duration::from_secs(3))).await;
     operations::first(&bed).await;
     check(&operations::asleep(&bed, "x").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_of_a_sweep_that_finds_nothing_left() {
+    check(&[operations::leftover(settings(Duration::from_secs(600))).await]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

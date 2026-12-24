@@ -698,8 +698,9 @@ try wrote the ownership record, which so never grew old enough to be removed.
   backoff, now without a write.
 - **What it costs:** one GET for each alarm a sweep delivers. A LIST of one page
   too if the record names nobody and no position, which a record of the format
-  before the recorded head never does. For a leftover, both every five minutes
-  for an hour.
+  before the recorded head never does. For a leftover, two GETs (routing's
+  is the other) and a LIST every five minutes for an hour, on each live node:
+  an entry overdue for long is tried by all of them.
 
 Checked by cluster tests: the leftover of an erased actor
 (`a_leftover_entry_of_an_erased_actor_goes_with_one_write_of_its_record`), the
