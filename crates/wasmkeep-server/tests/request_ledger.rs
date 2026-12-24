@@ -21,7 +21,7 @@ use wasmkeep_server::LeaseConfig;
 mod operations;
 
 use operations::{
-    ALARMS, ASLEEP, AWAKE, Bed, Counts, FIRST, Observed, Pace, SLOW, Settings, TAKEOVER,
+    ALARMS, ASLEEP, AWAKE, Bed, Counts, FIRST, LEFTOVER, Observed, Pace, SLOW, Settings, TAKEOVER,
 };
 
 const TABLE: &str = include_str!("request_ledger.md");
@@ -202,6 +202,11 @@ async fn requests_of_an_actor_that_sleeps_and_wakes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn requests_of_a_sweep_that_finds_nothing_left() {
+    check(&[operations::leftover(settings(Duration::from_secs(600))).await]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requests_of_a_takeover() {
     let bed = Bed::start(settings(Duration::from_secs(600))).await;
     operations::first(&bed).await;
@@ -217,6 +222,7 @@ fn the_table_has_a_line_for_each_operation_and_no_other() {
         &AWAKE[..],
         &[SLOW],
         &ALARMS[..],
+        &[LEFTOVER],
         &ASLEEP[..],
         &[TAKEOVER],
     ]

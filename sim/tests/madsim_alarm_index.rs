@@ -117,6 +117,15 @@ struct Rules {
     /// kept earlier than the alarm writes the true one. 0: every new time
     /// is a new entry, as before.
     keep_window: u64,
+    /// ADR 0009, second amendment of 2026-12-23: a node that finds the
+    /// record naming nobody and nothing in the bucket acquires nothing, and
+    /// removes the entries of holds up to the record's generation once that
+    /// record is this old (ms), above [`LATEST_UPLOAD_MS`]. `None`: it
+    /// acquires, as before. Less is unsafe, a request's life included.
+    leftovers_after: Option<u64>,
+    /// Half the joining nodes lose their data for good right after they
+    /// listed its alarm: the entry is a leftover.
+    loses_data: bool,
     /// The unsafe variant of that rule: an entry is kept when the alarm
     /// moves by less than the window either way, so also when it moves
     /// earlier (the entry is then later than its alarm, which a sweep
@@ -137,7 +146,14 @@ const SAFE: Rules = Rules {
     // keeps the entry, two steps later does not.
     keep_window: 1_500,
     keep_later: false,
+    leftovers_after: Some(LATEST_UPLOAD_MS + 1_000),
+    loses_data: false,
 };
+
+/// The longest after its hold's lease ended a first upload is applied (ms):
+/// the upload was begun before, and is sent again and again since. Twice what
+/// one request lives in the bucket here (6 s).
+const LATEST_UPLOAD_MS: u64 = 12_000;
 
 /// The actor's durable state: its committed alarm and the entry it names.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -213,6 +229,8 @@ struct Counts {
     fences: u64,
     /// Deletes sent (retirements and clears).
     deletes: u64,
+    /// Entries removed with nothing left of the actor.
+    leftovers: u64,
     /// Times an owner took the actor over.
     takeovers: u64,
     /// First uploads that carried an alarm from a joining node's own data.
@@ -299,9 +317,68 @@ struct Node<'a> {
     /// to cut it off (`cut_at_first_upload`).
     index: usize,
     cut: Arc<std::sync::Mutex<Option<usize>>>,
+    /// The version of the record this node last read naming nobody, and
+    /// since when: it is at least that old.
+    released: Option<(wasmkeep_cluster::lease::Version, Instant)>,
+    /// Set once a joining node lost its own data for good right after it
+    /// listed its alarm (half the time with `leftovers_after`): no node of
+    /// the run joins with an alarm from then on, and the entry is a leftover.
+    lost: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Node<'_> {
+    /// The alarm of this node's own data, unless it was lost.
+    fn joins_with(&self) -> Option<u64> {
+        let lost = self.lost.load(std::sync::atomic::Ordering::Relaxed);
+        self.local.filter(|_| !lost)
+    }
+
+    /// A swept entry with nothing left of the actor, as the server's
+    /// `nothing_left`: `true` if there is nothing to acquire.
+    async fn nothing_left(&mut self, after_ms: u64) -> bool {
+        // Its own data may hold the alarm.
+        if self.joins_with().is_some() {
+            return false;
+        }
+        let Ok(Some((body, version))) = self.bucket.get(RECORD).await else {
+            return false;
+        };
+        let Some(record) = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body) else {
+            return false;
+        };
+        if record.holder.is_some() {
+            return false;
+        }
+        let since = match &self.released {
+            Some((seen, since)) if *seen == version => *since,
+            _ => {
+                let now = Instant::now();
+                self.released = Some((version, now));
+                now
+            }
+        };
+        if !matches!(self.bucket.list(STATE).await, Ok(state) if state.is_empty()) {
+            return false;
+        }
+        if since.elapsed() < Duration::from_millis(after_ms) {
+            return true;
+        }
+        let Ok(objects) = self.bucket.list(INDEX).await else {
+            return true;
+        };
+        for entry in listed(&objects) {
+            if !entry.is_legacy() && alarm_index::may_delete(&entry, record.generation) {
+                trace(&format!(
+                    "n{} removes the leftover {entry:?}",
+                    self.index + 1
+                ));
+                count(|c| c.leftovers += 1);
+                let _ = self.deletes.delete(&key(&entry)).await;
+            }
+        }
+        true
+    }
+
     fn valid(&self, o: &Owner) -> bool {
         self.node.may_act(&o.held)
     }
@@ -378,7 +455,7 @@ impl Node<'_> {
     /// alarm: the entry first (`index_first_alarm`), then the snapshot
     /// naming it.
     async fn first_upload(&mut self, o: &mut Owner) -> bool {
-        let Some(at) = self.local else {
+        let Some(at) = self.joins_with() else {
             return true;
         };
         if o.head != (0, 0) {
@@ -398,13 +475,23 @@ impl Node<'_> {
         } else {
             None
         };
+        if self.rules.loses_data && self.rng.chance(50) {
+            self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
         if self.rules.cut_at_first_upload {
             // The first upload reaches the bucket and is applied 4 to 6 s
             // later; meanwhile the node is cut off (the fault loop's next
             // step, within 50 ms) and fenced, and another node takes over
             // with nothing in the bucket yet.
             let key = format!("{STATE}{:020}/{:020}", o.held.generation, o.head.1 + 1);
-            delay_next(&key, 4_000 + self.rng.below(2_000));
+            // Under `loses_data` it is sent again after its hold ended.
+            let late = if self.rules.loses_data {
+                LATEST_UPLOAD_MS - 6_000
+            } else {
+                0
+            };
+            delay_next(&key, 4_000 + self.rng.below(2_000 + late));
             *self.cut.lock().unwrap() = Some(self.index);
             count(|c| c.aimed += 1);
             trace(&format!(
@@ -628,6 +715,14 @@ impl Node<'_> {
                 return;
             }
             let Some(mut o) = owner.take() else {
+                // Now and then an event, not a sweep, wakes the actor.
+                let events = if self.rules.loses_data { 2_000 } else { 20 };
+                if let Some(after_ms) = self.rules.leftovers_after
+                    && self.rng.below(events) != 0
+                    && self.nothing_left(after_ms).await
+                {
+                    continue;
+                }
                 owner = self.take_over().await;
                 if let Some(mut o) = owner.take() {
                     if self.first_upload(&mut o).await {
@@ -708,6 +803,7 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
     let first = Arc::new(std::sync::Mutex::new(None));
     // A node asking to be cut off now (`cut_at_first_upload`).
     let cut: Arc<std::sync::Mutex<Option<usize>>> = Arc::default();
+    let lost: Arc<std::sync::atomic::AtomicBool> = Arc::default();
     let first_out = Arc::clone(&first);
     rt.block_on(async move {
         let handle = Handle::current();
@@ -738,9 +834,9 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
                 .name(format!("n{i}"))
                 .ip(format!("10.0.1.{i}").parse().unwrap())
                 .init({
-                    let cut = Arc::clone(&cut);
+                    let (cut, lost) = (Arc::clone(&cut), Arc::clone(&lost));
                     move || {
-                        let cut = Arc::clone(&cut);
+                        let (cut, lost) = (Arc::clone(&cut), Arc::clone(&lost));
                         async move {
                             // A new process each start (and restart): its own
                             // instance, through the start check, its lease on a
@@ -795,6 +891,8 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
                                 rules,
                                 rng: Rng::new(node_seed),
                                 incarnation: madsim::rand::random::<u32>(),
+                                released: None,
+                                lost,
                                 nonces: 0,
                                 // Two nodes in three join with an alarm of their own.
                                 local: (!madsim::rand::random::<u32>().is_multiple_of(3))
@@ -1093,6 +1191,48 @@ fn clearing_when_the_bucket_had_nothing_is_caught() {
     eprintln!(
         "alarm index: clearing with nothing in the bucket caught at seed {seed}: {violation}"
     );
+}
+
+/// The run in which leftovers are made, and first uploads land late.
+const LEFTOVERS: Rules = Rules {
+    cut_at_first_upload: true,
+    loses_data: true,
+    ..SAFE
+};
+
+/// Entries of an actor with nothing in the bucket go once no upload of their
+/// hold can still land, and never before: no committed alarm loses its entry.
+#[test]
+fn leftovers_of_an_actor_with_nothing_left_go_and_lose_no_entry() {
+    let mut leftovers = 0;
+    for seed in 0..seeds() {
+        let (_, counts, violation) = simulate(seed, LEFTOVERS, Duration::from_secs(40));
+        assert!(violation.is_none(), "seed {seed}: {violation:?}");
+        leftovers += counts.leftovers;
+    }
+    assert!(
+        leftovers > seeds() / 10,
+        "leftovers rarely removed ({leftovers})"
+    );
+    eprintln!("alarm index: {leftovers} leftovers removed");
+}
+
+/// Not at once, and not after what one request lives either: an upload is sent
+/// again for longer than that.
+#[test]
+fn removing_leftovers_too_soon_is_caught() {
+    for after_ms in [0, 7_000] {
+        let (seed, violation) = caught_within(
+            Rules {
+                leftovers_after: Some(after_ms),
+                ..LEFTOVERS
+            },
+            seeds().max(2_000),
+        );
+        eprintln!(
+            "alarm index: leftovers removed after {after_ms} ms caught at seed {seed}: {violation}"
+        );
+    }
 }
 
 /// Under the fault aimed at a joining node's first upload, the rules keep

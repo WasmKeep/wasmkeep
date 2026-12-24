@@ -1,6 +1,6 @@
 # Current limits and compatibility
 
-This page describes **0.18.2**. Follow the linked operating procedures and
+This page describes **0.18.3**. Follow the linked operating procedures and
 the target release's [upgrade guide](deploy/upgrading-to-0.18.md) before changing
 a deployment. The [changelog](../CHANGELOG.md) records released changes;
 the [roadmap](../ROADMAP.md) tracks work still to do.
@@ -9,7 +9,7 @@ WasmKeep is alpha: a good fit for side projects, internal tools and staging, wit
 trust; it does not yet promise production readiness or isolation against a
 determined hostile tenant. See the [security model](security.md).
 
-| Area | Status in 0.18.2 | Limit and operating guidance | Follow-up |
+| Area | Status in 0.18.3 | Limit and operating guidance | Follow-up |
 | --- | --- | --- | --- |
 | Restoring one shard of a sharded map | Can lose acknowledged writes, as in 0.17; fixes planned for a later release | There are five known ways, and `check` does not see all of them. `actor restore` refuses while the map is not held, or a moment near a split or a merge, and from 0.19 a moment before one that moved rows of the shard; `--accept-lost-writes`, `--accept-old-rows` and an older command do not. One rule avoids the losses: hold the map, wait 30 s, restore, run `check` and `repair`, and lift the hold only once `check` is clean. **Restore to a moment when no split or merge was running,** 30 s away from any begin or end in the keeper's `status`: the hold alone does not cover #920 and #932. **Restore several actors of a map one at a time** (#943). The lost rows stay in a shard's history. | [Backup and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check), [#835](https://github.com/WasmKeep/wasmkeep/issues/835), [#836](https://github.com/WasmKeep/wasmkeep/issues/836), [#919](https://github.com/WasmKeep/wasmkeep/issues/919), [#920](https://github.com/WasmKeep/wasmkeep/issues/920), [#922](https://github.com/WasmKeep/wasmkeep/issues/922), [#930](https://github.com/WasmKeep/wasmkeep/issues/930), [#932](https://github.com/WasmKeep/wasmkeep/issues/932), [#943](https://github.com/WasmKeep/wasmkeep/issues/943) |
 | Moves by load | Available, off by default | `--rebalance-by-load` opts in. At small counts of actors a node can stay above its share for good. Eligibility, rest times and socket budgets constrain moves. Keep the default until cumulative live-move budget coverage and the required multi-release acceptance cells pass. | [Operating guide](failover-and-scaling.md), [ADR 0057](adr/0057-moving-running-actors-by-load.md), [#799](https://github.com/WasmKeep/wasmkeep/issues/799) |
