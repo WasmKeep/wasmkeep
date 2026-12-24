@@ -62,8 +62,18 @@ async fn a_move_job_keeps_the_actor_if_its_request_was_withdrawn() {
     assert!(matches!(out, MoveOut::Kept), "{out:?}");
     assert_eq!(state().await.unwrap(), (true, false));
 
-    // Still asked: released, the move recorded.
+    // Withdrawn or replaced in the bucket, this node's copy not listed
+    // since: kept as well, and the copy forgotten.
     f.cluster.set_moves_for_tests(vec![request()]);
+    let out = move_out(&f).await;
+    assert!(matches!(out, MoveOut::Kept), "{out:?}");
+    assert_eq!(state().await.unwrap(), (true, false));
+    assert!(f.cluster.moves().is_empty());
+
+    // Still asked: released, the move recorded.
+    let asked = request();
+    f.cluster.write_move_for_tests(&asked, true).await;
+    f.cluster.set_moves_for_tests(vec![asked]);
     let out = move_out(&f).await;
     assert!(matches!(out, MoveOut::Released { .. }), "{out:?}");
     assert_eq!(state().await.unwrap(), (false, true));

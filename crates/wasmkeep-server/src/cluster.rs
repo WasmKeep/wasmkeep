@@ -582,6 +582,9 @@ pub(crate) fn rendezvous<'a>(
         .max_by_key(|node| (weight(node), *node))
 }
 
+/// Heartbeat periods a move request's key goes unread before the log says so.
+const MOVE_UNREAD_PERIODS: u32 = 3;
+
 /// This node's cluster membership and lease client.
 pub(crate) struct Cluster {
     pub(crate) node_id: String,
@@ -888,6 +891,9 @@ pub(crate) struct Cluster {
     /// or the intent expires. The timestamp is monotonic, not the bucket's
     /// whole-second last-modified time.
     deleted_moves: Mutex<Vec<(control::MoveIntent, std::time::Instant)>>,
+    /// Move requests whose key this node cannot read, by key: since when, and
+    /// whether the log says so ([`Self::note_move_read`]).
+    unread_moves: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     /// Delete requests this node ended, kept out of [`Self::deletes`] until
     /// they expire, likewise.
     ended_deletes: Mutex<Vec<control::DeleteIntent>>,
@@ -1396,6 +1402,7 @@ impl Cluster {
             view_shape: Mutex::new(None),
             view_changed: tokio::sync::Notify::new(),
             deleted_moves: Mutex::new(Vec::new()),
+            unread_moves: Mutex::default(),
             ended_deletes: Mutex::new(Vec::new()),
             ended_restores: Mutex::new(Vec::new()),
             multi_app_missing: Mutex::new(Vec::new()),
@@ -2650,6 +2657,18 @@ impl Cluster {
         }
     }
 
+    /// Tests: writes `intent`'s request, or deletes it, in the bucket alone.
+    #[cfg(test)]
+    pub(crate) async fn write_move_for_tests(&self, intent: &control::MoveIntent, stands: bool) {
+        use wasmkeep_cluster::control::Keys as _;
+        let done = if stands {
+            self.control_keys.put_empty(&intent.key()).await
+        } else {
+            self.control_keys.delete(&intent.key()).await
+        };
+        assert!(done.is_ok(), "{done:?}");
+    }
+
     /// Tests: the move requests this node last read ([`Self::moves`]).
     #[cfg(test)]
     pub(crate) fn set_moves_for_tests(&self, moves: Vec<control::MoveIntent>) {
@@ -2975,25 +2994,65 @@ impl Cluster {
     /// period, or a minute if the announcement of the request's end was
     /// lost. One that ended (done, or replaced by a later one) is forgotten
     /// here: acted on, it would take the actor back to where an earlier
-    /// request sent it (ADR 0017, amendment of 2026-12-24). A read that
-    /// fails: not now, a later pass asks again.
-    pub(crate) async fn move_stands(&self, intent: &control::MoveIntent) -> bool {
+    /// request sent it (ADR 0017, amendment of 2026-12-24). `None`: the
+    /// read failed, said once in the log if it goes on.
+    async fn read_move(&self, intent: &control::MoveIntent) -> Option<bool> {
         use wasmkeep_cluster::control::Keys as _;
-        match self.bounded_control().get_body(&intent.key()).await {
-            Ok(Some(_)) => true,
-            Ok(None) => {
-                self.control
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .moves
-                    .retain(|m| m != intent);
-                tracing::debug!(actor = %crate::logging::named(&intent.name), target = %intent.target, "move: the request ended meanwhile; not acted on");
-                false
+        let read = self.bounded_control().get_body(&intent.key()).await;
+        self.note_move_read(intent, read.as_ref().err());
+        let stands = read.ok()?.is_some();
+        if !stands {
+            self.control
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .moves
+                .retain(|m| m != intent);
+            tracing::debug!(actor = %crate::logging::named(&intent.name), target = %intent.target, "move: the request ended meanwhile; not acted on");
+        }
+        Some(stands)
+    }
+
+    /// Whether to start on move request `intent` ([`Self::read_move`]). A
+    /// read that fails: not now, the next pass asks again.
+    pub(crate) async fn move_stands(&self, intent: &control::MoveIntent) -> bool {
+        self.read_move(intent).await == Some(true)
+    }
+
+    /// Whether a request of `slot` ([`control::MoveIntent::slot`]) still
+    /// stands, for a move already begun. A read that fails does not end it:
+    /// the request stood when the move began, and its sockets are closed.
+    pub(crate) async fn move_still_stands(&self, slot: &str) -> bool {
+        for intent in self.moves().iter().filter(|m| m.slot() == slot) {
+            if self.read_move(intent).await != Some(false) {
+                return true;
             }
-            Err(e) => {
-                tracing::debug!(error = %e, "reading a move request failed; tried again later");
-                false
-            }
+        }
+        false
+    }
+
+    /// Notes a read of `intent`'s key: one that has failed for
+    /// [`MOVE_UNREAD_PERIODS`] is said once, since the move waits for it.
+    fn note_move_read(
+        &self,
+        intent: &control::MoveIntent,
+        error: Option<&wasmkeep_cluster::lease::BucketError>,
+    ) {
+        let standing: Vec<String> = self.moves().iter().map(control::MoveIntent::key).collect();
+        let mut unread = self.unread_moves.lock().unwrap_or_else(|p| p.into_inner());
+        unread.retain(|key, _| standing.contains(key));
+        let key = intent.key();
+        let Some(error) = error else {
+            unread.remove(&key);
+            return;
+        };
+        let (since, said) = unread
+            .entry(key)
+            .or_insert_with(|| (std::time::Instant::now(), false));
+        if !*said && since.elapsed() >= self.heartbeat_period() * MOVE_UNREAD_PERIODS {
+            *said = true;
+            tracing::warn!(app = %crate::logging::named(&format!("{}/{}", self.root.tenant(), self.root.app())), actor = %crate::logging::named(&format!("{}/{}", intent.class, intent.name)), target = %intent.target, for_s = since.elapsed().as_secs(), %error, "move: this node cannot read the request, so it does not carry it out; it tries again every heartbeat period until the request expires, 5 minutes after it was written");
+        } else {
+            tracing::debug!(%error, "reading a move request failed; tried again later");
         }
     }
 

@@ -6030,6 +6030,7 @@ async fn an_older_answer_does_not_replace_the_format_read_since() {
 struct LaggingList {
     inner: Arc<dyn ObjectStore>,
     fail_move_deletes: std::sync::atomic::AtomicBool,
+    fail_move_gets: std::sync::atomic::AtomicBool,
     move_modified_ms: u64,
     move_list_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     lag: std::sync::atomic::AtomicBool,
@@ -6044,6 +6045,7 @@ impl LaggingList {
         Arc::new(Self {
             inner: Arc::new(object_store::memory::InMemory::new()),
             fail_move_deletes: std::sync::atomic::AtomicBool::new(false),
+            fail_move_gets: std::sync::atomic::AtomicBool::new(false),
             move_modified_ms: now_ms() / 1_000 * 1_000,
             move_list_gate: Mutex::default(),
             lag: std::sync::atomic::AtomicBool::new(false),
@@ -6096,6 +6098,16 @@ impl ObjectStore for LaggingList {
         location: &StorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if location.as_ref().contains("/moves/")
+            && self
+                .fail_move_gets
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "read refused".into(),
+            });
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -9281,6 +9293,78 @@ async fn move_tie_warning_waits_for_a_successful_delete() {
         assert_eq!(text().matches("same time").count(), 1, "{}", text());
         assert!(text().contains("older CLI"), "{}", text());
         assert_eq!(cluster.moves().len(), 1);
+    }
+    .with_subscriber(subscriber)
+    .await;
+}
+
+/// A move request whose key cannot be read is not started on, and the log
+/// says so, once, when that has lasted three periods; a move already begun
+/// goes on. Read again, it starts; gone, it is forgotten.
+#[tokio::test]
+async fn a_move_request_that_cannot_be_read_waits_and_is_said_once() {
+    use tracing::instrument::WithSubscriber as _;
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    async {
+        let store = LaggingList::new();
+        let cluster = fast_node("a", &(store.clone() as Arc<dyn ObjectStore>));
+        let intent = control::MoveIntent {
+            tenant: "t".into(),
+            app: "default".into(),
+            class: "room".into(),
+            name: "x".into(),
+            target: "node-b".into(),
+            id: None,
+            written_at_ms: now_ms(),
+        };
+        cluster.write_move_for_tests(&intent, true).await;
+        cluster.set_moves_for_tests(vec![intent.clone()]);
+        let refuse = |on| {
+            store
+                .fail_move_gets
+                .store(on, std::sync::atomic::Ordering::SeqCst);
+        };
+        let said = || {
+            String::from_utf8_lossy(&logs.0.lock().unwrap())
+                .matches("cannot read the request")
+                .count()
+        };
+        refuse(true);
+        assert!(!cluster.move_stands(&intent).await);
+        assert_eq!(said(), 0, "said at the first failure");
+        assert!(cluster.move_still_stands(&intent.slot()).await);
+        tokio::time::sleep(cluster.heartbeat_period() * 3).await;
+        for _ in 0..3 {
+            assert!(!cluster.move_stands(&intent).await);
+        }
+        assert_eq!(said(), 1);
+        assert_eq!(
+            cluster.moves(),
+            std::slice::from_ref(&intent),
+            "forgotten unread"
+        );
+
+        refuse(false);
+        assert!(cluster.move_stands(&intent).await);
+        cluster.write_move_for_tests(&intent, false).await;
+        assert!(!cluster.move_still_stands(&intent.slot()).await);
+        assert!(cluster.moves().is_empty());
     }
     .with_subscriber(subscriber)
     .await;
