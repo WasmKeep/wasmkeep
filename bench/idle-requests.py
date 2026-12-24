@@ -28,19 +28,16 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from urllib.parse import urlsplit, parse_qs
 import urllib.request
 
-
-def address():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return f'127.0.0.1:{sock.getsockname()[1]}'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import own_port  # noqa: E402
 
 
 def http(url, method='GET', host=None):
@@ -292,34 +289,45 @@ def main():
                 root = Path(temp)
                 bucket = root.name
                 http(f'{args.endpoint}/{bucket}', 'PUT')
-                children, proxies, logs, addrs = [], [], [], []
+                children, proxies, logs, addrs = {}, [], [], []
                 try:
                     for app in range(apps):
                         project = root / f'app{app}.toml'
                         project.write_text(f'[app]\ntenant="idle"\nname="app{app}"\n[classes.counter]\ncomponent={json.dumps(wasm)}\naccess="open"\n')
                         subprocess.run([binary, 'deploy', '--project', str(project), '--bucket', f's3://{bucket}'],
                                        env=env, check=True, stdout=subprocess.DEVNULL)
+
+                    def spawn(node, proxy):
+                        public, cluster = own_port.picked(), own_port.picked()
+                        config = root / f'{node}.toml'
+                        config.write_text(f'[process]\nid="{node}"\ndata-dir={json.dumps(str(root / node))}\n'
+                            f'[listen]\npublic="{public}"\npublic-advertise="http://{public}"\n'
+                            f'cluster="{cluster}"\ncluster-advertise="https://{cluster}"\nmetrics="127.0.0.1:0"\n' +
+                            ''.join(f'[[app]]\nname="idle/app{i}"\nnode-id="{node}-{i}"\nhostnames=["app{i}.test"]\n' for i in range(apps)))
+                        log = (root / f'{node}.log').open('w+')
+                        logs.append(log)
+                        children[node] = subprocess.Popen([binary, 'serve', '--node-file', str(config),
+                            '--bucket', f's3://{bucket}'], env={**env, 'AWS_ENDPOINT': f'http://127.0.0.1:{proxy.server_port}'},
+                            stdout=log, stderr=log)
+                        return children[node]
+
                     for node in 'abc':
                         proxy = Proxy(endpoint)
                         proxies.append(proxy)
                         threading.Thread(target=proxy.serve_forever, daemon=True).start()
-                        public, cluster, metric = address(), address(), address()
+                        spawn(node, proxy)
+                    # Started together, then each waited for; one that found
+                    # a port taken is started again.
+                    for node, proxy in zip('abc', proxies):
+                        started = iter([children[node]])
+                        _, public, metric = own_port.start(
+                            lambda: next(started, None) or spawn(node, proxy), root / f'{node}.log', 60)
                         addrs.append((public, metric))
-                        config = root / f'{node}.toml'
-                        config.write_text(f'[process]\nid="{node}"\ndata-dir={json.dumps(str(root / node))}\n'
-                            f'[listen]\npublic="{public}"\npublic-advertise="http://{public}"\n'
-                            f'cluster="{cluster}"\ncluster-advertise="https://{cluster}"\nmetrics="{metric}"\n' +
-                            ''.join(f'[[app]]\nname="idle/app{i}"\nnode-id="{node}-{i}"\nhostnames=["app{i}.test"]\n' for i in range(apps)))
-                        log = (root / f'{node}.log').open('w+')
-                        logs.append(log)
-                        children.append(subprocess.Popen([binary, 'serve', '--node-file', str(config),
-                            '--bucket', f's3://{bucket}'], env={**env, 'AWS_ENDPOINT': f'http://127.0.0.1:{proxy.server_port}'},
-                            stdout=log, stderr=log))
                     deadline = time.monotonic() + 60
                     for public, _ in addrs:
                         for i in range(apps):
                             while True:
-                                if any(c.poll() is not None for c in children):
+                                if any(c.poll() is not None for c in children.values()):
                                     raise RuntimeError('node exited')
                                 try:
                                     http(f'http://{public}/_wasmkeep/ready', host=f'app{i}.test')
@@ -338,7 +346,7 @@ def main():
                     after = [proxy.snapshot() for proxy in proxies]
                     elapsed = time.monotonic() - start
                     after_metrics = [metrics(m) for _, m in addrs]
-                    if any(c.poll() is not None for c in children):
+                    if any(c.poll() is not None for c in children.values()):
                         raise RuntimeError('node exited during window')
                     for n, node in enumerate('abc'):
                         wire, metric = after[n] - before[n], after_metrics[n] - before_metrics[n]
@@ -364,9 +372,9 @@ def main():
                         print(log.read()[-6000:])
                     raise
                 finally:
-                    for child in children:
+                    for child in children.values():
                         child.terminate()
-                    for child in children:
+                    for child in children.values():
                         try:
                             child.wait(timeout=10)
                         except subprocess.TimeoutExpired:
