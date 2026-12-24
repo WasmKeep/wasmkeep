@@ -233,7 +233,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     assert!(done || text.contains("no such actor"), "{text}");
     assert!(!text.contains("sharded map"), "{text}");
     let before = requests().await;
-    let (done, text) = asked("kv/users.0", &["--accept-lost-writes"]);
+    let (done, text) = asked("kv/users", &["--accept-lost-writes"]);
     assert!(
         done && text.contains("can lose acknowledged writes"),
         "{text}"
@@ -242,18 +242,33 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     // Held since a moment ago: a call from before may still arrive.
     hold("carts,users");
     let before = requests().await;
-    let (done, text) = asked("kv/users.0", &[]);
+    let (done, text) = asked("kv/users", &[]);
     assert!(!done && text.contains("s ago"), "{text}");
     assert_eq!(requests().await, before);
     tokio::time::sleep(Duration::from_secs(31)).await;
-    for (actor, _) in map.into_iter().filter(|(a, _)| *a != "kv/users.1") {
+    for (actor, _) in &map[2..] {
         let (done, text) = asked(actor, &[]);
         assert!(done && text.contains("which is held"), "{actor}: {text}");
         assert!(text.contains("Operation ID: "), "{actor}: {text}");
     }
+    // A quiet moment, but the split has moved rows of this shard since: refused
+    // under the hold, whatever is accepted about lost writes.
+    let before = requests().await;
+    for more in [&[][..], &["--accept-lost-writes"]] {
+        let (done, text) = asked("kv/users.0", more);
+        let says = "in which this shard gave rows to kv/users.1";
+        assert!(!done && text.contains(says), "{text}");
+        assert!(text.contains(" is after it."), "{text}");
+    }
+    assert_eq!(requests().await, before);
+    let (done, text) = asked("kv/users.0", &["--accept-old-rows"]);
+    assert!(
+        done && text.contains("warning: The moment you chose"),
+        "{text}"
+    );
     // A moment in the split, for the shard it made, then for the one it was
-    // made of. What is offered instead is accepted; the first had no life
-    // before it, so only the other side is.
+    // made of. What is offered instead is accepted: only the moment after, since
+    // neither goes back alone to before its rows moved.
     let at = |actor: &str, moment: &str| {
         let args = ["actor", "restore", actor, "--app", "acme/shop"];
         let output = wasmkeep(&live, &[&args[..], &["--at", moment, "--no-wait"]].concat());
@@ -267,7 +282,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     let (done, split) = at("kv/users.0", moment);
     assert!(!done, "{split}");
     assert_eq!(requests().await, before);
-    for (actor, text, sides) in [("kv/users.1", &made, 1), ("kv/users.0", &split, 2)] {
+    for (actor, text, sides) in [("kv/users.1", &made, 1), ("kv/users.0", &split, 1)] {
         let offered = text.split(" --at ").skip(1);
         let offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
         assert_eq!(offered.len(), sides, "{actor}: {text}");
@@ -286,7 +301,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
             live.store.delete(&key.into()).await.unwrap();
         }
     }
-    let after = split.split(" --at ").nth(2).unwrap();
+    let after = split.split(" --at ").nth(1).unwrap();
     let after = after.split(' ').next().unwrap();
     let (done, text) = at("kv/users.0", after);
     assert!(done, "{text}");
@@ -354,4 +369,115 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
         assert!(begun.elapsed() < Duration::from_secs(60), "{row}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A shard put back to before a split or a merge that it was in, on either side,
+/// would serve rows that are newer elsewhere: refused under the hold, though the
+/// moment is quiet. What is offered is after its last one, and is accepted.
+///
+/// 0 is split to 1. A quiet minute. 1 is merged into 0, 0 is split to 2, and 0
+/// is merged into 2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_is_not_put_back_to_before_a_change_it_was_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = S3::start("live", "us-east-1").await;
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let deploy = |args: &[&str]| {
+        let output = wasmkeep(&live, &[&["deploy", "--app", "acme/shop"], args].concat());
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    let of = |class: &str| format!("{class}={}", component(class).display());
+    let app = format!("app={}", file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n")));
+    let classes = [of("kv"), of("directory"), of("app")];
+    let [kv, directory, front] = classes.each_ref().map(String::as_str);
+    let actors = ["--actor", kv, "--actor", directory, "--actor", front];
+    deploy(&[&actors[..], &["--config", &app]].concat());
+    let log = dir.path().join("node.log");
+    let (node, addr) = serve(&live, dir.path(), &log);
+    let admin = format!("Authorization: Bearer {TOKEN}\r\n");
+    let send = async |method: &str, path: &str, body: &str| {
+        for _ in 0..300 {
+            let path = format!("/actor/app/main/{path}");
+            match support::request(addr, method, &path, &admin, body) {
+                Some((200..=299, body)) => return body,
+                Some((503, _)) | None => {}
+                other => panic!("{method} {path}: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{method} {path}: no answer")
+    };
+    let change = async |ask: &str| {
+        send("POST", &format!("admin/{ask}"), "").await;
+        for n in 0.. {
+            if send("GET", "admin/status", "").await.contains("idle") {
+                break;
+            }
+            assert!(n < 300, "{ask} does not end");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let now = || chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    const HALF: u64 = 1 << 63;
+    send("POST", "admin/setup", "").await;
+    for n in 0..8 {
+        send("PUT", &format!("kv/key-{n}"), "v").await;
+    }
+    change(&format!("split?lo=0&at={HALF}")).await;
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    let quiet = now();
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    change(&format!("merge?lo={HALF}&keep=left")).await;
+    change(&format!("split?lo=0&at={HALF}")).await;
+    change("merge?lo=0&keep=right").await;
+    let hold = file("hold.env", "WASMKEEP_SHARD_HOLD=users\n");
+    deploy(&["--config", &format!("kv={hold}")]);
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    drop(node);
+
+    let at = |actor: &str, moment: &str, more: &[&str]| {
+        let args = ["actor", "restore", actor, "--app", "acme/shop"];
+        let point = ["--no-wait", "--at", moment];
+        let output = wasmkeep(&live, &[&args[..], &point, more].concat());
+        (output.status.success(), text(&output))
+    };
+    let map = wasmkeep(
+        &live,
+        &[
+            "actor",
+            "sql",
+            "acme/shop",
+            "kv/users",
+            "SELECT caller || ' to ' || target FROM wasmkeep_shard_grants",
+        ],
+    );
+    let map = text(&map);
+    for change in ["0 to 1", "1 to 0", "0 to 2"] {
+        let [from, to] = [&change[..1], &change[5..]];
+        let row = format!("kv/users.{from} to kv/users.{to}");
+        assert!(map.contains(&row), "{row} in {map}");
+    }
+    for (actor, says) in [
+        ("kv/users.0", "gave rows to kv/users.2"),
+        ("kv/users.1", "gave rows to kv/users.0"),
+    ] {
+        let (done, text) = at(actor, &quiet, &["--accept-lost-writes"]);
+        assert!(!done && text.contains(says), "{actor}: {text}");
+        let offered = text.split(" --at ").nth(1).unwrap();
+        let offered = offered.split(' ').next().unwrap();
+        let (done, text) = at(actor, offered, &[]);
+        assert!(done && text.contains("which is held"), "{actor}: {text}");
+    }
+    // The target of the last merge had no life before the split that made it.
+    // Beside that split only the moment after is offered.
+    let args = ["actor", "restore", "kv/users.2", "--app", "acme/shop"];
+    let output = wasmkeep(&live, &[&args[..], &["--txid", "1", "--no-wait"]].concat());
+    let text = text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert_eq!(text.matches(" --at ").count(), 1, "{text}");
+    assert!(text.contains(" is after it"), "{text}");
 }
