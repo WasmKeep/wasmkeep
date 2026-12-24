@@ -832,6 +832,42 @@ pub(crate) async fn asleep(bed: &Bed, name: &str) -> Vec<Observed> {
     seen
 }
 
+/// The operation [`leftover`] runs.
+pub(crate) const LEFTOVER: &str = "sweep, an alarm entry with nothing left";
+
+/// A sweep's delivery of an entry of the alarm index left of an actor that is
+/// gone, `name`: its record names nobody and it has no history. What each try
+/// costs until the entry may be removed (ADR 0009, second amendment of
+/// 2026-12-23): reads, and no write.
+pub(crate) async fn leftover(bed: &Bed, name: &str) -> Observed {
+    let root = StateRoot::new("", "default", "default");
+    let record = OwnerRecord {
+        holder: None,
+        generation: 3,
+        recorded: None,
+    };
+    let owners = root.bucket_key(Family::Owners, &format!("{STRICT}/{name}"));
+    let due = std::time::SystemTime::now() - Duration::from_secs(60);
+    let due = due.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let hex = wasmkeep_cluster::alarm_index::encode_name(name);
+    let entry = format!("{:015}/{STRICT}.t/{hex}/{:020}-ab", due.as_millis(), 1);
+    let entry = root.bucket_key(Family::Alarms, &entry);
+    let run = async |_| {
+        let put = async |key: String, body: PutPayload| {
+            bed.store.put(&Path::from(key), body).await.unwrap();
+        };
+        put(owners, record.encode().into()).await;
+        put(entry, PutPayload::new()).await;
+        until("a sweep delivers it", async || {
+            lock(&bed.log.sent).iter().any(|s| s.own)
+        })
+        .await;
+        // Nobody waits for an answer: its end is its last request's.
+        bed.log.over(Instant::now()).await;
+    };
+    bed.observe(LEFTOVER, (STRICT, name), run).await.0
+}
+
 /// The operation [`takeovers`] runs.
 pub(crate) const TAKEOVER: &str = "takeover, its node fenced";
 
