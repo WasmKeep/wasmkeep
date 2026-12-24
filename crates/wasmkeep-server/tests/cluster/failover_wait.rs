@@ -772,8 +772,8 @@ async fn a_kept_upgrades_try_ends_with_the_node() {
 }
 
 /// `wasmkeep_early_objects_total` for `outcome`, all nodes of this process.
-async fn early_objects(duo: &Duo, outcome: &str) -> u64 {
-    let page = get_raw(duo.metrics, "/metrics").await.1;
+pub(super) async fn early_objects(metrics: SocketAddr, outcome: &str) -> u64 {
+    let page = get_raw(metrics, "/metrics").await.1;
     let series = format!("wasmkeep_early_objects_total{{outcome=\"{outcome}\"}} ");
     let line = page.lines().find_map(|l| l.strip_prefix(&series));
     line.unwrap().trim().parse().unwrap()
@@ -800,7 +800,7 @@ async fn written_after_the_death(duo: &mut Duo, meanwhile: impl AsyncFnOnce(&Duo
             return;
         }
         assert_eq!(r.status, 503, "{}", r.body);
-        if early_objects(duo, "read").await >= objects
+        if early_objects(duo.metrics, "read").await >= objects
             && let Some(meanwhile) = meanwhile.take()
         {
             meanwhile(duo).await;
@@ -818,8 +818,8 @@ async fn a_restore_uses_the_history_read_while_its_owner_was_suspected() {
     let mut duo = duo_leased(KEPT, 100, "t", test_actor_wasm(), false, lease).await;
     written_after_the_death(&mut duo, async |_| {}).await;
     let (read, used) = (
-        early_objects(&duo, "read").await,
-        early_objects(&duo, "used").await,
+        early_objects(duo.metrics, "read").await,
+        early_objects(duo.metrics, "used").await,
     );
     assert_eq!(used, read, "of {read} objects read early");
 }
@@ -839,6 +839,6 @@ async fn an_object_that_changed_since_it_was_read_early_is_read_again() {
         }
     })
     .await;
-    assert_eq!(early_objects(&duo, "used").await, 0);
-    assert!(early_objects(&duo, "dropped").await > 0);
+    assert_eq!(early_objects(duo.metrics, "used").await, 0);
+    assert!(early_objects(duo.metrics, "dropped").await > 0);
 }

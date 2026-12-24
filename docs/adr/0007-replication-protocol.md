@@ -254,8 +254,15 @@ time. In the two-hour kill test of 0.18.2 the median restore took about 6 s.
   it with the same key, size, date and `ETag` as the earlier listing did
   (`EarlyObjects::take`); everything else is read. The two listings are compared
   with each other, never with the answer to a read, since a bucket may give the
-  same bytes another `ETag` there. A store that names no `ETag` gets nothing from
-  this.
+  same bytes another `ETag` there. A store that names no `ETag`, or an empty one,
+  gets nothing from this. The read itself is dropped if its answer gives another
+  size than the listing, or another date.
+- **The checksums stand behind that.** Applying an object checks the database's
+  checksum before it, the file's own and the database's after it
+  (`Restorer::apply`). An object of another history in the middle of the chain
+  so fails the restore, and the next one has nothing read early and reads
+  everything. They cannot tell for the last object of a chain, which nothing
+  follows: there the comparison of the two listings is all there is.
 - **So every rule above holds as it is.** An upload of the dying owner that lands
   before the second listing is in it, and is read; one that lands later is the
   late upload of "Why every acknowledged write is on that chain". An owner that
@@ -264,10 +271,12 @@ time. In the two-hour kill test of 0.18.2 the median restore took about 6 s.
 - **Nothing is opened early.** The bytes are kept as the bucket gave them; those
   of an encrypted app stay sealed until the restore opens them (ADR 0051).
   Nothing is written to the disk.
-- **Bounds.** 64 MiB on a node and 8 MiB for an actor, 16 such reads at once,
-  which wait while restores use more than half of theirs. The objects go after
-  45 s, and an actor is read early once in ten minutes. Each surviving node may
-  read the same actor, and one of them does so for nothing.
+- **Bounds.** 64 MiB on a node and 8 MiB for an actor. 16 actors and 16 requests
+  at once on a node, listings included, which wait while restores use more than
+  half of their reads. Without room left on the node nothing is begun. The
+  objects go after 45 s, and an actor is read early once in ten minutes, unless
+  the node restored it since. Each surviving node may read the same actor, and
+  one of them does so for nothing.
 - **Measured** by `benches/takeover_load.rs`: 40 actors with 37 segments each, the
   bucket 90 ms away, three runs. The median restore went from 4.2 s to 0.1 s, and
   an actor took a write again 16.2 s after the death at the median, not 20.2 s. A
@@ -280,5 +289,7 @@ Checked by `sim/tests/madsim_early_reads.rs`: the restore applies the bytes the
 bucket held at the second listing, for that listing's chain, with every
 acknowledged event, whatever happens between the two. Using an object without the
 comparison is caught, and so is restoring the early plan. On real nodes:
-`a_restore_uses_the_history_read_while_its_owner_was_suspected` and
-`an_object_that_changed_since_it_was_read_early_is_read_again`.
+`a_restore_uses_the_history_read_while_its_owner_was_suspected`,
+`an_object_that_changed_since_it_was_read_early_is_read_again`, and
+`a_sealed_history_read_early_is_opened_by_the_restore`, also with a new data key
+drawn in between.

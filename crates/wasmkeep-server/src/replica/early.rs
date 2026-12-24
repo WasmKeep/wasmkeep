@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use wasmkeep_cluster::early_reads::{EarlyObjects, Shown};
 
 use super::restore::{
-    AbortOnDrop, RESTORE_READ_SLOTS, RESTORE_READS, ReadTime, bounded_get, list_listed, plan_keys,
+    AbortOnDrop, RESTORE_READ_SLOTS, RESTORE_READS, ReadTime, early_get, list_listed, plan_keys,
 };
 use super::*;
 
@@ -28,13 +28,22 @@ const ACTOR_BYTES: u64 = 8 << 20;
 const AT_ONCE: usize = 16;
 /// How long the objects are kept: past the longest wait for a takeover.
 const KEPT_FOR: Duration = Duration::from_secs(45);
-/// How long an actor read early is not read early again: once for a
-/// suspicion, not every time somebody asks.
+/// How long an actor read early is not read early again, unless this node
+/// restored it since: once for a suspicion, not every time somebody asks.
 const NOT_AGAIN_FOR: Duration = Duration::from_secs(600);
 /// Most actors remembered at once.
 const MOST_ACTORS: usize = 4_096;
 
+/// With less room than this left on the node (KiB), nothing is begun.
+const LEAST_KIB: usize = 1 << 10;
+/// Reads of one actor that may fail before the rest is left to the restore.
+const FAILURES: usize = 3;
+
 static ROOM: Semaphore = Semaphore::const_new(NODE_KIB);
+/// The actors read at once, each from its listing to its last object, so that
+/// what is begun is finished first when many are asked for.
+static READERS: Semaphore = Semaphore::const_new(AT_ONCE);
+/// The requests under way, listings included.
 static SLOTS: Semaphore = Semaphore::const_new(AT_ONCE);
 
 /// An object read early, and its room. Counted as used or as dropped once.
@@ -91,7 +100,8 @@ fn shown(meta: &object_store::ObjectMeta) -> Shown {
     Shown {
         size: meta.size,
         modified_ms: meta.last_modified.timestamp_millis(),
-        etag: meta.e_tag.clone(),
+        // An empty one names nothing.
+        etag: meta.e_tag.clone().filter(|tag| !tag.is_empty()),
     }
 }
 
@@ -109,7 +119,7 @@ impl EarlyReads {
         prefix: String,
     ) {
         let mut actors = self.lock();
-        if actors.contains_key(address) {
+        if actors.contains_key(address) || full() {
             return;
         }
         actors.retain(|_, a| a.begun.elapsed() < NOT_AGAIN_FOR);
@@ -120,7 +130,8 @@ impl EarlyReads {
         let (store, into) = (Arc::clone(store), Arc::clone(&objects));
         let reading = tokio::spawn(async move {
             let until = tokio::time::Instant::now() + KEPT_FOR;
-            if let Err(e) = read(&store, &prefix, &into).await {
+            let reading = tokio::time::timeout_at(until, read(&store, &prefix, &into));
+            if let Ok(Err(e)) = reading.await {
                 tracing::debug!(prefix = %crate::logging::text(&prefix), error = %e, "an early read ended; the restore reads what is missing");
             }
             tokio::time::sleep_until(until).await;
@@ -154,7 +165,15 @@ async fn read(
     prefix: &str,
     objects: &Objects,
 ) -> Result<(), ReplicaError> {
-    let listed = list_listed(store, prefix, Some(READ_IDLE)).await?;
+    // Never closed: a failed acquire would be a bug.
+    let _reader = READERS.acquire().await.map_err(|_| closed())?;
+    let listed = {
+        let _turn = turn().await?;
+        if full() {
+            return Ok(());
+        }
+        list_listed(store, prefix, Some(READ_IDLE)).await?
+    };
     let keys: Vec<String> = listed.iter().map(|(k, _)| k.clone()).collect();
     let plan = plan_restore(&Listing::from_keys(keys.iter().map(String::as_str)))
         .map_err(|e| ReplicaError::Restore(e.to_string()))?;
@@ -175,10 +194,20 @@ async fn read(
         Ok::<_, ReplicaError>(kept.map(|kept| (key, meta, kept)))
     }))
     .buffer_unordered(READ_AHEAD);
+    let mut failures = 0;
     while let Some(read) = reads.next().await {
-        let Some((key, meta, kept)) = read? else {
+        let (key, meta, kept) = match read {
+            Ok(Some(read)) => read,
             // No room left on the node.
-            return Ok(());
+            Ok(None) => return Ok(()),
+            // Collected or changed since the listing, or the bucket's fault.
+            Err(e) => {
+                failures += 1;
+                if failures >= FAILURES {
+                    return Err(e);
+                }
+                continue;
+            }
         };
         crate::metrics::inc(
             &crate::metrics::METRICS
@@ -193,6 +222,25 @@ async fn read(
     Ok(())
 }
 
+/// Whether the node has no room left for more.
+fn full() -> bool {
+    ROOM.available_permits() < LEAST_KIB
+}
+
+fn closed() -> ReplicaError {
+    ReplicaError::Local("early read limit closed".into())
+}
+
+/// The place of one request, a listing or a read. Restores first: it waits
+/// while they use more than half of the reads they may make at once.
+async fn turn() -> Result<SemaphorePermit<'static>, ReplicaError> {
+    let slot = SLOTS.acquire().await.map_err(|_| closed())?;
+    while RESTORE_READ_SLOTS.available_permits() < RESTORE_READS / 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(slot)
+}
+
 /// One object. `None`: no room for it on the node.
 async fn read_one(
     store: &Arc<dyn ObjectStore>,
@@ -200,24 +248,51 @@ async fn read_one(
     key: &str,
     meta: &object_store::ObjectMeta,
 ) -> Result<Option<Kept>, ReplicaError> {
-    // Never closed: a failed acquire would be a bug.
-    let closed = |_| ReplicaError::Local("early read limit closed".into());
-    let _slot = SLOTS.acquire().await.map_err(closed)?;
-    // Restores first: half of their reads at once is all they may lack.
-    while RESTORE_READ_SLOTS.available_permits() < RESTORE_READS / 2 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let _turn = turn().await?;
     let kib = u32::try_from(meta.size.div_ceil(1 << 10).max(1)).unwrap_or(u32::MAX);
     let Ok(room) = ROOM.try_acquire_many(kib) else {
         return Ok(None);
     };
     let location = StorePath::from(format!("{prefix}{key}"));
     let time = ReadTime::new(meta.size, None);
-    let size = Some(meta.size);
-    let bytes = bounded_get(store, &location, meta.size, meta.size, size, &time, None).await?;
+    let bytes = early_get(store, &location, meta, &time).await?;
     Ok(Some(Kept {
         bytes,
         used: false,
         _room: room,
     }))
+}
+
+/// The node's whole room, taken while this lives.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(super) fn take_all_room() -> SemaphorePermit<'static> {
+    ROOM.try_acquire_many(u32::try_from(NODE_KIB).unwrap_or(u32::MAX))
+        .expect("nobody has any")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A store that answers an empty `ETag` names no object with it.
+    #[test]
+    fn an_empty_etag_is_none() {
+        let meta = |tag: Option<&str>| object_store::ObjectMeta {
+            location: StorePath::from("k"),
+            last_modified: Default::default(),
+            size: 7,
+            e_tag: tag.map(str::to_owned),
+            version: None,
+        };
+        for tag in [None, Some("")] {
+            let shown = shown(&meta(tag));
+            assert_eq!(shown.etag, None);
+            let mut early = EarlyObjects::new();
+            early.insert("k".into(), shown.clone(), ());
+            assert_eq!(early.take("k", &shown), None, "{tag:?}");
+        }
+        assert_eq!(shown(&meta(Some("a"))).etag.as_deref(), Some("a"));
+    }
 }

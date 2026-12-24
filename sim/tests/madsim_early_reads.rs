@@ -16,7 +16,9 @@
 //! - it is alive, writes on, and lets the actor go later;
 //! - another node takes the actor first, writes, and lets it go;
 //! - an object is written again under its key between the two listings, with
-//!   another body (an app's state written anew by an operator's command).
+//!   another body (an app's state written anew by an operator's command) or
+//!   with the same one, in a bucket that names an object by its bytes or one
+//!   that names each write: the same bytes may then differ by their date only.
 //!
 //! Checked: the restore applies the bytes that the bucket held as the second
 //! listing was made, for the chain that listing gives, and every acknowledged
@@ -69,9 +71,12 @@ type Objects = BTreeMap<String, Object>;
 
 /// The bucket. A request takes effect somewhere within its time.
 struct Bucket {
+    /// Its `ETag` is the bytes', not the write's.
+    by_content: bool,
     objects: Mutex<Objects>,
     rng: Mutex<Rng>,
     written: Mutex<u64>,
+    start: madsim::time::Instant,
 }
 
 impl Bucket {
@@ -86,8 +91,12 @@ impl Bucket {
         let shown = Shown {
             size: 1_000 + body.events.len() as u64,
             // To the second, as buckets say it: two writes can share it.
-            modified_ms: i64::try_from(*n / 50 * 1_000).unwrap(),
-            etag: Some(format!("e{n}")),
+            modified_ms: i64::try_from(self.start.elapsed().as_secs() * 1_000).unwrap(),
+            etag: Some(if self.by_content {
+                format!("{body:?}")
+            } else {
+                format!("e{n}")
+            }),
         };
         let mut objects = self.objects.lock().unwrap();
         objects.insert(key.to_owned(), Object { body, shown });
@@ -217,6 +226,8 @@ struct Outcome {
     /// Read early and not used: gone, on no chain, or written anew.
     dropped: u64,
     written_anew: bool,
+    /// So that the two listings differ on it by the date alone.
+    by_date_only: bool,
     /// The dead owner's last upload is in the second listing, not in the
     /// first.
     late_in_second: bool,
@@ -231,8 +242,10 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
         let mut rng = Rng::new(seed ^ 0xea51);
         let bucket = Rc::new(Bucket {
             objects: Mutex::default(),
+            by_content: rng.chance(50),
             rng: Mutex::new(Rng::new(seed ^ 0xb0c)),
             written: Mutex::new(0),
+            start: madsim::time::Instant::now(),
         });
         let mut out = Outcome::default();
         let next = Mutex::new(0);
@@ -307,11 +320,16 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
         // Some object is written anew, before the actor is taken.
         out.written_anew = rng.chance(30);
         if out.written_anew {
+            sleep(Duration::from_millis(rng.below(3_000))).await;
             let keys: Vec<String> = bucket.objects.lock().unwrap().keys().cloned().collect();
             let key = &keys[usize::try_from(rng.below(keys.len() as u64)).unwrap()];
             let mut body = bucket.objects.lock().unwrap()[key].body.clone();
-            body.written_anew += 1;
+            let before = bucket.objects.lock().unwrap()[key].shown.clone();
+            let same = rng.chance(50);
+            body.written_anew += u32::from(!same);
             bucket.store(key, body);
+            let now = &bucket.objects.lock().unwrap()[key].shown;
+            out.by_date_only = now.etag == before.etag && *now != before;
         }
         sleep(Duration::from_millis(rng.below(3_000))).await;
 
@@ -386,6 +404,7 @@ fn seeds() -> u64 {
 #[test]
 fn objects_read_early_never_change_what_is_restored() {
     let (mut used, mut dropped) = (0, 0);
+    let mut date = 0u64;
     let (mut anew, mut second, mut after, mut other, mut alive) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for seed in 0..seeds() {
         let o = simulate(seed, Variant::Correct);
@@ -395,6 +414,7 @@ fn objects_read_early_never_change_what_is_restored() {
         used += o.used;
         dropped += o.dropped;
         anew += u64::from(o.written_anew);
+        date += u64::from(o.by_date_only);
         second += u64::from(o.late_in_second);
         after += u64::from(o.late_after_second);
         other += u64::from(o.other_first);
@@ -402,7 +422,7 @@ fn objects_read_early_never_change_what_is_restored() {
     }
     eprintln!(
         "{} seeds: {used} objects read early used, {dropped} dropped; {anew} runs with an \
-         object written anew, {second} with an upload between the listings, {after} with one \
+         object written anew ({date} of them told by the date alone), {second} with an upload between the listings, {after} with one \
          after both, {other} with another node first, {alive} with the owner alive",
         seeds()
     );
@@ -411,6 +431,7 @@ fn objects_read_early_never_change_what_is_restored() {
     assert!(dropped >= floor, "{dropped} dropped");
     for (what, n) in [
         ("written anew", anew),
+        ("told by the date alone", date),
         ("an upload between the listings", second),
         ("an upload after both", after),
         ("another node first", other),

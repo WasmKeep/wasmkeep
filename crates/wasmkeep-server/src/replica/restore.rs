@@ -606,8 +606,8 @@ struct Reading {
     /// Its listed size.
     size: u64,
     /// Whether it has its place under the node's limits on reads
-    /// ([`Turn`]).
-    has_turn: tokio::sync::watch::Receiver<bool>,
+    /// ([`Turn`]). `None`: it needs none, its bytes were read early.
+    has_turn: Option<tokio::sync::watch::Receiver<bool>>,
     /// Its time, as the read counts it.
     time: Arc<ReadTime>,
     task: AbortOnDrop<Result<bytes::Bytes, ReplicaError>>,
@@ -664,6 +664,31 @@ pub(super) async fn bounded_get(
         time,
         turn,
         expected: false,
+        modified: None,
+        pause: READ_PAUSE,
+        last: String::new(),
+    };
+    bucket::read(store.as_ref(), location, rules).await
+}
+
+/// Reads the object at `location` that a listing showed as `listed`, before its
+/// actor is taken over ([`super::early`]): [`bounded_get`] of that size, ended
+/// also if the answer says that the object was modified at another second.
+pub(super) async fn early_get(
+    store: &Arc<dyn ObjectStore>,
+    location: &StorePath,
+    listed: &object_store::ObjectMeta,
+    time: &ReadTime,
+) -> Result<bytes::Bytes, ReplicaError> {
+    let rules = RestoreRead {
+        location,
+        max_object: listed.size,
+        cap: listed.size,
+        listed: Some(listed.size),
+        time,
+        turn: None,
+        expected: false,
+        modified: Some(listed.last_modified.timestamp()),
         pause: READ_PAUSE,
         last: String::new(),
     };
@@ -691,6 +716,7 @@ pub(super) async fn get_expected(
         time: &time,
         turn: None,
         expected: true,
+        modified: None,
         pause: READ_PAUSE,
         last: String::new(),
     };
@@ -708,6 +734,9 @@ struct RestoreRead<'a> {
     /// A read-back ([`get_expected`]): a body longer than declared ends
     /// the read.
     expected: bool,
+    /// An early read ([`early_get`]): when the listing says the object was last
+    /// modified (Unix seconds, all that an answer's header says).
+    modified: Option<i64>,
     /// The pause before the next resend of a refused attempt: twice as
     /// long each time.
     pause: std::time::Duration,
@@ -736,6 +765,14 @@ impl bucket::ReadRules for RestoreRead<'_> {
 
     fn accept(&self, answered: &object_store::ObjectMeta) -> Result<(), ReplicaError> {
         let (location, size) = (self.location, answered.size);
+        if self
+            .modified
+            .is_some_and(|at| at != answered.last_modified.timestamp())
+        {
+            return Err(ReplicaError::Restore(format!(
+                "{location}: modified since it was listed"
+            )));
+        }
         if let Some(listed) = self.listed
             && size != listed
         {
@@ -1318,32 +1355,35 @@ impl Replica {
         let mut pending = keys.into_iter().peekable();
         let mut reading: std::collections::VecDeque<Reading> = std::collections::VecDeque::new();
         let mut ahead = 0u64;
+        // Those of `reading` that are read from the bucket: what was read
+        // early takes nothing of the read-ahead.
+        let mut asked = 0usize;
         loop {
             while let Some(key) = pending.peek() {
                 let listed = sizes.get(key).copied();
                 let size = listed.unwrap_or(0);
-                if !reading.is_empty()
-                    && (reading.len() >= READ_AHEAD
-                        || ahead.saturating_add(size) > READ_AHEAD_BYTES)
+                let there = metas
+                    .get(key.as_str())
+                    .filter(|meta| meta.size <= max_object)
+                    .and_then(|meta| early.as_mut()?.take(key, meta));
+                if let Some(bytes) = there {
+                    reading.push_back(Reading {
+                        key: pending.next().unwrap_or_default(),
+                        size: 0,
+                        has_turn: None,
+                        time: Arc::new(ReadTime::new(size, None)),
+                        task: AbortOnDrop(tokio::spawn(async move { Ok(bytes) })),
+                    });
+                    continue;
+                }
+                if asked > 0
+                    && (asked >= READ_AHEAD || ahead.saturating_add(size) > READ_AHEAD_BYTES)
                 {
                     break;
                 }
                 let key = pending.next().unwrap_or_default();
                 ahead = ahead.saturating_add(size);
-                let there = metas
-                    .get(key.as_str())
-                    .filter(|meta| meta.size <= max_object)
-                    .and_then(|meta| early.as_mut()?.take(&key, meta));
-                if let Some(bytes) = there {
-                    reading.push_back(Reading {
-                        key,
-                        size,
-                        has_turn: tokio::sync::watch::channel(true).1,
-                        time: Arc::new(ReadTime::new(ahead, None)),
-                        task: AbortOnDrop(tokio::spawn(async move { Ok(bytes) })),
-                    });
-                    continue;
-                }
+                asked += 1;
                 let store = Arc::clone(&self.store);
                 let location = StorePath::from(format!("{}{key}", self.prefix));
                 // Its time counts every byte read alongside it.
@@ -1374,7 +1414,7 @@ impl Replica {
                 reading.push_back(Reading {
                     key,
                     size,
-                    has_turn,
+                    has_turn: Some(has_turn),
                     time,
                     task: AbortOnDrop(task),
                 });
@@ -1391,15 +1431,19 @@ impl Replica {
             };
             // What it waits for this object, its read having its place.
             let mut waited = std::time::Duration::ZERO;
-            // The read ended, or is about to: its place says no more.
-            let mut ended = false;
+            if has_turn.is_some() {
+                asked = asked.saturating_sub(1);
+            }
+            // The read ended, or is about to: its place says no more. So
+            // from the start for one that needs none.
+            let mut ended = has_turn.is_none();
             let read = loop {
                 // Waiting for the node's limit on reads is not the
                 // restore's time ([`RESTORE_BUDGET`]): before the read is
                 // asked for, or again after the pause before a resend
                 // ([`Turn`]). An error means the task ended, which the
                 // wait below reports.
-                if !ended {
+                if let Some(has_turn) = has_turn.as_mut().filter(|_| !ended) {
                     let queued = tokio::time::Instant::now();
                     ended = has_turn.wait_for(|has| *has).await.is_err();
                     deadline += queued.elapsed();
@@ -1413,11 +1457,17 @@ impl Replica {
                 // under way are aborted as `reading` is dropped.
                 let since = tokio::time::Instant::now();
                 let until = deadline + time.lifted();
+                let lost = async {
+                    match has_turn.as_mut() {
+                        Some(has_turn) => has_turn.wait_for(|has| !*has).await.is_err(),
+                        None => std::future::pending().await,
+                    }
+                };
                 let read = tokio::select! {
                     biased;
                     read = &mut task.0 => Some(read),
-                    lost = has_turn.wait_for(|has| !*has), if !ended => {
-                        ended = lost.is_err();
+                    over = lost, if !ended => {
+                        ended = over;
                         None
                     }
                     () = tokio::time::sleep_until(until) => None,
