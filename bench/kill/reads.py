@@ -54,7 +54,7 @@ def probe(path):
         return good, bad
     for line in path.read_text(encoding="utf-8").splitlines():
         words = line.split()
-        if line.startswith("#") or len(words) != 5:
+        if line.startswith("#") or len(words) not in (5, 6):
             continue
         if words[3] == "ok":
             good.append((int(words[0]), int(words[1]) / 1000))

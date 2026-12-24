@@ -25,8 +25,8 @@
 //! `--part 0` to `2` takes a third of the actors, so that three probes never read
 //! the same object.
 //!
-//! One line per read: `start_ms total_us in_flight status turn`, and once a
-//! second `# start_ms sockets N`, the process's open sockets.
+//! One line per read: `start_ms total_us in_flight status turn head_us` (`head_us`:
+//! until the answer's head was there; the rest is its body), and once a second `# start_ms sockets N`, the process's open sockets.
 
 // A benchmark harness: a broken setup should stop the run loudly.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -131,7 +131,13 @@ impl Probe {
     async fn read_key(&self, key: Path) {
         let others = self.in_flight.fetch_add(1, Ordering::Relaxed);
         let (at, begun) = (now_ms(), Instant::now());
-        let got = async { self.store.get(&key).await?.bytes().await }.await;
+        let mut head = 0;
+        let got = async {
+            let answer = self.store.get(&key).await?;
+            head = begun.elapsed().as_micros();
+            answer.bytes().await
+        }
+        .await;
         let took = begun.elapsed().as_micros();
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
         let status = match got {
@@ -140,7 +146,7 @@ impl Probe {
             Err(_) => "error",
         };
         let turn = self.death.load(Ordering::Relaxed);
-        self.line(&format!("{at} {took} {others} {status} {turn}"));
+        self.line(&format!("{at} {took} {others} {status} {turn} {head}"));
     }
 
     /// Lists objects not read yet for a burst: up to `UNREAD`, from where the
