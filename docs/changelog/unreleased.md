@@ -42,3 +42,6 @@
 - The guide says what to do with a node that was put back from an older copy of its disk, if a class has
   `writes = "peer-held"`: remove `witness/` from its data directory before you start it
   ([an actor that waits for its witness](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- An `actor restore` is no longer carried out twice, over newer writes, when the bucket
+  did not answer the command's request and the node that carried it out stopped before
+  it could say so.

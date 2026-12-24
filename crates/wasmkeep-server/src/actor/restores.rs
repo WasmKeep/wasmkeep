@@ -783,7 +783,8 @@ mod tests {
     fn actor_restore_replay_and_delete_supersession() {
         assert_eq!(replay(Some("10 a"), None, 10, "a"), Some("done"));
         assert_eq!(replay(Some("11 b"), None, 10, "a"), Some("superseded"));
-        assert_eq!(replay(Some("10 b"), None, 10, "a"), None);
+        assert_eq!(replay(Some("10 b"), None, 10, "a"), Some("superseded"));
+        assert_eq!(replay(Some("10 a"), None, 10, "b"), None);
         assert_eq!(
             replay(None, Some("delete 8 11"), 10, "a"),
             Some("superseded")

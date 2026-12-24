@@ -254,7 +254,7 @@ async fn execute(
         };
         restore_guard::check(&asked, &member).await?;
     }
-    let id = control::new_request_id();
+    let id = control::new_ordered_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
     let request = wasmkeep_cluster::actor_restore::Request {
         source: format!(
@@ -272,7 +272,7 @@ async fn execute(
         keys.put_large(&staged, bytes)
             .await
             .context("sending the staged database")?;
-        keys.put_body(&key, request.encode())
+        keys.create_request(&key, request.encode())
             .await
             .context("writing the restore request")?;
         app_ref.check_not_deleted().await?;
