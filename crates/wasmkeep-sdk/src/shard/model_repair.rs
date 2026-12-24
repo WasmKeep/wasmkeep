@@ -828,6 +828,66 @@ fn a_grant_with_no_source_is_ended() {
     let _ = last;
 }
 
+/// The last grant the keeper let in: its state, whether it has a map version,
+/// and the map's version when it was let in, by the answer it recorded.
+fn last_grant(w: &World) -> (String, bool, u64) {
+    let rows = w
+        .ctx(KEEPER, true)
+        .query(
+            "SELECT state, version IS NOT NULL, answer FROM wasmkeep_shard_grants WHERE op IS NOT NULL ORDER BY op DESC LIMIT 1",
+            &[],
+        )
+        .unwrap();
+    let answer = node::blob(rows[0].get(2)).unwrap();
+    let mut r = Reader::new(&answer);
+    r.u64().unwrap();
+    r.bytes().unwrap();
+    let Some(Value::Text(state)) = rows[0].first() else {
+        panic!("{rows:?}")
+    };
+    (
+        state.clone(),
+        node::int(rows[0].get(1)).unwrap() != 0,
+        r.u64().unwrap(),
+    )
+}
+
+/// A keeper stopped after the directory took a split and before it wrote so,
+/// its source put back to before it asked: `repair` ends the grant, and the
+/// keeper's row then looks as one of a cancelled split, with no map version,
+/// though the other shard serves the range. What tells them apart is the
+/// version of the map, which a cancelled change leaves as the grant's answer
+/// says it was. `actor restore` relies on it.
+#[test]
+fn an_abandoned_grant_the_map_took_is_told_from_a_cancelled_one_by_the_maps_version() {
+    let (f, c) = frames(66, false);
+    let last = f.last().unwrap();
+    let granted = f
+        .iter()
+        .find(|fr| restored(66, fr, &[]).keeper_busy())
+        .expect("a frame with the grant held");
+    let w = restored(66, last, &[(&shard(0), &f[0]), (KEEPER, granted)]);
+    let (report, steps) = repair_held(&w, &c);
+    assert!(report.clean(), "{:?} after {steps:?}", report.lines);
+    assert!(steps.iter().any(|s| s.starts_with("abandon ")), "{steps:?}");
+    let (state, has_version, before) = last_grant(&w);
+    assert_eq!((state.as_str(), has_version), ("ended", false));
+    assert!(w.map().version > before, "the map took it");
+    let named = w.map().lookup(HALF).unwrap().target.clone();
+    assert_eq!(named, shard(1), "and the other shard has the range");
+    lifted(&w, &c, "abandoned after the commit");
+
+    // Cancelled: the same row, and the map as it was.
+    let mut r = Run::new(67, small());
+    let s = split_half(&mut r);
+    assert!(!r.go(3, 0));
+    assert_eq!(r.cancel(&s).0, 200);
+    r.finish("cancelled");
+    let (state, has_version, before) = last_grant(&r.w);
+    assert_eq!((state.as_str(), has_version), ("ended", false));
+    assert_eq!(r.w.map().version, before, "the map did not");
+}
+
 /// Section 9's guard: a target put back behind the copy (after the source
 /// removed `delta` keys for pages it had answered) is emptied and the copy
 /// starts again; no acknowledged write is lost.

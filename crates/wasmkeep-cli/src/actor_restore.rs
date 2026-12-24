@@ -240,6 +240,7 @@ async fn execute(
             match now {
                 Ok(Some(mut m)) => {
                     m.changing = false;
+                    m.done = None;
                     Ok(Some(m))
                 }
                 // Neither shows a part: what could not be read then is said.
@@ -258,14 +259,31 @@ async fn execute(
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
         let list = restore_guard::Changes::of;
         let changes = read_at(&scratch, &store, &opener, &keeper, Point::Head, list).await;
-        let moment = restore_guard::Moment {
+        let mut moment = restore_guard::Moment {
             ms: match point {
                 Point::At(ms) => ms,
                 _ => export.timestamp_ms,
             },
             changes: changes.map_err(|e| e.to_string()),
             actor: format!("{}/{}", address.class(), address.name()),
+            last: false,
         };
+        // Whether the map took a change that the keeper does not say: its
+        // directory tells. One that does not answer leaves it open.
+        if let Ok(changes) = &mut moment.changes
+            && let Some((class, name)) = changes.asks(&moment.actor, moment.ms)
+            && let Ok(at) = wasmkeep_runtime::ActorAddress::new(&tenant, class, name)
+        {
+            let of = restore_guard::Directory::of;
+            match read_at(&scratch, &store, &opener, &at, Point::Head, of).await {
+                Ok(directory) => changes.settle(&directory),
+                Err(e) => eprintln!("warning: the map's directory could not be read: {e}"),
+            }
+        }
+        if archive.is_none() && moment.needs_old_rows(&member) {
+            let head = head_of(&scratch, &store, &opener, &address).await;
+            moment.last = head.is_ok_and(|head| head == export.position);
+        }
         // Offered only if this actor's history has it, and by its database
         // too no change ran then. An archive's history is another.
         let mut others = moment.others(&member, restore_guard::now_ms());
@@ -277,7 +295,9 @@ async fn execute(
                 continue;
             };
             let then = read_at(&scratch, &store, &opener, &address, Point::At(ms), of()).await;
-            if !matches!(then, Ok(Some(m)) if !moment.changing(&m)) {
+            let good =
+                |m: &restore_guard::Member| !moment.changing(m) && moment.unfinished(m).is_none();
+            if !matches!(then, Ok(Some(m)) if good(&m)) {
                 *other = None;
             }
         }
@@ -362,6 +382,20 @@ async fn seal_staged(
         &sealed::ObjectName::staged(root, tail),
         ltx,
     )?)
+}
+
+/// Where an actor's history ends.
+async fn head_of(
+    scratch: &wasmkeep_cli::backup::ActorScratch,
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    opener: &history::Opener,
+    address: &wasmkeep_runtime::ActorAddress,
+) -> anyhow::Result<SegmentId> {
+    let temp = scratch.tempdir()?;
+    let path = temp.path().join("head.db");
+    let head =
+        history::export_raw_with(store, opener, address, Point::Head, &path, LARGEST).await?;
+    Ok(head.position)
 }
 
 /// What `read` finds in an actor's database as it was at `point`.

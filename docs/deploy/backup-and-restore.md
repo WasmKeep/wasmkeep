@@ -997,6 +997,10 @@ of a map in these cases, says why, and writes nothing:
   ones take places too, so a restore to an older moment will often need
   `--accept-old-rows`.
 
+A split or a merge that was cancelled moved no rows, and does not count. The version
+of the map shows it. Where that does not show, as when the directory was itself put
+back since, the command says that the change **may** have moved rows, and refuses.
+
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. For the keeper and the directory, it says so
 when it cannot tell whether a change ran at the moment, and goes on. **It does not see a node's own `--env`, nor a secret:** a

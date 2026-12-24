@@ -282,12 +282,10 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     let (done, split) = at("kv/users.0", moment);
     assert!(!done, "{split}");
     assert_eq!(requests().await, before);
-    // The moment is given in whole seconds, so it can be just before the split:
-    // both reasons are then said, each with the same moment after.
+    // Both reasons may hold. The moment after is given once.
     for (actor, text) in [("kv/users.1", &made), ("kv/users.0", &split)] {
         let offered = text.split(" --at ").skip(1);
-        let mut offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
-        offered.dedup();
+        let offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
         assert_eq!(offered.len(), 1, "{actor}: {text}");
         for moment in offered {
             let (done, text) = at(actor, moment);
@@ -484,9 +482,130 @@ async fn a_shard_is_not_put_back_to_before_a_change_it_was_in() {
     assert!(!output.status.success(), "{text}");
     let offered = text.split(" --at ").skip(1);
     let offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
-    assert_eq!(offered.len(), 2, "{text}");
-    assert_eq!(offered[0], offered[1], "{text}");
+    assert_eq!(offered.len(), 1, "{text}");
     assert!(text.contains("took rows from kv/users.0"), "{text}");
     let both = "both have to be accepted: --accept-old-rows and --accept-lost-writes";
     assert!(text.contains(both), "{text}");
+}
+
+/// A keeper stopped after the directory took a split and before it wrote so
+/// itself, then the shard that was split put back to before it. `repair` ends the
+/// split, and the keeper then lists it as a cancelled one, though the rows did
+/// move. The map's version tells: the shard is refused a moment before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_that_the_keeper_lost_sight_of_still_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = S3::start("live", "us-east-1").await;
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let deploy = |args: &[&str]| {
+        let output = wasmkeep(&live, &[&["deploy", "--app", "acme/shop"], args].concat());
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    let of = |class: &str| format!("{class}={}", component(class).display());
+    let app = format!("app={}", file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n")));
+    let classes = [of("kv"), of("directory"), of("app")];
+    let [kv, directory, front] = classes.each_ref().map(String::as_str);
+    let actors = ["--actor", kv, "--actor", directory, "--actor", front];
+    deploy(&[&actors[..], &["--config", &app]].concat());
+    let log = dir.path().join("node.log");
+    let (node, addr) = serve(&live, dir.path(), &log);
+    let admin = format!("Authorization: Bearer {TOKEN}\r\n");
+    let ask = |addr, method: &str, path: &str, body: &str| {
+        support::request(
+            addr,
+            method,
+            &format!("/actor/app/main/{path}"),
+            &admin,
+            body,
+        )
+    };
+    let until = async |addr, method: &str, path: &str, body: &str| {
+        let begun = std::time::Instant::now();
+        loop {
+            let last = ask(addr, method, path, body);
+            if let Some((200..=299, body)) = last {
+                return body;
+            }
+            assert!(
+                begun.elapsed() < Duration::from_secs(120),
+                "{method} {path}: {last:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    until(addr, "POST", "admin/setup", "").await;
+    for n in 0..8 {
+        until(addr, "PUT", &format!("kv/key-{n}"), "v").await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Each upload of the keeper is held, and let go until the directory has the
+    // split: the one held then says so, and never lands.
+    let sql = |actor: &str, query: &str| {
+        text(&wasmkeep(
+            &live,
+            &["actor", "sql", "acme/shop", actor, query],
+        ))
+    };
+    live.hold_puts(Some("prod/state/acme/shop/actors/kv/users/"));
+    let asking = tokio::task::spawn_blocking({
+        let admin = admin.clone();
+        let path = "/actor/app/main/admin/split?lo=0&at=9223372036854775808";
+        move || support::request(addr, "POST", path, &admin, "")
+    });
+    let entries = "SELECT 'entries: ' || count(*) FROM wasmkeep_directory_entries";
+    let begun = std::time::Instant::now();
+    loop {
+        if live.held() > 0 {
+            if sql("directory/shard:users", entries).contains("entries: 2") {
+                break;
+            }
+            live.let_go();
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(60),
+            "the directory never took the split"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(node);
+    live.hold_puts(None);
+    let _ = asking.await.unwrap();
+    let row = "SELECT 'grant: ' || state || ' ' || (version IS NULL) FROM wasmkeep_shard_grants";
+    let left = sql("kv/users", row);
+    assert!(left.contains("grant: granted 1"), "{left}");
+
+    // The shard that was split goes back to before it.
+    let hold = file("hold.env", "WASMKEEP_SHARD_HOLD=users\n");
+    deploy(&["--config", &format!("kv={hold}")]);
+    let back = |more: &[&str]| {
+        let args = ["actor", "restore", "kv/users.0", "--app", "acme/shop"];
+        let point = ["--no-wait", "--at", &before];
+        let output = wasmkeep(&live, &[&args[..], &point, more].concat());
+        (output.status.success(), text(&output))
+    };
+    let (done, says) = back(&["--accept-lost-writes", "--accept-old-rows"]);
+    assert!(done, "{says}");
+    let (_node, addr) = serve(&live, dir.path(), &log);
+    let begun = std::time::Instant::now();
+    while !live.keys().await.iter().any(|k| k.ends_with(".done")) {
+        assert!(begun.elapsed() < Duration::from_secs(90), "not restored");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    until(addr, "POST", "admin/repair?highest=1", "").await;
+    until(addr, "POST", "admin/check?highest=1", "").await;
+    let left = sql("kv/users", row);
+    assert!(left.contains("grant: ended 1"), "{left}");
+
+    let (done, says) = back(&["--accept-lost-writes"]);
+    assert!(!done, "{says}");
+    let may = "in which this shard may have given rows to kv/users.1";
+    assert!(says.contains(may), "{says}");
+    assert!(!says.contains("could not be read"), "{says}");
 }
