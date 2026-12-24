@@ -773,8 +773,19 @@ second from the moment it says it is ready.
   them, and is ready once each has it
   ([ADR 0011](adr/0011-node-to-node-mtls.md), amendment of 2026-12-24). The start
   check also slept 1.5 s with nothing to wait for.
-- **Started again sooner than 15 s after its stop, a node still waits** until its
-  earlier lease is 15 s old, and that wait is most of its start.
+- Started again sooner than 15 s after its stop, a node of these builds also waited until
+  its earlier lease was 15 s old.
+
+**Started again right after its stop**, the ordinary restart, on the same day, from
+[`bench/results/2026-12-24-17d2f893-restart-at-once.csv`](../bench/results/2026-12-24-17d2f893-restart-at-once.csv):
+
+| All three nodes | Start to ready, median | Range | Requests through its peers refused |
+| --- | --- | --- | --- |
+| 0.18.3 | 19.7 s | 19.6-19.9 s | 0 of 55,029 |
+| `17d2f893` | 4.1 s | 4.1-4.4 s | 0 of 51,908 |
+
+A complete stop now leaves nothing to wait for
+([ADR 0020](adr/0020-one-lease-per-node.md), amendment of the same day).
 - Beside a live peer that does not answer, the 4.5 s remain.
 
 ### Alarm recovery after a node dies

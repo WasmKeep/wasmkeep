@@ -800,6 +800,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         config.max_blob_bytes = args.max_blob_bytes;
         config.max_app_blob_bytes = args.max_app_blob_bytes;
         config.blob_links.base = link_base(&args, &[]);
+        let mut first_read = None;
         // With --app: whether rules were ever deployed (ADR 0013), and the
         // version's own.
         let mut deployed_rules = None;
@@ -821,6 +822,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             // A deleted app is never served, and this node's files of it
             // go; after a `--recreate`, files from before the delete go
             // too (ADR 0028).
+            // This process alone there, before anything is read or removed.
+            rt.block_on(wasmkeep_server::data_lock::hold_soon(
+                &args.data_dir,
+                tenant,
+                name,
+            ))?;
             let local = wasmkeep_server::local_app_dir(&args.data_dir, tenant, name);
             let (blob_epoch, witness_epoch) = rt
                 .block_on(app_ref.prepare_local_and_witness(&local))
@@ -859,6 +866,15 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 tracing::info!("shutting down");
                 return Ok(());
             };
+            // The start check's first read, beside the compiling: its wait counts from
+            // there.
+            first_read = args.node_id.as_ref().map(|node| {
+                rt.spawn(wasmkeep_server::first_lease_read(
+                    std::sync::Arc::clone(&app_store),
+                    prefix.clone(),
+                    node.clone(),
+                ))
+            });
             // A `current` from before 0.4.0 (no token 3): its rules may still
             // be `--access` ones, which a deploy of this version would drop
             // at run time. Refuse it at start instead (ADR 0022).
@@ -1002,6 +1018,9 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             let (store, prefix) = open_bucket(bucket)?;
             let mut cluster = ClusterConfig::new(node_id, advertise, store);
             cluster.prefix = prefix;
+            if let Some(read) = first_read {
+                cluster.first_read = rt.block_on(read).ok().flatten();
+            }
             cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
             cluster.idle_compaction = !args.no_idle_compaction;
             cluster.idle_sweep = !args.no_idle_sweep;

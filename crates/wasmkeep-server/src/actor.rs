@@ -846,12 +846,12 @@ impl ActorService {
         }
         self.inner.sockets.close_all(code, reason);
         self.inner.mailboxes.close_by(Some(deadline), flush);
-        if !self
+        let drained = self
             .inner
             .mailboxes
             .drained(deadline.saturating_duration_since(tokio::time::Instant::now()))
-            .await
-        {
+            .await;
+        if !drained {
             // Steps that gave up at the deadline count what they dropped
             // and hand their holds to the pending releases: a moment for
             // that, before the releases and the node lease. Only when a
@@ -869,9 +869,15 @@ impl ActorService {
             );
         }
         if let Some(cluster) = &self.inner.cluster {
+            // Whether all this waits for ended: then, if the bucket client agrees, the
+            // node lease says that the stop was complete.
+            let mut ended = drained
+                || (self.inner.mailboxes.steps_running() == 0
+                    && self.inner.mailboxes.resident() == 0);
             // No actor runs any more: no DELETE is added to these. What is
             // left ends with the node lease, released below.
             if !cluster.alarm_deletes_done(deadline).await {
+                ended = false;
                 tracing::warn!(
                     "shutdown: some replaced alarm entries were not deleted in time; each \
                      stays until it is due, and keeps its actor from idle expiry until then"
@@ -880,10 +886,12 @@ impl ActorService {
             // Records parked by rooms that hibernated with sockets open
             // (ADR 0024): their sockets are closed; released like the rest.
             // Bounded: the node lease's `released` write frees what is left.
-            let _ =
+            ended &=
                 tokio::time::timeout(Duration::from_secs(3), cluster.release_all_parked("stop"))
-                    .await;
+                    .await
+                    .is_ok();
             if !cluster.releases_done(Duration::from_secs(3)).await {
+                ended = false;
                 tracing::warn!(
                     "shutdown: some actors' releases did not land; the node lease's `released` \
                      write frees their records (or, if that fails too, a peer's fence)"
@@ -893,6 +901,7 @@ impl ActorService {
             // amendment 16), before the lease that writes them goes: a clear
             // lost here is never retried.
             if !cluster.flush_ended_entries(Duration::from_secs(3)).await {
+                ended = false;
                 tracing::warn!(
                     "shutdown: the queued ended entries were not all written; the removal pass \
                      or the backfill finds those actors"
@@ -915,8 +924,12 @@ impl ActorService {
                      the node lease is left live, so peers count its claims until they fence it"
                 );
             }
+            // Nothing is written from here on but the node lease.
+            let finishing = tokio::time::Instant::now() + STOP_STEP_EXTRA;
+            cluster.stop_writing(ended && closed, finishing).await;
             // Last, the node lease: `released`, so peers need not fence it
-            // and a restart under this id waits less (ADR 0020).
+            // and a restart under this id waits less (ADR 0020), or not at all if the
+            // stop was complete.
             if closed
                 && !cluster
                     .stop_node_lease(cluster.node_lease_stop_limit())

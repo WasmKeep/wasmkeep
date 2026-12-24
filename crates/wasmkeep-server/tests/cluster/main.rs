@@ -163,6 +163,8 @@ mod ready_early;
 mod recorded_head;
 #[path = "removal.rs"]
 mod removal;
+#[path = "restart_at_once.rs"]
+mod restart_at_once;
 mod restore;
 // ADR 0058, section 1.2: a restored actor waits before it runs again.
 mod restore_wait;

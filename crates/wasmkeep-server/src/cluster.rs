@@ -34,7 +34,7 @@ mod failover_wait;
 mod forwarding;
 mod handoff;
 mod hello;
-mod identity;
+pub(crate) mod identity;
 mod lease_hold;
 mod lease_removal_task;
 mod node_lease_task;
@@ -254,6 +254,14 @@ pub struct ClusterConfig {
     /// lease: `None` for the default, the bucket client's request timeout
     /// (30 s) plus a lease's ttl and grace. Tests shorten it.
     pub after_removal_wait: Option<Duration>,
+    /// Whether this process holds the data directory for itself
+    /// ([`crate::data_lock`]): only then may it go on at once over the lease of a
+    /// predecessor whose stop was complete, which may still be ending. Set by
+    /// [`crate::ActorService::new`].
+    pub data_dir_held: bool,
+    /// The first read of this node id's lease, made before the app's components were
+    /// compiled ([`identity::first_lease_read`]): the start check counts its wait from there.
+    pub first_read: Option<Arc<FirstRead>>,
     /// The least time between a periodic snapshot whose upload failed and
     /// the next try: 30 s, the longest bounded wait of a caller queued
     /// behind the actor. Tests shorten it.
@@ -434,6 +442,8 @@ impl ClusterConfig {
             )),
             lease_removal_every: None,
             after_removal_wait: None,
+            data_dir_held: false,
+            first_read: None,
             snapshot_retry_min: crate::replica::SNAPSHOT_RETRY_MIN,
             restore_budget: crate::replica::RESTORE_BUDGET,
             reads_secrets: true,
@@ -742,6 +752,14 @@ pub(crate) struct Cluster {
     lease_removal_every: Duration,
     /// [`ClusterConfig::after_removal_wait`], resolved.
     pub(super) after_removal_wait: Duration,
+    /// [`ClusterConfig::data_dir_held`].
+    data_dir_held: bool,
+    /// [`ClusterConfig::first_read`], until the start check took it.
+    first_read: Mutex<Option<Arc<FirstRead>>>,
+    /// The writes that may still reach the bucket, by the wrapper of `store`.
+    pub(crate) writes: Arc<crate::counted_store::Writes>,
+    /// This node's stop was complete: its `released` lease says so.
+    stopped_complete: std::sync::atomic::AtomicBool,
     /// Idle snapshots this node takes at once (ADR 0042, section 2): a
     /// hibernation finding none free takes none
     /// ([`crate::replica::IDLE_SNAPSHOTS_AT_ONCE`]).
@@ -1207,7 +1225,9 @@ impl Cluster {
             |e: InvalidNodeId| crate::Error::InvalidNodeId(config.node_id.clone(), e.to_string());
         // Every bucket request this node makes goes through here (leases,
         // heartbeats, alarms, replication), counted for the metrics page.
-        let store = crate::counted_store::counted(Arc::clone(&config.store));
+        let writes = Arc::<crate::counted_store::Writes>::default();
+        let store =
+            crate::counted_store::counted_with(Arc::clone(&config.store), Arc::clone(&writes));
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
         let (known, questions) = hello::Known::new();
@@ -1222,6 +1242,11 @@ impl Cluster {
         }
         let heartbeat_ttl_ms = heartbeat_ttl_ms(config.heartbeat);
         let control_keys = bucket.clone();
+        writes.lease_at(StorePath::from(format!(
+            "{}{NODES_PREFIX}{}",
+            StateRoot::new(&config.prefix, root.tenant(), root.app()).prefix(),
+            config.node_id
+        )));
         let membership = Membership::new(
             bucket.clone(),
             SystemClock,
@@ -1380,6 +1405,10 @@ impl Cluster {
             idle_sweep: config.idle_sweep,
             idle_sweeper: tokio::sync::Mutex::default(),
             lease_removal: config.lease_removal,
+            data_dir_held: config.data_dir_held,
+            first_read: Mutex::new(config.first_read.clone()),
+            writes,
+            stopped_complete: std::sync::atomic::AtomicBool::new(false),
             after_removal_wait: config.after_removal_wait.unwrap_or_else(|| {
                 Duration::from_millis(wasmkeep_cluster::node_lease::after_removal_wait_ms(
                     &config.lease,
@@ -1686,6 +1715,23 @@ impl Cluster {
             .put(&key, object_store::PutPayload::new())
             .await
             .map(|_| ())
+    }
+
+    /// The last question of a clean stop, `ended` being whether all it waited for did:
+    /// writes nothing more but the node lease, and if nothing sent before may still
+    /// land, has that lease say that the stop was complete (ADR 0020, amendment of
+    /// 2026-12-24).
+    pub(crate) async fn stop_writing(&self, ended: bool, deadline: tokio::time::Instant) {
+        let finished = self.writes.finished(deadline).await;
+        self.stopped_complete
+            .store(ended && finished, std::sync::atomic::Ordering::Release);
+        if !(ended && finished) {
+            tracing::info!(
+                ended,
+                "the stop was not complete: a node started again under this id waits until \
+                 this lease is ttl plus grace old"
+            );
+        }
     }
 
     /// Waits, until `deadline` at most, for the DELETEs of alarm entries

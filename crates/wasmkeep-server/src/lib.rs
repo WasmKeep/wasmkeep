@@ -19,6 +19,7 @@ mod cluster;
 mod cluster_tls;
 pub mod connect;
 mod counted_store;
+pub mod data_lock;
 pub mod egress;
 pub mod env;
 mod error;
@@ -66,6 +67,7 @@ pub fn bucket_family_for_tests(key: &str) -> &'static str {
     counted_store::key_family(key)
 }
 pub use actor::{ActorConfig, ActorService, Starting};
+pub use cluster::identity::{FirstRead, first_lease_read};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use cluster::sealing::history_writers;

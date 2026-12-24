@@ -128,8 +128,19 @@
   ([measured](../benchmarks.md#restarting-a-node-of-three)). It asks its peers whether
   they trust its new certificate instead of waiting 4.5 s, the start check no longer
   sleeps with nothing to wait for, and the check of download links runs beside the
-  start. Beside a live peer that does not answer, the wait is as before. Started again
-  within 15 s of its stop, a node still waits for its earlier lease.
+  start. Beside a live peer that does not answer, the wait is as before.
+- **A node started again right after a clean stop no longer waits 15 s** for its earlier
+  lease: 19.7 s before, 4.1 s now, in a cluster of three with a bucket 90 ms away
+  ([measured](../benchmarks.md#restarting-a-node-of-three)). An ordinary restart, an upgrade and a changed node file gain
+  this. The node that stops must run 0.19 too, so the upgrade to 0.19 itself waits once
+  more. It also waits if the stop left something unfinished, and after a crash
+  ([when a node waits](../cluster.md#flags)).
+- With several apps in one process, the ports open once the first app is ready, and
+  another answers `503` until it is. Before, they opened with the last. A crashed node's
+  wait for its earlier lease runs beside the compiling of its components.
+- `wasmkeep serve` locks its app's part of the data directory (`.locks/`) for as long as it
+  runs in a cluster. A second process on the same directory and app is refused after 5 s,
+  with the directory named.
 - When every other node of the app stopped within a day, a starting node waits one
   heartbeat period (3 s) before it is ready.
 - `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy

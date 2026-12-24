@@ -564,7 +564,15 @@ impl Cluster {
         if self.identity_taken() {
             return;
         }
-        lease.set_payload(self.membership.lease_payload());
+        let mut payload = self.membership.lease_payload();
+        if self
+            .stopped_complete
+            .load(std::sync::atomic::Ordering::Acquire)
+            && let Some(instance) = self.membership.instance()
+        {
+            payload = wasmkeep_cluster::node_lease::stopped_complete(&payload, instance);
+        }
+        lease.set_payload(payload);
         // Ends short of the stop's limit, so the last try's outcome is known
         // before the limit passes (and the stop reports it truly).
         let deadline = tokio::time::Instant::now() + self.lease_attempt + RELEASE_RETRIES

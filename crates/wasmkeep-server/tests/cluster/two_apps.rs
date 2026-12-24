@@ -76,7 +76,8 @@ async fn process_pooled(
 }
 
 /// A process serving `defs`, its apps' starts (each one's start check)
-/// waiting until `hold` is true if given; waits for every app to start
+/// waiting until `hold` lets it through (how many may start, in their
+/// order) if given; waits for every app to start
 /// if `wait`, and for its public port to listen unless held.
 async fn process_inner(
     store: &Arc<dyn ObjectStore>,
@@ -84,7 +85,7 @@ async fn process_inner(
     defs: &[Def],
     pool: Option<usize>,
     wait: bool,
-    hold: Option<tokio::sync::watch::Receiver<bool>>,
+    hold: Option<tokio::sync::watch::Receiver<usize>>,
 ) -> Proc {
     // The guests the apps' starts compile, built here, before any wait: a
     // guest not built yet in this run is built by cargo (cold, release with
@@ -103,7 +104,7 @@ async fn process_inner(
     let supervisor = Supervisor::named("p");
     let services: Arc<std::sync::Mutex<HashMap<String, ActorService>>> = Arc::default();
     let mut specs = Vec::new();
-    for d in defs.iter().cloned() {
+    for (index, d) in defs.iter().cloned().enumerate() {
         let (store, data, process, services, pool) = (
             Arc::clone(store),
             data.join(d.node),
@@ -130,7 +131,7 @@ async fn process_inner(
             );
             Box::pin(async move {
                 if let Some(mut hold) = hold {
-                    let _ = hold.wait_for(|open| *open).await;
+                    let _ = hold.wait_for(|open| *open > index).await;
                 }
                 let runtime = Runtime::new(&RuntimeConfig {
                     max_instances: 16,
@@ -271,7 +272,7 @@ async fn process_inner(
         .await;
     }
     if !held {
-        // Its ports listen once every app's first start has returned.
+        // Its ports listen once an app's first start has returned.
         eventually("the public port listens", async || {
             tokio::net::TcpStream::connect(public_addr).await.is_ok()
         })
@@ -286,29 +287,36 @@ async fn process_pooled_quiet(store: &Arc<dyn ObjectStore>, data: &Path, defs: &
 }
 
 /// A process started from a node file refuses connections on its public
-/// and cluster ports while its apps' first starts run (a client or a
-/// balancer tries another node at once), as a stopped one does, and
-/// takes them once they have returned.
+/// and cluster ports until one of its apps is ready (a client or a
+/// balancer tries another node at once), as a stopped one does. From then
+/// on it serves that app, and answers 503 for one that still starts.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_starting_process_refuses_connections_until_its_apps_have_started() {
+async fn a_starting_process_refuses_connections_until_an_app_is_ready() {
     if !over_tls() {
         return;
     }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let d = tempfile::tempdir().unwrap();
-    let (open, held) = tokio::sync::watch::channel(false);
+    let (open, held) = tokio::sync::watch::channel(0);
     let p = process_inner(&store, d.path(), &SHOP_BLOG, None, false, Some(held)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     for addr in [p.public, p.cluster] {
         not_served_yet(addr).await;
     }
-    open.send(true).unwrap();
+    open.send(1).unwrap();
     eventually("both ports listen", async || {
         tokio::net::TcpStream::connect(p.public).await.is_ok()
             && tokio::net::TcpStream::connect(p.cluster).await.is_ok()
     })
     .await;
     let r = to_reachable(p.public, "shop.test", "POST", "/actor/counter/alice").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let r = to(p.public, "blog.test", "GET", "/_wasmkeep/ready", "").await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let r = to(p.public, "blog.test", "POST", "/actor/counter/alice", "").await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    open.send(2).unwrap();
+    let r = to_reachable(p.public, "blog.test", "POST", "/actor/counter/alice").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
 }
 

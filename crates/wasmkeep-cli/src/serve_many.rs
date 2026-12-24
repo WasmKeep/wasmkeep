@@ -196,7 +196,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     let cluster = file.listen.cluster.context("a cluster listener")?;
     rt.block_on(async move {
         // Bound now, so a port in use stops the start at once; listened on
-        // once every app has started, so a starting process refuses
+        // once the first app has started, so a starting process refuses
         // connections instead of holding them unread.
         let public_listener =
             wasmkeep_server::bind_port(public).with_context(|| format!("binding {public}"))?;
@@ -210,7 +210,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         let cluster_listener = wasmkeep_server::bind_port(cluster)
             .with_context(|| format!("binding {cluster} for the cluster listener"))?;
         tracing::info!(
-            "ports {} (public), {} (cluster) bound; listening once every app has started",
+            "ports {} (public), {} (cluster) bound; listening once an app has started",
             public_listener.local_addr()?,
             cluster_listener.local_addr()?
         );
@@ -268,6 +268,14 @@ async fn start_runtime(
     )?
     .sharing(&shared.connect_budget)
     .one_of(shared.apps);
+    // Before anything of the app here is read or removed, and before its lease.
+    wasmkeep_server::data_lock::hold_soon(&args.data_dir, &tenant, &name).await?;
+    // The start check's first read, beside what follows: its wait counts from there.
+    let first_read = tokio::spawn(wasmkeep_server::first_lease_read(
+        Arc::clone(&shared.store),
+        shared.prefix.clone(),
+        node_id.clone(),
+    ));
     let app_ref = AppRef::new(Arc::clone(&shared.store), &shared.prefix, &tenant, &name);
     // A deleted app is never served, and this node's files of it go
     // (ADR 0028).
@@ -429,6 +437,7 @@ async fn start_runtime(
     config.front_env = front_env;
     let mut cluster = ClusterConfig::new(&node_id, &advertise, Arc::clone(&shared.store));
     cluster.prefix = shared.prefix.clone();
+    cluster.first_read = first_read.await.ok().flatten();
     cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
     cluster.idle_compaction = !args.no_idle_compaction;
     cluster.idle_sweep = !args.no_idle_sweep;

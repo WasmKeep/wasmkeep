@@ -3438,3 +3438,133 @@ and reads the record after it. None of the 100 is refused, at either delay.
 is given up, with releases that land, land late, lose their answer or meet
 another node's hold, and lapses. On 200 seeds, 1,179 of 3,251 acquisitions
 beside the release ended unsettled; 92 of 3,492 that waited did.
+
+## Amendment of 2026-12-24: a restart after a complete stop waits for nothing
+
+A node that is stopped cleanly and started again at once waited until its earlier lease's
+last write was 15 s old. That was most of an ordinary restart or upgrade.
+
+### What the 15 s protect after a clean stop
+
+A `released` lease is written by the instance it names, over its own last write, after it
+made itself invalid. So that process acknowledges nothing more, and no twin hides behind it: a
+process that wrote the lease since would have made the release fail. But the lease does not say
+that the process has **finished**:
+
+- A clean stop ends at its limit. A step that runs past it may have an upload on the wire, and
+  the DELETE of an old alarm entry or of a compacted object may be under way.
+- `released` frees the records that name the instance 15 s after its last write. A new `live`
+  body in its place frees **all of them at once, for every node** (`frees`). Without the wait,
+  a successor could take an actor, restore it without that upload and acknowledge new writes,
+  and only then would the upload land beside them. A DELETE could take what the successor just
+  wrote. What [ADR 0007](0007-replication-protocol.md) says of a release holds for an actor that
+  was released by itself, after its last upload ended; not for one that the node's lease frees.
+
+### The mark of a complete stop
+
+A stopping node says in its `released` lease that the stop was complete if nothing of its app
+can write to the bucket any more. Two conditions, both needed:
+
+1. **What the stop waits for has ended, within its limit:** no actor is resident and no step
+   runs, every actor's release landed, the alarm entries' DELETEs and the ended entries are
+   done, the pools are closed.
+2. **The bucket client says the same.** Every request of an app's runtime goes through one
+   wrapper (`counted_store`): histories, records, the alarm index, the actors' files, the data
+   keys. So nobody has to remember a task that was started on the side. At the end of the stop
+   it **first** refuses every new PUT, copy and DELETE but those of this node's own lease (a
+   fence of a peer, or the removal of another's lease, is refused like the rest), and only
+   **then** is asked. No request may be under way, a multipart upload being under way from its
+   start to the answer of its complete or abort. And none may have ended without an answer (cut,
+   timed out, a connection lost) in the last 40 s of the process's monotonic clock: as long as a
+   removal and a restore wait for such a request (`LATE_REQUEST_MS`).
+
+What is outside the wrapper by nature writes neither an actor's history nor the alarm index:
+presigned links are for downloads only, a node that follows its app only reads the deploys, the
+check of the links writes under `probe/`, and the command line runs beside any node anyway.
+
+The word is `complete=<instance>`, among the heartbeat's words on the ninth line of the lease's
+payload, where a reader skips what it does not know. The three lines a lease is judged by are as
+before, so a node of 0.18 or 0.17 reads the same `released` lease. It counts only in a `released`
+body, and only for the instance on that body's second line: a fence that carries the payload on
+says nothing, and a successor writes a payload of its own.
+
+One condition missing, and the lease is `released` without the word, as today. The word is
+never written over a `fenced` lease. A node of an earlier version ignores it, and writes none.
+
+**The rule at start.** Over a `released` body with the word, the first write waits until this
+clock is past its `written_at` plus twice the skew (2 s), as over an operator's fence, so that
+readers still order the two instances by date. That date is the last renewal's, up to 3 s before
+the stop, so mostly nothing is left. **Without the word the 15 s stay:** a stop that was cut
+short, and a node of 0.18 or before that is upgraded. The first upgrade to a version with this
+rule waits as before.
+
+- **Two processes started over one `released` lease** condition their first write on the same
+  version. One lands. The other goes back to the check, finds a live lease and watches it for the
+  15 s, as today.
+- **A lease that the live nodes remove** meanwhile (a day after its release) is absent at the
+  second read, or makes the first write fail. The check begins again over no object, with its
+  whole wait.
+- **Peers are unchanged:** a record that a `released` lease leaves behind is free after 15 s, or
+  with the successor's first write. After a complete stop there is none.
+- **A request that the bucket client itself sent again, and that then succeeded,** may still
+  have a first copy on the wire. For everything but the actors' files that changes nothing: the
+  object is conditional, or its key carries a generation or a nonce. A file is overwritten and
+  deleted in place, so a late copy could undo a later write of it. That can happen within one
+  process, with no restart, and is not changed here.
+
+### The data directory
+
+The lease says nothing about the disk: a process that wrote `released` may still be ending. The
+word covers what it runs. For the rest, a process takes a kernel lock on its app's part of the
+data directory (`.locks/<tenant>/<app>`), before it reads or removes a local file and before its
+first lease write, and never gives it back: the kernel does, when the process is gone. A successor
+waits 5 s for it, then stops with a message that names the directory, as the witness store does
+with its own. **The lock excludes; it never proves who owns an actor.** Where the file system has
+no locks, that is said once, and **the node waits the 15 s**, whatever the lease says.
+
+### After a crash
+
+The lease is still `live`, and the 15 s stay as they are, counted from the first read. Counting
+them from the last write would let one machine's wall clock decide that a live twin has lapsed: a
+clock 15 s ahead, as after a reboot before its time is set, would. It could be sound if the
+bucket's own clock (the `Date` of its answers) agreed within the skew.
+
+### Several apps
+
+They already start side by side, and a second app whose components are in the cache costs 0.1 s.
+But an app's check began only once its components were compiled, and the ports opened when the
+last app had started.
+
+- **The check's reads run beside the download and the compile.** The first lease write comes after
+  both, so no node is seen live before it can serve. The first read is made before them, the
+  wait counts from it, and the lease is read again after them: whoever wrote it meanwhile shows
+  there, and the write is still conditional on the version read last.
+- **The ports open with the first app that is ready.** Another answers 503 until it is, as while
+  its runtime restarts.
+
+### What it gives
+
+One node, a bucket 30 ms away, two cores of a busy machine; the second app has two Python
+components of 19 MB
+([`bench/results/2026-12-24-17d2f893-restart-one-node.csv`](../../bench/results/2026-12-24-17d2f893-restart-one-node.csv)):
+
+| Stop to ready | 0.18.3 | This amendment |
+| --- | --- | --- |
+| One app | 19.6 s | 2.1 s |
+| Two apps, components cached | 20.0 s | 2.1 s |
+| Two apps, components compiled again | not run | 2.1 s for the first, 9.7 s for the other |
+| Two apps, killed, components compiled again | not run | 15.9 s |
+
+In a cluster of three with a bucket 90 ms away, the start takes 4.1 s and took 19.7 s
+([benchmarks](../benchmarks.md#restarting-a-node-of-three)).
+
+### Checked by
+
+`sim/tests/madsim_restart_at_once.rs`: stops and starts of one id in a row, clocks up to twice
+the skew apart, two starts over one lease, a lease removed while its successor starts, stops
+without the word, and uploads and DELETEs that land after `released`. Nothing a stopped process
+sent lands after its successor's first write over the word. Caught: the word written with a
+request under way, written after one was cut, or written whatever the stop did; and a first write
+that does not wait for the date. On real nodes: `tests/cluster/restart_at_once.rs`, with a stop
+whose upload hangs, which leaves no word. With the published binaries: 0.18.3 and 0.17.6 read the
+lease as released, and a node of 0.18.3 stopped, this version started, waits as before.

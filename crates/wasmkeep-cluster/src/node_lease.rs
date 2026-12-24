@@ -138,6 +138,64 @@ pub fn tail(body: &[u8]) -> &[u8] {
     rest
 }
 
+/// The line of a payload ([`tail`]) that holds the heartbeat's words, which every
+/// reader skips when it does not know them: line 12 of the object.
+const WORDS_LINE: usize = 8;
+/// The word a node adds there when it writes `released` and its stop was complete: no
+/// write of that process may still reach the bucket (ADR 0020, amendment of
+/// 2026-12-24). It names the instance, so that a body that carries the payload on (a
+/// fence) does not say it of another.
+const COMPLETE: &str = "complete=";
+
+/// `payload` for the `released` body of `instance`, whose stop was complete.
+pub fn stopped_complete(payload: &[u8], instance: &str) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return payload.to_vec();
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let Some(words) = lines.get_mut(WORDS_LINE) else {
+        return payload.to_vec();
+    };
+    if !words.is_empty() {
+        words.push(' ');
+    }
+    words.push_str(COMPLETE);
+    words.push_str(instance);
+    (lines.join("\n") + "\n").into_bytes()
+}
+
+/// Whether `body` is a `released` lease that says its own instance's stop was complete:
+/// then nothing that process sent can still land, and its successor need not wait. False
+/// for any other state, and for a release that does not say so (one cut short, or by a
+/// version before 0.19).
+pub fn is_stopped_complete(body: &[u8]) -> bool {
+    let Some(lease) = NodeLeaseObject::decode(body) else {
+        return false;
+    };
+    let words = std::str::from_utf8(tail(body))
+        .ok()
+        .and_then(|text| text.lines().nth(WORDS_LINE));
+    lease.state == NodeState::Released
+        && lease.instance.is_some_and(|instance| {
+            words
+                .into_iter()
+                .flat_map(str::split_whitespace)
+                .any(|w| w.strip_prefix(COMPLETE) == Some(instance.as_str()))
+        })
+}
+
+/// From when on a process may write its first lease over `body` without the rest of the
+/// start check's wait, by its own clock: if `body` says that the stop of the one before it
+/// was complete, once twice the skew has passed since that one's last write. Readers order
+/// two instances by date ([`older_than`]), and the id may have moved to a machine whose
+/// clock is behind.
+pub fn follows_at_once_from_ms(body: &[u8], config: &LeaseConfig) -> Option<u64> {
+    is_stopped_complete(body).then(|| {
+        let at = NodeLeaseObject::decode(body).map_or(u64::MAX, |o| o.written_at_ms);
+        at.saturating_add(fence_window_ms(config))
+    })
+}
+
 /// The header of the mark `wasmkeep cluster forget` leaves at a node's
 /// key (`nodes/<id>`) while it removes a released lease (ADR 0043, "Built:
 /// the removals, and the mark of `cluster forget`").
