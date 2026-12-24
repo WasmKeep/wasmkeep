@@ -1907,7 +1907,7 @@ impl ActorState {
             return Err(format!("removing the actor's files: {e}"));
         }
         // Only once the delete is in the bucket.
-        self.retire_alarm_entry(stale).await;
+        self.retire_alarm_entry_now(stale).await;
         if !files_removed {
             // The old files are still here: give the actor up, so its
             // next event restores from the bucket, which sets them
@@ -2508,8 +2508,11 @@ impl ActorState {
         } else {
             None
         };
-        // The committed alarm, for the bucket's index (if it could be read).
-        let indexed = if delete {
+        // The committed alarm, for the bucket's index (if it could be read). Of an
+        // event that deletes the actor too: until its reset is in the bucket, the
+        // database there may hold the alarm, and a node that dies in between leaves it
+        // to whoever reads the index. A durable delete's reset is there already.
+        let indexed = if durable.is_some() {
             Some(None)
         } else {
             match &committed {
@@ -2543,6 +2546,11 @@ impl ActorState {
         // amendment of 2026-12-18).
         let published = match indexed {
             Some(at) => self.publish_alarm(at, self.alarm_keep_window()).await,
+            // The recorded entry stays until the reset is.
+            None if delete => self.indexed_entry().await.map(|named| Published {
+                named,
+                replaced: None,
+            }),
             // Not known: the index may not match what is replicated.
             None => self.index_missed("the committed alarm is unreadable").await,
         };
@@ -2563,8 +2571,12 @@ impl ActorState {
             #[cfg(test)]
             super::batched_state_tests::fail_delete_drain_if_requested(self);
         }
-        if !delete {
+        if durable.is_none() {
             self.retire_alarm_entry(stale.take()).await;
+            if delete {
+                // It goes with the delete, once that is recorded.
+                stale = named.take().flatten();
+            }
         }
         // Through `drop_instance`: the replication above may have left
         // database work running (a clean stop's deadline cuts its wait for
@@ -2611,7 +2623,7 @@ impl ActorState {
                         crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed after a durable delete; the bucket records it empty anyway");
                     }
                     self.after_durable_delete(empty).await;
-                    self.retire_alarm_entry(stale).await;
+                    self.retire_alarm_entry_now(stale).await;
                     self.live = None;
                     self.db = None;
                     // Flushed: the reset is the acknowledged head (ADR

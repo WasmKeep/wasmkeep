@@ -91,3 +91,8 @@ Two things about `wasmkeep actor restore` are not fixed in 0.18:
   the bucket's answer to the delete was a 5xx, the bucket client sent it again for
   minutes, also once the actor had moved to another node. A file that the actor had
   written there since, under the same name, was erased. Since 0.6.0.
+- **An alarm is not lost when a node dies while its actor deletes itself.** In a class
+  with batched writes, the alarm's entry in the bucket was removed before the delete
+  was recorded there. If the node died in between, or the bucket refused the delete, the
+  actor stayed, with an alarm that never rang. The entry now goes after the delete.
+  Since 0.10.0.

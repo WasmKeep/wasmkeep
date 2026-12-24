@@ -739,14 +739,20 @@ impl ActorState {
     /// owner wrote (R3; the entry came from this actor's own state, so that
     /// would be a bug).
     pub(super) async fn retire_alarm_entry(&mut self, stale: Option<Entry>) {
+        // A batched hold's segments retire the entry they stop naming, on
+        // their upload task once acknowledged (ADR 0034, section 9).
+        if self.batched_replica().is_none() {
+            self.retire_alarm_entry_now(stale).await;
+        }
+    }
+
+    /// [`Self::retire_alarm_entry`] once the bucket holds the actor's reset: nothing of a
+    /// batched hold is in flight then, and no segment to come names `stale` or retires
+    /// it. A reset that was not recorded gave the actor up: nothing is removed.
+    pub(super) async fn retire_alarm_entry_now(&mut self, stale: Option<Entry>) {
         let Some(stale) = stale else {
             return;
         };
-        // A batched hold's segments retire the entry they stop naming, on
-        // their upload task once acknowledged (ADR 0034, section 9).
-        if self.batched_replica().is_some() {
-            return;
-        }
         // A tenure with a witness (ADR 0046) retires it only once the
         // bucket holds what replaced it: until then it stays, as an entry
         // whose removal failed does.
