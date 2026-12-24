@@ -36,6 +36,14 @@ status`, `cluster verify`, draining, moving and deleting) and
   its last write, minus a 2 s safety margin). The lease timings tolerate
   up to 1 s of clock skew between nodes (see `wasmkeep_cluster::node_lease`, proven in
   simulation).
+  **How slow the bucket may be:** a node gives up a read of another node's
+  heartbeat after 2.67 s. On a bucket that takes longer for each, healthy
+  nodes leave each other's view, 10 s after the last heartbeat that was read,
+  and requests for their actors get a `503`. A node's own write has 2 s, but
+  the last try before its lease runs out has what is left of it.
+  `wasmkeep_heartbeat_read_milliseconds` and
+  `wasmkeep_node_lease_write_milliseconds` show how close a node is
+  ([metrics](monitoring.md#metrics)).
 - Each actor has an **ownership record** in the bucket at
   `state/<tenant>/<app>/owners/<class>/<name>`, under its app's state root
   ([ADR 0022](adr/0022-app-owned-state-and-the-one-time-migration.md);
