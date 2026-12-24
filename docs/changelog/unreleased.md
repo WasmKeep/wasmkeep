@@ -362,3 +362,14 @@
   the few requests in which `backup create` looks at the app, and that ended while the
   backup was still copying. If a backup of yours ran beside such a
   restore, make a new one: the old one cannot be told by looking at it.
+  backup was still copying. If a backup of yours ran beside such a restore, make a new
+  one: the old one cannot be told by looking at it. **The fix is in the command that makes
+  the backup:** a scheduled `backup create` stays exposed until the machine that runs it
+  is upgraded, also when the nodes are.
+- **`wasmkeep actor accept-loss` no longer relies on the clock of the machine that runs it.** On a
+  machine whose clock was more than about 5 s fast, run right after `cluster fence`, it could free an
+  actor whose old node still acknowledged writes for some seconds. It now watches that node's lease for
+  15 s, once for each node.
+- The guide says what to do with a node that was put back from an older copy of its disk, if a class has
+  `writes = "peer-held"`: remove `witness/` from its data directory before you start it
+  ([an actor that waits for its witness](../cluster-operations.md#an-actor-that-waits-for-its-witness)).

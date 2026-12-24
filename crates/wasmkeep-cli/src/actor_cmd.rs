@@ -707,7 +707,7 @@ pub(super) async fn accept_loss_on(
              actor, can tell. At most 4 MiB and 2 s of each actor's writes; none, if they had all \
              reached the bucket. The 2 s are how far an actor's acknowledged writes may run ahead \
              of the bucket, not how old they are. If the witness's data directory still exists, \
-             start that node instead.",
+             as it was and not as an older copy of the disk, start that node instead.",
         );
         for key in &unread {
             say(&format!(
@@ -721,6 +721,7 @@ pub(super) async fn accept_loss_on(
             anyhow::bail!("not confirmed: nothing given up");
         }
     }
+    let still = Still::default();
     let mut named = 0;
     let mut accepted = 0;
     for key in keys {
@@ -729,7 +730,7 @@ pub(super) async fn accept_loss_on(
         let names =
             |r: &wasmkeep_cluster::node_lease::OwnerRecord| was.is_some() && pointer(r) == was;
         let outcome = accept_loss(&bucket, &key, names, async |holder, instance| {
-            holder_free(&bucket, holder, instance, &lease).await
+            holder_free(&bucket, holder, instance, &lease, &still).await
         })
         .await
         .map_err(|e| anyhow::anyhow!("{actor}: {e:?}; run the command again"))?;
@@ -801,15 +802,32 @@ pub(super) async fn accept_loss_on(
     Ok(())
 }
 
+/// The node leases seen unchanged for a lease and its grace on this process's own
+/// clock, by node id, as they were seen.
+#[derive(Debug, Default)]
+struct Still(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
+
+impl Still {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<u8>>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 /// Whether a record naming `instance` of `node` is free by the evidence an
 /// acquisition needs (ADR 0020): its node lease, read now, names another
 /// live process, or ended more than a lease and its grace ago, by this
 /// machine's clock and by the bucket's time for the lease's last write.
+///
+/// This machine's clock may be fast, and nothing checks it. So a lease that only a
+/// clock calls ended is also watched: its object unchanged for a lease and its
+/// grace, once for each node. A process that still renews it writes it within that
+/// time, and one that was fenced has stopped by its end.
 async fn holder_free(
     bucket: &wasmkeep_cluster::object_store::ObjectStoreBucket,
     node: &str,
     instance: &str,
     lease: &wasmkeep_server::LeaseConfig,
+    still: &Still,
 ) -> Result<bool, wasmkeep_cluster::lease::BucketError> {
     use wasmkeep_cluster::lease::Bucket as _;
     use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState, bucket_time_ms, frees};
@@ -824,6 +842,10 @@ async fn holder_free(
     if !frees(instance, Some(&obj), now, lease) {
         return Ok(false);
     }
+    // Another process of that node id lives: it waited for the end of this one.
+    if obj.state == NodeState::Live && obj.instance.as_deref() != Some(instance) {
+        return Ok(true);
+    }
     if obj.state != NodeState::Live {
         let Some(modified) = bucket.modified_ms(&key).await? else {
             return Ok(false);
@@ -835,5 +857,105 @@ async fn holder_free(
             return Ok(false);
         }
     }
-    Ok(true)
+    if still.lock().get(node) == Some(&body) {
+        return Ok(true);
+    }
+    let wait = std::time::Duration::from_millis(lease.ttl_ms().saturating_add(lease.grace_ms()));
+    eprintln!(
+        "Watching node {node}'s lease for {} s, to be sure that it has stopped.",
+        wait.as_secs()
+    );
+    // From here: the answer above is there.
+    tokio::time::sleep(wait).await;
+    let unchanged = bucket
+        .get(&key)
+        .await?
+        .is_some_and(|(after, _)| after == body);
+    if unchanged {
+        still.lock().insert(node.to_owned(), body);
+    }
+    Ok(unchanged)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // test code
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use wasmkeep_cluster::lease::Bucket as _;
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
+
+    /// The clock of the machine that runs `accept-loss` may be fast, and then calls a
+    /// lease ended that a process still renews, or that was fenced a moment ago. Only
+    /// a lease that does not change for a lease and its grace frees its records.
+    #[tokio::test]
+    async fn a_holder_is_free_once_its_lease_was_seen_unchanged() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, String::new());
+        // Ended long ago by this machine's clock, and by the bucket's time once the
+        // object is 1.3 s old (it may give whole seconds only).
+        let lease = wasmkeep_server::LeaseConfig::new_unchecked(200, 100, 50, 0);
+        let body = |state, instance: &str, written_at_ms| {
+            NodeLeaseObject {
+                state,
+                instance: Some(instance.to_owned()),
+                written_at_ms,
+            }
+            .encode()
+        };
+        let fenced = body(NodeState::Fenced, "old", 1);
+        let version = bucket.create("nodes/a", fenced).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+        // Written once more while it is watched: not free.
+        let still = Still::default();
+        let (free, ()) = tokio::join!(holder_free(&bucket, "a", "old", &lease, &still), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            bucket
+                .replace("nodes/a", body(NodeState::Fenced, "old", 2), &version)
+                .await
+                .unwrap();
+        });
+        assert!(!free.unwrap());
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+        // Unchanged: free after the watch, and at once for its next record.
+        let started = std::time::Instant::now();
+        assert!(
+            holder_free(&bucket, "a", "old", &lease, &still)
+                .await
+                .unwrap()
+        );
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        assert!(
+            holder_free(&bucket, "a", "old", &lease, &still)
+                .await
+                .unwrap()
+        );
+        assert!(started.elapsed() < Duration::from_millis(300));
+
+        // Another process of that node id lives: at once. The live one's own
+        // records are not free.
+        let live = body(NodeState::Live, "new", 3);
+        bucket.create("nodes/b", live).await.unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            holder_free(&bucket, "b", "old", &lease, &still)
+                .await
+                .unwrap()
+        );
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(
+            !holder_free(&bucket, "b", "new", &lease, &still)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !holder_free(&bucket, "gone", "old", &lease, &still)
+                .await
+                .unwrap()
+        );
+    }
 }
