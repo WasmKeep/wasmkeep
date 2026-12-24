@@ -1157,6 +1157,20 @@ impl ActorService {
         self.inner.rebalance.hold_move_jobs(held);
     }
 
+    /// Tests: sockets on this node, past the check that it owns their
+    /// actor and not registered yet, wait from now on while `held`, as on a
+    /// slow node; `false` lets them all go on.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_opens_for_tests(&self, held: bool) {
+        self.inner.rebalance.hold_opens(held);
+    }
+
+    /// Tests: how many sockets waited so on this node.
+    #[cfg(feature = "test-hooks")]
+    pub fn opens_held_for_tests(&self) -> u64 {
+        self.inner.rebalance.opens_waiting()
+    }
+
     /// Tests: how many take calls this node received while takes were held.
     #[cfg(feature = "test-hooks")]
     pub fn takes_held_for_tests(&self) -> u64 {

@@ -12,6 +12,9 @@
 
 use super::*;
 
+#[path = "spread/late_opens.rs"]
+mod late_opens;
+
 /// A node serving the broadcast SDKs' default class names (the test actor
 /// for each), with an instance pool of 128: placement's floor (a fifth of
 /// the residents it allows) is then far above the actors of these tests,
