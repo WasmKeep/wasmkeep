@@ -1,6 +1,7 @@
 //! `wasmkeep actor list`, run as a binary against a real S3 API: the
 //! inventory a sharded map's `check` takes after a restore (ADR 0049,
-//! section 9), read from the bucket's listing alone.
+//! section 9), read from the bucket's listing alone. And what `actor delete`
+//! reads from it before it deletes a map's keeper.
 //!
 //! Skipped unless `WASMKEEP_TEST_S3_BUCKET` names a bucket; endpoint and
 //! credentials come from `AWS_*` (see `scripts/s3-suites.sh`). Each run
@@ -269,4 +270,92 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
 
     // It reads only.
     assert_eq!(rt.block_on(keys(&store, &prefix)), before);
+}
+
+/// The only snapshot of an actor of class `kv` whose database `sql` made.
+fn snapshot(name: &str, sql: &[&str]) -> PutPayload {
+    let dir = tempfile::tempdir().unwrap();
+    let state = wasmkeep_storage::StateDir {
+        dir: "actors".into(),
+        scratch: "scratch".into(),
+        tenant: "acme".into(),
+    };
+    let config = wasmkeep_storage::StorageConfig::new(dir.path());
+    let mut db = wasmkeep_storage::Storage::new(config, state)
+        .open("kv", name)
+        .unwrap();
+    for sql in sql {
+        db.exec(sql, &[]).unwrap();
+    }
+    db.start_capture().unwrap();
+    db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap().into()
+}
+
+/// The keeper of a map with a shard that is still there is not deleted, however
+/// many objects come before that shard in the listing.
+#[test]
+fn a_keeper_is_not_deleted_before_its_shards_on_a_real_bucket() {
+    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
+        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+        return;
+    };
+    let rt = Runtime::new().unwrap();
+    let store = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(&bucket)
+        .build()
+        .unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(store);
+    let prefix = format!(
+        "actor-delete-{}",
+        wasmkeep_cluster::control::new_request_id()
+    );
+    let root = StateRoot::new(&prefix, "acme", "shop");
+    let at = |name: &str, object: &str| {
+        let name = wasmkeep_storage::encode_segment(name);
+        Path::from(root.bucket_key(Family::History, &format!("kv/{name}/{object}")))
+    };
+    let object =
+        wasmkeep_cluster::replication::snapshot_key(wasmkeep_cluster::replication::SegmentId {
+            generation: 1,
+            txid: 1,
+        });
+    let keeper = [
+        "CREATE TABLE wasmkeep_shard_keeper (id INTEGER)",
+        "INSERT INTO wasmkeep_shard_keeper VALUES (1)",
+    ];
+    let mut puts = vec![(at("Users", &object), snapshot("Users", &keeper))];
+    let shard = snapshot("Users.9", &["CREATE TABLE t (a)"]);
+    puts.push((at("Users.9", &object), shard));
+    // More than a page of an actor that is no shard, between the two.
+    puts.extend((0..1_005).map(|n| (at("Users.1x", &format!("{n:04}")), "x".into())));
+    let mut fixtures = Fixtures {
+        rt: &rt,
+        store: &store,
+        created: Vec::new(),
+    };
+    fixtures.put(&puts).unwrap();
+    let url = format!("s3://{bucket}/{prefix}");
+    let delete = |more: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["actor", "delete", "kv/Users", "--app", "acme/shop"])
+            .args(["--bucket", &url, "--no-wait"])
+            .args(more)
+            .output()
+            .unwrap()
+    };
+    let requests = || {
+        let all = rt.block_on(keys(&store, &prefix)).into_iter();
+        all.filter(|(key, _)| key.contains("/deletes/")).count()
+    };
+    let refused = delete(&[]);
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains("kv/Users.9 is still there"), "{said}");
+    assert_eq!(requests(), 0);
+    ok(&delete(&["--accept-orphans"]));
+    assert_eq!(requests(), 1);
+    for (key, _) in rt.block_on(keys(&store, &prefix)) {
+        rt.block_on(store.delete(&Path::from(key))).unwrap();
+    }
+    fixtures.created.clear();
 }
