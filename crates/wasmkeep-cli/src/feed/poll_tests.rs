@@ -1274,8 +1274,10 @@ async fn views_name_the_same_paths_through_a_link_to_the_output() {
 /// Actor names that `encode_segment` escapes reach the feed under their
 /// own names: a node writes `bg:lobby` as `bg%3Alobby` through
 /// `Path::from`, so the bucket lists `bg%253Alobby`.
-#[tokio::test]
-async fn escaped_actor_names_keep_their_names() {
+/// Names whose bytes are escaped in a key, one actor of class `c` each.
+const ESCAPED: [&str; 5] = ["bg:lobby", "directory/bg:lobby", "room 1", "a%b", "Room~1"];
+
+async fn escaped_names() -> Arc<dyn ObjectStore> {
     let dir = tempfile::tempdir().unwrap();
     let storage = wasmkeep_storage::Storage::new(
         wasmkeep_storage::StorageConfig::new(dir.path()),
@@ -1286,8 +1288,7 @@ async fn escaped_actor_names_keep_their_names() {
         },
     );
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let names = ["bg:lobby", "directory/bg:lobby", "room 1", "a%b", "Room~1"];
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in ESCAPED.iter().enumerate() {
         let mut db = storage.open("c", name).unwrap();
         db.exec("CREATE TABLE items(value)", &[]).unwrap();
         db.exec(
@@ -1312,6 +1313,25 @@ async fn escaped_actor_names_keep_their_names() {
             .await
             .unwrap();
     }
+    store
+}
+
+/// The names in the states that the feed wrote, and whether each is there.
+fn named(out: &Path) -> BTreeSet<(String, bool)> {
+    let read = files(&out.join("_wk_states")).into_keys();
+    read.flat_map(|p| rows(&p))
+        .map(|r| {
+            let Field::Str(name) = &r["_wk_name"] else {
+                panic!("{:?}", r["_wk_name"])
+            };
+            (name.clone(), r["_wk_kind"].to_string() != "\"deleted\"")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn escaped_actor_names_keep_their_names() {
+    let store = escaped_names().await;
     let out = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     assert_eq!(
@@ -1328,15 +1348,59 @@ async fn escaped_actor_names_keep_their_names() {
         0
     );
     assert_eq!(files(out.path()), before);
-    let got: BTreeSet<String> = files(&out.path().join("_wk_states"))
-        .keys()
-        .flat_map(|p| rows(p))
-        .map(|r| match &r["_wk_name"] {
-            Field::Str(name) => name.clone(),
-            other => panic!("unexpected name field {other:?}"),
-        })
-        .collect();
-    assert_eq!(got, names.iter().map(|n| (*n).to_owned()).collect());
+    let all: BTreeSet<_> = ESCAPED.map(|n| (n.to_owned(), true)).into();
+    assert_eq!(named(out.path()), all);
+    // Compacted, they are the same actors for the next poll.
+    compact::compact(out.path(), state.path(), &mut |_| Ok(())).unwrap();
+    assert_eq!(named(out.path()), all);
+    let before = files(out.path());
+    let again = poll(&args(out.path(), state.path()), &store, "").await;
+    assert_eq!(again.unwrap(), 0);
+    assert_eq!(files(out.path()), before);
+}
+
+/// A poll that stops once its files are there, and before it noted them: the next
+/// one notes the actors as the bucket lists them. Before, one whose name has an
+/// escaped byte was noted twice, and each poll from then on ended with 2.
+#[tokio::test]
+async fn escaped_actor_names_are_noted_once_after_a_crash() {
+    let store = escaped_names().await;
+    let (out, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let args = args(out.path(), state.path());
+    let mut stop = |step: &str| {
+        ensure!(step != "before_state", "stopped");
+        Ok(())
+    };
+    let stopped = poll_with_checkpoint(&args, &store, "", &mut stop).await;
+    assert!(stopped.unwrap_err().to_string().contains("stopped"));
+    let all: BTreeSet<_> = ESCAPED.map(|n| (n.to_owned(), true)).into();
+    let noted = || {
+        let db = Connection::open(state.path().join("state.db")).unwrap();
+        let mut names = db.prepare("SELECT name FROM heads").unwrap();
+        let names = names.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        names.collect::<Result<BTreeSet<_>, _>>().unwrap()
+    };
+    for _ in 0..2 {
+        assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+        assert_eq!(named(out.path()), all);
+        assert_eq!(noted().len(), ESCAPED.len(), "{:?}", noted());
+    }
+    // What an earlier release noted twice goes with the next poll, and with the
+    // next compaction.
+    let twice = || {
+        let db = Connection::open(state.path().join("state.db")).unwrap();
+        let again = "INSERT INTO heads (class,name,generation,txid,identity,seq) \
+                     VALUES('c','bg%3Alobby',1,1,'',1)";
+        db.execute(again, []).unwrap();
+    };
+    twice();
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert_eq!(noted().len(), ESCAPED.len(), "{:?}", noted());
+    twice();
+    compact::compact(out.path(), state.path(), &mut |_| Ok(())).unwrap();
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert_eq!(noted().len(), ESCAPED.len(), "{:?}", noted());
+    assert_eq!(named(out.path()), all);
 }
 
 /// A store that records the key of every GET (and HEAD) it is sent.

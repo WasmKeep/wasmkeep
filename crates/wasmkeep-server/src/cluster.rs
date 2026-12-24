@@ -2772,10 +2772,12 @@ impl Cluster {
     /// Whether the delete request at `key` (an intent's key) has ended:
     /// an outcome beside it, or its key gone
     /// ([`wasmkeep_cluster::control::delete_request_ended`], one listing of
-    /// its folder). A hold that finds such a request carried out ends it
-    /// with no upload of its own (ADR 0054, amendment 17).
+    /// its folder, within one heartbeat read attempt, as the listing that
+    /// found the request: it is asked with the actor held). Whoever acts on
+    /// such a request ends it with no upload of its own (ADR 0054, amendment
+    /// 17), and deletes nothing.
     pub(crate) async fn delete_request_ended(&self, key: &str) -> Result<bool, String> {
-        wasmkeep_cluster::control::delete_request_ended(&self.control_keys, key)
+        wasmkeep_cluster::control::delete_request_ended(&self.bounded_control(), key)
             .await
             .map_err(|e| e.to_string())
     }

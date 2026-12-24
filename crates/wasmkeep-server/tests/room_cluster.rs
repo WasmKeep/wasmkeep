@@ -58,11 +58,11 @@ async fn node_with(
     front: Vec<u8>,
     batched: bool,
 ) -> Node {
-    node_opts(id, store, wasm, front, batched, false).await
+    node_opts(id, store, wasm, front, batched, false, |_| {}).await
 }
 /// [`node_with`]; `apart`: the room and its pusher kept apart, the
 /// default (ADR 0041, amendment of 2026-11-22), instead of waking where
-/// the test sends them.
+/// the test sends them. `adjust` is applied to its configuration last.
 async fn node_opts(
     id: &'static str,
     store: Arc<dyn ObjectStore>,
@@ -70,6 +70,7 @@ async fn node_opts(
     front: Vec<u8>,
     batched: bool,
     apart: bool,
+    adjust: impl FnOnce(&mut ActorConfig) + Send + 'static,
 ) -> Node {
     let data = tempfile::tempdir().unwrap();
     let path = data.path().to_owned();
@@ -124,6 +125,7 @@ async fn node_opts(
             // assumes the room is not on it. `apart`: on, as by default.
             cluster.placement = apart;
             config.cluster = Some(cluster);
+            adjust(&mut config);
             let service = ActorService::new(
                 runtime,
                 config,
@@ -816,9 +818,27 @@ async fn room_cluster_room_and_pusher_wake_apart_by_default() {
     let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
     let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let a = node_opts("a", store.clone(), wasm.clone(), front.clone(), true, true).await;
-    let _b = node_opts("b", store.clone(), wasm.clone(), front.clone(), true, true).await;
-    let _c = node_opts("c", store.clone(), wasm, front, true, true).await;
+    let a = node_opts(
+        "a",
+        store.clone(),
+        wasm.clone(),
+        front.clone(),
+        true,
+        true,
+        |_| {},
+    )
+    .await;
+    let _b = node_opts(
+        "b",
+        store.clone(),
+        wasm.clone(),
+        front.clone(),
+        true,
+        true,
+        |_| {},
+    )
+    .await;
+    let _c = node_opts("c", store.clone(), wasm, front, true, true, |_| {}).await;
     // A name the test front accepts; its pusher keeps a 3 s idle alarm.
     let room = "quiet";
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1307,5 +1327,91 @@ async fn room_cluster_join_during_a_stuck_split_becomes_ready() {
     for (_, stop, task) in clients {
         let _ = stop.send(());
         task.await.unwrap();
+    }
+}
+
+/// How many idle actors an expiry pass kept, by reason (this process's metrics).
+fn expiry_kept(reason: &str) -> u64 {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    let series = format!("wasmkeep_expiry_kept_total{{reason=\"{reason}\"}}");
+    page.lines()
+        .find_map(|l| l.strip_prefix(&series)?.trim().parse().ok())
+        .unwrap_or(0)
+}
+/// An idle limit on the classes of a large room's parts does not apply to them.
+/// Before, each went on its own: without its directory, or an edge, nobody could
+/// join again, and with its pusher made anew clients joined and heard nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_cluster_the_parts_of_an_idle_room_do_not_expire() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+    let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
+    let node = node_opts("a", store, wasm, front, false, false, |config| {
+        // Over the 3 s after which this room's pusher makes its last round: it
+        // remembers only in memory that it made it.
+        config.mailbox.idle_timeout = Duration::from_secs(4);
+        for part in ["edge", "pusher", "directory"] {
+            let limit = Duration::from_secs(8);
+            config.expire_after_idle.insert(part.into(), limit);
+        }
+        config.cluster.as_mut().unwrap().expiry_every = Duration::from_millis(300);
+    })
+    .await;
+    let addr = node.addr;
+    let ask = async |what: &str| get(addr, &format!("/r6/{what}room=quiet")).await;
+    let publish = async || {
+        let (status, n) = ask("publish?").await;
+        assert_eq!(status, 200, "{n}");
+        n.parse::<u64>().unwrap()
+    };
+    let join = async |id: &str, n: u64| {
+        let url = format!("ws://{addr}/r6/join?c={id}&n={n}&room=quiet");
+        for _ in 0..100 {
+            if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await
+                && let Some(Ok(first)) = ws.next().await
+                && first.to_text().unwrap().contains("ready")
+            {
+                return ws;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{id} cannot join");
+    };
+    publish().await;
+    // It stays in two while it is empty.
+    assert_eq!(ask("hysteresis?ms=3600000&").await.0, 200);
+    let mut sockets = vec![];
+    for n in 0..5 {
+        sockets.push(join(&format!("client{n}"), 1).await);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ask("children?").await.1.split(',').count() < 2 || !ask("op?").await.1.is_empty() {
+        assert!(Instant::now() < deadline, "no split");
+        publish().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(sockets);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // The directory, the pusher and at least two edges.
+    while expiry_kept("directory") < 1 || expiry_kept("large_room") < 3 {
+        assert!(Instant::now() < deadline, "not looked at");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let head = publish().await;
+    for id in ["client0", "client1", "client2", "client3"] {
+        let mut ws = join(id, head).await;
+        let n = publish().await;
+        let heard = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                let frame: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                let count = frame["m"].as_array().map_or(0, Vec::len) as u64;
+                if count > 0 && frame["n"].as_u64().unwrap() + count > n {
+                    return;
+                }
+            }
+            panic!("{id}: closed");
+        });
+        heard.await.unwrap_or_else(|_| panic!("{id} hears nothing"));
     }
 }

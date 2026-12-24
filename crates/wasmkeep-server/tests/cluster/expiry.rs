@@ -762,12 +762,16 @@ async fn a_collector_without_alarms_does_not_visit_a_kept_actor_every_pass() {
     );
 }
 
-/// The idle limit of the classes of [`sharded`].
-const SHARDED_LIMIT: Duration = Duration::from_secs(3);
+/// The idle limit of the classes of a [`serving`] node.
+const PARTS_LIMIT: Duration = Duration::from_secs(3);
 
-/// A node that serves the sharded key-value example, with an idle limit on the
-/// class of its shards and on that of its directory.
-async fn sharded(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
+/// A node that serves `classes`, each with its guest and whether its actors
+/// have the idle limit.
+async fn serving(
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    classes: Vec<(&str, Vec<u8>, bool)>,
+) -> Node {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
@@ -775,9 +779,11 @@ async fn sharded(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
     config.mailbox.idle_timeout = Duration::from_millis(200);
     let token = [("ADMIN_TOKEN".into(), "test-token".into())];
     config.env.extend("app", token.into_iter().collect());
-    for class in ["kv", "directory"] {
-        let limits = &mut config.expire_after_idle;
-        limits.insert(class.into(), SHARDED_LIMIT);
+    for (class, _, limited) in &classes {
+        if *limited {
+            let limits = &mut config.expire_after_idle;
+            limits.insert((*class).into(), PARTS_LIMIT);
+        }
     }
     let mut cluster = cluster_config("a", advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
@@ -787,13 +793,10 @@ async fn sharded(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);
-    let classes = ["kv", "directory", "app"]
-        .map(|class| {
-            let at = format!("../../examples/sharded-kv/{class}");
-            let wasm = guests::build_guest(&at, &format!("sharded_kv_{class}"));
-            (class.into(), guests::compile(&runtime, &wasm), wasm)
-        })
-        .into();
+    let classes = classes
+        .into_iter()
+        .map(|(class, wasm, _)| (class.into(), guests::compile(&runtime, &wasm), wasm))
+        .collect();
     let service = ActorService::new(runtime, config, classes).unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let served = spawn_serve(listener, cluster_port, service.clone(), async {
@@ -806,6 +809,17 @@ async fn sharded(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
         service,
         cluster: cluster_addr,
     }
+}
+
+/// The sharded key-value example, with the limit on the class of its shards and
+/// on that of its directory.
+async fn sharded(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
+    let classes = [("kv", true), ("directory", true), ("app", false)].map(|(class, limited)| {
+        let at = format!("../../examples/sharded-kv/{class}");
+        let wasm = guests::build_guest(&at, &format!("sharded_kv_{class}"));
+        (class, wasm, limited)
+    });
+    serving(data, store, classes.into()).await
 }
 
 /// The idle limit of a class does not apply to the parts of a sharded map: not
@@ -826,7 +840,11 @@ async fn the_parts_of_a_sharded_map_do_not_expire() {
         let reply = request.send().await.unwrap();
         (reply.status().as_u16(), reply.text().await.unwrap())
     };
-    let kept = || metric("wasmkeep_expiry_kept_total{reason=\"sharded_map\"}");
+    // The directory counts under a reason of its own.
+    let kept = || {
+        metric("wasmkeep_expiry_kept_total{reason=\"sharded_map\"}")
+            + metric("wasmkeep_expiry_kept_total{reason=\"directory\"}")
+    };
     let before = kept();
     assert_eq!(ask("POST", "admin/setup", "").await.0, 200);
     for n in 0..8 {
@@ -845,7 +863,7 @@ async fn the_parts_of_a_sharded_map_do_not_expire() {
     // The two shards, the keeper and the directory, each past the limit.
     eventually("each part was looked at", async || kept() - before >= 4).await;
     // Past the limit once more, and several passes.
-    tokio::time::sleep(SHARDED_LIMIT + PASS * 6).await;
+    tokio::time::sleep(PARTS_LIMIT + PASS * 6).await;
     assert_eq!(kept() - before, 4, "looked at again though nothing changed");
     for n in 0..8 {
         let got = ask("GET", &format!("kv/key-{n}"), "").await;
@@ -858,17 +876,64 @@ async fn the_parts_of_a_sharded_map_do_not_expire() {
     assert!(check.1.ends_with("\nclean\n"), "{}", check.1);
 }
 
-/// A database that does not tell whether it is a part of a map (a table of the
-/// app's own that has the name of one of a directory's) is kept, and not
-/// restored again at every pass.
+/// The nodes of an aggregation tree neither. A leaf made anew counts its batches
+/// from 1 again, and its parent, which has those numbers, drops them and answers
+/// that it has them: before, each add was answered `ok` and the totals stood
+/// still. Without the root and its directory they began again at 0.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_actor_that_may_be_a_part_of_a_map_is_kept_and_looked_at_once() {
+async fn the_nodes_of_an_aggregation_tree_do_not_expire() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let classes = [
+        ("leaf", true),
+        ("sum", true),
+        ("directory", true),
+        ("driver", false),
+    ];
+    let classes = classes.map(|(class, limited)| (class, guest.clone(), limited));
+    let node = serving(dir.path(), &store, classes.into()).await;
+    // The test actor `driver/control` makes the calls, from its alarm.
+    let ask = async |command: &str| {
+        let path = |tail: &str| format!("/actor/driver/control/test/{tail}");
+        let r = send(node.addr, "GET", &path(&format!("cmd/{command}")), "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "queued"), "{command}");
+        loop {
+            let r = send(node.addr, "GET", &path("result"), "").await;
+            match r.body.trim() {
+                "pending" => tokio::time::sleep(Duration::from_millis(20)).await,
+                answer => return answer.to_owned(),
+            }
+        }
+    };
+    let total = async |expected: &str| {
+        let what = format!("{expected} at the root");
+        eventually(&what, async || ask("read/tree").await == expected).await;
+    };
+    let kept = |of| metric(&format!("wasmkeep_expiry_kept_total{{reason=\"{of}\"}}"));
+    // Over 64 leaves the tree has a node between some of them and the root.
+    assert_eq!(ask("setup/tree/70").await, "ok");
+    assert_eq!(ask("add/tree/140/70").await, "ok");
+    total("140,140,0,0").await;
+    // The adds reach 59 of the leaves.
+    eventually("each node was looked at", async || {
+        kept("aggregation_tree") >= 61 && kept("directory") >= 1
+    })
+    .await;
+    assert_eq!(ask("add/tree/140/70").await, "ok");
+    total("280,280,0,0").await;
+}
+
+/// A table of the app's own that has the name of one of the SDKs' counts too: the
+/// actor is kept, and not restored again at every pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_that_may_be_a_part_is_kept_and_looked_at_once() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = tempfile::tempdir().unwrap();
     let limit = Duration::from_secs(1);
     let idle = Duration::from_millis(200);
     let node = expiring("a", dir.path(), &store, idle, limit).await;
-    let kept = || metric("wasmkeep_expiry_kept_total{reason=\"sharded_map\"}");
+    let kept = || metric("wasmkeep_expiry_kept_total{reason=\"directory\"}");
     let before = kept();
     write(node.addr, "own", 3).await;
     for sql in [

@@ -247,7 +247,10 @@ instance, no `on-init`):
    5 s for them and queues the job once more. A request already carried
    out never touches the sockets of the actor created since.
 5. The delete routine of section 1, with `operator_delete = <T> <id>` in
-   the empty database the reset carries. A `delete-self` later carries
+   the empty database the reset carries. Right before, still under the
+   hold, the request's folder is listed once more, and nothing is deleted
+   unless the request is still there with no outcome (amendment of
+   2026-12-24). A `delete-self` later carries
    the value over to its own empty database, so a request left behind
    never deletes an actor created after it was carried out. (A node from
    before this record does not carry it: during a rolling upgrade, a
@@ -700,3 +703,40 @@ reads the marker again a period later.
   those reads were answered "not found": about 2 GET/s per app and node at
   the default period, against 0.33 for the marker and 0.1 for the six read
   once a minute.
+
+## Amendment of 2026-12-24: a request is read again before it deletes
+
+A node acts on its copy of the requests. The marker in the database (section
+3) keeps a request from being carried out twice, but not every request leaves
+one: `.absent` writes nothing, and a deleted actor's marker goes with its
+record ([ADR 0054](0054-ownership-records-that-are-removed.md)). So two nodes
+could list a request for an actor just removed: one answered "no such actor:
+nothing was deleted", a client created the actor again, and the other node,
+later in its pass, deleted it with the writes it had acknowledged.
+
+So the delete job lists the request's folder under the hold it deletes with,
+before it closes a socket or writes the reset:
+
+- **Ended** (an outcome beside it, or its key gone: carried out, absent,
+  superseded, expired, or taken back by the command): nothing is deleted.
+- **No answer** within one heartbeat read attempt, the bound of the listing
+  that found the request: nothing is deleted, and the next pass asks again,
+  until the request expires. A request found carried out is still fenced and
+  ended without that answer, as before: it deletes nothing.
+- **Pending**: it stays so until the reset. Only a node that holds the actor
+  carries the request out; a node paused after the listing for longer than its
+  lease has a reset that is never acknowledged.
+
+**Cost:** one LIST for each operator delete.
+
+**What is left.** `.absent` is decided without taking the actor, so that a
+request for an actor that does not exist creates nothing. An actor created
+while its request is still pending can therefore be deleted by one node while
+another, slow, answers "nothing was deleted": the delete was asked for and is
+allowed, the answer is wrong. No write made after that answer goes. And a node
+of 0.18.3 or before does not look again: beside newer nodes, in a rolling
+upgrade, it can still delete an actor created since the answer.
+
+**Tests:** in `tests/cluster/deletes.rs`,
+`a_request_ended_as_absent_never_deletes_the_actor_created_since` and
+`a_request_that_cannot_be_read_again_waits`.

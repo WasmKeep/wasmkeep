@@ -33,6 +33,7 @@ pub mod metrics;
 mod own_addresses;
 mod rate_limit;
 mod replica;
+mod scratch;
 pub mod sealed;
 pub mod secret_store;
 pub mod secrets;

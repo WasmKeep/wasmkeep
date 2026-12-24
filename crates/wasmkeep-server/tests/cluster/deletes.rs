@@ -298,6 +298,114 @@ async fn a_delete_request_for_no_such_actor_creates_nothing() {
     assert_eq!(owner_record(&store, "ghost").await, None);
 }
 
+/// Two nodes whose requests to `store` go through a [`Flaky`] each.
+async fn two_flaky_nodes() -> (
+    Arc<dyn ObjectStore>,
+    [(Arc<Flaky>, Node); 2],
+    [tempfile::TempDir; 2],
+) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let node = async |id: &str, dir: &Path| {
+        let flaky = Arc::new(Flaky::new(
+            Arc::clone(&store),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let seen: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+        let idle = Duration::from_secs(30);
+        let node = node_with(id, dir, &seen, idle, "t", test_actor_wasm()).await;
+        (flaky, node)
+    };
+    let nodes = [
+        node("a", dirs[0].path()).await,
+        node("b", dirs[1].path()).await,
+    ];
+    settle().await;
+    (store, nodes, dirs)
+}
+
+/// The folder of the delete requests of actor `t/<name>`.
+fn requests_folder(name: &str) -> String {
+    let key = wasmkeep_cluster::control::checked_delete_key(
+        &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
+        "t",
+        name,
+        "00",
+    )
+    .unwrap();
+    key.rsplit_once('/').unwrap().0.to_owned()
+}
+
+/// Two nodes see the same request for an actor that does not exist. `b`
+/// asks who holds the actor and stops there; `a` ends the request with "no
+/// such actor"; the actor is then created, and its writes acknowledged. `b`
+/// going on must not carry the request out: whoever sent it was told nothing
+/// was deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_ended_as_absent_never_deletes_the_actor_created_since() {
+    let (store, [(flaky_a, _a), (flaky_b, b)], _dirs) = two_flaky_nodes().await;
+    flaky_a.hide_delete_requests.store(true, Ordering::SeqCst);
+    let (release, released) = oneshot::channel();
+    *flaky_b.lease_get_release.lock().unwrap() = Some(released);
+    let next = flaky_b.lease_gets.load(Ordering::SeqCst) + 1;
+    flaky_b.hold_lease_get_at.store(next, Ordering::SeqCst);
+    let key = request_delete(&store, "late").await;
+    eventually("b asks who holds the actor", async || {
+        flaky_b.lease_held.load(Ordering::SeqCst)
+    })
+    .await;
+    flaky_a.hide_delete_requests.store(false, Ordering::SeqCst);
+    announce_intent(&store).await;
+    ended_within(&store, &key, ".absent", Duration::from_secs(10)).await;
+    write(b.addr, "late", 2).await;
+    assert!(
+        flaky_b.lease_held.load(Ordering::SeqCst),
+        "b gave up asking"
+    );
+    release.send(()).unwrap();
+    // Time for `b`'s job, which is the actor's next one, and a pass more.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(read(b.addr, "late").await, "2", "acknowledged writes went");
+    let done = object_store::path::Path::from(format!("{key}.done"));
+    assert!(!exists(&store, &done).await, "ended absent, then done");
+}
+
+/// Whether the request still stands cannot be read: nothing is deleted
+/// meanwhile, and the request is carried out once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_cannot_be_read_again_waits() {
+    let (store, [_a, (flaky_b, b)], _dirs) = two_flaky_nodes().await;
+    write(b.addr, "unread", 2).await;
+    let folder = requests_folder("unread");
+    // Failed by hand each time: `b` holds the actor, so only its job looks.
+    let fail = || {
+        flaky_b
+            .fail_next_list_of
+            .lock()
+            .unwrap()
+            .replace(folder.clone())
+    };
+    fail();
+    let key = request_delete(&store, "unread").await;
+    let mut failed = 0;
+    let started = std::time::Instant::now();
+    while failed < 3 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{failed} reads"
+        );
+        if fail().is_none() {
+            failed += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(read(b.addr, "unread").await, "2", "deleted on a doubt");
+    assert!(exists(&store, &key).await, "ended on a doubt");
+    *flaky_b.fail_next_list_of.lock().unwrap() = None;
+    done_within(&store, &key, Duration::from_secs(10)).await;
+    assert_eq!(read(b.addr, "unread").await, "0");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_durable_delete_answers_once_the_bucket_holds_it() {
     // a is cut off from the bucket right after the answer: whatever it had

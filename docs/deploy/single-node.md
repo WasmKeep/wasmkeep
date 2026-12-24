@@ -289,14 +289,25 @@ more servers later means starting them on the same bucket, with
 backup, which is safe while the server runs:
 
 ```bash
+#!/usr/bin/env bash
+set -euo pipefail
 cd /var/lib/wasmkeep/data
-find actors -name '*.db' | while read -r db; do
+copied=0
+while IFS= read -r -d '' db; do
+  [ -e "$db" ] || continue # deleted meanwhile
   mkdir -p "/backup/$(dirname "$db")"
   sqlite3 "$db" ".backup '/backup/$db'"
-done
+  copied=$((copied + 1))
+done < <(find state -name .deleting -prune -o -name '*.db' -print0)
+echo "$copied databases copied"
+if [ "$copied" -eq 0 ]; then
+  echo "no database under $PWD/state: this is no backup" >&2
+  exit 1
+fi
 ```
 
-A plain `cp` of a live database can produce a corrupt copy.
+It ends with an error if it finds no database or cannot copy one: have whatever runs
+it tell you. A plain `cp` of a live database can produce a corrupt copy.
 
 ## 5. Updating
 
