@@ -1,9 +1,12 @@
 use std::env;
 use std::path::Path;
 
-// WasmKeep: what is changed in SQLite.
+// WasmKeep: what is changed in SQLite. (Between this mark and the one that ends
+// it, the lines are ours, and upstream's own are kept as `//-`: vendored.py
+// reads them back.)
 include!("stops.rs");
 
+// WasmKeep end
 // Just to keep MSRV low
 #[cfg(any(
     feature = "bundled",
@@ -90,6 +93,7 @@ fn main() {
          vendor/libsqlite3-sys/stops.rs: unset it, or set WASMKEEP_UPSTREAM_SQLITE=1 to build \
          without them on purpose"
     );
+    // WasmKeep end
     if env::var_os("LIBSQLITE3_SYS_USE_PKG_CONFIG").is_some_and(|s| s != "0")
         || cfg!(feature = "loadable_extension")
     {
@@ -180,6 +184,8 @@ mod build_bundled {
         if cfg!(feature = "wasm32-wasi-vfs") {
             println!("cargo:rerun-if-changed=sqlite3/wasm32-wasi-vfs.c");
         }
+        //-        println!("cargo:rerun-if-changed=sqlite3/wasm32-wasi-vfs.c");
+        // WasmKeep end
         let mut cfg = cc::Build::new();
         // WasmKeep: upstream's source, changed as `stops.rs` says.
         // With `WASMKEEP_UPSTREAM_SQLITE=1`, as it is: to see whether
@@ -189,6 +195,8 @@ mod build_bundled {
         } else {
             super::patched(&source.to_string_lossy(), Path::new(out_dir))
         })
+            //-        cfg.file(&source)
+            // WasmKeep end
             .flag("-DSQLITE_CORE")
             .flag("-DSQLITE_DEFAULT_FOREIGN_KEYS=1")
             .flag("-DSQLITE_ENABLE_API_ARMOR")

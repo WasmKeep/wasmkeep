@@ -171,7 +171,7 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
 ",
         "    int res;
     VdbeSorter *pSorter = pTask->pSorter;
-    if( (++pSorter->nCompare & 127)==0 && pSorter->bUseThreads==0
+    if( pSorter->bUseThreads==0 && (++pSorter->nCompare & 127)==0
      && sqlite3Stopped(pSorter->db)
     ){
       pSorter->bStopped = 1;
@@ -228,6 +228,15 @@ sort_stopped:
 
 /*
 ** Initialize a PMA-writer object.
+",
+    ),
+    (
+        "  pSorter->mxKeysize = 0;
+  sqlite3DbFree(db, pSorter->pUnpacked);
+",
+        "  pSorter->mxKeysize = 0;
+  pSorter->bStopped = 0;
+  sqlite3DbFree(db, pSorter->pUnpacked);
 ",
     ),
     // sqlite3BtreeCount: one turn a page.
@@ -333,13 +342,14 @@ sort_stopped:
     }else if( rc==JSON_MERGE_TOODEEP ){\n",
     ),
     // fts5ApiInst: a match, as `highlight` and `snippet` ask for each, in
-    // one call whose time grows with the square of their number.
+    // one call whose time grows with the square of their number. Not the
+    // first: `rank` asks for that one in every row.
     (
         "    if( iIdx<0 || iIdx>=pCsr->nInstCount ){
       rc = SQLITE_RANGE;
     }else{
       *piPhrase = ",
-        "    if( (iIdx&63)==0
+        "    if( (iIdx&63)==63
      && sqlite3Stopped(((Fts5Table*)pCsr->base.pVtab)->pConfig->db)
     ){
       *piPhrase = *piCol = *piOff = 0;

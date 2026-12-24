@@ -2,12 +2,14 @@
 each way in which it can stop being what it says."""
 import importlib.util
 import io
+import hashlib
 import json
 import pathlib
 import shutil
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('vendored', HERE / 'vendored.py')
@@ -23,6 +25,7 @@ class Vendored(unittest.TestCase):
         self.root = pathlib.Path(tmp.name)
         shutil.copytree(vendored.ROOT / 'vendor', self.root / 'vendor')
         shutil.copy(vendored.ROOT / 'Cargo.lock', self.root)
+        shutil.copytree(vendored.ROOT / '.cargo', self.root / '.cargo')
         self.crate = self.root / 'vendor' / NAME
         self.version = vendored.check(self.root)
 
@@ -77,8 +80,11 @@ class Vendored(unittest.TestCase):
         """A .crate file of the vendored files, whose digest the lock has."""
         path = self.root / f'{NAME}-{self.version}.crate'
         with tarfile.open(path, 'w:gz') as tar:
-            for name, file in vendored.upstream_files(self.crate).items():
-                data = file.read_bytes() + (b'\n' if name == change else b'')
+            files = {n: f.read_bytes() for n, f in vendored.upstream_files(self.crate).items()}
+            build = (self.crate / 'build.rs').read_text()
+            files['build.rs'] = vendored.upstream_build(build).encode()
+            for name, data in files.items():
+                data += b'\n' if name == change else b''
                 info = tarfile.TarInfo(f'{NAME}-{self.version}/{name}')
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
@@ -91,6 +97,53 @@ class Vendored(unittest.TestCase):
         with self.assertRaises(vendored.Wrong) as caught:
             vendored.compare(self.root, self.published(change='sqlite3/sqlite3.c'))
         self.assertIn('sqlite3.c: differs', str(caught.exception))
+
+    def test_compare_reads_build_rs_outside_the_marks(self):
+        path = self.published()
+        self.change(f'vendor/{NAME}/build.rs', '.flag("-DSQLITE_CORE")', '.flag("-DOTHER")')
+        with self.assertRaises(vendored.Wrong) as caught:
+            vendored.compare(self.root, path)
+        self.assertIn('build.rs: differs', str(caught.exception))
+
+    def test_a_mark_that_does_not_end_is_refused(self):
+        for text in ['// WasmKeep: x\n', '// WasmKeep end\n', '// WasmKeep: x\n// WasmKeep: y\n']:
+            with self.assertRaises(vendored.Wrong):
+                vendored.upstream_build(text)
+        text = 'a\n    // WasmKeep: x\n    b\n    //-  c\n    // WasmKeep end\nd\n'
+        self.assertEqual(vendored.upstream_build(text), 'a\n  c\nd\n')
+
+    def switch(self, value):
+        self.change('.cargo/config.toml', 'WASMKEEP_UPSTREAM_SQLITE = "0"',
+                    f'WASMKEEP_UPSTREAM_SQLITE = "{value}"')
+
+    def test_another_sqlite_is_accepted_only_without_the_changes(self):
+        self.change(f'vendor/{NAME}/stops.rs', '"2026-', '"2025-')
+        self.refused('was read against another SQLite')
+        self.switch(1)
+        self.assertEqual(vendored.check(self.root), self.version)
+        self.assertTrue(vendored.unchanged(self.root))
+
+    def test_the_switch_is_0_or_1(self):
+        self.switch('yes')
+        with self.assertRaises(vendored.Wrong):
+            vendored.unchanged(self.root)
+
+    def test_a_newer_amalgamation_is_taken_by_its_digest(self):
+        crate = self.published()
+        archive = self.root / 'sqlite-amalgamation-1.zip'
+        with zipfile.ZipFile(archive, 'w') as file:
+            for name in vendored.SQLITE:
+                text = (self.crate / 'sqlite3' / name).read_text()
+                file.writestr(f'sqlite-1/{name}', text.replace('"2026-', '"2027-'))
+        with self.assertRaises(vendored.Wrong):
+            vendored.amalgamation(self.root, archive, '00')
+        self.assertEqual(vendored.check(self.root), self.version)
+        vendored.amalgamation(self.root, archive,
+                              hashlib.sha3_256(archive.read_bytes()).hexdigest())
+        self.refused('was read against another SQLite than 2027-')
+        self.switch(1)
+        self.assertEqual(vendored.check(self.root), self.version)
+        self.assertEqual(vendored.compare(self.root, crate), self.version)
 
     def test_compare_refuses_another_file(self):
         path = self.published()

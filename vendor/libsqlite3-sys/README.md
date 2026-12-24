@@ -11,13 +11,15 @@ the published crate (`[patch.crates-io]`).
 | `sqlite3/`, `src/`, `Cargo.toml`, `LICENSE`, `wrapper*.h` | upstream's, byte for byte; `UPSTREAM.sha256` has their digests |
 | `stops.rs` | our changes to `sqlite3.c`: each is a text found exactly once and what takes its place, with the reason above it |
 | `build.rs` | upstream's, with the places marked `WasmKeep:`: they apply `stops.rs`, refuse the system's SQLite, and name no file that is not here |
+| `AMALGAMATION` | only while SQLite is newer than the crate: the archive of sqlite.org it came from |
 | `../upstream/` | the published crate's name and version, for the security advisories only |
 
 Left out of upstream's crate: SQLCipher, the WebAssembly VFS, the bindings of
 older versions and its documents.
 
 **Never edit `sqlite3.c`.** A change goes in `stops.rs`. To build without any of
-them: `WASMKEEP_UPSTREAM_SQLITE=1 cargo build`. Actors then work the same, and a
+them: `WASMKEEP_UPSTREAM_SQLITE=1 cargo build`, or for every build of the
+repository `"1"` in `.cargo/config.toml`. Actors then work the same, and a
 few kinds of statement run long past their limits.
 
 ## Why each kind of change is there
@@ -45,13 +47,15 @@ for the rest, see [In a hurry](#in-a-hurry).
 1. **Take the new files.** Set `rusqlite` in the workspace's `Cargo.toml`. Get the
    `.crate` file of the `libsqlite3-sys` it needs, and replace the files of the
    table's first row with the ones in it. Take the new `build.rs` too, and put the
-   marked places back: `git diff` shows them.
+   marked places back, each with upstream's own lines as `//-`: `git diff` shows
+   them, and `compare` below reads them.
 2. **Name the version once more.** Set it in `../upstream/Cargo.toml`, then:
 
    ```sh
    cargo update --manifest-path vendor/upstream/Cargo.toml
    scripts/vendored.py record
-   scripts/vendored.py compare path/to/libsqlite3-sys-X.Y.Z.crate
+   cargo fetch --manifest-path vendor/upstream/Cargo.toml
+   scripts/vendored.py compare
    ```
 
    `compare` checks the file against the digest that crates.io gave to that
@@ -98,14 +102,30 @@ its reason in `stops.rs`. Take the change out once and see its line fail.
 
 ### In a hurry
 
-Steps 1 and 2, then build with `WASMKEEP_UPSTREAM_SQLITE=1`. That is the new
-SQLite as published. Say in the release's notes that statements can run past their
-limits again, and do the rest after.
+1. **Take the new SQLite.** Steps 1 and 2 above. If no release of `libsqlite3-sys`
+   has it yet, only SQLite's own files, from the amalgamation on
+   [its download page](https://sqlite.org/download.html), which gives the SHA3-256:
+
+   ```sh
+   scripts/vendored.py amalgamation path/to/sqlite-amalgamation-X.zip SHA3
+   ```
+
+   The version of the crate stays as it is. If an advisory names it, put that
+   advisory in `ignore` of `deny.toml`, with the reason, until the crate is out. (A
+   patch release of SQLite adds no function, so the bindings fit.)
+2. **Build without the changes:** `WASMKEEP_UPSTREAM_SQLITE = "1"` in
+   `.cargo/config.toml`, committed. Every build has the new SQLite as published
+   then, the release's too, and CI accepts that `stops.rs` was read against another.
+3. **Say it in the release's notes:** statements can run past their limits again.
+4. **After the release,** steps 3 to 6 above, `"0"` again, and `AMALGAMATION` deleted
+   with the next version of the crate.
 
 ## What CI checks
 
 - `scripts/vendored.py check`: the digests, and that the build, the advisories and
   `stops.rs` are all about one version.
+- `scripts/vendored.py compare`: every file, and `build.rs` outside our marks,
+  against the crate as Cargo fetched it.
 - `cargo deny` on `../upstream/`: the security advisories. A crate at a path is
   skipped by `cargo deny`, so the build's own lockfile would show none. An advisory
   is known there once it is filed for `libsqlite3-sys`, which can be some days after

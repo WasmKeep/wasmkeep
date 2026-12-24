@@ -128,13 +128,20 @@ const NEVER: u64 = u64::MAX;
 const STOPPED: u64 = u64::MAX - 1;
 
 fn open() -> Db {
+    open_with("memory")
+}
+
+/// With its temporary data there: in a file, a sort's records are in one block
+/// of memory, and written out as they fill it.
+fn open_with(temp_store: &str) -> Db {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Connection::open(dir.path().join("x.db")).unwrap();
     c.execute_batch(
-        "PRAGMA journal_mode = wal; PRAGMA temp_store = memory; PRAGMA foreign_keys = on;
-         PRAGMA synchronous = off; PRAGMA recursive_triggers = on;",
+        "PRAGMA journal_mode = wal; PRAGMA foreign_keys = on; PRAGMA synchronous = off;
+         PRAGMA recursive_triggers = on;",
     )
     .unwrap();
+    c.pragma_update(None, "temp_store", temp_store).unwrap();
     c.execute_batch(SETUP).unwrap();
     let left = Arc::new(AtomicU64::new(NEVER));
     let l = Arc::clone(&left);
@@ -194,8 +201,9 @@ fn a_statement_stopped_anywhere_leaves_what_an_interrupt_leaves() {
     let every = std::env::var_os("WASMKEEP_EVERY_STOP").is_some();
     let mut stops = 0;
     for &sql in STATEMENTS {
-        for in_transaction in [false, true] {
-            let db = open();
+        let runs = [(false, "memory"), (true, "memory"), (true, "file")];
+        for (in_transaction, temp_store) in runs {
+            let db = open_with(temp_store);
             let before = dump(&db.c);
             // Its looks: a number no statement reaches, less what is left.
             let many = 1 << 40;
@@ -218,7 +226,9 @@ fn a_statement_stopped_anywhere_leaves_what_an_interrupt_leaves() {
             // A cursor or a page kept from the time before saves a few looks.
             let ends = |at: u64| at < 4 || at + 12 >= looks;
             for at in (0..looks).filter(|&at| at % step == 0 || ends(at)) {
-                let what = format!("{sql}: look {at} of {looks}, transaction {in_transaction}");
+                let what = format!(
+                    "{sql}: look {at} of {looks}, transaction {in_transaction}, {temp_store}"
+                );
                 if in_transaction {
                     db.c.execute_batch("BEGIN; INSERT INTO log (x) VALUES ('mine')")
                         .unwrap();
@@ -341,27 +351,8 @@ fn a_stop_as_a_query_is_expanded_is_the_answer() {
     assert!(told > 0);
 }
 
-/// How often SQLite looks, in places other than between two opcodes (whose
-/// looks a period of a billion of them leaves out). No time is measured:
-/// each place has its own line, which fails without it. In a build without
-/// the changes, on purpose, none is to look as often: it is one.
-#[test]
-fn each_place_looks() {
-    let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
-    let mut c = Connection::open_in_memory().unwrap();
-    c.execute_batch("PRAGMA temp_store = memory").unwrap();
-    let looks = Arc::new(AtomicU64::new(0));
-    let watch = |c: &mut Connection, period: i32| {
-        let l = Arc::clone(&looks);
-        c.progress_handler(
-            period,
-            Some(move || {
-                l.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-    };
+/// What the queries of [`places`] read.
+fn places_db() -> Connection {
     let numbers = |n: u32| {
         format!("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {n})")
     };
@@ -369,6 +360,7 @@ fn each_place_looks() {
         let pairs = (0..500).map(|i| format!("\"{key}{i}\":1"));
         format!("{{{}}}", pairs.collect::<Vec<_>>().join(","))
     };
+    let c = Connection::open_in_memory().unwrap();
     c.execute_batch(&format!(
         "CREATE TABLE t (a, b);
          {} INSERT INTO t SELECT x * 7919 % 10007, printf('%.*c', 500, 'b') FROM c;
@@ -391,9 +383,15 @@ fn each_place_looks() {
         ))
         .unwrap();
     }
+    c
+}
+
+/// Where SQLite looks: a name, the steps between two looks, a query, and the
+/// looks it takes at least.
+fn places() -> Vec<(&'static str, i32, String, u64)> {
     let many = |what: &str, n: usize| vec![what; n].join(", ");
     let billion = 1_000_000_000;
-    let cases = [
+    vec![
         // 10,000 rows: more than 100,000 comparisons, one look in 128.
         (
             "a sort",
@@ -487,8 +485,31 @@ fn each_place_looks() {
             format!("SELECT {} FROM big", many("v = v || ''", 300)),
             9,
         ),
-    ];
-    for (place, period, sql, at_least) in cases {
+    ]
+}
+
+/// How often SQLite looks, in places other than between two opcodes (whose
+/// looks a period of a billion of them leaves out). No time is measured:
+/// each place has its own line, which fails without it. In a build without
+/// the changes, on purpose, none is to look as often: it is one.
+#[test]
+fn each_place_looks() {
+    let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
+    let mut c = places_db();
+    c.execute_batch("PRAGMA temp_store = memory").unwrap();
+    let looks = Arc::new(AtomicU64::new(0));
+    let watch = |c: &mut Connection, period: i32| {
+        let l = Arc::clone(&looks);
+        c.progress_handler(
+            period,
+            Some(move || {
+                l.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    };
+    for (place, period, sql, at_least) in places() {
         watch(&mut c, period);
         looks.store(0, Ordering::Relaxed);
         let ran = c.prepare(&sql).and_then(|mut s| {
@@ -508,4 +529,193 @@ fn each_place_looks() {
             "{place}: {n} looks, {at_least} asked, built unchanged: {unchanged}"
         );
     }
+}
+
+fn memory_used() -> i64 {
+    // SAFETY: it reads a counter, and may be called at any time.
+    unsafe { rusqlite::ffi::sqlite3_memory_used() }
+}
+
+/// Stopped at a look of each place itself (the period leaves out most of those
+/// between two opcodes), a query answers so, and frees what it had: after the
+/// close, SQLite has no more memory than before. (Of the whole process: each
+/// test has its own.)
+#[test]
+fn a_stop_in_each_place_is_answered_and_frees_all() {
+    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+        return;
+    }
+    let run = |c: &Connection, sql: &str| -> rusqlite::Result<()> {
+        let mut statement = c.prepare(sql)?;
+        let mut rows = statement.query([])?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    };
+    // What SQLite keeps for the process is there from here on.
+    drop(places_db());
+    let before = memory_used();
+    let mut cases = places();
+    // Records of 500 bytes: more than a sort keeps in memory.
+    let large = "SELECT a FROM t ORDER BY b, a".to_owned();
+    cases.push(("a sort written out", 1_000_000_000, large, 0));
+    for temp_store in ["memory", "file"] {
+        let mut c = places_db();
+        c.pragma_update(None, "temp_store", temp_store).unwrap();
+        for (place, period, sql, _) in &cases {
+            // The deepest views are more tables than a join may have.
+            let sql = &sql.replace("FROM v9", "FROM v5");
+            let looks = Arc::new(AtomicU64::new(0));
+            let mut stop_at = |at: u64| {
+                let n = Arc::clone(&looks);
+                n.store(0, Ordering::Relaxed);
+                let look = move || n.fetch_add(1, Ordering::Relaxed) >= at;
+                c.progress_handler(*period, Some(look)).unwrap();
+                run(&c, sql)
+            };
+            // Twice: the first finds out the columns of the views.
+            stop_at(u64::MAX).unwrap();
+            let whole = stop_at(u64::MAX);
+            let n = looks.load(Ordering::Relaxed);
+            whole.unwrap();
+            assert!(n > 0, "{place}");
+            for at in (0..n).step_by(usize::try_from(n / 20).unwrap().max(1)) {
+                let ran = stop_at(at);
+                let hit = looks.load(Ordering::Relaxed);
+                let Err(err) = ran else {
+                    panic!("{place}, {temp_store}: look {at} of {n} not answered ({hit})");
+                };
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(ErrorCode::OperationInterrupted),
+                    "{place}, {temp_store}: look {at} of {n}: {err}"
+                );
+                // And it ends there: hardly a look after that one.
+                assert!(
+                    hit <= at + 4,
+                    "{place}: stopped at {at}, looked {hit} times"
+                );
+            }
+        }
+        c.close().unwrap();
+        assert_eq!(memory_used(), before, "{temp_store}: after the close");
+    }
+}
+
+/// A `COMMIT` that is stopped, with what fts4 and fts5 write only then and a
+/// foreign key that is good only then: all of the transaction is there, or
+/// none, whether the stop lasts or is said once.
+#[test]
+fn a_stopped_commit_is_all_or_nothing() {
+    // As published, SQLite may answer that one was interrupted that is done.
+    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+        return;
+    }
+    let transaction = "BEGIN; PRAGMA defer_foreign_keys = on;
+        INSERT INTO c VALUES (1000, 1000);
+        INSERT INTO f SELECT 'later ' || v FROM p;
+        INSERT INTO g SELECT 'later ' || v FROM p;
+        INSERT INTO p (id, v) VALUES (1000, 'late');";
+    let mut db = open();
+    let before = dump(&db.c);
+    db.c.execute_batch(transaction).unwrap();
+    let many = 1 << 40;
+    db.left.store(many, Ordering::Relaxed);
+    db.c.execute_batch("COMMIT").unwrap();
+    let looks = many - db.left.swap(NEVER, Ordering::Relaxed);
+    let after = dump(&db.c);
+    assert_ne!(before, after);
+    assert!(looks > 0);
+    let (mut committed, mut stopped) = (0, 0);
+    for once in [false, true] {
+        for at in 0..looks {
+            db = open();
+            db.c.execute_batch(transaction).unwrap();
+            db.once.store(once, Ordering::Relaxed);
+            db.left.store(at, Ordering::Relaxed);
+            let ran = db.c.execute_batch("COMMIT");
+            db.left.store(NEVER, Ordering::Relaxed);
+            if !db.c.is_autocommit() {
+                assert!(ran.is_err(), "look {at}: still open");
+                db.c.execute_batch("ROLLBACK").unwrap();
+            }
+            let want = if ran.is_ok() { &after } else { &before };
+            assert!(dump(&db.c) == *want, "look {at}, once {once}: {ran:?}");
+            let whole = "PRAGMA integrity_check";
+            let whole: String = db.c.query_row(whole, [], |r| r.get(0)).unwrap();
+            assert_eq!(whole, "ok", "look {at}, once {once}");
+            *(if ran.is_ok() {
+                &mut committed
+            } else {
+                &mut stopped
+            }) += 1;
+        }
+    }
+    println!("of {looks} looks, twice: {committed} committed, {stopped} stopped");
+}
+
+/// `optimize`, a function, writes as a read runs and commits by itself:
+/// stopped anywhere, its table holds the same rows and is whole.
+#[test]
+fn a_stopped_optimize_leaves_a_whole_index() {
+    let every = std::env::var_os("WASMKEEP_EVERY_STOP").is_some();
+    let sql = "SELECT optimize(g) FROM g LIMIT 1";
+    let rows = |db: &Db| -> String {
+        let all = "SELECT group_concat(docid || a) FROM g";
+        db.c.query_row(all, [], |r| r.get(0)).unwrap()
+    };
+    // More than one segment, so that there is something to merge.
+    let filled = || {
+        let db = open();
+        db.c.execute_batch("INSERT INTO g SELECT 'more ' || v FROM p")
+            .unwrap();
+        db
+    };
+    let many = 1 << 40;
+    let db = filled();
+    let before = rows(&db);
+    db.left.store(many, Ordering::Relaxed);
+    db.c.query_row(sql, [], |_| Ok(())).unwrap();
+    let looks = many - db.left.swap(NEVER, Ordering::Relaxed);
+    assert!(looks > 0);
+    let step = if every { 1 } else { (looks / 100).max(1) };
+    let mut stops = 0;
+    for at in (0..looks).step_by(usize::try_from(step).unwrap()) {
+        let db = filled();
+        let stopped = run(&db, sql, at).is_err();
+        // Its own `RELEASE` was stopped too: the host rolls such a rest back.
+        if !db.c.is_autocommit() {
+            assert!(stopped);
+            db.c.execute_batch("ROLLBACK").unwrap();
+        }
+        assert_eq!(rows(&db), before, "look {at} of {looks}");
+        db.c.execute_batch("INSERT INTO g(g) VALUES ('integrity-check')")
+            .unwrap();
+        stops += usize::from(stopped);
+    }
+    println!("{stops} stops, {looks} looks");
+    assert!(stops > 0);
+}
+
+/// `rank` asks each row for its first match: a look there would be one for
+/// each row, on top of those between two opcodes.
+#[test]
+fn ranking_rows_of_few_matches_pays_for_no_look() {
+    let mut c = places_db();
+    c.execute_batch(
+        "CREATE VIRTUAL TABLE few USING fts5(a);
+         INSERT INTO few SELECT 'word' FROM t;",
+    )
+    .unwrap();
+    let looks = Arc::new(AtomicU64::new(0));
+    let n = Arc::clone(&looks);
+    let look = move || {
+        n.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    c.progress_handler(1_000_000_000, Some(look)).unwrap();
+    let sql = "SELECT rowid FROM few('word') ORDER BY rank LIMIT 1";
+    c.query_row(sql, [], |_| Ok(())).unwrap();
+    // Those of the sort: one in 128 comparisons.
+    let looks = looks.load(Ordering::Relaxed);
+    assert!(looks < 2000, "{looks} looks for 10,000 rows");
 }

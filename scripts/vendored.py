@@ -4,9 +4,17 @@
   scripts/vendored.py check            the files taken from upstream are
                                        upstream's, and every place that names
                                        a version names the same one
-  scripts/vendored.py compare CRATE    the same files against the .crate file
-                                       itself, whose own digest is the one
-                                       that crates.io gave to Cargo.lock
+  scripts/vendored.py compare [CRATE]  the same files, and build.rs but for
+                                       what is marked as ours, against the
+                                       .crate file itself, whose own digest is
+                                       the one that crates.io gave to
+                                       Cargo.lock; by default the one that
+                                       `cargo fetch` keeps
+  scripts/vendored.py amalgamation ZIP SHA3
+                                       take sqlite3.c and its headers from the
+                                       amalgamation of sqlite.org, whose page
+                                       gives the SHA3-256: a fix that no
+                                       release of the crate has yet
   scripts/vendored.py record           write UPSTREAM.sha256 again, after an
                                        update (then run compare)
   scripts/vendored.py sbom FILE        in an SBOM of cargo-cyclonedx, name the
@@ -19,17 +27,21 @@ since a crate at a path is skipped (vendor/libsqlite3-sys/README.md).
 """
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
 import tarfile
 import tomllib
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NAME = 'libsqlite3-sys'
 REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 # Ours, or changed by us: README.md says how.
-OURS = {'README.md', 'UPSTREAM.sha256', 'build.rs', 'stops.rs'}
+OURS = {'AMALGAMATION', 'README.md', 'UPSTREAM.sha256', 'build.rs', 'stops.rs'}
+# What `amalgamation` replaces.
+SQLITE = ['sqlite3.c', 'sqlite3.h', 'sqlite3ext.h']
 CHANGES = f'vendor/{NAME}/stops.rs'
 
 
@@ -45,6 +57,38 @@ def upstream_files(crate):
     """The vendored files that are to be upstream's, by path."""
     files = {p.relative_to(crate).as_posix(): p for p in crate.rglob('*') if p.is_file()}
     return {name: p for name, p in sorted(files.items()) if name not in OURS}
+
+
+def unchanged(root):
+    """Whether every build has SQLite as published (.cargo/config.toml)."""
+    env = tomllib.loads((root / '.cargo/config.toml').read_text())['env']
+    value = env['WASMKEEP_UPSTREAM_SQLITE']
+    if value not in ('0', '1'):
+        raise Wrong(f'.cargo/config.toml: WASMKEEP_UPSTREAM_SQLITE is "0" or "1", not {value!r}')
+    return value == '1'
+
+
+def upstream_build(text):
+    """build.rs as upstream has it: without what is between our marks, but for
+    its own lines, kept there as `//-`."""
+    lines, ours = [], False
+    for line in text.splitlines(keepends=True):
+        mark = line.strip()
+        if mark == '// WasmKeep end':
+            if not ours:
+                raise Wrong('build.rs: a mark ends that did not begin')
+            ours = False
+        elif mark.startswith('// WasmKeep'):
+            if ours:
+                raise Wrong('build.rs: a mark begins in another')
+            ours = True
+        elif not ours:
+            lines.append(line)
+        elif mark.startswith('//-'):
+            lines.append(line.split('//-', 1)[1])
+    if ours:
+        raise Wrong('build.rs: a mark does not end')
+    return ''.join(lines)
 
 
 def recorded(crate):
@@ -100,9 +144,37 @@ def check(root):
     if [(p['version'], p.get('source')) for p in built] != [(version, None)]:
         raise Wrong(f'Cargo.lock: the build does not use the vendored {NAME} {version} alone')
     source_id = one(r'^#define SQLITE_SOURCE_ID +"([^"]+)"', crate / 'sqlite3/sqlite3.c')
-    if one(r'^const SOURCE_ID: &str =\s+"([^"]+)";', crate / 'stops.rs') != source_id:
-        raise Wrong(f'{CHANGES} was read against another SQLite than {source_id}')
+    read = one(r'^const SOURCE_ID: &str =\s+"([^"]+)";', crate / 'stops.rs')
+    if read != source_id and not unchanged(root):
+        raise Wrong(f'{CHANGES} was read against another SQLite than {source_id}: read it again, '
+                    'or have every build without it (.cargo/config.toml)')
     return version
+
+
+def fetched(root):
+    """The .crate file that `cargo fetch` keeps."""
+    version, _ = upstream_release(root)
+    home = pathlib.Path(os.environ.get('CARGO_HOME') or pathlib.Path.home() / '.cargo')
+    found = sorted(home.glob(f'registry/cache/*/{NAME}-{version}.crate'))
+    if not found:
+        raise Wrong(f'no {NAME}-{version}.crate: cargo fetch --manifest-path '
+                    'vendor/upstream/Cargo.toml')
+    return found[0]
+
+
+def amalgamation(root, path, sha3):
+    """SQLite's three files from the archive of sqlite.org."""
+    if hashlib.sha3_256(path.read_bytes()).hexdigest() != sha3.lower():
+        raise Wrong(f'{path}: not the archive with the SHA3-256 {sha3}')
+    crate = root / 'vendor' / NAME
+    with zipfile.ZipFile(path) as archive:
+        for name in SQLITE:
+            found = [n for n in archive.namelist() if n.split('/')[-1] == name]
+            if len(found) != 1:
+                raise Wrong(f'{path}: {len(found)} files named {name}')
+            (crate / 'sqlite3' / name).write_bytes(archive.read(found[0]))
+    (crate / 'AMALGAMATION').write_text(f'{sha3.lower()}  {path.name}\n')
+    record(root)
 
 
 def compare(root, path):
@@ -115,9 +187,14 @@ def compare(root, path):
     with tarfile.open(path) as tar:
         published = {m.name.split('/', 1)[1]: tar.extractfile(m).read()
                      for m in tar.getmembers() if m.isfile()}
+    # Taken from sqlite.org since: `amalgamation` compared them.
+    newer = {f'sqlite3/{n}' for n in SQLITE} if (crate / 'AMALGAMATION').exists() else set()
     for name, file in upstream_files(crate).items():
-        if published.get(name) != file.read_bytes():
+        if name not in newer and published.get(name) != file.read_bytes():
             raise Wrong(f'vendor/{NAME}/{name}: differs from the file in {path.name}')
+    if upstream_build((crate / 'build.rs').read_text()).encode() != published.get('build.rs'):
+        raise Wrong(f'vendor/{NAME}/build.rs: differs from the file in {path.name} outside the '
+                    'marks')
     return version
 
 
@@ -145,6 +222,8 @@ def sbom(root, path):
                      'whether to stop a statement.',
         },
     })
+    if unchanged(root):
+        del found[0]['pedigree']
     for entry in document['dependencies']:
         if entry['ref'] == old:
             entry['ref'] = new
@@ -158,8 +237,14 @@ def main(args):
         match args:
             case ['check']:
                 print(f'vendor/{NAME}: {check(ROOT)}, upstream\'s but for {", ".join(sorted(OURS))}')
-            case ['compare', crate]:
-                print(f'vendor/{NAME}: the files of {NAME} {compare(ROOT, pathlib.Path(crate))}')
+                if unchanged(ROOT):
+                    print('SQLite is built as published, WITHOUT the changes of stops.rs: '
+                          '.cargo/config.toml')
+            case ['compare', *crate] if len(crate) < 2:
+                path = pathlib.Path(crate[0]) if crate else fetched(ROOT)
+                print(f'vendor/{NAME}: the files of {NAME} {compare(ROOT, path)}')
+            case ['amalgamation', archive, sha3]:
+                amalgamation(ROOT, pathlib.Path(archive), sha3)
             case ['record']:
                 record(ROOT)
             case ['sbom', file]:
