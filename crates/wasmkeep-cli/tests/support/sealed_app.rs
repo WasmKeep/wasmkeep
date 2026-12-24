@@ -1,6 +1,6 @@
 //! Seals an app's history in place, as the release that builds ADR 0051 will
 //! leave it: nothing in the product writes a sealed object yet.
-#![allow(unreachable_pub)] // part of three test crates
+#![allow(unreachable_pub)] // part of several test crates
 use std::sync::Arc;
 
 use futures_util::TryStreamExt as _;
@@ -50,6 +50,7 @@ pub async fn seal_app(
 }
 
 /// A new secrets key, and its file in `dir`.
+#[allow(dead_code)] // the server's tests run no command
 pub fn secrets_key(dir: &std::path::Path, name: &str) -> (SecretsKey, std::path::PathBuf) {
     let file = dir.join(name);
     let key = SecretsKey::generate().unwrap();

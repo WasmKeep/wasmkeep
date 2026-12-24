@@ -739,10 +739,11 @@ impl Cluster {
                 if asked != was {
                     tracing::info!(draining = asked, "drain intent changed (ADR 0014)");
                 }
-                // A node that cannot open the secrets drains too (ADR
-                // 0016); `set_secrets_blocked` logs that change.
+                // A node that refuses the app (its secrets do not open, ADR
+                // 0016; its state is encrypted, ADR 0051) drains too: each logs
+                // its change.
                 // A stopping node keeps saying so too.
-                let draining = asked || self.secrets_blocked() || self.stopping();
+                let draining = asked || self.refuses_app() || self.stopping();
                 // Draining, drained and stuck are set by the hand-over;
                 // here only whether the node is asked to drain at all.
                 let state = self.membership.drain_state();
@@ -787,10 +788,11 @@ impl Cluster {
     }
 
     /// Whether the operator asked this node to drain, as last read.
-    /// A node that cannot open the app's secrets drains too (ADR 0016):
-    /// it hands its actors over and takes none.
+    /// A node that cannot open the app's secrets drains too (ADR 0016), as
+    /// one that cannot read or write its encrypted state does (ADR 0051): it
+    /// hands its actors over and takes none.
     pub(crate) fn draining(&self) -> bool {
-        self.secrets_blocked()
+        self.refuses_app()
             || self
                 .control
                 .read()
@@ -843,6 +845,13 @@ impl Cluster {
     pub(crate) fn secrets_blocked(&self) -> bool {
         self.secrets_blocked
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this node runs none of the app's events, whatever its peers do:
+    /// [`Self::secrets_blocked`], or the app's state is encrypted and this node
+    /// is not to touch it (ADR 0051).
+    pub(crate) fn refuses_app(&self) -> bool {
+        self.secrets_blocked() || self.sealing.blocked()
     }
 
     /// Sets [`Self::secrets_blocked`].

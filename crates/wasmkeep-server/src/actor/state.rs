@@ -975,6 +975,10 @@ impl ActorState {
                     "this node cannot open the app's secrets".into(),
                 ));
             }
+            // The same for how its state is encrypted (ADR 0051).
+            if let Some(why) = cluster.sealing().refusal() {
+                return Err(OwnershipError::Refused(why));
+            }
             // Every event and every job that takes the actor for a purpose
             // of its own comes here first, on a hold it finds as on one it
             // acquires: found on a judgement's, it is activity all the same.
@@ -1158,6 +1162,7 @@ impl ActorState {
                             | crate::replica::ReplicaError::Witness(_) => {
                                 OwnershipError::Unavailable(e.to_string())
                             }
+                            crate::replica::ReplicaError::Keys(why) => OwnershipError::Refused(why),
                             _ => OwnershipError::Broken(e.to_string()),
                         })
                     }

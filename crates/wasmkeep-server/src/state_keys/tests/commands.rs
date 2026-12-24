@@ -1593,10 +1593,14 @@ async fn nothing_is_sealed_or_rotated_before_its_release() {
 }
 
 async fn live_node(app: &StateKeys, id: &str, version: &str) {
+    live_node_saying(app, id, version, "take sealed-state").await;
+}
+
+async fn live_node_saying(app: &StateKeys, id: &str, version: &str, words: &str) {
     let now = crate::alarm::now_ms();
     let body = format!(
         "wasmkeep-node 3\nlive test\n{now}\n{id}\nhttp://10.0.0.9:8080\n{version}\nacme/shop\n\n\n\
-         serving\nsecrets\ntake\n"
+         serving\nsecrets\n{words}\n"
     );
     put_at(app, &format!("prod/nodes/{id}"), body.as_bytes()).await;
 }
@@ -1623,6 +1627,9 @@ async fn an_app_is_sealed_once_and_for_good() {
     // A node that does not say what it holds; one of the version before.
     live_node(&app, "n1", &format!("{NEXT}.0")).await;
     refused("do not say which secrets keys they hold").await;
+    // One that has no secrets key, or whose version seals nothing.
+    live_node_saying(&app, "n1", &format!("{NEXT}.0"), "take").await;
+    refused("`sealed-state`").await;
     live_node(&app, "n1", &format!("{}.5", NEXT.previous().unwrap())).await;
     refused("needs every live node at").await;
     let node = StorePath::from("prod/nodes/n1");

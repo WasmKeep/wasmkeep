@@ -6,7 +6,9 @@
   readers without a lease (section 4, "Commands that read without a lease";
   `cluster verify`, `backup create` and `backup verify`), backups that can be
   restored and `actor restore`'s command (section 7) are in the sources. No
-  command seals an app that is not, and no node reads one yet.
+  command seals an app that is not. A node knows how an app stands and opens
+  its history (sections 4, 8 and 9), and seals nothing yet, so it serves no
+  sealed app.
 - Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
   The [roadmap](../../ROADMAP.md) says which release builds it; this
   record calls it "the release that builds it".
@@ -206,12 +208,16 @@ formats/<tenant>/<app>/state-keys-retired/<secrets key id>     # that secrets ke
   `current` moves with If-Match, as secrets' `current` does. Nodes seal new
   objects under the key it names; they open an object under whichever data key
   its header names. They read it at start; **at each lease epoch, before
-  anything is sealed in it** (section 8); and together with the app's six
-  other keys, when the app's change marker (`apps/<tenant>/<app>/changed`)
-  changed and once a minute whatever the marker says. Every writer of
-  `current` rewrites the marker after it, as the writers of the six do. No
-  command counts on a delay: one that needs every node to have seen a change
-  waits until each live node says so in its heartbeat (section 9).
+  anything is sealed in it** (section 8); and when the app's change marker
+  (`apps/<tenant>/<app>/changed`) changed. Of a sealed app they also read it,
+  and the key it names, together with the app's six other keys, once a minute
+  whatever the marker says. Of an app that is not sealed they do not, so that
+  it pays nothing at rest: a marker that was lost then only delays the command
+  that seals the app, which waits for the nodes and writes the marker again
+  while it does. Every writer of `current` rewrites the marker after it, as the
+  writers of the six do. No command counts on a delay: one that needs every
+  node to have seen a change waits until each live node says so in its
+  heartbeat (section 9).
 
 A data key is only ever input to HKDF, each use with a label of its own: no
 cipher and no other hash is given it.
@@ -1001,8 +1007,17 @@ it seals a run again.
 - **Failing closed.** A node of a sealed app with no secrets key, with
   `--no-secrets`, or without a key that opens the current data key:
   refuses the app's events with 503, stops claiming its actors as a
-  draining node does, and reports not ready, naming the key id it lacks.
-  It never writes a plain object for a sealed app.
+  draining node does, and reports not ready. Its log and its heartbeat
+  (`cluster status`) name the key id it lacks; the 503 does not. It never
+  writes a plain object for a sealed app. A version that opens sealed history
+  and does not seal what it writes yet is refused the same way, whatever key it
+  has.
+
+  A read that the credentials are denied says nothing of what is there. At a
+  lease epoch it refuses the app, naming the permission: S3 answers so for an
+  absent object too, to whoever may not list. Later, a sealed app is refused
+  after 30 s of it, and one that was not sealed at the last epoch goes on until
+  the next. A bucket that does not answer refuses only what is being acquired.
 
 - **Files.** `state seal` refuses an app whose deployed version uses files
   unless it is given `--files-stay-plain`, and says what that means.
@@ -1045,7 +1060,8 @@ it seals a run again.
     is further on than what was written, it refuses the app when it starts
     (rule 2 below), naming both lines and the mark's file. The operator who
     is sure of the line that was written removes that one file while the node
-    is stopped; nothing else clears a mark. The command says so beforehand.
+    is stopped; but for a restore of the whole app (rule 2), nothing else
+    clears a mark. The command says so beforehand.
 
   A heartbeat is an object of the bucket too. Whoever can write there can add
   a report that makes the command write a stricter line than there was. Taking
@@ -1078,6 +1094,17 @@ requests that build the parts they concern:
    absent included. It refuses it also when `current` is absent and anything
    else is under `state-keys/`.
 
+   The mark is `state-keys-seen/<tenant>/<app>` at the top of the data
+   directory, not in the app's folder there, which `deploy --recreate` has a
+   node remove. It names the bucket prefix and the restore of the whole app
+   (the marker `restored`) that it was made under. Once another restore's
+   marker is there it counts no more: a run of before a rotation, restored where
+   the app was lost, starts from an older line, and that is right. No marker, as
+   after `app delete`, changes nothing, since the data keys and `current` outlive
+   the app: created again, it is still sealed, and its nodes still need the
+   secrets key. So whoever can write both an older `current`
+   and that marker gets past the mark, as they do with a fresh node.
+
    A node that never saw the app cannot tell. So whoever meets a **sealed
    object while `current` is absent, `none` or `unused`** treats the app as
    broken, not that object alone: it refuses the app, names the object, says
@@ -1085,7 +1112,11 @@ requests that build the parts they concern:
    under `formats/<tenant>/<app>/state-keys/`, and that a backup carries
    them. It has read the object's first bytes anyway. One sealed object put
    into an app that was never sealed therefore stops that app: accepted,
-   since the error names the object and the refusal ends once it is gone.
+   since the error names the object and the refusal ends once it is gone. No
+   command of ours leaves one there when it is stopped: a restore writes the
+   keys and `current` before any history, and neither an undo nor an abort
+   takes them back. Another tool that copies the bucket does, until it has
+   copied `formats/`: no node may start on the copy before it is complete.
 3. **These records are as strong as the bucket's permissions, and little
    more.** The MAC keeps a bucket writer from making a line; it does not keep
    them from putting an old one back, or from deleting it, which rule 2
@@ -1127,8 +1158,11 @@ Three rows in the gate table (ADR 0043, section 2):
   word with the first node that announces it.
 - **The heartbeat** gains appended lines, under the table's "extend"
   rule (no gate): the secrets key ids this node holds (ids only), and per
-  app the data key number it seals under and the furthest `current` it saw
-  (its number, oldest number and use). ADR 0016 had no such line; the
+  app the data key numbers it opened, the furthest `current` it saw (its
+  number, oldest number and use), and, if it refuses the app, why and which
+  secrets key it lacks. The number it seals under joins them with the writers.
+  A node writes the line, and the word, only once its version seals state, or
+  after it met a sealed object. ADR 0016 had no such line; the
   commands of sections 7 and 8 need it to refuse instead of turning a
   node into a 503.
 - **Before opt-in**, nothing differs: a mixed cluster across the release

@@ -9,10 +9,14 @@
 //! All of it refuses until [`STATE_SEALING_BUILT`], before it reads or writes
 //! anything. What is still to be built before that turns:
 //!
-//! - asking the nodes. A heartbeat does not say yet which secrets keys a node
-//!   holds, which data key it seals under, nor the furthest `current` it saw.
-//!   Until it does, everything here takes a live node for one that is not
-//!   ready, or that saw a later line, and refuses beside it. Once it does: a
+//! - asking the nodes. A heartbeat says which secrets keys a node holds, the
+//!   data keys it opened and the furthest `current` it saw
+//!   (`wasmkeep_cluster::sealed_state`), not yet which one it seals under, and
+//!   nothing here reads it. Until then, everything here takes a live node for
+//!   one that is not ready, or that saw a later line, and refuses beside it.
+//!   A command that waits for the nodes writes the app's change marker again
+//!   while it does: of an app that is not sealed they read `current` only when
+//!   the marker moved. Once it reads them: a
 //!   rewrite runs beside live nodes, is also allowed over an
 //!   authentic line that is [behind](Current::is_behind) what a live node saw,
 //!   and writes the highest of each field that live nodes report, `sealed-only`

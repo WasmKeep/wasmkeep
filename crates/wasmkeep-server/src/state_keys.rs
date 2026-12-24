@@ -546,7 +546,7 @@ pub enum Use {
 impl Use {
     const ALL: [Self; 3] = [Self::Unused, Self::Sealed, Self::SealedOnly];
 
-    const fn word(self) -> &'static str {
+    pub(crate) const fn word(self) -> &'static str {
         match self {
             Self::Unused => "unused",
             Self::Sealed => "sealed",
@@ -579,6 +579,26 @@ impl Current {
     #[must_use]
     pub fn is_behind(&self, seen: &Self) -> bool {
         self.number < seen.number || self.oldest < seen.oldest || self.used < seen.used
+    }
+
+    /// The line without its MAC.
+    pub(crate) fn shown(self) -> String {
+        self.text()
+    }
+
+    /// Reads [`Self::shown`].
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split(' ');
+        let current = Self {
+            number: parse_object_name(words.next()?)?,
+            oldest: parse_object_name(words.next()?)?,
+            used: {
+                let word = words.next()?;
+                Use::ALL.into_iter().find(|used| used.word() == word)?
+            },
+        };
+        let whole = words.next().is_none() && current.oldest <= current.number;
+        whole.then_some(current)
     }
 
     fn text(self) -> String {
@@ -627,18 +647,11 @@ impl Line {
 
     fn decode(body: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(body).ok()?.strip_suffix('\n')?;
-        let mut words = text.split(' ');
-        let current = Current {
-            number: parse_object_name(words.next()?)?,
-            oldest: parse_object_name(words.next()?)?,
-            used: {
-                let word = words.next()?;
-                Use::ALL.into_iter().find(|used| used.word() == word)?
-            },
-        };
-        let mac = unhex(words.next()?)?;
-        let whole = words.next().is_none() && current.oldest <= current.number;
-        whole.then_some(Self { current, mac })
+        let (current, mac) = text.rsplit_once(' ')?;
+        Some(Self {
+            current: Current::parse(current)?,
+            mac: unhex(mac)?,
+        })
     }
 
     fn check(&self, key: &DataKey, place: &Place<'_>) -> Result<(), StateKeyError> {
@@ -694,6 +707,10 @@ pub enum Glance {
     /// How the app stands, as written.
     Stands(Current),
 }
+
+/// How an app stands, and the data key that its line names, or why that does
+/// not open: see [`StateKeys::stand`].
+pub(crate) type Stand = (Current, Result<DataKey, StateKeyError>);
 
 /// An app's data keys in the bucket.
 #[derive(Debug, Clone)]
@@ -766,6 +783,38 @@ impl StateKeys {
                 decode_current(&body)?.map_or(Glance::NoKey, |line| Glance::Stands(line.current))
             }
         })
+    }
+
+    /// How the app stands for a node, and the data key that `current` names,
+    /// which proves it; or why that does not open. `None`: the app has no data
+    /// key. `whole` is [`Self::current`]'s read, and without it
+    /// [`Self::glance`]'s: an absent line is then `None`, whatever is beside it.
+    ///
+    /// # Errors
+    /// The bucket's, and what is wrong with the line alone.
+    pub(crate) async fn stand(
+        &self,
+        keys: &[SecretsKey],
+        whole: bool,
+    ) -> Result<Option<Stand>, StateKeyError> {
+        let line = if whole {
+            self.current_version().await?.0
+        } else {
+            match self.fetch(CURRENT).await? {
+                Some((body, _)) => decode_current(&body)?,
+                None => None,
+            }
+        };
+        let Some(line) = line else {
+            return Ok(None);
+        };
+        // Who has no key has nothing to ask for an app that is not sealed.
+        let key = if keys.is_empty() && line.current.used == Use::Unused {
+            Err(StateKeyError::NoSecretsKey)
+        } else {
+            answered(self.check(keys, &line).await)?
+        };
+        Ok(Some((line.current, key)))
     }
 
     /// [`Self::current`], and the version of the object, if it is there.

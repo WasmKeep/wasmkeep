@@ -77,6 +77,7 @@ pub mod removal;
 pub mod replication;
 pub mod restore_fence;
 pub mod restore_wait;
+pub mod sealed_state;
 pub mod state_root;
 pub mod store;
 pub mod takeover;

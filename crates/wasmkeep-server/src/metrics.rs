@@ -1857,7 +1857,7 @@ pub(crate) const FRONT_CALL_OUTCOMES: [&str; 4] = ["ok", "busy", "timeout", "fai
 /// [`crate::ActorService::not_ready`], of the cluster's readiness and the
 /// words of a stopped node. A reason not listed here is still rendered
 /// while it holds; a test keeps the list complete.
-pub(crate) const NOT_READY_REASONS: [&str; 22] = [
+pub(crate) const NOT_READY_REASONS: [&str; 23] = [
     "shutting down",
     "checking that no other process runs with this node id",
     "another process runs with this node id",
@@ -1880,6 +1880,7 @@ pub(crate) const NOT_READY_REASONS: [&str; 22] = [
     "disk almost full",
     "cannot apply the deployed version",
     "cannot open the app's secrets",
+    "cannot serve the app's encrypted state",
 ];
 
 impl Metrics {

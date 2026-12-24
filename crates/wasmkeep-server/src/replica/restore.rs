@@ -6,6 +6,7 @@
 //! [`list_listed`].
 
 use super::*;
+use crate::cluster::sealing::NotOpened;
 use wasmkeep_storage::files::MadeWay;
 use wasmkeep_storage::files::sidecar::Sidecar;
 
@@ -1136,7 +1137,7 @@ impl Replica {
             }
         }
         replica.checksum = replica
-            .download(&plan, &keys, &sizes, cluster.restore_budget, floor)
+            .download(&plan, &keys, &sizes, cluster, floor)
             .await?;
         Ok(replica)
     }
@@ -1213,7 +1214,7 @@ impl Replica {
         plan: &Plan,
         listed: &[String],
         sizes: &std::collections::HashMap<String, u64>,
-        budget: std::time::Duration,
+        cluster: &Cluster,
         floor: Option<&Requirement>,
     ) -> Result<DbChecksum, ReplicaError> {
         let mut keys = Vec::with_capacity(plan.segments.len() + 1);
@@ -1248,7 +1249,7 @@ impl Replica {
         // The time its reads are allowed; the deadline is moved back,
         // below, by what does not count against it ([`RESTORE_BUDGET`]).
         let allowed = restore_time(
-            budget,
+            cluster.restore_budget,
             keys.len(),
             keys.iter()
                 .map(|key| sizes.get(key).copied().unwrap_or(0))
@@ -1317,10 +1318,12 @@ impl Replica {
                 let task = tokio::spawn(async move {
                     turn.take().await?;
                     let read = std::time::Instant::now();
+                    // A sealed one is that much longer than its LTX file,
+                    // which is held to the limit once it is known to be one.
                     let got = bounded_get(
                         &store,
                         &location,
-                        max_object,
+                        max_object.saturating_add(crate::sealed::OVERHEAD as u64),
                         max,
                         listed,
                         &its_time,
@@ -1404,15 +1407,37 @@ impl Replica {
             let bytes = read.map_err(|e| ReplicaError::Local(e.to_string()))??;
             ahead = ahead.saturating_sub(size);
             let applying = tokio::time::Instant::now();
+            // Opened as the object this actor's plan asks for, whatever answered
+            // (ADR 0051). Only a sealed object may have to wait for the bucket
+            // here, for a key.
+            let path = StorePath::from(format!("{}{key}", self.prefix));
+            let sealing = cluster.sealing();
+            let name = || {
+                let actor = wasmkeep_storage::encode_segment(self.address.name());
+                let class = self.address.class();
+                crate::sealed::ObjectName::history(cluster.state_root(), class, &actor, &key)
+            };
+            let opening = sealing
+                .prepare(cluster.lease_epoch(), name, &path, &bytes, max_object)
+                .await?;
+            let number = opening.number();
             let applied = tokio::task::spawn_blocking(move || {
+                let (ltx, put_back) = opening.open(bytes)?;
+                if put_back {
+                    return Ok((restorer, true));
+                }
                 restorer
-                    .apply(&bytes)
-                    .map(|()| restorer)
+                    .apply(&ltx)
+                    .map(|()| (restorer, false))
                     .map_err(|e| ReplicaError::Restore(format!("{key}: {e}")))
             })
             .await
             .map_err(|e| ReplicaError::Local(e.to_string()))?;
-            restorer = applied?;
+            let (applied, put_back) = applied?;
+            if put_back {
+                return Err(sealing.put_back(&path, number).into());
+            }
+            restorer = applied;
             if let Some(slot) = chain.get_mut(applied_objects) {
                 slot.1 = Some(restorer.checksum().value());
             }
@@ -1480,4 +1505,15 @@ pub(super) fn on_history(chain: &[(SegmentId, Option<u64>)], at: &Sidecar) -> bo
     chain.iter().any(|(id, sum)| {
         (id.generation, id.txid) == (at.generation, at.txid) && *sum == Some(at.checksum)
     })
+}
+
+impl From<NotOpened> for ReplicaError {
+    fn from(e: NotOpened) -> Self {
+        match e {
+            // As an LTX file whose checksum is wrong: never "no object".
+            NotOpened::Corrupt(why) => Self::Restore(why),
+            NotOpened::Refused(why) => Self::Keys(why),
+            NotOpened::Bucket(why) => Self::Bucket(why),
+        }
+    }
 }

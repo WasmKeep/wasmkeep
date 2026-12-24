@@ -736,7 +736,8 @@ impl LeaseHold {
         if let Some(why) = cluster.app_refusal() {
             return Err(OwnershipError::Refused(why.into()));
         }
-        cluster.format_gate(epoch).await?;
+        // Side by side: neither waits for the other's answer.
+        tokio::try_join!(cluster.format_gate(epoch), cluster.sealing_gate(epoch))?;
         if let Some((left, why)) = cluster.pending.cooldown(&key) {
             let what = match why {
                 Cooldown::Visibility => "the actor's recorded head was not visible in the bucket",
