@@ -213,7 +213,7 @@ pub(crate) fn run(options: DevOptions) -> anyhow::Result<()> {
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(options.listen)
             .await
-            .with_context(|| format!("binding {}", options.listen))?;
+            .map_err(|e| crate::bind_error(e, options.listen, "--listen"))?;
         let addr = listener.local_addr()?;
         for p in &projects {
             tracing::info!(

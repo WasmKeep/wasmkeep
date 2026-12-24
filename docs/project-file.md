@@ -2,8 +2,9 @@
 
 `wasmkeep.toml` describes an app: its front, its classes, who may reach
 each class, their configuration files and required names, and how each
-part is built. `wasmkeep deploy` deploys exactly what it says, and
-`wasmkeep dev` runs it locally the way a node runs the deployed version.
+part is built. `wasmkeep deploy` deploys exactly what it says,
+`wasmkeep serve --project` serves it on one node without a bucket (from 0.19),
+and `wasmkeep dev` runs it locally the way a node runs the deployed version.
 The decision and its reasons are in
 [ADR 0026](adr/0026-the-project-file.md).
 
@@ -364,6 +365,17 @@ file. A rollback that would make a class more open (from a file's
 **Builds run commands from the file**, as yourself, as `make` or `npm
 run` would: run `wasmkeep deploy` or `dev` only on a `wasmkeep.toml` you
 would run as a script.
+
+## `wasmkeep serve --project`
+
+```bash
+wasmkeep serve --project .
+```
+
+Serves the app on one node without a bucket, from the components already built,
+under the file's tenant and app: [one server](deploy/single-node.md) has the
+whole of it, and
+[what each key means there](deploy/single-node.md#what-the-file-means-here).
 
 ## `wasmkeep dev`
 

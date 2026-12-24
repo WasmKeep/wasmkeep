@@ -15,6 +15,17 @@ pub(super) struct ServeArgs {
     /// given; refused with --app, whose front comes with its deploy.
     component: Option<PathBuf>,
 
+    /// Serve a project file on this one node, without a bucket: PATH is
+    /// `wasmkeep.toml` or its directory. The app is what the file says, under
+    /// its own name; a class without `access` is `internal`. Nothing is built.
+    /// Values come from the file's `config`, --env and --front-env, never from
+    /// `.env.local`. A key that needs a bucket or a second node stops the
+    /// start (docs/deploy/single-node.md).
+    #[arg(long, value_name = "PATH", conflicts_with_all = [
+        "component", "actors", "app", "node_file", "bucket", "node_id", "access", "writes",
+    ])]
+    pub(super) project: Option<PathBuf>,
+
     /// Actor class served at /actor/<CLASS>/<name>/..., as CLASS=PATH to a
     /// component implementing the wasmkeep:actor world. Repeatable.
     #[arg(long = "actor", value_name = "CLASS=PATH", value_parser = parse_actor)]
@@ -573,6 +584,16 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         )
         .map_err(anyhow::Error::msg)?,
     };
+    // Without a bucket, the project file is the app (docs/deploy/single-node.md).
+    let project = match args.project.as_deref() {
+        Some(path) => Some(serve_project::read(path)?),
+        None => None,
+    };
+    let has_front = project
+        .as_ref()
+        .map_or(args.component.is_some() || args.app.is_some(), |p| {
+            p.front.is_some()
+        });
     // With --app the front comes from the deploy only (ADR 0023), whatever
     // is deployed: refused before anything is read or compiled.
     if let (Some((tenant, name)), Some(path)) = (&args.app, &args.component) {
@@ -587,8 +608,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         "--env _front=...: --env takes classes; give the front's values with --front-env FILE"
     );
     anyhow::ensure!(
-        args.front_env.is_empty() || args.component.is_some() || args.app.is_some(),
-        "--front-env: no front is served (give a component, or --app)"
+        args.front_env.is_empty() || has_front,
+        "--front-env: no front is served (give a component, --app, or a project file with one)"
     );
     // Read and checked before anything else is: a build without the
     // connector refuses them, naming the release that carries it.
@@ -597,8 +618,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         refuse_unbuilt_connections("--connection")?;
     }
     anyhow::ensure!(
-        args.component.is_some() || !args.actors.is_empty() || args.app.is_some(),
-        "nothing to serve: give a component, --actor CLASS=PATH, --app, or a mix"
+        args.component.is_some()
+            || !args.actors.is_empty()
+            || args.app.is_some()
+            || project.is_some(),
+        "nothing to serve: give --project PATH (a wasmkeep.toml), --app with --bucket, or a \
+         component, --actor CLASS=PATH, or both"
     );
     anyhow::ensure!(
         args.bucket.is_none() || args.node_id.is_some() || args.app.is_some(),
@@ -627,11 +652,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         ..RuntimeConfig::default()
     })?;
     let pool = runtime.max_instances() as usize;
-    let serves_actors = !args.actors.is_empty() || args.app.is_some();
-    let serves_front = args.component.is_some() || args.app.is_some();
+    let serves_actors = !args.actors.is_empty() || args.app.is_some() || project.is_some();
+    let serves_front = args.component.is_some() || args.app.is_some() || project.is_some();
     anyhow::ensure!(
-        args.max_front_requests.is_none() || serves_front,
-        "--max-front-requests: no front is served (give a component, or --app)"
+        args.max_front_requests.is_none() || has_front,
+        "--max-front-requests: no front is served (give a component, --app, or a project file \
+         with one)"
     );
     let front_requests =
         front_requests(args.max_front_requests, pool, serves_front, serves_actors)?;
@@ -721,10 +747,11 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         &args.outbound_ca,
     )?
     .on_node(
-        &args
-            .app
-            .as_ref()
-            .map_or_else(|| "default".to_owned(), |(t, a)| format!("{t}/{a}")),
+        &match (&args.app, &project) {
+            (Some((t, a)), _) => format!("{t}/{a}"),
+            (None, Some(p)) => format!("{}/{}", p.tenant, p.name),
+            (None, None) => "default".to_owned(),
+        },
         &told_addresses(&args),
     );
     if !egress.allow.is_empty() {
@@ -762,7 +789,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     let mut follow_secrets = None;
     // The same keys open the app's encrypted state (ADR 0051).
     let mut state_secrets = Vec::new();
-    if !args.actors.is_empty() || args.app.is_some() {
+    if serves_actors {
         let mut classes = Vec::new();
         for (class, path) in &args.actors {
             let (component, wasm) = load(path)?;
@@ -914,6 +941,17 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             tracing::info!(app = %format!("{tenant}/{name}"), version = %current.version, seq = current.seq, "serving the deployed version");
             follow = Some((app_ref, current.seq));
         }
+        if let Some(project) = &project {
+            // Files with secrets, never served as assets.
+            let never: Vec<PathBuf> = (args.env.iter().map(|(_, file)| file))
+                .chain(&args.front_env)
+                .chain(args.connection.iter().map(|(_, file)| file))
+                .cloned()
+                .collect();
+            classes = serve_project::configure(project, &mut config, &never, |wasm| {
+                Ok(cache.get_or_compile(wasm)?)
+            })?;
+        }
         // After the deployed classes are known: --env and --access may name
         // those too (classes a later deploy adds cannot be named yet).
         let served: Vec<&str> = classes.iter().map(|(c, _, _)| c.as_str()).collect();
@@ -921,6 +959,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         // starting; its values reach it if a deploy brings it back.
         config.env = load_env(&args.env, &served, deployed_rules.is_none())?;
         match deployed_rules {
+            // Its rules and modes are the file's.
+            None if project.is_some() => {}
             None => {
                 config.access = access_rules(&args.access, &served)?;
                 (config.batched, config.peer_held) = serve_writes(&args.writes, &served, false)?;
@@ -1064,7 +1104,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         }
         // With --app the front is the deployed version's, swapped with its
         // classes: none until a version brings one (ADR 0023).
-        if args.app.is_some() {
+        if args.app.is_some() || project.is_some() {
             app.front = Some(
                 HttpComponent::deployed(&service)
                     .with_egress(egress.clone())
@@ -1082,7 +1122,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
 
     rt.block_on(async move {
         let listener = wasmkeep_server::bind_port(args.listen)
-            .with_context(|| format!("binding {}", args.listen))?;
+            .map_err(|e| bind_error(e, args.listen, "--listen"))?;
         if let Some(http) = &app.front {
             // Not while its required values are not set (it answers 503
             // without running then): it would run without them.

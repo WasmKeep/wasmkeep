@@ -590,7 +590,8 @@ decides its history when the bucket is empty. Start the node that holds the
 existing databases first, and let it serve each actor once, before adding
 nodes. A database replaced by mistake can be recovered from `.replaced`
 (or a numbered `.replaced.<n>`), until the actor is deleted, so copy it
-elsewhere before then.
+elsewhere before then. This is how an app that ran on one server without a
+bucket gets one ([add a bucket](deploy/single-node.md#5-add-a-bucket)).
 
 ## Try it locally
 

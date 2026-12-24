@@ -29,6 +29,7 @@ mod sealed_app;
 mod secrets_cmd;
 mod serve;
 mod serve_many;
+mod serve_project;
 mod state_cmd;
 mod status;
 mod upgrade_cmd;
@@ -1257,6 +1258,21 @@ pub(crate) async fn check_layout_async(
         )),
         Ok(Ok(migrated)) => Ok(migrated),
     }
+}
+
+/// Why a listener could not take `addr`, and what to do when another
+/// program has the port: `flag` names it.
+fn bind_error(e: std::io::Error, addr: SocketAddr, flag: &str) -> anyhow::Error {
+    let what = format!("binding {addr}");
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        return anyhow::Error::from(e).context(format!(
+            "{what}: another program uses port {} (another `wasmkeep dev` or `serve`?): stop it, \
+             or choose another port with {flag} {}:PORT",
+            addr.port(),
+            addr.ip()
+        ));
+    }
+    anyhow::Error::from(e).context(what)
 }
 
 #[cfg(test)]

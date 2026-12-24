@@ -175,7 +175,7 @@ server {
 
 Open-source nginx has no active health checks: pair it with an external
 check of `/_wasmkeep/ready`, or use HAProxy. **Caddy** is the simplest for
-one node (see [one server](single-node.md#3-put-a-reverse-proxy-in-front));
+one node (see [one server](single-node.md#4-put-a-reverse-proxy-in-front));
 for a cluster its `lb_policy uri_hash` hashes the whole URI, so requests to
 different paths of one actor may land on different nodes (correct, with a
 forwarding hop).

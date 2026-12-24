@@ -81,7 +81,7 @@ fi
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-cluster --test s3 --locked
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-cli --locked --no-capture \
   --test failover --test cluster_tls --test cluster_status --test deploy_config --test cluster_diagnose \
-  --test actor_list --test state_keys --test sealed_readers --test sealed_backup
+  --test actor_list --test state_keys --test sealed_readers --test sealed_backup --test serve_project
 
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --test cluster --locked -E 'test(::s3_)'
 
