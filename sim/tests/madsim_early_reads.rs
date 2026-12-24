@@ -281,7 +281,11 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
             let listed = reader.list().await;
             let plan = plan_of(&listed);
             let mut early = EarlyObjects::new();
-            for (n, key) in (0..).zip(keys_of(&plan, &listed)) {
+            let mut keys = keys_of(&plan, &listed);
+            if !plan.segments.is_empty() {
+                keys.pop();
+            }
+            for (n, key) in (0..).zip(keys) {
                 if n >= most {
                     break;
                 }
@@ -342,6 +346,11 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
         } else {
             (&listed, &plan)
         };
+        // The last segment of a chain is read, whatever was read early.
+        let last = keys_of(restored, from).pop();
+        if let Some(last) = last.filter(|_| !restored.segments.is_empty()) {
+            early.leave(&last);
+        }
         let mut applied = Vec::new();
         for key in keys_of(restored, from) {
             let now = if variant == Variant::NotCompared {

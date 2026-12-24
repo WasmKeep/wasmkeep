@@ -1350,6 +1350,56 @@ impl Replica {
         // Its clock starts here, with its first read: creating the file
         // above is local work, not a wait for the bucket.
         let mut deadline = tokio::time::Instant::now() + allowed;
+        // Asks the bucket for one object, `ahead` the bytes read ahead with it.
+        let ask = |key: String, ahead: u64| {
+            let listed = sizes.get(&key).copied();
+            let size = listed.unwrap_or(0);
+            let store = Arc::clone(&self.store);
+            let location = StorePath::from(format!("{}{key}", self.prefix));
+            // Its time counts every byte read alongside it.
+            let time = Arc::new(ReadTime::new(ahead, Some(Arc::clone(&in_flight))));
+            let (has, has_turn) = tokio::sync::watch::channel(false);
+            let its_time = Arc::clone(&time);
+            let mut turn = Turn::new(size, Arc::clone(&in_flight), has, Arc::clone(&self.app));
+            let task = tokio::spawn(async move {
+                turn.take().await?;
+                let read = std::time::Instant::now();
+                // A sealed one is that much longer than its LTX file,
+                // which is held to the limit once it is known to be one.
+                let got = bounded_get(
+                    &store,
+                    &location,
+                    max_object.saturating_add(crate::sealed::OVERHEAD as u64),
+                    max,
+                    listed,
+                    &its_time,
+                    Some(&mut turn),
+                )
+                .await;
+                crate::metrics::METRICS
+                    .restore_read_seconds
+                    .observe(read.elapsed());
+                got
+            });
+            Reading {
+                key,
+                size,
+                has_turn: Some(has_turn),
+                time,
+                task: AbortOnDrop(task),
+            }
+        };
+        // The last segment of a chain is never one read early: no checksum
+        // after it would tell that it is another one from the same state. It is
+        // asked for now, while the early objects are applied.
+        let mut last = None;
+        if let Some(early) = early.as_mut()
+            && !plan.segments.is_empty()
+            && let Some(key) = keys.last()
+        {
+            early.leave(key);
+            last = Some(ask(key.clone(), sizes.get(key).copied().unwrap_or(0)));
+        }
         // Reads on tasks of their own, so they go on while an object is
         // applied; aborted if the restore ends early.
         let mut pending = keys.into_iter().peekable();
@@ -1362,6 +1412,13 @@ impl Replica {
             while let Some(key) = pending.peek() {
                 let listed = sizes.get(key).copied();
                 let size = listed.unwrap_or(0);
+                if let Some(asked_first) = last.take_if(|last| last.key == *key) {
+                    pending.next();
+                    ahead = ahead.saturating_add(size);
+                    asked += 1;
+                    reading.push_back(asked_first);
+                    continue;
+                }
                 let there = metas
                     .get(key.as_str())
                     .filter(|meta| meta.size <= max_object)
@@ -1384,40 +1441,7 @@ impl Replica {
                 let key = pending.next().unwrap_or_default();
                 ahead = ahead.saturating_add(size);
                 asked += 1;
-                let store = Arc::clone(&self.store);
-                let location = StorePath::from(format!("{}{key}", self.prefix));
-                // Its time counts every byte read alongside it.
-                let time = Arc::new(ReadTime::new(ahead, Some(Arc::clone(&in_flight))));
-                let (has, has_turn) = tokio::sync::watch::channel(false);
-                let its_time = Arc::clone(&time);
-                let mut turn = Turn::new(size, Arc::clone(&in_flight), has, Arc::clone(&self.app));
-                let task = tokio::spawn(async move {
-                    turn.take().await?;
-                    let read = std::time::Instant::now();
-                    // A sealed one is that much longer than its LTX file,
-                    // which is held to the limit once it is known to be one.
-                    let got = bounded_get(
-                        &store,
-                        &location,
-                        max_object.saturating_add(crate::sealed::OVERHEAD as u64),
-                        max,
-                        listed,
-                        &its_time,
-                        Some(&mut turn),
-                    )
-                    .await;
-                    crate::metrics::METRICS
-                        .restore_read_seconds
-                        .observe(read.elapsed());
-                    got
-                });
-                reading.push_back(Reading {
-                    key,
-                    size,
-                    has_turn: Some(has_turn),
-                    time,
-                    task: AbortOnDrop(task),
-                });
+                reading.push_back(ask(key, ahead));
             }
             let Some(Reading {
                 key,

@@ -96,6 +96,13 @@ impl Early {
     }
 }
 
+impl Early {
+    /// The object at `key` is read again whatever was read early.
+    pub(super) fn leave(&mut self, key: &str) {
+        self.0.leave(key);
+    }
+}
+
 fn shown(meta: &object_store::ObjectMeta) -> Shown {
     Shown {
         size: meta.size,
@@ -181,7 +188,12 @@ async fn read(
         listed.into_iter().collect();
     let mut room = ACTOR_BYTES;
     // In the order they are applied; one too large leaves its place to others.
-    let wanted: Vec<(String, object_store::ObjectMeta)> = plan_keys(&plan, &keys)?
+    // Not the last segment, which the restore reads itself.
+    let mut in_order = plan_keys(&plan, &keys)?;
+    if !plan.segments.is_empty() {
+        in_order.pop();
+    }
+    let wanted: Vec<(String, object_store::ObjectMeta)> = in_order
         .into_iter()
         .filter_map(|key| {
             let meta = metas.get(&key)?.clone();

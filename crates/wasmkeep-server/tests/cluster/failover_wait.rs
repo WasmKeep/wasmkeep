@@ -788,7 +788,8 @@ async fn written_after_the_death(duo: &mut Duo, meanwhile: impl AsyncFnOnce(&Duo
         let r = send(duo.a(), "POST", path, "").await;
         assert_eq!(r.status, 200, "{}", r.body);
     }
-    let objects = actor_keys(&duo.shared, "early").await.len() as u64;
+    // All but the last segment.
+    let objects = actor_keys(&duo.shared, "early").await.len() as u64 - 1;
     duo.kill_a().await;
     let started = std::time::Instant::now();
     let mut meanwhile = Some(meanwhile);
@@ -822,6 +823,12 @@ async fn a_restore_uses_the_history_read_while_its_owner_was_suspected() {
         early_objects(duo.metrics, "used").await,
     );
     assert_eq!(used, read, "of {read} objects read early");
+    // The last segment alone was read by the restore.
+    let page = get_raw(duo.metrics, "/metrics").await.1;
+    let read = page
+        .lines()
+        .find_map(|l| l.strip_prefix("wasmkeep_restore_read_seconds_count "));
+    assert_eq!(read.unwrap().trim(), "1");
 }
 
 /// Objects written again under their keys since they were read early: the

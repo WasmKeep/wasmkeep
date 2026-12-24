@@ -53,6 +53,11 @@ impl<T> EarlyObjects<T> {
         (shown.etag.is_some() && shown == *now).then_some(body)
     }
 
+    /// Forgets the object at `key`.
+    pub fn leave(&mut self, key: &str) {
+        self.objects.remove(key);
+    }
+
     /// How many are left.
     pub fn len(&self) -> usize {
         self.objects.len()
@@ -105,6 +110,9 @@ mod tests {
         assert_eq!(early.take("other", &shown), None);
         assert_eq!(early.take("k", &shown), Some(1));
         assert_eq!(early.take("k", &shown), None, "once");
+        early.insert("k".into(), shown.clone(), 1);
+        early.leave("k");
+        assert_eq!(early.take("k", &shown), None, "left");
         assert!(early.is_empty());
     }
 }

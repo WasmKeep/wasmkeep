@@ -214,6 +214,18 @@ async fn requests_of_a_takeover() {
     check(&operations::takeovers(&bed, &["x".to_owned()]).await);
 }
 
+/// A history read while its owner's lease ran out costs one listing more than
+/// one read after it, and each object is read once all the same: the last
+/// segment by the restore, the others early.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_read_early_costs_one_listing_more() {
+    let bed = Bed::start(settings(Duration::from_secs(600))).await;
+    let (asked, objects) = operations::restored_from_early_reads(&bed, "x").await;
+    let of = |request: &str| asked.get(request).copied().unwrap_or(0);
+    assert_eq!(of("LIST history"), 2, "{asked:?}");
+    assert_eq!(of("GET snapshot") + of("GET wal"), objects, "{asked:?}");
+}
+
 /// No line outlives the operation it was measured on.
 #[test]
 fn the_table_has_a_line_for_each_operation_and_no_other() {

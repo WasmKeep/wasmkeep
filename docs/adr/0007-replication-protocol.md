@@ -261,8 +261,11 @@ time. In the two-hour kill test of 0.18.2 the median restore took about 6 s.
   checksum before it, the file's own and the database's after it
   (`Restorer::apply`). An object of another history in the middle of the chain
   so fails the restore, and the next one has nothing read early and reads
-  everything. They cannot tell for the last object of a chain, which nothing
-  follows: there the comparison of the two listings is all there is.
+  everything. They cannot tell for the last segment of a chain, which nothing
+  follows: it is therefore never read early, and the restore asks the bucket for
+  it first, while it applies the others. For a plan that is a snapshot alone,
+  whose one read would be the whole restore, the comparison of the two listings
+  is all there is.
 - **So every rule above holds as it is.** An upload of the dying owner that lands
   before the second listing is in it, and is read; one that lands later is the
   late upload of "Why every acknowledged write is on that chain". An owner that

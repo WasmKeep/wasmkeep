@@ -219,7 +219,7 @@ async fn a_sealed_history_read_early_is_opened_by_the_restore() {
             }
             assert_eq!(r.status, 503, "{}", r.body);
             let now = early_objects(metrics, "read").await - read;
-            if early == 0 && now >= sealed.len() as u64 {
+            if early == 0 && now >= sealed.len() as u64 - 1 {
                 early = now;
                 if rotated {
                     state_keys.rotate(keys, 0).await.unwrap();

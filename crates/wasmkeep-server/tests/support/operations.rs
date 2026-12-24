@@ -1023,3 +1023,35 @@ async fn acknowledged(
     };
     tokio::time::timeout(Duration::from_secs(60), asked).await == Ok(Some(true))
 }
+
+/// The history of `name`, a strict actor written on a, read while a's lease
+/// runs out and restored on b, from a's death to b's answer: what was asked of
+/// it, and how many objects it has. How often its record is read meanwhile
+/// depends on the time, and is left out.
+pub(crate) async fn restored_from_early_reads(bed: &Bed, name: &str) -> (Counts, usize) {
+    let actor = (STRICT, name);
+    for _ in 0..4 {
+        send(&bed.a, actor, WRITE_DURABLY.0, WRITE_DURABLY.1, None).await;
+    }
+    tokio::time::sleep(OVER).await;
+    let folder = StateRoot::new("", "default", "default")
+        .bucket_key(Family::History, &format!("{STRICT}/{name}"));
+    let objects = bed.store.list(Some(&Path::from(folder))).count().await;
+    let run = async |_| {
+        let taken = async {
+            while !acknowledged(&bed.b, actor, READ).await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::join!(bed.kill_a(), taken);
+    };
+    let (seen, ()) = bed.observe("restored from early reads", actor, run).await;
+    let mut asked = seen.waited;
+    for (request, n) in seen.after {
+        *asked.entry(request).or_default() += n;
+    }
+    asked.retain(|request, _| {
+        request.starts_with("LIST history") || request == "GET wal" || request == "GET snapshot"
+    });
+    (asked, objects)
+}
