@@ -101,7 +101,7 @@ pub(super) async fn app_node_adjusted(
     config.mailbox.idle_timeout = Duration::from_secs(30);
     config.blob_links.base = Some(format!("http://{addr}"));
     let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
-    cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    cluster.lease = node_lease();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
     cluster.app = format!("{TENANT}/{APP}");

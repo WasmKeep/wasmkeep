@@ -1708,6 +1708,7 @@ async fn actor_restore_retries_on_a_new_owner_after_upload_failure_and_moves() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn actor_restore_unexecutable_request_does_not_block_websocket() {
+    leases_run_out();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = tempfile::tempdir().unwrap();
     let a = node_with(

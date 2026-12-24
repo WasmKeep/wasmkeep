@@ -1117,7 +1117,8 @@ amendment of 2026-12-01.
   behind what it was told landed. A rewrite moves the record to a store
   that knows nothing of the tenure, so the record itself must say how far
   the tenure got. A takeover inherits that head and does not restore
-  below it.
+  below it. The tenure goes on after it, and may collect the object at that
+  head: ADR 0035's amendment of 2026-12-24 says how it is proven then.
 - **W8. A store learns of a tenure only by an append**, and an append is sent
   only after a record that carries no tail named that store. The call of
   W5 creates nothing on a store that does not know the tenure. This

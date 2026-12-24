@@ -56,6 +56,28 @@ pub(super) enum FloorRead {
     NoAnswer(String),
 }
 
+/// What a node read under its own id before it was ready to start
+/// ([`ClusterConfig::first_read`]).
+#[derive(Debug, Clone)]
+pub struct FirstRead {
+    found: Option<(Vec<u8>, Version)>,
+    at: tokio::time::Instant,
+}
+
+/// Reads the lease of node id `node` in `store`, under `prefix`, for a start check that
+/// comes later: while the components are compiled. `None` if the bucket did not answer:
+/// the check reads for itself.
+pub async fn first_lease_read(
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: String,
+    node: String,
+) -> Option<Arc<FirstRead>> {
+    let keys = ObjectStoreBucket::new(crate::counted_store::counted(store), prefix);
+    let at = tokio::time::Instant::now();
+    let found = keys.get(&format!("{NODES_PREFIX}{node}")).await.ok()?;
+    Some(Arc::new(FirstRead { found, at }))
+}
+
 /// Why this process stops serving (ADR 0020): what it found writing its
 /// node id or over its lease. One phrase per verdict, the same in the
 /// exit reason, the readiness answer and the logs.
@@ -876,6 +898,14 @@ impl Cluster {
         }
     }
 
+    /// From when (ms, this clock) this process may follow at once the one that left
+    /// `body`: its stop was complete, and it is out of the data directory, which this
+    /// process holds for itself.
+    fn follows_at_once_from(&self, body: &[u8]) -> Option<u64> {
+        wasmkeep_cluster::node_lease::follows_at_once_from_ms(body, &self.lease_config)
+            .filter(|_| self.data_dir_held)
+    }
+
     /// Whether another process runs with this node id, checked before this
     /// one writes its first node lease; with the version of the object to
     /// condition that write on (`None`: there is none, create it) and, if
@@ -945,7 +975,19 @@ impl Cluster {
         };
         let window = wasmkeep_cluster::node_lease::fence_window_ms(&self.lease_config);
         let own = self.membership.instance();
-        let mut last = read().await;
+        // The wait counts from the first read, also one made before this check was ready
+        // to run: a process that writes the lease since shows at the next read, as one
+        // that writes it between two reads here.
+        let early = self
+            .first_read
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .filter(|early| !met_removal && !forgotten(&early.found));
+        let (mut last, began) = match early {
+            Some(early) => (early.found.clone(), early.at),
+            None => (read().await, tokio::time::Instant::now()),
+        };
         if forgotten(&last) {
             return (Identity::Checking, None, None);
         }
@@ -955,13 +997,13 @@ impl Cluster {
         // The lease's ttl plus grace in every case, also with no object: a
         // process whose object was deleted while it ran is given time to
         // show itself.
-        let mut deadline = tokio::time::Instant::now() + self.alarm_overdue;
+        let mut deadline = began + self.alarm_overdue;
         // After a removal, over no object: the client's whole request
         // budget more, so that removal's delete, if the network holds it,
         // lands before this lease is created (ADR 0020, amendment of
         // 2026-11-27).
         if met_removal && last.is_none() {
-            deadline = tokio::time::Instant::now() + self.after_removal_wait;
+            deadline = began + self.after_removal_wait;
         }
         // The process the first read names, if live.
         let mut first_instance = None;
@@ -986,15 +1028,19 @@ impl Cluster {
                 }
                 // Fenced or released: no write of that process can land any
                 // more; it lapsed once its kept `written_at` is that old.
-                Some(i) => deadline = lapsed_at(i.written_at_ms),
+                // At once if it was released by a stop that was complete: no
+                // request of that process can land any more either.
+                Some(i) => {
+                    deadline = self
+                        .follows_at_once_from(body)
+                        .map_or_else(|| lapsed_at(i.written_at_ms), at_ms);
+                }
                 // A format this version cannot read: watched for the whole
                 // wait (at least until it would have stopped being live, had
                 // it been one).
                 None => {
-                    deadline = deadline.max(
-                        tokio::time::Instant::now()
-                            + Duration::from_millis(self.heartbeat_horizon_ms),
-                    );
+                    deadline =
+                        deadline.max(began + Duration::from_millis(self.heartbeat_horizon_ms));
                 }
             }
         }
@@ -1058,7 +1104,12 @@ impl Cluster {
                     // old: the check goes on then, without the rest of its
                     // wait (ADR 0020, section 1). Any later change is
                     // another writer.
-                    deadline = deadline.min(lapsed_at(o.written_at_ms));
+                    // At once if it says that its stop was complete.
+                    let at_once = now
+                        .as_ref()
+                        .and_then(|(body, _)| self.follows_at_once_from(body));
+                    deadline =
+                        deadline.min(at_once.map_or_else(|| lapsed_at(o.written_at_ms), at_ms));
                     // An operator's fence over no object: the first write
                     // lands no earlier than its `written_at` plus twice the
                     // skew, as for one read first.

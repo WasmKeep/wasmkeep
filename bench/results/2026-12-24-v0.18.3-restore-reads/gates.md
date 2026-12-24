@@ -29,10 +29,31 @@ B changes two things that cannot be parted: histories stay short, so a listing
 is one page instead of six to thirteen, and collection starts deleting after 5
 minutes instead of an hour.
 
+A fourth cell was added after A1 was read and while B ran, before it started
+itself. It is **exploration**, not one of the cells judged by the table:
+
+| Cell | What differs |
+| --- | --- |
+| D | as A; P2 and P3 are replaced by P6, below |
+
+In A1 the node's reads went from 29 ms at the first kill to 126 ms at the tenth and
+back to about 50 from the eleventh on, while no probe moved. By the rule below that
+is "not slower", since "late" is the last five kills; the rule stays as it is. But
+it showed what no probe does: read many objects at once that nobody has read before,
+as a takeover does. **P6** does: the node's client in a process of its own, not
+limited, 24 reads in flight, up to 2,400 of them, each of another object of the
+harness's actors and never the same on two servers, once during each takeover and once between two kills (110 s after a death).
+
+- P6 slow between the kills as well as during them, when the node is slow: the
+  bucket, for many unread objects at once, whoever asks.
+- P6 slow only during the takeovers: the load of the takeover itself, on the bucket
+  or the link.
+- P6 fast while the node is slow at the same moment: the node.
+
 ## Measured beside the node, each second, on all three servers
 
-- **Four probes**, each a process of its own, all sending the same GET: one
-  object of 1.2 KB, the average size of a history object.
+- **Five probes**, each a process of its own, all sending small GETs:
+  P1 to P3 one object of 1.2 KB, the average size of a history object.
 
   | Probe | Client | CPU | In flight |
   | --- | --- | --- | --- |
@@ -40,9 +61,23 @@ minutes instead of an hour.
   | P2 | the node's own bucket client and pool | not limited | 24, for 10 s from 15 s after each kill, and the same once between kills |
   | P3 | as P2 | inside the node's CPU limit | as P2 |
   | P4 | as P1 | not limited | 1, on a real object of a busy actor's history |
+  | P5 | as P1 | not limited | 1, each object of that history once, in the order written |
+
+  P5 was added after a trial of 7 minutes and before any cell. In that trial a
+  restore's read took 28 ms while P1 to P4 took 9 to 10 at the same moment. But
+  those four read one object over and over, and a restore reads each object once:
+  a bucket slower on objects it has not served before would have been taken for
+  the node.
 
   24 is what one of two apps can have of the 32 slots, by the documented shares.
   P2 and P3 take turns, one kill each, so that they do not load each other.
+- **Plain `curl`, and the same through a relay** (added before any run): each
+  second two `curl` fetch one object of 1.2 KB at the same moment, each on a new
+  connection, one straight to the bucket and one through `bench/kill/relay.py` on
+  the same machine. No code of ours is in the first, and only the copying of bytes
+  in the second. `curl` tells the connection, the TLS and the answer apart. They
+  are read as P1 is: `curl` slower when P1 is slower confirms that it is not our
+  client; `curl` through the relay slower alone would be the machine's own work.
 - **CPU:** the node's `nr_throttled` and `throttled_usec`, its CPU time, and the
   machine's steal.
 - **Connections:** how many the node has open to the bucket, how many it opened
@@ -65,6 +100,7 @@ that the late median is at least 1.5 times the early one.
 | P1 slower too, the kernel's round trip as well | The link |
 | P1 slower too, the round trip not | The bucket, for everybody |
 | P1 not slower, P4 slower | The bucket, for keys with a long history beside them |
+| P1 and P4 not slower, P5 slower | The bucket, for objects nobody has read before |
 | P1 and P2 not slower, P3 slower, and time throttled grows | The CPU limit; cell C must confirm it |
 | P1 not slower, P2 and P3 slower alike | The bucket or the link under many reads at once |
 | No probe slower, the node's reads slower | The node: its pool if it opens connections during a takeover, its own work otherwise |

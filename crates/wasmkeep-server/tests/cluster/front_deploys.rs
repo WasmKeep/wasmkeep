@@ -68,7 +68,7 @@ pub(super) async fn front_app_node(
         requires: f.requires,
     });
     let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
-    cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    cluster.lease = node_lease();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
     cluster.app = "default/shop".into();

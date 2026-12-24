@@ -1,5 +1,7 @@
 //! The list of checks: what the owner sends as one file.
 
+use std::collections::{HashMap, HashSet};
+
 use wasmkeep_sdk::{Rows, params};
 use watch_checks::{Check, List};
 
@@ -28,43 +30,70 @@ pub(crate) fn read() -> Result<Option<serde_json::Value>, String> {
 pub(crate) fn replace(body: &[u8]) -> Result<serde_json::Value, (u16, String)> {
     let list = List::parse(body).map_err(|e| (400, e))?;
     let before = checks().map_err(|e| (500, e))?;
-    let (mut added, mut changed) = (0, 0);
-    let gone: Vec<&Check> = before
+    let before: HashMap<&str, &Check> = before.iter().map(|c| (c.id.as_str(), c)).collect();
+    let is_new = |c: &&Check| !before.contains_key(c.id.as_str());
+    let added = list.checks.iter().filter(is_new).count();
+    // Pairs of a check as it was and as it is, if it is not the same.
+    let changed: Vec<(&Check, &Check)> = list
+        .checks
         .iter()
-        .filter(|b| !list.checks.iter().any(|c| c.id == b.id))
+        .filter_map(|c| Some((*before.get(c.id.as_str())?, c)))
+        .filter(|(b, c)| b != c)
         .collect();
+    // What was seen of these was seen of another target.
+    let moved: Vec<&str> = changed
+        .iter()
+        .filter(|(b, c)| b.kind != c.kind || b.target() != c.target())
+        .map(|(_, c)| c.id.as_str())
+        .collect();
+    let stay: HashSet<&str> = list.checks.iter().map(|c| c.id.as_str()).collect();
+    let gone: Vec<&str> = before
+        .keys()
+        .copied()
+        .filter(|id| !stay.contains(id))
+        .collect();
+    let rows: Vec<(&str, usize, String)> = list
+        .checks
+        .iter()
+        .enumerate()
+        .map(|(pos, c)| Ok((c.id.as_str(), pos, serde_json::to_string(c)?)))
+        .collect::<Result<_, serde_json::Error>>()
+        .map_err(|e| (500, e.to_string()))?;
     transaction(
         || {
-            for c in &gone {
-                for table in ["checks", "seen", "history", "events"] {
+            let ids = serde_json::json!(gone).to_string();
+            for table in ["checks", "seen", "history", "events"] {
+                if !gone.is_empty() {
+                    // `history` begins with the span: both are named, to use
+                    // its key.
+                    let span = if table == "history" {
+                        "span IN ('h', 'd') AND "
+                    } else {
+                        ""
+                    };
                     exec(
-                        &format!("DELETE FROM {table} WHERE id = ?1"),
-                        &params![c.id.as_str()],
+                        &format!("DELETE FROM {table} WHERE {span}id IN (SELECT value FROM json_each(?1))"),
+                        &params![ids.as_str()],
                     )?;
                 }
             }
-            for (pos, c) in list.checks.iter().enumerate() {
-                let json = serde_json::to_string(c).map_err(|e| e.to_string())?;
+            exec(
+                "INSERT INTO checks (id, pos, json)
+                 SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1) WHERE true
+                 ON CONFLICT (id) DO UPDATE SET pos = excluded.pos, json = excluded.json",
+                &params![serde_json::json!(rows).to_string()],
+            )?;
+            if !moved.is_empty() {
+                let ids = serde_json::json!(moved).to_string();
                 exec(
-                    "INSERT INTO checks (id, pos, json) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (id) DO UPDATE SET pos = ?2, json = ?3",
-                    &params![c.id.as_str(), i64::try_from(pos).unwrap_or(0), json],
+                    "DELETE FROM seen WHERE id IN (SELECT value FROM json_each(?1))",
+                    &params![ids.as_str()],
                 )?;
-                match before.iter().find(|b| b.id == c.id) {
-                    None => added += 1,
-                    Some(b) if b != c => {
-                        changed += 1;
-                        if b.kind != c.kind || b.target() != c.target() {
-                            // What was seen was seen of another target.
-                            exec("DELETE FROM seen WHERE id = ?1", &params![c.id.as_str()])?;
-                            exec(
-                                "UPDATE checks SET cert_until = NULL, cert_told = NULL, ms = NULL WHERE id = ?1",
-                                &params![c.id.as_str()],
-                            )?;
-                        }
-                    }
-                    Some(_) => {}
-                }
+                exec(
+                    "UPDATE checks SET cert_until = NULL, cert_told = NULL, ms = NULL
+                     WHERE id IN (SELECT value FROM json_each(?1))",
+                    &params![ids.as_str()],
+                )?;
             }
             Ok(())
         },
@@ -73,6 +102,6 @@ pub(crate) fn replace(body: &[u8]) -> Result<serde_json::Value, (u16, String)> {
     .map_err(|e| (500, e))?;
     alerts::schedule().map_err(|e| (500, e))?;
     Ok(serde_json::json!({
-        "checks": list.checks.len(), "added": added, "changed": changed, "removed": gone.len(),
+        "checks": list.checks.len(), "added": added, "changed": changed.len(), "removed": gone.len(),
     }))
 }

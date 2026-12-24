@@ -79,7 +79,9 @@ use madsim::runtime::Runtime;
 use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::hold_cell;
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
-use wasmkeep_cluster::local_heads::{LocalHeads, Proof, Requirement, linked_back, prove};
+use wasmkeep_cluster::local_heads::{
+    LocalHeads, Proof, Requirement, collected_by_its_holder, linked_back, prove,
+};
 use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, Released,
 };
@@ -442,7 +444,9 @@ async fn restore_within(
     let mut floor = floor;
     if structural == Proof::Missing
         && let Some(base) = plan.snapshot
-        && (ctx.breaks == Breaks::SnapshotProves || linked_back(floor, base, &listing))
+        && (ctx.breaks == Breaks::SnapshotProves
+            || linked_back(floor, base, &listing)
+            || collected_by_its_holder(floor, base, &listing))
     {
         structural = Proof::Proven;
         floor = None;

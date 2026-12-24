@@ -21,19 +21,165 @@ use futures_util::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result, UploadPart,
 };
 
 use crate::metrics::{METRICS, inc};
 
 /// `store`, with each request counted.
 pub(crate) fn counted(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-    Arc::new(Counted { inner: store })
+    counted_with(store, Arc::default())
+}
+
+/// [`counted`], its writes noted in `writes`.
+pub(crate) fn counted_with(
+    store: Arc<dyn ObjectStore>,
+    writes: Arc<Writes>,
+) -> Arc<dyn ObjectStore> {
+    Arc::new(Counted {
+        inner: store,
+        writes,
+    })
 }
 
 #[derive(Debug)]
 struct Counted {
     inner: Arc<dyn ObjectStore>,
+    writes: Arc<Writes>,
+}
+
+/// The writes of an app's runtime that may still reach the bucket: every PUT, copy,
+/// rename and DELETE through its store, whoever sent it. A clean stop asks here
+/// whether the process has finished (ADR 0020, amendment of 2026-12-24).
+#[derive(Debug, Default)]
+pub(crate) struct Writes {
+    state: std::sync::Mutex<wasmkeep_cluster::finishing::Unfinished>,
+    ended: tokio::sync::Notify,
+    /// The key written whatever the state, and not counted: this node's own lease.
+    /// Each of its writes is conditional on the one before it, so one that lands
+    /// late fails. Another node's lease is a key like any other.
+    lease: std::sync::OnceLock<Path>,
+}
+
+/// The monotonic clock the writes are counted by (ms).
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(tokio::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Writes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, wasmkeep_cluster::finishing::Unfinished> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The node lease is at `key`.
+    pub(crate) fn lease_at(&self, key: Path) {
+        let _ = self.lease.set(key);
+    }
+
+    /// A write to `key` begins: refused once closed.
+    fn begin(self: &Arc<Self>, key: &Path) -> Result<Writing> {
+        if self.lease.get() == Some(key) {
+            return Ok(Writing(None));
+        }
+        if !self.lock().begin() {
+            return Err(object_store::Error::Generic {
+                store: "wasmkeep",
+                source: "this node is stopping: it writes nothing more".into(),
+            });
+        }
+        Ok(Writing(Some(Arc::clone(self))))
+    }
+
+    /// Refuses every write from here on but the node lease's, and waits until none is
+    /// under way, until `deadline` at most. True if then nothing this runtime sent can
+    /// still land: none is under way, and none of the last 40 s ended
+    /// without an answer.
+    pub(crate) async fn finished(&self, deadline: tokio::time::Instant) -> bool {
+        self.lock().close();
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let may_land = wasmkeep_cluster::removal::LATE_REQUEST_MS;
+            if let Some(finished) = self.lock().finished(monotonic_ms(), may_land) {
+                return finished;
+            }
+            if tokio::time::timeout_at(deadline, ended).await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+/// A write under way. Dropped without [`Self::ended`], its outcome is not known.
+#[must_use]
+#[derive(Debug)]
+struct Writing(Option<Arc<Writes>>);
+
+impl Writing {
+    fn end(&mut self, known: bool) {
+        let Some(writes) = self.0.take() else {
+            return;
+        };
+        writes.lock().end(known, monotonic_ms());
+        writes.ended.notify_waiters();
+    }
+
+    /// It ended with `result`, returned as it is.
+    fn ended<T>(mut self, result: Result<T>) -> Result<T> {
+        self.end(answered(&result));
+        result
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.end(false);
+    }
+}
+
+/// Whether `result` is the bucket's own word on a write: done, or refused.
+fn answered<T>(result: &Result<T>) -> bool {
+    use object_store::Error as E;
+    matches!(
+        result,
+        Ok(_)
+            | Err(E::NotFound { .. }
+                | E::AlreadyExists { .. }
+                | E::Precondition { .. }
+                | E::NotModified { .. }
+                | E::PermissionDenied { .. }
+                | E::Unauthenticated { .. })
+    )
+}
+
+/// A multipart upload: under way from its start to the answer of its complete or
+/// abort. Given up in between, its outcome is not known.
+#[derive(Debug)]
+struct Upload {
+    inner: Box<dyn MultipartUpload>,
+    writing: Writing,
+}
+
+#[async_trait]
+impl MultipartUpload for Upload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        self.inner.put_part(data)
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        let result = self.inner.complete().await;
+        self.writing.end(answered(&result));
+        result
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        let result = self.inner.abort().await;
+        self.writing.end(answered(&result));
+        result
+    }
 }
 
 impl fmt::Display for Counted {
@@ -176,13 +322,14 @@ impl ObjectStore for Counted {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
+        let writing = self.writes.begin(location)?;
         let started = Instant::now();
         record(
             "put",
             key_family(location.as_ref()),
             started,
             crate::traces::bucket("put", location.as_ref()),
-            self.inner.put_opts(location, payload, opts).await,
+            writing.ended(self.inner.put_opts(location, payload, opts).await),
         )
     }
 
@@ -191,14 +338,20 @@ impl ObjectStore for Counted {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        let writing = self.writes.begin(location)?;
         let started = Instant::now();
-        record(
+        let begun = record(
             "multipart",
             key_family(location.as_ref()),
             started,
             crate::traces::bucket("multipart", location.as_ref()),
             self.inner.put_multipart_opts(location, opts).await,
-        )
+        );
+        match begun {
+            Ok(inner) => Ok(Box::new(Upload { inner, writing })),
+            // Nothing was begun that could be completed.
+            Err(e) => writing.ended(Err(e)),
+        }
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -232,8 +385,24 @@ impl ObjectStore for Counted {
         // call), so a batched delete's time is shared out, not repeated.
         let mut last = Instant::now();
         let context = crate::traces::current();
+        // One write for the stream, as its requests carry many keys: under way from
+        // here until it ends, and known only if every key was answered.
+        let mut writing = match self.writes.begin(&Path::default()) {
+            Ok(writing) => writing,
+            Err(e) => return futures_util::stream::once(async { Err(e) }).boxed(),
+        };
+        let mut all_answered = true;
         self.inner
             .delete_stream(locations)
+            .map(Some)
+            .chain(futures_util::stream::once(async { None }))
+            .filter_map(move |r| {
+                match &r {
+                    Some(r) => all_answered &= answered(r),
+                    None => writing.end(all_answered),
+                }
+                std::future::ready(r)
+            })
             .map(move |r| {
                 let started = std::mem::replace(&mut last, Instant::now());
                 crate::traces::with_context(context, || {
@@ -278,24 +447,26 @@ impl ObjectStore for Counted {
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        let writing = self.writes.begin(to)?;
         let started = Instant::now();
         record(
             "copy",
             key_family(from.as_ref()),
             started,
             crate::traces::bucket("copy", from.as_ref()),
-            self.inner.copy_opts(from, to, options).await,
+            writing.ended(self.inner.copy_opts(from, to, options).await),
         )
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+        let writing = self.writes.begin(to)?;
         let started = Instant::now();
         record(
             "rename",
             key_family(from.as_ref()),
             started,
             crate::traces::bucket("rename", from.as_ref()),
-            self.inner.rename_opts(from, to, options).await,
+            writing.ended(self.inner.rename_opts(from, to, options).await),
         )
     }
 }
@@ -303,6 +474,172 @@ impl ObjectStore for Counted {
 #[cfg(test)]
 mod tests {
     use object_store::memory::InMemory;
+
+    const MAY_LAND_FOR: Duration =
+        Duration::from_millis(wasmkeep_cluster::removal::LATE_REQUEST_MS);
+
+    /// A bucket whose writes hang while `hang` is set, or end without an answer.
+    #[derive(Debug)]
+    struct Slow {
+        inner: InMemory,
+        hang: std::sync::atomic::AtomicBool,
+        lose: std::sync::atomic::AtomicBool,
+    }
+
+    impl Slow {
+        async fn turn(&self) -> Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            while self.hang.load(SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if self.lose.load(SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "slow",
+                    source: "no answer".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl fmt::Display for Slow {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("slow")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Slow {
+        async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+            self.turn().await?;
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> Result<GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        fn delete_stream(
+            &self,
+            l: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(l)
+        }
+        fn list(&self, p: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, a: &Path, b: &Path, o: CopyOptions) -> Result<()> {
+            self.turn().await?;
+            self.inner.copy_opts(a, b, o).await
+        }
+    }
+
+    fn slow() -> (Arc<Slow>, Arc<Writes>, Arc<dyn ObjectStore>) {
+        let slow = Arc::new(Slow {
+            inner: InMemory::new(),
+            hang: false.into(),
+            lose: false.into(),
+        });
+        let writes = Arc::<Writes>::default();
+        writes.lease_at(Path::from("nodes/a"));
+        let store = counted_with(Arc::clone(&slow) as _, Arc::clone(&writes));
+        (slow, writes, store)
+    }
+
+    async fn soon(writes: &Writes) -> bool {
+        writes
+            .finished(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+    }
+
+    /// Finished once every write was answered; then nothing but the lease is written.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_is_finished_when_no_write_may_still_land() {
+        use object_store::ObjectStoreExt as _;
+        let (_, writes, store) = slow();
+        let (k, lease) = (Path::from("k"), Path::from("nodes/a"));
+        store.put(&k, "x".into()).await.unwrap();
+        let mut upload = store.put_multipart(&Path::from("m")).await.unwrap();
+        upload.put_part("x".into()).await.unwrap();
+        upload.complete().await.unwrap();
+        store.delete(&k).await.unwrap();
+        // An answer all the same.
+        let create = object_store::PutMode::Create.into();
+        store.put(&k, "x".into()).await.unwrap();
+        assert!(store.put_opts(&k, "y".into(), create).await.is_err());
+        assert!(soon(&writes).await);
+        assert!(store.put(&k, "z".into()).await.is_err());
+        assert!(store.delete(&k).await.is_err());
+        assert!(store.copy(&k, &Path::from("l")).await.is_err());
+        assert!(store.put_multipart(&Path::from("n")).await.is_err());
+        assert!(
+            store
+                .put(&Path::from("nodes/b"), "fence".into())
+                .await
+                .is_err()
+        );
+        store.put(&lease, "released".into()).await.unwrap();
+        assert!(store.get(&k).await.unwrap().bytes().await.unwrap() == "x");
+        assert!(soon(&writes).await);
+    }
+
+    /// Not while one is under way, nor for 40 s after one that was cut, or that got no
+    /// answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_is_not_finished_while_a_write_may_still_land() {
+        use object_store::ObjectStoreExt as _;
+        use std::sync::atomic::Ordering::SeqCst;
+        let put = |store: &Arc<dyn ObjectStore>| {
+            let store = Arc::clone(store);
+            tokio::spawn(async move { store.put(&Path::from("k"), "x".into()).await })
+        };
+        // Under way, then answered in time.
+        let (slow_, writes, store) = slow();
+        slow_.hang.store(true, SeqCst);
+        let hung = put(&store);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!soon(&writes).await);
+        slow_.hang.store(false, SeqCst);
+        assert!(soon(&writes).await);
+        hung.await.unwrap().unwrap();
+        // Cut, and lost.
+        for cut in [true, false] {
+            let (slow_, writes, store) = slow();
+            slow_.hang.store(cut, SeqCst);
+            slow_.lose.store(!cut, SeqCst);
+            let sent = put(&store);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sent.abort();
+            let _ = sent.await;
+            assert!(!soon(&writes).await, "cut: {cut}");
+            tokio::time::sleep(MAY_LAND_FOR - Duration::from_secs(1)).await;
+            assert!(!soon(&writes).await, "cut: {cut}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(soon(&writes).await, "cut: {cut}");
+        }
+        // An upload in parts that is neither completed nor aborted.
+        let (_, writes, store) = slow();
+        let upload = store.put_multipart(&Path::from("m")).await.unwrap();
+        assert!(!soon(&writes).await);
+        drop(upload);
+        assert!(!soon(&writes).await);
+        // A stream of deletes that is dropped halfway.
+        let (_, writes, store) = slow();
+        let keys = futures_util::stream::iter([Ok(Path::from("a")), Ok(Path::from("b"))]);
+        let mut deletes = store.delete_stream(keys.boxed());
+        let _ = deletes.next().await;
+        assert!(!soon(&writes).await);
+        drop(deletes);
+        assert!(!soon(&writes).await);
+    }
     use object_store::{ObjectStoreExt as _, PutMode};
 
     use super::*;

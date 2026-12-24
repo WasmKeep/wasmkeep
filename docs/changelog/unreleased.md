@@ -19,8 +19,6 @@
 
 ### Added
 
-- The [Watch example](../../examples/watch/README.md) has a private board behind a log-in, and
-  a probe that checks web, certificates, mail, SSH, DNS, ports and ping from your servers.
 - **One shard, the keeper or the directory of a sharded map can be put back**
   (Rust classes, preview). A restored shard notices it, serves only what the map
   gives it now, and keeps the rest aside. Before, two shards could serve one range
@@ -97,6 +95,10 @@
 
 ### Changed
 
+- [What "saved" means](../what-saved-means.md) says when a node closes a connection
+  without an answer, and whether the request ran.
+- [Failover and scaling](../failover-and-scaling.md) says when a `503` may be sent again:
+  with `Retry-After` the request did not run, so that is safe for a write too.
 - **A sharded map with Rust classes needs 0.19 on every node** before you deploy
   classes built with the 0.19 SDK. On an older node its shards answer `503` and
   change nothing.
@@ -124,8 +126,19 @@
   ([measured](../benchmarks.md#restarting-a-node-of-three)). It asks its peers whether
   they trust its new certificate instead of waiting 4.5 s, the start check no longer
   sleeps with nothing to wait for, and the check of download links runs beside the
-  start. Beside a live peer that does not answer, the wait is as before. Started again
-  within 15 s of its stop, a node still waits for its earlier lease.
+  start. Beside a live peer that does not answer, the wait is as before.
+- **A node started again right after a clean stop no longer waits 15 s** for its earlier
+  lease: 19.7 s before, 4.1 s now, in a cluster of three with a bucket 90 ms away
+  ([measured](../benchmarks.md#restarting-a-node-of-three)). An ordinary restart, an upgrade and a changed node file gain
+  this. The node that stops must run 0.19 too, so the upgrade to 0.19 itself waits once
+  more. It also waits if the stop left something unfinished, and after a crash
+  ([when a node waits](../cluster.md#flags)).
+- With several apps in one process, the ports open once the first app is ready, and
+  another answers `503` until it is. Before, they opened with the last. A crashed node's
+  wait for its earlier lease runs beside the compiling of its components.
+- `wasmkeep serve` locks its app's part of the data directory (`.locks/`) for as long as it
+  runs in a cluster. A second process on the same directory and app is refused after 5 s,
+  with the directory named.
 - When every other node of the app stopped within a day, a starting node waits one
   heartbeat period (3 s) before it is ready.
 - `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy
@@ -146,10 +159,14 @@
 - When a port is taken, `serve` and `dev` name it and the option that chooses another.
 - The toolchain image's page says how to use it on macOS, and its Docker command for
   `wasmkeep dev` publishes the port.
-- **An actor that waits for a lost witness is no longer called whole.** `cluster
-  verify` names each one, and `actor where` says for which node it waits, when that
-  node was last heard of, and which command ends the wait. Exit codes are as before
-  ([how](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **An actor that waits for a lost witness is no longer called whole, and `cluster
+  verify` ends with exit code 1 for it,** also when nothing else is wrong: nobody serves
+  the actor before you act. A job on a timer sees it now. The code stays 0 while the
+  witness is live, since the actor's next request ends the wait. `cluster verify` names
+  each one, and `actor where` says for which node it waits, when that node was last heard
+  of, and which command ends the wait
+  ([what changes for a job](../deploy/upgrading-to-0.19.md#cluster-verify-ends-with-1-for-an-actor-that-is-down),
+  [how to end the wait](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - **`actor accept-loss` shows what it is about to give up and asks,** at a terminal.
   `--yes` answers for you; a script without a terminal is not asked, as before. A
   node that comes back holding writes given up meanwhile says so in its log.
@@ -213,6 +230,16 @@
 
 ### Fixed
 
+- **A bug of the node that panicked while it answered a request closed the connection
+  without a reply.** The client now gets `500` with `x-wasmkeep-outcome: unknown`, and the
+  log has an error with where it happened.
+- **A request forwarded between nodes could end in a connection closed without an answer,**
+  when the node that ran it stopped being trusted right as it answered. The client now gets
+  `503` with `x-wasmkeep-outcome: unknown`: the request may have run.
+- **A request sent right after a write that was cut or failed was often refused** with
+  `503 this node cannot run the actor now; retry`. It now waits for the node to finish
+  giving the actor up, at most 1 s. With a bucket that answers in 30 ms, 30 of 100 such
+  requests were refused; none is now.
 - **`wasmkeep actor restore` of a shard, a keeper or a directory of a held map is refused if
   a repair changed that part of the map before the restore was carried out.** Run `check`,
   and ask again if it is still needed. Run no `repair` and no `clear_aside` until a restore
@@ -220,11 +247,11 @@
   the other is refused, and can be asked again.
 - `wasmkeep actor restore` no longer asks for `--accept-old-rows` because of a split or a
   merge that was cancelled and shut out by the directory.
-- **A restore asked for before an actor deleted itself can no longer bring the deleted data
-  back.** It took a `wasmkeep actor restore` that had to wait, a clean-up of the actor's old
-  history held up by the bucket, and an actor that wrote again at once after its delete. In
-  the same case the history of the actor's new life was deleted at once instead of after the
-  retention window, so that no restore could go back to a moment in it.
+- **A write over a file can no longer be undone by an earlier one.** A PUT that got no answer
+  could reach the bucket after a later one of the same file had been acknowledged, and put the
+  older content back without a word. A write now says which version it replaces
+  ([what is not covered](../files.md#writing-over-a-file)). Writing over a file that this node
+  did not write last costs one request more.
 - **`wasmkeep actor restore` that answered "refused" or "absent" can no longer restore the
   actor later.** If the node that answered died just then, before it removed the request,
   another node could still carry it out within 50 minutes and replace what the actor had

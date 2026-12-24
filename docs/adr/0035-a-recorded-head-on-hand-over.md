@@ -304,7 +304,8 @@ loss of the lease still prohibits new resolver writes.
 Acquisition grants exclusivity, not permission to run. Obtain the record
 and combined local requirement first. Then select the usual highest-
 generation restore plan, and prove it before the empty-plan or local-file
-return. There are three ways to prove a known floor:
+return. There are three ways to prove a known floor, and a fourth since
+2026-12-24 (the amendment at the end), asked when none of these does:
 
 1. The selected chain contains its exact generation and txid. Restore and
    compare the checksum there, then verify the subsequent chain. A
@@ -1097,3 +1098,100 @@ entry's generation. Caught there: dropping at the read, keeping an entry
 past a landing, taking the ended hold's record for a write, a resolver that
 releases over a later hold, and carrying a
 superseded entry.
+
+## Amendment of 2026-12-24 (0.18.5): a head that its own holder collected
+
+**What went wrong.** Section 3 lets a collection remove the recorded head
+because a later generation then proves the floor. Until 0.13 a floor was only
+ever set by a hold that ended, so what was collected later was collected by a
+later generation. Since then a tenure writes its record again while it goes on
+([ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md), W7): with
+its acknowledged head, stamped with its own generation. It does so a moment after
+it began, to name its witness. Its later snapshots let its own collections
+delete the object at that head, once past the retention window. When its node
+was then lost, the history named neither the head nor a later generation: every
+node refused the actor, for good. Nothing was lost, and nothing could serve it.
+
+**The rule.** For a floor at head *H* = (g, t), stamped *S*, when the selected
+chain has proven nothing: the floor is proven if **the snapshot that the chain
+starts from is of generation *S* exactly, at a transaction above *t*, and the
+segment at it is listed** (`local_heads::collected_by_its_holder`).
+
+- *It is sound.* The stamp says that *S* had verified *H*, or written it. One
+  generation has one holder and writes one line: each segment names its parent,
+  the transaction only rises, and a hold whose upload fails is given up. So
+  what *S* wrote past *t* was built on *H*. A snapshot named (S, t') that a later
+  hold took, having written nothing, holds the state at (S, t') all the same.
+- *It frees every such actor.* A collection by generation *C* deletes *H* only
+  below a snapshot of *C* that *C* had acknowledged, and keeps the segment at
+  it. With *S* below *C*, the second proof holds. With *S* = *C* this one does.
+  *S* above *C* is not possible.
+- *A larger transaction still proves nothing by itself.* Generation 1 leaves
+  an upload of (1, 11) that lands late. Generation 2 restored at (1, 10),
+  acknowledged (2, 11), and recorded that. A listing behind shows (1, 11) and a
+  snapshot there: it covers transaction 11, and not the write.
+
+**What must stay true for it.**
+
+1. *It is asked last*, and only when the chain proved nothing. *H* on the chain
+   with another checksum is a conflict, as before. With a base past *t*, *H* is
+   never on the chain.
+2. *It proves the floor, never the pointer.* A record that names a witness or a
+   tail still waits for that store: *S* may have acknowledged there what it
+   never uploaded. What covers a tail stays a generation strictly above it
+   (ADR 0046, rule 6).
+3. *A key of generation S names one content.* A segment sent again, by its
+   owner or by the next owner from the witness's copy, is the same bytes under
+   the same key, or, in an app whose state is encrypted, the same file in other
+   bytes. Anything else under that key is a conflict, not a landing
+   (`UploadTarget::read_back`, `put_tail`; the store refuses another segment at a
+   position it holds). Tests: `other_bytes_at_the_segment_key_stay_a_conflict`,
+   `a_segment_that_landed_unanswered_is_acknowledged_once`,
+   `a_tail_that_landed_in_other_bytes_is_known_by_its_file`,
+   `an_owners_late_upload_beside_the_tails_is_the_same_segment`.
+4. *A generation is never given twice for one address.* A removal raises the
+   app's generation floor before it deletes a key (ADR 0054, section 4), idle
+   expiry removes through the same steps, and a whole-app restore writes the
+   floor above all it restored before a node may start (ADR 0045); a first
+   record goes above the floor and above every key. Test:
+   `an_actor_created_again_ignores_what_its_first_life_left`.
+
+**Nothing else changes.** No format, no request, nothing written differently:
+the rule is the reader's. So an actor already stuck is served at the next try of a
+node that has it. A node of 0.18.4 or before goes on refusing it until such a node has
+released the actor, which records a new head, or has written to it.
+
+**Not taken.** *Keeping the object at the recorded head from collection:* alone it
+proves nothing to an older node, which asks for the links from the base down to it
+as well; and it frees no actor that is stuck. *Moving the record's head up to the
+snapshot before each collection,* so that no reader needs this proof for a new
+history: nothing writes the record at that moment. A lease is renewed for the
+whole node, never per actor, and a tenure rewrites its record only when its
+witness changes. So it would be one more conditional write per collection, for
+each actor that writes, and the proof would have to stay for the histories that
+are there.
+
+**The local file is judged as before.** Where *H* is on the chain, and the chain
+ends in a generation above the stamp, a local file at that end is taken without
+reading *H* again: the second proof stands on its own. That generation compared
+*H*'s checksum before it wrote, objects do not change, and the file is what it
+wrote.
+
+**What is left.** A bucket whose listings can be behind (section 4) can still hide
+both the floor and what was built on it, as it can hide a write acknowledged after
+a lower bound. Such a bucket is not supported.
+
+**Checked by** `an_actor_whose_recorded_head_was_collected_is_taken_over` and
+`a_collected_head_does_not_stand_for_the_witnesss_tail`
+(`tests/cluster/witness_rewrite.rs`), the unit tests of `local_heads`, and
+`sim/tests/madsim_floor_proof.rs`, where half the holders go on after their
+floor and collect with the real rule. It catches a node that does not ask this
+proof, a snapshot at or below the floor, one below the stamp, one listed off the
+chain, a second writer in the stamp's generation, and a generation given again
+after a removal. In `sim/tests/madsim_witness.rs` a taker that takes this proof
+for the tail is caught. Also on a copy of the bucket
+of the test that found it: two actors refused by three nodes of 0.18.4 were
+served by the first node with this rule, with every acknowledged write.
+`cluster verify` judges an actor that no live node holds by the same rule, also
+when it waits for a witness, and says which nodes would serve it. That is a note.
+An actor that waits for a witness that is gone is down: exit code 1.

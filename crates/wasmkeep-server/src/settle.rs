@@ -78,6 +78,17 @@ impl Settle {
         state.unsettled_ms
     }
 
+    /// Whether every request that ended in the last `within` was answered. Those still in
+    /// flight are left out: whoever asks has waited for its own.
+    #[must_use]
+    pub fn answered_within(&self, within: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let within = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+        state
+            .unsettled_ms
+            .is_none_or(|at| self.now_ms() > at.saturating_add(within))
+    }
+
     /// How many answers so far asked to slow down: a 503 or a 429 to any
     /// HTTP attempt [`observe`] saw, a read's and the ones the store's own
     /// retries hide included.
@@ -97,6 +108,12 @@ impl Settle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .timed_out
+    }
+
+    /// One request ends now without an answer.
+    #[cfg(test)]
+    pub(crate) fn lose_one(self: &Arc<Self>) {
+        drop(self.begin());
     }
 
     fn saw(&self, result: &std::result::Result<HttpResponse, HttpError>) {
@@ -353,6 +370,24 @@ impl HttpService for Observed {
 
 #[cfg(test)]
 mod tests {
+    /// One in flight says nothing; one that ended without an answer does, for a while.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_request_is_remembered_for_as_long_as_asked() {
+        use std::time::Duration;
+        let settle = super::Settle::new();
+        let within = Duration::from_secs(40);
+        let (one, two) = (settle.begin(), settle.begin());
+        assert!(settle.answered_within(within));
+        one.answered(true);
+        assert!(settle.answered_within(within));
+        drop(two);
+        assert!(!settle.answered_within(within));
+        tokio::time::sleep(within).await;
+        assert!(!settle.answered_within(within));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(settle.answered_within(within));
+    }
+
     use object_store::memory::InMemory;
     use object_store::{ObjectStoreExt as _, PutMode};
 

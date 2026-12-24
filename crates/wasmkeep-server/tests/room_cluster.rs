@@ -1237,8 +1237,17 @@ async fn batched_pusher_crash(count: usize) {
         Duration::from_secs(60) - deadline.saturating_duration_since(Instant::now()),
         held.load(Ordering::SeqCst)
     );
-    // The operation survived: the same one, still pending, then done.
-    let (status, after) = get(a.addr, "/r6/op?room=quiet").await;
+    // The operation survived: the same one, still pending, then done. The room
+    // may still be on its way from `b`: a call to it is refused until then, and
+    // sent again.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (status, after) = loop {
+        let answer = get(a.addr, "/r6/op?room=quiet").await;
+        if answer.0 != 503 || Instant::now() >= deadline {
+            break answer;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     assert_eq!((status, after.as_str()), (200, op.as_str()));
     let (status, body) = get(a.addr, "/r6/refuse-range?room=quiet&edge=1&on=0").await;
     assert_eq!(status, 200, "{body}");

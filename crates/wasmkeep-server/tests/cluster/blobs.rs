@@ -67,7 +67,7 @@ pub(super) async fn class_node_with(
     config.blob_links.base = Some(format!("http://{addr}"));
     if let Some((id, store)) = cluster {
         let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
-        cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+        cluster.lease = node_lease();
         cluster.heartbeat = Duration::from_millis(100);
         cluster.failover_wait = Some(Duration::ZERO);
         config.cluster = Some(cluster);
@@ -2371,6 +2371,7 @@ async fn no_idle_actor_is_judged_while_the_format_setting_does_not_answer() {
 /// What the node read before the lapse is not used either.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_idle_actor_is_judged_after_a_lapse_until_the_format_setting_answers() {
+    leases_run_out();
     nothing_is_judged_while(Unknown::UnansweredSinceALapse).await;
 }
 

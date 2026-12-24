@@ -24,7 +24,7 @@ use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Validity};
 use wasmkeep_cluster::lease::{Bucket, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::node_lease::{
     AcquireError, Fence, FenceWatch, Hold, NewestReads, NodeLease, NodeLeaseError, NodeLeaseObject,
-    NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence,
+    NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence, stopped_complete,
 };
 
 use wasmkeep_cluster::membership::{Next, ReaderFault, SharedReads};
@@ -113,6 +113,12 @@ pub struct Breaks {
     /// stopped predecessor's, so the instance can write `live` after its
     /// own end.
     pub start_over_own_end: bool,
+    /// A start over the lease of a complete stop does not wait for its date, so the two
+    /// instances' bodies may be dated in the other order.
+    pub follow_whatever_the_date: bool,
+    /// A start takes the word of a complete stop from any `released` body that has one,
+    /// whichever instance the word names.
+    pub word_of_any_instance: bool,
 }
 
 /// How long the resolver waits for an unresolved acquire's unchanged record
@@ -158,6 +164,8 @@ struct Shared {
     lost: bool,
     /// A clean stop asked the lease task to write `released`.
     stop: bool,
+    /// And to say in it that the stop of this instance was complete.
+    complete: Option<String>,
     /// The lease task has ended.
     stopped: bool,
     fences: u64,
@@ -476,7 +484,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 &key,
                 &cfg,
                 env,
-                setup.breaks.start_over_mark,
+                &setup.breaks,
                 (!before).then_some(instance),
             )
             .await
@@ -941,6 +949,13 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
     /// lease invalid here and writes it `released`, which frees whatever
     /// did not land. Waits for the lease task to end.
     pub async fn clean_stop(&self, env: &impl Env) {
+        self.stop(env, None).await;
+    }
+
+    /// [`Self::clean_stop`], the lease saying that the stop of this process's instance
+    /// was complete if `complete` names it.
+    pub async fn stop(&self, env: &impl Env, complete: Option<&str>) {
+        lock(&self.shared).complete = complete.map(str::to_owned);
         let held: Vec<Hold> = {
             let mut s = lock(&self.shared);
             let mut held: Vec<Hold> = s.holds.drain().map(|(_, h)| h).collect();
@@ -1057,6 +1072,14 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                 .extend(parked.into_iter().map(|(h, ())| PendingEntry::Release(h)));
         }
         self.retry_pending_while_stopping().await;
+        let complete = lock(&self.shared).complete.take();
+        if let Some(instance) = complete {
+            // The words are the payload's ninth line: a payload of the server's shape.
+            self.lease.set_payload(stopped_complete(
+                b"id\naddress\n0\napp\n\n\nserving\n\n\n",
+                &instance,
+            ));
+        }
         let _ = self.lease.release().await;
         lock(&self.shared).stopped = true;
     }
@@ -1327,9 +1350,10 @@ async fn start_check<B: Bucket, C: Clock>(
     key: &str,
     cfg: &LeaseConfig,
     env: &impl Env,
-    over_mark: bool,
+    breaks: &Breaks,
     own: Option<&str>,
 ) -> Checked {
+    let over_mark = breaks.start_over_mark;
     let ttl_grace = cfg.ttl_ms() + cfg.grace_ms();
     let window = wasmkeep_cluster::node_lease::fence_window_ms(cfg);
     // The server's rule: a start that met a removal (a mark, or the
@@ -1355,7 +1379,23 @@ async fn start_check<B: Bucket, C: Clock>(
             met_removal = true;
             continue;
         }
-        let wait = if met_removal && first.is_none() {
+        // The lease of a complete stop: its successor waits for its date alone.
+        let at_once = first.as_ref().and_then(|(b, _)| {
+            if breaks.word_of_any_instance {
+                let o = NodeLeaseObject::decode(b)?;
+                let said = String::from_utf8_lossy(b).contains("complete=");
+                return (o.state == NodeState::Released && said)
+                    .then(|| o.written_at_ms.saturating_add(window));
+            }
+            wasmkeep_cluster::node_lease::follows_at_once_from_ms(b, cfg)
+        });
+        let wait = if let Some(from) = at_once {
+            if breaks.follow_whatever_the_date {
+                0
+            } else {
+                from.saturating_sub(clock.now_ms())
+            }
+        } else if met_removal && first.is_none() {
             wasmkeep_cluster::node_lease::after_removal_wait_ms(cfg, UNRESOLVED_WAIT_MS)
         } else {
             ttl_grace

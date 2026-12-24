@@ -43,7 +43,9 @@ use object_store::path::Path as Key;
 use object_store::{ObjectMeta, ObjectStore};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use wasmkeep_cluster::local_heads::{Proof, Requirement, linked_back, prove};
+use wasmkeep_cluster::local_heads::{
+    Proof, Requirement, collected_by_its_holder, linked_back, prove,
+};
 use wasmkeep_cluster::node_lease::{NodeLeaseObject, OwnerObject, OwnerRecord};
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::replication::{
@@ -289,11 +291,18 @@ pub struct Report {
     /// not finish.
     pub notes: Vec<String>,
     /// The actors that wait for a witness, or will at their next event: the
-    /// bucket may lack writes they acknowledged. At most 1,000. They change
-    /// neither the verdict on what the bucket holds nor the exit code.
+    /// bucket may lack writes they acknowledged. At most 1,000. One whose
+    /// witness is live is served at its next event and changes nothing; one whose
+    /// witness is gone is down ([`Self::waiting_down`]).
     pub waiting: Vec<Waiting>,
     /// How many there are in all.
     pub waiting_total: u64,
+    /// How many of them wait for a witness that is gone, or that came back
+    /// without its data directory: nobody serves them before an operator acts.
+    /// Exit code 1.
+    pub waiting_down: u64,
+    /// How many wait for a witness whose lease was not read: no verdict.
+    pub waiting_unknown: u64,
     /// The problems, at most 1,000.
     pub problems: Vec<Problem>,
     /// How many there are in all.
@@ -334,13 +343,14 @@ impl Report {
             && self.apps.iter().all(|a| a.stopped.is_none())
     }
 
-    /// The process's exit code: 0 whole; 1 a problem was found (whether or
-    /// not the run was complete); 2 no problem found, but the run was not
-    /// complete, so there is no verdict.
+    /// The process's exit code: 0 whole; 1 a problem was found, or an actor
+    /// that is down for want of its witness (whether or not the run was
+    /// complete); 2 neither, but the run was not complete, so there is no
+    /// verdict.
     pub fn exit_code(&self) -> i32 {
-        if self.problems_total > 0 {
+        if self.problems_total > 0 || self.waiting_down > 0 {
             1
-        } else if self.complete() {
+        } else if self.complete() && self.waiting_unknown == 0 {
             0
         } else {
             2
@@ -405,7 +415,9 @@ impl Report {
         json!({
             "bucket": self.bucket,
             // Of one actor: not if writes it acknowledged may be elsewhere.
-            "whole": self.whole() && (self.actor.is_none() || self.waiting_total == 0),
+            "whole": self.whole()
+                && self.exit_code() == 0
+                && (self.actor.is_none() || self.waiting_total == 0),
             "complete": self.complete(),
             "exit_code": self.exit_code(),
             "deep": self.deep,
@@ -416,6 +428,7 @@ impl Report {
             "notes": self.notes,
             "waiting": self.waiting.iter().map(Waiting::to_json).collect::<Vec<_>>(),
             "waiting_total": self.waiting_total,
+            "waiting_down": self.waiting_down,
             "problems": problems,
             "problems_total": self.problems_total,
             "unread": unread,
@@ -675,6 +688,17 @@ impl Report {
                     }
                 );
             }
+            if self.waiting_down > 0 {
+                let _ = writeln!(
+                    out,
+                    "{} down until the witness is back or its loss is accepted: exit code 1.",
+                    match (self.actor.is_some(), self.waiting_down) {
+                        (true, _) => "The actor is".to_owned(),
+                        (false, 1) => "1 of them is".to_owned(),
+                        (false, n) => format!("{n} of them are each"),
+                    }
+                );
+            }
         } else if self.problems_total > 0 {
             let _ = writeln!(
                 out,
@@ -805,6 +829,12 @@ pub async fn verify(store: Store, prefix: &str, options: &Options) -> Report {
     report.unread_total = found.unread_total;
     report.notes.extend(found.notes);
     report.waiting_total = found.waiting.len() as u64 + found.waiting_more;
+    let is = |w: &&Waiting, down| w.down() == down;
+    let kept = || found.waiting.values();
+    report.waiting_down =
+        kept().filter(|w| is(w, Some(true))).count() as u64 + found.waiting_more_down;
+    report.waiting_unknown =
+        kept().filter(|w| is(w, None)).count() as u64 + found.waiting_more_unknown;
     report.waiting = found.waiting.into_values().collect();
     report.notes.sort();
     report.objects_read = counts.objects();
@@ -829,6 +859,9 @@ struct Found {
     waiting: BTreeMap<(String, String), Waiting>,
     /// Those past [`MAX_PROBLEMS`].
     waiting_more: u64,
+    /// Of those, the ones down, and the ones whose witness's lease was not read.
+    waiting_more_down: u64,
+    waiting_more_unknown: u64,
 }
 
 /// Where the findings stood: [`Run::mark`].
@@ -2107,10 +2140,6 @@ impl Run {
             Err(()) => Heard::Unknown,
         };
         let mut found = found();
-        if found.waiting.len() >= MAX_PROBLEMS {
-            found.waiting_more += 1;
-            return;
-        }
         let (app, actor) = key.clone();
         let waiting = Waiting {
             app,
@@ -2118,6 +2147,12 @@ impl Run {
             awaited,
             witness,
         };
+        if found.waiting.len() >= MAX_PROBLEMS {
+            found.waiting_more += 1;
+            found.waiting_more_down += u64::from(waiting.down() == Some(true));
+            found.waiting_more_unknown += u64::from(waiting.down().is_none());
+            return;
+        }
         found.waiting.insert(key, waiting);
     }
 
@@ -2261,11 +2296,25 @@ impl Run {
         }
         // A witness or a tail (version 3, ADR 0046): acknowledged writes up
         // to the recorded head may still be on a witness, to be uploaded
-        // by the next hold before it restores. The bucket is not expected
-        // to hold the head yet, so it is not judged against it.
-        if record.carries() {
+        // by the next hold before it restores. Of an actor that a live node
+        // holds, nothing is judged; of another, what a node would find.
+        let owed = record.carries();
+        let held = match &record.holder {
+            None => false,
+            Some((node, _)) => match self.lease(node).await {
+                Ok(body) => waiting::holder_live(&record, body.as_deref(), unix_ms()),
+                Err(()) => true,
+            },
+        };
+        if owed && held {
             return actor;
         }
+        let note = |why: String| {
+            let mut found = self.found.lock().unwrap_or_else(|p| p.into_inner());
+            if found.notes.len() < MAX_PROBLEMS {
+                found.notes.push(format!("{}: {why}", spelled(&owner_key)));
+            }
+        };
         // ADR 0035, section 3, as a restore proves it.
         let floor = Requirement::of_record(&record);
         let proving: Vec<(SegmentId, Option<u64>)> = chain
@@ -2297,7 +2346,25 @@ impl Run {
                 let linked = plan
                     .snapshot
                     .is_some_and(|base| linked_back(floor.as_ref(), base, listing));
-                if !linked {
+                let collected = !linked
+                    && plan
+                        .snapshot
+                        .is_some_and(|base| collected_by_its_holder(floor.as_ref(), base, listing));
+                if collected {
+                    if !held {
+                        note(format!(
+                            "the recorded head (transaction {txid}) was collected by the node \
+                             that recorded it, and the snapshot it left shows it: a node of \
+                             0.18.5 or later serves this actor, an older one refuses it until \
+                             one of those has written to it, or released it"
+                        ));
+                    }
+                } else if !linked && owed {
+                    note(format!(
+                        "the bucket does not show the recorded head (transaction {txid}): no node \
+                         serves this actor before its witness has given what it holds"
+                    ));
+                } else if !linked {
                     actor.problems.push(problem(
                         spelled(&owner_key),
                         "recorded-head",

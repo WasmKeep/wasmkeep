@@ -92,13 +92,40 @@ def check_counters(folder, attempts, top):
 
 
 def check_ids(folder, class_, sent, acked):
-    """`ledger_check` on one class as read into `folder`."""
-    exports = {}
-    for actor in set(sent.values()):
+    """`ledger_check` on one class as read into `folder`, for the actors that
+    could be read; and those that could not. An actor that does not answer has
+    not lost its writes: it is a failure of its own."""
+    exports, silent = {}, []
+    for actor in sorted(set(sent.values())):
         lines = lines_of(folder, class_, actor)
-        if lines is not None:
+        if lines is None:
+            silent.append(actor)
+        else:
             exports[actor] = [(int(seq), op) for seq, _, op in (line.partition(" ") for line in lines)]
-    return ledger_check.check(sent, acked, exports)
+    sent = {op: actor for op, actor in sent.items() if actor in exports}
+    acked = {op: entry for op, entry in acked.items() if entry[0] in exports}
+    return (*ledger_check.check(sent, acked, exports), silent)
+
+
+def longest_silence(log):
+    """For each actor, the longest it went without an acknowledgement, in seconds,
+    from the first write sent to it to the last attempt made on it."""
+    first, last, longest, tried = {}, {}, collections.Counter(), {}
+    with open(log, encoding="utf-8") as lines:
+        for line in lines:
+            words = line.split()
+            if len(words) < 4:
+                continue
+            at, actor = float(words[1]), words[2]
+            tried[actor] = at
+            if words[0] == "sent":
+                first.setdefault(actor, at)
+            elif words[0] == "ack":
+                longest[actor] = max(longest[actor], at - last.get(actor, first.get(actor, at)))
+                last[actor] = at
+    for actor, at in first.items():
+        longest[actor] = max(longest[actor], tried[actor] - last.get(actor, at))
+    return longest
 
 
 def check_tokens(folder, class_, sent, acked):
@@ -170,7 +197,8 @@ def judge(run, wanted_kills):
         if class_ == "room":
             where = {k: v for k, v in where.items() if not k.startswith("nodes")}
         for name, folder in where.items():
-            summary, problems = check_ids(folder, class_, sent, acked)
+            summary, problems, silent = check_ids(folder, class_, sent, acked)
+            verdict.gate(f"{class_} answers, {name}", not silent, f"not readable: {', '.join(silent)}" if silent else "every actor")
             detail = (f"{summary['acknowledged']} acknowledged, {summary['acknowledged_missing']} missing, "
                       f"{summary['duplicates']} duplicates, {summary['acknowledged_wrong_seq']} with another number, "
                       f"{summary['present_never_sent']} never sent, {summary['sequence_holes']} holes")
@@ -178,7 +206,7 @@ def judge(run, wanted_kills):
             for problem in problems[:20]:
                 print(f"  PROBLEM {problem}")
         if class_ == "ledgerh":
-            late, _ = check_ids(read / "bucket1", class_, sent, acked)
+            late, _, _ = check_ids(read / "bucket1", class_, sent, acked)
             metric("kill/peer-held/acked_not_yet_in_bucket_at_once", late["acknowledged_missing"])
         if class_ == "room":
             for node in "abc":
@@ -189,6 +217,10 @@ def judge(run, wanted_kills):
                     if int(said["stored"]) != rows:
                         bad.append(f"{actor}: {said['stored']} stored, {rows} in the bucket")
                 verdict.gate(f"room, nodes {node}", not bad, "; ".join(bad) or "as many messages as the bucket")
+        silence = longest_silence(log)
+        away = {a: round(s) for a, s in silence.items() if s > 120}
+        verdict.gate(f"{class_}, every actor acknowledges again within 120 s", not away,
+                     f"longest without an acknowledgement, in s: {away}" if away else f"the longest was {max(silence.values(), default=0):.0f} s")
         took, _ = latencies(log)
         mode = MODE[class_]
         metric(f"kill/{mode}/acked", len(acked))

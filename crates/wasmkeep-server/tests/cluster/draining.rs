@@ -259,6 +259,7 @@ async fn a_drained_node_holds_no_alarm_it_was_handed() {
 /// once the release lands (found by the drain simulation).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handed_alarm_waits_for_the_senders_release() {
+    leases_run_out();
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let down_a = Arc::new(AtomicBool::new(false));
     let flaky_a = Arc::new(Flaky::new(Arc::clone(&shared), Arc::clone(&down_a)));

@@ -265,9 +265,15 @@ A `waiting:` line (`waiting` in `--json`) names an actor that
 [waits for its witness](#an-actor-that-waits-for-its-witness), or will at its next
 event: writes it acknowledged may be on that node and not in the bucket. The last
 line then says that what the bucket holds is whole, and how many actors wait; an
-actor asked for with `--actor` is not called whole. The exit code stays that of
-what the bucket holds, 0 if nothing else was found: a script that must know reads
-`waiting_total`. At most 20 are printed and 1,000 are in `--json`; all are
+actor asked for with `--actor` is not called whole. The exit code depends on the
+witness:
+
+- its node is live: the actor's next request ends the wait, and the code stays 0;
+- its node is gone, or came back without its data directory: nobody serves the
+  actor before you act, and the code is 1. `waiting_down` counts these;
+- its lease could not be read: no verdict, 2.
+
+At most 20 are printed and 1,000 are in `--json`; all are
 counted. With `--sample`, only the actors sampled are looked at.
 
 A `note:` line (`notes` in `--json`) is neither: it changes neither the
@@ -295,8 +301,9 @@ The exit code:
 - **0**: the bucket is whole, and everything was read. Every actor can be
   restored; that is [not proof that no write is
   missing](deploy/operating.md#2-a-cluster-verify).
-- **1**: a problem was found, whether or not the run was complete.
-- **2**: no problem was found, but there is no verdict, because
+- **1**: a problem was found, or an actor waits for a witness that is gone
+  (from 0.19), whether or not the run was complete.
+- **2**: neither was found, but there is no verdict, because
   something was not read or not checked: an object the bucket refused
   to give, an actor over the listing budget, an app under restore, a
   listing the bucket refused or that stalled for 30 s, `--app` naming

@@ -152,16 +152,31 @@ When the host itself answers for a request that may have run, it says so:
 the answer carries `x-wasmkeep-outcome: unknown` and no `Retry-After`. That
 is a forward written to the owner whose connection then failed, an answer
 from a node no longer trusted, an answer withheld because the forwarding
-node's certificate stopped being live while the request ran, a `504` after
-the request was sent, and a `500 actor error` for an event that ended with
-no response (cut by its wall or a lease lapse, or a trap). A durable write
-in such a request may have landed. Read the outcome before repeating a
+node's certificate stopped being live while the request ran, an answer cut
+before its first byte was sent, a `504` after the request was sent, a
+`500 actor error` for an event that ended with no response (cut by its wall
+or a lease lapse, or a trap), and a `500 internal error` for a bug of the
+node, which it logs as an error. A durable write in such a request may have landed. Read the outcome before repeating a
 write that is not idempotent; never retry it blindly. A host `503` with
 `Retry-After: 1` and no such header was refused before the actor ran (a
 connection that could not be opened, ownership changing, a node that
 cannot run the actor now). The guest's own answers are its own: a `503`
 the actor sends, or the SDK's `unavailable` helper in a front after a
 failed `actors.call`, carries neither guarantee.
+
+A connection that closes with no answer at all says nothing. A node that
+lives closes one only in these cases:
+
+| When | Did the request run? |
+| --- | --- |
+| The node stops, and had not begun to read the request | No |
+| The node stops, and the request still ran after the 10 s that requests under way get | It may have |
+| The client had not sent the whole head of its request within 30 s | No |
+| The client took nothing of a waiting answer for 60 s | It did, or part of it: the answer had begun |
+
+The client cannot tell them apart, nor from a node that died or a network
+that broke. Read the outcome before repeating a write. A node that is full
+answers `503`, or lets new connections wait; it does not close them.
 
 ## Give retries an identity
 

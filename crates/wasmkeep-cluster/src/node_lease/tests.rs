@@ -1,5 +1,46 @@
 use super::*;
 
+/// The word of a complete stop counts in a `released` body of the instance it names,
+/// and nowhere else; a reader finds everything else where it was.
+#[test]
+fn only_the_released_body_of_its_own_instance_says_the_stop_was_complete() {
+    let payload = "a\nhttp://a\n0.19.0\nt/a\n\n\nstopping\nsecrets\ntake front\nload x\n";
+    let marked = stopped_complete(payload.as_bytes(), "beef");
+    assert_eq!(
+        String::from_utf8(marked.clone()).unwrap(),
+        payload.replace("take front", "take front complete=beef")
+    );
+    let body = |state, instance: &str, payload: &[u8]| {
+        NodeLeaseObject {
+            state,
+            instance: Some(instance.to_owned()),
+            written_at_ms: 7,
+        }
+        .encode_with(payload)
+    };
+    let released = body(NodeState::Released, "beef", &marked);
+    assert!(is_stopped_complete(&released));
+    // Read as before: three lines, and the words after them.
+    let o = NodeLeaseObject::decode(&released).unwrap();
+    assert_eq!(
+        (o.state, o.instance.as_deref(), o.written_at_ms),
+        (NodeState::Released, Some("beef"), 7)
+    );
+    for not in [
+        body(NodeState::Released, "beef", payload.as_bytes()),
+        body(NodeState::Released, "cafe", &marked),
+        body(NodeState::Live, "beef", &marked),
+        // A fence carries the payload on.
+        body(NodeState::Fenced, "beef", tail(&released)),
+        body(NodeState::Released, "beef", b""),
+        b"wasmkeep-node 2\n".to_vec(),
+    ] {
+        assert!(!is_stopped_complete(&not), "{not:?}");
+    }
+    // A payload without that line stays as it is.
+    assert_eq!(stopped_complete(b"a\nb\n", "beef"), b"a\nb\n");
+}
+
 fn cfg() -> LeaseConfig {
     LeaseConfig::default_safe()
 }

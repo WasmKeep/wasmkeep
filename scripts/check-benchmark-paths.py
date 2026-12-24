@@ -91,6 +91,7 @@ REVIEWED_PATHS = {
     "bench/kill/collect.py": {"/actor/class_/{path}"},
     "bench/kill/extra.py": {"/actor/class_/{actor}?t={op}", "/actor/room/"},
     "bench/kill/relay.py": {"/pass", "/rule", "/rule?from=IP&how=HOW"},
+    "bench/kill/getprobe/src/main.rs": {"/wal/"},
     "bench/kill/sample.py": {"/metrics"},
     "bench/kill/pairs.py": {"/actor/class_/{path}", "/kill"},
     "bench/kill/node.py": {"/start", "/kill", "/stop", "/wipe"},

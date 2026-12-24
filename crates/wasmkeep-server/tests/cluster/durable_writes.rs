@@ -559,6 +559,7 @@ async fn a_durable_write_on_a_cluster_node_is_not_synced_locally() {
 /// after such a restore is in the bucket.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_restored_under_the_alarm_scan_keeps_replicating() {
+    leases_run_out();
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let cut = || {
         let down = Arc::new(AtomicBool::new(false));

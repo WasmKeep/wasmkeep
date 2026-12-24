@@ -34,7 +34,7 @@ async fn room_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>, idle: Du
     rules.set("e", wasmkeep_server::Access::Existing);
     config.access = rules;
     let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
-    cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    cluster.lease = node_lease();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.alarm_sweep = Duration::from_millis(200);
     cluster.failover_wait = Some(Duration::ZERO);

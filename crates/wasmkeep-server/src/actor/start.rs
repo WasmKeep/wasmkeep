@@ -82,6 +82,13 @@ impl ActorService {
         // node serves: deployed (`--app`), or the implicit app for classes
         // given on the command line (`default/default` for `serve --actor`).
         let root = state_root(&config)?;
+        // This process alone in the app's part of the data directory, before any file
+        // there is read and before the node lease is written; for as long as it lives.
+        let mut cluster_config = config.cluster.clone();
+        if let Some(c) = &mut cluster_config {
+            let data_dir = &config.storage.data_dir;
+            c.data_dir_held = crate::data_lock::hold(data_dir, root.tenant(), root.app())?;
+        }
         // The data directory's marker first: a layout written by a later
         // version refuses the start before anything reads it.
         crate::local_layout::mark(&config.storage.data_dir)?;
@@ -92,7 +99,7 @@ impl ActorService {
             &root,
             config.cluster.as_ref().is_some_and(|c| c.migrated),
         )?;
-        let cluster = match &config.cluster {
+        let cluster = match &cluster_config {
             Some(c) => Some(Cluster::new(c, &root)?),
             None => None,
         };

@@ -687,11 +687,18 @@ heartbeat, conditioned on the version it read last. So:
 
 - A first start, or a restart while the previous heartbeat is still live,
   waits those 15 s before `wasmkeep serve` listens (it logs "checking that
-  no other process runs with this node id"). After a clean stop or a
-  fence of the previous process it waits only until that process's last
-  live write is 15 s old: about 1.5 s when that has already passed.
+  no other process runs with this node id").
+- **A restart after a clean stop waits for nothing**, from 0.19: the node that
+  stopped wrote in its lease that nothing it sent can still reach the bucket. If it
+  could not say so (an actor or an upload that did not end in time, a request to
+  the bucket that got no answer in the last 40 s), if it ran 0.18 or before, or after
+  a peer's fence, the next one waits until that lease's last write is 15 s old.
 - A restart while the old process still runs, or still finishes its
-  graceful shutdown, is refused: let the service manager retry it.
+  graceful shutdown, waits 5 s for it to leave the data directory and is then
+  refused: let the service manager retry it. A process locks its app's part of the
+  data directory (`.locks/`) as long as it lives. On a file system without locks the
+  node says so, and always waits the 15 s. Do not share a data directory between
+  machines: NFS mounted with `nolock` gives each of them the lock.
 - If the bucket cannot be read, the node keeps retrying and does not
   start serving.
 - Two processes started within a moment of each other can both pass the

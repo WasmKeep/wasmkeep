@@ -1,0 +1,60 @@
+a1 kill.node stall s (lists asked) | reads during it, ms each | after it, ms each
+   kills   1-4: stall median 1.2 s, worst 2.7 | reads in it 578 at 92 ms | after it 17848 at 35 ms
+   kills  5-10: stall median 5.7 s, worst 8.3 | reads in it 1180 at 842 ms | after it 22859 at 50 ms
+   kills 11-15: stall median 2.3 s, worst 5.2 | reads in it 739 at 151 ms | after it 20689 at 48 ms
+   each: 1b:1.4 1c:0.9 2a:1.0 2c:1.0 3a:1.9 3b:2.4 4b:2.7 4c:0.7 5a:1.3 5c:4.8 6a:4.7 6b:5.1 7b:0.9 7c:6.0 8a:5.7 8c:5.7 9a:6.0 9b:6.3 10b:8.3 10c:7.9 11a:0.9 11c:1.8 12a:3.0 12b:2.3 13b:5.2 13c:1.8 14a:2.3 14c:2.2 15a:3.5 15b:2.9
+b kill.node stall s (lists asked) | reads during it, ms each | after it, ms each
+   kills   1-4: stall median 1.2 s, worst 3.3 | reads in it 375 at 78 ms | after it 17489 at 34 ms
+   kills  5-10: stall median 1.1 s, worst 3.6 | reads in it 274 at 44 ms | after it 25955 at 27 ms
+   kills 11-15: stall median 1.0 s, worst 1.8 | reads in it 152 at 41 ms | after it 22491 at 27 ms
+   each: 1b:1.8 1c:1.3 2a:2.1 2c:1.0 3a:1.1 3b:3.3 4b:0.6 4c:1.1 5a:1.4 5c:0.5 6a:1.4 6b:0.8 7b:1.6 7c:1.2 8a:1.0 8c:1.0 9a:0.9 9b:3.6 10b:1.2 10c:0.8 11a:0.7 11c:0.7 12a:1.3 12b:0.6 13b:0.9 13c:0.5 14a:1.0 14c:1.0 15a:1.0 15b:1.8
+a2 kill.node stall s (lists asked) | reads during it, ms each | after it, ms each
+   kills   1-4: stall median 1.3 s, worst 2.9 | reads in it 424 at 115 ms | after it 17219 at 40 ms
+   kills  5-10: stall median 3.1 s, worst 4.6 | reads in it 1367 at 295 ms | after it 22329 at 46 ms
+   kills 11-15: stall median 6.0 s, worst 7.4 | reads in it 2299 at 375 ms | after it 20208 at 52 ms
+   each: 1b:1.2 1c:0.7 2a:1.6 2c:1.5 3a:1.5 3b:2.9 4b:0.7 4c:1.0 5a:1.0 5c:0.8 6a:2.7 6b:2.1 7b:3.4 7c:3.8 8a:2.2 8c:2.0 9a:4.2 9b:4.6 10b:4.6 10c:4.1 11a:5.8 11c:5.6 12a:2.7 12b:6.1 13b:6.8 13c:7.3 14a:5.4 14c:6.1 15a:7.4 15b:1.6
+d kill.node stall s (lists asked) | reads during it, ms each | after it, ms each
+   kills   1-4: stall median 1.4 s, worst 3.0 | reads in it 767 at 137 ms | after it 17900 at 35 ms
+   kills  5-10: stall median 3.2 s, worst 5.6 | reads in it 1074 at 499 ms | after it 24709 at 40 ms
+   kills 11-15: stall median 4.6 s, worst 6.3 | reads in it 1621 at 333 ms | after it 19437 at 42 ms
+   each: 1b:1.4 1c:1.3 2a:0.8 2c:1.0 3a:1.4 3b:2.9 4b:2.5 4c:3.0 5a:1.9 5c:2.0 6a:2.4 6b:2.9 7b:2.9 7c:2.4 8a:4.2 8c:4.2 9a:3.5 9b:3.9 10b:5.1 10c:5.6 11a:1.3 11c:6.3 12a:5.9 12b:0.9 13b:4.6 13c:4.1 14a:4.6 14c:4.6 15a:4.6 15b:4.1
+
+a1 kills | busy s |   node reads/s  cores     p1     p2     p3     p4     p5     p6   curl
+     1-4 |   31 |   30.2  301.0    0.5   11.6    9.9   10.1   11.1   18.0      -   13.4
+    5-10 |   27 |   32.5  466.0    0.6   11.8   10.0    9.9   12.0   22.9      -   14.3
+   11-15 |   31 |   35.5  286.0    0.6   12.6    9.9    9.8   13.8   20.3      -   14.6
+b kills | busy s |   node reads/s  cores     p1     p2     p3     p4     p5     p6   curl
+     1-4 |   29 |   28.9  352.0    0.5    8.6    9.9   10.3   12.4   24.1      -   13.2
+    5-10 |   27 |   29.2  671.3    0.6    8.7    9.9   10.0   12.1   17.7      -   14.0
+   11-15 |   32 |   25.4  376.0    0.5    8.6   10.0    9.9   11.9   21.3      -   12.6
+a2 kills | busy s |   node reads/s  cores     p1     p2     p3     p4     p5     p6   curl
+     1-4 |   35 |   34.9  234.0    0.5    8.7    9.8    9.5   11.9   21.8      -   14.5
+    5-10 |   34 |   36.6  282.0    0.6    8.5    9.9    9.5    8.8   16.1      -   14.2
+   11-15 |   29 |   34.7  257.0    0.6    8.4   10.0   10.1   11.3   16.3      -   14.5
+d kills | busy s |   node reads/s  cores     p1     p2     p3     p4     p5     p6   curl
+     1-4 |   26 |   31.7  409.5    0.5   10.8      -      -   11.3   25.8   20.1   12.4
+    5-10 |   33 |   31.9  389.0    0.5    9.3      -      -   11.8   25.1   16.0   12.9
+   11-15 |   24 |   32.5  310.3    0.4   10.5      -      -   11.7   20.8   16.2   12.2
+
+kill.node stall from-to s | P6 reads that began in it: n p50 p90 max, body p90 | the node's reads in the same span: n, mean ms || P6 110 s after the death: p50 p90
+1c 16.3-16.6 | 155 35 71 99, 0.0 | 0 0 || 15 33
+3a 15.2-15.6 | 123 80 170 522, 0.0 | 0 0 || 17 44
+3b 15.2-17.1 | 283 121 345 1131, 0.0 | 125 224 || 15 30
+4b 15.6-17.1 | 280 109 277 598, 0.0 | 91 194 || 17 44
+4c 15.6-17.6 | 321 128 280 631, 0.0 | 237 179 || 16 43
+5a 15.7-16.6 | 956 16 41 185, 0.0 | 0 0 || 16 39
+5c 15.7-16.6 | 1041 16 41 203, 0.0 | 0 0 || 16 38
+6a 15.2-16.6 | 1255 16 41 384, 0.0 | 33 372 || 17 46
+6b 15.2-17.1 | 1889 17 44 171, 0.0 | 76 414 || 17 48
+7b 15.3-17.1 | 1876 16 43 247, 0.0 | 52 511 || 16 42
+7c 15.3-16.7 | 1055 18 47 523, 0.0 | 22 262 || 16 42
+8a 15.5-18.7 | 2293 17 44 255, 0.0 | 130 515 || 16 44
+8c 15.5-18.7 | 2236 16 42 255, 0.0 | 123 509 || 17 47
+9a 15.2-17.7 | 2400 16 37 163, 0.0 | 94 549 || 17 46
+9b 15.3-18.2 | 2400 15 38 121, 0.0 | 148 411 || 16 45
+10b 15.1-19.2 | 2301 16 42 164, 0.0 | 145 660 || 17 52
+10c 15.2-19.7 | 2400 16 38 172, 0.0 | 192 537 || 17 48
+11c 13.5-18.8 | 2400 16 46 423, 0.0 | 216 326 || 20 59
+13b 15.6-19.3 | 134 15 24 180, 0.0 | 165 482 || 35 41
+14c 15.2-18.8 | 707 15 31 138, 0.0 | 208 324 || 30 66
+ALL: P6 in the stalls: 28374 reads, p50 16, p90 46, p99 183 ms; the node in them: 3031 reads, mean 377 ms; P6 in the quiet: 51307 reads, p50 16, p90 44, p99 89

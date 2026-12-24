@@ -2046,3 +2046,85 @@ that delete objects and touch restore).
 | B7 | The hourly count and `R blob-usage`, `max-app-blob-bytes` as a flag and a node-file field, `quota-exceeded`, the metrics of section 7 with their labels | `crates/wasmkeep-server/src/blobs/`, `crates/wasmkeep-server/src/metrics.rs`, `crates/wasmkeep-cli/src/node_file.rs` | unit tests of the count on a bucket and on disk; `blobs.rs`: writes and upload links refused over the limit and accepted again after a delete and a count; `two_apps.rs`: each app's series carry its own labels and one app over its limit does not refuse the other; `node_file_tests.rs`: the field, and an unknown one refused |
 | B8 | The guides | new `docs/files.md`, `docs/deploy/backup-and-restore.md`, `docs/actor-data-access.md`, `docs/reference/node-file.md`, `docs/monitoring.md`, `docs/deploy/upgrading-to-0.6.md`, `docs/deploy/buckets.md` | each statement this record says "the docs say": flush after recording an upload and the order for a delete; a file may be newer than its rows after `backup restore`; `actor restore` restores rows, not files; CORS and the link endpoint per provider; the lifecycle rules for strays and incomplete multipart uploads; idle expiry ignores downloads; the quota's lag. The guide's examples are the SDK examples of B2, run by their tests |
 
+## Amendment of 2026-12-24: a late copy of a write
+
+A file is overwritten and deleted in place, under its own key. A request that got no answer may
+still reach the bucket, after a later one for the same file was acknowledged, and the bucket takes
+what comes last.
+
+### What could happen
+
+Forced with a relay before the bucket that takes one request, gives no answer and hands it on
+later, on 0.18.4's code:
+
+| First request, held back | Then, acknowledged | A read afterwards |
+| --- | --- | --- |
+| PUT "one" | PUT "two" | "one" |
+| PUT "one", its event cut after 30 s | PUT "two" | "one" |
+| DELETE | PUT "three" | no file |
+| PUT "one" of a new file | DELETE | "one" |
+
+- **Who sends again.** The bucket client gives up on a request after 30 s. It sends a PUT that
+  overwrites again after a timeout, a lost connection, a 5xx, 408 or 429, up to ten times within
+  three minutes; a DELETE after a lost connection or such an answer; the completion of a multipart
+  upload like a PUT. An event is cut after 30 s itself, so more often nobody sends it again: the
+  app sees a failed event, and writes the file in its next one.
+- **How long the first one may still land.** For as long as something on the way has it: the
+  machine's own network stack, which goes on sending what a closed connection had taken, or a
+  proxy in front of the bucket. Everything else here counts with 40 s (`LATE_REQUEST_MS`). A
+  bucket that orders writes by when it received them is exposed all the same: it received this
+  one last.
+- **Nobody notices.** The host keeps no record of files: `get` serves the older content with its
+  own, valid `etag`. An app notices only if it kept the `etag` of its last write and compares. A
+  backup copies what is there, with the digest of that, so `backup verify` finds nothing, and a
+  restore brings the older content back.
+- **Upload links** are create-only (section 4), so a late one is refused while its file is there;
+  after a delete it can come back, which section 6 says. Downloads write nothing.
+
+### Decision: a write says what it replaces
+
+A write with the condition `any` becomes a request over a known version: `If-Match` with the
+`etag` the file has, or `If-None-Match: *` if there is none. If the bucket refuses it, the file is
+looked at again and the write sent over what is there then, up to eight times. Without an answer
+it is sent again the same way, three times. **So a copy of it that lands late meets another version
+than the one it names, and is refused.** Every bucket that files can be in honours both conditions:
+the files' store is the cluster's own, also on a single node, and a node proves both on it before it
+writes anything (`check_bucket`, with leases resting on them). A request that the bucket refused
+for good, as with a 400, is not sent again.
+
+The `etag` is remembered from this process's last write of the file, and is only a hint: the
+bucket judges. A small file (256 KiB) that is not known is first taken to be new.
+
+| | Requests before | Now |
+| --- | --- | --- |
+| A new file up to 256 KiB, or one this process wrote last | 1 | 1 |
+| A small file somebody else wrote last | 1 | 3, one of them refused, one a `HEAD` |
+| A larger file, not known | 1 | 2 |
+
+No format changes, and nodes of 0.18 beside it are as they were: what they write in place can still
+undo a write.
+
+### What it does not close
+
+- **Back to the same content.** An `etag` names content, not a write. If the file is again exactly
+  what the late write was to replace, it is taken.
+- **A DELETE** takes no condition in the bucket client, and not in every bucket: a late one removes
+  a file written since. And a late write that found no file is taken after a delete.
+- **Files over 16 MiB** are completed without a condition. Their window is smaller: an upload that
+  was aborted or completed cannot be completed again.
+
+### Proposed, not for 0.19: a name for every write
+
+All three go away if no name is ever written twice. Sketch, for a format of its own:
+
+- Each write creates an object under a random name (`If-None-Match: *`), and the file's key holds a
+  small **pointer**: the name, size, type and a random token, so that its `etag` never repeats. The
+  pointer changes only by `If-Match`, and a delete is a pointer that says "none".
+- **Costs:** a read is two requests, or one with the pointer remembered; a write two; a listing reads
+  the pointers it lists. Objects that no pointer names are swept after an age, as those of deleted
+  actors are.
+- **Touches:** links (they name the object), backups and restores (both layers), the quota's count,
+  `cluster diagnose`. Nodes of a version before cannot read it, so it takes a capability word and
+  the app's upgrade floor.
+
+An app can have the same today by never writing a key twice, and [the guide](../files.md) says how.

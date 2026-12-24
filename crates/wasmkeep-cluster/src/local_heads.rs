@@ -213,6 +213,35 @@ pub fn linked_back(
     descends(base, target, listing)
 }
 
+/// Proof 4 (ADR 0035, amendment of 2026-12-24), asked only once the chain has
+/// proven nothing ([`Proof::Missing`]): the floor was collected by the holder
+/// that set it. Proven if the plan starts from snapshot `base` of the stamp's own
+/// generation, past the floor, whose segment is listed: what a collection leaves
+/// ([`crate::replication::collectable`]).
+///
+/// A holder may set a floor and go on (ADR 0046, W7). Its later snapshots make
+/// the object at that head unneeded, and no later generation tells. But it had
+/// verified that head, or written it, and one generation writes one line: what it
+/// holds past the floor's transaction was built on it.
+///
+/// Only the stamp's generation: one below it may have left a snapshot of an
+/// upload that landed late, beside what the stamp's holder built on.
+pub fn collected_by_its_holder(
+    floor: Option<&Requirement>,
+    base: crate::replication::SegmentId,
+    listing: &crate::replication::Listing,
+) -> bool {
+    let Some(Requirement {
+        head: Position::Known { txid, .. },
+        set_at,
+        ..
+    }) = floor
+    else {
+        return false;
+    };
+    base.generation == *set_at && base.txid > *txid && listing.segments.iter().any(|s| s.id == base)
+}
+
 /// Whether the history at `from` was built on `target`: listed segments lead
 /// from it back to `target`, each naming its parent. A position that is
 /// merely listed is not enough: an upload that landed after its hold ended
@@ -355,6 +384,20 @@ impl LocalHeads {
             entry.attempts.push(attempted);
         }
         Some(entry.requirement)
+    }
+
+    /// Keeps the entry of the hold at `generation` past its release, as an
+    /// acquisition that carries it does, until [`Self::finished`] at that
+    /// same generation: a release that writes no head (an app whose records
+    /// carry none) would leave the next hold here nothing to reach.
+    pub fn keep(&mut self, key: &str, generation: u64) {
+        if let Some(e) = self.by_key.get_mut(key)
+            && e.generation == generation
+        {
+            // No attempt is made at the entry's own generation: this ends no
+            // reservation of an acquisition, nor one of theirs this.
+            e.reserved.push(generation);
+        }
     }
 
     /// The acquisition of `key` at `attempted` failed, or its unresolved

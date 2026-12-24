@@ -16,6 +16,8 @@ use tokio::sync::oneshot;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::{ActorConfig, ActorEnv, ActorService};
 
+#[path = "support/fuel.rs"]
+mod fuel;
 #[path = "support/guests.rs"]
 mod guests;
 
@@ -826,30 +828,48 @@ async fn a_new_list_is_taken_whole_or_not_at_all() {
     );
 }
 
-/// The largest list, all in one report: within the event's limits.
+/// A report on `n` checks that all work, or all fail.
+fn all(n: usize, ok: bool) -> Value {
+    let soon = now() / 1_000 + 5 * 86_400;
+    let one = |i| json!({"id": format!("site-{i}"), "ok": ok, "ms": 5, "detail": "HTTP 500", "cert_until": soon});
+    (0..n).map(one).collect()
+}
+
+/// When everything falls, it is in one report: the largest one must stay far
+/// from an event's limits. Neither measure depends on this machine's speed:
+/// the statements, which cost time in the host, must be as many for 300
+/// checks as for 3, and no event may use a fifth of the fuel that 50 ms of
+/// CPU, the budget by default, is counted as (500 million, as in big_room.rs).
 #[tokio::test(flavor = "multi_thread")]
-async fn the_largest_list_fits_in_one_report() {
-    let data = tempfile::tempdir().unwrap();
-    let node = start(data.path(), &settings("")).await;
-    let addr = node.addr;
-    put_list(addr, &list(300)).await;
-    let results: Vec<Value> = (0..300)
-        .map(|i| json!({"id": format!("site-{i}"), "ok": false, "ms": 5, "detail": "HTTP 500", "cert_until": 4_000_000_000u64}))
-        .collect();
-    for _ in 0..4 {
-        for probe in 0..2 {
-            let answer = report(addr, probe, results.clone().into()).await;
-            assert_eq!(answer.status, 200, "{}", answer.body);
+async fn a_report_costs_no_more_statements_when_everything_falls() {
+    let mut counts = Vec::new();
+    for n in [3, 300] {
+        let data = tempfile::tempdir().unwrap();
+        let node = start(data.path(), &settings("")).await;
+        let addr = node.addr;
+        let list = list(n).replace("\"kind\"", "\"retries\":0,\"kind\"");
+        put_list(addr, &list).await;
+        let mut count = Vec::new();
+        for (ok, state) in [(true, "up"), (false, "down"), (true, "up")] {
+            for probe in 0..3 {
+                let answer = report(addr, probe, all(n, ok)).await;
+                assert_eq!(answer.status, 200, "{}", answer.body);
+                count.push(answer.json()["statements"].as_u64().unwrap());
+            }
+            let now = status(addr).await;
+            let checks = now["checks"].as_array().unwrap();
+            assert_eq!(checks.iter().filter(|c| c["state"] == state).count(), n);
         }
+        // Everything moves elsewhere, and goes.
+        put_list(addr, &list.replace("example.com", "example.net")).await;
+        put_list(addr, &self::list(1)).await;
+        counts.push(count);
     }
-    let all = status(addr).await;
-    let down = all["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["state"] == "down")
-        .count();
-    assert_eq!(down, 300);
+    // Three more in the first report of an hour: old history goes.
+    let mut pairs = counts[0].iter().zip(&counts[1]);
+    assert!(pairs.all(|(few, many)| *many <= few + 3), "{counts:?}");
+    assert!(counts[1].iter().all(|n| *n <= 30), "{counts:?}");
+    fuel::assert_ceiling(100_000_000);
 }
 
 #[tokio::test(flavor = "multi_thread")]

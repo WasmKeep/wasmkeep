@@ -58,6 +58,7 @@ pub mod control;
 pub mod early_reads;
 pub mod expiry;
 pub mod failover;
+pub mod finishing;
 pub mod generation_floor;
 pub mod hold_cell;
 pub mod holds;

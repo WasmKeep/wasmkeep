@@ -217,8 +217,11 @@ impl App {
 }
 
 pub(crate) mod apps;
+mod begun;
 #[cfg(test)]
 mod front_limits_tests;
+mod panicked;
+pub use panicked::note_panics;
 pub(crate) mod stall;
 
 /// The path and query a request arrived with, before routing rewrote it to
@@ -998,74 +1001,80 @@ async fn serve_connection<I>(
                 Some(peer) => peer.is_live() && app.traced_sender(req, Some(peer)),
                 None => app.traced_sender(req, None),
             });
-            let result = trace
-                .run(async move {
-                    let (bytes, count) = client_head(&req);
-                    if bytes > MAX_REQUEST_HEAD_BYTES || count > MAX_REQUEST_HEADERS {
-                        return Ok(head_too_large());
-                    }
-                    req.extensions_mut().insert(PeerAddress(peer));
-                    let Some(cluster) = cluster else {
+            let answering = async {
+                let result = trace
+                    .run(async move {
+                        #[cfg(test)]
+                        panicked::planted(&req);
+                        let (bytes, count) = client_head(&req);
+                        if bytes > MAX_REQUEST_HEAD_BYTES || count > MAX_REQUEST_HEADERS {
+                            return Ok(head_too_large());
+                        }
+                        req.extensions_mut().insert(PeerAddress(peer));
+                        let Some(cluster) = cluster else {
+                            let response = match &app {
+                                Served::One(app) => app.route(req).await,
+                                Served::Table(t) => t.route_public(req, &first).await,
+                            };
+                            return Ok::<_, std::convert::Infallible>(response);
+                        };
+                        if !cluster.is_live() {
+                            // Its heartbeat expired or its pin changed since the
+                            // handshake: no more requests on this connection.
+                            return Ok(not_live());
+                        }
+                        if !cluster_serves(req.uri().path()) {
+                            return Ok(text_response(StatusCode::NOT_FOUND, "not found\n"));
+                        }
+                        // A hop that names its sender must come over that node's own
+                        // connection (ADR 0038, section 5); its signature, checked
+                        // later, binds the name.
+                        if !crate::cluster::sender_presented(req.headers(), Some(&cluster))
+                            && !cluster.sender_listed_soon(req.headers()).await
+                        {
+                            return Ok(text_response(
+                                StatusCode::FORBIDDEN,
+                                "the hop's sender does not publish this connection's certificate\n",
+                            ));
+                        }
+                        let sender = req
+                            .headers()
+                            .get(crate::cluster::SENDER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(crate::cluster::sender_named)
+                            .map(str::to_owned);
+                        let cluster = cluster.sent_by(sender.as_deref());
+                        req.extensions_mut()
+                            .insert(ArrivedOnClusterPort(cluster.clone()));
                         let response = match &app {
                             Served::One(app) => app.route(req).await,
-                            Served::Table(t) => t.route_public(req, &first).await,
+                            Served::Table(t) => t.route_cluster(req).await,
                         };
-                        return Ok::<_, std::convert::Infallible>(response);
-                    };
-                    if !cluster.is_live() {
-                        // Its heartbeat expired or its pin changed since the
-                        // handshake: no more requests on this connection.
-                        return Ok(not_live());
-                    }
-                    if !cluster_serves(req.uri().path()) {
-                        return Ok(text_response(StatusCode::NOT_FOUND, "not found\n"));
-                    }
-                    // A hop that names its sender must come over that node's own
-                    // connection (ADR 0038, section 5); its signature, checked
-                    // later, binds the name.
-                    if !crate::cluster::sender_presented(req.headers(), Some(&cluster))
-                        && !cluster.sender_listed_soon(req.headers()).await
-                    {
-                        return Ok(text_response(
-                            StatusCode::FORBIDDEN,
-                            "the hop's sender does not publish this connection's certificate\n",
-                        ));
-                    }
-                    let sender = req
-                        .headers()
-                        .get(crate::cluster::SENDER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(crate::cluster::sender_named)
-                        .map(str::to_owned);
-                    let cluster = cluster.sent_by(sender.as_deref());
-                    req.extensions_mut()
-                        .insert(ArrivedOnClusterPort(cluster.clone()));
-                    let response = match &app {
-                        Served::One(app) => app.route(req).await,
-                        Served::Table(t) => t.route_cluster(req).await,
-                    };
-                    // Nor is an answer delivered to a peer whose pin lapsed while
-                    // its request ran, or streamed on after that. The connection
-                    // stays: its next request is refused, and closes it. The
-                    // request ran (a durable write in it may have landed): the
-                    // answer says the outcome is unknown, never "retry".
-                    if !cluster.is_live() {
-                        return Ok(crate::cluster::outcome_unknown(
-                            "the node's certificate stopped being live during the request",
-                        ));
-                    }
-                    Ok(response.map(|body| {
-                        crate::cluster_tls::revocable_body(
-                            body,
-                            Arc::new(move || cluster.is_live()),
-                        )
-                    }))
-                })
-                .await;
-            if let Ok(response) = &result {
-                trace.attribute("status", i64::from(response.status().as_u16()));
-            }
-            result
+                        // Nor is an answer delivered to a peer whose pin lapsed while
+                        // its request ran, or streamed on after that. The connection
+                        // stays: its next request is refused, and closes it. The
+                        // request ran (a durable write in it may have landed): the
+                        // answer says the outcome is unknown, never "retry".
+                        if !cluster.is_live() {
+                            return Ok(crate::cluster::outcome_unknown(
+                                "the node's certificate stopped being live during the request",
+                            ));
+                        }
+                        Ok(response.map(|body| {
+                            crate::cluster_tls::revocable_body(
+                                body,
+                                Arc::new(move || cluster.is_live()),
+                            )
+                        }))
+                    })
+                    .await;
+                let Ok(response) = result;
+                begun::begun(response).await
+            };
+            // Boxed: a request's whole way through the node is large.
+            let response = Box::pin(panicked::answered(answering)).await;
+            trace.attribute("status", i64::from(response.status().as_u16()));
+            Ok::<_, std::convert::Infallible>(response)
         }
     });
     // A hop carries the client's head and the node's own headers; the

@@ -18,10 +18,15 @@
 //! The object is 1.2 KB, written at the start under `PREFIX/probe/` and left
 //! there with the rest of the test's prefix. With `--history`, it is instead
 //! an object already under that prefix (relative to PREFIX), chosen again each
-//! minute from the first page of its listing.
+//! minute from the first page of its listing. With `--fresh yes` beside it, each
+//! object under that prefix is read once, in the order it was written, and never
+//! again: what a restore does. It then keeps up with the writes. `burst` with
+//! both reads that many different objects at once, listed before each burst;
+//! `--part 0` to `2` takes a third of the actors, so that three probes never read
+//! the same object.
 //!
-//! One line per read: `start_ms total_us in_flight status turn`, and once a
-//! second `# start_ms sockets N`, the process's open sockets.
+//! One line per read: `start_ms total_us in_flight status turn head_us` (`head_us`:
+//! until the answer's head was there; the rest is its body), and once a second `# start_ms sockets N`, the process's open sockets.
 
 // A benchmark harness: a broken setup should stop the run loudly.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -37,6 +42,8 @@ use object_store::{ObjectStore, ObjectStoreExt as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const IN_FLIGHT: usize = 24;
+/// The most a burst reads of them; it may end before `BURST`.
+const UNREAD: usize = 2400;
 const BURST: Duration = Duration::from_secs(10);
 const AFTER: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(110)];
 
@@ -45,6 +52,8 @@ struct Args {
     bucket: String,
     out: String,
     history: Option<String>,
+    fresh: bool,
+    part: Option<u32>,
     watch: Vec<String>,
     turn: Option<i64>,
     quiet_turn: Option<i64>,
@@ -62,6 +71,8 @@ fn args() -> Args {
         bucket: String::new(),
         out: String::new(),
         history: None,
+        fresh: false,
+        part: None,
         watch: Vec::new(),
         turn: None,
         quiet_turn: None,
@@ -74,6 +85,8 @@ fn args() -> Args {
             "--bucket" => args.bucket = value,
             "--out" => args.out = value,
             "--history" => args.history = Some(value),
+            "--part" => args.part = Some(value.parse().unwrap()),
+            "--fresh" => args.fresh = value == "yes",
             "--watch" => args.watch.push(value),
             "--turn" => args.turn = Some(value.parse().unwrap()),
             "--quiet-turn" => args.quiet_turn = Some(value.parse().unwrap()),
@@ -93,6 +106,8 @@ fn now_ms() -> u128 {
 struct Probe {
     store: Arc<dyn ObjectStore>,
     key: Mutex<Path>,
+    /// Objects a burst reads once each; empty: `key`, over and over.
+    unread: Mutex<std::collections::VecDeque<Path>>,
     out: Mutex<std::fs::File>,
     in_flight: AtomicU64,
     /// Deaths seen, less one: the turn of the last one. -1 before the first.
@@ -110,9 +125,19 @@ impl Probe {
 
     async fn read(&self) {
         let key = self.key.lock().unwrap().clone();
+        self.read_key(key).await;
+    }
+
+    async fn read_key(&self, key: Path) {
         let others = self.in_flight.fetch_add(1, Ordering::Relaxed);
         let (at, begun) = (now_ms(), Instant::now());
-        let got = async { self.store.get(&key).await?.bytes().await }.await;
+        let mut head = 0;
+        let got = async {
+            let answer = self.store.get(&key).await?;
+            head = begun.elapsed().as_micros();
+            answer.bytes().await
+        }
+        .await;
         let took = begun.elapsed().as_micros();
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
         let status = match got {
@@ -121,18 +146,53 @@ impl Probe {
             Err(_) => "error",
         };
         let turn = self.death.load(Ordering::Relaxed);
-        self.line(&format!("{at} {took} {others} {status} {turn}"));
+        self.line(&format!("{at} {took} {others} {status} {turn} {head}"));
+    }
+
+    /// Lists objects not read yet for a burst: up to `UNREAD`, from where the
+    /// last listing ended, so that none is read twice.
+    async fn fill(&self, under: &Path, part: Option<u32>) {
+        let after = self.key.lock().unwrap().clone();
+        let found = if after.prefix_matches(under) {
+            self.store.list_with_offset(Some(under), &after)
+        } else {
+            self.store.list(Some(under))
+        };
+        let keys: std::collections::VecDeque<Path> = found
+            .filter_map(|o| std::future::ready(o.ok().map(|o| o.location)))
+            .filter(|key| {
+                // `.../ACTOR/wal/SEGMENT`: the actor decides the third.
+                let ours = key.as_ref().split_once("/wal/").is_some_and(|(actor, _)| {
+                    let sum: u32 = actor.bytes().map(u32::from).sum();
+                    part.is_none_or(|p| sum % 3 == p)
+                });
+                std::future::ready(ours)
+            })
+            .take(UNREAD)
+            .collect()
+            .await;
+        self.line(&format!("# {} listed {} unread", now_ms(), keys.len()));
+        if let Some(last) = keys.back() {
+            *self.key.lock().unwrap() = last.clone();
+        }
+        *self.unread.lock().unwrap() = keys;
     }
 
     /// Keeps `IN_FLIGHT` reads going for `BURST`.
-    async fn burst(self: &Arc<Self>) {
+    async fn burst(self: &Arc<Self>, unread: bool) {
         let end = Instant::now() + BURST;
         let lanes: Vec<_> = (0..IN_FLIGHT)
             .map(|_| {
                 let probe = Arc::clone(self);
                 tokio::spawn(async move {
                     while Instant::now() < end {
-                        probe.read().await;
+                        if !unread {
+                            probe.read().await;
+                            continue;
+                        }
+                        let next = probe.unread.lock().unwrap().pop_front();
+                        let Some(key) = next else { break };
+                        probe.read_key(key).await;
                     }
                 })
             })
@@ -191,6 +251,7 @@ async fn main() {
     let probe = Arc::new(Probe {
         store,
         key: Mutex::new(own),
+        unread: Mutex::default(),
         out: Mutex::new(std::fs::File::create(&args.out).unwrap()),
         in_flight: AtomicU64::new(0),
         death: AtomicI64::new(-1),
@@ -207,8 +268,14 @@ async fn main() {
     // Deaths, as node.py tells them.
     let watcher = Arc::clone(&probe);
     let mine = args.turn;
+    let part = args.part;
     let bursts = args.burst;
     let watch = args.watch.clone();
+    let under = args
+        .history
+        .as_ref()
+        .filter(|_| args.burst && args.fresh)
+        .map(|h| Path::from(format!("{prefix}/{h}")));
     tokio::spawn(async move {
         // Down before it was ever seen up is not a death.
         let mut was = vec![true; watch.len()];
@@ -223,10 +290,14 @@ async fn main() {
                     if bursts && mine.is_none_or(|m| turn % 3 == m) {
                         let probe = Arc::clone(&watcher);
                         let died = Instant::now();
+                        let under = under.clone();
                         tokio::spawn(async move {
                             for after in AFTER {
+                                if let Some(under) = &under {
+                                    probe.fill(under, part).await;
+                                }
                                 tokio::time::sleep(after.saturating_sub(died.elapsed())).await;
-                                probe.burst().await;
+                                probe.burst(under.is_some()).await;
                             }
                         });
                     }
@@ -241,12 +312,42 @@ async fn main() {
         std::future::pending::<()>().await;
     }
     let mut chosen: Option<Instant> = None;
+    let mut waiting: std::collections::VecDeque<Path> = std::collections::VecDeque::new();
+    let mut last: Option<Path> = None;
+    let mut listed: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let turn = probe.death.load(Ordering::Relaxed);
         if args.quiet_turn.is_some_and(|q| turn >= 0 && turn % 3 == q) {
+            continue;
+        }
+        if args.fresh
+            && let Some(history) = &args.history
+        {
+            if waiting.is_empty() {
+                if listed.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                    continue;
+                }
+                listed = Some(Instant::now());
+                let under = Path::from(format!("{prefix}/{history}"));
+                let found = match &last {
+                    Some(last) => probe.store.list_with_offset(Some(&under), last),
+                    None => probe.store.list(Some(&under)),
+                };
+                waiting = found
+                    .take(1000)
+                    .filter_map(|o| std::future::ready(o.ok().map(|o| o.location)))
+                    .collect()
+                    .await;
+            }
+            let Some(next) = waiting.pop_front() else {
+                continue;
+            };
+            last = Some(next.clone());
+            *probe.key.lock().unwrap() = next;
+            probe.read().await;
             continue;
         }
         if let Some(history) = &args.history

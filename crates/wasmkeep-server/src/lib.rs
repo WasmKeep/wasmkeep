@@ -19,6 +19,7 @@ mod cluster;
 mod cluster_tls;
 pub mod connect;
 mod counted_store;
+pub mod data_lock;
 pub mod egress;
 pub mod env;
 mod error;
@@ -66,6 +67,7 @@ pub fn bucket_family_for_tests(key: &str) -> &'static str {
     counted_store::key_family(key)
 }
 pub use actor::{ActorConfig, ActorService, Starting};
+pub use cluster::identity::{FirstRead, first_lease_read};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use cluster::sealing::history_writers;
@@ -81,8 +83,8 @@ pub use front::DEFAULT_CPU_BUDGET as DEFAULT_FRONT_CPU_BUDGET;
 pub use front::DeployedFront;
 pub use guest_log::GuestLog;
 pub use http::{
-    App, HEALTH_PATH, HttpComponent, MAX_BODY_BYTES, READY_PATH, ServeLimits, serve, serve_metrics,
-    serve_with, serve_with_cluster_listener,
+    App, HEALTH_PATH, HttpComponent, MAX_BODY_BYTES, READY_PATH, ServeLimits, note_panics, serve,
+    serve_metrics, serve_with, serve_with_cluster_listener,
 };
 /// The version this build reports ([`wasmkeep_cluster::VERSION`]).
 pub use wasmkeep_cluster::VERSION;

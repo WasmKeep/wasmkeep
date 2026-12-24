@@ -1,0 +1,23 @@
+15 kills; medians over nodes b and c: early (kills 2 to 4), late (the last 5)
+restore_reads              2266.500   2048.000  0.904
+restore_read_ms              42.948     82.467  1.920  slower
+throttled_share               0.000      0.000  
+throttled_ms                  0.000      0.000  
+steal_share                   0.001      0.001  1.119
+rtt_ms                        5.806      5.473  0.943
+connections                  63.000     66.500  1.056
+opened                       43.000     38.500  0.895
+resent                        0.000      0.000  
+p1_ms                         8.607      8.545  0.993
+p2_ms                         9.774      9.913  1.014
+p3_ms                         9.483     10.101  1.065
+p4_ms                        11.457     11.838  1.033
+p5_ms                        25.923     16.587  0.640
+p6_ms                                           
+curl_direct_connect_ms        2.362      2.438  1.032
+curl_direct_ms               13.705     13.652  0.996
+curl_relay_connect_ms         0.143      0.155  1.088
+curl_relay_ms                13.662     15.430  1.129
+p1 alone 8.686 ms, beside the bursts 8.494 ms
+probe errors: none
+rows of the table that fit: the node itself

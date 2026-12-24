@@ -532,6 +532,45 @@ impl Pending {
         }
     }
 
+    /// The actor's lock, taken for the release of a hold that is dropped,
+    /// if nobody has it: the actor's next acquisition here then waits for
+    /// that release ([`LeaseHold`]'s drop).
+    fn lock_for_release(cluster: &Arc<Cluster>, key: &str) -> Option<ReleaseLock> {
+        let mut locks = cluster
+            .pending
+            .locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let lock = Arc::clone(locks.entry(key.to_owned()).or_default());
+        // Free, so in the map for this alone, or for handles that have not
+        // asked yet. Not free: its handle takes the entry out.
+        let taken = Arc::clone(&lock).try_lock_owned().ok()?;
+        Some(ReleaseLock {
+            cluster: Arc::clone(cluster),
+            key: key.to_owned(),
+            lock,
+            taken: Some(taken),
+        })
+    }
+
+    /// Lets one handle of the lock of `key` go, and its map entry if it was
+    /// the last.
+    fn let_go(&self, key: &str, lock: &mut Arc<tokio::sync::Mutex<()>>) {
+        // Under the map's lock, as every new handle is made: the count read
+        // here cannot change before the entry goes.
+        let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
+        // This handle's reference is let go here too, under the same lock
+        // (a placeholder takes its place), so two handles dropped at once
+        // cannot both see the other still there.
+        let lock = std::mem::take(lock);
+        // The map's and this one: no other handle.
+        if Arc::strong_count(&lock) == 2 {
+            locks.remove(key);
+        }
+        drop(lock);
+        drop(locks);
+    }
+
     fn register(&self, key: &str, cell: &Cell) {
         self.holds
             .lock()
@@ -682,19 +721,24 @@ impl ActorLock<'_> {
 
 impl Drop for ActorLock<'_> {
     fn drop(&mut self) {
-        // Under the map's lock, as every new handle is made: the count read
-        // here cannot change before the entry goes.
-        let mut locks = self.pending.locks.lock().unwrap_or_else(|p| p.into_inner());
-        // This handle's reference is let go here too, under the same lock
-        // (a placeholder takes its place), so two handles dropped at once
-        // cannot both see the other still there.
-        let lock = std::mem::take(&mut self.lock);
-        // The map's and this one: no other handle.
-        if Arc::strong_count(&lock) == 2 {
-            locks.remove(&self.key);
-        }
-        drop(lock);
-        drop(locks);
+        self.pending.let_go(&self.key, &mut self.lock);
+    }
+}
+
+/// An actor's lock taken for a release ([`Pending::lock_for_release`]), free
+/// again when this is dropped.
+struct ReleaseLock {
+    cluster: Arc<Cluster>,
+    key: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    taken: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for ReleaseLock {
+    fn drop(&mut self) {
+        // The guard is a reference to the lock too: before the count.
+        self.taken = None;
+        self.cluster.pending.let_go(&self.key, &mut self.lock);
     }
 }
 
@@ -1171,6 +1215,17 @@ impl LeaseHold {
     }
 }
 
+/// A hold that is dropped (its upload failed or was cut, its lease lapsed)
+/// is released in the background, under the actor's lock for at most
+/// [`Cluster::release_attempt`]. The actor's next event is acquired at once,
+/// and its acquisition takes that lock: without it, it read the record just
+/// before this release landed, conflicted with it, could not tell its own
+/// write settled, and answered `503`. A release that does not land in that
+/// time goes on without the lock, as one whose lock another has.
+///
+/// The acquisition takes the head it must reach from the record that release
+/// wrote. In an app whose records carry none, it takes it from what this node
+/// keeps of the hold ([`RELEASED_HEAD_KEPT`]).
 impl Drop for LeaseHold {
     fn drop(&mut self) {
         // In flight from before it leaves the live set, as in `park`. A
@@ -1178,13 +1233,30 @@ impl Drop for LeaseHold {
         // mailboxes first, and one drops its state, this hold with it, before
         // it leaves them. A hold that outlives its mailbox has only this.
         let in_flight = InFlight::start(&self.cluster.pending.in_flight);
+        // Before it leaves the live set: no acquisition meets it gone and its
+        // release not begun.
+        let lock = Pending::lock_for_release(&self.cluster, &self.key);
         let Some(hold) = self.take() else {
             return;
         };
         let cluster = Arc::clone(&self.cluster);
         tokio::spawn(async move {
             let _in_flight = in_flight;
-            cluster.release_or_park(hold).await;
+            if !cluster.owners.recorded_head() {
+                cluster.keep_head(&hold);
+            }
+            let Some(lock) = lock else {
+                cluster.release_or_park(hold).await;
+                return;
+            };
+            // No rewrite of the hold is being sent: it would have the lock.
+            let release = cluster.release_or_keep(hold);
+            tokio::pin!(release);
+            let landed = tokio::time::timeout(cluster.release_attempt(), &mut release).await;
+            drop(lock);
+            if landed.is_err() {
+                release.await;
+            }
         });
     }
 }
@@ -1218,6 +1290,11 @@ pub(crate) enum LeaseReturn {
 /// ([`Cluster::witness_gate`]): as long as `Owners` lets a record that
 /// carries a pointer be written on that read ([`WITNESS_FORMAT_TTL_MS`]).
 const WITNESS_GATE_TTL: Duration = Duration::from_millis(WITNESS_FORMAT_TTL_MS);
+
+/// How long this node keeps the head of a hold that was dropped, in an app
+/// whose records carry none: the actor's next event comes at once, or when a
+/// client that was told to retry does.
+const RELEASED_HEAD_KEPT: Duration = Duration::from_secs(30);
 
 /// How long a release is tried before it is left to the background.
 const RELEASE_TRIES: Duration = Duration::from_secs(1);
@@ -2127,6 +2204,20 @@ impl Cluster {
         self.owners.ended(&hold.key, hold.generation);
         self.pending.release_landed(hold);
         self.forget_acquired_name(&hold.key, hold.generation);
+    }
+
+    /// Keeps the head `hold` froze for [`RELEASED_HEAD_KEPT`], whatever its
+    /// release does meanwhile.
+    fn keep_head(self: &Arc<Self>, hold: &Hold) {
+        let (key, generation) = (hold.key.clone(), hold.generation);
+        self.pending.local().keep(&key, generation);
+        let cluster = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(RELEASED_HEAD_KEPT).await;
+            if let Some(cluster) = cluster.upgrade() {
+                cluster.pending.acquisition_finished(&key, generation);
+            }
+        });
     }
 
     /// Sends a release once; if it did not land, it waits in the pending

@@ -779,6 +779,7 @@ fn main() -> anyhow::Result<()> {
     // Configure before logging, runtimes or any worker threads are started.
     let arena_configured = wasmkeep_runtime::configure_malloc_arena_max(cli.malloc_arena_max);
     quiet_broken_pipes();
+    wasmkeep_server::note_panics();
     // All commands reserve stdout for their output (including JSON).
     // Logs go to stderr, with plain text when it is a file or a pipe.
     tracing_subscriber::fmt()
@@ -1172,6 +1173,14 @@ pub(crate) fn open_bucket(
     let (store, prefix) = open_bucket_unchecked(url)?;
     refuse_locked(url, &store, &prefix)?;
     Ok((store, prefix))
+}
+
+/// [`open_bucket`], its client's attempts watched
+/// ([`wasmkeep_cli::open_bucket_watched`]).
+pub(crate) fn open_bucket_watched(url: &str) -> anyhow::Result<wasmkeep_cli::WatchedBucket> {
+    let (store, prefix, attempts) = wasmkeep_cli::open_bucket_watched(url)?;
+    refuse_locked(url, &store, &prefix)?;
+    Ok((store, prefix, attempts))
 }
 
 /// Runs `check` on a thread of its own (callers may hold a runtime of

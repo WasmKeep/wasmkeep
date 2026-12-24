@@ -1500,3 +1500,193 @@ async fn a_read_whose_wait_was_given_up_loses_nothing() {
         assert!(out == body);
     }
 }
+
+/// A bucket that keeps a copy of every PUT it takes, as a network that delivers one again
+/// later, and that may lose the answer to one, landed or not.
+#[derive(Debug, Default)]
+struct Late {
+    inner: InMemory,
+    copies: std::sync::Mutex<Vec<(StorePath, PutPayload, object_store::PutOptions)>>,
+    /// The next PUT gets no answer: `Some(true)` lands all the same.
+    lose: std::sync::Mutex<Option<bool>>,
+    /// Every PUT is refused for good, as with a 400.
+    refuses: std::sync::atomic::AtomicBool,
+    heads: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("late")
+    }
+}
+
+impl Late {
+    /// Delivers every copy once more, and forgets them: how many the bucket took.
+    async fn deliver(&self) -> usize {
+        let copies = std::mem::take(&mut *self.copies.lock().unwrap());
+        let mut taken = 0;
+        for (path, body, options) in copies {
+            taken += usize::from(self.inner.put_opts(&path, body, options).await.is_ok());
+        }
+        taken
+    }
+
+    fn sent(&self) -> (usize, usize) {
+        let heads = self.heads.swap(0, std::sync::atomic::Ordering::SeqCst);
+        (
+            std::mem::take(&mut *self.copies.lock().unwrap()).len(),
+            heads,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Late {
+    async fn put_opts(
+        &self,
+        path: &StorePath,
+        body: PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let copy = (path.clone(), body.clone(), options.clone());
+        self.copies.lock().unwrap().push(copy);
+        if self.refuses.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "late",
+                source: "Server returned non-2xx status code: 400".into(),
+            });
+        }
+        let lose = self.lose.lock().unwrap().take();
+        if lose != Some(false) {
+            let done = self.inner.put_opts(path, body, options).await;
+            if lose.is_none() {
+                return done;
+            }
+        }
+        let timeout = object_store::client::HttpErrorKind::Timeout;
+        let error = std::io::Error::other("no answer");
+        Err(object_store::Error::Generic {
+            store: "late",
+            source: Box::new(object_store::client::HttpError::new(timeout, error)),
+        })
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &StorePath,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+    async fn get_opts(
+        &self,
+        path: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if options.head {
+            self.heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.get_opts(path, options).await
+    }
+    fn delete_stream(
+        &self,
+        paths: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+fn caller_on(store: &Arc<Late>) -> (tempfile::TempDir, Caller) {
+    let Fixture { _tmp, blobs } = bucket_with(Arc::clone(store) as _, DEFAULT_MAX_FILE);
+    let caller = Caller::new(Some(blobs), Namespace::actor("c", "n", "0"), Gate::Free);
+    (_tmp, caller)
+}
+
+/// ADR 0030, amendment of 2026-12-24: once a write over a file was acknowledged, no copy
+/// of an earlier one that the network delivers late undoes it, whichever node wrote.
+#[tokio::test]
+async fn a_late_copy_of_a_write_never_undoes_a_later_one() {
+    let store = Arc::new(Late::default());
+    let (_a, a) = caller_on(&store);
+    let (_b, b) = caller_on(&store);
+    // More than a write that is first tried as a new file.
+    let large = |byte: u8| vec![byte; 300 * 1024];
+    for body in [
+        (b"zero".to_vec(), b"one".to_vec(), b"two".to_vec()),
+        (large(0), large(1), large(2)),
+    ] {
+        a.put("f".into(), body.0, any()).await.unwrap();
+        a.put("f".into(), body.1, any()).await.unwrap();
+        // Another node, which remembers nothing of it or something older.
+        b.put("f".into(), body.2.clone(), any()).await.unwrap();
+        assert_eq!(store.deliver().await, 0);
+        assert_eq!(a.get("f".into()).await.unwrap().unwrap().1, body.2);
+    }
+}
+
+/// A write without an answer is sent again over what is there then, whether or not it
+/// landed; and gives up at some point.
+#[tokio::test(start_paused = true)]
+async fn a_write_without_an_answer_is_sent_again() {
+    let store = Arc::new(Late::default());
+    let (_tmp, c) = caller_on(&store);
+    c.put("f".into(), b"zero".to_vec(), any()).await.unwrap();
+    for landed in [true, false] {
+        *store.lose.lock().unwrap() = Some(landed);
+        let body = format!("landed {landed}").into_bytes();
+        c.put("f".into(), body.clone(), any()).await.unwrap();
+        assert_eq!(store.deliver().await, 0);
+        assert_eq!(c.get("f".into()).await.unwrap().unwrap().1, body);
+    }
+    // One that the bucket refuses for good is sent once.
+    store.sent();
+    let refuses = |on| store.refuses.store(on, std::sync::atomic::Ordering::SeqCst);
+    refuses(true);
+    let e = c.put("f".into(), b"x".to_vec(), any()).await.unwrap_err();
+    assert!(matches!(e, BlobError::Unavailable(_)), "{e:?}");
+    assert_eq!(store.sent(), (1, 0));
+    refuses(false);
+    // A write of its own condition is the caller's to send again, as before.
+    *store.lose.lock().unwrap() = Some(false);
+    let absent = opts(None, Condition::Absent);
+    let e = c.put("g".into(), b"x".to_vec(), absent).await.unwrap_err();
+    assert!(matches!(e, BlobError::Unavailable(_)), "{e:?}");
+}
+
+/// What the condition costs: nothing for a small new file, and for one that this process
+/// wrote last.
+#[tokio::test]
+async fn a_write_costs_one_request_when_the_file_is_known_or_new() {
+    let store = Arc::new(Late::default());
+    let (_a, a) = caller_on(&store);
+    a.put("f".into(), b"zero".to_vec(), any()).await.unwrap();
+    assert_eq!(store.sent(), (1, 0), "a new file");
+    a.put("f".into(), b"one".to_vec(), any()).await.unwrap();
+    assert_eq!(store.sent(), (1, 0), "written before");
+    let (_b, b) = caller_on(&store);
+    b.put("f".into(), b"two".to_vec(), any()).await.unwrap();
+    assert_eq!(store.sent(), (2, 1), "there, and not known to be");
+    let (_c, c) = caller_on(&store);
+    c.put("f".into(), vec![0; 300 * 1024], any()).await.unwrap();
+    assert_eq!(store.sent(), (1, 1), "a larger one is not sent twice");
+}

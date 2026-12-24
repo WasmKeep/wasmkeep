@@ -122,7 +122,7 @@ async fn two_apps_of_one_tenant_on_one_prefix_run_side_by_side() {
         config.tenant = "acme".into();
         let mut cluster = super::cluster_config(id, format!("http://{id}"), Arc::clone(&store));
         cluster.heartbeat = Duration::from_millis(100);
-        cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+        cluster.lease = node_lease();
         cluster.failover_wait = Some(Duration::ZERO);
         cluster.app = app.into();
         config.cluster = Some(cluster);

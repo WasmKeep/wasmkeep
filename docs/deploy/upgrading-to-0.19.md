@@ -107,6 +107,15 @@ app: its backups are written as by 0.18.
 `wasmkeep cluster verify` needs GET on `state/<tenant>/<app>/actors/` without `--deep`
 too, and ends with exit code 2 where that is denied.
 
+## `cluster verify` ends with 1 for an actor that is down
+
+An actor of a `peer-held` class whose node and witness are both lost answers `503` until
+the witness is back, or until you accept the loss. `cluster verify` ended with 0 in that
+case, so a job that looks only at the exit code did not see it. It now ends with 1, and
+names the actor and the command that ends the wait. While the witness is live the code
+stays 0: the actor's next request ends the wait
+([what to do](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+
 ## What `backup list` and `backup verify` print
 
 Each complete run in the list ends with `, written by VERSION`, and `verify` begins with
@@ -166,3 +175,7 @@ both versions deploy, do not give 0.18 `--version-retention-secs 0`: a rollback 
 0.19 beside its collection is protected by that time in one rare case. A rollback or a
 deploy made with a 0.18 `wasmkeep` still works as in 0.18, without this
 protection. Once the app is finalized at 0.19, they are refused.
+
+A node of 0.18 still writes over a [file](../files.md#writing-over-a-file) without saying which
+version it replaces: until the last one is upgraded, such a write of it that the network
+delivers late can put older content back, as before.

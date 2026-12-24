@@ -33,6 +33,44 @@ pub fn open_bucket_unchecked(
     Ok((store, prefix.to_owned()))
 }
 
+/// Every HTTP attempt of a store, recorded in a [`wasmkeep_server::settle::Settle`]:
+/// the store's own retries can hide an attempt without an answer behind a
+/// call that succeeds.
+#[derive(Debug)]
+pub(crate) struct Observed(pub(crate) std::sync::Arc<wasmkeep_server::settle::Settle>);
+impl object_store::client::HttpConnector for Observed {
+    fn connect(
+        &self,
+        options: &object_store::ClientOptions,
+    ) -> object_store::Result<object_store::client::HttpClient> {
+        let inner = object_store::client::ReqwestConnector::default().connect(options)?;
+        Ok(wasmkeep_server::settle::observe(
+            inner,
+            std::sync::Arc::clone(&self.0),
+        ))
+    }
+}
+
+/// A bucket opened with every HTTP attempt of its client watched.
+pub type WatchedBucket = (
+    std::sync::Arc<dyn object_store::ObjectStore>,
+    String,
+    std::sync::Arc<wasmkeep_server::settle::Settle>,
+);
+
+/// [`open_bucket_unchecked`], every HTTP attempt of its client recorded: the store a node
+/// writes its apps' state through (ADR 0020, amendment of 2026-12-24).
+pub fn open_bucket_watched(url: &str) -> anyhow::Result<WatchedBucket> {
+    let (bucket, prefix) = parse_bucket(url)?;
+    let settle = wasmkeep_server::settle::Settle::new();
+    let store = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .with_http_connector(Observed(std::sync::Arc::clone(&settle)))
+        .build()
+        .with_context(|| format!("opening bucket {url}"))?;
+    Ok((std::sync::Arc::new(store), prefix.to_owned(), settle))
+}
+
 /// `--secrets-key`, for a command that reads actors' history.
 #[derive(Debug, Default, Clone, clap::Args)]
 #[command(about = None, long_about = None)]

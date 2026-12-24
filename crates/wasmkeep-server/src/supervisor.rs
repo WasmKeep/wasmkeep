@@ -301,14 +301,15 @@ impl Supervisor {
         // (ADR 0038, section 8): sized once the first front is known.
         let fronts: Arc<std::sync::OnceLock<Arc<crate::shares::Shares>>> = Arc::default();
         let front_members: Arc<std::sync::Mutex<Vec<crate::shares::Member>>> = Arc::default();
-        // Each app's first start, before the ports listen: its start check
-        // is the one a new process runs. Until then a connection is refused
-        // (the ports are bound, not listening), as by a stopped process,
-        // rather than completed by the kernel and left unread.
+        // The ports listen with the first app that is ready. Until then a
+        // connection is refused (the ports are bound, not listening), as by a
+        // stopped process, rather than completed by the kernel and left unread.
+        // An app that starts later answers 503 until it is ready, as while its
+        // runtime is started again.
         let mut runners = Vec::new();
         let mut started = Vec::new();
         for (spec, slot) in apps.into_iter().zip(table.slots.iter().cloned()) {
-            let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+            let (first_tx, first_rx) = tokio::sync::oneshot::channel::<bool>();
             started.push(first_rx);
             let index = runners.len();
             runners.push(tokio::spawn(run_app(
@@ -324,8 +325,12 @@ impl Supervisor {
                 first_tx,
             )));
         }
-        for first in started {
-            let _ = first.await;
+        // Or once every first start was tried, if none is ready.
+        let mut started: futures_util::stream::FuturesUnordered<_> = started.into_iter().collect();
+        while let Some(ready) = futures_util::StreamExt::next(&mut started).await {
+            if ready.unwrap_or(false) {
+                break;
+            }
         }
         let public = listen(public, Port::Public)?;
         let cluster = cluster.map(|c| listen(c, Port::Cluster)).transpose()?;
@@ -403,7 +408,8 @@ const RESTART_MOST: std::time::Duration = std::time::Duration::from_secs(60);
 /// Runs one app of a process serving several (ADR 0038, section 3):
 /// starts it, then waits for a verdict on its node id (it is stopped and
 /// started again in place, after a backoff) or its tombstone (stopped for
-/// good), until the process stops. `started` is sent after the first try.
+/// good), until the process stops. `started` is sent once the first try ended:
+/// whether the app is served.
 #[allow(clippy::too_many_arguments)] // one runner's state, passed once
 async fn run_app(
     spec: AppSpec,
@@ -415,7 +421,7 @@ async fn run_app(
     fronts: Arc<std::sync::OnceLock<Arc<crate::shares::Shares>>>,
     front_members: Arc<std::sync::Mutex<Vec<crate::shares::Member>>>,
     mut stopping: tokio::sync::watch::Receiver<bool>,
-    started: tokio::sync::oneshot::Sender<()>,
+    started: tokio::sync::oneshot::Sender<bool>,
 ) {
     use crate::http::apps::SlotState;
     let mut started = Some(started);
@@ -428,9 +434,9 @@ async fn run_app(
         if built.is_err() {
             // Before the ports listen: on the first page already.
             slot.start_failed();
-        }
-        if let Some(s) = started.take() {
-            let _ = s.send(());
+            if let Some(s) = started.take() {
+                let _ = s.send(false);
+            }
         }
         let Runtime { mut app, tasks } = match built {
             Ok(r) => r,
@@ -469,10 +475,16 @@ async fn run_app(
         }
         let Some(actors) = app.actors.clone() else {
             slot.set(SlotState::Running(app));
+            if let Some(s) = started.take() {
+                let _ = s.send(true);
+            }
             let _ = stopping.wait_for(|s| *s).await;
             return;
         };
         slot.set(SlotState::Running(app));
+        if let Some(s) = started.take() {
+            let _ = s.send(true);
+        }
         tracing::info!(app = %slot.name, "the app's runtime started");
         let deleted = tokio::select! {
             () = actors.app_deleted() => true,

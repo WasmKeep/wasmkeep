@@ -1896,7 +1896,7 @@ fn none_over(
 ) -> Option<usize> {
     let chain = History::chain(&history.listing_at(u64::MAX)).unwrap_or_default();
     let mut judged = 0;
-    for (generation, _) in acknowledged.iter().filter(|k| !chain.contains(k)) {
+    for (generation, _) in acknowledged.iter().filter(|k| !history.holds(&chain, **k)) {
         if record.is_some_and(|r| over(r, *generation)) {
             return None;
         }
@@ -1920,10 +1920,12 @@ fn now_ms() -> u64 {
 
 /// The bucket's actor history: every object, and when a listing first
 /// shows it. A takeover's uploads of a sealed tail may be listed late
-/// (each no earlier than the one before); the rest are listed at once.
+/// (each no earlier than the one before); the rest are listed at once. And
+/// the snapshots its owner took, listed at once too.
 #[derive(Debug, Default)]
 struct History {
     objects: BTreeMap<(u64, u64), (cw::Position, Vec<u8>, u64)>,
+    snapshots: BTreeSet<(u64, u64)>,
 }
 impl History {
     fn listing_at(&self, now: u64) -> Listing {
@@ -1937,20 +1939,48 @@ impl History {
                     parent_generation: parent.generation,
                 })
                 .collect(),
-            snapshots: vec![],
+            snapshots: self
+                .snapshots
+                .iter()
+                .map(|&(generation, txid)| rp::SegmentId { generation, txid })
+                .collect(),
         }
     }
-    /// The chain the real planner selects from `listing`, or none.
+    /// The chain the real planner selects from `listing`, the snapshot it
+    /// starts from first, or none.
     fn chain(listing: &Listing) -> Option<Vec<(u64, u64)>> {
-        plan_restore(listing)
-            .ok()
-            .map(|p| p.segments.iter().map(|s| (s.generation, s.txid)).collect())
+        let plan = plan_restore(listing).ok()?;
+        let ids = plan.snapshot.iter().chain(&plan.segments);
+        Some(ids.map(|s| (s.generation, s.txid)).collect())
+    }
+    /// Whether a restore of `chain` holds what was written at `at`: it is on
+    /// it, or below the snapshot it starts from, in that one's generation.
+    fn holds(&self, chain: &[(u64, u64)], at: (u64, u64)) -> bool {
+        let base = chain.first().filter(|base| self.snapshots.contains(base));
+        chain.contains(&at) || base.is_some_and(|b| b.0 == at.0 && at.1 <= b.1)
+    }
+    /// A snapshot at `at` by the holder of its generation, and its collection
+    /// of what that makes unneeded (the real rule).
+    fn snapshot_and_collect(&mut self, at: Position) {
+        self.snapshots.insert((at.generation, at.txid));
+        let listing = self.listing_at(u64::MAX);
+        let id = rp::SegmentId {
+            generation: at.generation,
+            txid: at.txid,
+        };
+        let gone = rp::collectable(&listing, at.generation, id);
+        for segment in &listing.segments {
+            if gone.contains(&rp::segment_key(segment)) {
+                self.objects
+                    .remove(&(segment.id.generation, segment.id.txid));
+            }
+        }
     }
     /// Whether the chain a restore of everything uploaded selects holds
     /// every one of `acknowledged`.
     fn holds_all(&self, acknowledged: &BTreeSet<(u64, u64)>) -> bool {
         let chain = Self::chain(&self.listing_at(u64::MAX)).unwrap_or_default();
-        acknowledged.iter().all(|k| chain.contains(k))
+        acknowledged.iter().all(|k| self.holds(&chain, *k))
     }
     /// A create-only upload: the same bytes under a key already there are
     /// ours.
@@ -3243,6 +3273,11 @@ enum RwCase {
     /// record's head, so `set-at` (the generation) is the only line that
     /// differs from the acquired record. The late copy never lands on it.
     TakenOverNoneOnce,
+    /// A tenure names its witness after its first writes, and its record says how
+    /// far it had got. It goes on, snapshots, and collects the object at that
+    /// head. Its last writes are on the witness only, one of them perhaps landed
+    /// by its owner after all, when it stops.
+    CollectedHead,
 }
 /// The cases [`rewrite_simulate`] picks from by seed. The case of #579
 /// runs on its own seeds ([`rewrite_simulate_in`]), so that adding it left
@@ -3293,6 +3328,8 @@ enum RwMutant {
     NamedAtAcquisition,
     /// A rewritten record keeps the `set-at` its tenure acquired with.
     KeepsSetAt,
+    /// A taker that finds the recorded head proven asks no store for the tail.
+    HeadForTail,
 }
 impl RwMutant {
     fn owner(self) -> OwnersFault {
@@ -3367,6 +3404,8 @@ struct RwOut {
     waited: usize,
     /// Takeovers of a tenure lost before it named a store: no tail.
     unnamed_taken: usize,
+    /// Recorded heads proven by what their collector left.
+    collected: usize,
 }
 
 /// The stores and the actor's history.
@@ -3586,7 +3625,16 @@ impl Rw {
             (hold.head.peers, hold.head.inherited)
         };
         let mut reach = None;
-        if let Some(tail) = peers.tail.filter(|_| !peers.tail_resolved) {
+        // The mutant's look: a floor that the bucket proves already.
+        let skips = self.mutant == RwMutant::HeadForTail && {
+            let listing = self.state.lock().unwrap().history.listing_at(now_ms());
+            let plan = plan_restore(&listing).ok().and_then(|p| p.snapshot);
+            plan.is_some_and(|base| {
+                local_heads::collected_by_its_holder(inherited.as_ref(), base, &listing)
+            })
+        };
+        let owed = peers.tail.filter(|_| !peers.tail_resolved && !skips);
+        if let Some(tail) = owed {
             let mut calls = RwCalls {
                 state: Arc::clone(&self.state),
                 valid: true,
@@ -3614,13 +3662,23 @@ impl Rw {
                 .iter()
                 .map(|&(generation, txid)| (rp::SegmentId { generation, txid }, Some(txid * 7)))
                 .collect();
-            let proven = local_heads::prove(inherited.as_ref(), &replayed) == Proof::Proven;
+            let verdict = local_heads::prove(inherited.as_ref(), &replayed);
+            // As the server: only over a chain that proved nothing.
+            let collected = verdict == Proof::Missing
+                && listing.snapshots.iter().any(|&base| {
+                    chain.first() == Some(&(base.generation, base.txid))
+                        && local_heads::collected_by_its_holder(inherited.as_ref(), base, &listing)
+                });
+            self.count(|o| o.collected += usize::from(collected));
+            let proven = verdict == Proof::Proven || collected;
             if proven && reach.is_none_or(|top| takeover::reaches(head, top)) {
                 let at = recorded(generation, txid);
                 hold_cell::verify(cell, || true, at).map_err(|_| Unresolved::Late)?;
                 hold_cell::resolved(cell, || true).map_err(|_| Unresolved::Late)?;
                 let acknowledged = self.acknowledged.lock().unwrap().clone();
-                if acknowledged.iter().any(|k| !chain.contains(k)) {
+                let state = self.state.lock().unwrap();
+                let short = |k: &(u64, u64)| !state.history.holds(&chain, *k);
+                if acknowledged.iter().any(short) {
                     self.violation(SERVED_SHORT);
                 }
                 return Ok(at);
@@ -4628,6 +4686,30 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
                 // seals it and serves every acknowledged write.
                 x.taken_over("b", "j1").await;
             }
+            RwCase::CollectedHead => {
+                let mut h = Holder::first(&x, None).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                assert_eq!(
+                    h.rewrite(&x, Some(a_ref), Delivery::Prompt).await,
+                    Some(Rewritten::Written)
+                );
+                h.writes(&x, 1 + rng.below(4), 0);
+                x.state.lock().unwrap().history.snapshot_and_collect(h.head);
+                h.writes(&x, rng.below(3), 0);
+                // Its last writes: on the witness, and queued.
+                let kept = 1 + rng.below(3);
+                h.writes(&x, kept, kept);
+                h.stop(&x);
+                // The first of them lands all the same, sent before the end:
+                // the taker's upload of the tail finds it there.
+                if rng.chance(50) {
+                    let (_, late) = h.queue.front().unwrap();
+                    let late = late.clone();
+                    x.state.lock().unwrap().upload(&late, false);
+                }
+                x.state.lock().unwrap().lag = rng.below(30);
+                x.taken_over("b", "j1").await;
+            }
             RwCase::NamedAfterRestore => {
                 // `w` stops, and `a` acquires while its view still lists
                 // it: the real choice over that view gives `w`'s store. The
@@ -5016,4 +5098,42 @@ fn a_rewrite_that_keeps_the_acquired_set_at_is_caught() {
         seeds(),
         "a rewrite keeping the acquired set-at was caught on {caught} seeds only"
     );
+}
+
+/// The head a tenure's record names was collected by that tenure: what it left
+/// proves it, and its last writes, on its witness only, are uploaded first all the
+/// same.
+#[test]
+fn a_tenure_that_collected_its_recorded_head_is_taken_over_whole() {
+    let mut total = RwOut::default();
+    for seed in 0..seeds() {
+        let out = rewrite_simulate_in(seed, RwMutant::None, RwCase::CollectedHead);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.acknowledged += out.acknowledged;
+        total.collected += out.collected;
+        total.served += out.served;
+        total.served_from_new += out.served_from_new;
+    }
+    println!("{total:?}");
+    assert!(
+        total.acknowledged > 0
+            && total.collected as u64 >= seeds()
+            && total.served as u64 >= seeds(),
+        "{total:?}"
+    );
+}
+
+/// The proof is of the recorded head, never of the tail: a taker that takes one
+/// for the other serves without what only the witness holds.
+#[test]
+fn a_collected_head_taken_for_the_tail_is_caught() {
+    let caught = (0..seeds())
+        .filter(|&seed| {
+            rewrite_simulate_in(seed, RwMutant::HeadForTail, RwCase::CollectedHead).violation
+                == Some(SERVED_SHORT)
+        })
+        .count();
+    println!("HeadForTail: caught on {caught} seeds");
+    // One kept write that landed after all leaves nothing to miss: a sixth.
+    assert!(caught * 2 >= seeds() as usize, "caught on {caught} seeds");
 }
