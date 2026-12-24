@@ -3106,6 +3106,61 @@ async fn a_home_past_its_horizon_in_a_view_not_refreshed_is_not_asked() {
     drop(nodes);
 }
 
+/// A move's target is judged by its heartbeat's own horizon, not only by
+/// the mover's view, which keeps a silent node while no read lands (ADR
+/// 0017, amendment of 2026-12-23). An operator asks for an edge held on c to
+/// move to a while c, in whose view a still serves, has read no heartbeat of
+/// a's within its horizon: c keeps the edge, which takes sockets, and a gets
+/// no take call. Once c reads a again, the standing request is done. Before,
+/// c refused the edge's sockets and released it to a node perhaps dead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_a_target_past_its_horizon() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, of_c) = three_live_past_their_load(&store, &dirs).await;
+    let (a, c) = (&nodes[0], &nodes[2]);
+    let edge = edge_on("a", &[]);
+    asked_on(c, "c", &edge).await;
+    of_c.fail_node_list.store(true, Ordering::SeqCst);
+    of_c.fail_node_gets.store(true, Ordering::SeqCst);
+    assert!(
+        wait_until(|| !c.service.reaches_node("a"), Duration::from_secs(10)).await,
+        "a's heartbeat never expired on c"
+    );
+    assert!(
+        c.service
+            .peer_seen_for_tests("a")
+            .is_some_and(|(_, serving, _)| serving),
+        "a left c's view"
+    );
+    // A move c started would stay marked: its job is held.
+    c.service.hold_move_jobs_for_tests(true);
+    a.service.hold_takes_for_tests(true);
+    let asked = a.service.takes_held_for_tests();
+    request_move_of(&store, "edge", &edge, "a").await;
+    let moving = || c.service.marked_closing_for_tests("edge", &edge);
+    let passes = c.service.rebalance_passes_holding();
+    let looked = || moving() || c.service.rebalance_passes_holding() >= passes + 15;
+    assert!(
+        wait_until(looked, Duration::from_secs(20)).await,
+        "c made no pass"
+    );
+    assert!(!moving(), "c moves the edge to a node it may have lost");
+    socket_through(c, &edge).await.unwrap().unwrap();
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
+    assert_eq!(a.service.takes_held_for_tests(), asked, "c asked a");
+
+    c.service.hold_move_jobs_for_tests(false);
+    a.service.hold_takes_for_tests(false);
+    of_c.fail_node_list.store(false, Ordering::SeqCst);
+    of_c.fail_node_gets.store(false, Ordering::SeqCst);
+    eventually("c moved the edge once it read a again", async || {
+        holder(&store, "edge", &edge).await.as_deref() == Some("a")
+    })
+    .await;
+    drop(nodes);
+}
+
 /// A node that got an event from another node never refuses it on the word
 /// of a hint (ADR 0040, amendments of 2026-11-22 and 2026-12-23). c moves
 /// an edge home to a, which still remembers c as its owner: beside the
