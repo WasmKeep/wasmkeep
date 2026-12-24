@@ -39,3 +39,7 @@
   that the `state` folder of your backup has your `.db` files. The new one fails if it
   finds no database. The databases themselves are not touched. Copies made in a bucket
   (`--bucket`, `wasmkeep backup`) are not concerned.
+- **A node that starts removes the database that an `actor restore`, cut short by a
+  crash, left in its data directory.** It is a copy of the actor's data, readable by
+  the node's account only, and nothing removed it. The folder is
+  `state/<tenant>/<app>/.deleting/`.
