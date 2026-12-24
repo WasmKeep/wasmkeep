@@ -1175,7 +1175,8 @@ refused is not sent straight back to it. So:
   wake-up is never refused**: with no eligible peer, the edge wakes where
   it lands.
 - **A stale hint is not a failed peer.** A node keeps the owner it last
-  read for an actor for one second (`HINT_MS`). A receiver whose hint
+  read for an actor for one second (`HINT_MS`; for requests and calls
+  prolonged by its answers since 2026-12-23, ADR 0020). A receiver whose hint
   still names the node that released the edge a moment ago would answer
   "ownership is changing", and its sender would suspect it, leaving every
   other edge woken in that window beside the pusher. So a receiver of

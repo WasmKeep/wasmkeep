@@ -236,7 +236,8 @@ front's paths (see "The WebSocket hand-off").
     local callee's is still dropped; a forged one could only stop a retry.
   - Note (2026-12-23): the caller's node sends a call once more when the
     node it asked refuses it with `x-wasmkeep-owner-seen`, for an owner it
-    is no more ([ADR 0020](0020-one-lease-per-node.md), amendment (2) of
+    is no more (the name is remembered for a second, prolonged by its answers:
+    [ADR 0020](0020-one-lease-per-node.md), amendment (2) of
     2026-12-23). It counts only on an answer without `x-wasmkeep-node`,
     so no callee can ask for it.
 - **Requests to actors from outside**: an unsigned request to

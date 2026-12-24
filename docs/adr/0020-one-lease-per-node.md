@@ -168,7 +168,7 @@
   apart on, then to an owner that appeared meanwhile: each step needs a change
   of owner of its own, and each resend happens once. If nobody holds
   the actor by then, it wakes as any call or request wakes it, spread and
-  apart-from included (section 3). A placed event is routed by the same read
+  apart-from included (section 3), but is not placed by load. A placed event is routed by the same read
   on both sides: by its sender once it was refused, and by its receiver
   before it refuses it for another owner.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
