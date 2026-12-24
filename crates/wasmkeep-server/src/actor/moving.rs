@@ -685,6 +685,9 @@ async fn move_one(
             Ok(None) => {}
             _ => return, // held elsewhere (that owner acts), or unknown
         }
+        if !cluster.move_stands(intent).await {
+            return;
+        }
         match service.take_here(&address).await {
             Taken::Held => {
                 tracing::info!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), "move: this node holds the actor");
@@ -707,6 +710,7 @@ async fn move_one(
         // then ask the target to take it.
         if cluster.is_parked(&address) {
             if cluster.can_take(&intent.target)
+                && cluster.move_stands(intent).await
                 && move_parked(inner, cluster, awaiting, &intent.target, &address)
                     .await
                     .0
@@ -727,6 +731,11 @@ async fn move_one(
     // passes until it expires.
     if !cluster.can_take(&intent.target) {
         tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), target = %intent.target, "move: the target cannot take actors now");
+        return;
+    }
+    // Read before anything is closed or released: this node may have come
+    // to hold the actor by a later request than the one it listed.
+    if !cluster.move_stands(intent).await {
         return;
     }
     if move_resident(

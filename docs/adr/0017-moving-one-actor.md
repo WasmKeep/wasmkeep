@@ -23,6 +23,8 @@
   code 3 is safe; see "Amendment of 2026-12-10" at the end.
 - Amended 2026-12-23: a target is live by its heartbeat's own horizon,
   not only in the owner's view ([below](#moving-a-resident-actor-the-owner-acts)).
+- Amended 2026-12-24: a node reads a move request again before it acts on
+  it; see "Amendment of 2026-12-24" at the end.
 - Date: 2026-11-05
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster) (the part [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) left open)
 
@@ -441,3 +443,28 @@ That is why `actor move` waited and exited with code 3.
   a concurrent write is always alone and stands with ids, and is lost on
   some seed without them. `scripts/mixed-version.sh` checks the key
   shape on each side of the finalize when the new side is 0.14 or later.
+
+## Amendment of 2026-12-24: a request is read again before it is acted on
+
+A node acts on its copy of the requests, as old as its last listing: up to
+a heartbeat period after a request ended, or a minute if the announcement
+of that end was lost. The amendment of 2026-11-14 accepted that a node that
+came to hold the actor meanwhile moves it to an ended request's target once
+more, "a move the operator asked for". After two moves in a row it is not:
+an operator moves an actor to b, then on to a; a, which listed the first
+request and not yet its end, receives the actor and moves it back to b.
+The later request is done and deleted, so the actor stays on b.
+
+So a node reads the request's key (one GET) before it closes a socket,
+releases the actor or takes one nobody holds. A request that is gone is
+forgotten and not acted on. A read that fails starts nothing; the next pass
+asks again. The key names one request once requests carry ids; before that,
+a new request to the same target has the same key, and is acted on as the
+request it is.
+
+What is left: a request replaced between that read and the release is still
+carried out, and the later one after it, except when the later one names
+the node that holds the actor at that moment: that node finds it done.
+
+**Test:** `tests/cluster/spread.rs`,
+`a_request_that_ended_does_not_take_the_actor_back`.
