@@ -919,15 +919,28 @@ impl ActorState {
     /// would be a bug). Judged here, on the actor's path; the DELETE itself
     /// finishes behind it ([`delete_behind`]).
     pub(super) async fn retire_alarm_entry(&mut self, stale: Option<Entry>) {
-        if let Some((cluster, stale)) = self.retirable(stale).await {
+        // A batched hold's segments retire the entry they stop naming, on
+        // their upload task once acknowledged (ADR 0034, section 9).
+        if self.batched_replica().is_none()
+            && let Some((cluster, stale)) = self.retirable(stale).await
+        {
             delete_behind(&cluster, &self.address, vec![stale], self.hold_epoch()).await;
         }
     }
 
     /// [`Self::retire_alarm_entry`], the entry gone on return (or its DELETE
-    /// failed): when a delete ends the actor's state, whose caller gives the
-    /// actor up or answers an operator next.
-    pub(super) async fn retire_alarm_entry_now(&mut self, stale: Option<Entry>) {
+    /// failed).
+    async fn retire_alarm_entry_now(&mut self, stale: Option<Entry>) {
+        if self.batched_replica().is_none() {
+            self.retire_ended_alarm_entry(stale).await;
+        }
+    }
+
+    /// [`Self::retire_alarm_entry_now`] once the bucket holds the reset that ends the
+    /// actor's state, whose caller gives the actor up or answers an operator next:
+    /// nothing of a batched hold is in flight then, and no segment to come would
+    /// retire the entry.
+    pub(super) async fn retire_ended_alarm_entry(&mut self, stale: Option<Entry>) {
         if let Some((cluster, stale)) = self.retirable(stale).await {
             delete_entry(&cluster, &self.address, &stale, self.hold_epoch()).await;
         }
@@ -936,11 +949,6 @@ impl ActorState {
     /// `stale` if this actor may remove it now, and the index it is in.
     async fn retirable(&mut self, stale: Option<Entry>) -> Option<(Arc<Cluster>, Entry)> {
         let stale = stale?;
-        // A batched hold's segments retire the entry they stop naming, on
-        // their upload task once acknowledged (ADR 0034, section 9).
-        if self.batched_replica().is_some() {
-            return None;
-        }
         // A tenure with a witness (ADR 0046) retires it only once the
         // bucket holds what replaced it: until then it stays, as an entry
         // whose removal failed does.

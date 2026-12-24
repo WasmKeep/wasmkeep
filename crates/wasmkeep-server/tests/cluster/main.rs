@@ -1393,6 +1393,8 @@ struct Flaky {
     frozen_node_load: std::sync::Mutex<Option<String>>,
     /// Fail this many segment (`/wal/`) uploads.
     fail_wal: Arc<std::sync::atomic::AtomicU32>,
+    /// Segments that may still land; every later one fails.
+    wal_left: Arc<std::sync::atomic::AtomicU32>,
     /// Delay segment uploads by this many ms (applied before writing).
     delay_wal_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Hold WAL uploads until the test releases them, without a timed sleep.
@@ -1622,6 +1624,7 @@ impl Flaky {
             inner,
             down,
             fail_wal: Arc::default(),
+            wal_left: Arc::new(u32::MAX.into()),
             delay_wal_ms: Arc::default(),
             hold_wal_puts: tokio::sync::watch::channel(false).0,
             held_wal_puts: Arc::default(),
@@ -2003,6 +2006,16 @@ impl ObjectStore for Flaky {
             let delay = self.delay_wal_ms.load(Ordering::SeqCst);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let left = self.wal_left.load(Ordering::SeqCst);
+            if left == 0 {
+                return Err(object_store::Error::Generic {
+                    store: "flaky",
+                    source: "upload failed".into(),
+                });
+            }
+            if left < u32::MAX {
+                self.wal_left.store(left - 1, Ordering::SeqCst);
             }
             // Tests set this before the upload they target; no races.
             let failing = self.fail_wal.load(Ordering::SeqCst) > 0;

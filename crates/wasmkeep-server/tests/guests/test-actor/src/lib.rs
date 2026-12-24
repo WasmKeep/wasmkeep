@@ -6,7 +6,8 @@
 //! - `GET /fired`: successful `on-alarm` runs; `GET /attempts`: all runs
 //! - `POST /fail-next?n=K`: the next K `on-alarm` runs return an error
 //! - `POST /repeat?n=K`: `on-alarm` re-arms itself (+20 ms) until K fired
-//! - `POST /trap`: panics; `POST /delete`: `delete-self`
+//! - `POST /trap`: panics; `POST /delete[?alarm=MS]`: `delete-self`, after an
+//!   alarm MS from now
 //! - `POST /delete-durable`: `delete-self-durable`; answers `deleted`, or
 //!   503 with the error (then `?then=sql` runs a `query` after it and
 //!   answers `ok` or `err:KIND`; `?retry=1` calls it twice and answers
@@ -1063,6 +1064,9 @@ impl http::Guest for TestActor {
                 }
             },
             (Method::Post, "/delete") => {
+                if num("alarm") > 0 {
+                    alarms::set_alarm(now_ms() + num("alarm") as u64);
+                }
                 storage::delete_self();
                 "ok".to_owned()
             }
