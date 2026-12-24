@@ -689,7 +689,7 @@ try wrote the ownership record, which so never grew old enough to be removed.
   record's, are removed after the hour; until then they are tried again after
   the longest backoff. Anything else is delivered as before, a read that fails
   included. A node whose own lease is not valid removes nothing. Nor does one
-  beside a whole-app restore or delete under way: it is asked
+  beside a whole-app restore or delete under way: that is asked
   for before the history is listed, since a restore may put the index back
   first.
 - **An absent record is delivered as before, once.** That writes one, and the
