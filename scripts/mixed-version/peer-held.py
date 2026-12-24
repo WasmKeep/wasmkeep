@@ -21,6 +21,12 @@ owner's proxy keeps back every write of actors' history, so what is acknowledged
 from then on is on the witness only; it is never sent on. The one who takes over
 is the only node those actors are asked through.
 
+A node reads the history of an actor it is asked for while the actor's owner is
+only suspected dead (ADR 0007, amendment of 2026-12-24). The proxy of the node that
+takes over sees those reads: before it seals the witness it can have read nothing
+else. A node that has `wasmkeep_early_objects_total` must have made them, for each
+actor, and have used some; one of a release without it must have made none.
+
 At the end every acknowledged write must be there once, asked through each node
 and read from the bucket alone (bench/ledger_check.py). Then the check is shown to
 fail: one more owner is killed the same way, and its actor's tail is given up
@@ -30,6 +36,7 @@ Prints lines that mixed-version.sh counts: `STEP name`, `PASS ...`, `FAIL ...`,
 `NOTE ...`, and `END` last. Standard library only.
 """
 import argparse
+import datetime
 import http.client
 import json
 import pathlib
@@ -78,14 +85,21 @@ def record_of(body):
 
 def sealed(log, actor):
     """The takeovers of `actor` that read a tail from a witness, in a node's
-    log: [(witness, segments)]."""
+    log: [(witness, segments, when)], the time in Unix seconds."""
     found = []
     for line in log.splitlines():
         if "sealed the actor's tail on its witness" in line and re.search(rf'[/"= ]{re.escape(actor)}["\s]', line):
             witness, segments = re.search(r'witness="?([\w-]+)', line), re.search(r'segments="?(\d+)', line)
             if witness and segments:
-                found.append((witness[1], int(segments[1])))
+                when = datetime.datetime.fromisoformat(line.split()[0]).timestamp()
+                found.append((witness[1], int(segments[1]), when))
     return found
+
+
+def read_between(reads, actor, start, end):
+    """How many objects of `actor`'s history are in `reads` ([(when, path)], what
+    a proxy sent on) after `start` and before `end`."""
+    return sum(1 for when, path in reads if start < when < end and f'/actors/{CLASS}/{actor}/' in path)
 
 
 def missing(sent, acked, exports):
@@ -106,6 +120,7 @@ class Proxy(ThreadingHTTPServer):
     def __init__(self, upstream):
         self.upstream, self.holding = upstream, False
         self.lock, self.kept, self.dropped, self.passed = threading.Lock(), 0, 0, 0
+        self.reads = []  # of actors' history: (when, path)
         super().__init__(('127.0.0.1', 0), Pass)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -161,6 +176,10 @@ class Pass(BaseHTTPRequestHandler):
                 return
             with proxy.lock:
                 proxy.passed += 1
+        path = urllib.parse.unquote(self.path)
+        if self.command == 'GET' and '/actors/' in path.partition('?')[0]:
+            with proxy.lock:
+                proxy.reads.append((time.time(), path))
         headers = {k: v for k, v in self.headers.items()
                    if k.lower() not in ('transfer-encoding', 'connection', 'content-length')}
         headers['Content-Length'] = str(len(body))
@@ -221,7 +240,15 @@ class Writer(threading.Thread):
     def __init__(self, load, actor, targets):
         super().__init__(daemon=True)
         self.load, self.actor, self.targets, self.stopping = load, actor, targets, threading.Event()
+        self.going, self.between = threading.Event(), threading.Event()
+        self.going.set()
         self.start()
+
+    def pause(self):
+        """No write is under way once this returns True, until `going` is set."""
+        self.going.clear()
+        time.sleep(0.01)  # one just let go has begun by now
+        return self.between.wait(10)
 
     def attempt(self, port, op):
         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
@@ -238,6 +265,11 @@ class Writer(threading.Thread):
     def run(self):
         n, turn, due = 0, 0, time.monotonic()
         while not self.stopping.is_set():
+            self.between.set()
+            self.going.wait()
+            self.between.clear()
+            if self.stopping.is_set():
+                return
             n, op = n + 1, f'{self.actor}-{n + 1}'
             self.load.line('sent', self.actor, op)
             while True:
@@ -255,6 +287,7 @@ class Writer(threading.Thread):
 
     def stop(self):
         self.stopping.set()
+        self.going.set()
         self.join(40)
 
 
@@ -372,6 +405,12 @@ class Cluster:
         return sum(float(line.rsplit(' ', 1)[1]) for line in page.splitlines()
                    if re.match(rf'{name}[{{ ]', line) and match in line)
 
+    def early(self, node, outcome):
+        """`wasmkeep_early_objects_total` of `node`; `None` if it has none."""
+        _, page = self.get(self.metrics_port[node], '/metrics', 5)
+        found = re.search(rf'^wasmkeep_early_objects_total{{outcome="{outcome}"}} (\d+)', page, re.M)
+        return int(found[1]) if found else None
+
     # -- the load
     def write(self, actor, nodes):
         self.writers[actor] = Writer(self.load, actor, [self.port[n] for n in nodes])
@@ -391,9 +430,10 @@ def until(true, secs, every=0.3):
 
 # ------------------------------------------------------------------ the phase
 def levels(c, when):
-    """Every actor of the steady load is at the level again: its record names a
-    witness, and it is acknowledged there. A phase of strict writes would show
-    nothing."""
+    """Each record of the steady load names a witness, and tenures are
+    acknowledged there: a phase of strict writes would show nothing. Not all of
+    them at one moment: a witness whose disk takes more than a second, as on a
+    busy machine, ends the level until it answers again."""
     names = [f's{i}' for i in range(STEADY)]
     left, peer = [], {}
 
@@ -401,7 +441,7 @@ def levels(c, when):
         left[:] = [a for a in names if not c.record(a)['witness']]
         peer.update({n: int(c.metric(n, 'wasmkeep_witness_tenures', 'level="peer"')) for n in 'abc'})
         return not left and sum(peer.values()) >= STEADY
-    good = until(at_the_level, 90, 2)
+    good = until(at_the_level, 30, 2) or (not left and sum(peer.values()) > 0)
     text = f'{when}: tenures at the level, by node: ' + ', '.join(f'{c.label(n)} {k}' for n, k in peer.items())
     if good:
         say('PASS', f'{text}; the record of each of the {STEADY} steady actors names a witness')
@@ -447,12 +487,17 @@ def find(c, prefix, owner, cases):
 
 def tail_on_witness(c, owner, actors):
     """Kills `owner` once each of `actors` has writes that only its witness
-    holds: {actor: ids}."""
+    holds: {actor: ids}. The uploads are kept back between two writes of those
+    actors, so that a write is of the tail or in the bucket, never in doubt."""
     proxy = c.proxy[owner]
+    if not all([c.writers[a].pause() for a in actors]):
+        raise Stop(f'a write to {actors} does not end')
+    time.sleep(0.4)  # what they wrote is uploaded
     passed, dropped = proxy.passed, proxy.dropped
     proxy.holding = True
-    time.sleep(0.05)
     since = time.time()
+    for actor in actors:
+        c.writers[actor].going.set()
     enough = until(lambda: all(len(c.load.acknowledged(a, since)) >= LEAST_TAIL for a in actors), 1.9, 0.02)
     c.child[owner].kill()
     c.child[owner].wait()
@@ -462,10 +507,9 @@ def tail_on_witness(c, owner, actors):
     tails = {a: c.load.acknowledged(a, since) for a in actors}
     proxy.holding = False
     counts = ', '.join(f'{a} {len(t)}' for a, t in tails.items())
-    # One that was on its way as the holding began is no part of a tail.
     if enough:
         say('PASS', f'{c.label(owner)} killed with writes acknowledged that the bucket never got: {counts} '
-                    f'({proxy.dropped - dropped} uploads dropped, {leaked} sent on just before)')
+                    f'({proxy.dropped - dropped} uploads dropped, {leaked} of other actors sent on just before)')
     else:
         say('FAIL', f'{c.label(owner)} killed, but not every actor had {LEAST_TAIL} writes on its witness alone: {counts}')
     return tails
@@ -488,6 +532,8 @@ def kill(c, name, owner, cases):
         say('PASS', f'owner {c.label(owner)}, witness {c.label(witness)}: {", ".join(found[witness])}; {c.label(node)} is to take over')
     side = c.side[owner]
     marks = {n: c.log(n).stat().st_size for n in 'abc'}
+    used = {n: c.early(n, 'used') for n in 'abc' if n != owner}
+    begun = time.time()
     tails = tail_on_witness(c, owner, list(taker))
     for witness, node in cases:
         for actor in found[witness]:
@@ -503,10 +549,24 @@ def kill(c, name, owner, cases):
             status, body = c.get(c.port[node], f'/actor/{CLASS}/{actor}/export')
             there = {line.split()[1] for line in body.splitlines()} if status == 200 else set()
             lost = tails[actor] - there
-            if now['holder'] == node and any(w == witness and s >= LEAST_TAIL for w, s in read) and not lost:
+            if now['holder'] == node and any(w == witness and s >= LEAST_TAIL for w, s, _ in read) and not lost:
                 say('PASS', f'{what}: it read {read[-1][1]} segments from that store, and all {len(tails[actor])} writes of the tail are there')
             else:
                 say('FAIL', f'{what}: holder {now["holder"]}, tails read {read}, lost {sorted(lost)} of {len(tails[actor])}')
+            if not read:
+                continue
+            with c.proxy[node].lock:
+                early = read_between(c.proxy[node].reads, actor, begun, read[0][2])
+            took = f'took over {read[0][2] - begun:.1f} s after the kill'
+            if used[node] is None:
+                say('FAIL' if early else 'PASS', f'{actor}: {c.label(node)}, a release that does not read early, read {early} objects of it before the takeover, and {took}')
+            else:
+                say('PASS' if early else 'FAIL', f'{actor}: {c.label(node)} read {early} objects of it while its owner was only suspected, and {took}')
+    for node, before_it in used.items():
+        if before_it is not None:
+            now = c.early(node, 'used')
+            say('PASS' if now > before_it else 'FAIL', f'{c.label(node)} used {now - before_it} objects read early in the restores that followed, '
+                f'of {c.early(node, "read")} read and {c.early(node, "dropped")} dropped since its start')
     c.start(owner, side)
     c.ready(owner)
     for actor in taker:

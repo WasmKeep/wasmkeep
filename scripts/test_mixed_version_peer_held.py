@@ -22,11 +22,19 @@ class Records(unittest.TestCase):
         self.assertIsNone(HELD['record_of']('')['generation'])
 
     def test_the_tail_a_takeover_read(self):
-        line = ("INFO wasmkeep: sealed the actor's tail on its witness: uploading what it held before the restore "
+        line = ("2026-12-24T11:49:19.500000Z  INFO wasmkeep: sealed the actor's tail on its witness: uploading what it held before the restore "
                 'app=mv/held actor=ledger/x-1 witness=c store=00ff generation=3 segments=4\n')
-        self.assertEqual(HELD['sealed'](line, 'x-1'), [('c', 4)])
+        [(witness, segments, when)] = HELD['sealed'](line, 'x-1')
+        self.assertEqual((witness, segments, when % 60), ('c', 4, 19.5))
         self.assertEqual(HELD['sealed'](line, 'x-10'), [])
         self.assertEqual(HELD['sealed'](line, '1'), [])
+
+
+class ReadEarly(unittest.TestCase):
+    def test_only_that_actor_and_that_time(self):
+        path = '/b/held/state/mv/held/actors/ledger/{}/wal/1.ltx'.format
+        reads = [(1.0, path('x-1')), (3.0, path('x-1')), (3.0, path('x-10')), (9.0, path('x-1'))]
+        self.assertEqual(HELD['read_between'](reads, 'x-1', 2, 5), 1)
 
 
 class Verdict(unittest.TestCase):
