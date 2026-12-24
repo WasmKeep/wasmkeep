@@ -1043,16 +1043,27 @@ rollback restores the limit the version had.
   WebSocket open, message or close. An actor with a **pending alarm** is
   never expired (the alarm is activity to come), nor one with an **open
   WebSocket** (its node holds it, or keeps its record parked).
-- **A sharded map does not expire** (from 0.18.3): its shards, its keeper and its
-  directory are parts of one thing, and the limit of their class does not apply to
-  them. **Before 0.18.3 it does, and rows are lost without an error**: set no limit on
-  a class of a [sharded map](kv-and-queues.md#a-store-on-a-map-preview) there, and see
-  [whether it has happened](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map).
-  A shard that a merge has emptied stays too, and so does a map that you no longer
-  use: `wasmkeep actor delete` removes its actors, the shards first. The collecting
+- **A part of something larger does not expire.** The limit of its class does not
+  apply to:
+
+  | Part | Kept from | What an earlier version loses |
+  | --- | --- | --- |
+  | A shard, the keeper or the directory of a [sharded map](kv-and-queues.md#a-store-on-a-map-preview) | 0.18.3 | Rows, without an error ([whether it has happened](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map)) |
+  | A leaf, a middle or the root of an aggregation tree | 0.18.4 | A deleted leaf: everything added to it afterwards, though each `add` is answered as done. A deleted root: the totals |
+  | An edge, the pusher or the directory of a large room | 0.18.4 | The room: without its directory or an edge nobody can join any more, and with a new pusher clients join and hear nothing. The directory goes even while people are connected |
+  | Any other directory that has a map | 0.18.4 | What its owner recorded there |
+
+  On an earlier version set no limit on a class of these. The room itself expires as
+  asked, with its history, and goes on. Parts that you no longer use stay, a shard
+  that a merge has emptied too: `wasmkeep actor delete` removes them, the shards of a
+  map before its keeper and its directory. The collecting
   node restores each part once to see what it is, and again after a restart. With more
   than 1,000 idle parts, its first passes are spent on them, and other idle actors
   wait.
+- **What waits is not in use.** An actor that waits without an alarm expires with
+  what it holds: a queue whose messages nobody pulls, a workflow that waits for an
+  event, one shard of a store with a fixed number of shards. Set no limit on their
+  class, or one longer than they ever wait.
 - **Who collects.** One node of the app: the live node with the lowest id
   that serves, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership

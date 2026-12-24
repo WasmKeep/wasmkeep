@@ -696,7 +696,10 @@ T4.
    the adds themselves, and split by any change of route.
 2. **Shrinking**, and ending a leaf that is no longer named. A leaf
    that deletes itself and is then sent an add starts again at `seq`
-   1, below its parent's `have`; it needs a life id in the key.
+   1, below its parent's `have`; it needs a life id in the key. Until
+   then nothing ends a node by itself: an idle limit does not apply to
+   it (from 0.18.4; before, a leaf that expired lost all later adds, each
+   answered `204`).
 3. **A restore of the app to an earlier point** leaves parents and
    children at different moments. A gap is counted; a child behind its
    parent is not seen. The same life id, renewed by the restore, would

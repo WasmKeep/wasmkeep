@@ -249,9 +249,12 @@ pub(super) enum Expired {
     /// Not deleted: the record changed since the listing (a wake), or
     /// names a holder.
     Changed,
-    /// Not deleted, and why (`alarm`, `sharded_map`, `socket`, `active`, `deleted`): a
-    /// label of `wasmkeep_expiry_kept_total`.
+    /// Not deleted, and why (`alarm`, `socket`, `active`, `deleted`): a label of
+    /// `wasmkeep_expiry_kept_total`.
     Kept(&'static str),
+    /// Not deleted: a part of something larger (`part_of`), and of what: a
+    /// label of the same.
+    Part(&'static str),
     /// Not deleted: refused or failed (the bucket, the restore).
     Refused(String),
     /// Found deleted and old enough, and removed inline (ADR 0054,
@@ -337,26 +340,25 @@ impl ActorState {
         let Some(generation) = self.hold_generation() else {
             return Expired::Refused("the actor is not held".into());
         };
-        // A shard, a keeper or a directory of a sharded map is a part of
-        // something larger, idle or not (`map_part`): its rows would go while
-        // the map still names it. Not known counts as one: nothing brings back
+        // A part of something larger, idle or not, is counted on by actors that
+        // are in use (`part_of`). Not known counts as one: nothing brings back
         // what is deleted here. Either way later passes skip the record until
         // it changes.
         let part = match self.db.as_mut() {
-            Some(db) => super::map_part::is_one(db).map_err(|e| e.to_string()),
+            Some(db) => super::part_of::what(db).map_err(|e| e.to_string()),
             None => Err("its database is not open".into()),
         };
-        if part != Ok(false) {
-            match part {
-                Err(why) => {
-                    tracing::warn!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), %why, "idle expiry: kept, since it is not known whether the actor is a part of a sharded map");
-                }
-                _ => {
-                    tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), "idle expiry: kept, a part of a sharded map: the idle limit of its class does not apply to it");
-                }
+        match part {
+            Ok(None) => {}
+            Ok(Some(of)) => {
+                tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), of, "idle expiry: kept, a part of something larger: the idle limit of its class does not apply to it");
+                cluster.expired_alarmed.expect(key.into(), generation);
+                return Expired::Part(of);
             }
-            cluster.expired_alarmed.expect(key.into(), generation);
-            return Expired::Kept("sharded_map");
+            Err(why) => {
+                cluster.expired_alarmed.expect(key.into(), generation);
+                return Expired::Refused(format!("reading the database: {why}"));
+            }
         }
         // Already deleted (by an earlier expiry, `delete-self` or `actor
         // delete`), nothing written since, and nothing left below the reset
@@ -724,7 +726,7 @@ async fn fresh_cursor(cluster: &Cluster, class: &str) -> Result<Option<String>, 
 /// One round of a pass: `chosen`'s expiries, [`PARALLEL`] at a time, each
 /// outcome counted. How many found the actor already deleted
 /// (`Kept("deleted")`, or removed it), and how many kept it for what its
-/// database holds (`Kept("alarm")`, `Kept("sharded_map")`): each kind spends a
+/// database holds (`Kept("alarm")`, [`Expired::Part`]): each kind spends a
 /// cap of its own (#521, #702).
 async fn visit(
     inner: &Arc<ServiceInner>,
@@ -756,14 +758,14 @@ async fn visit(
                 continue;
             }
             Expired::Changed => "changed",
-            Expired::Kept(reason) => reason,
+            Expired::Kept(reason) | Expired::Part(reason) => reason,
             Expired::Refused(_) => "failed",
         };
         crate::metrics::expiry_kept(reason);
         if matches!(outcome, Expired::Kept("deleted")) {
             found_deleted += 1;
         }
-        if matches!(outcome, Expired::Kept("alarm" | "sharded_map")) {
+        if matches!(outcome, Expired::Kept("alarm") | Expired::Part(_)) {
             kept_alarm += 1;
         }
         if matches!(
@@ -820,7 +822,7 @@ async fn expire_one(
         Expired::Refused(why) => {
             tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), %why, "idle expiry: not deleted");
         }
-        Expired::Changed | Expired::Kept(_) | Expired::Removed => {}
+        Expired::Changed | Expired::Kept(_) | Expired::Part(_) | Expired::Removed => {}
     }
     // Released (or never acquired): the next event, wherever it lands,
     // restores the actor. One found in use is left as it is.

@@ -1839,10 +1839,13 @@ pub(crate) fn blob_links_mode(presigned: bool) {
 }
 
 /// `reason` of `wasmkeep_expiry_kept_total` (ADR 0028).
-pub(crate) const EXPIRY_KEPT_REASONS: [&str; 7] = [
+pub(crate) const EXPIRY_KEPT_REASONS: [&str; 10] = [
     "changed",
     "alarm",
     "sharded_map",
+    "aggregation_tree",
+    "large_room",
+    "directory",
     "socket",
     "active",
     "deleted",
