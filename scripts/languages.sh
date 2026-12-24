@@ -126,6 +126,8 @@ done
 # C components carries the WASI 0.1 adapter.
 echo '-- crates/wasmkeep-server/tests/guests/c-fetch'
 crates/wasmkeep-server/tests/guests/c-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/c-stack'
+crates/wasmkeep-server/tests/guests/c-stack/build.sh
 for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm \
   examples/c-sharded-kv/sharded_kv.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
   # Print first: a failed print stops the script (set -e), and only grep's no-match is tolerated.
@@ -196,6 +198,8 @@ for ex in examples/zig-*/; do
 done
 echo '-- crates/wasmkeep-server/tests/guests/zig-fetch'
 ZIG="${ZIG:-zig}" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
+# A call stack that overflows traps, instead of damaging static data.
+python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmkeep-server/tests/guests/{c,d,zig}-*/*.wasm
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \

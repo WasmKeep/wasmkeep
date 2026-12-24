@@ -69,6 +69,14 @@ TinyGo). The `actor-tinygo` world is the actor world
 plus the `wasi:filesystem` imports TinyGo's runtime makes whether or not a
 program uses them (the host provides them inert: no directories).
 
+**A deep call on TinyGo.** A handler runs on a stack of 64 KB, which TinyGo
+checks only when the handler ends. A recursion that goes past it damages the
+actor's memory first and fails after ("stack overflow", a 500), so what the
+handler wrote to the database meanwhile may be wrong. Bound your recursions,
+or give the stack more with `-stack-size=256KB`. Large local arrays are not
+concerned (TinyGo keeps them on the heap), nor is standard Go, whose stacks
+grow.
+
 ## Standard Go
 
 The same app builds with standard Go (not TinyGo) through

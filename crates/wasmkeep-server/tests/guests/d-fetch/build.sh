@@ -18,7 +18,9 @@ wit-bindgen d "$WIT" --world actor --out-dir gen >/dev/null
 SDK=$ROOT/sdks/d
 "$LDC" -mtriple=wasm32-unknown-wasi -betterC -O2 -release -Igen -I"$SDK" -od=gen/obj -oq -c \
   fetch.d "$SDK/wasmkeep.d" $(find gen/wit -name '*.d')
+# A 1 MiB call stack, as Rust's, below all data: one that overflows traps instead of running
+# over the actor's static data. What is not used takes no memory.
 "$CC" --target=wasm32-wasi --sysroot="$SYSROOT" -mexec-model=reactor -nostartfiles \
-  -Wl,--no-entry -Wl,--export-dynamic -Wl,--strip-debug gen/obj/*.o -o gen/core.wasm
+  -Wl,--stack-first -Wl,-z,stack-size=1048576 -Wl,--no-entry -Wl,--export-dynamic -Wl,--strip-debug gen/obj/*.o -o gen/core.wasm
 $ROOT/scripts/componentize-core.sh gen/core.wasm d_fetch.wasm
 echo "wrote $(pwd)/d_fetch.wasm ($(wc -c < d_fetch.wasm) bytes)"

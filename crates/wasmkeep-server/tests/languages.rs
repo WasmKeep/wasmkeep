@@ -291,6 +291,28 @@ async fn c() {
     }
 }
 
+/// A C actor's call stack that overflows ends the event: it does not run over
+/// the actor's static data (sdks/c/README.md, the link flags).
+#[tokio::test(flavor = "multi_thread")]
+async fn c_call_stack() {
+    let guest = "crates/wasmkeep-server/tests/guests/c-stack/c_stack.wasm";
+    let Some(wasm) = prebuilt("c-stack", guest) else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &wasm).await;
+    let ask = async |path: &str| send(server.addr, "GET", &format!("/actor/counter/a{path}")).await;
+    // No byte of its static data changed, close to the end of its 1 MiB.
+    for fits in ["/", "/array?1000", "/deep?900"] {
+        assert_eq!(ask(fits).await, (200, "0".into()), "{fits}");
+    }
+    for too_much in ["/array?1030", "/array?5000", "/deep?1100", "/deep?9000"] {
+        assert_eq!(ask(too_much).await.0, 500, "{too_much}");
+        assert_eq!(ask("/").await, (200, "0".into()), "after {too_much}");
+    }
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn zig() {
     if let Some(wasm) = prebuilt("zig", "examples/zig-counter/counter.wasm") {
