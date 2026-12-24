@@ -980,8 +980,8 @@ impl Asked<'_> {
 
 /// Refuses the restore of a map's actor while the map is not held, or to a
 /// moment in a change, or says what is left to do. Nothing is written before
-/// this answers.
-pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<()> {
+/// this answers: whether the map is held.
+pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<bool> {
     let Member {
         part, class, map, ..
     } = member;
@@ -1088,9 +1088,10 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
         println!(
             "{what}, which is held: {HOLD} names it in the configuration deployed {age}. A node's \
              own --env, or a secret of that name, wins over it, and this command sees neither. \
-             After this restore: {after} Lift the hold only once check is clean."
+             After this restore: {after} Lift the hold only once check is clean. Until the \
+             restore is done, deploy nothing: a node refuses it after another deploy."
         );
-        return Ok(());
+        return Ok(true);
     };
     if let Some(old) = refused.filter(|_| asked.accepted) {
         bail!("{what}. {old} Nothing was changed.");
@@ -1103,7 +1104,7 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
         if let Some(busy) = busy {
             eprintln!("warning: {busy}");
         }
-        return Ok(());
+        return Ok(false);
     }
     bail!(
         "{what}, and the map is not known to be held: {why}. Restoring one actor of a map that \

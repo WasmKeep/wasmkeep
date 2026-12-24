@@ -1948,6 +1948,7 @@ fn a_later_header_is_never_read_as_a_known_one() {
         page_size: 4096,
         checksum: 123,
         if_head: None,
+        hold: None,
     };
     type Reads = fn(&[u8]) -> bool;
     let cases: [(&str, Vec<u8>, Reads); 12] = [

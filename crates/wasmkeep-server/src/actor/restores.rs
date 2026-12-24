@@ -86,6 +86,7 @@ enum Restored {
 // Close callbacks may write, which must conflict with a conditional restore.
 struct Prepared {
     checked_head: Option<SegmentId>,
+    hold: Option<u64>,
     // Closed before its directory goes. Together: whoever has the one has the
     // other, also a thread that outlives the job.
     built: Option<(ActorDb, Scratch)>,
@@ -170,6 +171,10 @@ async fn open_staged(
         not.for_good().map_or(Restored::Retry, refused)
     })
 }
+
+/// Why a restore is not carried out after another deploy.
+const ANOTHER_DEPLOY: &str = "the app was deployed since the map was held for this restore: hold \
+     the map, wait, and ask for the restore again";
 
 impl ActorState {
     async fn operator_restore(
@@ -304,6 +309,12 @@ impl ActorState {
             Err(_) => return Restored::Retry,
         };
         let head = slot.lock().await.head();
+        // Asked again just before the replacement; here before anything is closed.
+        match cluster.hold_stands(request.hold).await {
+            Ok(true) => {}
+            Ok(false) => return Restored::End("refused", ANOTHER_DEPLOY.into()),
+            Err(()) => return Restored::Retry,
+        }
         // An earlier pass here compared it, and has kept the head it left.
         let compared = admission.checked_head.get().is_some();
         if !compared && request.if_head.is_some_and(|expected| expected != head) {
@@ -415,6 +426,7 @@ impl ActorState {
             intent,
             Box::new(Prepared {
                 checked_head: admission.checked_head.get().copied(),
+                hold: request.hold,
                 built: Some(built),
             }),
             admission,
@@ -620,6 +632,18 @@ impl ActorState {
                 let _ = cluster.delete_alarm_entry(&self.address, entry).await;
             }
             return Restored::Retry;
+        }
+        // No event of this actor runs from here to the replacement, and none has
+        // moved its rows if no deploy has lifted the hold until now.
+        let stands = cluster.hold_stands(prepared.hold).await;
+        if stands != Ok(true) {
+            if let Some(entry) = &fresh_entry {
+                let _ = cluster.delete_alarm_entry(&self.address, entry).await;
+            }
+            return match stands {
+                Ok(_) => Restored::End("refused", ANOTHER_DEPLOY.into()),
+                Err(()) => Restored::Retry,
+            };
         }
         self.end_capture_at_barrier().await;
         let mut replica = slot.lock().await;

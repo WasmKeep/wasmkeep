@@ -255,6 +255,14 @@ without it would start an old call. And the request is `wasmkeep-restore 3`, wit
 fields: a node of 0.18 that holds the actor refuses it and replaces nothing. A node of 0.19
 carries out versions 1 and 2 too, with the wait.
 
+One field is new in version 3: `hold <seq>`, for an actor of a sharded map that is held. The
+command judges the map as it is, and the request can wait up to 50 minutes: a hold lifted
+meanwhile lets a split move the rows. `seq` is that of the app's `current` when the command
+looked; every deploy and rollback raises it. The node reads it before it closes a socket, and
+again just before the replacement, when no event of the actor runs. Another one: refused,
+nothing replaced. Unreadable: left for a later pass. A hold that a node's own `--env` lifts is
+not seen.
+
 **An actor never restored pays nothing**: no request to the bucket, no write, and no read of its
 database that was not made before. An event pays for a comparison of two times (a call from
 another node), a look at the hold (a call by an actor) and one name in `env.get`.

@@ -290,6 +290,7 @@ async fn actor_restore_replaces_at_a_new_head_and_survives_a_second_node() {
         page_size: all.page_size,
         checksum: all.post_apply.value(),
         if_head: None,
+        hold: None,
     };
     store
         .put(&Key::from(format!("{key}.ltx")), bytes.into())
@@ -447,6 +448,7 @@ async fn actor_restore_refuses_absent_conflicting_corrupt_and_other_page_size() 
             page_size,
             checksum: 1,
             if_head,
+            hold: None,
         };
         store
             .put(&Key::from(format!("{key}.ltx")), vec![0].into())
@@ -523,6 +525,7 @@ pub(super) async fn actor_restore_stage(
         page_size: all.page_size,
         checksum: all.post_apply.value(),
         if_head: None,
+        hold: None,
     };
     (bytes, request)
 }
@@ -1081,6 +1084,70 @@ async fn actor_restore_predating_delete_is_superseded_after_app_gate_opens() {
     actor_restore_outcome(&store, &key, "superseded").await;
     assert_eq!(read(a.addr, "ordered").await, "0");
     assert!(store.head(&Key::from(format!("{key}.ltx"))).await.is_err());
+}
+
+/// A restore of an actor of a map is of the deploy that held the map: not carried
+/// out after another one, nor while that cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_is_not_carried_out_after_another_deploy() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "held", 1).await;
+    let mut stage = actor_restore_stage(&store, "held").await;
+    let write = send(a.addr, "POST", "/actor/t/held/durable", "").await;
+    assert_eq!(write.body.trim(), "2");
+    let current = async |body: &'static str| {
+        let key = Key::from("apps/default/default/current");
+        store.put(&key, body.into()).await.unwrap();
+    };
+    stage.1.hold = Some(4);
+    current("v1 5 3\n").await;
+    let key = actor_restore_submit(&store, "held", "1111111111111111", &stage).await;
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert!(why.contains("deployed since"), "{why}");
+    assert_eq!(read(a.addr, "held").await, "2");
+    // It does not read: neither carried out nor given up.
+    current("not one at all, this").await;
+    let key = actor_restore_submit(&store, "held", "2222222222222222", &stage).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(store.head(&Key::from(key.clone())).await.is_ok());
+    assert_eq!(read(a.addr, "held").await, "2");
+    current("v1 4 3\n").await;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "held").await, "1");
+}
+
+/// The deploy that lifts the hold can come after the first look: it is asked again
+/// just before the replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_restore_finds_a_deploy_out_until_it_replaces() {
+    use futures_util::StreamExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "lifted", 1).await;
+    let mut stage = actor_restore_stage(&store, "lifted").await;
+    let write = send(a.addr, "POST", "/actor/t/lifted/durable", "").await;
+    assert_eq!(write.body.trim(), "2");
+    let current = Key::from("apps/default/default/current");
+    store.put(&current, "v1 4 3\n".into()).await.unwrap();
+    stage.1.hold = Some(4);
+    let url = format!("ws://{}/actor/t/lifted", a.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let key = actor_restore_submit(&store, "lifted", "3333333333333333", &stage).await;
+    // It closes the sockets once it has looked, and goes on 5 s later.
+    let close = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    let close = close.unwrap().unwrap().unwrap();
+    assert!(close.is_close(), "{close:?}");
+    store.put(&current, "v2 5 3\n".into()).await.unwrap();
+    let _ = ws.close(None).await;
+    drop(ws);
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert!(why.contains("deployed since"), "{why}");
+    assert_eq!(read(a.addr, "lifted").await, "2");
 }
 
 /// The node that carries a conditional restore out may first have to take the

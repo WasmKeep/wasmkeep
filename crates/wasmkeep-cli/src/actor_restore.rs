@@ -285,7 +285,11 @@ async fn execute(
             None
         }
     };
+    let mut hold = None;
     if let Some(member) = member {
+        // Before anything is read of the map: whatever is deployed from here on is
+        // found out by the node that carries the request out.
+        let deploy = app_ref.current().await.ok().flatten().map(|c| c.seq);
         let (class, map) = member.keeper();
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
         let list = restore_guard::Changes::of;
@@ -372,7 +376,9 @@ async fn execute(
             accepts_old: args.accept_old_rows,
             directory: member.is_directory(),
         };
-        restore_guard::check(&asked, &member).await?;
+        if restore_guard::check(&asked, &member).await? {
+            hold = Some(deploy.context("the deploy that holds the map could not be read")?);
+        }
     }
     let id = control::new_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
@@ -391,6 +397,7 @@ async fn execute(
         page_size,
         checksum,
         if_head,
+        hold,
     };
     // The database first: a node may read the request as soon as it is there.
     if let Err(e) = keys.put_large(&staged, bytes).await {

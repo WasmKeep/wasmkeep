@@ -1015,6 +1015,12 @@ back since, the command says that the change **may** have moved rows, and refuse
 It does so too where the directory's class has `writes = "peer-held"`: leave that
 class `strict`, the default.
 
+**From 0.19, deploy nothing until the restore is done.** The request, which can wait up
+to 50 minutes, is of the deploy that held the map: after another deploy or a rollback of
+the app the node refuses it and replaces nothing, since the hold may have been lifted
+in between. Hold the map and ask again. It does not see a hold that a node's own
+`--env` lifts.
+
 With `actor restore --from`, the moment is the one at which the backup began, by the
 clock of the archive's bucket, also with an `--at` after it. **Of a backup made before
 0.19 it is by the clock of the machine that made it:** if that was more than 30 s fast,
