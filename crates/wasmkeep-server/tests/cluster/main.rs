@@ -1263,6 +1263,9 @@ async fn durable_write_survives_failover(name: &str) {
 #[derive(Debug)]
 struct HeldListing {
     prefix: String,
+    /// Held after the bucket answered it (what it says is as old as the
+    /// hold), not before the bucket sees it.
+    answered: bool,
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
 }
@@ -1363,7 +1366,7 @@ struct Flaky {
     /// The next listing of exactly this prefix fails (a 5xx a later
     /// listing gets past); taken back to `None` when it does.
     fail_next_list_of: Arc<std::sync::Mutex<Option<String>>>,
-    /// Hold one exact listing before the underlying bucket sees it.
+    /// Hold one exact listing, before the bucket sees it or its answer.
     hold_next_list_of: std::sync::Mutex<Option<HeldListing>>,
     /// Fail membership reads without disrupting lease renewal or actor writes.
     fail_node_list: Arc<AtomicBool>,
@@ -2136,11 +2139,20 @@ impl ObjectStore for Flaky {
             }
         };
         if let Some(HeldListing {
-            entered, release, ..
+            answered,
+            entered,
+            release,
+            ..
         }) = held
         {
             let (inner, prefix) = (Arc::clone(&self.inner), prefix.cloned());
             return futures_util::stream::once(async move {
+                if answered {
+                    let listed: Vec<_> = inner.list(prefix.as_ref()).collect().await;
+                    let _ = entered.send(());
+                    let _ = release.await;
+                    return futures_util::stream::iter(listed).boxed();
+                }
                 let _ = entered.send(());
                 let _ = release.await;
                 inner.list(prefix.as_ref())

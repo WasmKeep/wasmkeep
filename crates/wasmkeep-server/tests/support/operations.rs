@@ -86,6 +86,8 @@ struct Current {
     actor: String,
     /// `/<class>.t/<name as hex>`, as those do.
     alarms: String,
+    /// `/deletes/<class>/<name as hex>`, the requests to delete it.
+    deletes: String,
 }
 
 #[derive(Debug)]
@@ -112,7 +114,10 @@ impl Log {
     fn start(self: &Arc<Self>, node: &'static str, operation: &'static str, key: &str) -> InFlight {
         let traced = TRACED.take();
         let own = lock(&self.current).as_ref().is_some_and(|c| {
-            traced == Some(c.trace) || of_actor(key, &c.actor) || of_actor(key, &c.alarms)
+            traced == Some(c.trace)
+                || of_actor(key, &c.actor)
+                || of_actor(key, &c.alarms)
+                || of_actor(key, &c.deletes)
         });
         let turn = if own && matches!(self.pace, Pace::Turns) {
             let mut arrived = lock(&self.arrived);
@@ -523,6 +528,10 @@ impl Bed {
             actor: format!("/{class}/{name}"),
             alarms: format!(
                 "/{class}.t/{}",
+                wasmkeep_cluster::alarm_index::encode_name(name)
+            ),
+            deletes: format!(
+                "/deletes/{class}/{}",
                 wasmkeep_cluster::alarm_index::encode_name(name)
             ),
         });
@@ -943,6 +952,49 @@ pub(crate) async fn leftover(settings: Settings) -> Observed {
         bed.log.over(Instant::now()).await;
     };
     bed.observe(LEFTOVER, (STRICT, "gone"), run).await.0
+}
+
+/// The operation [`deleted`] runs.
+pub(crate) const DELETE: &str = "delete, asked by an operator, resident";
+
+/// An operator's delete (ADR 0028) of an actor awake on node a, from the
+/// request, which is not in it, to what a sends last for it. Nobody waits for
+/// an answer: the command reads the request's outcome. Node b is cut off, or
+/// it would read who holds the actor at each pass until the request ends.
+pub(crate) async fn deleted(bed: &Bed, name: &str) -> Observed {
+    use wasmkeep_cluster::control;
+    let actor = (STRICT, name);
+    send(&bed.a, actor, WRITE_DURABLY.0, WRITE_DURABLY.1, None).await;
+    bed.b.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(OVER).await;
+    let root = StateRoot::new("", "default", "default");
+    let id = control::new_request_id();
+    let key = control::checked_delete_key(&root, STRICT, name, &id).unwrap();
+    let key = Path::from(key);
+    let run = async |_| {
+        bed.store.put(&key, PutPayload::new()).await.unwrap();
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(bed.store.clone(), "");
+        control::announce(&keys, &id).await.unwrap();
+        // Last, a second after the actor's release or so.
+        until("its entry in the ended index", async || {
+            let sent = lock(&bed.log.sent);
+            sent.iter()
+                .any(|s| s.own && bucket_family_for_tests(&s.key) == "ended" && s.ended.is_some())
+        })
+        .await;
+        bed.log.over(Instant::now()).await;
+    };
+    let (mut seen, ()) = bed.observe(DELETE, actor, run).await;
+    // Under keys that do not name the actor: the other nodes told that the
+    // request ended, and its files' sweep.
+    for request in ["PUT control", "PUT blobs", "LIST blobs"] {
+        if let Some(n) = seen.background.remove(request) {
+            seen.waited.insert(request.to_owned(), n);
+        }
+    }
+    // The app's floor, which the node reads again now and then.
+    seen.background.remove("GET formats");
+    seen
 }
 
 /// The operation [`takeovers`] runs.
