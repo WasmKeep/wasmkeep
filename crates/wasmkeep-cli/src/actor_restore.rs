@@ -53,7 +53,7 @@ pub(crate) struct RestoreArgs {
     /// Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range.
     #[arg(long)]
     accept_lost_writes: bool,
-    /// Restore a shard or the directory of a sharded map to a moment before a split or a merge it was in: old rows are then served instead of newer ones, or healthy shards lose their ranges, and nothing in the map can tell.
+    /// Restore a shard or the directory of a sharded map to before a split or a merge it was in: old rows may be served, or healthy shards lose their ranges, and nothing can tell; or two parts of a map may serve the same range.
     #[arg(long)]
     accept_old_rows: bool,
     #[command(flatten)]
@@ -292,8 +292,31 @@ async fn execute(
         let deploy = app_ref.current().await.ok().flatten().map(|c| c.seq);
         let (class, map) = member.keeper();
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
-        let list = restore_guard::Changes::of;
-        let changes = read_at(&scratch, &store, &opener, &keeper, Point::Head, list).await;
+        // Each as it is now: what was put back is no matter.
+        let read = |db: &mut wasmkeep_storage::ActorDb| {
+            let follows = matches!(restore_guard::follows(db), Ok(true));
+            Ok((restore_guard::Changes::of(db), follows))
+        };
+        let now = read_at(&scratch, &store, &opener, &keeper, Point::Head, read).await;
+        let (changes, follows) = match now {
+            Ok((changes, follows)) => (changes, follows),
+            Err(e) => (Err(e), false),
+        };
+        let mut lawless = Vec::new();
+        if keeper != address {
+            let read = if member.is_directory() {
+                restore_guard::takes_notes
+            } else {
+                restore_guard::follows
+            };
+            let itself = read_at(&scratch, &store, &opener, &address, Point::Head, read).await;
+            if !matches!(itself, Ok(true)) {
+                lawless.push(format!("{}/{}", address.class(), address.name()));
+            }
+        }
+        if !follows {
+            lawless.push(format!("{class}/{map}"));
+        }
         let mut moment = restore_guard::Moment {
             ms: moment_of(point, export.timestamp_ms, run),
             changes: changes.map_err(|e| e.to_string()),
@@ -375,6 +398,7 @@ async fn execute(
             accepted: args.accept_lost_writes,
             accepts_old: args.accept_old_rows,
             directory: member.is_directory(),
+            lawless,
         };
         if restore_guard::check(&asked, &member).await? {
             hold = Some(deploy.context("the deploy that holds the map could not be read")?);
@@ -1042,7 +1066,14 @@ mod tests {
         let key = Path::from(format!("state/t/a/actors/{class}/{name}/{file}"));
         live.put(&key, ltx.into()).await.unwrap();
     }
-    const SHARD: [&str; 2] = [
+    /// The rules for a restore are followed.
+    const LIFE: [&str; 2] = [
+        "CREATE TABLE wasmkeep_shard_life (id INTEGER PRIMARY KEY, own TEXT)",
+        "INSERT INTO wasmkeep_shard_life VALUES (1, 'a.0')",
+    ];
+    const SHARD: [&str; 4] = [
+        LIFE[0],
+        LIFE[1],
         "CREATE TABLE wasmkeep_shard_meta (id INTEGER PRIMARY KEY, ended INTEGER)",
         "INSERT INTO wasmkeep_shard_meta VALUES (1, 0)",
     ];
@@ -1102,6 +1133,8 @@ mod tests {
                 )
             });
             let keeper = [
+                LIFE[0],
+                LIFE[1],
                 "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER, \
                  next_op INTEGER, directory TEXT)",
                 "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL, 3, 'directory/shard:users')",
@@ -1137,8 +1170,19 @@ mod tests {
     #[tokio::test]
     async fn the_last_state_is_put_back_only_while_it_is_the_last() {
         let live = small_app().await;
-        // It has no keeper.
+        // Of its keeper's list only a request that was refused is left.
         put_actor(&live, "kv", "users.0", &SHARD, false).await;
+        let keeper = [
+            LIFE[0],
+            LIFE[1],
+            "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER)",
+            "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL)",
+            "CREATE TABLE wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, op INTEGER, \
+             begun INTEGER, ended INTEGER, caller TEXT, target TEXT, change BLOB, \
+             version INTEGER, answer BLOB)",
+            "INSERT INTO wasmkeep_shard_grants (seq, begun) VALUES (5, 1000000)",
+        ];
+        put_actor(&live, "kv", "users", &keeper, false).await;
         let head = |generation| SegmentId {
             generation,
             txid: 1,
@@ -1175,6 +1219,65 @@ mod tests {
         assert_eq!(asked().await, [None]);
     }
 
+    /// A shard goes back alone only where the rules for that are followed, by it and by
+    /// its keeper as they are now, or where the operator accepts what follows.
+    #[tokio::test]
+    async fn a_map_that_does_not_know_the_rules_is_asked_about() {
+        let keeper = [
+            "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER)",
+            "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL)",
+        ];
+        for (of_shard, of_keeper, said) in [
+            (true, true, None),
+            (false, true, Some("kv/users.0 is not known to follow")),
+            (true, false, Some("kv/users is not known to follow")),
+            (
+                false,
+                false,
+                Some("kv/users.0 and kv/users are not known to follow"),
+            ),
+        ] {
+            let live = small_app().await;
+            let with = |sql: &[&'static str], knows: bool| {
+                let more = if knows { &LIFE[..] } else { &[] };
+                [sql, more].concat()
+            };
+            put_actor(&live, "kv", "users.0", &with(&SHARD[2..], of_shard), false).await;
+            put_actor(&live, "kv", "users", &with(&keeper, of_keeper), false).await;
+            let at = (Point::Txid(1), None);
+            let refused = restore_shard(&live, None, at, &["--txid", "1"]).await;
+            // It is not held either.
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("not known to be held"), "{refused}");
+            match said {
+                None => assert!(!refused.contains("the rules"), "{refused}"),
+                Some(said) => {
+                    for says in [said, "TypeScript", "Admin::check once"] {
+                        assert!(refused.contains(says), "{refused}");
+                    }
+                }
+            }
+            assert!(staged(&live).await.is_empty());
+            // What accepts that does not accept a hold that is missing.
+            let (lost, old) = ("--accept-lost-writes", "--accept-old-rows");
+            let refused = restore_shard(&live, None, at, &["--txid", "1", old]).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("not known to be held"), "{refused}");
+            assert!(!refused.contains("TypeScript"), "{refused}");
+            // Nor the other way round.
+            if let Some(said) = said {
+                let refused = restore_shard(&live, None, at, &["--txid", "1", lost]).await;
+                let refused = refused.unwrap_err().to_string();
+                assert!(refused.contains(said), "{refused}");
+                assert!(!refused.contains("not known to be held"), "{refused}");
+            }
+            assert!(staged(&live).await.is_empty());
+            let more = ["--txid", "1", lost, old];
+            restore_shard(&live, None, at, &more).await.unwrap();
+            assert_eq!(staged(&live).await.len(), 1);
+        }
+    }
+
     /// The directory put back to before a split is older than its shards: refused.
     /// Put back all the same, it goes forward to after the split with no acceptance,
     /// as `check` and `repair` say to do.
@@ -1184,6 +1287,8 @@ mod tests {
         let live = small_app().await;
         // A split from second 1000 to 1001.
         let keeper = [
+            LIFE[0],
+            LIFE[1],
             "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER, \
              next_op INTEGER, directory TEXT)",
             "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL, 2, 'directory/shard:users')",
@@ -1207,6 +1312,7 @@ mod tests {
             "CREATE TABLE wasmkeep_directory_map (id INTEGER PRIMARY KEY, owner TEXT, \
              version INTEGER)",
             "INSERT INTO wasmkeep_directory_map VALUES (1, 'kv/users', 1)",
+            "CREATE TABLE wasmkeep_directory_note (id INTEGER PRIMARY KEY)",
             "CREATE TABLE wasmkeep_directory_entries (lo BLOB PRIMARY KEY, target TEXT)",
             "INSERT INTO wasmkeep_directory_entries VALUES (x'00', 'kv/users.0')",
         ] {

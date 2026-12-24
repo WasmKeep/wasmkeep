@@ -1003,6 +1003,21 @@ of a map in these cases, says why, and writes nothing:
   nothing and is not refused. That is also the way out if it was put back already:
   put it forward again.
 
+From 0.19 the command also asks for `--accept-old-rows` where the shard, the keeper
+or the directory is not known to follow the rules for a restore of one actor
+([ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md)). Without them two
+shards can serve one range afterwards, as in 0.18: hold the map, and run `check` and
+`repair` until it is clean before you lift the hold. There are two causes:
+
+- the map's classes do not have the rules: those in TypeScript, or built with an SDK
+  before 0.19;
+- the actor has not run since they were deployed. Run `Admin::check` once, and try
+  again.
+
+The flag does not stand for the hold: without it the command refuses all the same. After a
+rollback to an older SDK the command does not ask, though the rules are gone: the
+tables by which it knows them stay.
+
 From 0.19 an actor that is **named** like a shard or a directory (`users.3`,
 `shard:users`), and whose database could not be read to tell whether it is one, is
 refused too. If the bucket did not answer, run the command again. If the actor is in no
