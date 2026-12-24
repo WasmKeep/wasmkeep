@@ -64,7 +64,7 @@ mod rights;
 
 pub use carry::{Adoption, Bring, Carried};
 pub use history::{History, Under};
-pub use operate::{Lost, OperateError, Operator, Rewrite, Rotated, Sealed};
+pub use operate::{Estimate, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait};
 pub use report::{Copy, Number, Report, Standing};
 pub use retire::{Kept, Retired, apps_with_data_keys};
 pub use rights::{Right, Rights, Unread};

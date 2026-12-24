@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{Lost, Operator, StateKeys, Use};
+use wasmkeep_server::state_keys::{Lost, Operator, StateKeys, Use, Wait};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum StateCommand {
@@ -23,7 +23,9 @@ pub(crate) enum StateCommand {
     Status(StatusArgs),
     /// Refused by this version: it encrypts nothing. With the release that can
     /// serve such an app, encrypts its state in the bucket from then on, for
-    /// good.
+    /// good. Every live node must be able to serve it then; it waits until each says
+    /// that all it writes is encrypted. Run again, it goes on from where it was.
+    /// Without `--yes` it says what the nodes will do afterwards, and exits with 2.
     /// With `--rewrite-current`: write the object that says how the app stands
     /// again, once lost or damaged.
     // Not in the help before it does anything (a test holds it).
@@ -31,8 +33,9 @@ pub(crate) enum StateCommand {
     Seal(SealArgs),
     /// Refused by this version, as `state seal` is. With the release that
     /// encrypts state, draws a new data key for an app: new state is encrypted
-    /// under it, and what is there stays under the keys before. To change the
-    /// secrets key: `secrets rotate-key`.
+    /// under it, and what is there stays under the keys before. It waits until every
+    /// live node encrypts under it. Without `--yes` it says what the nodes will do
+    /// afterwards, and exits with 2. To change the secrets key: `secrets rotate-key`.
     #[command(hide = !STATE_SEALING_BUILT)]
     RotateKey(RotateArgs),
 }
@@ -46,6 +49,22 @@ pub(crate) struct Of {
     /// The app, as TENANT/APP.
     #[arg(long, value_parser = crate::parse_app)]
     app: (String, String),
+}
+
+/// Of the commands after which the nodes write every actor again.
+#[derive(Debug, Args)]
+pub(crate) struct Again {
+    /// Go on; without it, say what the nodes will do and exit with 2.
+    #[arg(long)]
+    yes: bool,
+    /// Do not list the app's whole history to say how much that is: it takes
+    /// minutes for a very large app.
+    #[arg(long)]
+    no_estimate: bool,
+    /// How long to wait for the nodes, in seconds. What they have not done by then
+    /// is named, and they go on with it.
+    #[arg(long, value_name = "SECS", default_value_t = 600)]
+    wait: u64,
 }
 
 #[derive(Debug, Args)]
@@ -88,13 +107,21 @@ pub(crate) struct SealArgs {
     )]
     #[allow(clippy::option_option)] // absent, alone, with a file
     key_is_backed_up: Option<Option<PathBuf>>,
-    /// Say that every machine that runs `wasmkeep backup` for this bucket has a
-    /// version that can encrypt state. Required: an older one refuses an app that
-    /// is encrypted, and then completes no backup of any app it covers. This
+    /// Say that every machine that runs `wasmkeep backup` for this bucket is at 0.19
+    /// or later and has the app's secrets key. Required: another one refuses an app
+    /// that is encrypted, and then completes no backup of any app it covers. This
     /// command cannot check it: nothing in the cluster says where the backups go.
     /// `wasmkeep backup list --from ARCHIVE` shows which version wrote each run.
     #[arg(long, conflicts_with = "rewrite_current")]
     backups_are_upgraded: bool,
+    /// Say that the app's files (`wasmkeep:actor/blobs`) stay readable in the
+    /// bucket: only what actors keep in their databases is encrypted. Required for
+    /// an app whose deployed version can use files, or that has no deployed version
+    /// to look at. A component in TypeScript or Python always can.
+    #[arg(long, conflicts_with = "rewrite_current")]
+    files_stay_plain: bool,
+    #[command(flatten)]
+    again: Again,
     /// Write `state-keys/current` again, once lost or damaged. Refused while it
     /// is there and authentic, and when a higher data key than those that open
     /// was in use. Without `--oldest` it only shows what there is.
@@ -125,6 +152,8 @@ pub(crate) struct RotateArgs {
     /// them only, it is refused.
     #[arg(long = "secrets-key", value_name = "FILE", required = true)]
     secrets_keys: Vec<PathBuf>,
+    #[command(flatten)]
+    again: Again,
 }
 
 fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
@@ -209,7 +238,10 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
         key_is_backed_up(&secrets, &args.secrets_keys, backed_up)?
     );
     backups_are_upgraded(&args.of.bucket, args.backups_are_upgraded)?;
-    let done = runtime()?.block_on(operator.seal(&secrets))?;
+    let rt = runtime()?;
+    files_stay_plain(rt.block_on(operator.uses_files())?, args.files_stay_plain)?;
+    before(&rt, &operator, &args.again, false)?;
+    let done = rt.block_on(operator.seal(&secrets, waiting(&args.again)))?;
     if done.already {
         println!("{tenant}/{app}: already sealed; nothing changed.");
     } else {
@@ -220,6 +252,63 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
             done.current.number
         );
     }
+    follow(&done.waiting, done.current.number)
+}
+
+/// Says what the nodes will do once the command is done, and ends it there
+/// without `--yes`.
+fn before(
+    rt: &tokio::runtime::Runtime,
+    operator: &Operator,
+    again: &Again,
+    rotates: bool,
+) -> anyhow::Result<()> {
+    if again.no_estimate {
+        println!("The nodes will write each actor once more, in the background.");
+    } else {
+        print!("{}", rt.block_on(operator.estimate())?.to_text(rotates));
+    }
+    if !again.yes {
+        println!("Nothing is written. Run it again with --yes to go on.");
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn waiting(again: &Again) -> Wait<'static> {
+    Wait {
+        most: std::time::Duration::from_secs(again.wait),
+        say: &|line| println!("{line}"),
+    }
+}
+
+/// The end of a command that changed what nodes encrypt under: an error while
+/// `nodes` do not follow, though what was asked is done.
+fn follow(nodes: &[String], number: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        nodes.is_empty(),
+        "it is done, but these live nodes did not say in time that all they write is encrypted \
+         under data key {number}: {}. They may still be sending what they had begun, or not have \
+         read of it yet. Run the same command again to wait for them: it changes nothing more",
+        nodes.join(", ")
+    );
+    println!("Every live node encrypts under data key {number}.");
+    Ok(())
+}
+
+/// What `--files-stay-plain` says: refused without it for an app that can use
+/// files, `uses` being what its deployed version says.
+fn files_stay_plain(uses: Option<bool>, said: bool) -> anyhow::Result<()> {
+    let why = match uses {
+        Some(false) => return Ok(()),
+        Some(true) => "the app's deployed version can use files (`wasmkeep:actor/blobs`)",
+        None => "the app has no deployed version, so it cannot be seen whether it uses files",
+    };
+    anyhow::ensure!(
+        said,
+        "{why}. Files are not encrypted by this: whoever can read the bucket reads them, as today. \
+         If that will do, pass --files-stay-plain. Nothing written"
+    );
     Ok(())
 }
 
@@ -228,7 +317,7 @@ fn rewrite(args: &SealArgs, operator: &Operator, secrets: &[SecretsKey]) -> anyh
     let rt = runtime()?;
     let plan = rt.block_on(operator.plan_rewrite(secrets, now_ms()))?;
     print!("{}", plan.to_text());
-    let Some(oldest) = args.oldest else {
+    let Some(oldest) = args.oldest.or(plan.seen.map(|seen| seen.oldest)) else {
         anyhow::bail!("{}", plan.oldest_help());
     };
     let lost = Lost {
@@ -241,10 +330,10 @@ fn rewrite(args: &SealArgs, operator: &Operator, secrets: &[SecretsKey]) -> anyh
         "{tenant}/{app}: state-keys/current is written: data key {}, oldest accepted {}, {}.",
         line.number,
         line.oldest,
-        if line.used == Use::SealedOnly {
-            "sealed-only"
-        } else {
-            "sealed: plain history is read too"
+        match line.used {
+            Use::SealedOnly => "sealed-only",
+            Use::Sealed => "sealed: plain history is read too",
+            Use::Unused => "unused: the app is not encrypted",
         }
     );
     Ok(())
@@ -254,13 +343,22 @@ fn rotate(args: &RotateArgs) -> anyhow::Result<()> {
     let operator = operator(&args.of)?;
     let secrets = load_keys(&args.secrets_keys)?;
     let (tenant, app) = &args.of.app;
-    let done = runtime()?.block_on(operator.rotate(&secrets, None))?;
-    println!(
-        "{tenant}/{app}: new state is encrypted under data key {}. What is there stays under data \
-         key {} or before, which still open it and are kept.",
-        done.to, done.from
-    );
-    Ok(())
+    let rt = runtime()?;
+    before(&rt, &operator, &args.again, true)?;
+    let done = rt.block_on(operator.rotate(&secrets, None, waiting(&args.again)))?;
+    match done.from {
+        Some(from) => println!(
+            "{tenant}/{app}: new state is encrypted under data key {}. What is there stays under \
+             data key {from} or before, which still open it and are kept.",
+            done.to
+        ),
+        None => println!(
+            "{tenant}/{app}: no data key was drawn: nodes did not follow the last change yet, to \
+             data key {}. Run the command again for another one.",
+            done.to
+        ),
+    }
+    follow(&done.waiting, done.to)
 }
 
 /// What `--key-is-backed-up` says, checked as far as it can be: refused
@@ -321,17 +419,18 @@ fn key_is_backed_up(
 /// What `--backups-are-upgraded` says: refused without it, before anything is
 /// written. A backup that stops is noticed late, so a page is not enough.
 fn backups_are_upgraded(bucket: &str, said: bool) -> anyhow::Result<()> {
-    let release = wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
+    let release = wasmkeep_cluster::upgrade::BACKS_UP_SEALED;
     anyhow::ensure!(
         said,
-        "a `wasmkeep backup` older than {release} refuses an encrypted app, and then completes no \
-         backup of ANY app it covers, from the next run on. This command cannot see which version \
+        "a `wasmkeep backup` older than {release}, or without the app's --secrets-key, refuses an \
+         encrypted app, and then completes no backup of ANY app it covers, from the next run on. \
+         This command cannot see which version \
          makes the backups of {bucket}. `wasmkeep backup list --from ARCHIVE` says which one wrote \
          each run: start there, but it knows nothing of a machine that writes to another archive, \
          or has not run since. So look on every machine that makes them (`wasmkeep --version`), \
-         upgrade those below {release}, then pass --backups-are-upgraded, which says that every \
-         machine that runs `wasmkeep backup` for this bucket is at {release} or later. Nothing \
-         written"
+         upgrade those below {release} and give each the key file, then pass \
+         --backups-are-upgraded, which says that every machine that runs `wasmkeep backup` for \
+         this bucket is at {release} or later and has the key. Nothing written"
     );
     Ok(())
 }
@@ -411,6 +510,8 @@ mod tests {
             (&["--rewrite-current", "--key-is-backed-up"], false),
             (&["--key-is-backed-up", "--backups-are-upgraded"], true),
             (&["--rewrite-current", "--backups-are-upgraded"], false),
+            (&["--rewrite-current", "--files-stay-plain"], false),
+            (&["--files-stay-plain", "--yes", "--wait", "5"], true),
             (&["--oldest", "2"], false),
             (&["--rewrite-current", "--give-up-older-objects"], false),
             (&["--rewrite-current", "--sealed-only"], false),
@@ -425,19 +526,43 @@ mod tests {
         assert!(parse(&["status"]).is_ok(), "status needs none");
     }
 
+    /// The operator says that files stay as they are, unless it is seen that the app
+    /// has none.
+    #[test]
+    fn an_app_that_can_use_files_asks_for_a_word() {
+        for (uses, said, good) in [
+            (Some(false), false, true),
+            (Some(true), false, false),
+            (None, false, false),
+            (Some(true), true, true),
+            (None, true, true),
+        ] {
+            let answer = files_stay_plain(uses, said);
+            assert_eq!(answer.is_ok(), good, "{uses:?} {said}");
+            if let Err(e) = answer {
+                let e = e.to_string();
+                assert!(e.contains("--files-stay-plain") && e.contains("Nothing written"));
+            }
+        }
+        assert!(follow(&[], 1).is_ok());
+        let slow = follow(&["n1".into()], 1).unwrap_err().to_string();
+        assert!(slow.contains("n1") && slow.contains("data key 1"), "{slow}");
+    }
+
     /// The operator says that no older version makes the backups, having read
     /// what one would do.
     #[test]
     fn the_version_that_makes_the_backups_is_asked_for() {
         let refused = backups_are_upgraded("s3://b/p", false).unwrap_err();
         let refused = refused.to_string();
-        let release = wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
+        let release = wasmkeep_cluster::upgrade::BACKS_UP_SEALED;
         for part in [
             "--backups-are-upgraded",
             "ANY app",
             "s3://b/p",
             "wasmkeep backup list --from",
-            &format!("at {release} or later"),
+            &format!("at {release} or later and has the key"),
+            "--secrets-key",
             "Nothing written",
         ] {
             assert!(refused.contains(part), "{part}: {refused}");

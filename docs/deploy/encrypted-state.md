@@ -153,8 +153,8 @@ provider opens it.
   is one. Once `state seal` has begun on an app, an older `backup create` completes no
   backup of any app that it covers. It writes nothing wrong; it stops. Upgrade
   these first: `state seal` refuses without `--backups-are-upgraded`, by which you say
-  that every machine that runs `wasmkeep backup` for this bucket is at the release
-  that encrypts, or later. Nothing can check that for you.
+  that every machine that runs `wasmkeep backup` for this bucket is at 0.19 or later
+  and has the app's secrets key. Nothing can check that for you.
 - **A key change is finished by the version that began it**: `secrets rotate-key
   --finish` of 0.17.5 or before knows nothing of data keys
   ([why](../cluster-deploying.md#secrets-in-the-bucket)).

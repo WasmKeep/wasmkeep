@@ -814,6 +814,21 @@ async fn a_staged_object_that_is_not_the_requests_is_refused() {
         object
     })
     .await;
+    // Of another length than its request says: it is not the one that was staged.
+    {
+        let id = "000000000000000a";
+        let bare = StateRoot::new("", "default", "default");
+        let key = wasmkeep_cluster::control::checked_restore_key(&bare, "t", "x", id).unwrap();
+        let folder = test_key(Family::Restores, "");
+        let tail = format!("{}.ltx", key.strip_prefix(&folder).unwrap());
+        let mut request = stage.1.clone();
+        let object = as_of(&tail, stage.0.clone());
+        request.size = object.len() as u64 + 1;
+        let staged = (object, request);
+        let request = super::restore::actor_restore_submit(&store, "x", id, &staged).await;
+        let why = super::restore::actor_restore_outcome(&store, &request, "refused").await;
+        assert!(why.contains("of another size"), "{why}");
+    }
     let request = submit(&store, "0000000000000004", &stage, |_, ltx| ltx).await;
     super::restore::actor_restore_outcome(&store, &request, "done").await;
     assert_eq!(x_on(&node).await.0, "2");
@@ -973,6 +988,68 @@ async fn a_running_node_follows_the_line_and_its_marker() {
     says(&store, "a", None).await;
     let r = send_runnable(node.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
+/// What `state seal` and `state rotate-key` wait for, as a running node says it: it
+/// opened the first key while the app is still in the clear, then that all it writes
+/// is sealed, then the same of the next key. An actor writes all the while. With it,
+/// how long the node keeps old history, for what the commands say beforehand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_node_says_each_step_that_a_command_waits_for() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let data = tempfile::tempdir().unwrap();
+    let adjust = seals(keys);
+    let node = app_node_adjusted("a", data.path(), &store, |cluster| {
+        adjust(cluster);
+        cluster.history_retention = Duration::from_secs(7_200);
+        cluster.idle_compaction = false;
+    });
+    let (node, _follows) = node.await.unwrap();
+    let mut wrote = 0;
+    let mut write = async || {
+        wrote += 1;
+        let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, wrote.to_string().as_str()),
+            "{}",
+            r.body
+        );
+    };
+    write().await;
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    let line = |used| wasmkeep_server::state_keys::Current {
+        number: 0,
+        oldest: 0,
+        used,
+    };
+    let steps: [(&[u64], Option<u64>); 3] = [(&[0], None), (&[0], Some(0)), (&[0, 1], Some(1))];
+    for (step, (opened, sealing)) in steps.into_iter().enumerate() {
+        match step {
+            0 => drop(app.first(keys).await.unwrap()),
+            1 => {
+                let to = line(Use::Sealed);
+                app.advance(keys, line(Use::Unused), to).await.unwrap();
+            }
+            _ => drop(app.rotate(keys, 0).await.unwrap()),
+        }
+        // As a waiting command does.
+        let told = whole(&store);
+        let told = wasmkeep_server::apps::announce_change(told.as_ref(), PREFIX, "default", "shop");
+        told.await.unwrap();
+        eventually(&format!("step {step}"), async || {
+            said(&store, "a")
+                .await
+                .is_some_and(|s| s.keys == opened && s.seals == sealing)
+        })
+        .await;
+        write().await;
+    }
+    let said = said(&store, "a").await.unwrap();
+    assert_eq!((said.window, said.keeps_idle), (Some(7_200), true));
 }
 
 /// An app that is not sealed: a node of today asks for nothing under

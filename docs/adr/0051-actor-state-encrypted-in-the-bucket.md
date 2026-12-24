@@ -701,7 +701,8 @@ hand; what is stored has what that needs (section 2).
    key rotation above), never by drawing. Then move `state-keys/current`
    to `n+1` with If-Match. The command refuses unless every live node of
    the app announces the secrets key id that wraps it (heartbeat,
-   [section 9](#9-the-gate-and-mixed-versions)).
+   [section 9](#9-the-gate-and-mixed-versions)). Run while a live node does not yet
+   follow the last rotation, the command draws nothing and waits for that one.
 2. Nodes seal new objects under `n+1` once they have read `current`. The
    command waits until **every node lease of the app** says that its node
    seals under `n+1` or later (section 9), live or not, but one that was
@@ -1014,26 +1015,34 @@ it seals a run again.
 
 ### 8. Opting in, converting, and turning it off
 
-- **`wasmkeep state seal --app T/A --key-is-backed-up --backups-are-upgraded`**:
+- **`wasmkeep state seal --app T/A --key-is-backed-up --backups-are-upgraded`**
+  first says what the pass of section 7 will do, from one listing: actors, objects,
+  about how many requests and how many bytes more, and that `--finish` cannot pass
+  before the nodes' retention window has gone since the last actor was written. Without
+  `--yes` it stops there. Then it:
   1. refuses unless the gate is open (section 9: the floor and the word
-     `sealed-state`) and every live node of the app announces the secrets
-     key id;
+     `sealed-state`) and every live node of the app could serve it: it holds one of
+     the secrets keys given, does not refuse the app, and saw no line later than the
+     one that is there. It names each that could not, with what to do;
   2. creates `state-keys/current` as `none`, draws data key 0 (section 2)
      and names it in `current` as `unused`;
-  3. waits until every live node says in its heartbeat that it opened key 0;
+  3. waits until every live node says in its heartbeat that it opened key 0, for
+     `--wait` seconds (600), writing the app's change marker again every 10 s;
   4. marks the app's upgrade floor (section 9), checks everything of step 1
      again, then moves `current` to `sealed`.
      This check is the one that counts: a node of an earlier version, or
      one without the word, reads nothing under `state-keys/`, which harms
      nothing up to here and would write plain history from here on. The
      first check only saves drawing a key for nothing;
-  5. waits until every live node says that it seals the app under key 0, and
-     records that moment plus `LATE_WRITES` (40 s) as **T**.
+  5. waits in the same way until every live node says that it seals the app under
+     key 0. Nothing is stored about it: whoever needs that moment, the pass or
+     `--finish`, asks the leases itself.
 
   Each write is made on the version read before, so there is no state
   between two of them. Up to step 4 the app goes on in the clear, whatever
   becomes of the command; from step 4 it is sealed, and refuses to go back.
-  Run again, the command goes on from the line it finds.
+  Run again, the command goes on from the line it finds. A wait that ends too early
+  names the nodes; before step 4 the app is not encrypted, after it is.
 - **Nodes** read `current` at start, at each lease epoch and when the app's
   change marker says so (section 2). **At a lease epoch they read it before
   the first object they seal or write.** A node that was paused past its
@@ -1251,8 +1260,9 @@ Three rows in the gate table (ADR 0043, section 2):
   rule (no gate): the secrets key ids this node holds (ids only), and per
   app the data key numbers it opened, the furthest `current` it saw (its
   number, oldest number and use), the number it seals under (`seals`: the lowest
-  of all it has not sent, section 5), and, if it refuses the app, why and which
-  secrets key it lacks.
+  of all it has not sent, section 5), for how long it keeps old history and whether
+  it keeps all of an idle actor's (for the estimate of section 8), and, if it refuses
+  the app, why and which secrets key it lacks.
   A node writes the line, and the word, only once its version seals state, or
   after it met a sealed object. ADR 0016 had no such line; the
   commands of sections 7 and 8 need it to refuse instead of turning a
