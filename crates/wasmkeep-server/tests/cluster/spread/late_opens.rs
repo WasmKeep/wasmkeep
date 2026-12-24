@@ -307,6 +307,7 @@ async fn a_socket_that_opens_after_its_nodes_lease_lapsed_is_told_to_retry() {
 /// carried out all the same, by its target.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_of_an_actor_whose_nodes_lease_ran_out_is_carried_out() {
+    leases_run_out();
     let asked = async |while_cut: bool| {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());

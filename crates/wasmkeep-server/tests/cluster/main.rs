@@ -485,6 +485,33 @@ async fn node_configured(
     .0
 }
 
+/// Set by [`leases_run_out`].
+static LEASES_RUN_OUT: AtomicBool = AtomicBool::new(false);
+
+/// First thing in a test in which a node's lease runs out, or that measures
+/// its time: the leases of its nodes last 1 s ([`node_lease`]). For the whole
+/// process, which runs one test (nextest).
+fn leases_run_out() {
+    LEASES_RUN_OUT.store(true, Ordering::SeqCst);
+}
+
+/// The lease of a test's nodes: 3 s, valid for 2.8 s after its last write. A
+/// test machine that stops for a second or two then changes nothing of who
+/// holds what. With 1 s ([`leases_run_out`]) such a stop ends every hold, and
+/// a test that is about something else fails now and then.
+///
+/// It says nothing of heartbeats: a node goes out of its peers' view after
+/// 400 ms of silence, and a request to it is refused before it is sent. Use
+/// [`send_reachable`] for one that must reach another node.
+fn node_lease() -> LeaseConfig {
+    let ttl_ms = if LEASES_RUN_OUT.load(Ordering::SeqCst) {
+        1_000
+    } else {
+        3_000
+    };
+    LeaseConfig::new(ttl_ms, 200, 200, 100).unwrap()
+}
+
 /// Placement at wake-up off (ADR 0041): for a test that fills a node past
 /// a fifth of its room and says in advance where each actor wakes.
 fn no_placement(config: &mut ActorConfig) {
@@ -866,7 +893,7 @@ async fn start_node_pooled(
         cluster.prefix = prefix.to_owned();
     }
     // Short timings so takeover is quick; same machine, so no real skew.
-    cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    cluster.lease = node_lease();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.alarm_sweep = Duration::from_millis(200);
     // The removal of released leases (ADR 0020, amendment of 2026-11-27)
@@ -2647,19 +2674,11 @@ async fn node_app(
     idle: Duration,
     follow: Duration,
 ) -> (Node, ActorService) {
-    node_app_leased(
-        id,
-        data,
-        store,
-        idle,
-        follow,
-        LeaseConfig::new(1_000, 200, 200, 100).unwrap(),
-    )
-    .await
+    node_app_leased(id, data, store, idle, follow, node_lease()).await
 }
 
-/// [`node_app`] under `lease`: a test whose uploads outlast the usual 1 s
-/// lease gives it room, so a stalled runner does not lapse its hold.
+/// [`node_app`] under `lease`: a test whose uploads outlast the usual lease
+/// gives it room, so a stalled runner does not lapse its hold.
 async fn node_app_leased(
     id: &str,
     data: &Path,

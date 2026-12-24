@@ -150,7 +150,7 @@ async fn process_inner(
                 }
                 let mut cluster =
                     super::cluster_config(d.node, "http://127.0.0.1:9", Arc::clone(&store));
-                cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+                cluster.lease = node_lease();
                 cluster.heartbeat = Duration::from_millis(100);
                 cluster.failover_wait = Some(Duration::ZERO);
                 cluster.cluster_tls = Some(ClusterTlsConfig::new(advertise));

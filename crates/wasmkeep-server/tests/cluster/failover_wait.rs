@@ -191,6 +191,7 @@ impl Duo {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_get_for_a_dead_nodes_actor_waits_and_is_served() {
+    leases_run_out();
     let mut d = duo(KEPT, 100).await;
     let r = send(d.a(), "POST", "/actor/t/x/durable", "").await;
     assert_eq!(

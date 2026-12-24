@@ -105,9 +105,16 @@ run`, with no `Retry-After`; see
 the same way gets `503` with `Retry-After: 1` instead: it carries no body,
 and a client opens a socket again anyway.
 
-A `503` does not say whether the request ran: one that was written to the
-dead node may have run there. Retry what is safe to repeat, and make the
-rest idempotent. What the actor had committed with `exec-durable` and
+The headers of a node's own `503` say whether the request ran:
+
+- With `Retry-After`, it did not. Send it again after that many seconds: that
+  is safe for a write too. A node also answers so for a moment when it cannot
+  run the actor yet, for example right after it gave the actor up.
+- With `x-wasmkeep-outcome: unknown`, it may have run on the dead node. Read
+  the outcome first, or make the write idempotent.
+
+A `503` that the actor itself or a proxy answers says neither
+([What "saved" means](what-saved-means.md)). What the actor had committed with `exec-durable` and
 acknowledged is in the bucket and survives. A plain `exec` whose upload
 had not finished when the node died can be lost
 ([replication](cluster.md#replication)): the one event uploading in a

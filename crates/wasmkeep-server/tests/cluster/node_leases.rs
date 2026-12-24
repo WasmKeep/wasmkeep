@@ -262,6 +262,7 @@ async fn a_first_ownership_record_goes_above_every_generation_used() {
 /// grace (1.2 s here) after that date.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fence_over_a_deleted_heartbeat_frees_its_actors() {
+    leases_run_out();
     use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -539,6 +540,7 @@ async fn a_fenced_node_stops_serving_its_actors() {
 /// its own lease is valid again, by which time the others renewed.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_bucket_outage_no_node_fences_another_before_renewing() {
+    leases_run_out();
     use object_store::ObjectStoreExt as _;
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (down_a, down_b) = (
@@ -753,6 +755,7 @@ async fn the_heartbeat_carries_the_nodes_load() {
 /// count of such releases is checked by the server's unit tests, per node.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_out() {
+    leases_run_out();
     use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky_b = Arc::new(Flaky::new(

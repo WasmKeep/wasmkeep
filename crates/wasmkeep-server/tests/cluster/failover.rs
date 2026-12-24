@@ -72,6 +72,7 @@ async fn names_that_need_escaping_survive_failover_too() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_event_stops_when_the_lease_runs_out() {
+    leases_run_out();
     let down = Arc::new(AtomicBool::new(false));
     let store: Arc<dyn ObjectStore> =
         Arc::new(Flaky::new(Arc::new(InMemory::new()), Arc::clone(&down)));

@@ -262,7 +262,7 @@ mod concurrent {
         config.deploy_seq = current.seq;
         let mut cluster = super::cluster_config(id, advertised(addr), store.clone());
         cluster.app = "default/shop".into();
-        cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+        cluster.lease = node_lease();
         cluster.heartbeat = Duration::from_millis(100);
         cluster.failover_wait = Some(Duration::ZERO);
         config.cluster = Some(cluster);
