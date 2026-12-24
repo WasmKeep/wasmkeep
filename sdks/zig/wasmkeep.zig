@@ -36,7 +36,7 @@ const std = @import("std");
 
 /// This SDK's version: the WasmKeep release it comes with, the server's
 /// version (scripts/check-versions.py keeps them equal).
-pub const version = "0.18.4";
+pub const version = "0.18.5";
 
 /// The C SDK (`wasmkeep.h`), translated.
 pub const c = @import("wasmkeep_c");
