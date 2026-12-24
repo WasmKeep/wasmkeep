@@ -1174,6 +1174,15 @@ impl ActorService {
         self.inner.rebalance.opens_waiting()
     }
 
+    /// Tests: the targets of the move requests this node last listed.
+    #[cfg(feature = "test-hooks")]
+    pub fn moves_listed_for_tests(&self) -> Vec<String> {
+        let cluster = self.inner.cluster.as_ref();
+        cluster.map_or_else(Vec::new, |c| {
+            c.moves().into_iter().map(|m| m.target).collect()
+        })
+    }
+
     /// Tests: how many take calls this node received while takes were held.
     #[cfg(feature = "test-hooks")]
     pub fn takes_held_for_tests(&self) -> u64 {

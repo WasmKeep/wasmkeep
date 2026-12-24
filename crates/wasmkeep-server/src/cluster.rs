@@ -2970,6 +2970,33 @@ impl Cluster {
         .map_err(|_| "restore read timed out".to_owned())?
     }
 
+    /// Whether move request `intent` still stands in the bucket, read now
+    /// (one GET): this node's copy is as old as its last listing, up to a
+    /// period, or a minute if the announcement of the request's end was
+    /// lost. One that ended (done, or replaced by a later one) is forgotten
+    /// here: acted on, it would take the actor back to where an earlier
+    /// request sent it (ADR 0017, amendment of 2026-12-24). A read that
+    /// fails: not now, a later pass asks again.
+    pub(crate) async fn move_stands(&self, intent: &control::MoveIntent) -> bool {
+        use wasmkeep_cluster::control::Keys as _;
+        match self.bounded_control().get_body(&intent.key()).await {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                self.control
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .moves
+                    .retain(|m| m != intent);
+                tracing::debug!(actor = %crate::logging::named(&intent.name), target = %intent.target, "move: the request ended meanwhile; not acted on");
+                false
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "reading a move request failed; tried again later");
+                false
+            }
+        }
+    }
+
     /// Keeps one request per actor, deleting the others before reporting ties.
     pub(crate) async fn prune_moves(&self) -> Vec<control::MoveIntent> {
         let (newest, superseded) = control::newest_moves(self.moves());
