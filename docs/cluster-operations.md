@@ -1091,6 +1091,11 @@ runs a version from before (its heartbeat lacks the word `ends`).
   them. **Before 0.18.3 it does, and rows are lost without an error**: set no limit on
   a class of a [sharded map](kv-and-queues.md#a-store-on-a-map-preview) there, and see
   [whether it has happened](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map).
+  A shard that a merge has emptied stays too, and so does a map that you no longer
+  use: `wasmkeep actor delete` removes its actors, the shards first. The collecting
+  node restores each part once to see what it is, and again after a restart. With more
+  than 1,000 idle parts, its first passes are spent on them, and other idle actors
+  wait.
 - **Who collects.** One node of the app: the live node with the lowest id
   that serves and announces `ends`, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership

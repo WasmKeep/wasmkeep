@@ -95,6 +95,14 @@
   can say `clean`. The history is erased at once, so only a backup brings the rows
   back. **Before the upgrade, deploy the class without the limit:** an older node goes
   on deleting until every node is upgraded. Nobody else is concerned
+- **An idle limit no longer deletes the parts of a sharded map.** If a class of a
+  sharded map has `expire-after-idle`, **first take the limit off with a deploy**, off
+  the shards' class and the directory's, **then upgrade**: an older node goes on
+  deleting until every node is upgraded. Nobody else is concerned. Every version from
+  0.12.0 to 0.18.2 deletes a shard, the keeper or the directory that nobody used for
+  that long. A client then gets `404` for the shard's keys, the map takes new writes,
+  and `check` can say `clean`. The history is erased at once, so only a backup brings
+  the rows back
   ([has it happened, and the way back](../deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map),
   [#1021](https://github.com/WasmKeep/wasmkeep/pull/1021)).
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a

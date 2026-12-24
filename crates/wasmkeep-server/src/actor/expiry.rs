@@ -340,19 +340,23 @@ impl ActorState {
         // A shard, a keeper or a directory of a sharded map is a part of
         // something larger, idle or not (`map_part`): its rows would go while
         // the map still names it. Not known counts as one: nothing brings back
-        // what is deleted here.
-        match self.is_map_part().await {
-            Ok(false) => {}
-            Ok(true) => {
-                tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), "idle expiry: kept, a part of a sharded map: the idle limit of its class does not apply to it");
-                cluster.expired_alarmed.expect(key.into(), generation);
-                return Expired::Kept("sharded_map");
+        // what is deleted here. Either way later passes skip the record until
+        // it changes.
+        let part = match self.db.as_mut() {
+            Some(db) => super::map_part::is_one(db).map_err(|e| e.to_string()),
+            None => Err("its database is not open".into()),
+        };
+        if part != Ok(false) {
+            match part {
+                Err(why) => {
+                    tracing::warn!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), %why, "idle expiry: kept, since it is not known whether the actor is a part of a sharded map");
+                }
+                _ => {
+                    tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), "idle expiry: kept, a part of a sharded map: the idle limit of its class does not apply to it");
+                }
             }
-            Err(e) => {
-                return Expired::Refused(format!(
-                    "whether the actor is a part of a sharded map is not known: {e}"
-                ));
-            }
+            cluster.expired_alarmed.expect(key.into(), generation);
+            return Expired::Kept("sharded_map");
         }
         // Already deleted (by an earlier expiry, `delete-self` or `actor
         // delete`), nothing written since, and nothing left below the reset
@@ -417,26 +421,6 @@ impl ActorState {
                 Expired::Refused(format!("recording the delete: {e}"))
             }
         }
-    }
-}
-
-impl ActorState {
-    /// Whether the actor is a part of a sharded map, by its database. Called with
-    /// the actor restored and no instance open.
-    async fn is_map_part(&mut self) -> Result<bool, String> {
-        if let Some(db) = self.db.as_mut() {
-            return super::map_part::is_one(db).map_err(|e| e.to_string());
-        }
-        self.refuse_lost_database()?;
-        let (storage, address) = (self.storage.clone(), self.address.clone());
-        tokio::task::spawn_blocking(move || {
-            let mut db = storage
-                .open(address.class(), address.name())
-                .map_err(|e| e.to_string())?;
-            super::map_part::is_one(&mut db).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
     }
 }
 
