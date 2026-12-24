@@ -3397,3 +3397,89 @@ The fence and failover tests of the cluster suite (`node_leases`,
   order, under no shared lock, and has no early reads. The fan-out under
   the lock, reads landing out of order and the early reads are covered
   by the server's unit tests above.
+
+## Amendment of 2026-12-24 (proposed, not built): a restart after a clean stop waits for nothing
+
+A node that is stopped cleanly and started again at once waits until its earlier lease's
+last write is 15 s old. That is most of an ordinary restart or upgrade.
+
+### After a clean stop
+
+**The 15 s protect nobody there.** They were taken over from the fence, which someone else
+writes over a process that may still run and not know it. A `released` body is another
+thing:
+
+- Only the instance it names writes it, conditional on that instance's own last write, and
+  only after it made itself invalid on the whole node (section 4). From then on it
+  acknowledges nothing. This order has been the same since node leases exist, so it holds for
+  what an older version leaves too.
+- **A twin cannot hide behind it.** If another process had written the lease since, the
+  release would have failed its condition. If one writes after it, that is a `live` body, and
+  it is watched for 15 s as today. Two processes that start over the same `released` body
+  condition their first write on the same version: one lands, the other goes back to the
+  check and finds a live lease.
+- **An upload already sent** may land after the successor listed. It was never acknowledged,
+  and [ADR 0007](0007-replication-protocol.md) allows it: a grant that "ran out *or was
+  released*" is all it asks. An actor's own release frees it at once for the same reason, and
+  [ADR 0055](0055-pool-limits-for-a-whole-cluster.md) already counts a released node as
+  stopped.
+
+So the released lease alone tells a clean stop. The data directory adds nothing, and an id
+that moves to another machine is covered as well.
+
+**The rule:** over a `released` body the first write waits until this clock is past its
+`written_at` plus twice the skew (2 s), as over an operator's fence, so that readers still
+order the two instances by date. That date is that of the last renewal, up to 3 s before the
+stop, so mostly nothing is left to wait for. The check still reads twice. A `fenced` body
+keeps its 15 s, and so does a peer that wants the records the stopped node did not release.
+
+### After a crash
+
+The lease is still `live`, and nothing in the bucket tells a dead process from a frozen one or
+from one on another machine. **The 15 s stay.** Two things are waited for twice:
+
+- **They count from the first read, not from the last write.** A peer may fence that lease 15 s
+  after its `written_at`. The node's own next process could go on then too, with the same
+  conditional write: never later than today, and sooner by the time it was down.
+- **They begin after the components are compiled** (below).
+
+A lock on the data directory, with the instance and the machine's boot written beside it, could
+prove the earlier process dead and save the rest. It would make a local file part of the proof
+of who owns an actor. Not proposed: other nodes take the actors over meanwhile.
+
+### Several apps
+
+They already start side by side. A second app whose components are in the cache costs 0.1 s.
+Without the cache, two things add up:
+
+- each app's check begins only once its components are compiled, so after a crash the compile
+  and the 15 s follow each other;
+- the ports open when the last app has started, so a fast app waits for a slow one.
+
+**The rule:** the check's reads run beside the download and the compile; the first lease write
+still comes after both, so no node is seen live before it can serve. The ports open with the
+first app that is ready; another one answers 503 until it is, as while its runtime restarts.
+
+### What it gives
+
+One node, a bucket 30 ms away, two cores of a busy machine, one run each; the second app has
+two Python components of 19 MB. "Expected" is the same start with an earlier lease older than
+15 s, so with nothing left to wait for.
+
+| Stop to ready | Before today | With ready-early ([ADR 0011](0011-node-to-node-mtls.md)) | Expected |
+| --- | --- | --- | --- |
+| One app | 19.6 s | 15.1 s | 2.5 s |
+| Two apps, components cached | 20.5 s | not run | 2.7 s |
+| Two apps, compiled again | 20.0 s | not run | 2.5 s for the first; the other with its compile (21 s in this run, 9 s in another) |
+| One app, killed | 21.4 s | not run | about 16 s |
+
+In a cluster of three with a bucket 90 ms away the start itself takes 4.3 s
+([benchmarks](../benchmarks.md#restarting-a-node-of-three)).
+
+### To be shown before it is built
+
+In `sim/`: stops and starts of one id at any distance, with uploads and lease writes landing late,
+clocks a skew apart and a twin started beside; the broken variants "release before invalid",
+"a fence taken for a release" and "no wait for the date" must be caught. On real nodes: a stop
+and a start at once, under writes, with one app and with two; and 0.18.3 stopped, this version
+started.
