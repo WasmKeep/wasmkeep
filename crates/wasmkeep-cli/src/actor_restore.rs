@@ -411,18 +411,10 @@ async fn execute(
         };
         if restore_guard::check(&asked, &member).await? {
             let seq = deploy.context("the deploy that holds the map could not be read")?;
-            // Let through only with old rows accepted: what it is now is not known.
             if let Err(e) = &part {
-                eprintln!(
-                    "warning: {}/{} could not be read as it is now ({e}): if a repair of the \
-                     map runs before this restore is done, nothing finds it out.",
-                    address.class(),
-                    address.name()
-                );
-                ensure!(
-                    args.accept_old_rows,
-                    "To restore it all the same: --accept-old-rows. Nothing was changed."
-                );
+                let actor = format!("{}/{}", address.class(), address.name());
+                let accepted = args.accept_lost_writes && args.accept_old_rows;
+                restore_guard::unread_member(&actor, e, accepted)?;
             }
             let part = part.ok();
             if part

@@ -1046,7 +1046,7 @@ From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
 of a map in these cases, says why, and writes nothing:
 
 - the deployed configuration of the shards' class does not hold the map;
-- it does, but was deployed less than 31 s ago;
+- it does, but was deployed less than 31 s ago, or at a time that cannot be read;
 - a split or a merge ran less than 31 s from the moment you chose, held or not. It
   then offers a moment before and one after, if this actor's history has them;
 - from 0.19: it is a shard, and a split, a merge or a move of `repair` has moved
@@ -1101,7 +1101,9 @@ or delete rows while the map is held. After a repair that this part of the map w
 the node refuses the restore and replaces nothing: run `check`, and ask again if it is
 still needed. So it does after another restore of the same part. It knows this by the
 counters that the part keeps; the command warns where a class built with an old SDK
-lacks some, and a repair may then not be found out. **After a `clear_aside` with `Drop` it does not:** the shard that serves
+lacks some, and a repair may then not be found out. A part whose database cannot be read
+is refused, unless you give both `--accept-lost-writes` and `--accept-old-rows`: then no
+repair is found out. **After a `clear_aside` with `Drop` it does not:** the shard that serves
 those rows then goes back to a moment that can lack them, and they are left in the
 histories only. A restore that was asked for is done once `wasmkeep actor restore
 --resume` says so.
