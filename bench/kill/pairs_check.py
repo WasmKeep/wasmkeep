@@ -156,7 +156,7 @@ def main():
         return 1
     short = [e for e in ("back", "gone", "late") if valid[e] < getattr(args, e)]
     wanted = (args.gone + args.late) * 3 // 4
-    if short or hard < wanted:
+    if not valid or short or hard < wanted:
         print(f"RESULT VOID: valid rounds {dict(valid)}, {hard} lost an acknowledged write, {wanted} wanted")
         return 3
     print(f"RESULT PASS: valid rounds {dict(valid)}, {hard} of them lost an acknowledged write")
