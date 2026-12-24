@@ -273,14 +273,15 @@ release's upgrade guide may say (below):
 
 ```bash
 ./scripts/mixed-version.sh            # from v0.17.6 to this checkout's version
-./scripts/mixed-version.sh v0.16.1    # or OLD_VERSION=v0.16.1
+./scripts/mixed-version.sh v0.18.2    # or OLD_VERSION=v0.18.2
 ```
 
 The checkout must report a different version from the old release. Each
 release adds its SHA-256, from its signed `SHA256SUMS`, to the script, and
 becomes the default.
 
-The old version must be 0.11.0 or later. It runs in one of two modes, by
+The old version must be 0.17.0 or later: for an older pair, use the script of
+the tag of its newer version. It runs in one of two modes, by
 the minor versions of the old release and of the checkout's build, and
 says which on its first line and in the report:
 
