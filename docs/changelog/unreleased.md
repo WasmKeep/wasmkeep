@@ -131,6 +131,28 @@
 
 ### Fixed
 
+- **An idle limit no longer deletes the parts of an aggregation tree or of a large
+  room.** If a class of one has `expire-after-idle`, **first take the limit off with a
+  deploy**, then upgrade. Before, a leaf that expired lost everything added to it
+  afterwards, each add answered as done, and a root that expired lost the totals. A
+  large room lost its directory, even while people were connected, and nobody could
+  join any more. What does not expire is listed under
+  [idle expiry](../cluster-operations.md#idle-expiry). In
+  `wasmkeep_expiry_kept_total` the directory of a sharded map now counts as
+  `directory`, no longer as `sharded_map`.
+- **A feed of an app whose actors have names such as `bg:lobby` can be compacted.**
+  `feed compact` failed with "Query returned no rows" on any actor name with a byte
+  outside `a-z 0-9 _ - .`, a directory's among them. After a poll that was
+  interrupted at the wrong moment, every later poll ended with status 2 as well:
+  the next one puts that right by itself.
+- **`wasmkeep new` writes a counter that keeps what it acknowledges:** its `POST`
+  answers once the write is durable. Before, the last count could be lost with the
+  node. In a project you already have, use `exec_durable` for the writes your callers
+  rely on.
+- **The Compose demo serves a counter with durable writes,** so the count survives the
+  killed node.
+- The chat rooms in Rust, C and D answer 500, and show the message to nobody, when it
+  could not be stored. They answered `sent`.
 - **A node that starts removes the database that a restore cut short by a crash left
   on its disk.** `wasmkeep actor restore`, and the delete of an actor, build a database
   in the node's data directory first; a node killed at that moment left it there for
