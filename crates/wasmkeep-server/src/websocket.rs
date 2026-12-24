@@ -284,6 +284,10 @@ pub(crate) enum OpenError {
     /// A move or a drain's hand-over is closing the actor's sockets here
     /// (ADR 0040, section 14).
     Moving,
+    /// The actor's mailbox is full.
+    Busy,
+    /// The node cannot run the open event now.
+    Unavailable,
     ActorFull,
     NodeFull,
 }
