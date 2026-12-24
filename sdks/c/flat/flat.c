@@ -1,8 +1,9 @@
-/* The C between the C SDK (sdks/c) and wasmkeep.blood.
+/* The C SDK (sdks/c) flat, for the languages that call C but cannot hold its
+ * structs: the Blood and Goose SDKs (sdks/blood, sdks/goose) build on it.
  *
- * Only integers, floats and byte slices (pointer, size_t) cross: Blood
- * refuses pointers and size_t inside a C struct on wasm32, so no struct of
- * the C SDK does. Bytes for Blood wait in `out` until it copies them. */
+ * Only integers, floats and byte slices (pointer, size_t) cross. Bytes for
+ * the caller wait in `out` until it copies them (wk_flat_take). Results live
+ * until the event ends. */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include "actor.h"
 #include "wasmkeep.h"
 
+#ifdef snprintf
 /* Blood's runtime for wasm defines some libc functions itself, and they win
  * over wasi-libc's for all the C linked with it. Its snprintf writes an
  * empty string, so build.sh compiles the C with snprintf named this. */
@@ -21,11 +23,14 @@ __attribute__((format(printf, 3, 4))) int snprintf(char *restrict into, size_t n
   va_end(args);
   return wrote;
 }
+#endif
 
 /* ------------------------------------------------- the app's hooks */
 
-/* What an app may export (@export in Blood). These defaults stand in for
- * the ones it leaves out. */
+/* What an app may export. These defaults stand in for the ones it leaves
+ * out. actor_start comes before each of them, for a language whose runtime
+ * must be started: on-init is not run at every wake. */
+__attribute__((weak)) void actor_start(void) {}
 __attribute__((weak)) void actor_init(void) {}
 __attribute__((weak)) void actor_alarm(void) {}
 __attribute__((weak)) void actor_fetch(void);
@@ -60,7 +65,7 @@ static void *event_alloc(size_t n) {
   return (char *)b + 16;
 }
 
-/* A slice of Blood's as a C string that lives until the event ends. A NUL
+/* A slice as a C string that lives until the event ends. A NUL
  * inside would cut it short, so it is refused by `has_nul` first. */
 static char *text(const uint8_t *p, size_t n) {
   char *s = event_alloc(n + 1);
@@ -87,7 +92,7 @@ static void event_end(void) {
   }
 }
 
-/* ------------------------------------------------------ bytes to Blood */
+/* ------------------------------------------------------ bytes to the caller */
 
 static const char *out;
 static size_t out_size;
@@ -100,7 +105,7 @@ static size_t give(const char *p, size_t n) {
 static size_t give_text(const char *s) { return give(s, s ? strlen(s) : 0); }
 
 /* Copies what the last call gave; `n` is the length that call returned. */
-void wkb_take(uint8_t *into, size_t n) {
+void wk_flat_take(uint8_t *into, size_t n) {
   if (n != out_size) __builtin_trap();
   if (n) memcpy(into, out, n);
 }
@@ -117,8 +122,8 @@ static void own_error(const char *kind, const char *message) {
   error_kind = kind;
   error_text = message;
 }
-size_t wkb_error_kind(void) { return give_text(error_kind); }
-size_t wkb_error(void) { return give_text(error_text); }
+size_t wk_flat_error_kind(void) { return give_text(error_kind); }
+size_t wk_flat_error(void) { return give_text(error_text); }
 
 /* ------------------------------------------------------------ storage */
 
@@ -129,14 +134,14 @@ static wk_value *param(void) {
   }
   return &params[param_count++];
 }
-void wkb_param_null(void) { *param() = wk_null(); }
-void wkb_param_int(int64_t v) { *param() = wk_int(v); }
-void wkb_param_real(double v) { *param() = wk_real(v); }
-void wkb_param_text(const uint8_t *p, size_t n) { *param() = wk_text_n(text(p, n), n); }
-void wkb_param_blob(const uint8_t *p, size_t n) { *param() = wk_blob(text(p, n), n); }
+void wk_flat_param_null(void) { *param() = wk_null(); }
+void wk_flat_param_int(int64_t v) { *param() = wk_int(v); }
+void wk_flat_param_real(double v) { *param() = wk_real(v); }
+void wk_flat_param_text(const uint8_t *p, size_t n) { *param() = wk_text_n(text(p, n), n); }
+void wk_flat_param_blob(const uint8_t *p, size_t n) { *param() = wk_blob(text(p, n), n); }
 
 /* The parameters given since the last statement; -1: failed. */
-int64_t wkb_exec(const uint8_t *sql, size_t n) {
+int64_t wk_flat_exec(const uint8_t *sql, size_t n) {
   size_t count = param_count;
   param_count = 0;
   if (has_nul(sql, n)) return own_error("syntax", "a NUL byte in the statement"), -1;
@@ -146,7 +151,7 @@ int64_t wkb_exec(const uint8_t *sql, size_t n) {
 }
 
 /* The result's number, for the calls below; -1: failed. */
-int32_t wkb_query(const uint8_t *sql, size_t n) {
+int32_t wk_flat_query(const uint8_t *sql, size_t n) {
   size_t count = param_count;
   param_count = 0;
   if (has_nul(sql, n)) return own_error("syntax", "a NUL byte in the statement"), -1;
@@ -158,47 +163,47 @@ int32_t wkb_query(const uint8_t *sql, size_t n) {
 static wk_value cell(uint32_t set, uint32_t row, uint32_t column) {
   return set < row_sets ? wk_get(&rows[set], row, column) : wk_null();
 }
-uint32_t wkb_row_count(uint32_t set) { return set < row_sets ? (uint32_t)rows[set].count : 0; }
-uint32_t wkb_column_count(uint32_t set) { return set < row_sets ? (uint32_t)rows[set].columns : 0; }
-uint32_t wkb_cell_type(uint32_t set, uint32_t row, uint32_t column) { return cell(set, row, column).type; }
-int64_t wkb_cell_int(uint32_t set, uint32_t row, uint32_t column) {
+uint32_t wk_flat_row_count(uint32_t set) { return set < row_sets ? (uint32_t)rows[set].count : 0; }
+uint32_t wk_flat_column_count(uint32_t set) { return set < row_sets ? (uint32_t)rows[set].columns : 0; }
+uint32_t wk_flat_cell_type(uint32_t set, uint32_t row, uint32_t column) { return cell(set, row, column).type; }
+int64_t wk_flat_cell_int(uint32_t set, uint32_t row, uint32_t column) {
   return set < row_sets ? wk_get_int(&rows[set], row, column) : 0;
 }
-double wkb_cell_real(uint32_t set, uint32_t row, uint32_t column) {
+double wk_flat_cell_real(uint32_t set, uint32_t row, uint32_t column) {
   wk_value v = cell(set, row, column);
   return v.type == WK_REAL ? v.as.real : v.type == WK_INTEGER ? (double)v.as.integer : 0;
 }
-size_t wkb_cell_bytes(uint32_t set, uint32_t row, uint32_t column) {
+size_t wk_flat_cell_bytes(uint32_t set, uint32_t row, uint32_t column) {
   wk_value v = cell(set, row, column);
   return v.type == WK_TEXT || v.type == WK_BLOB ? give(v.as.bytes.ptr, v.as.bytes.len) : give(NULL, 0);
 }
 
 /* ------------------------------------------- alarm, clock, who and env */
 
-void wkb_alarm_set(int64_t at_ms) { wk_alarm_set(at_ms); }
-void wkb_alarm_clear(void) { wk_alarm_clear(); }
+void wk_flat_alarm_set(int64_t at_ms) { wk_alarm_set(at_ms); }
+void wk_flat_alarm_clear(void) { wk_alarm_clear(); }
 /* -1: none. */
-int64_t wkb_alarm_get(void) {
+int64_t wk_flat_alarm_get(void) {
   int64_t at;
   return wk_alarm_get(&at) ? at : -1;
 }
-int64_t wkb_now_ms(void) { return wk_now_ms(); }
+int64_t wk_flat_now_ms(void) { return wk_now_ms(); }
 
-size_t wkb_self(uint32_t part) {
+size_t wk_flat_self(uint32_t part) {
   wk_address self = wk_self_address();
   return give_text(part == 0 ? self.tenant : part == 1 ? self.class_name : self.name);
 }
-/* Whether it is set; wkb_env_len then gives it. */
-bool wkb_env(const uint8_t *name, size_t n) {
+/* Whether it is set; wk_flat_env_len then gives it. */
+bool wk_flat_env(const uint8_t *name, size_t n) {
   if (has_nul(name, n)) return false;
   const char *value = wk_env(text(name, n));
   give_text(value);
   return value != NULL;
 }
-size_t wkb_given(void) { return out_size; }
+size_t wk_flat_given(void) { return out_size; }
 
 /* The message of a failed init or alarm: the event is tried again. */
-void wkb_fail(const uint8_t *p, size_t n) {
+void wk_flat_fail(const uint8_t *p, size_t n) {
   static char *kept; /* read after the hook returns, so past event_end */
   free(kept);
   kept = checked(malloc(n + 1));
@@ -209,7 +214,7 @@ void wkb_fail(const uint8_t *p, size_t n) {
 
 /* A line in the node's log. Through the world's own stderr: write(2) would
  * make the adapter import wasi:filesystem, which is not in the world. */
-void wkb_log(const uint8_t *p, size_t n) {
+void wk_flat_log(const uint8_t *p, size_t n) {
   wasi_io_streams_own_output_stream_t err = wasi_cli_stderr_get_stderr();
   while (n) {
     actor_list_u8_t part = {(uint8_t *)p, n < 4096 ? n : 4096};
@@ -227,15 +232,15 @@ void wkb_log(const uint8_t *p, size_t n) {
 
 /* ------------------------------------------------------------- request */
 
-size_t wkb_method(void) { return give_text(request ? request->method : NULL); }
-size_t wkb_path(void) { return give_text(request ? request->path : NULL); }
-bool wkb_header(const uint8_t *name, size_t n) {
+size_t wk_flat_method(void) { return give_text(request ? request->method : NULL); }
+size_t wk_flat_path(void) { return give_text(request ? request->path : NULL); }
+bool wk_flat_header(const uint8_t *name, size_t n) {
   if (!request || has_nul(name, n)) return false;
   const char *value = wk_request_header(request, text(name, n));
   give_text(value);
   return value != NULL;
 }
-bool wkb_body(void) {
+bool wk_flat_body(void) {
   wk_bytes body = {NULL, 0};
   if (!request) return own_error("body", "no request"), false;
   if (!wk_request_body_read(request, &body)) return sdk_error(), false;
@@ -243,7 +248,7 @@ bool wkb_body(void) {
   return true;
 }
 
-void wkb_reply(uint32_t status, const uint8_t *type, size_t type_len, const uint8_t *body, size_t n) {
+void wk_flat_reply(uint32_t status, const uint8_t *type, size_t type_len, const uint8_t *body, size_t n) {
   /* The type outlives the hook: the C SDK reads it after wk_fetch returns. */
   static char *kept;
   free(kept);
@@ -253,14 +258,14 @@ void wkb_reply(uint32_t status, const uint8_t *type, size_t type_len, const uint
   response = wk_reply_copy((uint16_t)status, type_len ? kept : NULL, body, n);
   responded = true;
 }
-void wkb_reply_header(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len) {
+void wk_flat_reply_header(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len) {
   if (responded && !has_nul(name, name_len))
     wk_response_header_n(&response, text(name, name_len), (const char *)value, value_len);
 }
 
 /* ------------------------------------------------------- outbound HTTP */
 
-void wkb_fetch_header(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len) {
+void wk_flat_fetch_header(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len) {
   if (header_count == header_cap) {
     header_cap = header_cap ? header_cap * 2 : 8;
     headers = checked(realloc(headers, header_cap * sizeof *headers));
@@ -270,7 +275,7 @@ void wkb_fetch_header(const uint8_t *name, size_t name_len, const uint8_t *value
 
 /* The response's number, with the headers given since the last request;
  * -1: none came whole. */
-int32_t wkb_fetch(const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len, const uint8_t *body,
+int32_t wk_flat_fetch(const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len, const uint8_t *body,
                   size_t body_len, uint32_t timeout_ms, uint32_t limit) {
   wk_http_request r = {.url = text(url, url_len),
                        .method = text(method, method_len),
@@ -288,11 +293,11 @@ int32_t wkb_fetch(const uint8_t *method, size_t method_len, const uint8_t *url, 
   if (!wk_http_fetch(&r, got)) return own_error("fetch", got->error ? got->error : wk_error()), -1;
   return (int32_t)(fetches - 1);
 }
-uint32_t wkb_fetched_status(uint32_t i) { return i < fetches ? fetched[i].status : 0; }
-size_t wkb_fetched_body(uint32_t i) {
+uint32_t wk_flat_fetched_status(uint32_t i) { return i < fetches ? fetched[i].status : 0; }
+size_t wk_flat_fetched_body(uint32_t i) {
   return i < fetches ? give(fetched[i].body.ptr, fetched[i].body.len) : give(NULL, 0);
 }
-bool wkb_fetched_header(uint32_t i, const uint8_t *name, size_t n) {
+bool wk_flat_fetched_header(uint32_t i, const uint8_t *name, size_t n) {
   if (i >= fetches || has_nul(name, n)) return false;
   const char *value = wk_http_header(&fetched[i], text(name, n));
   give_text(value);
@@ -302,21 +307,24 @@ bool wkb_fetched_header(uint32_t i, const uint8_t *name, size_t n) {
 /* -------------------------------------------------- the C SDK's hooks */
 
 void wk_init(void) {
+  actor_start();
   actor_init();
   event_end();
 }
 void wk_alarm(void) {
+  actor_start();
   actor_alarm();
   event_end();
 }
 
 __attribute__((weak)) void actor_fetch(void) {
   static const char none[] = "no fetch handler\n";
-  wkb_reply(404, NULL, 0, (const uint8_t *)none, sizeof none - 1);
+  wk_flat_reply(404, NULL, 0, (const uint8_t *)none, sizeof none - 1);
 }
 wk_response wk_fetch(wk_request *req) {
   request = req;
   responded = false;
+  actor_start();
   actor_fetch();
   request = NULL;
   event_end();

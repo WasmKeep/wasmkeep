@@ -57,17 +57,17 @@ touch "$gen/.wasmkeep-build"
 # A failed build leaves no component of an earlier one.
 rm -f "$out"
 
-# The C half: the bindings, the C SDK, the glue, wasi-libc and the builtins.
+# The C half: the bindings, the C SDK, flat.c, wasi-libc and the builtins.
 # Blood's runtime replaces some of libc for the C linked with it, and its
-# snprintf writes nothing: the C calls glue.c's instead (-Dsnprintf).
+# snprintf writes nothing: the C calls flat.c's instead (-Dsnprintf).
 wit-bindgen c "$wit" --world actor --out-dir "$gen/c" >/dev/null
-for f in "$root"/sdks/c/wasmkeep{,_kv,_wire,_workflow,_patterns}.c "$gen/c/actor.c" "$sdk/glue.c"; do
-  "$cc" --target=wasm32-wasip1 --sysroot="$sysroot" -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Dsnprintf=wkb_snprintf \
+for f in "$root"/sdks/c/wasmkeep{,_kv,_wire,_workflow,_patterns}.c "$gen/c/actor.c" "$root/sdks/c/flat/flat.c"; do
+  "$cc" --target=wasm32-wasip1 --sysroot="$sysroot" -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Dsnprintf=wk_flat_snprintf \
     -I"$gen/c" -I"$root/sdks/c" -c "$f" -o "$gen/c/$(basename "$f" .c).o"
 done
 # The others it replaces with less than libc's: the C must not come to need them.
 stubs=$("$nm" -u "$gen"/c/*.o | awk '{print $NF}' | sort -u | grep -xE 'snprintf|d?printf|putchar|fflush|strto(d|ll|ull)|getenv|read|write' || true)
-[ -z "$stubs" ] || { echo "the C calls what Blood's runtime replaces: $stubs (see glue.c)" >&2; exit 1; }
+[ -z "$stubs" ] || { echo "the C calls what Blood's runtime replaces: $stubs (see sdks/c/flat/flat.c)" >&2; exit 1; }
 "$ar" rcs "$gen/wasmkeep/lib/libwasmkeep.a" "$gen"/c/*.o
 cp "$sysroot/lib/wasm32-wasip1/libc.a" "$gen/wasmkeep/lib/"
 cp "$("$cc" --target=wasm32-wasip1 --sysroot="$sysroot" -print-libgcc-file-name)" "$gen/wasmkeep/lib/libbuiltins.a"

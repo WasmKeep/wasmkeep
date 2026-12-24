@@ -92,7 +92,7 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
 
 **Not there yet:** WebSockets, calls to other actors, several outbound requests at once, durable writes
 (`exec-durable`), and the key-value, queue and workflow clients. The C SDK has them all: add a function to
-`glue.c` and its line to the `Host` service, as the others are.
+[`flat.c`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/c/flat/flat.c) and its line to the `Host` service, as the others are.
 
 ## Traps
 
@@ -104,7 +104,7 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
   `strtod` and `getenv` for all the C linked with it, some as stubs: its `snprintf` writes an empty string.
   `build.sh` steers the SDK's C around that; C of your own must avoid them.
 - **No pointers or `size_t` in a C struct** on wasm32: Blood refuses them. Pass scalars and slices, as
-  `glue.c` does.
+  `flat.c` does.
 
 ## Size and memory
 
