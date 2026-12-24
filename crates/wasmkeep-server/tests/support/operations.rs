@@ -856,6 +856,10 @@ pub(crate) async fn leftover(settings: Settings) -> Observed {
         generation: 3,
         recorded: None,
     };
+    // Without it a node refuses to start in an app that has state.
+    let floor = wasmkeep_cluster::generation_floor::key(&root);
+    let body = wasmkeep_cluster::generation_floor::EMPTY.encode().into();
+    store.put(&Path::from(floor), body).await.unwrap();
     let owners = root.bucket_key(Family::Owners, &format!("{STRICT}/gone"));
     let body = record.encode().into();
     store.put(&Path::from(owners), body).await.unwrap();
