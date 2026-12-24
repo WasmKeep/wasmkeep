@@ -314,7 +314,7 @@ async fn copy_in(
         if spool.is_none() && memory.len() + part.len() > SPOOL_FROM {
             let mut file = match cache {
                 Some(dir) => {
-                    std::fs::create_dir_all(dir)?;
+                    crate::private_dir_all(dir)?;
                     tempfile::NamedTempFile::new_in(dir)?
                 }
                 None => tempfile::NamedTempFile::new()?,

@@ -432,6 +432,7 @@ impl ActorService {
                 disk_low: std::sync::atomic::AtomicBool::new(false),
                 disk_sampled_ms: std::sync::atomic::AtomicU64::new(0),
                 owner_hints: std::sync::Mutex::default(),
+                slow_routes: Default::default(),
                 handed: std::sync::Mutex::default(),
                 metrics_identity,
                 expiry: std::sync::RwLock::new(config.expire_after_idle.clone()),

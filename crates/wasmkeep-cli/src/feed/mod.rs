@@ -3,6 +3,7 @@
 mod compact;
 mod listing;
 mod postgres;
+pub mod rights;
 mod views;
 pub mod writer;
 
@@ -10,8 +11,9 @@ use anyhow::{Context, ensure};
 use clap::ValueEnum;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::{ObjectMeta, ObjectStore, path::Path as Key};
+use rights::Rights;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{collections::BTreeMap, fs::OpenOptions, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use wasmkeep_cluster::replication::{Listing, SegmentId, plan_restore, segment_key, snapshot_key};
 use wasmkeep_server::history;
 use wasmkeep_server::state_keys::{Current, Use};
@@ -169,27 +171,39 @@ async fn poll_inner(
     ensure!(args.dsn_env.is_none(), "--dsn-env requires --to postgres");
     let state_path = args.state.as_ref().context("Parquet requires --state")?;
     let out_path = args.out.as_ref().context("Parquet requires --out")?;
-    // Whoever gives a key says that the data is not for everybody, whatever
-    // the bucket says at this moment.
-    if !args.secrets_keys.is_empty() {
-        private_files(&[out_path, state_path]);
+    let rights = Rights::of_poll(&args.secrets_keys);
+    if rights == Rights::Private {
+        for warning in rights::open_to_others(&[out_path, state_path]) {
+            eprintln!("{warning}");
+        }
     }
-    durable_directory(state_path)?;
-    let lock = OpenOptions::new()
+    durable_directory(state_path, rights)?;
+    let lock = rights
+        .options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(state_path.join("lock"))?;
     lock.try_lock().context("feed state is locked")?;
-    durable_directory(out_path)?;
+    durable_directory(out_path, rights)?;
     let out = out_path.canonicalize()?;
     let state = state_path.canonicalize()?;
     ensure!(
         !out.starts_with(&state) && !state.starts_with(&out),
         "output and state directories must be separate"
     );
-    let mut db = Connection::open(state.join("state.db"))?;
+    // SQLite takes the rights of a database that is there, and gives them to
+    // its journals: the file is created here, empty.
+    let database = state.join("state.db");
+    rights
+        .options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&database)?;
+    let mut db = Connection::open(&database)?;
+    let rights = rights.or_noted(&db)?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS feed (id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL, incarnation TEXT NOT NULL, seq INTEGER NOT NULL, pending INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS heads (class TEXT NOT NULL, name TEXT NOT NULL, generation INTEGER NOT NULL, txid INTEGER NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(class,name)); CREATE INDEX IF NOT EXISTS heads_order ON heads((class || '/' || name || '/'));")?;
     // Upgrade F2 progress without changing its binding or committed sequence.
     let has_reserved: bool = db.query_row(
@@ -247,7 +261,7 @@ async fn poll_inner(
         if !out.join("_wk_feed.json").exists() {
             let reserved: i64 = db.query_row("SELECT reserved FROM feed", [], |r| r.get(0))?;
             ensure!(reserved == 0, "output identity missing after publication");
-            publish_identity(&out, &binding)?;
+            publish_identity(&out, &binding, rights)?;
         }
         ensure!(
             std::fs::read_to_string(out.join("_wk_feed.json"))? == binding,
@@ -259,14 +273,15 @@ async fn poll_inner(
             "new state requires an empty output directory"
         );
     }
+    rights.keep(&db)?;
     if recorded.is_some() {
-        compact::recover_compaction(&mut db, &out, &mut |_| Ok(()))?;
+        compact::recover_compaction(&mut db, &out, rights, &mut |_| Ok(()))?;
         let committed = &db.query_row("SELECT seq FROM feed WHERE id=1", [], |r| {
             r.get::<_, i64>(0).map(|n| n as u64)
         })?;
         recover(&out, *committed)?;
         recover_visible(&mut db, &out, *committed)?;
-        views::publish(&out)?;
+        views::publish(&out, rights)?;
     }
     let scratch = state.join("scratch");
     if scratch.exists() {
@@ -319,7 +334,7 @@ async fn poll_inner(
             "INSERT INTO feed VALUES(1,?1,?2,0,0,0)",
             params![binding, incarnation],
         )?;
-        publish_identity(&out, &binding)?;
+        publish_identity(&out, &binding, rights)?;
     }
     let history_prefix = format!(
         "{}/",
@@ -415,7 +430,13 @@ async fn poll_inner(
                             && (changed.len() >= max_actors
                                 || row_bytes.saturating_add(actor_bytes) > max_rows)
                         {
-                            commit_batch(&mut db, &out, std::mem::take(&mut changed), checkpoint)?;
+                            commit_batch(
+                                &mut db,
+                                &out,
+                                rights,
+                                std::mem::take(&mut changed),
+                                checkpoint,
+                            )?;
                             row_bytes = 0;
                         }
                         row_bytes += actor_bytes;
@@ -433,13 +454,13 @@ async fn poll_inner(
         }
     }
     if !changed.is_empty() {
-        commit_batch(&mut db, &out, changed, checkpoint)?;
+        commit_batch(&mut db, &out, rights, changed, checkpoint)?;
     }
     if !failed {
         db.execute("UPDATE feed SET incarnation=?1 WHERE id=1", [&incarnation])?;
     }
     if !out.join("views.duckdb.sql").exists() {
-        views::publish(&out)?;
+        views::publish(&out, rights)?;
     }
     Ok(if failed { 2 } else { 0 })
 }
@@ -447,15 +468,17 @@ async fn poll_inner(
 fn commit_batch(
     db: &mut Connection,
     out: &std::path::Path,
+    rights: Rights,
     changed: Vec<Changed>,
     checkpoint: &mut dyn FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    commit_batch_inner(db, out, changed, checkpoint, false)
+    commit_batch_inner(db, out, rights, changed, checkpoint, false)
 }
 
 fn commit_batch_inner(
     db: &mut Connection,
     out: &std::path::Path,
+    rights: Rights,
     mut changed: Vec<Changed>,
     checkpoint: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     compacting: bool,
@@ -490,7 +513,7 @@ fn commit_batch_inner(
             .join("tables")
             .join(encode_segment(&class))
             .join(encode_segment(&table));
-        durable_directory(&dir)?;
+        durable_directory(&dir, rights)?;
         let previous = db
             .prepare("SELECT name,kind FROM columns WHERE class=?1 AND table_name=?2")?
             .query_map(params![class, table], |r| {
@@ -507,6 +530,7 @@ fn commit_batch_inner(
             &table,
             &actors,
             &previous,
+            rights,
         )?;
         column_updates.push((class, table, written.columns));
         checkpoint("data")?;
@@ -516,9 +540,13 @@ fn commit_batch_inner(
     }
     checkpoint("data_complete")?;
     let states_dir = out.join("_wk_states");
-    durable_directory(&states_dir)?;
+    durable_directory(&states_dir, rights)?;
     let states = changed.iter().map(|c| &c.state).collect::<Vec<_>>();
-    writer::write_states(&states_dir.join(format!("{seq:020}.parquet")), &states)?;
+    writer::write_states(
+        &states_dir.join(format!("{seq:020}.parquet")),
+        &states,
+        rights,
+    )?;
     checkpoint("states")?;
     checkpoint("before_state")?;
     let tx = db.transaction()?;
@@ -544,7 +572,7 @@ fn commit_batch_inner(
     tx.execute("UPDATE feed SET seq=?1,pending=0 WHERE id=1", [seq])?;
     tx.commit()?;
     checkpoint("advanced")?;
-    views::publish(out)?;
+    views::publish(out, rights)?;
     Ok(())
 }
 
@@ -686,52 +714,26 @@ fn of_the_app(e: &anyhow::Error) -> bool {
     )
 }
 
-/// The files of a feed that is given a secrets key are this account's alone:
-/// what this process creates from now on is 0600, or 0700. What is
-/// there already keeps its mode; a directory open to others is named.
-#[cfg(unix)]
-fn private_files(existing: &[&PathBuf]) {
-    use std::os::unix::fs::PermissionsExt;
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-    for dir in existing {
-        if let Ok(meta) = std::fs::metadata(dir)
-            && meta.permissions().mode() & 0o077 != 0
-        {
-            eprintln!(
-                "warning: {} is open to other accounts, and holds the actors' data in the clear; \
-                 consider chmod 700",
-                dir.display()
-            );
-        }
-    }
-}
-#[cfg(not(unix))]
-fn private_files(_: &[&PathBuf]) {}
-
 // Sync each newly created directory's entry, not only the leaf containing files.
-fn durable_directory(path: &std::path::Path) -> anyhow::Result<()> {
+fn durable_directory(path: &std::path::Path, rights: Rights) -> anyhow::Result<()> {
     if path.is_dir() {
         return Ok(());
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        durable_directory(parent)?;
-        std::fs::create_dir(path)?;
+        durable_directory(parent, rights)?;
+        rights.create_dir(path)?;
         std::fs::File::open(parent)?.sync_all()?;
     } else {
-        std::fs::create_dir(path)?;
+        rights.create_dir(path)?;
         std::fs::File::open(".")?.sync_all()?;
     }
     Ok(())
 }
 
-fn publish_identity(out: &std::path::Path, binding: &str) -> anyhow::Result<()> {
+fn publish_identity(out: &std::path::Path, binding: &str, rights: Rights) -> anyhow::Result<()> {
     use std::io::Write;
     let partial = out.join("_wk_feed.json.partial");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&partial)?;
+    let mut file = rights.create_anew(&partial)?;
     file.write_all(binding.as_bytes())?;
     file.sync_all()?;
     drop(file);

@@ -103,6 +103,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 |---|---|---|---|
 | `wasmkeep_forwards_total` | counter | `kind` (`request`, `websocket`, `call`) | Requests and calls sent to the node that owns the actor. |
 | `wasmkeep_failover_waits_total` | counter | `kind` (`request`, `websocket`), `outcome` | Requests kept for an actor whose node was dead or stopping, instead of a 503 at once, by how the wait ended. |
+| `wasmkeep_slow_routes_cut_total` | counter | none | Requests, calls, sockets and alarms that no longer waited for a slow read of an ownership record because 512 on the node, or 64 for the same actor, already did. |
 | `wasmkeep_failovers_total` | counter | none | Actor leases taken from another node whose lease expired without being released. |
 | `wasmkeep_node_lease_writes_total` | counter | none | Node lease (heartbeat) writes that reached the bucket. |
 | `wasmkeep_node_lease_failures_total` | counter | none | Node lease writes that failed or timed out. |

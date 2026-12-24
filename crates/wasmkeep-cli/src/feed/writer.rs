@@ -1,4 +1,5 @@
 //! One immutable table file, with caller-supplied previous column types.
+use super::rights::Rights;
 use anyhow::{Context, ensure};
 use parquet::{
     basic::{LogicalType, Repetition, TimeUnit, Type as PhysicalType},
@@ -7,10 +8,7 @@ use parquet::{
     schema::types::Type,
 };
 use std::{collections::BTreeMap, path::Path};
-use std::{
-    fs::{File, OpenOptions},
-    sync::Arc,
-};
+use std::{fs::File, sync::Arc};
 use wasmkeep_storage::{Rows, SqlValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +49,7 @@ pub fn write_table(
     table: &str,
     actors: &[ActorTable],
     previous: &BTreeMap<String, ColumnType>,
+    rights: Rights,
 ) -> anyhow::Result<Written> {
     let mut columns: Vec<Column> = Vec::new();
     let mut indices = BTreeMap::new();
@@ -194,7 +193,8 @@ pub fn write_table(
     let mut partial_name = path.as_os_str().to_os_string();
     partial_name.push(".partial");
     let partial_path = std::path::PathBuf::from(partial_name);
-    let file = OpenOptions::new()
+    let file = rights
+        .options()
         .write(true)
         .create_new(true)
         .open(&partial_path)
@@ -407,7 +407,7 @@ pub struct State {
 }
 
 /// Write the batch's visibility record after all table files are complete.
-pub fn write_states(path: &Path, states: &[&State]) -> anyhow::Result<()> {
+pub fn write_states(path: &Path, states: &[&State], rights: Rights) -> anyhow::Result<()> {
     let names = [
         "_wk_tenant",
         "_wk_app",
@@ -454,7 +454,8 @@ pub fn write_states(path: &Path, states: &[&State]) -> anyhow::Result<()> {
     let mut partial = path.as_os_str().to_os_string();
     partial.push(".partial");
     ensure!(!path.try_exists()?, "state file already exists");
-    let file = OpenOptions::new()
+    let file = rights
+        .options()
         .write(true)
         .create_new(true)
         .open(&partial)?;

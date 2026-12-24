@@ -50,7 +50,7 @@ pub(crate) use hello::HELLO_PATH;
 pub(crate) use witness_client::{SEAL_WAIT as WITNESS_SEAL_WAIT, witness_actor};
 
 pub use failover_wait::failover_wait_default;
-pub(crate) use failover_wait::{FailoverWait, Kept, Ticket, Waited};
+pub(crate) use failover_wait::{FailoverWait, HandedBack, Kept, Ticket, Waited, handed_back};
 pub(crate) use forwarding::*;
 pub(crate) use handoff::*;
 pub(crate) use identity::*;
@@ -2548,7 +2548,8 @@ impl Cluster {
     }
 
     /// Whether `id` may be a move's target (ADR 0017): an eligible peer
-    /// that advertises `take`.
+    /// that advertises `take`, live by its heartbeat's own horizon
+    /// ([`Self::reaches`]): the view keeps a silent node while no read lands.
     pub(crate) fn can_take(&self, id: &str) -> bool {
         id != self.node_id
             && self.eligible_peers().iter().any(|p| p == id)
@@ -2558,6 +2559,7 @@ impl Cluster {
                 .unwrap_or_else(|p| p.into_inner())
                 .get(id)
                 .is_some_and(|p| p.can_take)
+            && self.reaches(id)
     }
 
     /// Tests: `id` in the view, a live peer of this app, `serving`, that
@@ -2592,6 +2594,7 @@ impl Cluster {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_owned(), peer);
+        self.transport.live_for_tests(id, &self.serves);
     }
 
     /// Tests: this node asked to drain, or no longer ([`Self::draining`]).

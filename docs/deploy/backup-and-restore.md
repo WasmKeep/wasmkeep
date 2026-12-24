@@ -777,10 +777,22 @@ fix them):
   finishes its part a little after the keeper has written the end. The hold alone does not protect a shard
   put back in the middle of a change that its other side has finished: `check` is
   then clean, and writes are lost once the hold is lifted.
+- **Do not put one shard back to before the last split or merge that moved its
+  rows.** It then serves, or gives away, the rows of that time, while the newer ones
+  are on another shard or deleted. `check` sees it only while that change still has a
+  step to do. Once it has ended, nothing in the map tells old rows from new ones:
+  `check` is clean, and serves them. `Admin::status` lists the begin and the end of the
+  last 64 changes: choose a moment after the last one that this shard was in. To go
+  back further, restore the whole map, or the app, to one moment.
 - **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
 - **If `repair` stops before its end,** by an error, a time-out or your own hand,
   keep the map held and run it again. Between two of its steps, two shards can
   serve one range: only the hold keeps clients away from it.
+- **If three runs in a row say that `repair` is moving a range, and the lines of
+  `check` stay the same, it does not end.** That takes two or more actors put back
+  beside a split or merge that was running: their changes wait for each other. Do not
+  lift the hold to get out: it can serve old rows. Export the shards, then restore the
+  whole map to one moment when no split or merge was running.
 - **Only then lift the hold.** While `check` says `lost`, a shard may delete the
   last copy as soon as the hold is gone. If `check` does not get clean, stay held:
   export the shards it names, and restore again to another such moment.
@@ -936,6 +948,12 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    run it again, the map still held, if it says a move is still running
    or stops on an error. The hold is lifted on a clean `check` only.
 5. **Deploy without the hold** once `check` is clean.
+6. **Run `check` once more,** after every restore, of the whole app too. Clean
+   under the hold is not the last word: a backup copies one actor after the
+   other, so it can have the directory from just before a split or a merge was
+   committed, and the shards from just after. Such a change ends once the hold is
+   gone, and can leave a range that no shard serves. `check` then says `unnamed`.
+   Nothing is lost: hold the map again, wait 30 s, and run `repair`.
 
 ### What is left to you
 
@@ -952,7 +970,7 @@ way: keep the map held, and give `--accept-lost-writes`.)
 | `aside` after a cancelled change | The target's copy of a change `repair` cancelled (0.17): kept, since it may hold writes the source lost in its restore. The report is clean. Export it and compare it with what the source serves; rewrite any newer keys through the map, then drop the copy with `Admin::clear_aside`. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
 | `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |
-| `stale S OP RANGE` | The change's target was put back to a point where it served the range itself, before the change: it serves rows older than the source `S` holds. Export the target's rows of the range if it took writes since, then put the target back to a point after it opened the range, or to one after the change it was put back before. `repair` refuses while the report has this line. |
+| `stale S OP RANGE` | The change's target was put back to a point where it served the range itself, before the change: it serves rows older than the source `S` holds, or held until it deleted them at its last step (`finishing`: seen since 0.18.2). Export the target's rows of the range if it took writes since, then put the target back to a point after it opened the range, or to one after the change it was put back before. If `S` has deleted its rows and neither history has such a point, the newer rows are gone, and no command of this version takes the line away: to lift the hold is then to keep the target's rows, knowingly, and the map can refuse further splits and merges. `repair` refuses while the report has this line. |
 | `none`, `incoming` | Put back the shard the directory names to a point after the change that brought it the range ended. Never delete an `incoming` range: it can be the only copy left. |
 | `grant`, `ungranted`, `orphan` | Put back the keeper, or the shard named, to a point where it agrees with the other side (the keeper's `status` and the shards' `status` name the change). |
 | `silent`, `no-keeper`, `no-map` | Make the actor reachable, then check again. |

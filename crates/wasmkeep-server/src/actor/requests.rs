@@ -7,8 +7,10 @@ use super::*;
 pub(super) enum Held {
     /// Kept, and time to ask for the actor again.
     Retry,
-    /// Not kept, or no longer: sent to the node as without the wait.
-    Forward,
+    /// Not kept, or no longer (`kept`): sent to the node as without the
+    /// wait. One that was kept is sent there once and never again, whatever
+    /// that node answers.
+    Forward { kept: bool },
     /// Kept in vain: this answer.
     Answer(Response<HyperOutgoingBody>),
 }
@@ -18,6 +20,12 @@ pub(super) enum Held {
 /// no slot, or the node refused to run it. Never sent.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct NotRun;
+
+/// What a request kept in vain gets: the answer of one for an owner out of
+/// this node's view.
+pub(super) fn waited_in_vain() -> Response<HyperOutgoingBody> {
+    crate::cluster::unavailable("the actor's node is not reachable; retry\n")
+}
 
 fn not_run(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
     response.extensions_mut().insert(NotRun);
@@ -83,6 +91,22 @@ fn placeable_request<B: hyper::body::Body>(req: &Request<B>) -> bool {
                 .size_hint()
                 .exact()
                 .is_some_and(|n| n <= crate::cluster::MAX_PLACED_BODY))
+}
+
+/// Whether a request is known to have no body.
+fn has_no_body<B: hyper::body::Body>(req: &Request<B>) -> bool {
+    req.body().is_end_stream() && !req.headers().contains_key(hyper::header::TRANSFER_ENCODING)
+}
+
+/// A copy of all of a request but its body.
+fn parts_of<B>(req: &Request<B>) -> hyper::http::request::Parts {
+    let mut copy = Request::new(());
+    *copy.method_mut() = req.method().clone();
+    *copy.uri_mut() = req.uri().clone();
+    *copy.version_mut() = req.version();
+    *copy.headers_mut() = req.headers().clone();
+    *copy.extensions_mut() = req.extensions().clone();
+    copy.into_parts().0
 }
 
 /// Removes every name of the host's `x-wasmkeep-` range from a request
@@ -258,7 +282,7 @@ impl ActorService {
                         && hyper::body::Body::is_end_stream(req.body())
                         && !crate::cluster::never_forward(&req)
                 });
-            let mut ticket = None;
+            let mut ticket: Option<crate::cluster::Ticket<'_>> = None;
             let mut req = req;
             if let (Some(mark), Some(cluster)) = (&placed, &self.inner.cluster) {
                 return self
@@ -273,7 +297,7 @@ impl ActorService {
                 && cluster.placement_on()
                 && placeable_request(&req)
             {
-                let route = self.inner.cold_route(&address).await;
+                let route = self.inner.event_route(&address).await;
                 if route == Cold::Nobody && !self.inner.goes_home(cluster, &address) {
                     match self
                         .place_request(cluster, &address, req, &chain, outside)
@@ -287,6 +311,15 @@ impl ActorService {
             }
             let mut reread = false;
             loop {
+                // A kept request's try begins with a read of its own, and is
+                // given up with the wait however long that takes. Handed over
+                // to the actor here, it goes on as any other request.
+                if let Some(kept) = ticket.as_mut() {
+                    let Some(route) = kept.route(self.inner.cold_route(&address)).await else {
+                        return waited_in_vain();
+                    };
+                    routed = Some(route);
+                }
                 let handback = match self
                     .dispatch_routed(
                         address.clone(),
@@ -316,27 +349,24 @@ impl ActorService {
                             req: back,
                             elsewhere,
                         } = *handback;
-                        let held = if elsewhere {
-                            Held::Forward
-                        } else {
-                            self.hold(
+                        let held = self
+                            .hold(
                                 cluster,
                                 &mut ticket,
-                                &node,
+                                (&node, elsewhere),
                                 &address,
                                 deadline,
                                 crate::cluster::Kept::Request,
                             )
-                            .await
-                        };
-                        match held {
+                            .await;
+                        let kept = match held {
                             Held::Retry => {
                                 req = back;
                                 continue;
                             }
                             Held::Answer(response) => return response,
-                            Held::Forward => {}
-                        }
+                            Held::Forward { kept } => kept,
+                        };
                         // Already forwarded: answered 503 here, the peer
                         // never asked, so no reason to suspect it.
                         let sent = !crate::cluster::never_forward(&back);
@@ -357,11 +387,34 @@ impl ActorService {
                         // Still another owner, from the record: marked, so
                         // the sender suspects nobody. A draining node's
                         // answer stays unmarked.
+                        // A copy of one with no body, for a node that
+                        // refuses it unrun since the record names another.
+                        let copy = (sent && !elsewhere && !kept && has_no_body(&req))
+                            .then(|| parts_of(&req));
+                        let sent_ms = now_ms();
                         let response = if !sent && !elsewhere {
                             crate::cluster::owner_changing(Some(&node))
                         } else {
                             cluster.forward(&node, req).await
                         };
+                        if let Some(parts) = copy
+                            && super::routing::owned_elsewhere(&response)
+                        {
+                            // By the record itself, past what this node or
+                            // the actor's state here remembers.
+                            let route = self.inner.reread_route(&address).await;
+                            let body = bytes::Bytes::new();
+                            return self
+                                .run_buffered_routed(
+                                    cluster,
+                                    &address,
+                                    (parts, body),
+                                    &chain,
+                                    outside,
+                                    Some((route, true)),
+                                )
+                                .await;
+                        }
                         if response.status().is_server_error() {
                             if elsewhere && sent && super::routing::peer_failed(&response) {
                                 // Down, unreachable, or draining itself: not
@@ -370,6 +423,9 @@ impl ActorService {
                             } else if !elsewhere {
                                 self.inner.forget_owner(&address);
                             }
+                        } else if !elsewhere {
+                            self.inner
+                                .owner_answered(&address, &node, sent_ms, &response);
                         }
                         response
                     }
@@ -546,15 +602,25 @@ impl ActorService {
                 }
                 response
             }
-            Hop::Refused | Hop::Unsent => {
-                cluster.placement_backoff(&node);
-                self.run_buffered(cluster, address, parts, body, chain, outside)
-                    .await
-            }
-            // The receiver holds the actor's companion: no backoff.
-            Hop::Apart => {
-                self.run_buffered(cluster, address, parts, body, chain, outside)
-                    .await
+            Hop::Refused | Hop::Unsent | Hop::Apart => {
+                // The receiver holds the actor's companion: no backoff.
+                if !matches!(sent, Hop::Apart) {
+                    cluster.placement_backoff(&node);
+                }
+                // By the record itself: since it named nobody, this node or
+                // the actor's state here may have learned an owner that is
+                // one no more.
+                let route = self.inner.reread_route(address).await;
+                let event = (parts, body);
+                self.run_buffered_routed(
+                    cluster,
+                    address,
+                    event,
+                    chain,
+                    outside,
+                    Some((route, false)),
+                )
+                .await
             }
             Hop::Failed(why) => {
                 cluster.placement_backoff(&node);
@@ -566,9 +632,9 @@ impl ActorService {
         })
     }
 
-    /// A placed request that did not run on its chosen node, run here by
-    /// the ordinary path (ADR 0041, section 6): the record read again,
-    /// then acquired, or forwarded once to an owner that appeared.
+    /// A request that was to be placed and stays, run here by the ordinary
+    /// path (ADR 0041, section 6): the record read again, then acquired, or
+    /// forwarded once to an owner that appeared.
     async fn run_buffered(
         &self,
         cluster: &crate::cluster::Cluster,
@@ -578,6 +644,23 @@ impl ActorService {
         chain: &Chain,
         outside: bool,
     ) -> Response<HyperOutgoingBody> {
+        self.run_buffered_routed(cluster, address, (parts, body), chain, outside, None)
+            .await
+    }
+
+    /// [`Self::run_buffered`], by `routed` if the record was read already,
+    /// with whether an owner refused the request before.
+    async fn run_buffered_routed(
+        &self,
+        cluster: &crate::cluster::Cluster,
+        address: &ActorAddress,
+        (mut parts, body): (hyper::http::request::Parts, bytes::Bytes),
+        chain: &Chain,
+        outside: bool,
+        routed: Option<(Cold, bool)>,
+    ) -> Response<HyperOutgoingBody> {
+        let mut resent = routed.as_ref().is_some_and(|(_, refused)| *refused);
+        let mut routed = routed.map(|(route, _)| route);
         fn never(never: std::convert::Infallible) -> wasmtime_wasi_http::Error {
             match never {}
         }
@@ -595,7 +678,7 @@ impl ActorService {
                     req,
                     Arc::clone(chain),
                     outside,
-                    None,
+                    routed.take(),
                     apart,
                 )
                 .await
@@ -608,8 +691,10 @@ impl ActorService {
                 req: back,
                 elsewhere,
             } = handback;
-            let (back_parts, _) = back.into_parts();
-            let hop = Request::from_parts(back_parts, http_body_util::Full::new(body.clone()));
+            // As it came back: what this node charged for it stays charged,
+            // here again or at the peer.
+            (parts, _) = back.into_parts();
+            let hop = Request::from_parts(parts.clone(), http_body_util::Full::new(body.clone()));
             let response = cluster.forward(&node, hop).await;
             if elsewhere {
                 if super::routing::not_run_by_peer(&response) {
@@ -627,6 +712,12 @@ impl ActorService {
                 } else if super::routing::peer_failed(&response) {
                     cluster.suspect(&node);
                 }
+            } else if !resent && super::routing::owned_elsewhere(&response) {
+                // Not run there: once more, by the record.
+                resent = true;
+                routed = Some(self.inner.reread_route(address).await);
+                req = Request::from_parts(parts.clone(), full(&body));
+                continue;
             } else if response.status().is_server_error() {
                 self.inner.forget_owner(address);
             }
@@ -677,7 +768,22 @@ impl ActorService {
                 return refuse("refused", "the placed mark is not valid\n");
             }
         };
-        match self.dispatch(address, req, chain, outside).await {
+        let ran = self
+            .dispatch(address.clone(), req, Arc::clone(&chain), outside)
+            .await;
+        // Another owner, maybe one remembered here that is one no more: the
+        // sender read that nobody holds the actor. By the record itself, once
+        // more, as for any other node's event: a refusal would back this node
+        // off, and wake the actor on the fuller one.
+        let ran = match ran {
+            Err(back) if !back.elsewhere => {
+                let route = self.inner.reread_route(&address).await;
+                self.dispatch_routed(address, back.req, chain, outside, Some(route), false)
+                    .await
+            }
+            ran => ran,
+        };
+        match ran {
             // Another holder, or this node draining: it did not run.
             Err(_) => refuse("refused", "another node holds the actor; retry\n"),
             Ok(response) if response.extensions().get::<NotRun>().is_some() => {
@@ -703,34 +809,36 @@ impl ActorService {
     /// another node. Keeps it if waiting for a takeover can serve it
     /// (`Cluster::keep`), and says what to do once the wait ends. `ticket`
     /// is the request's place while it is kept: `None` at first, and set
-    /// on [`Held::Retry`]. `deadline`: `None` for a request that is never
-    /// kept.
+    /// on [`Held::Retry`]. `elsewhere`: the node is one this node hands the
+    /// request to, not an owner to wait for. `deadline`: `None` for a
+    /// request that is never kept.
     pub(super) async fn hold<'a>(
         &self,
         cluster: &'a crate::cluster::Cluster,
         ticket: &mut Option<crate::cluster::Ticket<'a>>,
-        owner: &str,
+        (owner, elsewhere): (&str, bool),
         address: &ActorAddress,
         deadline: Option<u64>,
         kind: crate::cluster::Kept,
     ) -> Held {
-        use crate::cluster::Waited;
+        use crate::cluster::{HandedBack, Waited};
         let Some(deadline) = deadline else {
-            return Held::Forward;
+            return Held::Forward { kept: false };
         };
+        let kept_before = ticket.is_some();
+        match crate::cluster::handed_back(ticket, owner, elsewhere) {
+            HandedBack::Wait => {}
+            HandedBack::Send => return Held::Forward { kept: kept_before },
+            HandedBack::TooLate => return Held::Answer(waited_in_vain()),
+        }
         let mut kept = match ticket.take() {
-            Some(mut kept) if kept.owner() == owner => {
+            Some(mut kept) => {
                 kept.refused();
                 kept
             }
-            // Another node took the actor: sent there, once.
-            Some(kept) => {
-                kept.end("forwarded");
-                return Held::Forward;
-            }
             None => match cluster.keep(owner, address, deadline, kind) {
                 Some(kept) => kept,
-                None => return Held::Forward,
+                None => return Held::Forward { kept: false },
             },
         };
         match kept.wait().await {
@@ -740,11 +848,8 @@ impl ActorService {
                 *ticket = Some(kept);
                 Held::Retry
             }
-            Waited::Leave => Held::Forward,
-            // What a request for an owner out of this node's view gets.
-            Waited::GiveUp => Held::Answer(crate::cluster::unavailable(
-                "the actor's node is not reachable; retry\n",
-            )),
+            Waited::Leave => Held::Forward { kept: true },
+            Waited::GiveUp => Held::Answer(waited_in_vain()),
         }
     }
 
@@ -800,10 +905,10 @@ impl ActorService {
     {
         let route = match routed {
             Some(route) => route,
-            None => self.inner.cold_route(&address).await,
+            None => self.inner.event_route(&address).await,
         };
-        let apart = own && route == Cold::Nobody;
-        let reread = route == Cold::Reread;
+        let apart = own && route.nobody();
+        let reread = matches!(route, Cold::Reread { .. });
         if let Cold::Owner(owner) = route {
             return Err(Box::new(Handback {
                 node: owner,

@@ -1603,7 +1603,7 @@ async fn save_blob(
     let hash = digest(&bytes);
     let entry = json!({"key":source_key,"sha256":hash,"size":bytes.len(),"etag":meta.and_then(|m|m.e_tag.as_deref()),"version":meta.and_then(|m|m.version.as_deref())});
     if let Some(dir) = cache {
-        std::fs::create_dir_all(dir)?;
+        crate::private_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         std::io::Write::write_all(&mut file, &bytes)?;
         file.as_file().sync_all()?;

@@ -140,7 +140,7 @@ impl FailoverWait {
         })
     }
 
-    fn watch(&self) -> std::sync::MutexGuard<'_, OwnerWatch> {
+    pub(super) fn watch(&self) -> std::sync::MutexGuard<'_, OwnerWatch> {
         self.watch.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -229,10 +229,11 @@ impl Cluster {
         kind: Kept,
     ) -> Option<Ticket<'_>> {
         let failover = &self.failover;
-        if !failover.enabled() || *failover.closed.borrow() || !self.validity.valid() {
+        let now = now_ms();
+        let validity = self.validity.get();
+        if !failover.enabled() || *failover.closed.borrow() || !validity.valid(now) {
             return None;
         }
-        let now = now_ms();
         let verdict = failover.watch().verdict(owner, now, None);
         let waiter = Waiter::admit(
             verdict,
@@ -257,9 +258,45 @@ impl Cluster {
             address: address.clone(),
             owner: owner.to_owned(),
             waiter,
+            epoch: validity.epoch,
             kind,
             outcome: "left",
         })
+    }
+}
+
+/// What follows a try that handed its request back ([`handed_back`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandedBack {
+    /// The owner it waits for, or would, is still named: wait for it.
+    Wait,
+    /// Sent to the node named.
+    Send,
+    /// Its wait ended first: sent nowhere.
+    TooLate,
+}
+
+/// A try of a request found that `node` is to run it: the owner its actor
+/// has, or (`elsewhere`) the node this one hands it to, which stops or
+/// moves the actor. The one place that decides whether a kept request may
+/// still be sent; its ticket is spent unless it waits on.
+pub(crate) fn handed_back(
+    ticket: &mut Option<Ticket<'_>>,
+    node: &str,
+    elsewhere: bool,
+) -> HandedBack {
+    if !elsewhere && ticket.as_ref().is_none_or(|kept| kept.owner() == node) {
+        return HandedBack::Wait;
+    }
+    match ticket.take() {
+        Some(mut kept) => {
+            if kept.over() {
+                return HandedBack::TooLate;
+            }
+            kept.end("forwarded");
+            HandedBack::Send
+        }
+        None => HandedBack::Send,
     }
 }
 
@@ -272,6 +309,9 @@ pub(crate) struct Ticket<'a> {
     address: ActorAddress,
     owner: String,
     waiter: Waiter,
+    /// This node's lease epoch when the wait began: a lapse ends it, also
+    /// one that a renewal followed before anybody looked.
+    epoch: u64,
     kind: Kept,
     outcome: &'static str,
 }
@@ -292,6 +332,51 @@ impl Ticket<'_> {
         self.outcome = outcome;
     }
 
+    /// Whether the wait is over whatever a try finds: its deadline passed,
+    /// the node is stopping, or its lease ran out. The outcome is then set.
+    /// Asked before a try's result is sent to another node; one handed to
+    /// the actor's mailbox here is any other request from then on, since it
+    /// may have begun to run.
+    pub(crate) fn over(&mut self) -> bool {
+        // `stopping` is set before the waits are closed, and at once makes
+        // the actors here be handed to other nodes.
+        let why = if self.cluster.stopping() || *self.cluster.failover.closed.borrow() {
+            "shutdown"
+        } else if !self.cluster.validity.valid_in(self.epoch) {
+            "lease_lost"
+        } else if now_ms() >= self.waiter.deadline_ms() {
+            "expired"
+        } else {
+            return false;
+        };
+        self.outcome = why;
+        true
+    }
+
+    /// What `route` finds: the read of the record a try begins with. `None`
+    /// once the wait is [`Self::over`], which that read does not outlast.
+    pub(crate) async fn route<T>(&mut self, route: impl Future<Output = T>) -> Option<T> {
+        let mut closed = self.cluster.failover.closed.subscribe();
+        let mut validity = self.cluster.validity.subscribe();
+        let mut route = std::pin::pin!(route);
+        loop {
+            closed.borrow_and_update();
+            let valid = *validity.borrow_and_update();
+            if self.over() {
+                return None;
+            }
+            let until_ms = self.waiter.deadline_ms();
+            let until_ms = valid.until_ms.map_or(until_ms, |v| v.min(until_ms));
+            let left = Duration::from_millis(until_ms.saturating_sub(now_ms()).max(1));
+            tokio::select! {
+                found = &mut route => return (!self.over()).then_some(found),
+                () = tokio::time::sleep(left) => {}
+                _ = closed.changed() => {}
+                _ = validity.changed() => {}
+            }
+        }
+    }
+
     /// Waits until the request should ask for its actor again, or stop
     /// waiting. After [`Waited::Try`] the caller asks through the ordinary
     /// path, and comes back here (after [`Ticket::refused`]) if the same
@@ -309,7 +394,7 @@ impl Ticket<'_> {
                 return Waited::GiveUp;
             }
             let valid = *validity.borrow_and_update();
-            if !valid.valid(now) {
+            if !valid.valid_in(self.epoch, now) {
                 self.outcome = "lease_lost";
                 return Waited::GiveUp;
             }
@@ -326,6 +411,10 @@ impl Ticket<'_> {
                     return Waited::Try;
                 }
                 Step::Leave => {
+                    // Since the checks above, the wait may have ended.
+                    if self.over() {
+                        return Waited::GiveUp;
+                    }
                     self.outcome = "owner_alive";
                     return Waited::Leave;
                 }

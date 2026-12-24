@@ -136,6 +136,41 @@
   every read as it lands and keeps its own verdicts; a runtime that
   stops does not stop the reads. See "Amendment of 2026-12-18: peer
   bodies read once per process" at the end.
+- Amended 2026-12-23: the read that routes a request waits a lease attempt
+  (2.67 s with the defaults) for its answer, not 250 ms. Given up at 250 ms
+  on a slow bucket, it was followed by an acquisition that read the record
+  again from the start, then the owner's lease: three requests and twice
+  the wait for a forwarded request, and a wake-up that was never placed
+  (section 3). That read comes before every limit on what waits here, so the
+  waits past 250 ms have one of their own: 512 for the process, all its apps
+  together, and 64 for one actor. Over it a wait ends there, as before. It
+  bounds those waits, not the reads of the first 250 ms, and their number,
+  not their memory. The owner this read names is remembered for a second from
+  when the read began, not from its answer: a slow read makes no name be used
+  longer after it was true, and what one of over a second finds is not
+  remembered. An owner an acquisition finds counts from its end, as before.
+- Amended 2026-12-23 (2): an owner's answer to a forwarded request or call
+  keeps its name for a second from the start of that hop, as a read of the
+  record does, so an actor asked for more than once a second through a node
+  costs it no more reads. This also when the read took over a second: its
+  name is then no route, but the answer of the request it routed keeps it.
+  Not longer: an owner that evicts the actor right after answering would wake
+  it again for a request sent on that name, past placement. And not for more
+  than about ten seconds after the record was last read, however many answers
+  come: an owner that lets go after each of them would keep the actor away
+  from where it belongs. Not for upgrades or alarms, nor for a node suspected
+  or not seen live. And a request with no body, or a call, that a former owner
+  refuses because the record names another (`x-wasmkeep-owner-seen`: it did
+  not run) is sent once more, by a new read of the record past everything
+  remembered of it, instead of answering 503; not one that was kept for a
+  takeover, which has had its wait. A name that proves wrong so costs one hop
+  as a rule. At most, an event goes to the former owner, to a peer it is kept
+  apart on, then to an owner that appeared meanwhile: each step needs a change
+  of owner of its own, and each resend happens once. If nobody holds
+  the actor by then, it wakes as any call or request wakes it, spread and
+  apart-from included (section 3), but is not placed by load. A placed event is routed by the same read
+  on both sides: by its sender once it was refused, and by its receiver
+  before it refuses it for another owner.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -518,8 +553,8 @@ names nobody (released), keeping the generation.
   reading a record that a second, in-flight acquisition of the same actor
   just wrote at the same generation would release that new hold: two
   owners with no clock skew involved.
-- **Who is the owner** (for routing): one GET of the record, within the
-  250 ms the routing path allows today (`ADMISSION_WAIT`), and the named
+- **Who is the owner** (for routing): one GET of the record, within a
+  lease attempt (250 ms until the amendment of 2026-12-23), and the named
   node's liveness from the membership view the node already keeps (a
   `fenced` or `released` object, or a node missing from the view, is not
   live). Routing never reads `nodes/<id>` per request; only an acquisition

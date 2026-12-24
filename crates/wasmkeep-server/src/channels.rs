@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 
-pub(crate) use leg::{Item, LegIn, LegServer};
+pub(crate) use leg::{Item, LegIn, LegServer, from_client};
 pub(crate) use socket::{Handshake, accept as accept_socket};
 
 /// What a handshake the front accepted leaves the socket; `front_deploy`

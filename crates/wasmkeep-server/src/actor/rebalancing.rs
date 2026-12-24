@@ -131,6 +131,12 @@ pub(super) struct State {
     pub(super) hand_overs: super::drain::Hooks,
     #[cfg(feature = "test-hooks")]
     takes_waiting: AtomicU64,
+    /// Sockets about to be registered with their actor wait while this
+    /// holds `true`; how many reached that wait (test hooks).
+    #[cfg(feature = "test-hooks")]
+    opens_held: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "test-hooks")]
+    opens_waiting: AtomicU64,
     /// Take calls received here answered `503`, which their sender sends
     /// again (test hooks).
     #[cfg(feature = "test-hooks")]
@@ -184,6 +190,10 @@ impl Default for State {
             hand_overs: super::drain::Hooks::default(),
             #[cfg(feature = "test-hooks")]
             takes_waiting: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            opens_held: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-hooks")]
+            opens_waiting: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             takes_refused: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
@@ -516,6 +526,29 @@ impl State {
     #[cfg(feature = "test-hooks")]
     pub(super) fn takes_waiting(&self) -> u64 {
         self.takes_waiting.load(Ordering::Relaxed)
+    }
+
+    /// Sockets about to be registered wait from now on while `held`
+    /// (released at once when it turns `false`).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn hold_opens(&self, held: bool) {
+        self.opens_held.send_replace(held);
+    }
+
+    /// A socket about to be registered: waits while they are held.
+    #[cfg(feature = "test-hooks")]
+    pub(super) async fn open_gate(&self) {
+        let mut held = self.opens_held.subscribe();
+        if *held.borrow() {
+            self.opens_waiting.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = held.wait_for(|h| !*h).await;
+    }
+
+    /// The sockets that waited to be registered, so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn opens_waiting(&self) -> u64 {
+        self.opens_waiting.load(Ordering::Relaxed)
     }
 
     /// The upgrades that started waiting for a cold take another one

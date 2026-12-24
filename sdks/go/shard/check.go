@@ -284,6 +284,14 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 			}
 		}
 	}
+	// A source at its last step has no range left, and a merge leaves no
+	// boundary in the map: the change alone says where its range began.
+	for _, mv := range moves {
+		set[mv.c.Span.Lo] = true
+		if !mv.c.Span.Unbounded {
+			set[mv.c.Span.Hi] = true
+		}
+	}
 	cuts := make([]uint64, 0, len(set))
 	for p := range set {
 		cuts = append(cuts, p)

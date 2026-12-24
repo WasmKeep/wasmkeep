@@ -56,6 +56,10 @@
   asked to take a cold edge, and a node that refuses a relayed upgrade
   because the record names another owner is no longer suspected for it
   ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
+- Amended 2026-12-23: a socket whose actor left the node between the
+  upgrade's check and its open is refused as any socket of a moving actor,
+  before its `101`
+  ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"
@@ -1175,7 +1179,8 @@ refused is not sent straight back to it. So:
   wake-up is never refused**: with no eligible peer, the edge wakes where
   it lands.
 - **A stale hint is not a failed peer.** A node keeps the owner it last
-  read for an actor for one second (`HINT_MS`). A receiver whose hint
+  read for an actor for one second (`HINT_MS`; for requests and calls
+  prolonged by its answers since 2026-12-23, ADR 0020). A receiver whose hint
   still names the node that released the edge a moment ago would answer
   "ownership is changing", and its sender would suspect it, leaving every
   other edge woken in that window beside the pusher. So a receiver of
@@ -1189,6 +1194,9 @@ refused is not sent straight back to it. So:
   relayed WebSocket upgrade's `503` when the actor's mailbox is full; the
   relaying node drops it before the client sees the answer. A node of
   0.13.0 does not send it, and is suspected for that refusal as before.)
+  (2026-12-23: a forwarded request with no body, or a call, that is refused
+  with this mark is sent once more by its sender, by a new read of the
+  record: ADR 0020, amendment (2) of that day.)
 - **The same choice from every node.** The set does not depend on which
   node wakes the edge (the pusher's, a relay's, the sweep's), so two
   nodes waking one edge agree, and a test can say in advance where each
@@ -1344,7 +1352,10 @@ take the same mark. A socket's registration checks the mark again under
 its lock, so an upgrade that passed the first check just before the mark
 is either refused, or registered before the move closes the sockets. A
 socket registered then may still be pending (not yet accepted), so the
-first close does not list it; the move keeps waiting while any socket of
+first close does not list it; an upgrade so slow that the actor was
+released, and the mark gone, before its socket registered is refused as a
+marked one is (amendment of 2026-12-23: `503`, `Retry-After: 1`; it used to
+get its `101` and a close with 1008); the move keeps waiting while any socket of
 the actor is reserved, and closes each one as it is accepted
 (amendment of 2026-12-04; it used to give up after 5 s). A closed
 socket stays reserved until its client answers the close (or the close

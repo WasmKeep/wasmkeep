@@ -22,6 +22,15 @@ fn actor(columns: &[&str], values: Vec<Vec<SqlValue>>) -> ActorTable {
         },
     }
 }
+fn write_table(
+    path: &Path,
+    class: &str,
+    table: &str,
+    actors: &[ActorTable],
+    previous: &BTreeMap<String, ColumnType>,
+) -> anyhow::Result<Written> {
+    super::write_table(path, class, table, actors, previous, Rights::Umask)
+}
 fn read(path: &Path) -> Vec<BTreeMap<String, Field>> {
     SerializedFileReader::new(File::open(path).unwrap())
         .unwrap()

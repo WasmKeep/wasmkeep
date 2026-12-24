@@ -27,11 +27,13 @@ lines below it.
 | create, the first actor of an app | 17 | 4 GET apps, 2 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 2 LIST history, 1 LIST nodes, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
 | create | 7 | 1 GET other, 2 GET owners, 2 LIST history, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
 | read, resident | 0 | - | - |
-| read, forwarded, over 1 s after the last | 1 | 1 GET owners | - |
+| read, forwarded, 2 s after the last | 1 | 1 GET owners | - |
 | read, forwarded, under 1 s after the last | 0 | - | - |
+| read, forwarded, one every 0.7 s | 0 | - | - |
 | write, strict, plain | 0 | - | 1 PUT wal |
 | write, strict, durable | 1 | 1 PUT wal | - |
 | write, batched, plain | 0 | - | 1 PUT wal |
+| read, forwarded, the first, bucket 400 ms away | 1 | 1 GET owners | - |
 | sleep, after a write | 3 | 1 LIST history, 1 PUT owners, 1 PUT snapshot | - |
 | wake, released, same node | 4 | 2 GET owners, 1 LIST history, 1 PUT owners | - |
 | sleep, nothing written | 1 | 1 PUT owners | - |

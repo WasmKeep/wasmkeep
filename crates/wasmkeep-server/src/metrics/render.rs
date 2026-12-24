@@ -484,7 +484,7 @@ pub(super) fn render_page(
     family(
         &mut out,
         "wasmkeep_forwards_total",
-        "Requests and calls sent to the node owning the actor, by kind.",
+        "Requests, sockets and calls sent to the node owning the actor, by kind: each time one is sent, so twice for one sent again after a refusal.",
         &m.forwards,
     );
     family(
@@ -891,6 +891,12 @@ pub(super) fn render_page(
         out,
         "wasmkeep_parked_records {}",
         m.parked_records.load(Ordering::Relaxed)
+    );
+    counter(
+        &mut out,
+        "wasmkeep_slow_routes_cut_total",
+        "Requests, calls, sockets and alarms that no longer waited for a slow read of an ownership record, too many waiting already.",
+        m.slow_routes_cut.load(Ordering::Relaxed),
     );
     counter(
         &mut out,
