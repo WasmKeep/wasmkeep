@@ -218,12 +218,12 @@ impl Changes {
         };
         let mut forgot = forgot(db)?;
         // Deleted and set up again, it still has its first request: nothing is
-        // missing since then, however long ago.
-        if let (Forgot::Until(_), Some(i64::MIN), Some(deleted)) = (forgot, since, deleted(db)?)
+        // missing since then, if that was sooner.
+        if let (Forgot::Until(until), Some(i64::MIN), Some(deleted)) = (forgot, since, deleted(db)?)
             && let Some(first) = rows.last().and_then(|row| int(row.get(2)))
             && first >= deleted
         {
-            forgot = Forgot::Until(first);
+            forgot = Forgot::Until(first.min(until));
         }
         let since = match forgot {
             Forgot::Nothing => since,
@@ -239,18 +239,15 @@ impl Changes {
             directory: directory_of(db),
         })
     }
-    /// The directory to ask, `(class, name)`, if a change after `ms` is in the
-    /// list that `actor` was in, and of which the keeper does not say whether the
-    /// map took it.
-    pub(crate) fn asks(&self, actor: &str, ms: i64) -> Option<(&str, &str)> {
-        let last = self
-            .moved
-            .iter()
-            .flatten()
-            .any(|c| c.took != Took::Yes && c.begun > ms && (c.from == actor || c.to == actor));
+    /// The directory to ask, `(class, name)`, if a change is in the list that
+    /// `actor` was in, and of which the keeper does not say whether the map took
+    /// it.
+    pub(crate) fn asks(&self, actor: &str) -> Option<(&str, &str)> {
+        let mut of = self.moved.iter().flatten();
+        let open = of.any(|c| c.took != Took::Yes && (c.from == actor || c.to == actor));
         self.directory
             .as_deref()
-            .filter(|_| last)
+            .filter(|_| open)
             .and_then(|at| at.split_once('/'))
     }
     /// Leaves out the changes that the map did not take, by its version. A
@@ -312,14 +309,14 @@ impl Changes {
             .filter(|c| c.begun > ms)
             .max_by_key(|c| c.begun)
     }
-    /// The last change that moved rows of the shard `actor`, and that was not over
-    /// for it when `done` was the last one that was. The clocks of two nodes can
+    /// The last change that moved rows of the shard `actor`, or may have, and that
+    /// was not over for it when `done` was the last one that was. The clocks of two nodes can
     /// place such a moment after the change. A keeper that was itself put back may
     /// give a number again.
     fn unfinished(&self, actor: &str, done: i64) -> Option<&Moved> {
         let of = self.moved.iter().flatten();
         of.filter(|c| c.from == actor || c.to == actor)
-            .filter(|c| c.took == Took::Yes && c.ended.is_some() && c.op > done)
+            .filter(|c| c.ended.is_some() && c.op > done)
             .filter(|_| self.forgot == Forgot::Nothing)
             .max_by_key(|c| c.begun)
     }
@@ -682,13 +679,22 @@ fn shard(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Mem
             SqlValue::Integer(op) => Some(*op),
             _ => None,
         });
-    let done = db
-        .query("SELECT ended FROM wasmkeep_shard_meta WHERE id = 1", &[])
-        .ok()
-        .and_then(|rows| match rows.values.first()?.first()? {
+    let number = |db: &mut ActorDb, sql: &str| {
+        let rows = db.query(sql, &[]).ok()?;
+        match rows.values.first()?.first()? {
             SqlValue::Integer(op) => Some(*op),
             _ => None,
-        })
+        }
+    };
+    let ended = number(db, "SELECT ended FROM wasmkeep_shard_meta WHERE id = 1");
+    // The other side of a change serves its rows once its part is `open`, and
+    // hears later that the change is over.
+    let open = number(
+        db,
+        "SELECT op FROM wasmkeep_shard_change WHERE role = 'target' AND step = 'open'",
+    );
+    let done = ended
+        .map(|ended| ended.max(ending.or(open).unwrap_or(ended)))
         .filter(|_| matches!(forgot(db), Ok(Forgot::Nothing)));
     Ok(Some(Member {
         part: Part::Shard,
@@ -696,7 +702,7 @@ fn shard(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Mem
         map: map.to_owned(),
         changing: !change.is_empty(),
         ending,
-        done: done.max(ending.filter(|_| done.is_some())),
+        done,
     }))
 }
 
@@ -1608,10 +1614,9 @@ mod tests {
             let shard = part(Part::Shard, false).unwrap();
             for actor in ["kv/users.0", "kv/users.1"] {
                 let asks = Some(("directory", "shard:users"));
-                assert_eq!(changes.asks(actor, 3_000_000), asks, "{what}");
-                assert_eq!(changes.asks(actor, 4_000_000), None, "{what}");
+                assert_eq!(changes.asks(actor), asks, "{what}");
             }
-            assert_eq!(changes.asks("kv/users.3", 3_000_000), None, "{what}");
+            assert_eq!(changes.asks("kv/users.3"), None, "{what}");
             let mut settled = changes;
             settled.settle(&directory);
             for actor in ["kv/users.0", "kv/users.1"] {
@@ -1672,6 +1677,7 @@ mod tests {
     /// says nothing by that number, nor does a keeper that may give one again.
     #[test]
     fn a_change_that_was_not_over_for_the_shard_counts_whatever_the_clocks_say() {
+        use wasmkeep_cluster::incarnation::{DELETE_MARK, RESTORE_MARK};
         let moved = |op, begun, took| Moved {
             op,
             begun,
@@ -1708,8 +1714,9 @@ mod tests {
         assert_eq!(later(Some(3), Took::Yes, whole), Some(5));
         assert_eq!(later(Some(0), Took::Yes, whole), Some(5));
         assert_eq!(later(None, Took::Yes, whole), None);
-        // One that may have been cancelled: nothing had to end in the shard.
-        assert_eq!(later(Some(3), perhaps, whole), None);
+        // One that may have been taken counts as one that was.
+        assert_eq!(later(Some(3), perhaps, whole), Some(5));
+        assert_eq!(later(Some(5), perhaps, whole), None);
         assert_eq!(later(Some(3), Took::Yes, Forgot::Until(0)), None);
 
         // Read with the shard's record of a change at its last step.
@@ -1724,12 +1731,19 @@ mod tests {
             })
         };
         assert_eq!(done(&[], None), Some(3));
-        let at = |step: &str| {
-            format!("INSERT INTO wasmkeep_shard_change VALUES (1, 5, 'source', '{step}')")
-        };
-        assert_eq!(done(&[CHANGE, &at("finishing")], None), Some(5));
-        assert_eq!(done(&[CHANGE, &at("cleaning")], None), Some(3));
-        use wasmkeep_cluster::incarnation::{DELETE_MARK, RESTORE_MARK};
+        // The shard that got the rows has them from `open` on: `check` can ask for
+        // a restore to that very moment.
+        for (role, step, want) in [
+            ("source", "finishing", 5),
+            ("source", "cleaning", 3),
+            ("target", "incoming", 3),
+            ("target", "open", 5),
+        ] {
+            let row =
+                format!("INSERT INTO wasmkeep_shard_change VALUES (1, 5, '{role}', '{step}')");
+            assert_eq!(done(&[CHANGE, &row], None), Some(want), "{role} {step}");
+            assert_eq!(done(&[CHANGE, &row], Some(RESTORE_MARK)), None);
+        }
         assert_eq!(done(&[], Some(RESTORE_MARK)), None);
         assert_eq!(done(&[], Some(DELETE_MARK)), None);
     }
@@ -1754,6 +1768,9 @@ mod tests {
         let deleted = (DELETE_MARK, "1000000 a");
         assert_eq!(since(first, &[deleted]), 2_000_000);
         let lag = 1_000_000 + FORGETS_FOR_MS;
+        // Its first request came days later: it was whole long before that.
+        let days = "(1, 1, 300000000, 300001000), (2, 2, 400000000, 400001000)";
+        assert_eq!(since(days, &[deleted]), lag);
         // The first is gone; or a row from before the delete, by some clock.
         let gap = "(2, 2, 3000000, 3001000), (3, 3, 4000000, 4001000)";
         assert_eq!(since(gap, &[deleted]), lag);

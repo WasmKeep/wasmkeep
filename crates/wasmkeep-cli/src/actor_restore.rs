@@ -7,6 +7,7 @@ use wasmkeep_cluster::{
     replication::SegmentId,
     state_root::StateRoot,
 };
+use wasmkeep_server::apps::Writes;
 use wasmkeep_server::history::{self, Point};
 
 #[derive(Debug, Args)]
@@ -269,10 +270,13 @@ async fn execute(
             last: false,
         };
         // Whether the map took a change that the keeper does not say: its
-        // directory tells. One that does not answer leaves it open.
+        // directory tells. One that does not answer leaves it open, and so does
+        // one whose writes may be on another node and not in the bucket yet: read
+        // here, it could show the version from before a change that it took.
         if let Ok(changes) = &mut moment.changes
-            && let Some((class, name)) = changes.asks(&moment.actor, moment.ms)
+            && let Some((class, name)) = changes.asks(&moment.actor)
             && let Ok(at) = wasmkeep_runtime::ActorAddress::new(&tenant, class, name)
+            && let Ok(Some(Writes::Strict | Writes::Batched)) = app_ref.deployed_writes(class).await
         {
             let of = restore_guard::Directory::of;
             match read_at(&scratch, &store, &opener, &at, Point::Head, of).await {

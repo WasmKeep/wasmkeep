@@ -1000,6 +1000,8 @@ of a map in these cases, says why, and writes nothing:
 A split or a merge that was cancelled moved no rows, and does not count. The version
 of the map shows it. Where that does not show, as when the directory was itself put
 back since, the command says that the change **may** have moved rows, and refuses.
+It does so too where the directory's class has `writes = "peer-held"`: leave that
+class `strict`, the default.
 
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. For the keeper and the directory, it says so

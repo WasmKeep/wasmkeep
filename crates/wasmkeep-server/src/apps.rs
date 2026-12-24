@@ -1044,6 +1044,19 @@ impl AppRef {
         Ok(config.remove(class))
     }
 
+    /// How the deployed version has `class` write. `None` if the app has no
+    /// deployed version, or this one no such class.
+    pub async fn deployed_writes(&self, class: &str) -> Result<Option<Writes>, DeployError> {
+        let Some(current) = self.current().await? else {
+            return Ok(None);
+        };
+        let manifest = self.manifest(&current.version).await?;
+        Ok(manifest
+            .classes
+            .contains_key(class)
+            .then(|| manifest.writes(class)))
+    }
+
     /// When the bucket took the last deploy or rollback, by its clock.
     pub async fn deployed_at_ms(&self) -> Result<i64, DeployError> {
         let head = self.store.head(&self.path("current")).await;
