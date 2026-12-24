@@ -229,7 +229,7 @@ async fn files_that_are_open_are_named_and_left() {
     let said = rights::open_to_others(&[&out, &state]);
     assert_eq!(said.len(), 1, "{said:?}");
     let shown = dir.path().display().to_string();
-    let command = format!(r"chmod -R go= -- '{shown}/it'\''s out'");
+    let command = format!(r"chmod -R -- go= '{shown}/it'\''s out'");
     assert!(said[0].ends_with(&command), "{said:?}");
     assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
     assert_eq!(modes(&[&newest]), [(false, 0o644)].into(), "left");

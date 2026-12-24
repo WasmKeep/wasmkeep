@@ -35,3 +35,7 @@
   the class that makes the call, and give the real number if it gave a made-up one
   ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
   [#1018](https://github.com/WasmKeep/wasmkeep/pull/1018)).
+- **On macOS, the command that `wasmkeep feed` prints to close an open output
+  works.** In 0.18.2 it was `chmod -R go= -- PATH`, which ends with an error on
+  macOS. It is now `chmod -R -- go= PATH`, right on Linux too
+  ([#1017](https://github.com/WasmKeep/wasmkeep/pull/1017)).
