@@ -91,6 +91,10 @@ enum Answer {
     Serve = 1,
     /// Reads the hop, then closes the connection without an answer.
     Drop = 2,
+    /// `503` with `x-wasmkeep-owner-seen`: another node owns the actor.
+    Moved = 3,
+    /// `503` answered by its actor, which sets that header itself.
+    Forged = 4,
 }
 
 /// A peer of `default/default` that only this test runs: its heartbeat
@@ -100,14 +104,20 @@ enum Answer {
 struct FakePeer {
     hops: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
     answer: Arc<AtomicU8>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// What it answers the next hops, one each, before `answer`.
+    next: Arc<Mutex<std::collections::VecDeque<Answer>>>,
+    /// Locked by a test: hops are read and not answered meanwhile.
+    gate: Arc<tokio::sync::Mutex<()>>,
+    /// Its listener's address, which its heartbeats name.
+    addr: SocketAddr,
+    serve: tokio::task::JoinHandle<()>,
+    beat: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for FakePeer {
     fn drop(&mut self) {
-        for t in &self.tasks {
-            t.abort();
-        }
+        self.serve.abort();
+        self.beat.abort();
     }
 }
 
@@ -131,18 +141,48 @@ impl FakePeer {
     }
 }
 
+/// The heartbeats of the peer the test plays.
+fn beat(store: &Arc<dyn ObjectStore>, addr: SocketAddr) -> tokio::task::JoinHandle<()> {
+    let store = Arc::clone(store);
+    tokio::spawn(async move {
+        use object_store::ObjectStoreExt as _;
+        let words = "take front handoff ends flush rate_limits restore actor-restore \
+                     recorded-head multi-app assets blobs place apart";
+        loop {
+            let body = format!(
+                "wasmkeep-node 3\nlive f00d\n{}\nfake\nhttp://{addr}\n{}\ndefault/default\n\n\nserving\n\n{words}\n\
+                 load actors=0 sockets=0 events_per_min=- front_per_min=- actor_room=100 socket_room=100\n",
+                now_ms(),
+                wasmkeep_cluster::VERSION,
+            );
+            let _ = store
+                .put(
+                    &object_store::path::Path::from("nodes/fake"),
+                    object_store::PutPayload::from(body),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
 async fn fake_peer(store: &Arc<dyn ObjectStore>, answer: Answer) -> FakePeer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hops = Arc::new(Mutex::new(Vec::new()));
     let answer = Arc::new(AtomicU8::new(answer as u8));
+    let next = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let open = Arc::clone(&gate);
     let (seen, mode) = (Arc::clone(&hops), Arc::clone(&answer));
+    let first: Arc<Mutex<std::collections::VecDeque<Answer>>> = Arc::clone(&next);
     let serve = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
             let (seen, mode) = (Arc::clone(&seen), Arc::clone(&mode));
+            let (first, open) = (Arc::clone(&first), Arc::clone(&open));
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 loop {
@@ -185,9 +225,14 @@ async fn fake_peer(store: &Arc<dyn ObjectStore>, answer: Answer) -> FakePeer {
                         continue;
                     }
                     seen.lock().unwrap().push((std::time::Instant::now(), head));
-                    let reply: &[u8] = match mode.load(Ordering::SeqCst) {
+                    drop(open.lock().await);
+                    let first = first.lock().unwrap().pop_front();
+                    let answer = first.map_or_else(|| mode.load(Ordering::SeqCst), |a| a as u8);
+                    let reply: &[u8] = match answer {
                         0 => b"HTTP/1.1 503 Service Unavailable\r\nx-wasmkeep-placed: refused\r\ncontent-length: 0\r\n\r\n",
                         1 => b"HTTP/1.1 200 OK\r\nx-wasmkeep-node: fake\r\ncontent-length: 2\r\n\r\nok",
+                        3 => b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\nx-wasmkeep-owner-seen: other\r\ncontent-length: 0\r\n\r\n",
+                        4 => b"HTTP/1.1 503 Service Unavailable\r\nx-wasmkeep-node: fake\r\nx-wasmkeep-owner-seen: other\r\ncontent-length: 0\r\n\r\n",
                         _ => return,
                     };
                     if socket.write_all(reply).await.is_err() {
@@ -211,31 +256,14 @@ async fn fake_peer(store: &Arc<dyn ObjectStore>, answer: Answer) -> FakePeer {
             )
             .await;
     }
-    let store = Arc::clone(store);
-    let beat = tokio::spawn(async move {
-        use object_store::ObjectStoreExt as _;
-        let words = "take front handoff ends flush rate_limits restore actor-restore \
-                     recorded-head multi-app assets blobs place";
-        loop {
-            let body = format!(
-                "wasmkeep-node 3\nlive f00d\n{}\nfake\nhttp://{addr}\n{}\ndefault/default\n\n\nserving\n\n{words}\n\
-                 load actors=0 sockets=0 events_per_min=- front_per_min=- actor_room=100 socket_room=100\n",
-                now_ms(),
-                wasmkeep_cluster::VERSION,
-            );
-            let _ = store
-                .put(
-                    &object_store::path::Path::from("nodes/fake"),
-                    object_store::PutPayload::from(body),
-                )
-                .await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    });
     FakePeer {
         hops,
         answer,
-        tasks: vec![serve, beat],
+        next,
+        gate,
+        addr,
+        serve,
+        beat: beat(store, addr),
     }
 }
 
@@ -986,4 +1014,288 @@ async fn a_placed_request_that_panicked_is_not_run_again() {
     assert_eq!((sent("placed"), sent("refused")), (1, 0));
     // Its one write landed, once (the panic dropped b's hold of it).
     assert_eq!(super::deletes::read(a.addr, &name).await, "1");
+}
+
+/// A node that is sent a wake-up, and remembers an owner of the actor that is
+/// one no more, takes it all the same: by the record, which names nobody.
+/// It used to refuse, and the actor woke on the full node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_wake_up_is_taken_past_an_owner_remembered_where_it_lands() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = placing_node("a", dirs.0.path(), &store, 1).await;
+    let b = placing_node("b", dirs.1.path(), &store, 100).await;
+    settle().await;
+    // a's only slot.
+    let r = send(a.addr, "GET", "/actor/t/w/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    // Beside the mailboxes of b, then in the actor's own state there.
+    for (name, in_state) in [("beside", false), ("inside", true)] {
+        settle().await;
+        let hint = b.service.hint_owner_for_tests("t", name, "a", in_state);
+        let mailbox = hint.await;
+        assert_eq!(mailbox.is_some(), in_state);
+        let r = send(a.addr, "GET", &format!("/actor/t/{name}/plain"), "").await;
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("b")),
+            "{name}: {}{}",
+            r.head,
+            r.body
+        );
+    }
+}
+
+/// While a placed event is on its way to a peer that will refuse it, the
+/// node and a mailbox another event left there learn an owner of the actor
+/// that has let go of it by the time of the refusal. The event is routed by
+/// the record, which names nobody: it runs here, and is not sent to that
+/// former owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_placement_passes_over_an_owner_learned_meanwhile() {
+    if over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&store, "default", "default").await;
+    let data = tempfile::tempdir().unwrap();
+    let fake = fake_peer(&store, Answer::Serve).await;
+    let a = placing_node("a", data.path(), &store, usize::MAX).await;
+    settle().await;
+    for name in ["x0", "x1", "x2"] {
+        assert_eq!(wake(&a, name).await.node.as_deref(), Some("a"));
+    }
+    for (name, method, path) in [
+        ("asked", "GET", "/actor/t/asked/plain"),
+        (
+            "called",
+            "POST",
+            "/actor/t/x0/call?to=t%2Fcalled&path=%2Fplain",
+        ),
+    ] {
+        // Past the backoff of a refusal before: the peer is chosen.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = wake_until_hop(&a, &fake, name, fake.hops().len()).await;
+        let before = fake.hops().len();
+        fake.next.lock().unwrap().push_back(Answer::Refuse);
+        let gate = fake.gate.lock().await;
+        let addr = a.addr;
+        let reply = tokio::spawn(async move { send(addr, method, path, "").await });
+        eventually("the event is placed", async || fake.hops().len() > before).await;
+        let hint = |in_state| a.service.hint_owner_for_tests("t", name, "fake", in_state);
+        let _mailbox = hint(true).await.expect("a mailbox");
+        assert!(hint(false).await.is_none());
+        drop(gate);
+        let r = reply.await.unwrap();
+        assert_eq!(r.status, 200, "{name}: {}{}", r.head, r.body);
+        assert_eq!(
+            fake.hops().len(),
+            before + 1,
+            "{name}: sent to a former owner"
+        );
+        assert_eq!(
+            lease_holder(&store, name).await.as_deref(),
+            Some("a"),
+            "{name}"
+        );
+    }
+}
+
+/// Node a and a peer the test plays, `t/x`'s record naming that peer.
+async fn a_beside_an_owner_the_test_plays(
+    answer: Answer,
+    classes: &[&str],
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> (Node, FakePeer, Arc<dyn ObjectStore>, tempfile::TempDir) {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let wall = Duration::from_secs(30);
+    let idle = Duration::from_secs(600);
+    let wasm = test_actor_wasm();
+    let a = node_configured(
+        "a",
+        data.path(),
+        &store,
+        idle,
+        classes,
+        wasm,
+        wall,
+        "",
+        adjust,
+    )
+    .await;
+    let fake = fake_peer(&store, answer).await;
+    // State written before the app's first actor: its floor first.
+    markers_cleaned(&store, "default", "default").await;
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: Some(("fake".to_owned(), "f00d".to_owned())),
+        generation: 5,
+        recorded: None,
+    };
+    let key = object_store::path::Path::from(test_key(Family::Owners, "t/x"));
+    store.put(&key, record.encode().into()).await.unwrap();
+    eventually("a reaches the peer", async || {
+        a.service.reaches_node("fake")
+    })
+    .await;
+    (a, fake, store, data)
+}
+
+/// An event a peer refuses for another owner is sent a second time and no
+/// more, a request or a call: a peer that goes on refusing gets two, and the
+/// caller the refusal. A refusal the peer's actor made up is its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_for_another_owner_is_followed_once() {
+    if over_tls() {
+        return;
+    }
+    let classes = ["t"];
+    let (a, fake, _store, _data) =
+        a_beside_an_owner_the_test_plays(Answer::Moved, &classes, |_| {}).await;
+    let ask = async || send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    let call = "/actor/t/y/call?to=t/x&path=%2Fplain";
+
+    let r = ask().await;
+    assert_eq!(r.status, 503, "{}", r.head);
+    assert_eq!(fake.hops().len(), 2, "a request");
+    let r = send(a.addr, "POST", call, "").await;
+    assert!(r.body.starts_with("503:"), "{}", r.body);
+    assert_eq!(fake.hops().len(), 4, "a call");
+
+    // The second time it is served.
+    fake.set(Answer::Serve);
+    fake.next.lock().unwrap().push_back(Answer::Moved);
+    let r = ask().await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("fake")));
+    assert_eq!(fake.hops().len(), 6);
+
+    fake.set(Answer::Forged);
+    let r = ask().await;
+    assert_eq!((r.status, r.node.as_deref()), (503, Some("fake")));
+    assert_eq!(fake.hops().len(), 7, "an actor's own answer");
+    let r = send(a.addr, "POST", call, "").await;
+    assert!(r.body.starts_with("503:"), "{}", r.body);
+    assert_eq!(fake.hops().len(), 8, "to a call too");
+}
+
+/// A request kept for a takeover, whose owner turns out to be alive, is sent
+/// to it once: if that node refuses it for another owner, the client gets the
+/// 503, since the wait has had its time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_was_kept_is_not_sent_again_after_a_refusal() {
+    if over_tls() {
+        return;
+    }
+    let (a, mut fake, store, _data) =
+        a_beside_an_owner_the_test_plays(Answer::Moved, &["t"], |config| {
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.failover_wait = Some(Duration::from_secs(20));
+            // Out of the view long before it may be fenced.
+            cluster.lease = LeaseConfig::new(12_000, 500, 1_000, 100).unwrap();
+        })
+        .await;
+    fake.beat.abort();
+    eventually("the peer leaves the view", async || {
+        !a.service.reaches_node("fake")
+    })
+    .await;
+    let addr = a.addr;
+    let kept = tokio::spawn(async move { send(addr, "GET", "/actor/t/x/plain", "").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!kept.is_finished(), "not kept");
+    assert_eq!(fake.hops().len(), 0);
+    fake.beat = beat(&store, fake.addr);
+    let r = kept.await.unwrap();
+    assert_eq!(r.status, 503, "{}{}", r.head, r.body);
+    assert_eq!(fake.hops().len(), 1, "sent again");
+    // One that was not kept is.
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!(r.status, 503, "{}{}", r.head, r.body);
+    assert_eq!(fake.hops().len(), 3);
+}
+
+/// A former owner refuses a call for another owner, which lets go of the
+/// actor before the record is read again: nobody holds it then, and a room's
+/// edge still wakes on its home, not where the call came from (ADR 0040,
+/// section 14).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_refused_for_an_owner_that_let_go_still_wakes_an_edge_at_home() {
+    if over_tls() {
+        return;
+    }
+    let classes = ["room", "pusher", "edge"];
+    let (a, fake, store, _data) =
+        a_beside_an_owner_the_test_plays(Answer::Moved, &classes, |_| {}).await;
+    let data_b = tempfile::tempdir().unwrap();
+    let b = placing_node_full("b", data_b.path(), &store, 100, true, &classes, None).await;
+    settle().await;
+    let r = send_runnable(b.addr, "GET", "/actor/pusher/other/plain", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    let edge = (1..)
+        .map(|k| format!("lobby.e{k}"))
+        .find(|e| super::spread::choice(e, &["a", "b", "fake"]) == "b")
+        .unwrap();
+    let hint = a.service.hint_owner_for_tests("edge", &edge, "fake", false);
+    assert!(hint.await.is_none());
+    let call = format!("/actor/pusher/lobby/call?to=edge/{edge}&path=%2Fdurable");
+    let r = send(a.addr, "POST", &call, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.head);
+    assert_eq!(fake.hops().len(), 1);
+    let at = super::holder(&store, "edge", &edge).await;
+    assert_eq!(at.as_deref(), Some("b"), "woken away from its home");
+    drop((a, b));
+}
+
+/// A request charged on this node, then sent apart from its companion and
+/// refused there, runs here without being charged again: the client's quota
+/// is one an hour. It came this way because its former owner refused it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_comes_back_from_a_peer_is_charged_once() {
+    use wasmkeep_server::apps::limits::Policy;
+    if over_tls() {
+        return;
+    }
+    let classes = ["room", "pusher"];
+    let (a, fake, _store, _data) =
+        a_beside_an_owner_the_test_plays(Answer::Refuse, &classes, |config| {
+            let quota = Policy::parse("/*", "header", Some("x-client-id"), "1/h", 1).unwrap();
+            config.limits = [("ingress".into(), quota)].into();
+        })
+        .await;
+    // The companion, here: a pusher wakes apart from its room.
+    let r = send(
+        a.addr,
+        "GET",
+        "/actor/room/lobby/plain",
+        "x-client-id: room\r\n",
+    )
+    .await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    let hint = a
+        .service
+        .hint_owner_for_tests("pusher", "lobby", "fake", false);
+    assert!(hint.await.is_none());
+    let before = fake.hops().len();
+    fake.next.lock().unwrap().push_back(Answer::Moved);
+    let client = "x-client-id: one\r\n";
+    let r = send(a.addr, "GET", "/actor/pusher/lobby/plain", client).await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        fake.hops().len(),
+        before + 2,
+        "the former owner, then the peer it was sent apart to"
+    );
+    let r = send(a.addr, "GET", "/actor/pusher/lobby/plain", client).await;
+    assert_eq!(r.status, 429, "it was charged");
 }

@@ -695,8 +695,11 @@ async fn held_upgrade_does_not_reserve_a_socket_session() {
 }
 
 /// A kept request asks for its actor again by a read of the record, which the
-/// bucket holds here; then the node stops. The wait ends there, with its own
-/// answer, and not once that read is given up.
+/// bucket holds here; then the node stops. The wait ends with its own answer
+/// and is counted as ended by the stop, and the actor is not taken. A try that
+/// went on until that read is given up would go to the mailbox next, and get
+/// another answer. The time is not the proof (`Ticket::route`'s unit test has
+/// it): the limit below only stops a test that hangs.
 async fn a_kept_try_ends_with_the_node(upgrade: bool) {
     // A read is given up after 1.5 s.
     let lease = LeaseConfig::new(5_000, 500, 500, 100).unwrap();

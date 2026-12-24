@@ -735,11 +735,12 @@ pub(crate) async fn first(bed: &Bed) -> Observed {
 }
 
 /// The operations [`awake`] runs.
-pub(crate) const AWAKE: [&str; 7] = [
+pub(crate) const AWAKE: [&str; 8] = [
     "create",
     "read, resident",
-    "read, forwarded, over 1 s after the last",
+    "read, forwarded, 2 s after the last",
     "read, forwarded, under 1 s after the last",
+    "read, forwarded, one every 0.7 s",
     "write, strict, plain",
     "write, strict, durable",
     "write, batched, plain",
@@ -761,16 +762,21 @@ pub(crate) async fn awake(bed: &Bed, name: &str) -> Vec<Observed> {
         tokio::time::sleep(gap).await;
         bed.request(operation, (b, a), actor, READ).await
     };
-    seen.push(forwarded(AWAKE[2], Duration::from_millis(1_200)).await);
+    seen.push(forwarded(AWAKE[2], Duration::from_secs(2)).await);
     // Past what the read before it left b knowing.
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     seen.push(forwarded(AWAKE[3], Duration::ZERO).await);
-    seen.push(bed.request(AWAKE[4], (a, a), actor, WRITE).await);
-    seen.push(bed.request(AWAKE[5], (a, a), actor, WRITE_DURABLY).await);
+    // The record was read 1.4 s before the observed one, by the first.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    send(b, actor, READ.0, READ.1, None).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    seen.push(forwarded(AWAKE[4], Duration::from_millis(700)).await);
+    seen.push(bed.request(AWAKE[5], (a, a), actor, WRITE).await);
+    seen.push(bed.request(AWAKE[6], (a, a), actor, WRITE_DURABLY).await);
     let batched = (BATCHED, name);
     send(a, batched, READ.0, READ.1, None).await;
     tokio::time::sleep(OVER).await;
-    seen.push(bed.request(AWAKE[6], (a, a), batched, WRITE).await);
+    seen.push(bed.request(AWAKE[7], (a, a), batched, WRITE).await);
     seen
 }
 

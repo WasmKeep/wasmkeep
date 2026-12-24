@@ -137,6 +137,30 @@ pub(crate) fn refuse_batch(
     Some(calls.iter().map(|_| Err(refusal.clone())).collect())
 }
 
+/// How long answers keep a name remembered after it was last read or learned.
+/// Each answer proves the owner held the actor when it ran, not that it holds
+/// it still: an owner that lets go of it after every answer (it is full, or
+/// its idle timeout is short) would take it back at every request sent on its
+/// name, never placed again, for as long as they come. The record is read
+/// again after this, and an actor nobody holds then goes where it should.
+const RENEWED_FOR_MS: u64 = 10_000;
+
+/// The node that holds an actor, as this node last learned it.
+#[derive(Debug, Clone)]
+pub(super) struct OwnerHint {
+    pub(super) owner: String,
+    /// Until when what was read or learned of it is used (ms).
+    pub(super) until: u64,
+    /// Until when its own answer is ([`ServiceInner::owner_answered`]), by
+    /// requests and calls only: they are sent again if that node refuses
+    /// them for another owner. An upgrade is not, and an alarm left to an
+    /// owner that let go of the actor would wait for a sweep.
+    pub(super) served_until: u64,
+    /// When it was read or learned (ms): answers count until
+    /// [`RENEWED_FOR_MS`] after.
+    pub(super) learned: u64,
+}
+
 /// Where a cold address goes ([`ServiceInner::cold_route`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Cold {
@@ -147,8 +171,25 @@ pub(super) enum Cold {
     /// Try here.
     Here,
     /// Try here, past the owner the actor's state remembers: its record was
-    /// just read again ([`ServiceInner::reread_route`]).
-    Reread,
+    /// just read again ([`ServiceInner::reread_route`]). `nobody`: it names
+    /// nobody, so a wake-up of this node's own may still go to its home or
+    /// apart from its companion; `false` when the read says nothing of it.
+    Reread { nobody: bool },
+}
+
+impl Cold {
+    /// Whether the record read last names nobody.
+    pub(super) fn nobody(&self) -> bool {
+        matches!(self, Self::Nobody | Self::Reread { nobody: true })
+    }
+
+    /// The other node to send to, if that is where it goes.
+    fn owner(self) -> Option<String> {
+        match self {
+            Self::Owner(owner) => Some(owner),
+            Self::Nobody | Self::Here | Self::Reread { .. } => None,
+        }
+    }
 }
 
 impl ServiceInner {
@@ -160,7 +201,8 @@ impl ServiceInner {
     /// A hint learned in the last `HINT_MS` is used without reading the
     /// bucket, as the per-actor hint was before relaying stopped keeping a
     /// local mailbox: a stale one costs one relay that the old owner sends
-    /// back as "ownership is changing", which also drops the hint.
+    /// back as "ownership is changing", which also drops the hint; a request
+    /// with no body and a call then go once more, by the record.
     ///
     /// Three answers, from the same single read (ADR 0041, section 1):
     /// another node holds it, nobody does, or try here (resident or parked
@@ -168,11 +210,27 @@ impl ServiceInner {
     /// that failed or timed out). Only [`Cold::Nobody`] may lead to a
     /// placement, or to a spread actor's home taking it.
     pub(super) async fn cold_route(&self, address: &ActorAddress) -> Cold {
+        self.cold_route_from(address, false).await
+    }
+
+    /// [`Self::cold_route`] for a request or a call, which the owner's own
+    /// answers route too ([`Self::owner_answered`]).
+    pub(super) async fn event_route(&self, address: &ActorAddress) -> Cold {
+        self.cold_route_from(address, true).await
+    }
+
+    async fn cold_route_from(&self, address: &ActorAddress, answered: bool) -> Cold {
         let Some(cluster) = self.cluster.as_ref() else {
             return Cold::Here;
         };
         if self.mailboxes.contains(address) || cluster.is_parked(address) {
             return Cold::Here;
+        }
+        if answered
+            && let Some(owner) = self.answering_owner(address)
+            && cluster.trusts(&owner)
+        {
+            return Cold::Owner(owner);
         }
         self.read_route(cluster, address).await
     }
@@ -230,7 +288,9 @@ impl ServiceInner {
         };
         match self.read_record(cluster, address).await {
             Some(Route::Owner(owner)) => Cold::Owner(owner),
-            _ => Cold::Reread,
+            read => Cold::Reread {
+                nobody: read == Some(Route::Nobody),
+            },
         }
     }
 
@@ -323,21 +383,25 @@ impl ServiceInner {
 
     pub(super) fn owner_hints(
         &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<ActorAddress, (String, u64)>> {
+    ) -> std::sync::MutexGuard<'_, HashMap<ActorAddress, OwnerHint>> {
         self.owner_hints.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// One past its time stays, unused, until another takes its place or the
+    /// table is full: the answer to a hop it sent may still prolong it.
     pub(super) fn cached_owner(&self, address: &ActorAddress) -> Option<String> {
         let now = now_ms();
-        let mut hints = self.owner_hints();
-        match hints.get(address) {
-            Some((owner, until)) if now < *until => Some(owner.clone()),
-            Some(_) => {
-                hints.remove(address);
-                None
-            }
-            None => None,
-        }
+        let hints = self.owner_hints();
+        let hint = hints.get(address).filter(|hint| now < hint.until);
+        hint.map(|hint| hint.owner.clone())
+    }
+
+    /// The node whose answer to a hop still says that it holds `address`.
+    fn answering_owner(&self, address: &ActorAddress) -> Option<String> {
+        let now = now_ms();
+        let hints = self.owner_hints();
+        let hint = hints.get(address).filter(|hint| now < hint.served_until);
+        hint.map(|hint| hint.owner.clone())
     }
 
     /// Records that `owner` (another node) holds `address`'s lease.
@@ -348,21 +412,75 @@ impl ServiceInner {
     /// [`Self::remember_owner`], by an answer to what was asked at
     /// `asked_ms`: for [`HINT_MS`] from then, not from the answer, so that a
     /// name is never used longer after it was true because the bucket is
-    /// slow. One that took all of that time is not remembered.
+    /// slow. One that took all of that time is no route for others, but is
+    /// kept, unless a newer one is, for the owner's own answers to prolong
+    /// ([`Self::owner_answered`]).
     fn remember_owner_asked_at(&self, address: &ActorAddress, owner: &str, asked_ms: u64) {
         let now = now_ms();
         let until = asked_ms.saturating_add(HINT_MS);
-        if until <= now {
+        let mut hints = self.owner_hints();
+        let known = hints.get(address);
+        if until <= now && known.is_some_and(|hint| asked_ms < hint.learned) {
             return;
         }
-        let mut hints = self.owner_hints();
+        // The same name again: what its answers gave it stays. The ten
+        // seconds then count from this read, rightly: it is fresh evidence
+        // that this node holds the actor, which answers alone are not.
+        let served_until = known
+            .filter(|hint| hint.owner == owner)
+            .map_or(0, |hint| hint.served_until);
         if hints.len() >= MAX_OWNER_HINTS {
-            hints.retain(|_, (_, until)| now < *until);
+            hints.retain(|_, hint| now < hint.until.max(hint.served_until));
             if hints.len() >= MAX_OWNER_HINTS {
                 hints.clear();
             }
         }
-        hints.insert(address.clone(), (owner.to_owned(), until));
+        hints.insert(
+            address.clone(),
+            OwnerHint {
+                owner: owner.to_owned(),
+                until,
+                served_until,
+                learned: asked_ms,
+            },
+        );
+    }
+
+    /// `node` answered the hop sent to it at `sent_ms` for `address`. If the
+    /// actor ran it there (the host's own header says so), it held the actor
+    /// after `sent_ms`: what this node remembers of it holds for
+    /// [`HINT_MS`] from then, as after a read of the record, and no longer.
+    /// The owner may let go of the actor right after it answered (an
+    /// eviction for room), and a request sent to it then wakes the actor
+    /// there again, past placement (ADR 0041) and past a spread actor's home
+    /// (ADR 0040): a forwarded request is never placed. So the time that can
+    /// happen stays what it is without the renewal, for each answer, and
+    /// about [`RENEWED_FOR_MS`] for all of them.
+    ///
+    /// Only prolonged, never learned: one forgotten meanwhile (another hop
+    /// failed, a delete, a restore) stays forgotten, and one that now names
+    /// another node is newer than this answer.
+    pub(super) fn owner_answered<B>(
+        &self,
+        address: &ActorAddress,
+        node: &str,
+        sent_ms: u64,
+        response: &Response<B>,
+    ) {
+        if response
+            .headers()
+            .get(SERVED_BY)
+            .is_none_or(|by| by.as_bytes() != node.as_bytes())
+        {
+            return;
+        }
+        let until = sent_ms.saturating_add(HINT_MS);
+        if let Some(hint) = self.owner_hints().get_mut(address)
+            && hint.owner == node
+        {
+            let until = until.min(hint.learned.saturating_add(RENEWED_FOR_MS));
+            hint.served_until = hint.served_until.max(until);
+        }
     }
 
     /// Drops the hint for `address` (a relay to it failed).
@@ -470,20 +588,19 @@ impl ServiceInner {
         let waiting = Arc::clone(&chain);
 
         let call = async {
-            let route = self.cold_route(&target).await;
+            let route = self.event_route(&target).await;
             let mut req = req;
-            let mut owner = match &route {
-                Cold::Owner(owner) => Some(owner.clone()),
-                Cold::Nobody | Cold::Here | Cold::Reread => None,
-            };
             // Nobody holds it, by the last route read: only then is an
             // actor kept apart from a companion held here sent to a peer
             // (ADR 0041, amendment of 2026-11-22).
-            let mut nobody = route == Cold::Nobody;
+            let mut apart = route.nobody();
             // Nobody holds it: placement may send it to a lighter node,
             // once (ADR 0041). After a refusal it runs here: the record is
             // read again.
-            if route == Cold::Nobody
+            let mut owner = route.owner();
+            // Whether what the actor's state here remembers is passed over.
+            let mut past_hints = false;
+            if apart
                 && let Some(cluster) = &self.cluster
                 && !self.goes_home(cluster, &target)
             {
@@ -496,29 +613,41 @@ impl ServiceInner {
                         let (back, read_again) = *back;
                         req = back;
                         if read_again {
-                            let again = self.cold_route(&target).await;
-                            nobody = again == Cold::Nobody;
-                            owner = match again {
-                                Cold::Owner(owner) => Some(owner),
-                                Cold::Nobody | Cold::Here | Cold::Reread => None,
-                            };
+                            let again = self.reread_route(&target).await;
+                            past_hints = true;
+                            apart = again.nobody();
+                            owner = again.owner();
                         }
                     }
                 }
             }
-            if let Some(owner) = owner
-                && let Some(cluster) = &self.cluster
-            {
-                return match cluster.call(&owner, &target, &waiting, req).await {
-                    Ok(response) => collect_hop_response(response, budget, head).await,
-                    Err(error) => {
-                        self.forget_owner(&target);
-                        Err(CallError::Failed(error))
-                    }
-                };
-            }
-            let (mut apart, mut req) = (nobody, req);
+            // Sent to its owner, whichever way that was learned, or run here;
+            // and sent once more, by the record itself, if that node refuses
+            // it for another owner: it did not run there.
+            let mut resent = false;
             loop {
+                if let Some(to) = owner.take()
+                    && let Some(cluster) = &self.cluster
+                {
+                    let copy = (!resent).then(|| copy_request(&req));
+                    let sent_ms = now_ms();
+                    let response = match cluster.call(&to, &target, &waiting, req).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            self.forget_owner(&target);
+                            return Err(CallError::Failed(error));
+                        }
+                    };
+                    if let Some(copy) = copy.filter(|_| owned_elsewhere(&response)) {
+                        (req, resent, past_hints) = (copy, true, true);
+                        let route = self.reread_route(&target).await;
+                        apart = route.nobody();
+                        owner = route.owner();
+                        continue;
+                    }
+                    self.owner_answered(&target, &to, sent_ms, &response);
+                    return collect_hop_response(response, budget, head).await;
+                }
                 let (response_tx, response_rx) = oneshot::channel();
                 let chain = Arc::clone(&chain);
                 let event = self.mailboxes.submit_wait_timed(
@@ -526,6 +655,9 @@ impl ServiceInner {
                     ADMISSION_WAIT,
                     move |state: &mut ActorState, waited| {
                         state.record_mailbox_wait(waited);
+                        if past_hints {
+                            state.owner_hint = None;
+                        }
                         Box::pin(async move {
                             state
                                 .owned_request(req, response_tx, chain, false, apart)
@@ -550,23 +682,14 @@ impl ServiceInner {
                         crate::metrics::refused(crate::metrics::Refusal::Access);
                         Err(CallError::Failed("refused".into()))
                     }
-                    Ok(Outcome::NotOwner(owner, req)) => {
+                    Ok(Outcome::NotOwner(to, back)) => {
                         self.mailboxes.hibernate(&target);
-                        self.remember_owner(&target, &owner);
-                        match &self.cluster {
-                            Some(cluster) => {
-                                match cluster.call(&owner, &target, &waiting, req).await {
-                                    Ok(response) => {
-                                        collect_hop_response(response, budget, head).await
-                                    }
-                                    Err(e) => {
-                                        self.forget_owner(&target);
-                                        Err(CallError::Failed(e))
-                                    }
-                                }
-                            }
-                            None => Err(CallError::Failed("no cluster".into())),
+                        if self.cluster.is_none() {
+                            return Err(CallError::Failed("no cluster".into()));
                         }
+                        self.remember_owner(&target, &to);
+                        (owner, req) = (Some(to), back);
+                        continue;
                     }
                     // Draining, or kept apart (ADR 0014, ADR 0041): the chosen
                     // peer claims; not an owner hint, and not chosen again for
@@ -731,6 +854,14 @@ pub(super) fn not_run_by_peer<B>(response: &Response<B>) -> bool {
     response.status() == StatusCode::SERVICE_UNAVAILABLE
         && !response.headers().contains_key(SERVED_BY)
         && !response.headers().contains_key(crate::cluster::OUTCOME)
+}
+
+/// Whether a peer refused an event because the actor's record names another
+/// owner ([`crate::cluster::OWNER_SEEN`]): it neither ran it nor sent it on,
+/// so it may be sent again. Never the actor's own answer, whatever headers
+/// it sets.
+pub(super) fn owned_elsewhere<B>(response: &Response<B>) -> bool {
+    not_run_by_peer(response) && response.headers().contains_key(crate::cluster::OWNER_SEEN)
 }
 
 /// Whether a peer's answer to an event sent to it says the peer failed, so
@@ -1175,5 +1306,120 @@ mod peer_answer_tests {
             .await
             .unwrap();
         assert!(!has_unknown(&local));
+    }
+}
+
+#[cfg(test)]
+mod owner_hint_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+    use super::*;
+
+    fn answer(by: &'static str) -> Response<()> {
+        let mut response = Response::new(());
+        response
+            .headers_mut()
+            .insert(SERVED_BY, hyper::header::HeaderValue::from_static(by));
+        response
+    }
+
+    fn service(data: &std::path::Path) -> ActorService {
+        let config = ActorConfig::new(data);
+        ActorService::new(crate::test_runtime(), config, Vec::new()).unwrap()
+    }
+
+    /// An owner's answer keeps its name from the start of the hop, for
+    /// requests only, and only what is still remembered of that owner.
+    #[tokio::test]
+    async fn an_owners_answer_prolongs_what_is_remembered_of_it_and_nothing_else() {
+        let data = tempfile::tempdir().unwrap();
+        let service = service(data.path());
+        let inner = &service.inner;
+        let x = ActorAddress::new("default", "t", "x").unwrap();
+        let named = |owner: &str| Some(owner.to_owned());
+
+        // Not remembered (never, or forgotten while the hop ran): not learned.
+        inner.owner_answered(&x, "a", now_ms(), &answer("a"));
+        assert_eq!(inner.answering_owner(&x), None);
+
+        // Past its second, the answer still names it, but not for what may
+        // not be sent again.
+        inner.remember_owner(&x, "a");
+        inner.owner_hints().get_mut(&x).unwrap().until = 0;
+        inner.owner_answered(&x, "a", now_ms(), &answer("a"));
+        assert_eq!(inner.answering_owner(&x), named("a"));
+        assert_eq!(inner.cached_owner(&x), None);
+
+        // Read again, the same name keeps what its answers gave it.
+        inner.remember_owner(&x, "a");
+        assert_eq!(inner.answering_owner(&x), named("a"));
+
+        // From the start of the hop: an answer a second later says nothing.
+        inner.forget_owner(&x);
+        inner.remember_owner(&x, "a");
+        inner.owner_answered(&x, "a", now_ms() - HINT_MS, &answer("a"));
+        assert_eq!(inner.answering_owner(&x), None);
+
+        // Another owner learned meanwhile is newer.
+        inner.remember_owner(&x, "b");
+        inner.owner_answered(&x, "a", now_ms(), &answer("a"));
+        assert_eq!(inner.answering_owner(&x), None);
+        assert_eq!(inner.cached_owner(&x), named("b"));
+
+        // Answered by another node than the one asked, or by no actor.
+        inner.owner_answered(&x, "b", now_ms(), &answer("a"));
+        inner.owner_answered(&x, "b", now_ms(), &Response::new(()));
+        assert_eq!(inner.answering_owner(&x), None);
+
+        // Forgotten: both.
+        inner.owner_answered(&x, "b", now_ms(), &answer("b"));
+        assert_eq!(inner.answering_owner(&x), named("b"));
+        inner.forget_owner(&x);
+        assert_eq!(inner.answering_owner(&x), None);
+        assert_eq!(inner.cached_owner(&x), None);
+    }
+
+    /// What a read of over a second finds routes no other request, but the
+    /// answer of the one it routed keeps its name; not over a newer one.
+    #[tokio::test]
+    async fn a_name_read_too_slowly_waits_for_its_owners_answer() {
+        let data = tempfile::tempdir().unwrap();
+        let service = service(data.path());
+        let inner = &service.inner;
+        let x = ActorAddress::new("default", "t", "x").unwrap();
+        let named = |owner: &str| Some(owner.to_owned());
+        let slowly = now_ms() - HINT_MS - 200;
+
+        inner.remember_owner_asked_at(&x, "a", slowly);
+        assert_eq!(inner.cached_owner(&x), None);
+        assert_eq!(inner.answering_owner(&x), None);
+        inner.owner_answered(&x, "a", now_ms(), &answer("a"));
+        assert_eq!(inner.answering_owner(&x), named("a"));
+
+        inner.remember_owner(&x, "b");
+        inner.remember_owner_asked_at(&x, "a", slowly);
+        assert_eq!(inner.cached_owner(&x), named("b"));
+    }
+
+    /// Answer after answer, each within the last one's second: the name goes
+    /// ten seconds after the record was read all the same.
+    #[tokio::test]
+    async fn answers_keep_a_name_for_a_bounded_time_however_many_come() {
+        let data = tempfile::tempdir().unwrap();
+        let service = service(data.path());
+        let x = ActorAddress::new("default", "t", "x").unwrap();
+        service.inner.remember_owner(&x, "a");
+        let learned = service.inner.owner_hints().get(&x).unwrap().learned;
+        for tenths in 1..=200 {
+            let sent = learned + tenths * 100;
+            service.inner.owner_answered(&x, "a", sent, &answer("a"));
+            let hints = service.inner.owner_hints();
+            let until = hints.get(&x).unwrap().served_until;
+            assert_eq!(until, (sent + HINT_MS).min(learned + RENEWED_FOR_MS));
+        }
+        // A new read starts the time again.
+        service.inner.remember_owner(&x, "a");
+        let hints = service.inner.owner_hints();
+        assert!(hints.get(&x).unwrap().learned >= learned);
     }
 }
