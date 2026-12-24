@@ -6,11 +6,15 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.18.2 (2026-12-24)
+
 - Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.
 - Upgrade soon if you run `wasmkeep feed` with `--secrets-key`: its files could be readable by other accounts of the machine. Look once at the ones you have.
 - A client that connects while its actor moves is told to try again, not refused, and a busy actor on a slow bucket answers sooner through another node.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.18.2.md)
 
 ## 0.18.1 (2026-12-23)
 
@@ -170,16 +174,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.11.0.md)
 
-## 0.10.1 (2026-11-30)
-
-- An actor is less likely to run on two nodes at once when the bucket returns out-of-date data.
-- A node that another one declared dead while it was starting now stops: have your service manager start it again.
-- Room apps built with the TypeScript SDK use less CPU, once rebuilt.
-
-[Full notes](docs/changelog/0.10.1.md)
-
 ## Older versions
 
+- [0.10.1](docs/changelog/0.10.1.md) (2026-11-30): An actor is less likely to run on two nodes at once when the bucket returns out-of-date data.
 - [0.10.0](docs/changelog/0.10.0.md) (2026-11-30, breaking): An edge of a big room that you move by hand goes back to its home node after a minute. Start nodes with `--no-rebalance` to place edges yourself. One slow renewal no longer makes a node lose its actors, and a late `wasmkeep cluster fence` no longer frees those of a running node.
 - [0.9.2](docs/changelog/0.9.2.md) (2026-11-28): `wasmkeep cluster upgrade finalize` works with every node stopped. Only the `wasmkeep` that runs it needs 0.9.2.
 - [0.9.1](docs/changelog/0.9.1.md) (2026-11-28): Tagged, not released: 0.9.2 carries its changes.
