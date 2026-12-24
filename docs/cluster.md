@@ -1,6 +1,6 @@
 # Running a cluster
 
-> **Pre-alpha.** Ownership, forwarding, replication, failover and deploys
+> **Alpha.** Ownership, forwarding, replication, failover and deploys
 > work and are tested (simulations in `sim/` and multi-node tests), and have run
 > against Cloudflare R2 and OVHcloud Object Storage, with nodes killed
 > under load and no acknowledged durable writes lost

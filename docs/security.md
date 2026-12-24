@@ -3,7 +3,7 @@
 What WasmKeep protects, against whom, and how; what it does not do yet. The
 limits below are enforced by the code (each has a test), not aspirations.
 
-> **Pre-alpha.** Run code you trust, or code from people you trust. The
+> **Alpha.** Run code you trust, or code from people you trust. The
 > Wasm sandbox protects the host from buggy actors; it is not yet a promise
 > against a determined, hostile tenant (side channels such as Spectre are
 > out of scope until a process- or VM-per-tenant tier exists).

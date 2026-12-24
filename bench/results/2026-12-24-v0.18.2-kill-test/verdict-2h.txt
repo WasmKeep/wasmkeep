@@ -1,0 +1,101 @@
+gate harness: PASS: the soak harness's own checks, exit 0
+gate lost_writes: PASS: 0
+gate duplicate_values: PASS: 0
+gate takeover_reads_stale: PASS: 0
+gate alarms_missed: PASS: 0
+gate failover_never: PASS: 0
+gate t values told twice: PASS: 0
+gate t, bucket at once: PASS: 60 actors, none below what was acknowledged
+gate t, nodes a: PASS: 60 actors, none below what was acknowledged
+gate t, nodes b: PASS: 60 actors, none below what was acknowledged
+gate t, nodes c: PASS: 60 actors, none below what was acknowledged
+gate t, bucket after the stop: PASS: 60 actors, none below what was acknowledged
+gate ledger, bucket at once: PASS: 33759 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger, nodes a: PASS: 33759 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger, nodes b: PASS: 33759 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger, nodes c: PASS: 33759 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger, bucket after the stop: PASS: 33759 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+soak_metric kill/strict/acked 33759 count
+soak_metric kill/strict/not_acked 0 count
+soak_metric kill/strict/failed_attempts 19704 count
+soak_metric kill/strict/ack_p50 75968981 ns
+soak_metric kill/strict/ack_p99 1313506126 ns
+soak_metric kill/strict/ack_max 23508497000 ns
+gate ledgerb, bucket at once: PASS: 33820 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, nodes a: PASS: 33820 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, nodes b: PASS: 33820 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, nodes c: PASS: 33820 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, bucket after the stop: PASS: 33820 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+soak_metric kill/batched/acked 33820 count
+soak_metric kill/batched/not_acked 0 count
+soak_metric kill/batched/failed_attempts 19335 count
+soak_metric kill/batched/ack_p50 76623917 ns
+soak_metric kill/batched/ack_p99 1207466125 ns
+soak_metric kill/batched/ack_max 23512819052 ns
+gate ledgerh, nodes a: PASS: 33990 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh, nodes b: PASS: 33990 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh, nodes c: PASS: 33990 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh, bucket after the stop: PASS: 33990 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+soak_metric kill/peer-held/acked_not_yet_in_bucket_at_once 0 count
+soak_metric kill/peer-held/acked 33990 count
+soak_metric kill/peer-held/not_acked 0 count
+soak_metric kill/peer-held/failed_attempts 18300 count
+soak_metric kill/peer-held/ack_p50 19446850 ns
+soak_metric kill/peer-held/ack_p99 1459424973 ns
+soak_metric kill/peer-held/ack_max 23558077812 ns
+gate room, bucket at once: PASS: 76882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate room, bucket after the stop: PASS: 76882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate room, nodes a: PASS: as many messages as the bucket
+gate room, nodes b: PASS: as many messages as the bucket
+gate room, nodes c: PASS: as many messages as the bucket
+soak_metric kill/room/acked 76882 count
+soak_metric kill/room/not_acked 65 count
+soak_metric kill/room/failed_attempts 459 count
+soak_metric kill/room/ack_p50 106227160 ns
+soak_metric kill/room/ack_p99 681426048 ns
+soak_metric kill/room/ack_max 2829454899 ns
+soak_metric kill/strict/plain_acked 78498 count
+soak_metric kill/strict/plain_lost 1 count
+gate plain in ledger, never applied twice: PASS: 0 twice, 0 never sent
+gate plain in ledger, nodes and bucket agree: PASS: same rows
+soak_metric kill/batched/plain_acked 78819 count
+soak_metric kill/batched/plain_lost 0 count
+gate plain in ledgerb, never applied twice: PASS: 0 twice, 0 never sent
+gate plain in ledgerb, nodes and bucket agree: PASS: same rows
+soak_metric kill/peer-held/plain_acked 77601 count
+soak_metric kill/peer-held/plain_lost 0 count
+gate plain in ledgerh, never applied twice: PASS: 0 twice, 0 never sent
+gate plain in ledgerh, nodes and bucket agree: PASS: same rows
+gate cluster verify --deep: PASS: verify-exit=0
+gate no node stopped by itself: PASS: none
+valid kills: yes: 39 sent, 39 ended by SIGKILL, 39 counted, 39 wanted
+soak_metric kill/kills 39 count
+valid writes_acked: yes: 690350
+valid plain_writes_acked: yes: 529918
+valid failover_actors: yes: 1223
+valid alarms_fired: yes: 312
+valid takeover_reads_ok: yes: 11639
+valid ledger on killed nodes: yes: 283 actors over 39 of 39 kills
+soak_metric kill/strict/taken_over 283 count
+soak_metric kill/strict/first_ack_after_kill_p50 21231361084 ns
+soak_metric kill/strict/first_ack_after_kill_p99 23785214111 ns
+soak_metric kill/strict/first_ack_after_kill_max 24482875977 ns
+valid ledgerb on killed nodes: yes: 275 actors over 39 of 39 kills
+soak_metric kill/batched/taken_over 275 count
+soak_metric kill/batched/first_ack_after_kill_p50 21095147949 ns
+soak_metric kill/batched/first_ack_after_kill_p99 23642323975 ns
+soak_metric kill/batched/first_ack_after_kill_max 24778912109 ns
+valid ledgerh on killed nodes: yes: 268 actors over 39 of 39 kills
+soak_metric kill/peer-held/taken_over 268 count
+soak_metric kill/peer-held/first_ack_after_kill_p50 20819526855 ns
+soak_metric kill/peer-held/first_ack_after_kill_p99 23470173096 ns
+soak_metric kill/peer-held/first_ack_after_kill_max 23810337158 ns
+valid room on killed nodes: yes: 149 actors over 39 of 39 kills
+soak_metric kill/room/taken_over 149 count
+soak_metric kill/room/first_ack_after_kill_p50 21798429932 ns
+soak_metric kill/room/first_ack_after_kill_p99 24518610840 ns
+soak_metric kill/room/first_ack_after_kill_max 24550369873 ns
+valid peer-held was at its level: yes: on the node about to die at 39 of 39 kills
+valid run not cut short: yes: the other service answered 136 of 136 times
+RESULT PASS
+check-exit=0

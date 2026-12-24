@@ -6,7 +6,7 @@ components, each with its own SQLite database, handling one event at a time.
 This package is the SDK and the command that builds your module into such a
 component, with
 [componentize-py](https://github.com/bytecodealliance/componentize-py)
-(CPython embedded). WasmKeep is pre-alpha.
+(CPython embedded). WasmKeep is alpha.
 
 ## Install
 

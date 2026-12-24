@@ -1,0 +1,35 @@
+# The kill test
+
+Three nodes on three machines and a real bucket, one node killed with SIGKILL
+every few minutes, and afterwards every acknowledged durable write looked for,
+through each node and in the bucket alone. The gates, and the results of the
+run on 0.18.2, are in
+[`bench/results/2026-12-24-v0.18.2-kill-test`](../results/2026-12-24-v0.18.2-kill-test/gates.md).
+
+- `crates/wasmkeep-cli/tests/soak.rs` makes the main load and the kills, as in
+  the earlier runs (docs/benchmarks.md, "Three nodes against a real bucket").
+- `bench/ledgerload` and `extra.py` add writes that carry an id, in a strict, a
+  batched and a `peer-held` class, plain writes told apart, and WebSocket
+  rooms.
+- `node.py` runs the node on each machine, as its child, and kills it on
+  request.
+- `run.sh` runs all of it and the reads (`collect.py`); `check.py` gives the
+  verdict.
+
+## Run
+
+1. Build `ledgerload`, the harness (`cargo test --release --no-run -p
+   wasmkeep-cli --test soak`) and three guests (`bench/ledger`, `bench/room`
+   and the server's test actor) from the tag under test, so that they use its
+   interface.
+2. On a new bucket prefix, before any node: `wasmkeep app format --enable
+   --app kill/held`; deploy `kill/main` with `t` (the test actor), `ledger`,
+   `ledgerb` (`--writes ledgerb=batched`) and `room`; deploy `kill/held` with
+   `ledgerh`.
+3. On each machine, `node.py` with `wasmkeep serve --node-file`: node ids `a`,
+   `b`, `c` and hostname `t` for `kill/main`, `held-a`, `held-b`, `held-c` and
+   hostname `held` for `kill/held`; `POST /start` to each.
+4. `wasmkeep cluster upgrade finalize --app kill/held --yes`, then deploy
+   `kill/held` with `--writes ledgerh=peer-held`.
+5. `run.sh`, then copy each node's events file beside its results as
+   `events-a.jsonl`, `events-b.jsonl`, `events-c.jsonl`, and run `check.py`.

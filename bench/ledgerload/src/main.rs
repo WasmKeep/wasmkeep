@@ -61,6 +61,10 @@ struct Common {
     /// A node, `http://HOST:PORT`; repeat for each node.
     #[arg(long = "target", required = true)]
     targets: Vec<String>,
+    /// The `Host` to send, for nodes that serve several apps by hostname
+    /// (the target's address by default).
+    #[arg(long)]
+    host: Option<String>,
     /// The ledger class's path, before the actor name.
     #[arg(long, default_value = "actor/ledger")]
     path: String,
@@ -119,16 +123,18 @@ fn now() -> f64 {
 /// One attempt's result: the status and body, or why there was none.
 async fn request(
     target: &str,
+    host: Option<&str>,
     method: &str,
     path: &str,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    let host = target
+    let address = target
         .strip_prefix("http://")
         .ok_or("target must be http://HOST:PORT")?
         .trim_end_matches('/');
+    let host = host.unwrap_or(address);
     let attempt = async {
-        let mut stream = TcpStream::connect(host)
+        let mut stream = TcpStream::connect(address)
             .await
             .map_err(|e| format!("connect:{}", e.kind()))?;
         let head = format!(
@@ -203,7 +209,7 @@ async fn retrying(
     let mut node = first;
     loop {
         let target = &common.targets[node % common.targets.len()];
-        match request(target, method, path, timeout).await {
+        match request(target, common.host.as_deref(), method, path, timeout).await {
             Ok((status, body)) if status < 500 => return Ok((status, body)),
             Ok((status, _)) => on_error(&format!("http-{status}")),
             Err(reason) => on_error(&reason),
@@ -312,5 +318,41 @@ fn main() {
     match Cli::parse().command {
         Command::Run(args) => runtime.block_on(run(args)),
         Command::Export(args) => runtime.block_on(export(args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--host` names the app and never changes where the request goes.
+    #[tokio::test]
+    async fn the_host_sent_is_the_one_asked_for() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n17\r\n0\r\n\r\n")
+                    .await
+                    .unwrap();
+                heads.push(String::from_utf8(head).unwrap());
+            }
+            heads
+        });
+        for host in [Some("held"), None] {
+            let answer = request(&target, host, "GET", "/", Duration::from_secs(5)).await;
+            assert_eq!(answer, Ok((200, "17".to_string())));
+        }
+        let heads = server.await.unwrap();
+        assert!(heads[0].contains("\r\nHost: held\r\n"), "{}", heads[0]);
+        let address = format!("\r\nHost: {}\r\n", target.trim_start_matches("http://"));
+        assert!(heads[1].contains(&address), "{}", heads[1]);
     }
 }

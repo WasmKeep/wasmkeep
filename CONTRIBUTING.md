@@ -1,6 +1,6 @@
 # Contributing to WasmKeep
 
-Thanks for your interest. WasmKeep is pre-alpha; the design is described in
+Thanks for your interest. WasmKeep is alpha; the design is described in
 [docs/overview.md](docs/overview.md), [docs/concepts.md](docs/concepts.md),
 [docs/cluster.md](docs/cluster.md) and the ADRs ([docs/adr](docs/adr)), and
 the roadmap is in [ROADMAP.md](ROADMAP.md). Read the ADRs that touch your

@@ -54,7 +54,7 @@ curl localhost:8080/actor/hits/alice
 
 The package has the version of the WasmKeep server it is released with. The
 interface it binds to, `wasmkeep:actor@0.2.0`, is versioned on its own.
-WasmKeep is pre-alpha.
+WasmKeep is alpha.
 
 In a clone of the repository, the
 [TypeScript examples](https://github.com/WasmKeep/wasmkeep/tree/v0.18.2/examples/ts-counter)

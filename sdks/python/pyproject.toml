@@ -13,7 +13,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 keywords = ["wasmkeep", "actors", "webassembly", "wasi", "component-model"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Programming Language :: Python :: 3",
 ]
 # The SDK is plain Python that componentize-py bundles into a component; the

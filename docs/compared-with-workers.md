@@ -56,7 +56,7 @@ Workers strong is the platform, not the runtime.
   do a lot of work in JavaScript belong on workerd.
 - **Maturity.** Workers has years in production at Cloudflare's scale, a
   hardened V8 sandbox, web-standard APIs (`fetch`, streams, the cache
-  API), npm compatibility and mature tooling. WasmKeep is pre-alpha.
+  API), npm compatibility and mature tooling. WasmKeep is alpha.
 - **Concurrency inside a request.** A Worker can await several things at
   once. A WasmKeep handler is synchronous: an outbound `http.fetch` blocks
   the actor until it answers, and the actor's other events wait. A batch

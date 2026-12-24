@@ -66,7 +66,7 @@ servers, Postgres and Valkey, and walks through each pattern):
   Spin or wasmCloud are built for that.
 - **A global edge network**: WasmKeep is self-hosted; it does not route users to
   the nearest of hundreds of locations.
-- **The only copy of data you cannot lose, today**: WasmKeep is pre-alpha.
+- **The only copy of data you cannot lose, today**: WasmKeep is alpha.
   Side projects, internal tools and staging are a good fit, with
   [backups](deploy/backup-and-restore.md). Clustering has been
   soaked against R2 and OVHcloud Object Storage with nodes killed under

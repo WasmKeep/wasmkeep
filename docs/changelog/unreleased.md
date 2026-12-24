@@ -59,6 +59,9 @@
 
 ### Changed
 
+- **WasmKeep is alpha, no longer pre-alpha.** What that means and what it rests on:
+  [what it is good for today](../../README.md#what-it-is-good-for-today) and
+  [the way to 1.0](../../ROADMAP.md#the-way-to-10).
 - **An actor that sets its alarm again no longer makes its next event wait for the
   old index entry to be deleted** (classes with `strict` writes)
   ([#997](https://github.com/WasmKeep/wasmkeep/pull/997)).

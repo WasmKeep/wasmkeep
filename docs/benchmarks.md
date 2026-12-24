@@ -14,8 +14,9 @@ such a file do not belong in the docs.
 **Which release.** Each section names the build it measured and the
 release that build belongs to. Most single-node rows predate the first
 release (0.1.0, tagged on 2026-11-10); the kill soak on a real bucket was
-last run on 0.6.0; the latest three-node figures are the big room and
-counter runs on [0.10.0](#a-big-room-on-three-nodes-0100).
+last run on [0.18.2](#two-hours-on-0182-killing-a-node-every-three-minutes);
+the latest big room and counter runs are on
+[0.10.0](#a-big-room-on-three-nodes-0100).
 
 **Hardware:** a shared cloud container (KVM, 4 vCPU Xeon @ 2.10 GHz, 16 GB),
 Rust 1.99.1, Wasmtime 50.0.1, Node 22, workerd 2026-10-16. A shared VM is
@@ -864,8 +865,10 @@ node, tmpfs).
 **Measured before 0.1.0** (builds `0f2986f`, `c3d50ba`, `a72fbac` and
 `82dab617`, 2026-11-07 and 08; each run below says whether it used
 per-actor or node leases), except the subsections below that name a
-release. The kill soak was last run on 0.6.0; later releases were measured
-on the [big room](#a-big-room-on-three-nodes-0100) and
+release. The kill soak was last run on
+[0.18.2](#two-hours-on-0182-killing-a-node-every-three-minutes); releases between
+0.6.0 and it were measured on the
+[big room](#a-big-room-on-three-nodes-0100) and
 [counter](#durable-counter-writes-and-wake-from-idle) runs.
 
 [`crates/wasmkeep-cli/tests/soak.rs`](../crates/wasmkeep-cli/tests/soak.rs),
@@ -1150,6 +1153,90 @@ and
 - **Not compared with the one-app runs.** Two apps per process change the
   load on each node, so the durable medians (61 to 64 ms here, 77 to 79 ms
   on `57b76c2`) are not a before and after of one change.
+
+### Two hours on 0.18.2, killing a node every three minutes
+
+**Measured on the published 0.18.2 binary** (2026-12-24, `b5cccf0`), on the
+same kind of machines and bucket as the runs above: three OVH VPS-2, one node
+each, OVHcloud Object Storage in the same region, two apps per process, 7,202 s,
+39 kills with `kill -9`, each node down 75 s. What counts as a pass was
+[written down and committed first](../bench/results/2026-12-24-v0.18.2-kill-test/gates.md),
+and the checks were shown to fail before they were trusted
+([README](../bench/results/2026-12-24-v0.18.2-kill-test/README.md)).
+
+**It passed: no acknowledged durable write was lost or doubled**, in any class,
+asked through each of the three nodes and read from the bucket alone.
+
+The harness of the earlier runs, unchanged, made the same main load. Beside
+0.4.2 (one app per process) and the strict run on 0.6.0:
+
+| | 0.4.2 | 0.6.0 | 0.18.2 |
+| --- | --- | --- | --- |
+| Acknowledged durable writes lost | **0** | **0** | **0** |
+| Values handed out twice | **0** | **0** | **0** |
+| Durable writes acknowledged | 378,472 | 464,219 | 690,350 |
+| Durable write, as a client sees it (p50 / p99 / max) | 81.4 ms / 1.02 s / 15.13 s | 61.3 ms / 993 ms / 14.17 s | 60.1 ms / 290 ms / 8.50 s |
+| Writes that returned an error | 33,667 | 17,078 | 46,728 |
+| Actors taken over, none never writable again | 1,264 | not recorded | 1,223 |
+| Writable again after its node died (p50 / p99 / max) | 17.4 / 22.5 / 29.0 s | not recorded | 20.8 / 23.8 / 24.5 s |
+| Alarms delivered | 312 of 312 | not recorded | 312 of 312 |
+| Alarm, after its node died (p50 / max) | 20.0 / 32.9 s | not recorded | 22.2 / 24.1 s |
+| Restarted node ready | 0.20 s at most | 0.22 s at most | 9.06 s at most |
+| Plain writes acknowledged | 202,535 | 263,182 | 529,918 |
+| Plain increments lost | 1 | 1 | 1 |
+| Takeover reads: answered / failed / stale | 7,304 / 15 / 0 | not recorded | 11,639 / 27 / 0 |
+
+The run on 0.18.2 carried more load at the same time, which the earlier ones
+did not have: writes that each carry an id, so that one lost cannot hide behind
+another, in three classes, and four WebSocket rooms of three clients.
+
+| Class | `strict` | `batched` | `peer-held` | WebSocket rooms (`strict`) |
+| --- | --- | --- | --- | --- |
+| Acknowledged durable writes | 33,759 | 33,820 | 33,990 | 76,882 |
+| Lost / doubled | **0 / 0** | **0 / 0** | **0 / 0** | **0 / 0** |
+| Time to the acknowledgement (p50 / p99) | 76 ms / 1.31 s | 77 ms / 1.21 s | **19 ms** / 1.46 s | 106 ms / 681 ms |
+| Actors on a node when it was killed | 283 | 275 | 268 | 149 |
+| First write acknowledged after the kill (p50 / p99 / max) | 21.2 / 23.8 / 24.5 s | 21.1 / 23.6 / 24.8 s | 20.8 / 23.5 / 23.8 s | 21.8 / 24.5 / 24.6 s |
+| Plain writes acknowledged / lost | 78,498 / 1 | 78,819 / 0 | 77,601 / 0 | not sent |
+
+From [`2026-12-24-b5cccf0-soak-ovh-bhs-3vps-2h-0.18.2.csv`](../bench/results/2026-12-24-b5cccf0-soak-ovh-bhs-3vps-2h-0.18.2.csv).
+
+#### How to read it
+
+- **The latencies are not a strict before and after.** The extra load, the two
+  apps, a limit of 2.5 CPUs a node, another small service on the machines and
+  the night differ from the earlier runs. Each ran once.
+- **Failover got slower during the run**, from 16 s at the median of the first
+  kill to about 22 s after an hour, where it stayed
+  ([per kill](../bench/results/2026-12-24-v0.18.2-kill-test/per-kill-2h.csv)).
+  The dead node was given up about 15 s after each kill looked at, early or
+  late; what grew is the restore after it, from about 1 s to 7 s. Each kill
+  moves 24 to 38 of the harness's actors and about 25 more at once, and each
+  restore lists a longer history and reads about 60 objects. The shares of the
+  listing and the reading were not measured apart. An actor that writes all day
+  and dies should be expected at 21 to 25 s, not 16.
+- **A restarted node is ready later than before**, 7.5 to 9 s against under half
+  a second: about 3.5 s to start, then it answers "not ready" for one more
+  heartbeat period, until the other nodes can know its new certificate. Nobody
+  waits for it: the others serve meanwhile.
+- **`peer-held` was at its level, and its hard case came up once.** At every
+  kill the dying node held actors at that level, and 388 takeovers first sealed
+  the dead node's witness to fetch what it alone might hold. In 387 the bucket
+  already had everything; in one, the witness gave back 2 segments. The bucket
+  was healthy and close, so this says little about a slow one. It acknowledges
+  in a quarter of the time at the median and no faster at p99, where the
+  takeovers are.
+- **Batched plain writes lost none here, which proves little**: each actor got
+  three a second. The runs on 0.5.0 and 0.6.0 pushed far more and lost 14 to 20
+  a kill. The harness's batched mode was not run on 0.18.2.
+- **Ids sent again**: a ledger write that failed was retried with the same id
+  until it was acknowledged; all of them were. Of the rooms' messages, sent once
+  only, 65 got no answer when their socket broke.
+- **Not covered**: one region and one bucket; no network partition, no slow or
+  failing bucket, no full disk or clock step; one node down at a time, so never
+  an actor's node and its witness together; processes killed, not machines; no
+  upgrade or deploy during the run; no large room, file, queue, sharded map or
+  connector.
 
 ### A node coming back, with and without placement
 

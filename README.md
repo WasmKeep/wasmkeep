@@ -13,7 +13,7 @@ far more of them than fit in memory.
 Think **Cloudflare Durable Objects, but for standard Wasm components, on your
 own machines.**
 
-> **Status: pre-alpha.** What works today: actors with their own SQLite
+> **Status: alpha.** What works today: actors with their own SQLite
 > database, one-event-at-a-time execution, hibernation, alarms that fire at
 > least once, calls between actors, WebSockets that stay open while an actor
 > sleeps, hot reload, and **clusters**: several nodes on one S3-compatible
@@ -21,9 +21,9 @@ own machines.**
 > bucket and restored elsewhere when a node dies (free on another node 15
 > to about 21 s after its last write, then the restore;
 > [how it works](docs/cluster.md#how-it-works)), and `wasmkeep deploy` for new versions of
-> an app. Soaked against Cloudflare R2 and OVHcloud Object Storage with
-> nodes killed under load, no acknowledged durable writes lost
-> ([measured](docs/benchmarks.md#three-nodes-against-a-real-bucket)). Plain
+> an app. **39 nodes killed under load in two hours on 0.18.2:
+> 868,801 acknowledged durable writes, none lost, none doubled**
+> ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)). Plain
 > writes may be lost; a durable one is answered once it is in the bucket (or on
 > another node, where a class asks for that).
 > [What it is good for today](#what-it-is-good-for-today), and the
@@ -103,7 +103,7 @@ own machines.**
   runs on your hardware, and replication goes to any S3-compatible bucket
   (AWS S3, Cloudflare R2, MinIO, Ceph...).
 - **SaaS products that run customer code**: plugins and automations, each
-  with its own state and resource limits. Pre-alpha: run code you trust; the
+  with its own state and resource limits. Alpha: run code you trust; the
   sandbox protects the host from buggy actors but is not yet a promise
   against a determined, hostile tenant ([security model](docs/security.md)).
 - **Edge and IoT deployments**: a single small binary per site.
@@ -299,7 +299,7 @@ All of it also builds as a site: `./scripts/docs-site.sh` (needs
 
 ## Status
 
-WasmKeep is young and **pre-alpha**: releases remain pre-releases
+WasmKeep is young and **alpha**: releases remain pre-releases
 ([changelog](CHANGELOG.md)). See [current limitations](docs/limitations.md)
 for the restrictions and acceptance work that remain open.
 
@@ -310,7 +310,14 @@ for the restrictions and acceptance work that remain open.
   security review in ten parts, done during development with AI-assisted
   adversarial review; no independent third-party audit yet
   ([security model](docs/security.md#audits)).
-- **Measured on real infrastructure**: three-node soaks against Cloudflare
+- **Killed under load, on the current line**: 0.18.2 on three servers and
+  OVHcloud Object Storage, two hours, a node killed every three minutes, 39 in
+  all. 868,801 acknowledged durable writes: none lost, none doubled, read through
+  each node and from the bucket alone. All 312 alarms fired. An actor of a killed
+  node takes writes again in 20.8 s at the median, 24.5 s at worst. Two plain
+  writes were lost, as the contract permits
+  ([gates, numbers and what it does not cover](bench/results/2026-12-24-v0.18.2-kill-test/README.md)).
+- **Earlier, on real infrastructure**: three-node soaks against Cloudflare
   R2 and OVHcloud Object Storage, from a desktop and from three VPS next
   to the bucket, 36 nodes killed under load without losing or duplicating
   an acknowledged durable write (builds from before 0.1.0)
@@ -328,8 +335,6 @@ for the restrictions and acceptance work that remain open.
   writes, none lost or duplicated; writable again at 17.4 s median,
   22.5 s p99 and 29.0 s maximum. One plain write was lost, as the contract
   permits ([result CSV](bench/results/2026-11-14-563cb94-soak-ovh-bhs-3vps-2h-0.4.2-rc.csv)).
-  The kill soak was last run on 0.6.0
-  ([benchmarks](docs/benchmarks.md#two-hours-on-060-two-apps-per-process)).
 - **Not yet**: weeks of real traffic, a run against AWS S3. What is left is on the [roadmap](ROADMAP.md).
 
 ### What it is good for today

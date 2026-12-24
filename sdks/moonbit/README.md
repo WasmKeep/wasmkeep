@@ -114,4 +114,4 @@ what `build.sh` needs, and Node.
 
 ## License
 
-Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is pre-alpha.
+Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is alpha.
