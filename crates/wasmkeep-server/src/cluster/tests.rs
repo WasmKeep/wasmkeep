@@ -1274,7 +1274,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
 }
 
 #[tokio::test]
-async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
+async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(600);
@@ -1288,20 +1288,18 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
         assert!(tokio::time::Instant::now() < deadline, "never published");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // Published, but peers may not have listed it yet.
-    assert_eq!(
-        a.not_ready(),
-        Some("cluster identity not published for a heartbeat period yet")
-    );
     let listed = a.membership.live_nodes().await.unwrap();
     assert_eq!(
         listed[0].cluster_address.as_deref(),
         Some("https://a.test:7443")
     );
     assert_eq!(listed[0].tls_pins, vec![tls.pin()]);
-    // Ready a period and a half after publishing (900 ms).
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    assert_eq!(a.not_ready(), None);
+    // Alone, so ready with its first listing (beside a live peer:
+    // `only_every_live_peers_answer_since_the_publication_counts`).
+    while let Some(why) = a.not_ready() {
+        assert!(tokio::time::Instant::now() < deadline, "{why}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // A node with an identity reaches TLS peers over TLS and the others
     // in plaintext; one without reaches everyone in plaintext.
