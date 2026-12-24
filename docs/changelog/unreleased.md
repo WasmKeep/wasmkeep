@@ -19,6 +19,9 @@
 
 ### Changed
 
+- **Fewer bucket reads for a busy actor behind a load balancer, and no `503` right
+  after it moves** for a request without a body, or a call
+  ([#988](https://github.com/WasmKeep/wasmkeep/pull/988)).
 - **A rollback makes a copy of the previous version current, under a new version
   id.** It takes as long as that copy inside the bucket, and ends with
   `FROM -> TO (deploy N), as version V`. Change a script that expects `TO` as the
