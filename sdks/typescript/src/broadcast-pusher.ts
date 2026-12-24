@@ -175,7 +175,9 @@ function idle(source: Source, result: RoundResult, now: number, safe: { head?: P
     {
         if (at && (h.e !== at.e || h.head !== at.n))
             keep(20);
-        else if (at && (safe.head?.e !== at.e || safe.head?.n !== at.n)) {
+        // By the number alone: a room that wakes opens an epoch, and that is no
+        // message whose poke could be lost.
+        else if (at && safe.head?.n !== at.n) {
             safe.head = at;
             keep(Math.min(SAFETY_ROUND, idleMs));
         }
@@ -212,8 +214,14 @@ export function definePusher(options: PusherOptions = {}): ActorDefinition {
             if (kept.at === undefined) {
                 const p = storedIdle();
                 kept.at = p ?? null;
-                if (p)
+                if (p) {
                     round.wakeAt(p);
+                    // It is stored as the pusher goes idle, with an alarm at most
+                    // SAFETY_ROUND later. If that alarm woke this instance, its
+                    // round is the safety round: not to be asked for again, by each
+                    // instance after the last, while the group is empty.
+                    safe.head = p;
+                }
             }
             const result = s ? s.run(round, room(), now) : round.run(room(), now);
             idle(room(), result, now, safe, options.idleMs ?? IDLE_ROUND, kept);
