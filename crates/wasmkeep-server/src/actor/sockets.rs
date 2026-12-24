@@ -75,7 +75,7 @@ impl ActorState {
                 // and sees it in `connections`; no other event does until accepted.
                 live.store.data_mut().opening = Some(conn);
                 let run = limit(
-                    self.limits.wall,
+                    live.ends,
                     self.held.as_ref(),
                     live.core
                         .call_on_websocket_open(&mut live.store, conn, &path),
@@ -144,7 +144,7 @@ impl ActorState {
                     return;
                 };
                 let run = limit(
-                    self.limits.wall,
+                    live.ends,
                     self.held.as_ref(),
                     live.core
                         .call_on_websocket_message(&mut live.store, conn, &msg),
@@ -193,7 +193,7 @@ impl ActorState {
                     return;
                 };
                 let run = limit(
-                    self.limits.wall,
+                    live.ends,
                     self.held.as_ref(),
                     live.core
                         .call_on_websocket_close(&mut live.store, conn, code, &reason),

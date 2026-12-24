@@ -891,6 +891,7 @@ pub(crate) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::turns::bounded;
 
     fn budget(turns: crate::LongTurns) -> Budget {
         Budget {
@@ -903,20 +904,22 @@ mod tests {
     /// a host's always does. A long event's waits, here until its cut.
     #[test]
     fn a_short_event_needs_no_turn() {
-        let turns = crate::LongTurns::new(1);
-        let _taken = turns.hold();
-        let budget = budget(turns);
-        let guest = &budget.guest;
-        // Cut from the start: waiting ends at once, by a stop.
-        guest.call.store(1, Ordering::Relaxed);
-        guest.cut.store(1, Ordering::Relaxed);
-        guest.cpu_deadline.store(u64::MAX / 2, Ordering::Relaxed);
-        guest.long_from.store(u64::MAX, Ordering::Relaxed);
-        assert!(budget.has_turn(), "it is short");
-        guest.long_from.store(0, Ordering::Relaxed);
-        assert!(!budget.has_turn(), "it is long");
-        guest.cpu_deadline.store(0, Ordering::Relaxed);
-        assert!(budget.has_turn(), "it is the host's");
+        bounded(|| {
+            let turns = crate::LongTurns::new(1);
+            let _taken = turns.hold();
+            let budget = budget(turns);
+            let guest = &budget.guest;
+            // Cut from the start: waiting ends at once, by a stop.
+            guest.call.store(1, Ordering::Relaxed);
+            guest.cut.store(1, Ordering::Relaxed);
+            guest.cpu_deadline.store(u64::MAX / 2, Ordering::Relaxed);
+            guest.long_from.store(u64::MAX, Ordering::Relaxed);
+            assert!(budget.has_turn(), "it is short");
+            guest.long_from.store(0, Ordering::Relaxed);
+            assert!(!budget.has_turn(), "it is long");
+            guest.cpu_deadline.store(0, Ordering::Relaxed);
+            assert!(budget.has_turn(), "it is the host's");
+        });
     }
 
     /// What a statement waited, on either clock, moves its limits.

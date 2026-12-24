@@ -578,38 +578,56 @@ fn names_reserved(sql: &str) -> bool {
     identifiers_starting(sql, RESERVED_PREFIX).next().is_some()
 }
 
-/// Whether `sql` is a `ROLLBACK` of the whole transaction: that word, with
-/// or without `TRANSACTION` after it. Read from the text: once an event's
-/// transaction is lost, none of the guest's SQL is prepared any more.
+/// The longest text read as a [`is_rollback`]: room for the comment that a
+/// library adds to each statement.
+const ROLLBACK_BYTES: usize = 256;
+
+/// Whether `sql` is a `ROLLBACK` of the whole transaction, `TRANSACTION` and
+/// its name after it or not. Read from the text: once an event's transaction
+/// is lost, none of the guest's SQL is prepared any more. This runs under none
+/// of the guest's limits, so a text that is long, or has a quoted name, is
+/// not one: it gets the answer of any other statement then.
 fn is_rollback(sql: &str) -> bool {
-    let mut words = Vec::with_capacity(3);
+    if sql.len() > ROLLBACK_BYTES {
+        return false;
+    }
     let mut rest = sql;
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{FEFF}');
-        if let Some(comment) = rest.strip_prefix("--") {
-            rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
-        } else if rest.is_empty() {
-            break;
-        } else {
-            let end = rest.find(|c: char| !c.is_ascii_alphabetic());
-            // A sign is a word of its own.
-            let end = end.map_or(rest.len(), |end| end.max(1));
-            let Some((word, after)) = rest.split_at_checked(end) else {
-                return false;
-            };
-            if words.len() == 3 {
-                return false;
-            }
-            words.push(word.to_ascii_uppercase());
-            rest = after;
+    if !next_word(&mut rest).eq_ignore_ascii_case("ROLLBACK") {
+        return false;
+    }
+    let mut word = next_word(&mut rest);
+    if word.eq_ignore_ascii_case("TRANSACTION") {
+        word = next_word(&mut rest);
+        let is_name = word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        if is_name && !word.eq_ignore_ascii_case("TO") {
+            word = next_word(&mut rest);
         }
     }
-    if words.last().is_some_and(|word| word == ";") {
-        words.pop();
+    if word == ";" {
+        word = next_word(&mut rest);
     }
-    words == ["ROLLBACK"] || words == ["ROLLBACK", "TRANSACTION"]
+    word.is_empty()
+}
+
+/// Takes the next word of `sql`, or sign, past white space and comments; an
+/// empty one at its end.
+fn next_word<'a>(sql: &mut &'a str) -> &'a str {
+    loop {
+        *sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{FEFF}');
+        if let Some(comment) = sql.strip_prefix("--") {
+            *sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            *sql = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else {
+            break;
+        }
+    }
+    let end = sql.find(|c: char| !c.is_ascii() || !ascii_identifier(c as u8));
+    // A sign is a word of its own.
+    let sign = sql.chars().next().map_or(0, char::len_utf8);
+    let (word, rest) = sql.split_at(end.map_or(sql.len(), |end| end.max(sign)));
+    *sql = rest;
+    word
 }
 
 /// Whether `sql` may rename something onto [`RESERVED_BARE`] itself. Only a
@@ -2760,6 +2778,7 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code
 
     use super::*;
+    use crate::turns::bounded;
 
     #[cfg(unix)]
     #[test]
@@ -2980,44 +2999,27 @@ mod tests {
         (open(config), turns, taken)
     }
 
-    /// Runs `f` on a thread of its own, for so long at most: a regression
-    /// that has it wait for good fails the test.
-    fn bounded(f: impl FnOnce() + Send + 'static) {
-        let (done, ended) = std::sync::mpsc::channel();
-        let ran = std::thread::spawn(move || {
-            f();
-            let _ = done.send(());
-        });
-        let ended = ended.recv_timeout(Duration::from_secs(20));
-        if ended == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            panic!("it waits for good");
-        }
-        ran.join().unwrap();
-    }
-
     /// While the app's only turn is taken, the statements of a short event,
     /// the host's, a capture and the end of an event go on.
     #[test]
     fn only_a_long_event_waits_for_a_turn() {
-        bounded(goes_on_without_a_turn);
-    }
-
-    fn goes_on_without_a_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut db, turns, _taken) = without_a_turn(&dir);
-        db.start_capture().unwrap();
-        db.exec("CREATE TABLE t (x)", &[]).unwrap();
-        let n: i64 = db
-            .internal(|conn| conn.query_row(&count_to(300_000), [], |r| r.get(0)))
-            .unwrap();
-        assert_eq!(n, 300_000);
-        // The host's, for an event that is long.
-        db.sql_cpu_used = crate::turns::LONG_AFTER;
-        db.set_meta("k", "v").unwrap();
-        assert!(db.take_changes().unwrap().is_some());
-        db.end_event().unwrap();
-        db.query("SELECT 1", &[]).unwrap();
-        assert_eq!(turns.waiting(), 0);
+        bounded(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, turns, _taken) = without_a_turn(&dir);
+            db.start_capture().unwrap();
+            db.exec("CREATE TABLE t (x)", &[]).unwrap();
+            let n: i64 = db
+                .internal(|conn| conn.query_row(&count_to(300_000), [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(n, 300_000);
+            // The host's, for an event that is long.
+            db.sql_cpu_used = crate::turns::LONG_AFTER;
+            db.set_meta("k", "v").unwrap();
+            assert!(db.take_changes().unwrap().is_some());
+            db.end_event().unwrap();
+            db.query("SELECT 1", &[]).unwrap();
+            assert_eq!(turns.waiting(), 0);
+        });
     }
 
     /// Each way in which a long event comes to need a turn: as its statement
@@ -3026,35 +3028,38 @@ mod tests {
     /// though it waited longer than a statement may run.
     #[test]
     fn a_long_event_waits_and_goes_on() {
-        let instr = "SELECT instr(printf('%.*c', 60000, 'a'), printf('%.*c', 30000, 'a') || 'b')";
-        for (name, sql, long) in [
-            ("a long statement", count_to(300_000), false),
-            ("the next statement", "SELECT 1".to_owned(), true),
-            ("one long step", instr.to_owned(), false),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut db, turns, taken) = without_a_turn(&dir);
-            if long {
-                db.sql_cpu_used = crate::turns::LONG_AFTER;
+        bounded(|| {
+            let instr =
+                "SELECT instr(printf('%.*c', 60000, 'a'), printf('%.*c', 30000, 'a') || 'b')";
+            for (name, sql, long) in [
+                ("a long statement", count_to(300_000), false),
+                ("the next statement", "SELECT 1".to_owned(), true),
+                ("one long step", instr.to_owned(), false),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut db, turns, taken) = without_a_turn(&dir);
+                if long {
+                    db.sql_cpu_used = crate::turns::LONG_AFTER;
+                }
+                let (answer, mut db) = std::thread::scope(|s| {
+                    let ran = s.spawn(move || (db.query(&sql, &[]), db));
+                    waiting(&turns, 1);
+                    std::thread::sleep(Duration::from_millis(1_500));
+                    assert_eq!(turns.waiting(), 1, "{name}: it did not wait");
+                    drop(taken);
+                    ran.join().unwrap()
+                });
+                answer.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                assert!(db.sql_cpu_used < Duration::from_secs(1), "{name}");
+                // It keeps the turn for its next statement; its end gives it back.
+                assert!(db.guest_stops.turn.lock().unwrap().is_some(), "{name}");
+                assert_ne!(db.guest_stops.began.load(Ordering::Relaxed), 0);
+                db.end_event().unwrap();
+                assert!(db.guest_stops.turn.lock().unwrap().is_none(), "{name}");
+                assert_eq!(db.guest_stops.began.load(Ordering::Relaxed), 0);
+                drop(turns.hold());
             }
-            let (answer, mut db) = std::thread::scope(|s| {
-                let ran = s.spawn(move || (db.query(&sql, &[]), db));
-                waiting(&turns, 1);
-                std::thread::sleep(Duration::from_millis(1_500));
-                assert_eq!(turns.waiting(), 1, "{name}: it did not wait");
-                drop(taken);
-                ran.join().unwrap()
-            });
-            answer.unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            assert!(db.sql_cpu_used < Duration::from_secs(1), "{name}");
-            // It keeps the turn for its next statement; its end gives it back.
-            assert!(db.guest_stops.turn.lock().unwrap().is_some(), "{name}");
-            assert_ne!(db.guest_stops.began.load(Ordering::Relaxed), 0);
-            db.end_event().unwrap();
-            assert!(db.guest_stops.turn.lock().unwrap().is_none(), "{name}");
-            assert_eq!(db.guest_stops.began.load(Ordering::Relaxed), 0);
-            drop(turns.hold());
-        }
+        });
     }
 
     /// An event past 5 ms is long for its next call, and its actor for the
@@ -3100,89 +3105,95 @@ mod tests {
     /// a turn, though nobody cut it yet.
     #[test]
     fn an_event_whose_time_is_over_is_as_cut() {
-        for waits in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut db, _turns, taken) = without_a_turn(&dir);
-            let taken = waits.then_some(taken);
-            db.event_ends_in(Duration::from_millis(100));
-            let cut = db.statement_cut();
-            let started = Instant::now();
-            let err = db.query(&count_to(30_000_000), &[]).unwrap_err();
-            assert!(
-                err.message.contains("event was ended"),
-                "waits: {waits}: {err:?}"
-            );
-            assert!(started.elapsed() >= Duration::from_millis(99));
-            assert!(started.elapsed() < Duration::from_millis(900), "{waits}");
-            assert!(db.event_is_over());
-            cut.finished();
-            db.end_event().unwrap();
-            // The next event has its own time.
-            assert!(!db.event_is_over());
-            let cut = db.statement_cut();
-            db.query("SELECT 1", &[]).unwrap();
-            cut.finished();
-            drop(taken);
-        }
+        bounded(|| {
+            for waits in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut db, _turns, taken) = without_a_turn(&dir);
+                let taken = waits.then_some(taken);
+                db.event_ends_in(Duration::from_millis(100));
+                let cut = db.statement_cut();
+                let started = Instant::now();
+                let err = db.query(&count_to(30_000_000), &[]).unwrap_err();
+                assert!(
+                    err.message.contains("event was ended"),
+                    "waits: {waits}: {err:?}"
+                );
+                assert!(started.elapsed() >= Duration::from_millis(99));
+                assert!(started.elapsed() < Duration::from_millis(900), "{waits}");
+                assert!(db.event_is_over());
+                cut.finished();
+                db.end_event().unwrap();
+                // The next event has its own time.
+                assert!(!db.event_is_over());
+                let cut = db.statement_cut();
+                db.query("SELECT 1", &[]).unwrap();
+                cut.finished();
+                drop(taken);
+            }
+        });
     }
 
     /// The `COMMIT` of a long event waits for a turn before it begins. Cut
     /// there, nothing of the transaction is written; given one, all of it.
     #[test]
     fn a_commit_that_waits_for_a_turn_is_cut_or_ends() {
-        type Commit = fn(&mut ActorDb, &str, &[SqlValue]) -> Result<u64, SqlError>;
-        let commits: [(&str, Commit); 3] = [
-            ("exec", ActorDb::exec),
-            ("exec-commit", ActorDb::exec_commit),
-            ("exec-durable", ActorDb::exec_durable),
-        ];
-        for (how, commit) in commits {
-            for cut_it in [true, false] {
-                let dir = tempfile::tempdir().unwrap();
-                let (mut db, turns, taken) = without_a_turn(&dir);
-                db.exec("CREATE TABLE t (x)", &[]).unwrap();
-                db.end_event().unwrap();
-                db.exec("BEGIN", &[]).unwrap();
-                db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
-                db.sql_cpu_used = crate::turns::LONG_AFTER;
-                let cut = db.statement_cut();
-                std::thread::scope(|s| {
-                    let waits = s.spawn(|| commit(&mut db, "COMMIT", &[]));
-                    waiting(&turns, 1);
-                    if cut_it {
-                        drop(cut);
-                        let err = waits.join().unwrap().unwrap_err();
-                        assert!(err.message.contains("event was ended"), "{how}: {err:?}");
-                    } else {
-                        drop(taken);
-                        waits.join().unwrap().unwrap();
-                        cut.finished();
-                    }
-                });
-                assert_eq!(db.end_event().unwrap(), cut_it, "{how}: rolled back");
-                let n = db.query("SELECT count(*) FROM t", &[]).unwrap();
-                let left = i64::from(!cut_it);
-                assert_eq!(n.values, vec![vec![SqlValue::Integer(left)]], "{how}");
+        bounded(|| {
+            type Commit = fn(&mut ActorDb, &str, &[SqlValue]) -> Result<u64, SqlError>;
+            let commits: [(&str, Commit); 3] = [
+                ("exec", ActorDb::exec),
+                ("exec-commit", ActorDb::exec_commit),
+                ("exec-durable", ActorDb::exec_durable),
+            ];
+            for (how, commit) in commits {
+                for cut_it in [true, false] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let (mut db, turns, taken) = without_a_turn(&dir);
+                    db.exec("CREATE TABLE t (x)", &[]).unwrap();
+                    db.end_event().unwrap();
+                    db.exec("BEGIN", &[]).unwrap();
+                    db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+                    db.sql_cpu_used = crate::turns::LONG_AFTER;
+                    let cut = db.statement_cut();
+                    std::thread::scope(|s| {
+                        let waits = s.spawn(|| commit(&mut db, "COMMIT", &[]));
+                        waiting(&turns, 1);
+                        if cut_it {
+                            drop(cut);
+                            let err = waits.join().unwrap().unwrap_err();
+                            assert!(err.message.contains("event was ended"), "{how}: {err:?}");
+                        } else {
+                            drop(taken);
+                            waits.join().unwrap().unwrap();
+                            cut.finished();
+                        }
+                    });
+                    assert_eq!(db.end_event().unwrap(), cut_it, "{how}: rolled back");
+                    let n = db.query("SELECT count(*) FROM t", &[]).unwrap();
+                    let left = i64::from(!cut_it);
+                    assert_eq!(n.values, vec![vec![SqlValue::Integer(left)]], "{how}");
+                }
             }
-        }
+        });
     }
 
     /// A panic in a guest's call leaves neither a turn nor the statement's
     /// limits behind, though the database lives on.
     #[test]
     fn a_panic_in_a_call_ends_its_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut db, turns, taken) = without_a_turn(&dir);
-        drop(taken);
-        db.sql_cpu_used = crate::turns::LONG_AFTER;
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = db.guest::<()>(|_| panic!("in the call"));
-        }));
-        assert!(panicked.is_err());
-        assert!(db.guest_stops.turn.lock().is_ok_and(|turn| turn.is_none()));
-        drop(turns.hold());
-        assert_eq!(db.deadline.load(Ordering::Relaxed), 0);
-        assert_eq!(db.guest_stops.cpu_deadline.load(Ordering::Relaxed), 0);
+        bounded(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, turns, taken) = without_a_turn(&dir);
+            drop(taken);
+            db.sql_cpu_used = crate::turns::LONG_AFTER;
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = db.guest::<()>(|_| panic!("in the call"));
+            }));
+            assert!(panicked.is_err());
+            assert!(db.guest_stops.turn.lock().is_ok_and(|turn| turn.is_none()));
+            drop(turns.hold());
+            assert_eq!(db.deadline.load(Ordering::Relaxed), 0);
+            assert_eq!(db.guest_stops.cpu_deadline.load(Ordering::Relaxed), 0);
+        });
     }
 
     /// A write that waits for its turn, in the guest's transaction or by
@@ -3191,51 +3202,53 @@ mod tests {
     /// and what the event had committed before stays and is captured.
     #[test]
     fn a_write_cut_as_it_waits_for_a_turn_wrote_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::StorageConfig::new(dir.path().join("a"));
-        config.long_turns = crate::LongTurns::new(1);
-        let turns = config.long_turns.clone();
-        let mut db = open(config.clone());
-        config.data_dir = dir.path().join("b");
-        let mut other = open(config);
-        for db in [&mut db, &mut other] {
-            db.start_capture().unwrap();
-            db.exec("CREATE TABLE t (x)", &[]).unwrap();
-            db.take_changes().unwrap();
-            db.end_event().unwrap();
-        }
-        let long = "INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
-                    SELECT x + 1 FROM c WHERE x < 300000) SELECT x FROM c";
-        for in_transaction in [false, true] {
-            let taken = turns.hold();
-            let cut = db.statement_cut();
-            if in_transaction {
-                db.exec("BEGIN", &[]).unwrap();
+        bounded(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = crate::StorageConfig::new(dir.path().join("a"));
+            config.long_turns = crate::LongTurns::new(1);
+            let turns = config.long_turns.clone();
+            let mut db = open(config.clone());
+            config.data_dir = dir.path().join("b");
+            let mut other = open(config);
+            for db in [&mut db, &mut other] {
+                db.start_capture().unwrap();
+                db.exec("CREATE TABLE t (x)", &[]).unwrap();
+                db.take_changes().unwrap();
+                db.end_event().unwrap();
             }
-            db.exec("INSERT INTO t VALUES (0)", &[]).unwrap();
-            let started = Instant::now();
-            std::thread::scope(|s| {
-                let waits = s.spawn(|| db.exec(long, &[]).unwrap_err());
-                waiting(&turns, 1);
-                other.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
-                assert!(other.take_changes().unwrap().is_some());
-                other.end_event().unwrap();
-                drop(cut);
-                let err = waits.join().unwrap();
-                assert!(err.message.contains("event was ended"), "{err:?}");
-            });
-            assert!(started.elapsed() < Duration::from_secs(1));
-            db.end_event().unwrap();
-            let captured = db.take_changes().unwrap().is_some();
-            assert_eq!(captured, !in_transaction);
-            let n = db.query("SELECT count(*) FROM t", &[]).unwrap();
-            let left = i64::from(!in_transaction);
-            assert_eq!(n.values, vec![vec![SqlValue::Integer(left)]]);
-            db.exec("DELETE FROM t", &[]).unwrap();
-            db.take_changes().unwrap();
-            db.end_event().unwrap();
-            drop(taken);
-        }
+            let long = "INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
+                    SELECT x + 1 FROM c WHERE x < 300000) SELECT x FROM c";
+            for in_transaction in [false, true] {
+                let taken = turns.hold();
+                let cut = db.statement_cut();
+                if in_transaction {
+                    db.exec("BEGIN", &[]).unwrap();
+                }
+                db.exec("INSERT INTO t VALUES (0)", &[]).unwrap();
+                let started = Instant::now();
+                std::thread::scope(|s| {
+                    let waits = s.spawn(|| db.exec(long, &[]).unwrap_err());
+                    waiting(&turns, 1);
+                    other.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+                    assert!(other.take_changes().unwrap().is_some());
+                    other.end_event().unwrap();
+                    drop(cut);
+                    let err = waits.join().unwrap();
+                    assert!(err.message.contains("event was ended"), "{err:?}");
+                });
+                assert!(started.elapsed() < Duration::from_secs(1));
+                db.end_event().unwrap();
+                let captured = db.take_changes().unwrap().is_some();
+                assert_eq!(captured, !in_transaction);
+                let n = db.query("SELECT count(*) FROM t", &[]).unwrap();
+                let left = i64::from(!in_transaction);
+                assert_eq!(n.values, vec![vec![SqlValue::Integer(left)]]);
+                db.exec("DELETE FROM t", &[]).unwrap();
+                db.take_changes().unwrap();
+                db.end_event().unwrap();
+                drop(taken);
+            }
+        });
     }
 
     /// A host statement has a deadline too, and stopping one inside a
@@ -3446,6 +3459,8 @@ mod tests {
             "/* of: x */ ROLLBACK -- done",
             "-- a\n--b\n rollback/**/transaction;",
             "\u{FEFF}ROLLBACK\n;\n",
+            "ROLLBACK TRANSACTION t1",
+            "rollback transaction _name; -- done",
         ] {
             assert!(is_rollback(sql), "{sql}");
         }
@@ -3454,6 +3469,11 @@ mod tests {
             ";",
             "ROLLBACK TO s",
             "ROLLBACK TRANSACTION TO s",
+            "ROLLBACK TRANSACTION TO",
+            "ROLLBACK TRANSACTION a b",
+            "ROLLBACK TRANSACTION 1",
+            "ROLLBACK t1",
+            "ROLLBACK2",
             "ROLLBACK; SELECT 1",
             "ROLLBACK;;",
             "COMMIT",
@@ -3467,6 +3487,10 @@ mod tests {
         ] {
             assert!(!is_rollback(sql), "{sql}");
         }
+        // No more of a text is read than this.
+        let padded = |n: usize| format!("ROLLBACK{}", " ".repeat(n - 8));
+        assert!(is_rollback(&padded(ROLLBACK_BYTES)));
+        assert!(!is_rollback(&padded(ROLLBACK_BYTES + 1)));
     }
 
     #[test]

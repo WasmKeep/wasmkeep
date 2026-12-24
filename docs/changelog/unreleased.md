@@ -20,6 +20,11 @@
   current version
   ([details](../deploy/upgrading-to-0.19.md#a-rollback-ends-on-a-new-version-id),
   [#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
+- **Long SQL of one app weighs less on the other apps of its node.** Past 5 ms of
+  SQL CPU, an event goes on in turns with the app's other long ones. It can take
+  longer when many run at once, and the wait counts in the event's wall time. The
+  apps still share the processors, and many events that are each short take no
+  turns ([how](../concepts.md#events), [#995](https://github.com/WasmKeep/wasmkeep/pull/995)).
 
 ### Fixed
 
@@ -32,3 +37,6 @@
 - **A rollback whose answer from the bucket was lost is no longer reported as
   failed.** Run again, it went two versions back
   ([#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
+- **An actor's start that fails no longer uses up the SQL budget of the next one.**
+  The actor's database is kept between the two, and so was what the first had used
+  ([#995](https://github.com/WasmKeep/wasmkeep/pull/995)).

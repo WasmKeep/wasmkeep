@@ -184,7 +184,8 @@ impl ActorState {
             self.retry_alarm().await;
             return;
         }
-        if let Err(e) = self.ensure_ready().await {
+        // Boxed: its future is most of this one.
+        if let Err(e) = Box::pin(self.ensure_ready()).await {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "alarm: actor not ready");
             self.timing.delivered(Delivered::Deferred);
             self.retry_alarm().await;
@@ -294,7 +295,7 @@ impl ActorState {
         // `on-init`'s, nor a later event's on this instance).
         live.store.data_mut().delivering_alarm = true;
         let run = limit(
-            self.limits.wall,
+            live.ends,
             self.held.as_ref(),
             live.core.call_on_alarm(&mut live.store),
         )

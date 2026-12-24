@@ -30,11 +30,30 @@ impl std::fmt::Display for Cut {
     }
 }
 
+/// When an event is to end. Read once, for all that stop it then: two clocks
+/// started one after the other would have it over for one and not the other.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Ends {
+    at: tokio::time::Instant,
+    wall: Duration,
+}
+
+impl Ends {
+    /// An event that begins now and may take `wall`.
+    pub(super) fn after(wall: Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        // Without an end, as good as: a year.
+        let year = Duration::from_secs(365 * 24 * 3600);
+        let at = now.checked_add(wall).unwrap_or_else(|| now + year);
+        Self { at, wall }
+    }
+}
+
 /// Runs a guest call under the wall-clock limit and, in a cluster, only
 /// while this node holds the actor's lease. Dropping the call stops the
 /// guest; callers treat a cut like a trap and discard the instance.
 pub(super) async fn limit<F: std::future::Future>(
-    wall: Duration,
+    ends: Ends,
     held: Option<&Held>,
     f: F,
 ) -> Result<F::Output, Cut> {
@@ -75,11 +94,11 @@ pub(super) async fn limit<F: std::future::Future>(
             None => std::future::pending().await,
         }
     };
-    limit_with_failure(wall, lease_gone, flag, f).await?
+    limit_with_failure(ends, lease_gone, flag, f).await?
 }
 
 async fn limit_with_failure<F: std::future::Future>(
-    wall: Duration,
+    ends: Ends,
     lease_gone: impl std::future::Future<Output = ()>,
     flag: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
     f: F,
@@ -103,9 +122,9 @@ async fn limit_with_failure<F: std::future::Future>(
             cut("replica");
             Err(Cut::Replica)
         }
-        r = tokio::time::timeout(wall, f) => r.map_err(|_| {
+        r = tokio::time::timeout_at(ends.at, f) => r.map_err(|_| {
             cut("wall");
-            Cut::Wall(wall)
+            Cut::Wall(ends.wall)
         }),
         () = lease_gone => {
             cut("lease");
@@ -557,11 +576,12 @@ impl ActorHost {
         }
     }
 
-    /// An event, or an instance's start, begins now and may take `wall`: its
-    /// SQL stops then, whether its cut has run yet or not.
-    pub(super) fn begins(&mut self, wall: Duration) {
+    /// An event, or an instance's start, begins: its SQL stops at `ends`,
+    /// whether [`limit`], given the same, has run by then or not.
+    pub(super) fn begins(&mut self, ends: Ends) {
         if let Some(db) = self.db.as_mut() {
-            db.event_ends_in(wall);
+            let now = tokio::time::Instant::now();
+            db.event_ends_in(ends.at.saturating_duration_since(now));
         }
     }
 
@@ -626,10 +646,11 @@ impl ActorHost {
                     f(db)
                 })
                 .await;
-            // The event's time is over: its cut is due, and no more of the
-            // guest is to run before it, to answer as if it were not.
+            // The event's time is over: no more of the guest is to run, to
+            // answer as if it were not. Its [`limit`] drops this future, now
+            // or when it gets to run.
             if self.db.as_ref().is_some_and(|db| db.event_is_over()) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                std::future::pending::<()>().await;
             }
             if let Some(cut) = cut {
                 cut.finished();
@@ -1656,7 +1677,7 @@ mod batched_failure_tests {
         };
         assert!(matches!(
             limit_with_failure(
-                Duration::from_secs(1),
+                Ends::after(Duration::from_secs(1)),
                 std::future::pending(),
                 Some(flag),
                 event
@@ -1682,7 +1703,7 @@ mod batched_failure_tests {
             };
             assert_eq!(
                 limit_with_failure(
-                    Duration::from_secs(1),
+                    Ends::after(Duration::from_secs(1)),
                     std::future::pending(),
                     Some(flag),
                     event

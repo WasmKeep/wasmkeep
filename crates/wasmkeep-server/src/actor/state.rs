@@ -214,17 +214,20 @@ pub(super) struct Live {
     pub(super) proxy: super::wasi3::Handler,
     /// The running event: when it started and its kind, for metrics.
     pub(super) event: Option<(std::time::Instant, &'static str)>,
+    /// When it is to end, or the last one was.
+    pub(super) ends: super::host::Ends,
 }
 
 impl Live {
     /// A new event: the full CPU budget, and its clock started. An event
     /// still open (one that ended without being recorded) is dropped, never
-    /// recorded later with a stale start.
-    /// It may take `wall`.
+    /// recorded later with a stale start. It may take `wall`: what runs it is
+    /// given [`Self::ends`].
     pub(super) fn start_event(&mut self, kind: &'static str, wall: Duration) {
         self.meter.reset_event(&mut self.store);
         self.event = Some((std::time::Instant::now(), kind));
-        self.store.data_mut().begins(wall);
+        self.ends = super::host::Ends::after(wall);
+        self.store.data_mut().begins(self.ends);
     }
 
     /// Records the running event once: its outcome (`failed` for a trap, a
@@ -1228,6 +1231,7 @@ impl ActorState {
             return None;
         };
         live.start_event("request", self.limits.wall);
+        let ends = live.ends;
         let proxy = match &live.proxy {
             super::wasi3::Handler::P2(proxy) => proxy,
             super::wasi3::Handler::P3(_) => {
@@ -1291,7 +1295,7 @@ impl ActorState {
             }
         };
         use super::routing::Ended;
-        let limited = limit(self.limits.wall, self.held.as_ref(), outcome).await;
+        let limited = limit(ends, self.held.as_ref(), outcome).await;
         let (result, ended) = match limited {
             Ok(Ok(())) => (Ok(()), (!answered).then_some(Ended::NoResponse)),
             Ok(Err(e)) => {
@@ -2294,12 +2298,13 @@ impl ActorState {
                 .map(|c| (Arc::clone(c), self.address.clone()));
             let (mut store, meter) = self.runtime.new_metered_async_store(host);
             let started = std::time::Instant::now();
-            store.data_mut().begins(self.limits.wall);
+            let ends = super::host::Ends::after(self.limits.wall);
+            store.data_mut().begins(ends);
             // Instantiation executes guest start functions, which can wait on
             // host I/O just like an event. Keep both the wall and ownership
             // guard active until all those functions return.
             let instance = match limit(
-                self.limits.wall,
+                ends,
                 self.held.as_ref(),
                 self.class.pre.instantiate_async(&mut store),
             )
@@ -2353,6 +2358,7 @@ impl ActorState {
                 }
             };
             self.live = Some(Live {
+                ends,
                 timing: Arc::clone(&self.timing),
                 store,
                 meter,
@@ -2395,7 +2401,7 @@ impl ActorState {
 
         live.start_event("init", self.limits.wall);
         let init = limit(
-            self.limits.wall,
+            live.ends,
             self.held.as_ref(),
             live.core.call_on_init(&mut live.store),
         )

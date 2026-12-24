@@ -197,15 +197,17 @@ WebSocket open, message or close, an alarm, or a call from another actor.
   large table ([security](security.md)).
 - **Long SQL takes turns.** Once an event's SQL has used 5 ms of CPU, it goes
   on in turns with the app's other long events, two at a time for each
-  processor. It takes longer when many run at once, and the wait counts in the
+  processor. An event normally keeps its turn from one statement to the next.
+  Between two, another that waits may take it after 1 ms, or at the end of its
+  20 ms. It takes longer when many run at once, and the wait counts in the
   event's wall time; no statement is refused for it. Short events do not wait
   for these turns, and the other apps of the node have their own: one app's
   long SQL weighs less on them, though they still share the processors.
 - **An app has a share of the node's threads for SQL:** 384 divided by the
   number of its apps, and 16 at least, so that past 24 apps busy ones can wait
   for each other. More calls than that at once wait. Actors whose last event
-  was long can take half of the share at most. That is a guess from the last
-  event: it leaves room for short ones, and promises them none.
+  was long, or whose current one already is, can take half of the share at most.
+  That leaves room for short events, and promises them none.
 - An event that traps or is stopped **fails**: a request gets a `500`, a
   transaction it left open is rolled back, and the actor's instance is
   discarded (the next event gets a fresh one, with the same database).

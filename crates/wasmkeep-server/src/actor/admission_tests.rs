@@ -973,17 +973,19 @@ async fn an_actor_with_long_alarms_is_likely_long() {
     }
 }
 
-/// A service whose only class runs long SQL in its start function, then
-/// traps. The flag says, from just before that SQL, whether the start's time
-/// was over 20 ms later.
+/// Whether a start's time was over before its SQL, what that came to, and that
+/// the guest went on after it.
+type Started = std::sync::mpsc::Receiver<Result<&'static str, String>>;
+
+/// A service whose only class runs long SQL in its start function, 20 ms
+/// after it began, then traps.
 fn fails_to_start(
     data: &std::path::Path,
     turns: &wasmkeep_storage::LongTurns,
     wall: Duration,
-) -> (ActorService, Arc<std::sync::atomic::AtomicBool>) {
+) -> (ActorService, Started) {
     use super::*;
-    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let was_over = Arc::clone(&over);
+    let (says, started) = std::sync::mpsc::channel();
     let runtime = crate::test_runtime();
     let component = r#"
         (component
@@ -1003,14 +1005,19 @@ fn fails_to_start(
     linker
         .root()
         .func_wrap_async("sql", move |mut store, (): ()| {
-            let over = Arc::clone(&was_over);
+            let says = says.clone();
             Box::new(async move {
                 let host = store.data_mut();
                 std::thread::sleep(Duration::from_millis(20));
-                let is_over = host.db.as_ref().is_some_and(|db| db.event_is_over());
-                over.store(is_over, std::sync::atomic::Ordering::Relaxed);
-                host.with_guest_db(|db| db.query(COUNT, &[]).unwrap())
-                    .await?;
+                let over = host.db.as_ref().is_some_and(|db| db.event_is_over());
+                let _ = says.send(Ok(if over { "over" } else { "in time" }));
+                let worker = says.clone();
+                host.with_guest_db(move |db| {
+                    let ran = db.query(COUNT, &[]);
+                    let _ = worker.send(ran.map(|_| "ran").map_err(|e| e.message));
+                })
+                .await?;
+                let _ = says.send(Ok("went on"));
                 Ok(())
             })
         })
@@ -1035,7 +1042,7 @@ fn fails_to_start(
             spread: false,
         }),
     );
-    (service, over)
+    (service, started)
 }
 
 /// A start that fails after long SQL leaves neither its turn nor its budget
@@ -1044,7 +1051,7 @@ fn fails_to_start(
 async fn a_failed_start_ends_its_sql() {
     let data = tempfile::tempdir().unwrap();
     let turns = wasmkeep_storage::LongTurns::new(1);
-    let (service, _) = fails_to_start(data.path(), &turns, Duration::from_secs(30));
+    let (service, started) = fails_to_start(data.path(), &turns, Duration::from_secs(30));
     let address = ActorAddress::new("default", "test", "sql").unwrap();
     for _ in 0..2 {
         let kept = service.inner.mailboxes.submit(&address, |state| {
@@ -1055,6 +1062,9 @@ async fn a_failed_start_ends_its_sql() {
             })
         });
         assert!(within(kept).await.unwrap(), "the database is kept");
+        assert_eq!(started.try_recv(), Ok(Ok("in time")));
+        assert_eq!(started.try_recv(), Ok(Ok("ran")));
+        assert_eq!(started.try_recv(), Ok(Ok("went on")));
         assert_eq!(turns.held(), 0);
     }
 }
@@ -1065,14 +1075,18 @@ async fn a_failed_start_ends_its_sql() {
 async fn sql_past_the_events_time_waits_for_its_cut() {
     let data = tempfile::tempdir().unwrap();
     let turns = wasmkeep_storage::LongTurns::new(1);
-    let (service, over) = fails_to_start(data.path(), &turns, Duration::from_millis(5));
+    let (service, started) = fails_to_start(data.path(), &turns, Duration::from_millis(5));
     let address = ActorAddress::new("default", "test", "sql").unwrap();
     let error = service.inner.mailboxes.submit(&address, |state| {
         Box::pin(async move { state.ensure_ready().await.unwrap_err() })
     });
     let error = within(error).await.unwrap();
     assert!(error.contains("retry"), "{error}");
-    assert!(over.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(started.try_recv(), Ok(Ok("over")));
+    // Its worker came to its end, and the guest did not go on.
+    let stopped = started.try_recv().unwrap().unwrap_err();
+    assert!(stopped.contains("event was ended"), "{stopped}");
+    started.try_recv().unwrap_err();
 
     let data = tempfile::tempdir().unwrap();
     let service = call_service(data.path(), 16, &[]);
@@ -1085,9 +1099,10 @@ async fn sql_past_the_events_time_waits_for_its_cut() {
             let live = state.live.as_mut().unwrap();
             live.start_event("request", Duration::ZERO);
             let host = live.store.data_mut();
-            let short = Duration::from_millis(300);
+            // Longer than a timer that would let the guest go on.
+            let late = Duration::from_millis(1500);
             let stopped = host.with_guest_db(|db| db.query(COUNT, &[]).is_err());
-            let early = tokio::time::timeout(short, stopped).await;
+            let early = tokio::time::timeout(late, stopped).await;
             host.drain_db().await.unwrap();
             host.db.as_mut().unwrap().end_event().unwrap();
             let next = host.with_guest_db(|db| db.query(COUNT, &[]).is_ok());

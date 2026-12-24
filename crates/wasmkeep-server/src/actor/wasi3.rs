@@ -208,9 +208,10 @@ impl ActorState {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };
+        let ends = live.ends;
         let outcome = serve(&mut live.store, service, req);
         let mut ended = None;
-        let result = match limit(self.limits.wall, self.held.as_ref(), outcome).await {
+        let result = match limit(ends, self.held.as_ref(), outcome).await {
             Ok(Ok(response)) => {
                 let _ = response_tx.send(Outcome::Served(response));
                 Ok(())
