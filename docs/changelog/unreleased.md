@@ -74,6 +74,10 @@
 
 ### Fixed
 
+- **On macOS, the command that `wasmkeep feed` prints to close an open output
+  works.** In 0.18.2 it was `chmod -R go= -- PATH`, which ends with an error on
+  macOS. It is now `chmod -R -- go= PATH`, right on Linux too
+  ([#1017](https://github.com/WasmKeep/wasmkeep/pull/1017)).
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a
   merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
   offered only the moment before, and refused the one after as too close to a
