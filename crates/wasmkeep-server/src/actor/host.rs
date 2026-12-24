@@ -330,7 +330,7 @@ impl ActorHost {
             && replica.backlog_empty()
             && alarm_index::may_delete(&previous, generation)
         {
-            super::alarm_delivery::delete_replaced(&cluster, &address, previous).await;
+            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous]).await;
         }
         Ok(Ok(changed))
     }
@@ -429,7 +429,7 @@ impl ActorHost {
         if let Some((cluster, address, previous, generation)) = retired
             && alarm_index::may_delete(&previous, generation)
         {
-            super::alarm_delivery::delete_replaced(&cluster, &address, previous).await;
+            super::alarm_delivery::delete_behind(&cluster, &address, vec![previous]).await;
         }
         Ok(Ok(()))
     }

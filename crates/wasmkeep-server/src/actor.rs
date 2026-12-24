@@ -868,6 +868,13 @@ impl ActorService {
             );
         }
         if let Some(cluster) = &self.inner.cluster {
+            // No actor runs any more: no DELETE is added to these.
+            if !cluster.alarm_deletes_done(deadline).await {
+                tracing::warn!(
+                    "shutdown: some replaced alarm entries were not deleted in time; each \
+                     stays until it is due, and keeps its actor from idle expiry until then"
+                );
+            }
             // Records parked by rooms that hibernated with sockets open
             // (ADR 0024): their sockets are closed; released like the rest.
             // Bounded: the node lease's `released` write frees what is left.

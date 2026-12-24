@@ -1609,6 +1609,15 @@ impl Cluster {
             .map(|_| ())
     }
 
+    /// Waits, until `deadline` at most, for the DELETEs of alarm entries
+    /// that go on behind their actors: `true` once none is under way. An
+    /// entry left would keep its actor from idle expiry until it is due.
+    pub(crate) async fn alarm_deletes_done(&self, deadline: tokio::time::Instant) -> bool {
+        let all = u32::try_from(ALARM_DELETES).unwrap_or(u32::MAX);
+        let all = self.alarm_deletes.acquire_many(all);
+        matches!(tokio::time::timeout_at(deadline, all).await, Ok(Ok(_)))
+    }
+
     /// Removes exactly `entry` of `address` from the index (absent is fine).
     /// Callers check the rules first: it is no longer named by the actor's
     /// replicated state (R2), and not from a newer owner (R3).

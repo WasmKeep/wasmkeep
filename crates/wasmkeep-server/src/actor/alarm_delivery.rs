@@ -742,7 +742,9 @@ impl ActorState {
             Some(Published { named, replaced }) => (Some(named), replaced),
             None => (None, None),
         };
-        self.retire_alarm_entry(replaced).await;
+        // Gone before the stale-hint clear that follows lists that time: it
+        // would find it and delete it again.
+        self.retire_alarm_entry_now(replaced).await;
         named
     }
 
@@ -750,10 +752,10 @@ impl ActorState {
     /// replicated: the database no longer names it (R2). Never one a newer
     /// owner wrote (R3; the entry came from this actor's own state, so that
     /// would be a bug). Judged here, on the actor's path; the DELETE itself
-    /// finishes behind it ([`delete_replaced`]).
+    /// finishes behind it ([`delete_behind`]).
     pub(super) async fn retire_alarm_entry(&mut self, stale: Option<Entry>) {
         if let Some((cluster, stale)) = self.retirable(stale).await {
-            delete_replaced(&cluster, &self.address, stale).await;
+            delete_behind(&cluster, &self.address, vec![stale]).await;
         }
     }
 
@@ -868,21 +870,8 @@ impl ActorState {
             alarm_index::entries_to_clear(hint, &listed, indexed.as_ref(), generation)
                 .into_iter()
                 .partition(|e| e.tag.is_none());
-        for stale in legacy {
-            if let Err(e) = cluster.delete_alarm_entry(&self.address, &stale).await {
-                tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "removing a stale alarm entry failed");
-            }
-        }
-        if !stale.is_empty() {
-            let (address, app) = (self.address.clone(), self.app_name.clone());
-            tokio::spawn(async move {
-                for stale in stale {
-                    if let Err(e) = cluster.delete_alarm_entry(&address, &stale).await {
-                        tracing::debug!(app = %crate::logging::named(&app), actor = %crate::logging::actor(&address), error = %e, "removing a stale alarm entry failed");
-                    }
-                }
-            });
-        }
+        delete_behind(&cluster, &self.address, legacy).await;
+        delete_behind(&cluster, &self.address, stale).await;
         true
     }
 
@@ -1037,25 +1026,37 @@ async fn delete_entry(cluster: &Cluster, address: &ActorAddress, entry: &Entry) 
     }
 }
 
-/// Removes `entry`, which the segment or snapshot that replaced it, in the
-/// bucket now, no longer names, without its actor waiting for the DELETE: as
-/// a batched hold's do on their upload task (ADR 0034, section 9; ADR 0009,
-/// amendment of 2026-12-23). A late one removes nothing newer: a tagged key
-/// is never written again (R1). Waited for as before when it is a legacy
-/// key, which a node of an older version may write again, and when
-/// [`crate::cluster::ALARM_DELETES`] of this app's are under way on this
-/// node: a bucket that answers none slows the actors down rather than piling
-/// them up.
-pub(super) async fn delete_replaced(cluster: &Arc<Cluster>, address: &ActorAddress, entry: Entry) {
+/// Removes `entries`, which no state in the bucket names any more, without
+/// their actor waiting for the DELETEs (ADR 0009, amendment of 2026-12-23; as
+/// a batched hold's do on their upload task, ADR 0034, section 9). A late one
+/// removes nothing newer: a tagged key is never written again (R1). Waited
+/// for when one is a legacy key, which a node of an older version may write
+/// again, and when [`crate::cluster::ALARM_DELETES`] such calls of this app
+/// are under way on this node: a bucket that answers none slows the actors
+/// down rather than piling them up. A clean stop waits for them
+/// ([`Cluster::alarm_deletes_done`]).
+pub(super) async fn delete_behind(
+    cluster: &Arc<Cluster>,
+    address: &ActorAddress,
+    entries: Vec<Entry>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let legacy = entries.iter().any(Entry::is_legacy);
     let room = Arc::clone(&cluster.alarm_deletes).try_acquire_owned();
-    let Some(room) = room.ok().filter(|_| !entry.is_legacy()) else {
-        delete_entry(cluster, address, &entry).await;
+    let Some(room) = room.ok().filter(|_| !legacy) else {
+        for entry in &entries {
+            delete_entry(cluster, address, entry).await;
+        }
         return;
     };
     let (cluster, address) = (Arc::clone(cluster), address.clone());
     let context = crate::traces::current();
     tokio::spawn(crate::traces::scope(context, async move {
-        delete_entry(&cluster, &address, &entry).await;
+        for entry in &entries {
+            delete_entry(&cluster, &address, entry).await;
+        }
         drop(room);
     }));
 }

@@ -665,23 +665,31 @@ section 9: it runs on the segment's upload task.
 - **The DELETE is decided where it was, and sent behind the actor.** The
   conditions are read on the actor's path as before: the segment that no
   longer names the entry is in the bucket (R2; its PUT acknowledged, or in a
-  tenure with a witness, ADR 0046, an empty backlog), the hold is still this
-  node's, and the entry is no newer owner's (R3). Then the actor goes on. At
-  an event's end, in a delivery that writes the true entry, in
-  `exec-durable` and in `flush`.
+  tenure with a witness, ADR 0046, an empty backlog), and the entry is no
+  newer owner's (R3). An upload is acknowledged only while the hold may still
+  act, so a lapsed lease sends no DELETE; one that lapses after that changes
+  nothing (R1). Then the actor goes on. At an event's end, in `exec-durable`
+  and in `flush`; the DELETEs of the stale-hint clear go the same way now,
+  within the same bound.
 - **A late DELETE is nothing new.** A tagged key is never written again (R1),
   so it can remove no entry but the one it was sent for, however late it
   lands and whoever owns the actor by then; a request that timed out could
   already land late. The stale-hint clear has sent its DELETEs this way since
-  the amendment of 2026-11-19.
+  the amendment of 2026-11-19. The sweep relies on no order either: it lists
+  what is due and delivers it, and an entry whose DELETE is under way costs at
+  most a delivery that finds nothing to run.
 - **Still waited for:** a legacy key, which a node of an older version may
-  write again, and the entry of an actor being deleted.
+  write again; the entry of an actor being deleted; and the one a delivery
+  replaces with the true entry, since a clear that lists that time follows.
 - **Bounded.** At most 64 such DELETEs of an app are under way on a node. Past that an
   actor waits for its own, as before: a bucket that answers none slows the
   actors down instead of piling requests up.
-- **What a stop leaves.** A process that ends drops the DELETEs under way, as
-  it did a batched class's: each leaves an entry no state names, which costs
-  one wake-up when it comes due and is then removed.
+- **What a stop leaves.** A clean stop waits for the DELETEs under way, within
+  its limit. A process that is killed drops them, as it did a batched class's.
+  Each leaves an entry no state names. It costs one wake-up when it comes due,
+  and until then idle expiry spares its actor, as any actor with an entry: an
+  alarm set a year out, then cleared just before the kill, keeps an actor that
+  should have expired for that year.
 
 Checked by cluster tests (`an_actor_does_not_wait_for_its_replaced_alarm_entry_to_go`,
 `a_replaced_alarm_entry_stays_until_its_segment_is_in_the_bucket`,
