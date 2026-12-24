@@ -10,7 +10,7 @@
 //! The store is opened as `wasmkeep serve` opens it: `from_env()` and the
 //! bucket's name. `steady` reads one object 5 times a second, one at a time;
 //! `burst` keeps 24 reads in flight for 10 s, 15 s and 110 s after each death
-//! of a node. A death is what `node.py` says at a `--watch` address (`down`).
+//! of a node (`--watch` every node, so that all probes count alike). A death is what `node.py` says at a `--watch` address (`down`).
 //! Deaths are counted from 0; with `--turn N` the bursts run at every third
 //! death (N, N + 3, ...). With `--quiet-turn N`, `steady` stops from those
 //! deaths to the next.
@@ -210,7 +210,8 @@ async fn main() {
     let bursts = args.burst;
     let watch = args.watch.clone();
     tokio::spawn(async move {
-        let mut was = vec![false; watch.len()];
+        // Down before it was ever seen up is not a death.
+        let mut was = vec![true; watch.len()];
         loop {
             for (i, address) in watch.iter().enumerate() {
                 let Some(is) = down(address).await else {
