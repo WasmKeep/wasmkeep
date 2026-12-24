@@ -133,7 +133,7 @@ struct AssetsCollectArgs {
 
 fn assets_collect(args: AssetsCollectArgs) -> anyhow::Result<()> {
     let (store, prefix) = open_bucket(&args.bucket)?;
-    let deletes = wasmkeep_cli::open_collector_store(&args.bucket)?;
+    let deletes = wasmkeep_cli::open_bucket_once(&args.bucket)?;
     assets_collect_in(args, store, deletes, &prefix)
 }
 

@@ -918,6 +918,9 @@ impl Store for Timed<'_> {
     async fn delete(&self, key: &str) -> Result<(), BucketError> {
         Store::delete(&self.inner, key).await
     }
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+        crate::store::Store::delete(self, key).await
+    }
 }
 
 /// Rounds a round period apart until one ends a sweep; each checked
@@ -1474,5 +1477,8 @@ impl Store for Failing<'_> {
     }
     async fn delete(&self, key: &str) -> Result<(), BucketError> {
         Store::delete(&self.timed, key).await
+    }
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+        crate::store::Store::delete(self, key).await
     }
 }

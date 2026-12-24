@@ -33,6 +33,8 @@ struct Shared {
     max_connections: usize,
     process: Arc<wasmkeep_server::NodeProcess>,
     store: Arc<dyn object_store::ObjectStore>,
+    /// The same bucket, by a client that repeats no request.
+    store_once: Arc<dyn object_store::ObjectStore>,
     prefix: String,
     bucket: String,
     /// Presigns downloads when the start proof passed, once per process
@@ -164,6 +166,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         max_connections: effective.public_connections,
         process: supervisor.process(),
         store,
+        store_once: wasmkeep_cli::open_bucket_once(&bucket)?,
         prefix,
         bucket: bucket.clone(),
         egress_limits: wasmkeep_server::egress::NodeLimits::shared_by(file.apps.len()),
@@ -431,6 +434,7 @@ async fn start_runtime(
     config.max_unsent_age = std::time::Duration::from_millis(args.max_unsent_age_ms);
     config.front_env = front_env;
     let mut cluster = ClusterConfig::new(&node_id, &advertise, Arc::clone(&shared.store));
+    cluster.store_once = Some(Arc::clone(&shared.store_once));
     cluster.prefix = shared.prefix.clone();
     cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
     cluster.idle_compaction = !args.no_idle_compaction;

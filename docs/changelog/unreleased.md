@@ -81,3 +81,9 @@ Two things about `wasmkeep actor restore` are not fixed in 0.18:
   that its new node fetches those writes.
 
 0.19 closes both.
+- **An actor created again right after its last traces were removed keeps what it
+  writes.** A day after an actor was deleted, a node removes its ownership record. If
+  the bucket's answer to that last request was lost, or was a 5xx, the bucket client
+  sent it again, and could erase the record of the same actor created anew in between:
+  two nodes could then hold it, and writes already acknowledged were lost. Since
+  0.15.0.

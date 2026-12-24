@@ -161,6 +161,9 @@ pub struct ClusterConfig {
     pub advertise: String,
     /// The shared bucket (S3, R2, MinIO, ...).
     pub store: Arc<dyn ObjectStore>,
+    /// The same bucket, by a client that repeats no request: for a DELETE of a key
+    /// that is written again. `None`: [`Self::store`] is such a client, or in memory.
+    pub store_once: Option<Arc<dyn ObjectStore>>,
     /// Key prefix in the bucket, so several clusters can share one.
     pub prefix: String,
     /// Lease timing.
@@ -382,6 +385,7 @@ impl ClusterConfig {
             node_id: node_id.into(),
             advertise: advertise.into(),
             store,
+            store_once: None,
             prefix: String::new(),
             lease: LeaseConfig::default_safe(),
             heartbeat: DEFAULT_HEARTBEAT,
@@ -1119,7 +1123,12 @@ impl Cluster {
         let store = crate::counted_store::counted(Arc::clone(&config.store));
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
-        let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone());
+        let store_once = config.store_once.as_ref().map_or_else(
+            || Arc::clone(&store),
+            |once| crate::counted_store::counted(Arc::clone(once)),
+        );
+        let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone())
+            .with_once(store_once);
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
             return Err(crate::Error::LeaseTiming(format!(
