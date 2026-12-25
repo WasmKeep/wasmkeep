@@ -52,6 +52,9 @@ impl Server {
 async fn start(data: &Path, wasm: &[u8]) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
+        // What is asked here is what an SDK answers, not how fast: 2,000 queries in one
+        // event take some 10 ms of the budget, and five times as much on a slow runner.
+        cpu_budget: Duration::from_secs(1),
         ..RuntimeConfig::default()
     })
     .unwrap();

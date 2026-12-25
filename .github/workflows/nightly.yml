@@ -27,7 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: madsim-release
-      - run: cargo test -p wasmkeep-sim --locked --release --target-dir target/madsim
+      - run: cargo test -p wasmkeep-sim --locked --release --no-fail-fast --target-dir target/madsim
 
   # The restores of a sharded map (ADR 0058), at ten times the size of a pull
   # request and in another part each night. Each test prints the part and the
