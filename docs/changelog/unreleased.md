@@ -10,6 +10,9 @@
   during the upgrade, with a 0.18 command either
   ([what to change](../deploy/upgrading-to-0.19.md#actor-restore),
   [#992](https://github.com/WasmKeep/wasmkeep/pull/992)).
+- **`wasmkeep actor restore` of a 0.18 command is refused by nodes of 0.19,** with the
+  reason. Upgrade the command with the nodes, and let every restore end before you go
+  back to 0.18.
 - **Names that start with `WASMKEEP_HOST_` are the host's.** `deploy --config`,
   `--requires`, `--env`, `--front-env`, `[dev] env` and `secrets set` refuse one: a
   node with one in such a file does not start. A value that a running app has under
@@ -398,3 +401,9 @@
   itself may have made it.** The bucket had answered it with an error and refused the
   repeat. It is `unavailable` now: read the file before you write it again
   ([writing over a file](../files.md#writing-over-a-file)).
+- **What `wasmkeep actor restore` answers holds.** One that ended as "conflict" or "refused" cannot come
+  into effect afterwards, and one that ran is not told as either, also when nodes are lost on the way,
+  answers of the bucket get lost, or a second restore follows at once. One object for each request holds
+  what became of it, and only one node at a time can change it.
+- `wasmkeep actor restore --at` of an actor with `writes = "peer-held"` is refused if a write from before
+  that moment was not in the bucket yet: ask again. Before, that write was gone after the restore.

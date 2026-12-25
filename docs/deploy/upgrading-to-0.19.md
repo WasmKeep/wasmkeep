@@ -147,6 +147,8 @@ not with a 0.18 command either.
   last node is upgraded.
 - **Once every node runs 0.19, `actor restore` of a 0.18 command is refused,** and says
   why. Upgrade the command with the nodes, on every machine that you run it from.
+- **`actor delete` of a 0.18 command goes on working,** but upgrade it too: about one in 6,000
+  of its requests is taken for one from long ago, and ends without deleting anything. Ask again.
 - **Before you go back to 0.18, let every restore end.** 0.18 does not read what 0.19
   writes about a request, and would carry one out again that had ended.
 
