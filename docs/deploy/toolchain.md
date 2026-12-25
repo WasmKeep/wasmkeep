@@ -12,7 +12,7 @@ version: use the image of the version your nodes run. The examples below
 set it once:
 
 ```bash
-v=0.18.6   # the version your nodes run, 0.4.2 or later
+v=0.18.7   # the version your nodes run, 0.4.2 or later
 ```
 
 ## What is in it
