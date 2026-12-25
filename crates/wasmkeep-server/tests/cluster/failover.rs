@@ -195,7 +195,11 @@ async fn a_failover_is_counted_and_a_hand_off_is_not() {
     // Hand-off: a hibernates the actor and releases its lease; b takes it.
     let r = send(a.addr, "POST", "/actor/t/handed/durable", "").await;
     assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Waited for in the bucket, not timed (#553).
+    eventually("a released handed", async || {
+        holder(&shared, "t", "handed").await.is_none()
+    })
+    .await;
     let r = send(b.addr, "GET", "/actor/t/handed/durable", "").await;
     assert_eq!((r.status, r.node.as_deref()), (200, Some("b")));
     assert_eq!(failovers().await, 0, "a released the lease");

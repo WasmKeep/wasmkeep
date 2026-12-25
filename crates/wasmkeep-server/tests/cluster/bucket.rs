@@ -820,7 +820,10 @@ async fn a_deleted_actor_stays_deleted_on_another_node() {
     assert_eq!((r.body.trim(), r.node.as_deref()), ("0", Some("a")));
     let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
     assert_eq!(r.body.trim(), "1");
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    eventually("a released x", async || {
+        holder(&store, "t", "x").await.is_none()
+    })
+    .await;
     let r = send(b.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!(
         (r.status, r.body.trim(), r.node.as_deref()),
