@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.19.0 (2026-12-25)
+
 - **Breaking:** go through the table of the [upgrade page](docs/deploy/upgrading-to-0.19.md) first. `actor restore` needs every node on 0.19 and the actor then waits 31 seconds, names that start with `WASMKEEP_HOST_` are refused, and a single server's data directory no longer joins a cluster by itself.
 - What a restore, a delete, a rollback or a file write answers holds, also when a node or an answer of the bucket is lost at the wrong moment. SQL limits now stop a statement inside one row and one sort.
 - After a clean stop, a node of a cluster of three was ready in 4 seconds instead of 20. `wasmkeep serve --project` puts a project on one server without a bucket.
 - 0.19 is the last version that takes over apps from older ones: finalize each app at 0.19 before you install 0.20.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.19.0.md)
 
 ## 0.18.7 (2026-12-25)
 
@@ -168,16 +172,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.15.0.md)
 
-## 0.14.1 (2026-12-11)
-
-- Restoring an app, or deploying a deleted one again, no longer conflicts with the removal of its old versions, once every `wasmkeep` command you use is 0.14.1 or later.
-- The log shows when an actor starts on a node and how long it took.
-- `wasmkeep dev` can run actors built for WASI 0.3 (experimental).
-
-[Full notes](docs/changelog/0.14.1.md)
-
 ## Older versions
 
+- [0.14.1](docs/changelog/0.14.1.md) (2026-12-11): Restoring an app, or deploying a deleted one again, no longer conflicts with the removal of its old versions, once every `wasmkeep` command you use is 0.14.1 or later.
 - [0.14.0](docs/changelog/0.14.0.md) (2026-12-11, breaking): The Go SDK needs Go 1.27.1 or newer, and TinyGo 0.43 or newer. Apps can connect to Redis and Valkey.
 - [0.13.1](docs/changelog/0.13.1.md) (2026-12-10, breaking): Read an HTTP response in the event that sent the request, and pass at most 32 MiB to one SQL call. Deleting an actor erases its data once more after 30 seconds, in case a late upload brought it back.
 - [0.13.0](docs/changelog/0.13.0.md) (2026-12-08, breaking): An outbound HTTP request ends with the event that sent it, and in Go, `Body()` and `Text()` panic when a request's body was cut short. Apps can connect to PostgreSQL through a pool the node keeps, without seeing the database's URL.
