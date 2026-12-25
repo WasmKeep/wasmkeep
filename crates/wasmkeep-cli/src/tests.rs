@@ -596,8 +596,9 @@ fn actor_delete_writes_its_request_and_waits_for_it() {
     // No such actor, by the node's look.
     let e = run_with(".absent").unwrap_err();
     assert!(e.contains("no such actor"), "{e}");
-    // One node found nothing, another then carried it out.
-    run_with(".absent .done").unwrap();
+    // One node carried it out, another that came later found nothing. In that
+    // order: a look between the two writes sees the first alone.
+    run_with(".done .absent").unwrap();
     // Carried out: done; outcomes remain readable for resumed waiters.
     run_with(".done").unwrap();
     assert!(requests(&store).iter().any(|key| key.ends_with(".done")));
