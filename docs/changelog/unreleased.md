@@ -387,3 +387,5 @@
 - **A node that was started while the one before it still ran could follow it too early,** if that one
   renewed its lease and stopped between two looks, about 1.5 s apart, of the new one. It now waits in
   full from the last change that it sees.
+- A node that stood still for a moment right after its start could accept a call between nodes that was
+  signed for the process before it.
