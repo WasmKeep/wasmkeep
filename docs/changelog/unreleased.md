@@ -8,7 +8,8 @@
 
 - **`wasmkeep actor restore` needs every node of the app on 0.19,** stopped nodes included, and nodes
   of 0.19 refuse the 0.18 command. The restored actor answers `503` for about 31 s before it runs
-  again: no call it sent before can still arrive then. Restore no single actor during the upgrade
+  again: no call that it sent to another actor before can still arrive then. Restore no single actor during
+  the upgrade
   ([what to change](../deploy/upgrading-to-0.19.md#actor-restore)).
 - **Names that start with `WASMKEEP_HOST_` are the host's.** `deploy --config`, `--requires`, `--env`,
   `--front-env`, `[dev] env` and `secrets set` refuse one, and a node with one in such a file does not
@@ -22,7 +23,8 @@
   ([details](../deploy/upgrading-to-0.19.md#a-rollback-ends-on-a-new-version-id)).
 - **`wasmkeep actor delete` refuses more:** the keeper or a directory of a sharded map while an actor
   that it names is still there, and any actor that it cannot read. `--accept-orphans` deletes it all the
-  same: a script may need it ([deleting one actor](../cluster-operations.md#deleting-one-actor)).
+  same, and can leave rows in the bucket that nobody finds; better delete the actors it names first. A job
+  without the right to read them, or without `--secrets-key` for an encrypted app, needs the option ([deleting one actor](../cluster-operations.md#deleting-one-actor)).
 - **`cluster verify` ends with 1 for an actor that waits for a lost witness,** since nobody serves it
   before you act ([what changes for a job](../deploy/upgrading-to-0.19.md#cluster-verify-ends-with-1-for-an-actor-that-is-down)).
   It also needs GET on `state/<tenant>/<app>/actors/` without `--deep`, and ends with 2 where that is
@@ -33,7 +35,8 @@
 - `backup list` and `backup verify` print which version wrote a run: change a script that matches the end
   of a line of `list` or the first line of `verify`.
 - `serve` and `dev` lock their app's part of the data directory. Two servers of components without a
-  project file are one app, `default/default`: on one machine, give each its own `--data-dir`.
+  project file are one app, `default/default`: on one machine, give each its own `--data-dir`. The second one
+  is refused after 5 s.
 
 ### What the next version will ask
 
@@ -49,10 +52,10 @@
 
 - **`wasmkeep serve --project PATH` puts a project on one server without a bucket.** Copy
   `wasmkeep.toml` and the built components, and start it. The app's rules are the file's, so a class
-  without `access` is closed. With a bucket the app begins empty: decide before there is data that
-  matters ([one server](../deploy/single-node.md)).
+  without `access` is closed. It refuses `expire-after-idle` and `writes = "peer-held"`, which need a
+  bucket. With a bucket later, the app begins empty: decide before there is data that matters ([one server](../deploy/single-node.md)).
 - **[Your first hour](../tutorials/first-actor.md):** one page from the download to a restored backup, in
-  Rust or TypeScript, with nothing to clone. Every command on it is run nightly. Also new:
+  Rust or TypeScript, with nothing to clone. Its steps are run nightly. Also new:
   [what it costs to run](../deploy/cost.md).
 - **An actor can tell that it was restored:** `env.get("WASMKEEP_HOST_INCARNATION")` answers its
   [incarnation](../concepts.md#incarnations), which changes with each restore, from every SDK that reads
@@ -60,7 +63,7 @@
 - **`wasmkeep deploy --replace-lost-version`** replaces a current version whose manifest or configuration
   is gone from the bucket, and keeps the app's actors and files. Before, every deploy and rollback was
   refused ([how](../cluster-deploying.md#when-the-current-version-is-lost)).
-- **Actors in Goose and in Blood (experimental):** SDKs, counters and pinned installers
+- **Actors in Goose and in Blood (experimental):** SDKs, counters and installers, for Goose v2026.6 and Blood 0.0.22
   ([Goose](../../sdks/goose/README.md), [Blood](../../sdks/blood/README.md)). Storage, alarms and outbound
   HTTP; no WebSockets, actor calls or pattern clients yet ([tiers](../languages.md)).
 - The [Watch example](../../examples/watch/README.md) has a second app: a private board behind a log-in,
@@ -72,9 +75,10 @@
 - **Preparation for state encrypted in the bucket.** No release encrypts an app yet, and 0.19 serves no
   encrypted app. `cluster verify`, `backup create` and `backup verify` can read one with `--secrets-key`,
   its backup is a run of format 3, which an older `wasmkeep` refuses, and
-  `wasmkeep cluster diagnose --app TENANT/APP` says whether each node is ready for it
-  ([before you encrypt](../deploy/encrypted-state.md)). `backup restore` and `actor restore` look for its
-  keys: where the credentials may not read `formats/<tenant>/<app>/state-keys/`, they warn.
+  `wasmkeep cluster diagnose --app TENANT/APP`, run on each node, says whether that one is ready for it
+  ([before you encrypt](../deploy/encrypted-state.md)). `backup restore` and `actor restore` read
+  `formats/<tenant>/<app>/state-keys/`: where the credentials may not, they warn, and refuse if nobody can tell
+  whether the app was encrypted.
 
 ### Sharded maps (preview)
 
@@ -88,13 +92,18 @@
   begins no split or merge while the directory's class is in TypeScript or of an older SDK; `check` says
   so ([the order](../deploy/upgrading-to-0.19.md#an-app-with-a-sharded-map-in-rust)).
 - `Admin::repair` compares rows first, and stops with a list if the map would leave newer ones behind:
-  export them, then `Admin::repair_accepting`. `Admin::advice` says what to do about a report of `check`,
+  export them, then `Admin::repair_accepting`. It says where a class of an older SDK cannot compare. `Admin::advice` says what to do about a report of `check`,
   one step at a time. The TypeScript SDK's `shard.Admin` does the same; `repair` of Go, Python, C and Zig
   refuses for a keeper that was put back.
-- After restoring a whole app, hold its maps and run `repair`: they serve nothing until then.
+- After restoring a whole app, hold its maps and run `repair`: with Rust classes of 0.19 they serve nothing
+  until then. Others go on, and can serve one range twice.
 - `actor restore` refuses to put a shard or a directory back to before a split or a merge that moved its
-  rows, also where it cannot tell, and offers the first good moment after it. `--accept-old-rows`
-  restores all the same; `--accept-lost-writes` does not cover it.
+  rows, also where it cannot tell, and offers the first good moment after it if the keeper's list, which has
+  256 places, still shows one. `--accept-old-rows` restores all the same, and is asked for each time where the
+  classes are in TypeScript or of an older SDK; `--accept-lost-writes` does not cover it. Either can cost data.
+- **Until a restore is done, run no `repair` and no `clear_aside`, and deploy nothing.** The node refuses the
+  restore after most of these, but it does not notice a `clear_aside` with `Drop`
+  ([why](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 - For an app with its own store on `shard::node`: `AsideHow::Drop` has a second field, `of`, the
   incarnation that you read the rows from, and an `Env` of its own must answer
   `var("WASMKEEP_HOST_INCARNATION")`.
@@ -102,9 +111,9 @@
 ### Changed
 
 - **A restarted node is ready sooner.** After a clean stop it no longer waits 15 s for its earlier lease,
-  and it asks its peers whether they trust its new certificate instead of waiting: 4.1 s instead of 19.7 s
-  in a cluster of three with a bucket 90 ms away ([measured](../benchmarks.md#restarting-a-node-of-three)).
-  The node that stops must run 0.19 too, so the upgrade itself waits once more, as does a node after a crash
+  and it asks its peers whether they trust its new certificate instead of waiting: 4.1 s instead of 19.7 s,
+  measured in a cluster of three with a bucket 90 ms away ([measured](../benchmarks.md#restarting-a-node-of-three)).
+  The node that stops must run 0.19 too, so the upgrade itself waits once more, as does a node after a crash or a stop that left something unfinished
   ([when a node waits](../cluster.md#flags)).
 - **Actors come back sooner after a busy node dies:** with 40 actors at once and a bucket 90 ms away, an
   actor took a write again after 16 s instead of 20 s
@@ -113,9 +122,9 @@
   until it is.
 - An actor that waits for a lost witness is named by `cluster verify`, and `actor where` says for which
   node it waits and which command ends the wait. `actor accept-loss` shows what it gives up and asks at a
-  terminal; `--yes` answers for you ([how to end the wait](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+  terminal; `--yes` answers for you, and a script without a terminal is not asked, as before ([how to end the wait](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - An actor that sets its alarm again no longer makes its next event wait for the old index entry to be
-  deleted, and deleting an actor no longer makes a second node load it.
+  deleted (classes with `strict` writes), and deleting an actor no longer makes a second node load it.
 - Every option of `wasmkeep --help` says what it does, and a port that is taken is named with the option
   that chooses another.
 - `wasmkeep new` writes a counter that answers once its write is durable, and pins the Rust SDK to its
@@ -124,8 +133,8 @@
 - A database that a restore sets aside is named `<name>.db.replaced.<n>`, `n` being the time in
   milliseconds.
 - [What "saved" means](../what-saved-means.md) says when a node closes a connection without an answer, and
-  [failover and scaling](../failover-and-scaling.md) when a `503` may be sent again: with `Retry-After` the
-  request did not run, so that is safe for a write too.
+  [failover and scaling](../failover-and-scaling.md) when a `503` may be sent again: one of the node itself
+  with `Retry-After` means that the request did not run. One of the app or of a proxy says nothing of that.
 - WasmKeep is alpha: [what it is good for today](../../README.md#what-it-is-good-for-today) and
   [the way to 1.0](../../ROADMAP.md#the-way-to-10).
 
@@ -135,17 +144,21 @@
 
 - **What `wasmkeep actor restore` answers holds.** One that ended as "conflict", "refused" or "absent"
   cannot come into effect afterwards, and one that ran is not told as either, also when nodes or answers of
-  the bucket are lost on the way. It is refused, or changes nothing, in more cases where it could have taken
-  newer writes with it: beside a deploy, a repair or a second restore, by a backup from a machine whose clock
-  was fast, and for a `peer-held` class whose earlier write was not in the bucket yet
+  the bucket are lost on the way. **If the command itself fails or is stopped, ask with `--resume ID` what became
+  of it, and do not ask for another restore before you know:** the first can still run, for up to 50 minutes.
+  It is refused, or changes nothing, in more cases where it could have taken newer writes with it
   ([restoring one actor](../deploy/backup-and-restore.md)).
+- **`actor restore --from` no longer trusts the clock of the machine that made the backup,** for backups made by
+  0.19. An older one is still judged by that clock: if it was fast, a shard can go back to before its rows moved.
 - **A whole-app restore in place can no longer lose an alarm, or part of a restored history, to a late
   delete or upload** of a node that lost its lease, once every node runs 0.19. Stop older nodes before you
-  restore ([the wait before a restore](../deploy/backup-and-restore.md#what-the-restore-waits-for)).
+  restore, and after a crash of one give a large upload its time
+  ([the wait before a restore](../deploy/backup-and-restore.md#what-the-restore-waits-for)).
 - **A write over a file can no longer be undone by an earlier one** whose answer was lost, nor by a server
-  that lost the actor in the middle of the write. Writing over a file that this node did not write last costs
-  one request more. A conditional write that may have happened is `unavailable`, no longer `conflict`: read
-  the file before you write it again ([writing over a file](../files.md#writing-over-a-file)).
+  that lost the actor in the middle of the write. This holds for files of up to 16 MiB, once every node runs 0.19;
+  [what is not covered](../files.md#writing-over-a-file) names the rest, deletes among them. Writing over a file
+  that this node did not write last costs one request more. A conditional write that may have happened is
+  `unavailable`, no longer `conflict`: read the file before you write it again.
 - **A late delete of an old version can no longer break the version an app runs,** and a rollback whose
   answer was lost is no longer reported as failed: run again, it went two versions back. A rollback can no
   longer end without its static files, and a deploy whose list of names, classes and rules is over 1 MiB is
@@ -164,11 +177,12 @@
   `x-wasmkeep-outcome: unknown`.
 - **A request sent right after a write that was cut or failed was often refused** with `503`. It now waits
   for the node to finish giving the actor up, at most 1 s.
-- **An actor of a `peer-held` class that writes all the time gets its snapshots:** after a node's loss about
-  64 writes are replayed, where it could be more than a thousand
+- **An actor of a `peer-held` class that writes all the time gets its snapshots,** about every 64 writes:
+  after a node's loss it could have more than a thousand to replay. A bucket slower than the writes still delays
+  them
   ([every node must run 0.18.5 first](../deploy/upgrading-to-0.19.md#an-app-with-a-peer-held-class)).
 - **Moving actors, and draining a node:** an actor moved twice in a row stays where the last `actor move` sent
-  it, a withdrawn drain releases nothing more, a slow "retry" of the target no longer ends a move, and
+  it, a withdrawn drain begins no further release, a slow "retry" of the target no longer ends a move, and
   `cluster drain` no longer says `drained` while a release is still being sent.
 - A node that starts while the one before it still runs waits in full from the last change that it sees, and
   a request forwarded to a node that is just starting no longer fails because its certificate is new.

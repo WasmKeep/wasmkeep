@@ -14,24 +14,25 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.19 is the current line.** It adds no feature you have to learn: it makes what is there hold when nodes,
-answers of the bucket or the process itself are lost at the wrong moment.
+**0.19 is the current line.** Most of it makes what is there hold when nodes, answers of the bucket or the
+process itself are lost at the wrong moment.
 [Upgrading to 0.19](docs/deploy/upgrading-to-0.19.md) says what can stop a node or a script that worked on
 0.18, and [its notes](CHANGELOG.md) have every change:
 
 - **Restores.** What `actor restore` answers holds, whatever is lost on the way, and an actor can tell that it
-  was restored. The restored actor waits about 31 s, until calls from before are over.
-- **Sharded maps (preview).** With classes in Rust, a shard, the keeper or the directory can be put back: it
+  was restored. The restored actor waits about 31 s, until its calls to other actors from before are over.
+- **Sharded maps (preview).** With classes built with the Rust SDK of 0.19, a shard, the keeper or the directory can be put back: it
   serves only what the map gives it now. Classes in TypeScript do not notice a restore.
 - **Limits.** The SQL limits stop the computation of a single row and a sort too.
-- **Restarts.** A node is ready in about 4 s after a clean stop, instead of 20.
+- **Restarts.** After a clean stop, a node of a cluster of three was ready in 4 s instead of 20
+  ([measured](docs/benchmarks.md#restarting-a-node-of-three)).
 - **One server without a bucket.** `wasmkeep serve --project PATH` is all it takes.
 
 Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
 upgrade can meet.
 
-**The next release, 0.20, only makes things smaller:** it adds nothing, and takes out what only versions before
-0.19 need. It takes over an app only from 0.19.
+**The next release, 0.20, is meant to make things smaller:** no new feature, and what only versions before 0.19
+need goes. It will take over an app only once that is finalized at 0.19.
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,
