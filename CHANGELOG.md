@@ -11,7 +11,8 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 ## 0.18.7 (2026-12-25)
 
 - Upgrade soon if you run a cluster: after an event was cut at one exact moment, a later `flush` could say that everything is durable though that event's writes were not in the bucket. A failover then lost them. Classes with strict writes, the default. We know of no case outside our tests.
-- Nothing else changes, and there is nothing to do but upgrade.
+- An alarm set in the first moments after a node started could fire late, above all on a single server. It fires on time now.
+- There is nothing to do but upgrade.
 
 [Full notes](docs/changelog/0.18.7.md)
 
