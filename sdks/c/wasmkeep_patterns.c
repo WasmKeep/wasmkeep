@@ -3254,13 +3254,21 @@ bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, 
         /* Nothing else to do, but for the keeper's counters: one of an SDK before
          * 0.19, or in TypeScript, does not notice that it was put back, and would give
          * a number a second time. The counters alone, which change nothing if they
-         * are high enough. */
-        for (size_t i = 0; ok && !last && i < count; i++) ok = io->apply(io->ctx, &steps[i], err);
+         * are high enough. Then the report is read again: a part can be put
+         * back meanwhile, and the answer is from after the last step. */
+        if (last) {
+          free(steps);
+          free(last);
+          *out = report;
+          return true;
+        }
+        for (size_t i = 0; ok && i < count; i++) ok = io->apply(io->ctx, &steps[i], err);
         free(steps);
-        free(last);
-        if (ok) *out = report;
-        else wk_shard_report_free(&report);
-        return ok;
+        wk_shard_report_free(&report);
+        if (!ok) break;
+        last = xrealloc(NULL, 1);
+        last[0] = 0;
+        continue;
       }
     }
     /* The plan as text: the same plan twice means nothing more is done. */

@@ -1747,9 +1747,14 @@ def _repair_run(
                 # 0.19, or in TypeScript, does not notice that it was put back, and would give
                 # a number a second time. The counters alone, which change nothing if they
                 # are high enough.
-                for step in steps if last is None else []:
+                # Then the report is read again: a part can be put back
+                # meanwhile, and the answer is from after the last step.
+                if last is not None:
+                    return report
+                for step in steps:
                     apply(step)
-                return report
+                last = "raised"
+                continue
         key = ";".join(str(s) for s in steps)
         if key == last:
             return report

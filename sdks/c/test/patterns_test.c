@@ -1901,10 +1901,19 @@ static void test_repair_loop_on_a_clean_report(void) {
   CHECK_STR(f->applied, "raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6", "acting");
   CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && out.line_count == f->parts[1].r.line_count);
   wk_shard_report_free(&out);
-  /* Raise only: applied once, and the report returned. */
-  CHECK(repair_loop(f, &raise, 1, &out, &err));
+  /* Raise only: applied once, and the report read again after it. */
+  const char *once[] = {raise, raise};
+  CHECK(repair_loop(f, once, 2, &out, &err));
   CHECK_STR(f->applied, "raise op=1 shard=2", "raise only");
-  CHECK(out.shards == f->parts[0].ptrs);
+  CHECK(f->given == 2 && out.shards == f->parts[1].ptrs);
+  wk_shard_report_free(&out);
+  /* What happened meanwhile is in it, and the repair goes on. */
+  const char *meanwhile[] = {raise, acting, raise};
+  CHECK(repair_loop(f, meanwhile, 3, &out, &err));
+  CHECK_STR(f->applied,
+            "raise op=1 shard=2;raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6",
+            "meanwhile");
+  CHECK(f->given == 3 && out.shards == f->parts[2].ptrs);
   wk_shard_report_free(&out);
   /* A refused plan: returned, nothing applied. */
   CHECK(repair_loop(f, &refused, 1, &out, &err));
@@ -1945,12 +1954,12 @@ static void test_repair_loop_on_a_clean_report(void) {
   CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && !wk_shard_report_clean(&out));
   wk_shard_report_free(&out);
   /* A move still running: waited for, then the next report planned. */
-  const char *moved[] = {acting, raise};
+  const char *moved[] = {acting, raise, raise};
   memset(f, 0, sizeof *f);
-  f->specs = moved, f->count = 2, f->moving[0] = true, f->wait_ok = true;
+  f->specs = moved, f->count = 3, f->moving[0] = true, f->wait_ok = true;
   io = (wk_shard_repair_io){fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
   CHECK(wk_shard_repair_run(&M, &io, &out, &err));
-  CHECK(f->waits == 1 && f->given == 2 && out.shards == f->parts[1].ptrs);
+  CHECK(f->waits == 1 && f->given == 3 && out.shards == f->parts[2].ptrs);
   CHECK_STR(f->applied, "raise op=1 shard=2", "moving");
   wk_shard_report_free(&out);
   /* ... and its time out: not built, the report freed, *out empty. */
