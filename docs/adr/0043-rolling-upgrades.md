@@ -1543,9 +1543,14 @@ app; `cluster upgrade finalize`, `forget`, `fence` and `drain`; `actor delete`;
 `backup create`.
 
 **A restore** ends on 0.19 at least (section 3): the higher of the target's floor and
-the backup's, and the floor of a first deploy when both are lower. One that a
-version before began, and that has cleared or copied, is finished under the same
-rule.
+the backup's, and the floor of a first deploy when both are lower. One in place
+that an older version began over an app below 0.19, and that has cleared or copied,
+is finished: the app's own nodes are registered, and must be stopped for sure. One
+that has replaced nothing yet can only be called off (`--abort`).
+
+**A command before the first deploy.** What writes under the state of an app that
+holds nothing (`actor move`) is refused until its floor is raised, or it would make
+a new app look like an old one. Its secrets and its ownership format can be set.
 
 **What went with it:** the check for a skipped minor version, the gates of the
 connectors and of `wasmkeep-assets 2`, and the per-actor markers in `upgrade

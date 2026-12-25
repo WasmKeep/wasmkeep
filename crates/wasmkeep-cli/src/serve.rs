@@ -817,7 +817,15 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             let app_ref = AppRef::new(store, &prefix, tenant, name);
             // A node of a cluster asks as it starts, before its first lease.
             if args.node_id.is_none() {
-                rt.block_on(app_ref.check_age())?;
+                rt.block_on(app_ref.check_age()).with_context(|| {
+                    format!(
+                        "this server has no cluster, and what is said below needs a node. On 0.19, \
+                         start one beside this server's data: `wasmkeep serve --app {tenant}/{name} \
+                         --bucket {bucket} --node-id upgrade --advertise http://127.0.0.1:8080 \
+                         --cluster-plaintext accept --data-dir AN-EMPTY-FOLDER --no-alarms`, and run the finalize. Then stop \
+                         that node, and start this server again as it was"
+                    )
+                })?;
             }
             // A deleted app is never served, and this node's files of it
             // go; after a `--recreate`, files from before the delete go

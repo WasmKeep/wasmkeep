@@ -395,6 +395,15 @@ or the first node raises; `wasmkeep app delete`, and `deploy --recreate` after i
 `cluster forget`; and `backup create`. A backup of any age restores into an
 app that holds nothing, which then ends on a floor of 0.19 or later. Over an app
 from before 0.19 a restore is refused: restore into another app or prefix.
+A restore in place that an older version began goes on once the app's nodes are
+stopped, or is called off with `--abort` while it has replaced nothing.
+
+**A server with `--app` and no `--node-id`** keeps its data on its own disk, and
+normally has nothing in the bucket. It is refused only if a cluster served the app
+too. Its data is not what is old, and it needs no upgrade: the bucket's part does.
+Start a node on 0.19 for it, with an empty data directory and `--no-alarms`,
+finalize, stop that node, and start the server again as it was. The refusal has the
+command.
 
 ## Fencing and forgetting a node
 

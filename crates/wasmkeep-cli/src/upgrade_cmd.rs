@@ -212,7 +212,10 @@ pub(crate) async fn read_too_old(
             let (tenant, name) = app.split_once('/').unwrap_or((&app, ""));
             let read = bucket.get(&floor::relative_key(tenant, name)).await?;
             let why = match floor::decode(read.as_ref().map(|(body, _)| body.as_slice())) {
-                Ok(found) => upgrade::too_old(bucket, tenant, name, found).await?,
+                Ok(found) => {
+                    let age = upgrade::too_old(bucket, tenant, name, found).await?;
+                    age.too_old
+                }
                 Err(_) => None,
             };
             anyhow::Ok(why.map(|why| (app, why)))

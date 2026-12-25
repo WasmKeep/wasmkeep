@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # What this checkout's wasmkeep does with an app that a released version made
-# (ADR 0043, the oldest floor), against a local moto:
+# (ADR 0043, the oldest floor), against a local moto. The app has a strict, a
+# batched and a deleted actor, files, a front, assets, sealed secrets, a
+# connection with a total, and recorded heads: the forms of 0.4 to 0.16.
 # - a node, `upgrade status` and a restore in place refuse it, and write nothing;
 # - its backup restores into another prefix, which then serves what the old
 #   version wrote; the same backup restores in place over that app;
 # - by the way that the refusal names (a start on the release in between, then
 #   its `cluster upgrade finalize`), the app starts here with its writes. Only
-#   for an app that this release starts: one minor version older.
+#   for an app that this release starts: one minor version older;
+# - a server without a cluster beside such an app gets there by the command that
+#   its own refusal gives, and still has its own data.
 #
-# Usage: scripts/drills/old-app.sh [vX.Y.Z...]      (default: v0.17.6 v0.18.7)
+# Usage: scripts/drills/old-app.sh [vX.Y.Z...]      (default: v0.16.1 v0.17.6 v0.18.7)
 #   DRILL_THROUGH (default v0.19.0): the release in between.
 #   DRILL_BIN: the wasmkeep to judge, instead of a build of this checkout.
 #   DRILL_PORT_BASE (default 18470): the node's port; moto's is one above.
@@ -19,7 +23,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ "$(uname -sm)" = 'Linux x86_64' ] || { echo 'the releases used here are for Linux x86_64' >&2; exit 2; }
-versions=("$@"); [ $# -gt 0 ] || versions=(v0.17.6 v0.18.7)
+versions=("$@"); [ $# -gt 0 ] || versions=(v0.16.1 v0.17.6 v0.18.7)
 through=${DRILL_THROUGH:-v0.19.0}
 port=${DRILL_PORT_BASE:-18470}; moto_port=$((port + 1))
 for p in $port $moto_port; do
@@ -31,9 +35,13 @@ if [ -z "${DRILL_BIN:-}" ]; then
   cargo build -p wasmkeep-cli --locked
   DRILL_BIN=${CARGO_TARGET_DIR:-target}/debug/wasmkeep
 fi
-cargo build --manifest-path examples/counter/Cargo.toml --release --locked --target wasm32-wasip2 \
-  --target-dir examples/counter/target
-wasm=$PWD/examples/counter/target/wasm32-wasip2/release/counter.wasm
+guests=crates/wasmkeep-server/tests/guests
+wasm=()
+for guest in examples/counter $guests/blob-actor $guests/test-front; do
+  cargo build --manifest-path $guest/Cargo.toml --release --locked --target wasm32-wasip2 \
+    --target-dir $guest/target
+  name=$(basename $guest); wasm+=("$PWD/$guest/target/wasm32-wasip2/release/${name//-/_}.wasm")
+done
 
 mkdir -p target
 run=$(mktemp -d "$PWD/target/old-app.XXXXXX")
@@ -44,6 +52,32 @@ cleanup() {
   rm -rf "$run"
 }
 trap cleanup EXIT
+
+mkdir -p "$run/app/site"
+echo 'a page' > "$run/app/site/page.txt"
+cat > "$run/app/wasmkeep.toml" <<TOML
+[app]
+tenant = "acme"
+name = "shop"
+[front]
+component = "${wasm[2]}"
+[assets]
+dir = "site"
+[classes.counter]
+access = "open"
+component = "${wasm[0]}"
+[classes.fast]
+access = "open"
+component = "${wasm[0]}"
+writes = "batched"
+[classes.files]
+access = "open"
+component = "${wasm[1]}"
+[connections.db]
+kind = "postgres"
+classes = ["counter"]
+pool-total = 8
+TOML
 
 release() { # release VERSION: its binary in $bin
   local asset=wasmkeep-${1#v}-x86_64-unknown-linux-gnu.tar.gz dir=target/mixed-version/cache/$1 sum
@@ -80,13 +114,33 @@ signed() { curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user test:test "$@"; }
 # Every key under PREFIX with its ETag: the same list, nothing was written.
 keys() { signed "$s3?list-type=2&prefix=$1/" | grep -oE '<(Key|ETag)>[^<]*'; }
 floor() { signed "$s3/$1/formats/acme/shop/floor" | tail -1; }
-actor() { curl -s -X "$1" "http://127.0.0.1:$port/actor/counter/alice"; }
+ask() { curl -s -X "$1" "http://127.0.0.1:$port$2" "${@:3}"; }
+# All that a user of the app can see of it, on one line.
+seen() {
+  echo "strict $(ask GET /actor/counter/alice), batched $(ask GET /actor/fast/alice)," \
+    "file $(ask GET /actor/files/alice/b/doc), deleted $(ask GET /actor/files/gone/list)," \
+    "asset $(ask GET /page.txt), secret $(ask GET '/env?name=TOKEN')"
+}
+written='strict 3, batched 2, file a document, deleted next=-, asset a page, secret sesame'
+# secrets BIN PREFIX: the app's.
+secrets() {
+  local to=(--bucket "s3://drill/$2" --app acme/shop --key "$run/key")
+  echo -n sesame | "$1" secrets set "${to[@]}" --front TOKEN > "$run/secrets.log" 2>&1 \
+    && echo -n 'postgres://u:p@db.invalid/x' | "$1" secrets set "${to[@]}" --connection db > "$run/secrets.log" 2>&1 \
+    || { cat "$run/secrets.log" >&2; exit 1; }
+}
+# A sealed set is bound to its prefix: the same values, for another one.
+reseal() {
+  "$DRILL_BIN" secrets reset --bucket "s3://drill/$1" --app acme/shop --new-key "$run/key" --from "$run/set" \
+    --nodes-have-new-key > "$run/secrets.log" 2>&1 || cat "$run/secrets.log"
+}
 starts=0
-serve() { # serve BIN PREFIX: true once it answers; false once it said why not
+as_node=(--node-id n1 --advertise "http://127.0.0.1:$port" --cluster-plaintext accept)
+serve() { # serve BIN PREFIX [OPTIONS]: true once it answers; false once it said why not
   starts=$((starts + 1)); log=$run/node$starts.log
-  "$1" serve --app acme/shop --bucket "s3://drill/$2" --data-dir "$run/data$starts" \
-    --listen "127.0.0.1:$port" --node-id n1 --advertise "http://127.0.0.1:$port" \
-    --cluster-plaintext accept > "$log" 2>&1 &
+  local how=("${@:3}"); [ $# -gt 2 ] || how=("${as_node[@]}" --data-dir "$run/data$starts")
+  "$1" serve --app acme/shop --bucket "s3://drill/$2" --secrets-key "$run/key" \
+    --listen "127.0.0.1:$port" "${how[@]}" > "$log" 2>&1 &
   node=$!
   for _ in $(seq 1 180); do
     curl -sf -o /dev/null "http://127.0.0.1:$port/actor/counter/alice" && return 0
@@ -96,21 +150,32 @@ serve() { # serve BIN PREFIX: true once it answers; false once it said why not
   return 1
 }
 stop() { kill "$node" 2>/dev/null || true; wait "$node" 2>/dev/null || true; node=; }
-said() { grep -oE 'this version takes over.*' "$log" | head -1 || true; }
+said() { grep -oE '(this server has no cluster|this version takes over).*' "$log" || true; }
 restore() { # restore ARCHIVE PREFIX [OPTIONS]: what the command says
   "$DRILL_BIN" backup restore --from "s3://drill/$1" --app acme/shop --bucket "s3://drill/$2" "${@:3}" 2>&1 || true
 }
 
 release "$through"; middle=$bin
+"$DRILL_BIN" secrets new-key --out "$run/key" > /dev/null
+printf '_connection db 27\npostgres://u:p@db.invalid/x\n_front TOKEN 6\nsesame\n' > "$run/set"
 echo "judged: $("$DRILL_BIN" --version)"
 refusal='takes over an app from 0.19 on'
 for v in "${versions[@]}"; do
   echo "== an app of $v"
   release "$v"; old=$bin; live=live-$v; archive=archive-$v; new=new-$v
-  "$old" deploy --app acme/shop --actor counter="$wasm" --bucket "s3://drill/$live" > "$run/deploy.log" 2>&1 \
+  "$old" deploy --project "$run/app" --yes --bucket "s3://drill/$live" > "$run/deploy.log" 2>&1 \
     || { cat "$run/deploy.log" >&2; exit 1; }
+  "$old" app format --enable --app acme/shop --bucket "s3://drill/$live" > "$run/deploy.log" 2>&1 \
+    || { cat "$run/deploy.log" >&2; exit 1; }
+  secrets "$old" "$live"
   serve "$old" "$live" || { cat "$log" >&2; exit 1; }
-  for _ in 1 2 3; do actor POST > /dev/null; done
+  for _ in 1 2 3; do ask POST /actor/counter/alice > /dev/null; done
+  for _ in 1 2; do ask POST /actor/fast/alice > /dev/null; done
+  ask PUT /actor/files/alice/b/doc -d 'a document' > /dev/null
+  ask PUT /actor/files/gone/b/doc -d 'a document' > /dev/null
+  ask POST /actor/files/gone/delete-durable > /dev/null
+  ask DELETE /actor/files/gone/b/after > /dev/null
+  check "what $v has" "$written" "$(seen)"
   stop
   "$old" backup create --bucket "s3://drill/$live" --to "s3://drill/$archive" --app acme/shop \
     > "$run/backup.log" 2>&1 || { cat "$run/backup.log" >&2; exit 1; }
@@ -130,26 +195,50 @@ for v in "${versions[@]}"; do
   check 'its backup restores into another prefix' 'Restored acme/shop' "$(restore "$archive" "$new")"
   given=$(floor "$new" || true)
   check 'on the floor 0.19 at least' 0.19 "$(printf '0.19\n%s\n' "${given:-none}" | sort -V | head -1)"
+  reseal "$new"
   serve "$DRILL_BIN" "$new" || cat "$log"
-  check 'and serves what the old version wrote' 3 "$(actor GET)"
-  check 'and takes a write' 4 "$(actor POST)"
+  check 'and serves what the old version wrote' "$written" "$(seen)"
+  check 'and takes a write' 4 "$(ask POST /actor/counter/alice)"
   stop
   check 'it restores in place over that app' 'Restored acme/shop' \
     "$(restore "$archive" "$new" --in-place --deploy backup)"
+  reseal "$new"
   serve "$DRILL_BIN" "$new" || cat "$log"
-  check 'which is then as in the backup' 3 "$(actor GET)"
+  check 'which is then as in the backup' "$written" "$(seen)"
   stop
 
-  if ! serve "$middle" "$live"; then
-    echo "NOTE $through does not start it: such an app goes through each minor version in turn"
+  # A server without a cluster keeps its data on its own disk: what the bucket
+  # has of the app is another's, and it is refused all the same.
+  alone=(--data-dir "$run/alone-$v")
+  serve "$old" "$live" "${alone[@]}" || { cat "$log" >&2; exit 1; }
+  ask POST /actor/counter/alice > /dev/null
+  stop
+  serve "$DRILL_BIN" "$live" "${alone[@]}" && started=yes || started=no
+  stop
+  check 'a server without a cluster is refused' 'no: this server has no cluster' "$started: $(said)"
+  # The node that this refusal names, word for word.
+  read -ra how <<< "$(said | grep -oE -- '--node-id upgrade [^`]*' | head -1)"
+  how=("${how[@]/AN-EMPTY-FOLDER/$run/empty-$v}")
+  if ! serve "$middle" "$live" "${how[@]}"; then
     stop
+    why=$(grep -iE 'error|refus|floor' "$log" | tail -3)
+    # Only an app that is further behind is refused there.
+    minor() { local v=${1#v}; v=${v%.*}; echo "${v#*.}"; }
+    if [ $(($(minor "$through") - $(minor "$v"))) = 1 ]; then
+      check "$through starts it" 'an answer' "$why"
+    else
+      echo "NOTE $through does not start it: such an app goes through each minor version in turn"
+    fi
     continue
   fi
   "$middle" cluster upgrade finalize --bucket "s3://drill/$live" --app acme/shop --yes > "$run/finalize.log" 2>&1 \
     || cat "$run/finalize.log"
   stop
   serve "$DRILL_BIN" "$live" || cat "$log"
-  check "finalized on $through, it starts here with its writes" 3 "$(actor GET)"
+  check "finalized on $through, it starts here with its writes" "$written" "$(seen)"
+  stop
+  serve "$DRILL_BIN" "$live" "${alone[@]}" || cat "$log"
+  check 'and the server without a cluster starts, with its own' 1 "$(ask GET /actor/counter/alice)"
   stop
 done
 [ $fails = 0 ] || { echo "$fails checks failed"; exit 1; }

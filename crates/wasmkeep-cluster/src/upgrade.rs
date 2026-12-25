@@ -1827,6 +1827,16 @@ pub fn deploy_floor<'a>(
         .max(floor::OLDEST)
 }
 
+/// What [`too_old`] found of an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Age {
+    /// Its floor, as read last.
+    pub floor: Option<Minor>,
+    /// Why this version does not take the app over; `None`: it does, or the
+    /// app holds nothing and its next writer raises the floor.
+    pub too_old: Option<String>,
+}
+
 /// Why this version does not take `tenant/app` over (ADR 0043, section 5):
 /// its floor (`found`, as read) is below [`floor::OLDEST`] or absent, and it
 /// has a registered node or anything under `state/<tenant>/<app>/`, which a
@@ -1845,9 +1855,12 @@ pub async fn too_old(
     tenant: &str,
     app: &str,
     found: Option<Minor>,
-) -> Result<Option<String>, BucketError> {
+) -> Result<Age, BucketError> {
     if floor::in_force(found) >= floor::OLDEST {
-        return Ok(None);
+        return Ok(Age {
+            floor: found,
+            too_old: None,
+        });
     }
     let listed = list_nodes(bucket).await?;
     holds(bucket, &format!("{tenant}/{app}"), found, &listed, None).await
@@ -1867,7 +1880,7 @@ async fn holds(
     found: Option<Minor>,
     listed: &Listed,
     own: Option<(&str, Minor)>,
-) -> Result<Option<String>, BucketError> {
+) -> Result<Age, BucketError> {
     let own_key = own.map(|(id, _)| format!("{NODES_PREFIX}{id}"));
     let mine = |n: &NodeInfo| {
         own.is_some_and(|(id, this)| {
@@ -1897,19 +1910,30 @@ async fn holds(
     } else if bucket.any_key(&format!("state/{served}")).await? {
         "actors in the bucket".to_owned()
     } else {
-        return Ok(None);
+        return Ok(Age {
+            floor: found,
+            too_old: None,
+        });
     };
     let oldest = floor::OLDEST;
-    let now = read_floor(bucket, served).await?;
-    if now.is_ok_and(|now| floor::in_force(now) >= oldest) {
-        return Ok(None);
+    if let Ok(now) = read_floor(bucket, served).await?
+        && floor::in_force(now) >= oldest
+    {
+        return Ok(Age {
+            floor: now,
+            too_old: None,
+        });
     }
-    Ok(Some(format!(
+    let why = format!(
         "this version takes over an app from {oldest} on, and this app's upgrade floor is {} \
          and it has {what}. Start it once on {oldest}, run `wasmkeep cluster upgrade finalize` \
          with that version's `wasmkeep`, then install this one again",
         found.map_or_else(|| "not set".to_owned(), |f| f.to_string())
-    )))
+    );
+    Ok(Age {
+        floor: found,
+        too_old: Some(why),
+    })
 }
 
 /// A fresh app is born finalized (ADR 0043, section 3): the first writer into
@@ -1963,7 +1987,7 @@ pub async fn born_finalized(
         FirstWriter::Deploy => None,
     };
     let listed = list_nodes(bucket).await?;
-    if let Some(why) = holds(bucket, &served, at, &listed, own).await? {
+    if let Some(why) = holds(bucket, &served, at, &listed, own).await?.too_old {
         return Ok(Born::TooOld(why));
     }
     // One rule for both writers: never above the lowest version live

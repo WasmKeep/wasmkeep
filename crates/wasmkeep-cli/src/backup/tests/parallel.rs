@@ -657,6 +657,75 @@ in_place! {
     an_in_place_restore_stopped_at_any_request_is_undone_2: Then::Undo, (1, 2);
 }
 
+/// A restore in place that an older version began over an app below 0.19, and that
+/// died once the clear had begun, is finished by this version: the app's own nodes
+/// are registered, stopped for the restore, and no version can start one of them
+/// before the restore is over. Beside a node that this version cannot read, which
+/// may be live, it is not.
+#[tokio::test(start_paused = true)]
+async fn an_in_place_restore_begun_below_0_19_is_finished() {
+    let app = App::new().await;
+    let live = app.moved_on().await;
+    registered_stopped(&dynamic(&live)).await;
+    let whole = reference(&app, Some(&live)).await;
+    let args = app.args(true);
+    let mut phases = BTreeMap::<String, usize>::new();
+    for stop in (0..).step_by(5) {
+        let archive = dynamic(&Arc::new(app.archive.fork()));
+        let target = Arc::new(live.fork());
+        let traffic = Traffic::new(stop as u64, Some(stop), None, false);
+        if !killed(&args, &archive, &dynamic(&target), &traffic)
+            .await
+            .unwrap()
+        {
+            break;
+        }
+        clear_locks(&archive, &dynamic(&target)).await;
+        let Some(journal) = journal(&dynamic(&target)).await else {
+            continue;
+        };
+        // Under the floor that the older version left, or none.
+        if stop % 2 == 0 {
+            set_floor(&dynamic(&target), EIGHTEEN).await;
+        } else {
+            let floor = Key::from(FLOOR_KEY);
+            target.delete(&floor).await.unwrap();
+        }
+        let phase = text(&journal, "phase").unwrap().to_owned();
+        *phases.entry(phase.clone()).or_default() += 1;
+        let before = contents(&dynamic(&target)).await;
+        let refused = async |target: &Arc<InMemory>, says: &str| {
+            let e = restore_now(&args, &archive, &dynamic(target)).await;
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains(says), "{phase} at {stop}: {e}");
+        };
+        if phase == "prepare" {
+            // Nothing is replaced yet: the app is the old one still.
+            refused(&target, "takes over an app from 0.19 on").await;
+            refused(&target, "--abort").await;
+            assert_eq!(contents(&dynamic(&target)).await, before, "{stop}");
+            continue;
+        }
+        let beside = Arc::new(target.fork());
+        let unread = b"wasmkeep-node 4\n".to_vec();
+        put(&dynamic(&beside), "nodes/z", unread, true)
+            .await
+            .unwrap();
+        refused(&beside, "cannot read").await;
+        restore_now(&args, &archive, &dynamic(&target))
+            .await
+            .unwrap_or_else(|e| panic!("{phase} at {stop}: {e:#}"));
+        assert_eq!(
+            contents(&dynamic(&target)).await,
+            whole,
+            "{phase} at {stop}"
+        );
+    }
+    for phase in ["prepare", "clear", "copy"] {
+        assert!(phases.contains_key(phase), "{phases:?}");
+    }
+}
+
 /// A finished in-place restore is undone by its run, whatever the order.
 #[tokio::test(start_paused = true)]
 async fn a_finished_in_place_restore_is_undone() {

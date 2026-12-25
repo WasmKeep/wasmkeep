@@ -1125,7 +1125,7 @@ mod bucket {
                     assert_eq!(floor_of(&b).await, left, "{key}");
                     // At 0.19 the same app is any app.
                     let old = too_old(&b, "acme", "shop", Some(v(0, 19))).await;
-                    assert_eq!(old, Ok(None));
+                    assert_eq!(old.unwrap().too_old, None);
                 }
             }
         }
@@ -1181,11 +1181,15 @@ mod bucket {
             .unwrap();
         let listed = list_nodes(&b).await.unwrap();
         let looked = async || holds(&b, "acme/shop", None, &listed, None).await.unwrap();
-        assert!(looked().await.is_some());
+        assert!(looked().await.too_old.is_some());
         b.put_body("formats/acme/shop/floor", floor::encode(v(0, 20)))
             .await
             .unwrap();
-        assert_eq!(looked().await, None);
+        let born = Age {
+            floor: Some(v(0, 20)),
+            too_old: None,
+        };
+        assert_eq!(looked().await, born, "with the floor it has now");
     }
 
     /// Section 3: the first writer of a fresh app must not shut the prefix's

@@ -50,11 +50,13 @@ impl Readers {
         let floor = floor::decode(record.as_ref().map(|(body, _)| body.as_slice()));
         let nodes = live_on(&keys).await?;
         // An unreadable floor is the writer's refusal.
-        let too_old = match floor {
-            Ok(found) => upgrade::too_old(&keys, tenant, app, found)
-                .await
-                .map_err(bucket)?,
-            Err(_) => None,
+        let (floor, too_old) = match floor {
+            Ok(found) => {
+                let age = upgrade::too_old(&keys, tenant, app, found).await;
+                let age = age.map_err(bucket)?;
+                (Ok(age.floor), age.too_old)
+            }
+            unreadable => (unreadable, None),
         };
         Ok(Self {
             too_old,
@@ -152,11 +154,29 @@ impl Readers {
     /// Whether a writer of minor version `this` may write to the app at
     /// all (ADR 0043, sections 3 and 5): not to an app too old to be taken
     /// over, not under a floor above its own version, nor beside a live node
-    /// outside its range.
+    /// outside its range. Nor to one that holds nothing and has no floor that
+    /// this version takes over: a request or a record under its state would
+    /// make a new app look like an old one. Its first deploy, or its first
+    /// node, raises the floor.
     ///
     /// # Errors
     /// Why not.
     pub fn writer(&self, this: Minor) -> Result<(), String> {
+        self.settings_writer(this)?;
+        match self.floor {
+            Ok(found) if floor::in_force(found) < floor::OLDEST => {
+                Err("it holds nothing yet: deploy it first".to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::writer`] for what may be set before the first deploy, and lies
+    /// outside the app's state: its secrets, its ownership format, its assets.
+    ///
+    /// # Errors
+    /// Why not.
+    pub fn settings_writer(&self, this: Minor) -> Result<(), String> {
         match &self.too_old {
             Some(why) => Err(why.clone()),
             None => self.remover(this),
@@ -329,14 +349,15 @@ impl AppRef {
     }
 
     /// Refuses a command that writes to the app without a manifest to
-    /// judge ([`Readers::writer`]): `assets collect`.
+    /// judge, outside its state ([`Readers::settings_writer`]): `assets
+    /// collect`.
     ///
     /// # Errors
     /// Why this version may not write, or the bucket did not answer.
     pub async fn check_writer(&self) -> Result<(), DeployError> {
         let readers = self.readers().await?;
         self.this_minor()
-            .and_then(|this| readers.writer(this))
+            .and_then(|this| readers.settings_writer(this))
             .map_err(|why| DeployError::Refused(format!("{}: {why}", self.name())))
     }
 
@@ -464,7 +485,8 @@ impl AppRef {
     /// restore"): that the target is not an app too old to be taken over
     /// ([`upgrade::too_old`]; `begun`: a restore replaces its state already,
     /// maybe one that an older version began below that floor, and what is
-    /// there is the restore's to finish), the floor the restore leaves in it, at
+    /// there is the restore's to finish, once no node can still act on it),
+    /// the floor the restore leaves in it, at
     /// least [`floor::OLDEST`] ([`upgrade::restore_floor`]), then every manifest it will write
     /// (`manifests`: the current version's and the kept ones') through
     /// the same gate as a deploy or a rollback, on that floor, and the
@@ -490,16 +512,24 @@ impl AppRef {
             Arc::clone(&self.store),
             self.prefix.clone(),
         );
-        if let Some(why) = &readers.too_old
-            && (!begun
-                || upgrade::list_nodes(&keys)
-                    .await
-                    .map_err(bucket)?
-                    .registered(&app, ""))
-        {
-            return Err(refused(format!(
-                "{why}; or restore into another app or prefix. Nothing was written"
-            )));
+        if let Some(why) = &readers.too_old {
+            if !begun {
+                return Err(refused(format!(
+                    "{why}; or restore into another app or prefix. Nothing was written"
+                )));
+            }
+            // The app's own nodes, stopped for the restore, are looked at below,
+            // with the floor it raises.
+            let unread = upgrade::list_nodes(&keys).await.map_err(bucket)?.unread;
+            if !unread.is_empty() {
+                let unread: Vec<_> = unread.into_iter().map(|(key, _)| key).collect();
+                return Err(refused(format!(
+                    "a restore begun by an older version is not finished, and {} may be a live \
+                     node that this one cannot read. Finish it with the `wasmkeep` that began it, \
+                     or call it off with --abort",
+                    unread.join(", ")
+                )));
+            }
         }
         let raise = upgrade::restore_floor(
             this,

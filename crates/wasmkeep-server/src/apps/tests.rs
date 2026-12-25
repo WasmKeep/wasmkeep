@@ -454,7 +454,9 @@ async fn format_8_needs_apart_on_every_live_node() {
 
 /// ADR 0043, section 5: every deploy, and a rollback with it, is refused in an
 /// app below 0.19 with state or a registered node; one of an app that holds
-/// nothing else than a deploy is judged on the floor it is about to give it.
+/// nothing else than a deploy is judged on the floor it is about to give it. What
+/// writes under the state of such an app waits for that deploy: a request to move
+/// an actor would make it look like an old one. Its secrets do not.
 #[tokio::test]
 async fn a_deploy_into_an_app_below_the_oldest_floor_is_refused() {
     use wasmkeep_cluster::app_format::floor::{self, Minor};
@@ -475,6 +477,14 @@ async fn a_deploy_into_an_app_below_the_oldest_floor_is_refused() {
                 store.put(&at, floor.into()).await.unwrap();
             }
             let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+            let this = app.this_minor().unwrap();
+            let early = app.readers().await.unwrap().writer(this).unwrap_err();
+            let says = if refused {
+                "from 0.19 on"
+            } else {
+                "deploy it first"
+            };
+            assert!(early.contains(says), "{key} {left:?}: {early}");
             for done in [
                 app.check_readers(&m).await,
                 app.check_age().await,
@@ -486,6 +496,8 @@ async fn a_deploy_into_an_app_below_the_oldest_floor_is_refused() {
                     assert!(e.to_string().contains("from 0.19 on"), "{e}");
                 }
             }
+            let after = app.readers().await.unwrap().writer(this);
+            assert_eq!(after.is_err(), refused, "{key} {left:?}: {after:?}");
         }
     }
 }

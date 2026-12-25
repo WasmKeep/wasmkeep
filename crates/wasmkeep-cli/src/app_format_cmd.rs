@@ -74,7 +74,7 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
         app,
     ))?;
     wasmkeep_cluster::upgrade::this_minor()
-        .and_then(|this| readers.writer(this))
+        .and_then(|this| readers.settings_writer(this))
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
     rt.block_on(write_enabled(&store, &key))
         .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e}"))?;

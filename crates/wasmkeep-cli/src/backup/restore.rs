@@ -1290,7 +1290,15 @@ async fn execute_in(
     let begun = |journal: &Value| journal["phase"] == "clear" || journal["phase"] == "copy";
     let checked = gated
         .check_restore(archived_floor, &manifests, begun(&journal))
-        .await?;
+        .await;
+    let checked = if existing.is_some() && !begun(&journal) {
+        checked.context(
+            "this restore was begun and has replaced nothing yet: --abort calls it off, and the \
+             app is then as it was",
+        )?
+    } else {
+        checked?
+    };
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }

@@ -279,7 +279,7 @@ fn readers(
 fn check_writer(bucket: &str, tenant: &str, app: &str) -> anyhow::Result<()> {
     let readers = readers(bucket, tenant, app)?;
     wasmkeep_cluster::upgrade::this_minor()
-        .and_then(|this| readers.writer(this))
+        .and_then(|this| readers.settings_writer(this))
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))
 }
 
@@ -615,7 +615,7 @@ async fn finish_one(
     let readers =
         wasmkeep_server::apps::Readers::read(Arc::clone(store), prefix, tenant, app).await?;
     wasmkeep_cluster::upgrade::this_minor()
-        .and_then(|this| readers.writer(this))
+        .and_then(|this| readers.settings_writer(this))
         .map_err(|why| anyhow::anyhow!("{why}; nothing deleted"))?;
     let keys = StateKeys::new(Arc::clone(store), prefix, tenant, app);
     if one.data_keys {
