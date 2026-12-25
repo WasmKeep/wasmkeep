@@ -73,7 +73,7 @@ pub(super) async fn shard_node_held(
             let component = guests::compile(&runtime, &wasm);
             let mut config = ActorConfig::new(path);
             // Every class says which node runs it (`/matrix/node`).
-            for class in ["kv", "directory", "driver", "app"] {
+            for class in ["kv", "directory", "driver", "app", "operator"] {
                 config
                     .env
                     .extend(class, [("NODE".into(), id.into())].into_iter().collect());
@@ -106,7 +106,7 @@ pub(super) async fn shard_node_held(
             let service = ActorService::new(
                 runtime,
                 config,
-                ["kv", "directory", "driver", "app"]
+                ["kv", "directory", "driver", "app", "operator"]
                     .into_iter()
                     .map(|c| (c.into(), component.clone(), wasm.clone()))
                     .collect(),

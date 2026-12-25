@@ -913,7 +913,13 @@ async fn serving(
 /// The sharded key-value example, with the limit on the class of its shards and
 /// on that of its directory.
 async fn sharded(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
-    let classes = [("kv", true), ("directory", true), ("app", false)].map(|(class, limited)| {
+    let classes = [
+        ("kv", true),
+        ("directory", true),
+        ("operator", false),
+        ("app", false),
+    ]
+    .map(|(class, limited)| {
         let at = format!("../../examples/sharded-kv/{class}");
         let wasm = guests::build_guest(&at, &format!("sharded_kv_{class}"));
         (class, wasm, limited)

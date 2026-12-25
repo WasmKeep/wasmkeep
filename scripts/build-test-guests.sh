@@ -12,7 +12,7 @@
 #
 # Why: each guest is a Cargo workspace of its own, built in release with LTO.
 # A test that finds its guest cold builds it inside its own time limit, and
-# the jobs, workflows and sharded-kv tests build three each, one after the
+# the jobs, workflows and sharded-kv tests build three or four each, one after the
 # other. In a shard, those binaries run together at the end, each test's
 # cargo competing with the others for four vCPUs: one guest took 31 to 55 s
 # there (about 25 s in the unsharded run), and the third was still
@@ -50,7 +50,7 @@ for d, n in re.findall(r"build_guest\(\s*\"([^\"]+)\",\s*\"([^\"]+)\"", sys.stdi
     # Named through format! in tests/jobs.rs, workflows.rs and sharded_kv.rs.
     for class in kv queue app; do echo "../../examples/jobs/$class jobs_$class"; done
     for class in orders ledger app; do echo "../../examples/workflows/$class workflows_$class"; done
-    for class in kv directory app; do echo "../../examples/sharded-kv/$class sharded_kv_$class"; done
+    for class in kv directory operator app; do echo "../../examples/sharded-kv/$class sharded_kv_$class"; done
     # Named in a table in benches/workflow.rs.
     echo "tests/guests/wf-bench wf_bench"
   } | sort -u

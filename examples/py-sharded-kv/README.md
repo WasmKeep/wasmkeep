@@ -3,8 +3,8 @@
 The [sharded key-value store](../sharded-kv) with its app in Python: the
 [Python SDK](../../sdks/python)'s mapped `kv.MapClient` and `shard.Admin`
 ([guide](../../docs/kv-and-queues.md#python)). Only the app is Python: the
-shard and directory classes are the Rust components of
-[`examples/sharded-kv`](../sharded-kv) (`kv` and `directory`), which the
+shard, directory and operator classes are the Rust components of
+[`examples/sharded-kv`](../sharded-kv) (`kv`, `directory` and `operator`), which the
 Python SDK calls over their `wasmkeep-shard/v1/` wire. Deploy the app as
 class `app`; its routes are listed at the top of [`app.py`](app.py).
 
@@ -13,11 +13,13 @@ pip install componentize-py==0.25.1
 (cd examples/py-sharded-kv && ./build.sh)   # writes examples/py-sharded-kv/sharded-kv.wasm
 (cd examples/sharded-kv/kv && cargo build --release --target wasm32-wasip2)
 (cd examples/sharded-kv/directory && cargo build --release --target wasm32-wasip2)
+(cd examples/sharded-kv/operator && cargo build --release --target wasm32-wasip2)
 cargo run -p wasmkeep-cli -- serve \
   --actor kv=examples/sharded-kv/kv/target/wasm32-wasip2/release/sharded_kv_kv.wasm \
   --actor directory=examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
+  --actor operator=examples/sharded-kv/operator/target/wasm32-wasip2/release/sharded_kv_operator.wasm \
   --actor app=examples/py-sharded-kv/sharded-kv.wasm \
-  --access kv=internal --access directory=internal
+  --access kv=internal --access directory=internal --access operator=internal
 ```
 
 In another terminal:

@@ -167,6 +167,8 @@ export class Names {
     shard(n: bigint | number): string { return `${this.className}/${this.map}.${n}`; }
     keeper(): string { return `${this.className}/${this.map}`; }
     directory(): string { return `${this.directoryClass}/shard:${this.map}`; }
+    /** The one actor that checks and repairs this map. */
+    operator(): string { return `operator/${this.map}`; }
     shardNumber(address: string): bigint | undefined { const prefix = `${this.keeper()}.`; return address.startsWith(prefix) ? parseNumber(address.slice(prefix.length)) : undefined; }
 }
 export type Role = {

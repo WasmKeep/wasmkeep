@@ -22,16 +22,19 @@ before exposing it):
 - `POST /admin/cancel?op=N`: cancels that change, if it is in progress.
 - `GET /admin/status`: `idle <shards>` or `busy <op>`, then `<shard> <rows>`
   per shard.
-- `POST /admin/check?highest=H`: after a restore, the report's lines, then
-  `clean` (200) or `not clean` (409).
-- `POST /admin/repair?highest=H`: with the map held, repairs it, then
-  answers as check does.
+- `POST /admin/check?highest=H`: after a restore, the report's lines and what to do
+  next, then `clean` (200) or `not clean` (409).
+- `POST /admin/repair?highest=H`: with the map held, repairs it, then answers as
+  check does. The next repair takes what is after `accept: ` as its body, and what
+  is after `again: ` as `&again=`.
 """
 
 from wasmkeep import Actor, Response, kv, shard
 
 users = kv.MapClient("kv", "users", route=shard.Shape(2))
 admin = shard.Admin("kv", "users")
+# Checks and repairs the map after a restore: map-operator.wasm of a release.
+operator = shard.Operator("kv", "users")
 
 
 def param(query, name):
@@ -62,7 +65,7 @@ def kv_route(method, key, body):
     return text(405, "use GET, PUT or DELETE\n")
 
 
-def admin_route(op, query):
+def admin_route(op, query, body):
     lo, at = number(param(query, "lo")), number(param(query, "at"))
     if op == "setup":
         return text(200, f"{admin.setup(number(param(query, 'n')) or 0)}\n")
@@ -89,9 +92,19 @@ def admin_route(op, query):
         highest = number(param(query, "highest"))
         if op == "repair" and highest is None:
             return text(400, "repair needs highest\n")
-        report = admin.repair(highest) if op == "repair" else admin.check(highest)
-        out = "".join(f"{line}\n" for line in report.lines)
-        return text(200, out + "clean\n") if report.clean else text(409, out + "not clean\n")
+        try:
+            accept, again = bytes.fromhex(body.decode().strip()), bytes.fromhex(param(query, "again") or "")
+        except ValueError:
+            return text(400, "not what a repair gave\n")
+        found = operator.repair(highest, accept, again) if op == "repair" else operator.check(highest)
+        # `newer`: rows that the map would leave behind. Export and compare them first.
+        lines = [x.text for x in found.lines] + found.newer + found.advice
+        if found.accept:
+            lines.append(f"accept: {found.accept.hex()}")
+        if found.again:
+            lines += [found.waits, f"again: {found.again.hex()}"]
+        lines.append("clean" if found.clean else "not clean")
+        return text(200 if found.clean else 409, "".join(f"{line}\n" for line in lines))
     return text(404, "see the README for routes\n")
 
 
@@ -105,7 +118,7 @@ class App(Actor):
                 keys = users.list(param(query, "prefix") or "", limit=1000)
                 return text(200, "".join(f"{k.decode(errors='replace')}\n" for k in keys))
             if route.startswith("/admin/"):
-                return admin_route(route[len("/admin/") :], query)
+                return admin_route(route[len("/admin/") :], query, req.bytes())
         except kv.KvError as e:
             if e.kind == "conflict":
                 return text(409, "conflict\n")

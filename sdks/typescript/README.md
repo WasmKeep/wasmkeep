@@ -97,9 +97,10 @@ and its rows, and `kv.Client` and `shard.Admin` stay as they are
 
 **A map whose classes are written in TypeScript does not notice a restore.** After `wasmkeep actor restore` of one
 of its parts, two shards can serve one range. Use the Rust shard and directory classes where that matters: `kv.Client`
-and `shard.Admin` work with them as they are. `admin.repair` throws a `shard.NewerError` when shards have rows that the map
-leaves behind: export them, then call it again with the error's `list`. `admin.advice(report)` says in words what to do
-next; the calls that it names are Rust's (`Admin::repair(5)` is `admin.repair(5n)`).
+and `shard.Admin` work with them as they are. After a restore, `new shard.Operator("kv", "users")` checks and repairs the
+map through `map-operator.wasm` of the release: `check(5n)` says in words what to do next, and `repair(5n)` stops with
+`newer` when shards have rows that the map leaves behind: export them, then call it again with `accept`. The `check`,
+`repair`, `advice` and `clearAside` of `shard.Admin` are deprecated, and go in 0.21.
 
 SQL errors throw `SqlError` (with `kind`), failed calls throw `CallError`.
 A `fetch` handler returns a string, bytes, or `{ status, headers, body }`;

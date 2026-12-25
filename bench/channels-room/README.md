@@ -13,9 +13,9 @@ one user's connections.
 
 ## The app
 
-Six TypeScript components, as in `examples/ts-big-room`: `front`, `room` (the
+Five TypeScript components, as in `examples/ts-big-room`: `front`, `room` (the
 sequencer and history), `pusher` (delivery and scaling, capacity 150 sockets
-per edge), `edge`, `relay` and `directory`. Each room `R` is its own set of
+per edge), `edge` and `relay`; and `directory`, the Rust component of a release. Each room `R` is its own set of
 actors: `room/R`, `pusher/R`, `directory/bg:R`, and edges and relays named
 from `R` by the pusher. `R` is `cha-K` or `chb-K`, `K` from 0 to 999; a room
 exists once something joins or publishes to it.
@@ -44,11 +44,14 @@ From the repository root:
 ```sh
 (cd sdks/typescript && npm ci)
 (cd bench/channels-room && npm ci && npm run build)
+(cd examples/sharded-kv/directory && cargo build --release --target wasm32-wasip2)
+cp examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
+  bench/channels-room/directory.wasm
 cargo build --release --locked -p wasmkeep-cli
 ```
 
-`npm run build` runs the routing tests (`npm test`) first and writes the six
-`.wasm` files here.
+`npm run build` runs the routing tests (`npm test`) first and writes five
+`.wasm` files here. A release has the sixth, `directory.wasm`, built from that very source.
 
 ## One node
 

@@ -1458,13 +1458,24 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `shard::Admin::source` | `shard.Admin.source` | `shard.Admin.source` | `shard.Admin.Source` | `wk_shard_admin_source` | `wk.shard.Admin.source` |
 | `shard::Admin::sizes` | `shard.Admin.sizes` | `shard.Admin.sizes` | `shard.Admin.Sizes` | `wk_shard_admin_sizes` | `wk.shard.Admin.sizes` |
 | `shard::Admin::status` | `shard.Admin.status` | `shard.Admin.status` | `shard.Admin.Status` | `wk_shard_admin_get_status` | `wk.shard.Admin.status` |
-| `shard::Admin::check` | `shard.Admin.check` | `shard.Admin.check` | `shard.Admin.Check` | `wk_shard_admin_check` | `wk.shard.Admin.check` |
-| `shard::Admin::repair` | `shard.Admin.repair` | `shard.Admin.repair` | `shard.Admin.Repair` | `wk_shard_admin_repair` | `wk.shard.Admin.repair` |
+| `shard::Admin::check` | `shard.Admin.check` | not planned | not planned | not planned | not planned |
+| `shard::Admin::repair` | `shard.Admin.repair` | not planned | not planned | not planned | not planned |
 | `shard::Admin::policy` | `shard.Admin.policy` | `shard.Admin.policy` | `shard.Admin.Policy` | `wk_shard_admin_policy` | `wk.shard.Admin.policy` |
 | `shard::Admin::auto` | `shard.Admin.auto` | `shard.Admin.auto` | `shard.Admin.Auto` | `wk_shard_admin_auto` | `wk.shard.Admin.auto` |
 | `shard::Admin::auto_off` | `shard.Admin.autoOff` | `shard.Admin.auto_off` | `shard.Admin.AutoOff` | `wk_shard_admin_auto_off` | `wk.shard.Admin.autoOff` |
-| `shard::Admin::advice` | `shard.Admin.advice` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) |
-| `shard::Admin::clear_aside` | `shard.Admin.clearAside` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) |
+| `shard::Admin::advice` | `shard.Admin.advice` | not planned | not planned | not planned | not planned |
+| `shard::Admin::clear_aside` | `shard.Admin.clearAside` | not planned | not planned | not planned | not planned |
+
+### Sharded maps: the operator
+
+[The guide](../kv-and-queues.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `shard::operator::Operator::new` | `new shard.Operator` | `shard.Operator` | `shard.NewOperator` | `wk_map_operator_of` | `wk.shard.Operator.init` |
+| `shard::operator::Operator::check` | `shard.Operator.check` | `shard.Operator.check` | `shard.Operator.Check` | `wk_map_operator_check` | `wk.shard.Operator.check` |
+| `shard::operator::Operator::repair` | `shard.Operator.repair` | `shard.Operator.repair` | `shard.Operator.Repair` | `wk_map_operator_repair` | `wk.shard.Operator.repair` |
+| `shard::operator::Operator::clear_aside` | `shard.Operator.clearAside` | `shard.Operator.clear_aside` | `shard.Operator.ClearAside` | `wk_map_operator_clear_aside` | `wk.shard.Operator.clearAside` |
 
 ### Big rooms
 

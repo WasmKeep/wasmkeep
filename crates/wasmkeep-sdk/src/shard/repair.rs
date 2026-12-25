@@ -1488,7 +1488,6 @@ pub(crate) enum End {
     /// Its time is out: `after` for the next call, which goes on; and what it waits
     /// for, in words.
     Again {
-        #[allow(dead_code, reason = "for a caller that repairs in several calls")]
         after: Vec<u8>,
         waits: String,
     },

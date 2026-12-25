@@ -12,8 +12,6 @@ import (
 )
 
 const (
-	// MaxChecked is the most shards [Admin.Check] visits.
-	MaxChecked = 65535
 	// setupForMs is how long one Setup or MoveBoundary call works before
 	// it answers NotBuilt.
 	setupForMs = 20_000
@@ -274,9 +272,9 @@ func (a *Admin) Split(lo, at uint64) (uint64, error) {
 	return a.start(e, Ask{Span: Span{Lo: lo, Hi: e.Hi, Unbounded: e.Unbounded}, At: at})
 }
 
-// Merge starts merging the entry at lo into its left neighbour (keepRight:
-// the merged entry is this entry's shard's), and returns the change's op
-// once the keeper granted it.
+// Merge asks the shard serving the entry at lo to give all of it to its left
+// neighbour (keepRight: to its right one), and returns the change's op once the
+// keeper granted it.
 func (a *Admin) Merge(lo uint64, keepRight bool) (uint64, error) {
 	e, err := a.entryAt(lo)
 	if err != nil {
@@ -440,7 +438,7 @@ func (a *Admin) Setup(n uint64) (uint64, error) {
 }
 
 // BoundaryStep is the next step of a boundary move: done, a split of the
-// entry at Lo at At, or a merge of the entry at Lo into its left
+// entry at Lo at At, or a merge that gives the entry at Lo to a
 // neighbour.
 type BoundaryStep struct {
 	Done      bool
@@ -552,89 +550,4 @@ func (a *Admin) MoveBoundary(lo, at uint64) error {
 			return errorOf(NotBuilt, "the boundary is still moving; run MoveBoundary again")
 		}
 	}
-}
-
-// Report is what [Admin.Check] found (ADR 0049, section 9).
-type Report struct {
-	// Highest is the highest shard number given (nil: none).
-	Highest *uint64
-	Lines   []Line
-	// Shards is each shard of 0 to the highest, as read (nil: silent).
-	Shards []*ShardView
-	// Keeper and Map are what was read (nil: silent).
-	Keeper *KeeperStatus
-	Map    *directory.Map
-}
-
-// Clean reports whether the report is clean: only when the highest shard
-// number was given and no line makes it unclean; a silent shard, keeper or
-// directory is such a line.
-func (r Report) Clean() bool { return ReportClean(r.Highest, r.Lines) }
-
-// ReportClean is whether lines make a clean report for highest.
-func ReportClean(highest *uint64, lines []Line) bool {
-	if highest == nil {
-		return false
-	}
-	for _, l := range lines {
-		if l.Blocks() {
-			return false
-		}
-	}
-	return true
-}
-
-// Check reads, after a restore (ADR 0049, section 9), shards 0 to highest
-// (the highest shard number the bucket holds, from a listing of the shard
-// class's actors: `wasmkeep actor list`; nil: the shards the map names),
-// the keeper and the directory, and reports each range served by two
-// shards, by none, held incoming, or held by a shard the directory does
-// not name. The report is never clean without highest, or with a shard,
-// the keeper or the directory silent. Reads only; a shard number above the
-// real highest is created as an empty actor.
-func (a *Admin) Check(highest *uint64) (Report, error) {
-	if err := a.names.Validate(); err != nil {
-		return Report{}, err
-	}
-	if highest != nil && *highest > MaxChecked {
-		return Report{}, errorOf(Invalid, "check visits at most 65535 shards")
-	}
-	var rep Report
-	rep.Highest = highest
-	if k, err := a.keeperStatus(); err == nil {
-		rep.Keeper = &k
-	} else if !isShardError(err) {
-		return Report{}, err
-	}
-	if m, err := a.Entries(); err == nil {
-		rep.Map = &m
-	} else if !isShardError(err) {
-		return Report{}, err
-	}
-	// Without the number, the shards the map names are read, and the
-	// report says the inventory is unknown.
-	visit, has := uint64(0), false
-	if highest != nil {
-		visit, has = *highest, true
-	} else if rep.Map != nil {
-		for _, e := range rep.Map.Entries {
-			if n, ok := a.names.ShardNumber(e.Target); ok && (!has || n > visit) {
-				visit, has = n, true
-			}
-		}
-		has = has && visit <= MaxChecked
-	}
-	if has {
-		for n := uint64(0); n <= visit; n++ {
-			if v, err := a.inspect(a.names.Shard(n)); err == nil {
-				rep.Shards = append(rep.Shards, &v)
-			} else if isShardError(err) {
-				rep.Shards = append(rep.Shards, nil)
-			} else {
-				return Report{}, err
-			}
-		}
-	}
-	rep.Lines = Analyze(a.names, highest, rep.Shards, rep.Keeper, rep.Map)
-	return rep, nil
 }

@@ -151,17 +151,22 @@ bool wk_aggregate_decode_read(const void *p, size_t len, size_t asked, wk_aggreg
 bool wk_aggregate_decode_list(const void *p, size_t len, uint32_t limit, wk_aggregate_page *out);
 bool wk_aggregate_decode_stats(const void *p, size_t len, wk_aggregate_stats *out);
 
-/* start's request: split `span` at `at`, or (merge) into its left
- * neighbour. */
+/* start's request: split `span` at `at`, or (merge) give it to its left
+ * neighbour (keep_right: its right one). */
 void wk_shard_encode_ask(wk_writer *w, wk_shard_span span, bool merge, uint64_t at, bool keep_right);
 bool wk_shard_decode_keeper_status(const void *p, size_t len, wk_shard_keeper_status *out);
 bool wk_shard_decode_status(const void *p, size_t len, wk_shard_status *out);
 bool wk_shard_decode_view(const void *p, size_t len, wk_shard_view *out);
 bool wk_shard_decode_auto_status(const void *p, size_t len, wk_shard_auto_status *out);
 void wk_shard_encode_auto(wk_writer *w, const wk_shard_policy *p /* NULL: off */);
-/* A repair step's body for a shard; false for the keeper's (raise,
- * abandon) or an unknown adoption. */
-bool wk_shard_encode_step(wk_writer *w, const wk_shard_step *s);
+/* The bodies of the calls to a map's operator, and its answer. */
+void wk_map_encode_check(wk_writer *w, const wk_shard_names *n, const uint64_t *highest);
+void wk_map_encode_repair(wk_writer *w, const wk_shard_names *n, uint64_t highest, wk_bytes accept, wk_bytes again);
+void wk_map_encode_clear(wk_writer *w, const wk_shard_names *n, uint64_t highest, uint64_t shard, uint64_t lo,
+                         const wk_map_drop *drop);
+bool wk_map_decode_answer(const void *p, size_t len, wk_map_answer *out);
+/* What a call to an operator that is not there says, into out (size bytes). */
+const char *wk_map_no_operator(const wk_shard_names *n, char *out, size_t size);
 
 /* A mapped shard's entry (version, expiry, value; trailing bytes
  * ignored), copied into *out. */
@@ -181,7 +186,7 @@ bool wk_aggregate_leaf_at(const wk_aggregate *a, uint64_t p, char *leaf, uint64_
 bool wk_aggregate_next_leaf(const wk_aggregate *a, uint64_t p, const char *first, uint64_t next_point, char *out);
 
 /* The next step of a boundary move: done, a split of the entry at lo at
- * at, or a merge of the entry at lo into its left neighbour. */
+ * at, or a merge that gives the entry at lo to a neighbour. */
 typedef struct wk_shard_boundary_step {
   bool done, merge;
   uint64_t lo, at;

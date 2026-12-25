@@ -42,6 +42,8 @@ func (r *reader) text() string {
 	return string(v)
 }
 
+func u(n uint64) string { return strconv.FormatUint(n, 10) }
+
 // opt reads an optional number written as n + 1 (0: none).
 func (r *reader) opt() *uint64 {
 	n := r.num()
@@ -92,8 +94,8 @@ func (s Span) String() string {
 }
 
 // Ask is a change a source shard is asked to start: split its entry
-// [Span] at At, or merge it into its left neighbour (KeepRight: the
-// merged entry keeps this entry's shard).
+// [Span] at At, or give it to its left neighbour (KeepRight: to
+// its right one).
 type Ask struct {
 	Span
 	Merge     bool

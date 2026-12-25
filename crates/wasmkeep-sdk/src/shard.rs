@@ -375,7 +375,8 @@ impl Names {
         self
     }
     pub fn validate(&self) -> Result<(), Error> {
-        if map_ok(&self.map) && class_ok(&self.class) && class_ok(&self.directory_class) {
+        let classes = [&self.class, &self.directory_class];
+        if map_ok(&self.map) && classes.iter().all(|c| class_ok(c)) {
             Ok(())
         } else {
             Err(invalid())
@@ -392,6 +393,11 @@ impl Names {
     }
     pub fn directory(&self) -> String {
         format!("{}/shard:{}", self.directory_class, self.map)
+    }
+    /// The one actor that checks and repairs this map: its class is `operator`
+    /// ([`operator::MapOperator`]).
+    pub fn operator(&self) -> String {
+        format!("operator/{}", self.map)
     }
     /// The shard number of `address`, if it is a shard of this map.
     pub fn shard_number(&self, address: &str) -> Option<u64> {
@@ -648,6 +654,9 @@ impl Admin {
             return Err(Error::NotBuilt(format!(
                 "the map has {count} of {n} entries; run setup again"
             )));
+        }
+        if let Some(why) = operator::missing(&self.names) {
+            eprintln!("warning: {why}");
         }
         Ok(count)
     }
@@ -1367,6 +1376,8 @@ pub(crate) mod life;
 mod newer;
 #[cfg(feature = "actor")]
 pub mod node;
+#[cfg(feature = "actor")]
+pub mod operator;
 #[cfg(feature = "actor")]
 mod repair;
 #[cfg(feature = "actor")]

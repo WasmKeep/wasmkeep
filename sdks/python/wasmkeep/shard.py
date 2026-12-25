@@ -21,7 +21,7 @@ import random
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 from . import directory
 from ._call import CallFailed, call
@@ -30,23 +30,19 @@ from .wire import U64_MAX, Reader, Writer, check_u64, lossy
 __all__ = [
     "HINT_HEADER",
     "VERSION_HEADER",
-    "MAX_CHECKED",
     "MAX_SHAPE",
     "RETRY_FOR_MS",
     "Admin",
+    "Answer",
     "Directory",
+    "Finding",
     "Io",
-    "Line",
     "Names",
+    "Operator",
     "Refusal",
-    "Report",
     "Shape",
     "ShardError",
     "Snapshot",
-    "Step",
-    "analyze",
-    "encode_step",
-    "repair_plan",
     "follows_hint",
     "parse_refusal",
     "shape_shard",
@@ -66,7 +62,6 @@ hint (a caller of an SDK before 0.16 reads any byte after the version as a
 malformed refusal)."""
 MAX_SHAPE = directory.MAX_ENTRIES
 RETRY_FOR_MS = 10_000
-MAX_CHECKED = 65535
 # How a keeper of 0.19 begins the answer with which it asks `setup` for more.
 _ASK_FIRST_SHARD = "ask the first shard whether the map has lived"
 _SETUP_FOR_MS = 20_000
@@ -118,14 +113,15 @@ def _class_ok(s: str) -> bool:
 @dataclass(frozen=True)
 class Names:
     """A map's actors: the keeper `<class>/<map>`, the shards
-    `<class>/<map>.<n>`, its directory `<directory class>/shard:<map>`."""
+    `<class>/<map>.<n>`, its directory `<directory class>/shard:<map>`, and
+    the one actor that checks and repairs it, `operator/<map>`."""
 
     class_name: str
     map: str
     directory_class: str = "directory"
 
     def validate(self) -> None:
-        if not isinstance(self.map, str) or not _MAP.fullmatch(self.map) or not _class_ok(self.class_name) or not _class_ok(self.directory_class):
+        if not isinstance(self.map, str) or not _MAP.fullmatch(self.map) or not all(_class_ok(c) for c in (self.class_name, self.directory_class)):
             raise _invalid()
 
     def shard(self, n: int) -> str:
@@ -136,6 +132,9 @@ class Names:
 
     def directory(self) -> str:
         return f"{self.directory_class}/shard:{self.map}"
+
+    def operator(self) -> str:
+        return f"operator/{self.map}"
 
     def shard_number(self, address: str) -> Optional[int]:
         """The number of the shard of this map at `address`, or None (a
@@ -583,327 +582,6 @@ def decode_shard_view(body: bytes) -> ShardView:
     return v
 
 
-# ------------------------------------------------------------------- check
-
-
-@dataclass
-class Line:
-    """One line of a check's report: `kind` is no-number, no-map, no-keeper,
-    silent, beyond, two, none, lost, incoming, unnamed, grant, ungranted,
-    orphan, behind, aside, change or not-held; the fields it names are set.
-    `stale`: a range a change past its seal moves, that its target serves
-    from a history before the change (no row of it, not ended): the source
-    `shard` holds the newer rows.
-    `lost` (#786): a range a change past its commit moved, that no shard
-    serves; the source `shard` has cleaned it or is cleaning it, and its
-    target, put back by a restore to before it opened, holds no copy sealed
-    in the source's round. str() is the
-    line as report-vectors.txt writes it."""
-
-    kind: str
-    shard: int = 0
-    lo: int = 0
-    hi: Optional[int] = None
-    shards: List[int] = field(default_factory=list)
-    target: str = ""
-    named: str = ""
-    op: int = 0
-    step: str = ""
-    sealed: int = 0
-    rows: Optional[int] = None
-
-    def blocks(self) -> bool:
-        """Whether the line makes the report unclean."""
-        return self.kind not in ("aside", "change", "not-held")
-
-    def __str__(self) -> str:
-        k, sp = self.kind, span(self.lo, self.hi)
-        if k in ("no-number", "no-map", "no-keeper", "unconfirmed"):
-            return k
-        if k in ("silent", "not-held"):
-            return f"{k} {self.shard}"
-        if k == "beyond":
-            return f"beyond {self.target}"
-        if k == "two":
-            return f"two {sp} {','.join(str(n) for n in self.shards)}"
-        if k == "none":
-            return f"none {sp}"
-        if k in ("lost", "stale"):
-            return f"{k} {self.shard} {self.op} {sp}"
-        if k == "incoming":
-            return f"incoming {self.shard} {sp} sealed={self.sealed}"
-        if k == "unnamed":
-            return f"unnamed {self.shard} {sp} {self.named or '-'}"
-        if k == "grant":
-            return f"grant {self.op} {self.target}"
-        if k in ("ungranted", "orphan", "behind"):
-            return f"{k} {self.shard} {self.op}"
-        if k == "aside":
-            return f"aside {self.shard} {sp}"
-        return f"change {self.shard} {self.op} {self.step}"
-
-
-def report_clean(highest: Optional[int], lines: Sequence[Line]) -> bool:
-    """Clean only when the highest shard number was given and no line makes
-    it unclean; a silent shard, keeper or directory is such a line."""
-    return highest is not None and not any(line.blocks() for line in lines)
-
-
-def _overlaps(a: Tuple[int, Optional[int]], b: Tuple[int, Optional[int]]) -> bool:
-    return (a[1] is None or b[0] < a[1]) and (b[1] is None or a[0] < b[1])
-
-
-def _meet(a: Tuple[int, Optional[int]], b: Tuple[int, Optional[int]]) -> Optional[Tuple[int, Optional[int]]]:
-    """The part two ranges share, if any."""
-    if not _overlaps(a, b):
-        return None
-    his = [h for h in (a[1], b[1]) if h is not None]
-    return max(a[0], b[0]), min(his) if his else None
-
-
-def _contains(lo: int, hi: Optional[int], p: int) -> bool:
-    return lo <= p and (hi is None or p < hi)
-
-
-def _extend(lines: List[Line], line: Line) -> None:
-    """Adds a segment's line, merged into the last one when they are the same
-    finding on adjacent segments."""
-    if lines:
-        last = lines[-1]
-        if last.kind == line.kind and last.hi == line.lo:
-            same = True
-            if line.kind == "two":
-                same = last.shards == line.shards
-            elif line.kind == "unnamed":
-                same = last.shard == line.shard and last.named == line.named
-            elif line.kind in ("lost", "stale"):
-                same = last.shard == line.shard and last.op == line.op
-            if same:
-                # A range's count is the range's, not the segment's.
-                last.hi = line.hi
-                return
-    lines.append(line)
-
-
-def analyze(
-    names: Names,
-    highest: Optional[int],
-    shards: Sequence[Optional[ShardView]],
-    keeper: Optional[KeeperStatus],
-    m: Optional[directory.Map],
-) -> List[Line]:
-    """`check`'s analysis (ADR 0049, section 9), a pure function of what it
-    read, the same in every SDK (report-vectors.txt). `shards[n]` is shard
-    `n`'s view, None if it did not answer; `highest` is the number the
-    listing gave (None: no inventory)."""
-    lines: List[Line] = []
-    if highest is None:
-        lines.append(Line("no-number"))
-    if m is None:
-        lines.append(Line("no-map"))
-    if keeper is None:
-        lines.append(Line("no-keeper"))
-    elif keeper.unconfirmed:
-        # No change begins until the repair of the Rust or the TypeScript SDK
-        # has confirmed it: this one does not.
-        lines.append(Line("unconfirmed"))
-    count = len(shards) if highest is None else min(highest + 1, U64_MAX)
-
-    def seen(n: int) -> Optional[ShardView]:
-        return shards[n] if n < len(shards) else None
-
-    for n in range(min(count, len(shards))):
-        if seen(n) is None:
-            lines.append(Line("silent", shard=n))
-    for n in range(len(shards), count):
-        lines.append(Line("silent", shard=n))
-
-    def number(t: str) -> bool:
-        n = names.shard_number(t)
-        return n is not None and n < count
-
-    if m is not None:
-        beyond: List[str] = []
-        for e in m.entries:
-            if not number(e.target) and e.target not in beyond:
-                beyond.append(e.target)
-        lines.extend(Line("beyond", target=t) for t in beyond)
-    visible = range(min(count, len(shards)))
-    # Changes in progress: a source's row with its op and the range it moves.
-    moving = [(n, v.change) for n in visible if (v := seen(n)) and v.change and v.change.source and v.change.step != "asked"]
-
-    def in_change(p: int) -> bool:
-        return any(_contains(c.lo, c.hi, p) for _, c in moving)
-
-    def reopens(c: ChangeView) -> bool:
-        """The target holds the copy sealed in the source's round, which the
-        source opens again."""
-        t = names.shard_number(c.peer)
-        tc = seen(t).change if t is not None and seen(t) else None
-        return bool(tc and not tc.source and tc.op == c.op and tc.step == "incoming" and tc.sealed != 0 and tc.sealed == c.round)
-
-    def stale_at(p: int, server: int) -> Optional[Tuple[int, ChangeView]]:
-        """Past its seal, a change's target holds its row or has ended it.
-        One serving the range with neither was put back to before the
-        change."""
-        found = None
-        for n, c in moving:
-            if not _contains(c.lo, c.hi, p) or c.step not in ("sealed", "committed", "cleaning", "finishing") or names.shard_number(c.peer) != server:
-                continue
-            tv = seen(server)
-            if tv and tv.ended < (c.op or 0) and not (tv.change and not tv.change.source and tv.change.op == c.op):
-                if found is None or (c.op or 0) > (found[1].op or 0):
-                    found = (n, c)
-        return found
-
-    def lost_at(p: int) -> Optional[Tuple[int, ChangeView]]:
-        """Past its commit, a change's range is the target's (#786): the
-        source is cleaning it or has cleaned it. Served by none, it is lost,
-        unless the target holds the sealed copy."""
-        # The newest change over the point: an older one is a row a restore
-        # brought back with its shard.
-        found = [(n, c) for n, c in moving if _contains(c.lo, c.hi, p) and c.step in ("cleaning", "finishing") and not reopens(c)]
-        return max(found, key=lambda m: m[1].op or 0) if found else None
-
-    # The elementary segments: every boundary any shard or the map holds.
-    cuts = {0}
-    for n in visible:
-        for r in (v.ranges if (v := seen(n)) else []):
-            cuts.add(r.lo)
-            if r.hi is not None:
-                cuts.add(r.hi)
-    for e in m.entries if m else []:
-        cuts.add(e.lo)
-        if e.hi is not None:
-            cuts.add(e.hi)
-    # A source at its last step has no range left, and a merge leaves no
-    # boundary in the map: the change alone says where its range began.
-    for _, c in moving:
-        cuts.add(c.lo)
-        if c.hi is not None:
-            cuts.add(c.hi)
-    ordered = sorted(cuts)
-
-    def asked_again(op: Optional[int], me: str) -> bool:
-        """The keeper's grant of `op` to `me`, whose source asks again (put
-        back before it learnt the op): its change goes on."""
-        g = keeper.current if keeper else None
-        if g is None or op is None or g.op != op or g.target != me:
-            return False
-        sn = names.shard_number(g.source)
-        c = seen(sn).change if sn is not None and seen(sn) else None
-        return bool(c and c.source and c.step == "asked" and c.op is None)
-
-    def range_at(n: int, p: int) -> Optional[RangeView]:
-        v = seen(n)
-        return next((r for r in v.ranges if _contains(r.lo, r.hi, p)), None) if v else None
-
-    two: List[Line] = []
-    none: List[Line] = []
-    lost: List[Line] = []
-    stale: List[Line] = []
-    unnamed: List[Line] = []
-    for i, lo in enumerate(ordered):
-        hi = ordered[i + 1] if i + 1 < len(ordered) else None
-        serving = [n for n in visible if (r := range_at(n, lo)) and r.state == "serving"]
-        named = ""
-        if m is not None:
-            named = next((e.target for e in m.entries if _contains(e.lo, e.hi, lo)), "")
-        if len(serving) > 1:
-            _extend(two, Line("two", lo=lo, hi=hi, shards=list(serving)))
-        elif not serving:
-            at = lost_at(lo)
-            if at:
-                _extend(lost, Line("lost", shard=at[0], op=at[1].op or 0, lo=lo, hi=hi))
-            elif not in_change(lo):
-                _extend(none, Line("none", lo=lo, hi=hi))
-        elif (st := stale_at(lo, serving[0])):
-            _extend(stale, Line("stale", shard=st[0], op=st[1].op or 0, lo=lo, hi=hi))
-        if m is not None:
-            for n in serving:
-                if names.shard(n) != named:
-                    _extend(unnamed, Line("unnamed", shard=n, lo=lo, hi=hi, named=named, rows=range_at(n, lo).rows))  # type: ignore[union-attr]
-    lines += two + none + lost + stale + unnamed
-    for n in visible:
-        v = seen(n)
-        if v is None:
-            continue
-        for r in v.ranges:
-            if r.state == "incoming":
-                me, c = names.shard(n), v.change
-                target_op = c.op if c and not c.source and c.lo == r.lo and c.hi == r.hi else None
-                # Brought by a source's change of that op, or by the keeper's
-                # grant of it to this shard while its source asks again.
-                brought = target_op is not None and (any(s.op == target_op and s.peer == me for _, s in moving) or asked_again(target_op, me))
-                if not brought:
-                    sealed = c.sealed if target_op is not None and c else 0
-                    lines.append(Line("incoming", shard=n, lo=r.lo, hi=r.hi, sealed=sealed, rows=r.rows))
-            elif r.state == "aside":
-                lines.append(Line("aside", shard=n, lo=r.lo, hi=r.hi, rows=r.rows))
-    for n in visible:
-        v = seen(n)
-        if not v or not v.change or v.change.source:
-            continue
-        me, c = names.shard(n), v.change
-        if not any(s.op == c.op and s.peer == me for _, s in moving) and not asked_again(c.op if c.op is not None else 0, me):
-            lines.append(Line("orphan", shard=n, op=c.op if c.op is not None else 0))
-    def activated_or_named(c: ChangeView, op: int) -> bool:
-        """A change's target activated (an open change of that op, or the
-        range served there), or named by the map for all of the range."""
-        t = names.shard_number(c.peer)
-        tv = seen(t) if t is not None else None
-        activated = bool(tv) and (
-            bool(tv.change and not tv.change.source and tv.change.op == op and tv.change.step == "open")
-            or any(r.state == "serving" and _overlaps((r.lo, r.hi), (c.lo, c.hi)) for r in tv.ranges)
-        )
-        named = m is not None and all(e.target == c.peer for e in m.entries if _overlaps((e.lo, e.hi), (c.lo, c.hi)))
-        return activated or named
-
-    grant = keeper.current if keeper else None
-    last_ended = keeper.last_ended if keeper else 0
-    for n, c in moving:
-        if c.op is None:
-            continue
-        # Ending: the keeper has released the grant, the source finishes.
-        ending = c.step in ("finishing", "cancelling") and c.op <= last_ended
-        granted = grant is not None and grant.op == c.op and grant.source == names.shard(n)
-        if c.step == "closed" and c.sealed != c.round and activated_or_named(c, c.op):
-            lines.append(Line("behind", shard=n, op=c.op))
-        elif keeper is not None and not granted and not ending:
-            lines.append(Line("ungranted", shard=n, op=c.op))
-        else:
-            lines.append(Line("change", shard=n, op=c.op, step=c.step))
-    if grant is not None:
-        sn = names.shard_number(grant.source)
-        source = seen(sn) if sn is not None else None
-        held = bool(source and source.change and source.change.source and (source.change.op is None or source.change.op == grant.op))
-        # A silent source is reported as silent, not as an orphan.
-        silent = sn is not None and sn < count and seen(sn) is None
-        if not held and not silent:
-            lines.append(Line("grant", op=grant.op, target=grant.source))
-    for n in visible:
-        v = seen(n)
-        if v and not v.held:
-            lines.append(Line("not-held", shard=n))
-    return lines
-
-
-@dataclass
-class Report:
-    """What `Admin.check` found: `clean` is computed, never true without
-    `highest`, or with a shard, the keeper or the directory silent."""
-
-    highest: Optional[int]
-    lines: List[Line]
-    shards: List[Optional[ShardView]]
-    keeper: Optional[KeeperStatus]
-    map: Optional[directory.Map]
-
-    @property
-    def clean(self) -> bool:
-        return report_clean(self.highest, self.lines)
-
-
 def boundary_step(m: directory.Map, last: Optional[Tuple[str, str]], lo: int, at: int):
     """The next step of moving the boundary at the end of the entry at `lo`
     to `at`: ("done",), ("split", lo, at) or ("merge", lo, keep). Moving it
@@ -1204,72 +882,12 @@ class Admin:
         s = self.source()
         return Status(s.keeper, s.source, self._sizes_of(s.map))
 
-    def check(self, highest: Optional[int] = None) -> Report:
-        """After a restore (ADR 0049, section 9): reads shards 0 to `highest`
-        (the highest shard number the bucket holds, from `wasmkeep actor
-        list`; None: the shards the map names), the keeper and the
-        directory, and reports each range served by two shards, by none,
-        held incoming, or held by a shard the directory does not name. Reads
-        only; a shard number above the real highest is created as an empty
-        actor."""
-        self.names.validate()
-        if highest is not None and highest > MAX_CHECKED:
-            raise ShardError("invalid", f"check visits at most {MAX_CHECKED} shards")
-
-        def quiet(f):
-            try:
-                return f()
-            except ShardError:
-                return None
-
-        keeper = quiet(self._keeper_status)
-        m = quiet(self.entries)
-        visit = highest
-        if visit is None and m is not None:
-            numbers = [n for e in m.entries if (n := self.names.shard_number(e.target)) is not None]
-            most = max(numbers) if numbers else None
-            visit = most if most is not None and most <= MAX_CHECKED else None
-        shards: List[Optional[ShardView]] = []
-        if visit is not None:
-            for n in range(visit + 1):
-                shards.append(quiet(lambda n=n: self._inspect(self.names.shard(n))))
-        lines = analyze(self.names, highest, shards, keeper, m)
-        return Report(highest, lines, shards, keeper, m)
-
     def _wait_while(self, op: int, deadline: int) -> None:
         while True:
             current = self._keeper_status().current
             if current is None or current.op != op or self.io.now_ms() >= deadline:
                 return
             self.io.sleep_ms(20)
-
-    def repair(self, highest: int) -> Report:
-        """After a restore, with the map held, once `check` reads every shard
-        up to `highest`: applies the record's one rule until the report is
-        clean, with no change left to end (#835), or nothing more can be done
-        by it. The directory decides who serves, rows travel only by the protocol (a move), and nothing is
-        deleted outside it. Returns the last report: what is left in it is
-        the operator's. "refused" without a complete report or with a shard
-        not held; "not-built" when a move outlasts this call's time (run it
-        again)."""
-        self.names.validate()
-        deadline = self.io.now_ms() + _SETUP_FOR_MS
-
-        def wait() -> bool:
-            if self.io.now_ms() >= deadline:
-                return False
-            self.io.sleep_ms(50)
-            return True
-
-        def apply(step: "Step") -> None:
-            if step.kind == "raise":
-                self._call(self.names.keeper(), "raise", Writer().u64(step.op).u64(step.shard).finish())
-            elif step.kind == "abandon":
-                self._call(self.names.keeper(), "abandon", Writer().u64(step.op).finish())
-            else:
-                self._call(self.names.shard(step.shard), "repair", encode_step(step))
-
-        return _repair_run(self.names, lambda: self.check(highest), apply, wait)
 
     def move_boundary(self, lo: int, at: int) -> None:
         """Moves the boundary at the end of the entry at `lo` to `at`: a split
@@ -1319,9 +937,9 @@ class Admin:
         return self._start(e, encode_ask(lo, e.hi, at=at))
 
     def merge(self, lo: int, keep: str) -> int:
-        """Starts merging the entry at `lo` into its left neighbour (`keep`:
-        "left" or "right", whose shard the merged entry is); returns the
-        change's op once the keeper granted it."""
+        """Asks the shard serving the entry at `lo` to give all of it to its
+        neighbour on `keep`'s side ("left" or "right"); returns the change's op
+        once the keeper granted it."""
         if keep not in ("left", "right"):
             raise _invalid()
         e = self._entry_at(lo)
@@ -1398,390 +1016,125 @@ class Admin:
         return have
 
 
-# ------------------------------------------------------------------ repair
+# ---------------------------------------------------------------- operator
+# The operator of a map: `map-operator.wasm` of a release, which checks and
+# repairs it after a restore (operator-vectors.txt).
+
+_OPERATOR_PREFIX = "/wasmkeep-map-operator/v1/"
 
 
-@dataclass
-class Step:
-    """One step of a repair, in the order `repair_plan` gives them. `kind`:
-    "raise" (the keeper's counters past `op` and shard number `shard`),
-    "abandon" (the keeper's grant `op` with no source), "end-target" (shard
-    `shard`'s open target change `op`, no source naming it), "adopt" (shard
-    `shard`'s change `op` the keeper does not hold, taken over `how`:
-    "cancel", "commit", "forget" or "forget-aside"), "aside" (the range set
-    aside on `shard`, and the orphan target change `op` ended), "open"
-    (`shard`'s sealed incoming range opened at `version`, its change `op`
-    ended) or "move" (`shard` gives the range to the shard the map names).
-    str() is the step as repair-vectors.txt writes it."""
+@dataclass(frozen=True)
+class Finding:
+    """A line of a report: its first word says of which kind it is; `blocks`:
+    the map is not clean because of it."""
 
-    kind: str
-    shard: int = 0
-    op: int = 0
-    lo: int = 0
-    hi: Optional[int] = None
-    how: str = ""
-    version: int = 0
-
-    def __str__(self) -> str:
-        k, sp = self.kind, span(self.lo, self.hi)
-        if k == "raise":
-            return f"raise op={self.op} shard={self.shard}"
-        if k == "abandon":
-            return f"abandon {self.op}"
-        if k == "end-target":
-            return f"end-target {self.shard} {self.op}"
-        if k == "adopt":
-            how = f"committed {self.version}" if self.how == "commit" else self.how
-            return f"adopt {self.shard} {self.op} {how}"
-        if k == "aside":
-            return f"aside {self.shard} {sp}" + (f" end {self.op}" if self.op > 0 else "")
-        if k == "open":
-            return f"open {self.shard} {sp} end {self.op} v{self.version}"
-        return f"move {self.shard} {sp}"
+    text: str
+    blocks: bool
 
 
-def _push_aside(steps: List[Step], shard: int, lo: int, hi: Optional[int]) -> None:
-    if not any(s.kind == "aside" and s.shard == shard and s.lo == lo and s.hi == hi and s.op == 0 for s in steps):
-        steps.append(Step("aside", shard=shard, lo=lo, hi=hi))
+@dataclass(frozen=True)
+class Answer:
+    """What the operator answers.
+
+    `clean`: nothing is left to do, but to lift the hold; never with rows in
+    `newer`. `advice`: what to do next, in words (the calls that it names are
+    Rust's: `Admin::repair(5)` is `operator.repair(5)`). `newer`: `repair`
+    stopped, and did nothing more: rows that the map leaves behind, one text
+    for a range; export and compare them, then call it with `accept`. `again`,
+    if it is not empty: `repair` has more to do than one call has time for, and
+    `waits` says what for."""
+
+    clean: bool
+    lines: List[Finding] = field(default_factory=list)
+    advice: List[str] = field(default_factory=list)
+    newer: List[str] = field(default_factory=list)
+    accept: bytes = b""
+    again: bytes = b""
+    waits: str = ""
 
 
-def repair_plan(names: Names, report: Report) -> List[Step]:
-    """The plan of a repair (ADR 0049, section 9) from a complete report of
-    `check` with every shard held: a pure function, the same in every SDK
-    (repair-vectors.txt). Raises ShardError "refused" when the report is
-    incomplete or a shard is not held. Without a step the rule can take, it
-    holds only the keeper's raise (what is left is the operator's)."""
-    for line in report.lines:
-        if line.kind in ("no-number", "no-map", "no-keeper", "silent", "beyond"):
-            raise ShardError("refused", f"check is not complete ({line}): repair needs every shard, the keeper and the map")
-        if line.kind == "unconfirmed":
-            raise ShardError("refused", "the keeper or its directory was put back (unconfirmed), and this SDK's repair does not confirm it: run the repair of the Rust or the TypeScript SDK")
-    for line in report.lines:
-        if line.kind == "not-held":
-            raise ShardError("refused", f"shard {line.shard} is not held: repair runs only while the hold names the map")
-    # A range lost or stale (#786) is the operator's: no rule brings its
-    # writes back, and finishing its change would hide it.
-    for line in report.lines:
-        if line.kind in ("lost", "stale"):
-            raise ShardError("refused", f"{line}: the range's writes are on no shard that serves it; restore its shards first (the target to after it opened the range, or the source to before its cleaning), then check again")
-    m, keeper, highest = report.map, report.keeper, report.highest
-    if highest is None or m is None or keeper is None:
-        raise ShardError("refused", "check is not complete")
-    views = [v for v in report.shards if v is not None]
-    if len(views) != highest + 1:
-        raise ShardError("refused", "check is not complete")
-
-    def shard_view(address: str) -> Optional[ShardView]:
-        t = names.shard_number(address)
-        return views[t] if t is not None and t < len(views) else None
-
-    steps: List[Step] = []
-    # The keeper's counters, past what any shard or the keeper knows.
-    op = max([keeper.last_ended] + [g.op for g in keeper.changes] + ([keeper.current.op] if keeper.current else []))
-    for v in views:
-        op = max(op, v.seen, v.ended, (v.change.op or 0) if v.change else 0)
-    steps.append(Step("raise", op=op, shard=highest + 1))
-    steps += [Step("abandon", op=line.op) for line in report.lines if line.kind == "grant"]
-
-    def activated_at(peer: str, op: int, s) -> bool:
-        tv = shard_view(peer)
-        return bool(tv) and (
-            bool(tv.change and not tv.change.source and tv.change.op == op and tv.change.step == "open")
-            or any(r.state == "serving" and _overlaps((r.lo, r.hi), s) for r in tv.ranges)
-        )
-
-    # A change still asking for its grant (no op yet), which the keeper does
-    # not hold, or whose grant's target was already activated: forgotten.
-    for n, v in enumerate(views):
-        c = v.change
-        asking = bool(c and c.source and c.step == "asked" and c.op is None)
-        grant = keeper.current if keeper.current and keeper.current.source == names.shard(n) else None
-        activated = grant is not None and activated_at(grant.target, grant.op, (c.lo, c.hi) if c else (0, None))
-        # The grant's target holding a copy of the grant's op (#835): the
-        # source, put back to before it learnt the op, would find that copy
-        # ahead of it once the hold is lifted, and the guard would empty it.
-        # The ask is forgotten, then the copy set aside, its change ended.
-        gv = shard_view(grant.target) if grant is not None else None
-        gc = gv.change if gv else None
-        copied = bool(gc and not gc.source and gc.op == grant.op and gc.step == "incoming")
-        if asking and (grant is None or activated or copied):
-            steps.append(Step("adopt", shard=n, op=0, how="forget", version=m.version))
-        if asking and copied:
-            steps.append(Step("aside", shard=names.shard_number(grant.target), lo=gc.lo, hi=gc.hi, op=grant.op))
-
-    def moving(n: int, s) -> bool:
-        c = views[n].change
-        return bool(c) and _overlaps((c.lo, c.hi), s)
-
-    def all_named(s, shard: str) -> bool:
-        return all(e.target == shard for e in m.entries if _overlaps((e.lo, e.hi), s))
-
-    for line in report.lines:
-        if line.kind == "orphan":
-            c = views[line.shard].change
-            if c and not c.source and c.step == "open":
-                steps.append(Step("end-target", shard=line.shard, op=line.op))
-    # Every source's change with an op: the keeper may not hold it, it may
-    # be behind its target, its target may be activated.
-    for n, v in enumerate(views):
-        c = v.change
-        if not c or not c.source or c.op is None:
-            continue
-        op, s = c.op, (c.lo, c.hi)
-        ungranted = any(x.kind == "ungranted" and x.shard == n and x.op == op for x in report.lines)
-        behind = any(x.kind == "behind" and x.shard == n and x.op == op for x in report.lines)
-        tv = shard_view(c.peer)
-        tc = tv.change if tv and tv.change and not tv.change.source and tv.change.op == op else None
-        ended = bool(tv) and tv.ended >= op
-        knows = tc is not None
-        serves = bool(tv) and any(r.state == "serving" and _overlaps((r.lo, r.hi), s) for r in tv.ranges)
-        holds = bool(tv) and any(_overlaps((r.lo, r.hi), s) for r in tv.ranges)
-        # Ended there is a watermark (a drop sets it too): it shows the target
-        # opened this op only while it serves the range.
-        opened = (tc is not None and tc.step == "open") or (ended and serves)
-        named = all_named(s, c.peer)
-        # Set aside only when the map names this shard for none of the range
-        # (#686); a range it names in part serves again.
-        named_here = any(e.target == names.shard(n) for e in m.entries if _overlaps((e.lo, e.hi), s))
-        forget = "forget" if named_here else "forget-aside"
-        # The target holds a copy of this op it has not opened (#835).
-        copied = tc is not None and tc.step == "incoming"
-        how = None
-        if c.step in ("committed", "cleaning", "finishing"):
-            how = "commit" if ungranted or not named else None
-        elif c.step == "cancelling":
-            how = "cancel" if ungranted else None
-        elif c.step in ("closed", "sealed"):
-            # Its target's copy of a later round (#835): the source was put
-            # back past a reopening, and the copy holds rows of the round it
-            # lost. Taken on from its commit, the target would refuse its
-            # open as not sealed and the guard would empty the copy:
-            # cancelled instead, the copy set aside first.
-            if copied and tc.round > c.round:
-                how = "cancel"
-            elif opened or (named and not ended and (knows or not holds)):
-                how = "commit"
-            elif serves:
-                how = forget
-            elif ungranted or behind:
-                how = "cancel"
-            elif ended and not knows:
-                # Its target has ended the change and keeps rows aside: a
-                # repair was cut off between the two. Left so, a shard before
-                # 0.19 would commit once the hold is lifted, take "ended" for
-                # opened, and delete the only rows that anybody serves.
-                how = "cancel" if named_here else "forget-aside"
-        elif c.step == "copying":
-            # Ungranted, or its target holding a copy (#835): a source put
-            # back inside its copy, the keeper still granting, would find
-            # that copy ahead of it once the hold is lifted, and the guard
-            # would empty it. Cancelled under the hold, the copy set aside
-            # first. One whose target holds nothing is left alone. One whose
-            # target has ended the change copies to nobody: a repair was cut
-            # off between the two.
-            if opened or serves:
-                how = forget
-            elif ungranted or copied or (ended and not knows):
-                how = "cancel"
-        # The source first, with forget: it asks the target nothing, so the copy
-        # stays, which may hold rows newer than what the source serves (#830; no
-        # line of check tells a source put back from a keeper put back). A cancel
-        # would drop it. Then the copy goes aside, its change ended with it: kept,
-        # reported, the operator's. The next round ends the grant that nobody is in.
-        # The target first, and a repair cut off between the two, a source of an SDK
-        # before 0.19 took "ended" for opened, and deleted its rows. One cancelling
-        # already sent its target nothing past what it holds.
-        parted = how == "cancel" and copied and c.step != "cancelling"
-        # A range that serves again after a reopening is held until the bucket has
-        # it. A shard before 0.18.6 that forgets its change there never releases it,
-        # if its store is the app's own. So that one is cancelled, after its target's
-        # copy is aside: it still copies, so nothing is committed if a repair stops
-        # between the two.
-        held = parted and named_here and any(r.held and _overlaps((r.lo, r.hi), s) for r in v.ranges)
-        if parted and not held:
-            how = forget
-        own = [Step("adopt", shard=n, op=op, how=how, version=m.version)] if how else []
-        copy = [Step("aside", shard=names.shard_number(c.peer), lo=tc.lo, hi=tc.hi, op=op)] if parted else []
-        steps += copy + own if held else own + copy
-    # Incoming ranges no change brings: opened when sealed and the map names
-    # their shard for all of them (any other shard serving some of them set
-    # aside first); otherwise kept aside.
-    for line in report.lines:
-        if line.kind != "incoming":
-            continue
-        s, me = (line.lo, line.hi), names.shard(line.shard)
-        c = views[line.shard].change
-        row = c if c and not c.source and c.lo == line.lo and c.hi == line.hi else None
-        op = (row.op or 0) if row else 0
-        others = []
-        for i, v in enumerate(views):
-            if i == line.shard:
-                continue
-            for r in v.ranges:
-                if r.state == "serving":
-                    x = _meet((r.lo, r.hi), s)
-                    if x:
-                        others.append((i, x))
-        # Nothing opens while another shard holds part of the range in a change.
-        if any(moving(i, x) for i, x in others) or any(i != line.shard and moving(i, s) for i in range(len(views))):
-            continue
-        if line.sealed > 0 and op > 0 and all_named(s, me):
-            for i, x in others:
-                _push_aside(steps, i, x[0], x[1])
-            steps.append(Step("open", shard=line.shard, lo=line.lo, hi=line.hi, op=op, version=m.version))
-        else:
-            steps.append(Step("aside", shard=line.shard, lo=line.lo, hi=line.hi, op=op))
-    # Served by two: every shard the map does not name is set aside.
-    for line in report.lines:
-        if line.kind != "two":
-            continue
-        for n in line.shards:
-            for e in m.entries:
-                if e.target == names.shard(n):
-                    continue
-                x = _meet((e.lo, e.hi), (line.lo, line.hi))
-                if x and not moving(n, x):
-                    _push_aside(steps, n, x[0], x[1])
-    # Served by one shard the map does not name: moved to the shard it names
-    # when that shard holds nothing of the range; set aside when it holds
-    # some; left for later while that shard is in a change.
-    for n, v in enumerate(views):
-        for r in v.ranges:
-            if r.state != "serving":
-                continue
-            for e in m.entries:
-                if e.target == names.shard(n):
-                    continue
-                x = _meet((e.lo, e.hi), (r.lo, r.hi))
-                if not x:
-                    continue
-                aside = any(st.kind == "aside" and st.shard == n and _overlaps((st.lo, st.hi), x) for st in steps)
-                two = any(line.kind == "two" and _overlaps((line.lo, line.hi), x) for line in report.lines)
-                tv = shard_view(e.target)
-                if aside or two or moving(n, x) or tv is None:
-                    continue
-                if any(_overlaps((y.lo, y.hi), x) for y in tv.ranges):
-                    _push_aside(steps, n, x[0], x[1])
-                elif not tv.change and not v.change:
-                    steps.append(Step("move", shard=n, lo=x[0], hi=x[1]))
-    return steps
-
-
-def _left_behind(names: Names, report: Report, steps: List[Step]) -> Optional[Tuple[int, Tuple[int, Optional[int]], int]]:
-    """The first shard and range of this kind, and whose the map says it is.
-    Rows of a shard in a range that the map gives another can be newer than what is
-    served. The Rust and the TypeScript SDK compare them, and stop with a list. This
-    one cannot, and would leave them aside without a word: it refuses instead
-    (repair-behind-vectors.txt).
-    """
-    if report.map is None:
-        return None
-    for e in report.map.entries:
-        to = names.shard_number(e.target)
-        if to is None or to >= len(report.shards) or report.shards[to] is None:
-            continue
-        sender = report.shards[to].change
-        for n, v in enumerate(report.shards):
-            if v is None or n == to:
-                continue
-            c = v.change
-            mine = [s for s in steps if s.kind in ("aside", "adopt") and s.shard == n]
-            kept = any(s.kind == "aside" for s in mine)
-            stops = kept or any(s.how != "commit" for s in mine)
-            # The map's shard sends them this very copy, and goes on with it.
-            sent = bool(sender and sender.source and c and sender.op == c.op and sender.peer == names.shard(n))
-            if c and not c.source and c.step == "incoming" and sent and not kept:
-                continue
-            # On their way there, unless the plan stops them.
-            brings = bool(c and c.source and c.peer == e.target and not stops) and (
-                c.step in ("closed", "sealed", "committed", "cleaning") or (c.kind == "move" and c.step == "copying")
-            )
-            for r in v.ranges:
-                part = _meet((r.lo, r.hi), (e.lo, e.hi))
-                if part is None or r.rows == 0 or (brings and _overlaps((c.lo, c.hi), part)):
-                    continue
-                if not any(s.kind == "move" and s.shard == n and _overlaps((s.lo, s.hi), part) for s in steps):
-                    return n, part, to
-    return None
-
-
-def _repair_run(
-    names: Names,
-    check: Callable[[], Report],
-    apply: Callable[[Step], None],
-    wait: Callable[[], bool],
-    plan: Optional[Callable[[Names, Report], List[Step]]] = None,
-) -> Report:
-    """The repair's loop (ADR 0049, section 9): `check`, the plan, its steps
-    (one move at a time, waited for), then `check` again, until the report
-    is clean with nothing to end (#835) or a plan repeats. `wait` waits a
-    little, False once the repair's time is out; `plan` is `repair_plan`
-    unless a test replaces it."""
-    plan = plan or repair_plan
-    last = None
-    while True:
-        report = check()
-        if any(v and v.change and v.change.source and v.change.kind == "move" for v in report.shards):
-            if not wait():
-                raise ShardError("not-built", "repair is moving a range: keep the map held, and run repair again")
-            continue
-        # A clean report may still hold a change the hold must end (#835: a
-        # source put back inside its copy, the keeper still granting, its
-        # target holding a copy the guard would empty once the hold is
-        # lifted). Its plan runs when it has a step past the counters. A
-        # refused plan (a shard not held) leaves it as it is; any other
-        # error is raised (#850).
-        try:
-            steps = plan(names, report)
-        except ShardError as e:
-            if e.kind != "refused" or not report.clean:
-                raise
-            return report
-        behind = _left_behind(names, report, steps)
-        if behind is not None:
-            n, (lo, hi), to = behind
-            raise ShardError("refused", f"shard {n} has rows in {lo:x}-{'max' if hi is None else format(hi, 'x')}, which the map gives to shard {to}, and this SDK's repair does not compare them: run the repair of the Rust or the TypeScript SDK")
-        if report.clean:
-            if all(s.kind == "raise" for s in steps):
-                # Nothing else to do, but for the keeper's counters: one of an SDK before
-                # 0.19, or in TypeScript, does not notice that it was put back, and would give
-                # a number a second time. The counters alone, which change nothing if they
-                # are high enough.
-                # Then the report is read again: a part can be put back
-                # meanwhile, and the answer is from after the last step.
-                if last is not None:
-                    return report
-                for step in steps:
-                    apply(step)
-                last = "raised"
-                continue
-        key = ";".join(str(s) for s in steps)
-        if key == last:
-            return report
-        busy = report.keeper is not None and report.keeper.current is not None and not any(s.kind == "abandon" for s in steps)
-        for step in steps:
-            if step.kind == "move" and busy:
-                continue
-            apply(step)
-            if step.kind == "move":
-                break
-        last = key
-
-
-def encode_step(s: Step) -> Optional[bytes]:
-    """The body of a shard's `repair` call for a step; None for the keeper's
-    (raise, abandon)."""
+def _ask(names: Names) -> Writer:
     w = Writer()
-    if s.kind == "aside":
-        _put_hi(w.u64(0).u64(s.lo), s.hi).u64(s.op)
-    elif s.kind == "open":
-        _put_hi(w.u64(1).u64(s.lo), s.hi).u64(s.op).u64(s.version)
-    elif s.kind == "end-target":
-        w.u64(2).u64(s.op)
-    elif s.kind == "move":
-        _put_hi(w.u64(3).u64(s.lo), s.hi)
-    elif s.kind == "adopt":
-        w.u64(4).u64(s.op).u64(("cancel", "commit", "forget", "forget-aside").index(s.how)).u64(s.version)
-    else:
-        return None
-    return w.finish()
+    for name in (names.class_name, names.map, names.directory_class):
+        w.bytes(name.encode())
+    return w
+
+
+def encode_check(names: Names, highest: Optional[int]) -> bytes:
+    return _ask(names).u64(0 if highest is None else highest + 1).finish()
+
+
+def encode_repair(names: Names, highest: int, accept: bytes = b"", again: bytes = b"") -> bytes:
+    return _ask(names).u64(highest).bytes(accept).bytes(again).finish()
+
+
+def encode_clear(names: Names, highest: int, shard: int, lo: int, drop: Optional[Tuple[int, str]] = None) -> bytes:
+    w = _ask(names).u64(highest).u64(shard).u64(lo)
+    if drop is None:
+        return w.u64(0).finish()
+    return w.u64(1).u64(drop[0]).bytes(drop[1].encode()).finish()
+
+
+def decode_answer(body: bytes) -> Answer:
+    r = _R(body)
+    clean = r.num() == 1
+    lines = []
+    for _ in range(r.num()):
+        blocks = r.num() == 1
+        lines.append(Finding(r.text(), blocks))
+    advice = [r.text() for _ in range(r.num())]
+    newer = [r.text() for _ in range(r.num())]
+    return Answer(clean, lines, advice, newer, r.bytes(), r.bytes(), r.text())
+
+
+def no_operator(names: Names) -> str:
+    """What a call to an operator that is not there says."""
+    return f"the map {names.map} has no operator, which checks and repairs it after a restore: deploy map-operator.wasm of the release as class operator"
+
+
+class Operator:
+    """Calls the operator of a map. Expose it only behind the application's
+    access rule."""
+
+    def __init__(self, class_name: str, map_name: str, directory_class: str = "directory"):
+        self.names = Names(class_name, map_name, directory_class)
+
+    def _send(self, op: str, body: bytes) -> Answer:
+        try:
+            status, reply = call(self.names.operator(), "POST", _OPERATOR_PREFIX + op, {}, body)
+        except CallFailed as e:
+            if str(e).startswith("invalid address"):
+                raise ShardError("refused", no_operator(self.names)) from None
+            raise ShardError("call", str(e)) from None
+        if status == 503:
+            raise ShardError("not-built", lossy(reply))
+        if status != 200:
+            raise answer_error(status, reply)
+        return decode_answer(reply)
+
+    def check(self, highest: Optional[int] = None) -> Answer:
+        """Reads every part of the map, and says what is wrong and what to do
+        about it: after a restore, with the map held. `highest` is the highest
+        shard number that `wasmkeep actor list --map` prints; without it the
+        answer is never clean. Changes nothing."""
+        self.names.validate()
+        return self._send("check", encode_check(self.names, None if highest is None else check_u64(highest, "highest")))
+
+    def repair(self, highest: int, accept: bytes = b"", again: bytes = b"") -> Answer:
+        """Repairs a held map, until it is clean or what is left is yours.
+
+        If it stops with rows in `newer`, it has changed nothing more: export
+        those shards, compare, and call it with `accept`. It goes on only if
+        they are still exactly those rows. A call takes up to 20 s: if `again`
+        is not empty, call it with that, and with the same `accept`, in another
+        event. After an error, keep the map held and call it again."""
+        self.names.validate()
+        return self._send("repair", encode_repair(self.names, check_u64(highest, "highest"), accept, again))
+
+    def clear_aside(self, highest: int, shard: int, lo: int, drop: Optional[Tuple[int, str]] = None) -> Answer:
+        """Clears a range that a repair set aside, as the advice writes it out:
+        served again by its shard, or (`drop`: the count of rows, and the
+        incarnation that they were read from) its rows deleted. Answers what a
+        check says then."""
+        self.names.validate()
+        return self._send("clear-aside", encode_clear(self.names, check_u64(highest, "highest"), check_u64(shard, "shard"), check_u64(lo, "lo"), drop))

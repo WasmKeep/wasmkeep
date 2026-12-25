@@ -18,6 +18,7 @@ export { defaultPolicy, policyCheck, policyShape, decide, nextCounts, middleOf, 
 export { Admin, boundaryStep, type Status, type Summary, type SourceSummary, type ShardSize, type Report, type BoundaryStep } from './shard-client';
 export { analyze, blocks, lineText, reportClean, encodeShardView, decodeShardView, shardViewSize, type Line, type ShardView, type RangeView, type ChangeView } from './shard-restore';
 export { HOLD_VAR, HOLD_RECHECK_MS, holdNames, heldIn, heldAnswer } from './shard-node';
+export { Operator, type OperatorAnswer, type Finding, type Clear } from './shard-operator';
 export { NewerError, newerText, NEWER_KEYS, type Newer, type NewerKey } from './shard-newer';
 export { type AsideHow } from './shard-aside';
 export { repairPlan, repairRun, stepText, encodeStep, decodeStep, stepShard, type RepairStep, type Adopt, type RepairIo } from './shard-repair';

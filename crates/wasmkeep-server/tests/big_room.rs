@@ -15,13 +15,21 @@ mod fuel;
 mod guests;
 #[path = "support/skips.rs"]
 mod skips;
-async fn example(suffix: &str, rust_directory: bool) {
+/// A release's directory component, which the example uses.
+fn directory(rt: &Runtime) -> (String, wasmtime::component::Component, Vec<u8>) {
+    let wasm = guests::build_guest(
+        "../../examples/sharded-kv/directory",
+        "sharded_kv_directory",
+    );
+    ("directory".into(), guests::compile(rt, &wasm), wasm)
+}
+async fn example(suffix: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep=debug")
         .with_test_writer()
         .try_init();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ts-big-room");
-    let paths: Vec<_> = ["front", "room", "pusher", "edge", "relay", "directory"]
+    let paths: Vec<_> = ["front", "room", "pusher", "edge", "relay"]
         .iter()
         .map(|c| root.join(format!("{c}{suffix}.wasm")))
         .collect();
@@ -41,21 +49,14 @@ async fn example(suffix: &str, rust_directory: bool) {
     let data = tempfile::tempdir().unwrap();
     let mut cfg = ActorConfig::new(data.path());
     let mut classes = vec![];
-    for (class, path) in ["room", "pusher", "edge", "relay", "directory"]
-        .iter()
-        .zip(&paths[1..])
-    {
+    for (class, path) in ["room", "pusher", "edge", "relay"].iter().zip(&paths[1..]) {
         cfg.access.set(class, wasmkeep_server::Access::Internal);
-        let wasm = if rust_directory && *class == "directory" {
-            guests::build_guest(
-                "../../examples/sharded-kv/directory",
-                "sharded_kv_directory",
-            )
-        } else {
-            std::fs::read(path).unwrap()
-        };
+        let wasm = std::fs::read(path).unwrap();
         classes.push(((*class).into(), guests::compile(&rt, &wasm), wasm));
     }
+    cfg.access
+        .set("directory", wasmkeep_server::Access::Internal);
+    classes.push(directory(&rt));
     let service = ActorService::new(rt, cfg, classes).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -148,17 +149,11 @@ async fn example(suffix: &str, rust_directory: bool) {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typescript_big_room() {
-    example("", false).await;
+    example("").await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typescript_big_room_starlingmonkey() {
-    example("-starlingmonkey", false).await;
-}
-/// With a release's directory component in place of the example's own class,
-/// which is deprecated.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn typescript_big_room_on_the_released_directory() {
-    example("", true).await;
+    example("-starlingmonkey").await;
 }
 
 /// One node serving the example's front and classes on `data`, at the
@@ -187,7 +182,7 @@ async fn node_with(
     tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>>,
 )> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ts-big-room");
-    let mut paths: Vec<_> = ["front", "room", "pusher", "edge", "relay", "directory"]
+    let mut paths: Vec<_> = ["front", "room", "pusher", "edge", "relay"]
         .iter()
         .map(|c| root.join(format!("{c}{suffix}.wasm")))
         .collect();
@@ -217,14 +212,14 @@ async fn node_with(
     }
     let mut cfg = ActorConfig::new(data);
     let mut classes = vec![];
-    for (class, path) in ["room", "pusher", "edge", "relay", "directory"]
-        .iter()
-        .zip(&paths[1..])
-    {
+    for (class, path) in ["room", "pusher", "edge", "relay"].iter().zip(&paths[1..]) {
         cfg.access.set(class, wasmkeep_server::Access::Internal);
         let wasm = std::fs::read(path).unwrap();
         classes.push(((*class).into(), guests::compile(&rt, &wasm), wasm));
     }
+    cfg.access
+        .set("directory", wasmkeep_server::Access::Internal);
+    classes.push(directory(&rt));
     let service = ActorService::new(rt, cfg, classes).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

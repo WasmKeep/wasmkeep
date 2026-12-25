@@ -72,7 +72,8 @@ test "the admin refuses invalid names before any call" {
     fake_calls = 0;
     const admin = wk.shard.Admin.init("kv", "Bad Map");
     try std.testing.expectError(error.Invalid, admin.setup(2));
-    try std.testing.expectError(error.Invalid, admin.check(null));
+    const operator = wk.shard.Operator.init("kv", "Bad Map");
+    try std.testing.expectError(error.Invalid, operator.check(null));
     try std.testing.expectEqual(@as(c_int, 0), fake_calls);
 }
 
@@ -101,7 +102,7 @@ test "every declaration compiles" {
     inline for (.{
         wk.directory,        wk.directory.Entry, wk.directory.Map,    wk.directory.Client,
         wk.aggregate,        wk.aggregate.Page,  wk.aggregate.Client, wk.shard,
-        wk.shard.AutoStatus, wk.shard.Status,    wk.shard.Report,     wk.shard.Admin,
+        wk.shard.AutoStatus, wk.shard.Status,    wk.shard.Answer,     wk.shard.Operator, wk.shard.Admin,
         wk.kv.MapClient,     wk.room,            wk.room.Client,      wk.room.History,
         wk.room.Json,        wk.room.Publish,
     }) |T| std.testing.refAllDecls(T);
@@ -126,32 +127,14 @@ test "the policy's shard bound is the directory's" {
     try std.testing.expectEqualStrings("max_shards must be 1 to 4096", wk.shard.checkPolicy(&p).?);
 }
 
-test "a report line stays inside its buffer" {
-    const Raw = @TypeOf(@as(wk.shard.Report, undefined).raw);
-    const Line = std.meta.Child(@TypeOf(@as(Raw, undefined).lines));
-    const shards = [_]u64{ 1, 22, 333, 4444 };
-    var line = std.mem.zeroes(Line);
-    line.kind = wk.c.WK_SHARD_LINE_TWO;
-    line.span.unbounded = true;
-    line.shards = &shards;
-    line.shard_count = shards.len;
-    var report = wk.shard.Report{ .raw = std.mem.zeroes(Raw) };
-    report.raw.lines = &line;
-    report.raw.line_count = 1;
-    var full: [128]u8 = undefined;
-    const want = report.line(0, &full);
-    try std.testing.expectEqualStrings("two 0-max 1,22,333,4444", want);
-    // An empty buffer: nothing written, nothing scanned.
-    var empty: [0]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), report.line(0, &empty).len);
-    // Exact-size buffers from the heap: a write or scan past one is caught.
-    for (1..want.len + 3) |size| {
-        const buf = try std.testing.allocator.alloc(u8, size);
-        defer std.testing.allocator.free(buf);
-        @memset(buf, 'x');
-        const got = report.line(0, buf);
-        try std.testing.expectEqualStrings(want[0..@min(size - 1, want.len)], got);
-    }
+test "the operator's calls go to the operator of the map" {
+    fake_calls = 0;
+    const operator = wk.shard.Operator.init("kv", "m");
+    try std.testing.expectError(error.Call, operator.check(3));
+    try std.testing.expectEqualStrings("operator/m", address());
+    try std.testing.expectError(error.Call, operator.repair(3, "", ""));
+    try std.testing.expectError(error.Call, operator.clearAside(3, 1, 0, .{ .rows = 2, .of = "0.1" }));
+    try std.testing.expectEqual(@as(c_int, 3), fake_calls);
 }
 
 test "a cloned map client owns its own snapshot" {

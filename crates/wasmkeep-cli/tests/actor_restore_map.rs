@@ -135,9 +135,11 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     };
     let of = |class: &str| format!("{class}={}", component(class).display());
     let app = format!("app={}", file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n")));
-    let classes = [of("kv"), of("directory"), of("app")];
-    let [kv, directory, front] = classes.each_ref().map(String::as_str);
-    let actors = ["--actor", kv, "--actor", directory, "--actor", front];
+    let classes = [of("kv"), of("directory"), of("operator"), of("app")];
+    let [kv, directory, operator, front] = classes.each_ref().map(String::as_str);
+    let actors = [
+        "--actor", kv, "--actor", directory, "--actor", operator, "--actor", front,
+    ];
     deploy(&[&actors[..], &["--config", &app]].concat());
 
     let log = dir.path().join("node.log");
@@ -432,9 +434,11 @@ async fn a_shard_is_not_put_back_to_before_a_change_it_was_in() {
     };
     let of = |class: &str| format!("{class}={}", component(class).display());
     let app = format!("app={}", file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n")));
-    let classes = [of("kv"), of("directory"), of("app")];
-    let [kv, directory, front] = classes.each_ref().map(String::as_str);
-    let actors = ["--actor", kv, "--actor", directory, "--actor", front];
+    let classes = [of("kv"), of("directory"), of("operator"), of("app")];
+    let [kv, directory, operator, front] = classes.each_ref().map(String::as_str);
+    let actors = [
+        "--actor", kv, "--actor", directory, "--actor", operator, "--actor", front,
+    ];
     deploy(&[&actors[..], &["--config", &app]].concat());
     let log = dir.path().join("node.log");
     let (node, addr) = serve(&live, dir.path(), &log);
@@ -560,9 +564,11 @@ async fn a_split_that_the_keeper_lost_sight_of_still_counts() {
     };
     let of = |class: &str| format!("{class}={}", component(class).display());
     let app = format!("app={}", file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n")));
-    let classes = [of("kv"), of("directory"), of("app")];
-    let [kv, directory, front] = classes.each_ref().map(String::as_str);
-    let actors = ["--actor", kv, "--actor", directory, "--actor", front];
+    let classes = [of("kv"), of("directory"), of("operator"), of("app")];
+    let [kv, directory, operator, front] = classes.each_ref().map(String::as_str);
+    let actors = [
+        "--actor", kv, "--actor", directory, "--actor", operator, "--actor", front,
+    ];
     deploy(&[&actors[..], &["--config", &app]].concat());
     let log = dir.path().join("node.log");
     let (node, addr) = serve(&live, dir.path(), &log);
@@ -653,6 +659,16 @@ async fn a_split_that_the_keeper_lost_sight_of_still_counts() {
     }
     until(addr, "POST", "admin/repair?highest=1", "").await;
     until(addr, "POST", "admin/check?highest=1", "").await;
+    // Several maps in one call, of which one is not there: the other is told all the same.
+    let admin = format!("Authorization: Bearer {TOKEN}\r\n");
+    let path = "/actor/app/main/admin/repair-all";
+    let two = support::request(addr, "POST", path, &admin, "orders 0\nusers 1\n");
+    let (status, all) = two.unwrap();
+    assert!(status == 409 && all.contains("\nusers: clean\n"), "{all}");
+    assert!(
+        all.starts_with("orders: ") && !all.contains("orders: clean"),
+        "{all}"
+    );
     let left = sql("kv/users", row);
     assert!(left.contains("grant: ended 1"), "{left}");
 
@@ -681,9 +697,11 @@ async fn a_directory_put_back_is_put_forward_again() {
     };
     let of = |class: &str| format!("{class}={}", component(class).display());
     let app = format!("app={}", file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n")));
-    let classes = [of("kv"), of("directory"), of("app")];
-    let [kv, directory, front] = classes.each_ref().map(String::as_str);
-    let actors = ["--actor", kv, "--actor", directory, "--actor", front];
+    let classes = [of("kv"), of("directory"), of("operator"), of("app")];
+    let [kv, directory, operator, front] = classes.each_ref().map(String::as_str);
+    let actors = [
+        "--actor", kv, "--actor", directory, "--actor", operator, "--actor", front,
+    ];
     deploy(&[&actors[..], &["--config", &app]].concat());
     let log = dir.path().join("node.log");
     let (_node, addr) = serve(&live, dir.path(), &log);

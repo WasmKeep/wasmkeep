@@ -3,8 +3,8 @@
 The [sharded key-value store](../sharded-kv) and an aggregation tree, with
 the app in Zig: the [Zig SDK](../../sdks/zig)'s `wk.kv.MapClient`, `wk.shard.Admin` and `wk.aggregate.Client`
 ([guide](../../docs/kv-and-queues.md#zig)). Only the app is Zig: the
-shard and directory classes are the Rust components of
-[`examples/sharded-kv`](../sharded-kv) (`kv` and `directory`), and the tree's
+shard, directory and operator classes are the Rust components of
+[`examples/sharded-kv`](../sharded-kv) (`kv`, `directory` and `operator`), and the tree's
 `leaf` and `sum` classes those of the Rust SDK's aggregation guest, which
 the Zig SDK calls over their `v1` wire. Deploy the app as class `app`; its
 routes are listed at the top of [`sharded_kv.zig`](sharded_kv.zig).
@@ -13,11 +13,13 @@ routes are listed at the top of [`sharded_kv.zig`](sharded_kv.zig).
 (cd examples/zig-sharded-kv && ./build.sh)   # writes examples/zig-sharded-kv/sharded_kv.wasm
 (cd examples/sharded-kv/kv && cargo build --release --target wasm32-wasip2)
 (cd examples/sharded-kv/directory && cargo build --release --target wasm32-wasip2)
+(cd examples/sharded-kv/operator && cargo build --release --target wasm32-wasip2)
 cargo run -p wasmkeep-cli -- serve \
   --actor kv=examples/sharded-kv/kv/target/wasm32-wasip2/release/sharded_kv_kv.wasm \
   --actor directory=examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
+  --actor operator=examples/sharded-kv/operator/target/wasm32-wasip2/release/sharded_kv_operator.wasm \
   --actor app=examples/zig-sharded-kv/sharded_kv.wasm \
-  --access kv=internal --access directory=internal
+  --access kv=internal --access directory=internal --access operator=internal
 ```
 
 In another terminal:

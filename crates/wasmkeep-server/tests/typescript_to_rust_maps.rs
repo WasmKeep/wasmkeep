@@ -56,20 +56,25 @@ struct Node {
 impl Node {
     async fn start(runtime: &Runtime, data: &Path, kv: By, directory: By, stop_at: &str) -> Self {
         let mut config = ActorConfig::new(data);
-        for class in ["kv", "directory"] {
+        for class in ["kv", "directory", "operator"] {
             config.access.set(class, wasmkeep_server::Access::Internal);
         }
         for (class, name, value) in [("app", "ADMIN_TOKEN", TOKEN), ("kv", "STOP_AT", stop_at)] {
             let vars = [(name.into(), value.into())].into_iter().collect();
             config.env.extend(class, vars);
         }
-        let classes = [("kv", kv), ("directory", directory), ("app", By::Rust)]
-            .into_iter()
-            .map(|(class, by)| {
-                let wasm = component(class, by);
-                (class.into(), guests::compile(runtime, &wasm), wasm)
-            })
-            .collect();
+        let classes = [
+            ("kv", kv),
+            ("directory", directory),
+            ("app", By::Rust),
+            ("operator", By::Rust),
+        ]
+        .into_iter()
+        .map(|(class, by)| {
+            let wasm = component(class, by);
+            (class.into(), guests::compile(runtime, &wasm), wasm)
+        })
+        .collect();
         let service = ActorService::new(runtime.clone(), config, classes).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}/actor/app/main", listener.local_addr().unwrap());

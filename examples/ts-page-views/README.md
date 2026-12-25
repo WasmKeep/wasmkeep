@@ -22,6 +22,7 @@ From the repository root:
 ```bash
 (cd sdks/typescript && npm ci)
 (cd examples/ts-page-views && npm ci && npm run build)
+(cd examples/ts-page-views && curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/directory.wasm")
 cargo run -p wasmkeep-cli -- serve examples/ts-page-views/front.wasm \
   --actor leaf=examples/ts-page-views/leaf.wasm \
   --actor sum=examples/ts-page-views/sum.wasm \
@@ -29,6 +30,12 @@ cargo run -p wasmkeep-cli -- serve examples/ts-page-views/front.wasm \
   --access leaf=internal --access sum=internal --access directory=internal \
   --writes leaf=batched --writes sum=batched
 ```
+
+`directory.wasm` is a component of the release, the same for every language: `$v` is
+the version of your `wasmkeep`, 0.20.0 or later. From a clone, build it instead with
+`cargo build --release --target wasm32-wasip2` in
+[`examples/sharded-kv/directory`](../sharded-kv/directory), and copy
+`sharded_kv_directory.wasm` here under that name.
 
 Open <http://localhost:8080>, then create the leaves once:
 
@@ -41,7 +48,7 @@ setup only gives the directory its map. The number of leaves is `LEAVES` in the
 front's environment (8 by default; a power of two spreads best). It is not
 authenticated here: put authorization in the front before exposing it.
 
-`npm run build:starlingmonkey` builds the same four components with the
+`npm run build:starlingmonkey` builds the same three components with the
 `-starlingmonkey.wasm` suffix.
 
 What to expect:

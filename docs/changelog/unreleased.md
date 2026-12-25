@@ -15,6 +15,11 @@
   left behind without a word. `Newer` has the digest, the map's version, the incarnations of the keeper
   and the directory, and the moment of the comparison besides, so code that builds one by hand must give them; hand back the list as `repair` gave it. A
   list that a keeper of 0.19 kept is asked for again.
+- **`check` and `repair` of a sharded map are gone from Go, Python, C and Zig,** with their reports, lines, steps
+  and plans. They could not compare rows or confirm a keeper that was put back. Call the map's operator instead, which
+  does (`shard.NewOperator`, `shard.Operator`, `wk_map_operator`, `wk.shard.Operator`): deploy `map-operator.wasm`
+  of the release with the map ([the operator of a map](../kv-and-queues.md#the-operator-of-a-map)). In TypeScript the
+  same calls of `shard.Admin`, and `advice` and `clearAside`, are deprecated, and go in 0.21: use `shard.Operator`.
 - **A repair whose keeper is not confirmed shows its list before it does anything, and shows more:** every row that
   the map leaves behind, also of a change that would still have brought it, and each range that a shard serves
   though the map names another, also if no row differs. Accepting the list is the word that it may take that range from
@@ -97,6 +102,11 @@
 
 ### Added
 
+- **A sharded map has an operator:** `map-operator.wasm` in the release, one class that checks and repairs a
+  map after a restore and says what to do next, for an app in any language
+  ([the operator of a map](../kv-and-queues.md#the-operator-of-a-map)). Deploy it with the map;
+  `wasmkeep deploy` warns when it is missing, and `Admin::setup` writes it to the log. Every SDK
+  calls it. A repair that takes longer than a call goes on in the next one.
 - **A sharded map needs no Rust toolchain.** A release carries its two classes as components:
   `sharded-kv.wasm` (the shards and their keeper) and `directory.wasm`, signed like the others. An app in
   TypeScript, Go, Python, C or Zig names them in `wasmkeep.toml`

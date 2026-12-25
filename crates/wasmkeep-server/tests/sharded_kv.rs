@@ -13,7 +13,7 @@ async fn example_http_api_splits_and_merges() {
     let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
     let data = tempfile::tempdir().unwrap();
     let mut config = ActorConfig::new(data.path());
-    for class in ["kv", "directory"] {
+    for class in ["kv", "directory", "operator"] {
         config.access.set(class, wasmkeep_server::Access::Internal);
     }
     config.env.extend(
@@ -22,7 +22,7 @@ async fn example_http_api_splits_and_merges() {
             .into_iter()
             .collect(),
     );
-    let classes = ["kv", "directory", "app"]
+    let classes = ["kv", "directory", "app", "operator"]
         .into_iter()
         .map(|class| {
             let wasm = guests::build_guest(

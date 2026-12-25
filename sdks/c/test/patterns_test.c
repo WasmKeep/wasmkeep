@@ -900,7 +900,6 @@ static void test_aggregate_requests(void) {
 /* -------------------------------------------------------------- shard */
 
 static const wk_shard_names USERS = {"kv", "users", "directory"};
-static const wk_shard_names M = {"kv", "m", "directory"};
 
 static void test_shard_shape(void) {
   lines v = vectors("shard/shape-vectors.txt");
@@ -1130,32 +1129,9 @@ static bool shard_decoded(const char *message, const uint8_t *body, size_t len, 
   return false;
 }
 
-/* A repair step as wire-vectors.txt decodes it. */
-static wk_shard_step step_of(const char *s) {
-  char *f[8], *own;
-  size_t n = split(s, ' ', f, 8, &own);
-  wk_shard_step st;
-  memset(&st, 0, sizeof st);
-  if (strcmp(f[0], "aside") == 0) {
-    st.kind = WK_SHARD_STEP_ASIDE, st.span = span_of(f[2]), st.op = dec(f[4]);
-  } else if (strcmp(f[0], "open") == 0) {
-    st.kind = WK_SHARD_STEP_OPEN, st.span = span_of(f[2]), st.op = dec(f[4]), st.version = dec(f[5] + 1);
-  } else if (strcmp(f[0], "end-target") == 0) {
-    st.kind = WK_SHARD_STEP_END_TARGET, st.op = dec(f[2]);
-  } else if (strcmp(f[0], "move") == 0) {
-    st.kind = WK_SHARD_STEP_MOVE, st.span = span_of(f[2]);
-  } else {
-    st.kind = WK_SHARD_STEP_ADOPT, st.op = dec(f[2]);
-    if (n > 4 && strcmp(f[3], "committed") == 0) st.how = "commit", st.version = dec(f[4]);
-    else st.how = strcmp(f[3], "cancel") == 0 ? "cancel" : strcmp(f[3], "forget") == 0 ? "forget" : "forget-aside";
-  }
-  free(own);
-  return st;
-}
-
 static void test_shard_wire(void) {
   lines v = vectors("shard/wire-vectors.txt");
-  int read = 0, wrote = 0, repairs = 0;
+  int read = 0, wrote = 0;
   char firsts[256] = "";
   for (size_t i = 0; i < v.count; i++) {
     char *f[3], *own;
@@ -1169,23 +1145,6 @@ static void test_shard_wire(void) {
     if (shard_decoded(f[0], body, len, got, sizeof got)) {
       read++;
       CHECK_STR(got, f[2], v.at[i]);
-    } else if (strcmp(f[0], "repair") == 0 || strcmp(f[0], "keeper-raise") == 0) {
-      if (strcmp(f[2], "invalid") != 0) {
-        /* Each valid line starts with what this client writes. */
-        repairs++;
-        if (strcmp(f[0], "repair") == 0) {
-          wk_shard_step s = step_of(f[2]);
-          CHECK_LINE(wk_shard_encode_step(&w, &s), v.at[i]);
-          /* An adoption's version is the map's, which the line does not decode. */
-          if (s.kind == WK_SHARD_STEP_ADOPT && strcmp(s.how, "commit") != 0) w.len -= 8;
-        } else {
-          char *comma = strchr(f[2], ',');
-          wk_write_u64(&w, dec(f[2]));
-          wk_write_u64(&w, dec(comma + 1));
-        }
-        const char *h = hex_of(w.ptr, w.len);
-        CHECK_LINE(strncmp(f[1], h, strlen(h)) == 0, v.at[i]);
-      }
     } else if (!strstr(firsts, tag)) {
       bool wrote_it = true;
       if (strcmp(f[0], "keeper-setup") == 0) {
@@ -1220,11 +1179,7 @@ static void test_shard_wire(void) {
     free(body);
     free(own);
   }
-  CHECK(read >= 25 && wrote == 3 && repairs >= 8);
-  wk_writer w = {0};
-  wk_shard_step keep = {WK_SHARD_STEP_ADOPT, 0, 0, {0, 0, false}, "keep", 0};
-  CHECK(!wk_shard_encode_step(&w, &keep));
-  free(w.ptr);
+  CHECK(read >= 25 && wrote == 3);
   lines_free(&v);
 }
 
@@ -1574,181 +1529,22 @@ static void test_mapped_list(void) {
 
 /* --------------------------------------------------- report and repair */
 
-/* What check read, as report-vectors.txt and repair-vectors.txt write it
- * (highest|shards|map|keeper), analyzed. The parts are the test's; free
- * with report_parts_free. */
-typedef struct report_parts {
-  wk_shard_report r;
-  wk_shard_view views[16];
-  wk_shard_view *ptrs[16];
-  wk_shard_range_view ranges[16][8];
-  char peers[16][32];
-  test_map map;
-  wk_shard_keeper_status keeper;
-  char source[32];
-  char target[32];
-} report_parts;
+/* ------------------------------------------------- names, cuts, steps */
 
-static void report_of(report_parts *p, char **f) {
-  memset(p, 0, sizeof *p);
-  wk_shard_report *r = &p->r;
-  if (strcmp(f[0], "-") != 0) r->has_highest = true, r->highest = dec(f[0]);
-  if (strcmp(f[2], "!") != 0) {
-    map_of_spans(&p->map, f[2], 1);
-    r->map = &p->map.map;
-  }
-  if (strcmp(f[3], "!") != 0) {
-    char *slash = strchr(f[3], '/');
-    *slash = 0;
-    p->keeper.last_ended = dec(slash + 1);
-    if (strcmp(f[3], "-") != 0) {
-      /* "op:source", or "op:source:target". */
-      char *colon = strchr(f[3], ':');
-      *colon = 0;
-      char *to = strchr(colon + 1, ':');
-      if (to) *to = 0;
-      p->keeper.has_current = true;
-      p->keeper.current.op = dec(f[3]);
-      snprintf(p->source, sizeof p->source, "kv/m.%s", colon + 1);
-      p->keeper.current.source = p->source;
-      if (to) snprintf(p->target, sizeof p->target, "kv/m.%s", to + 1);
-      p->keeper.current.target = to ? p->target : "";
-      p->keeper.current.state = "";
-    }
-    r->keeper = &p->keeper;
-  }
-  char *sh[16], *own;
-  size_t n = split(f[1], ';', sh, 16, &own);
-  for (size_t i = 0; i < n; i++) {
-    char *s = sh[i];
-    if (strcmp(s, "!") == 0) {
-      p->ptrs[i] = NULL;
-      continue;
-    }
-    wk_shard_view *v = &p->views[i];
-    v->held = true;
-    if (*s == '@') {
-      char *space = strchr(s, ' ');
-      *space = 0;
-      v->ended = dec(s + 1);
-      s = space + 1;
-    }
-    if (*s == '~') v->held = false, s++;
-    char *slash = strchr(s, '/');
-    if (slash) *slash = 0;
-    if (strcmp(s, "-") != 0) {
-      char *g[8], *own2;
-      size_t gn = split(s, ',', g, 8, &own2);
-      for (size_t k = 0; k < gn; k++) {
-        char *colon = strchr(g[k], ':');
-        *colon = 0;
-        wk_shard_range_view *rv = &p->ranges[i][k];
-        rv->span = span_of(g[k]);
-        char *state = colon + 1;
-        /* "*": it has rows; "?": not counted; else none. */
-        char *last = state + strlen(state) - 1;
-        rv->has_rows = *last != '?';
-        rv->rows = *last == '*';
-        if (*last == '*' || *last == '?') *last = 0;
-        rv->state = strcmp(state, "serving") == 0 ? "serving" : strcmp(state, "held") == 0 ? "serving"
-                  : strcmp(state, "closed") == 0  ? "closed"
-                  : strcmp(state, "incoming") == 0 ? "incoming"
-                                                   : "aside";
-        rv->held = strcmp(state, "held") == 0;
-      }
-      v->ranges = p->ranges[i];
-      v->range_count = gn;
-      free(own2);
-    }
-    if (slash) {
-      char *g[7], *own2;
-      size_t gn = split(slash + 1, ':', g, 7, &own2);
-      wk_shard_change_view *c = &v->change;
-      v->has_change = true;
-      c->source = strcmp(g[0], "src") == 0;
-      static const char *const steps[] = {"asked", "copying", "closed", "sealed", "committed", "cleaning",
-                                          "finishing", "cancelling", "open", "pending", "incoming", NULL};
-      c->step = "?";
-      for (int k = 0; steps[k]; k++)
-        if (strcmp(g[2], steps[k]) == 0) c->step = steps[k];
-      CHECK_LINE(strcmp(c->step, "?") != 0, g[2]);
-      c->span = span_of(g[3]);
-      c->round = 1;
-      c->kind = "";
-      if (strcmp(g[1], "-") != 0) c->has_op = true, c->op = dec(g[1]);
-      p->peers[i][0] = 0;
-      if (strcmp(g[4], "-") != 0) snprintf(p->peers[i], sizeof p->peers[i], "kv/m.%s", g[4]);
-      c->peer = p->peers[i];
-      /* A field "rN" past the peer gives the round (1 if none). */
-      for (size_t k = 5; k < gn; k++) {
-        if (g[k][0] == 'r') c->round = dec(g[k] + 1);
-        else if (k == 5) c->sealed = dec(g[5]);
-      }
-      free(own2);
-    }
-    p->ptrs[i] = v;
-  }
-  free(own);
-  r->shards = p->ptrs;
-  r->shard_count = n;
-  wk_shard_analyze(&M, r);
-}
-
-static void lines_text(const wk_shard_report *r, char *out, size_t size) {
-  out[0] = 0;
-  char line[512];
-  for (size_t i = 0; i < r->line_count; i++)
-    cat(out, size, "%s%s", i ? ";" : "", wk_shard_line_format(&r->lines[i], line, sizeof line));
-}
-
-static void test_report_vectors(void) {
-  lines v = vectors("shard/report-vectors.txt");
-  for (size_t i = 0; i < v.count; i++) {
-    char *f[6], *own;
-    split(v.at[i], '|', f, 6, &own);
-    report_parts p;
-    report_of(&p, f);
-    char got[4096];
-    lines_text(&p.r, got, sizeof got);
-    cat(got, sizeof got, "|%s", wk_shard_report_clean(&p.r) ? "clean" : "unclean");
-    char want[4096];
-    snprintf(want, sizeof want, "%s|%s", f[5], f[4]);
-    CHECK_STR(got, want, v.at[i]);
-    p.r.shards = NULL, p.r.keeper = NULL, p.r.map = NULL;
-    wk_shard_report_free(&p.r);
-    free(own);
-  }
-  CHECK(v.count >= 10);
-  lines_free(&v);
-}
-
-/* ADR 0058: only the repair of the Rust or the TypeScript SDK confirms a keeper
- * that was put back. This one says so, and does not call the map clean. */
-static void test_a_keeper_put_back_is_told(void) {
+/* ADR 0058: `unconfirmed`, until the map's operator has repaired it. */
+static void test_a_keeper_put_back_says_so(void) {
   lines v = vectors("shard/wire-019-vectors.txt");
   int seen = 0;
   for (size_t i = 0; i < v.count; i++) {
     char *f[3], *own;
     split(v.at[i], '|', f, 3, &own);
     if (strcmp(f[0], "keeper-status-0.19") == 0) {
-      seen++;
-      bool back = strncmp(f[2], "unconfirmed=1", 13) == 0;
       size_t len;
       uint8_t *body = unhex(f[1], &len);
       wk_shard_keeper_status k;
-      CHECK_LINE(wk_shard_decode_keeper_status(body, len, &k) && k.unconfirmed == back, v.at[i]);
-      wk_shard_line line = {.kind = WK_SHARD_LINE_UNCONFIRMED};
-      char text[64];
-      CHECK_STR(wk_shard_line_format(&line, text, sizeof text), "unconfirmed", "line");
-      CHECK(wk_shard_line_blocks(&line));
-      wk_shard_report r = {0};
-      r.lines = &line;
-      r.line_count = 1;
-      wk_shard_step *steps = NULL;
-      size_t count = 0;
-      wk_shard_error err;
-      CHECK(!wk_shard_repair_plan(&M, &r, &steps, &count, &err) && err.kind == WK_SHARD_REFUSED &&
-            strstr(err.message, "the Rust or the TypeScript SDK") != NULL);
+      seen++;
+      CHECK_LINE(wk_shard_decode_keeper_status(body, len, &k) && k.unconfirmed == (strncmp(f[2], "unconfirmed=1", 13) == 0),
+                 v.at[i]);
       wk_shard_keeper_status_free(&k);
       free(body);
     }
@@ -1757,247 +1553,6 @@ static void test_a_keeper_put_back_is_told(void) {
   CHECK(seen > 1);
   lines_free(&v);
 }
-
-static void test_repair_vectors(void) {
-  lines v = vectors("shard/repair-vectors.txt");
-  for (size_t i = 0; i < v.count; i++) {
-    char *f[5], *own;
-    split(v.at[i], '|', f, 5, &own);
-    report_parts p;
-    report_of(&p, f);
-    wk_shard_step *steps = NULL;
-    size_t count = 0;
-    wk_shard_error err;
-    char got[4096] = "";
-    if (wk_shard_repair_plan(&M, &p.r, &steps, &count, &err)) {
-      char s[256];
-      for (size_t k = 0; k < count; k++) {
-        cat(got, sizeof got, "%s%s", k ? ";" : "", wk_shard_step_format(&steps[k], s, sizeof s));
-        wk_writer w = {0};
-        bool encodes = wk_shard_encode_step(&w, &steps[k]);
-        bool keepers = steps[k].kind == WK_SHARD_STEP_RAISE || steps[k].kind == WK_SHARD_STEP_ABANDON;
-        CHECK_LINE(encodes != keepers && (!encodes || w.len >= 16), v.at[i]);
-        free(w.ptr);
-      }
-    } else {
-      CHECK_LINE(err.kind == WK_SHARD_REFUSED, v.at[i]);
-      snprintf(got, sizeof got, "refused");
-    }
-    CHECK_STR(got, f[4], v.at[i]);
-    free(steps);
-    p.r.shards = NULL, p.r.keeper = NULL, p.r.map = NULL;
-    wk_shard_report_free(&p.r);
-    free(own);
-  }
-  CHECK(v.count >= 20);
-  lines_free(&v);
-}
-
-/* The repair's loop over a fake io: reports given in turn (the parts the
- * fake's, the lines the loop's to free), steps recorded, the plan
- * optionally failing. Run under the sanitizers, a report the loop leaks or
- * frees twice fails the run. */
-typedef struct fake_repair {
-  const char *const *specs;
-  size_t count, given;
-  report_parts parts[4];
-  char applied[1024];
-  wk_shard_error_kind plan_error; /* 0: the real plan */
-  bool apply_fails;
-  bool moving[4]; /* report i's shard 0 change is a move still running */
-  bool wait_ok;
-  int waits;
-} fake_repair;
-
-static bool shard_fail_test(wk_shard_error *err, const char *message) {
-  err->kind = WK_SHARD_CALL;
-  snprintf(err->message, sizeof err->message, "%s", message);
-  return false;
-}
-
-static bool fake_repair_report(void *ctx, wk_shard_report *out, wk_shard_error *err) {
-  fake_repair *f = ctx;
-  if (f->given == f->count) return shard_fail_test(err, "a report too many");
-  char *g[5], *own;
-  split(f->specs[f->given], '|', g, 5, &own);
-  report_of(&f->parts[f->given], g);
-  free(own);
-  if (f->moving[f->given]) f->parts[f->given].views[0].change.kind = "move";
-  *out = f->parts[f->given++].r;
-  return true;
-}
-
-static bool fake_repair_apply(void *ctx, const wk_shard_step *s, wk_shard_error *err) {
-  fake_repair *f = ctx;
-  char text[256];
-  cat(f->applied, sizeof f->applied, "%s%s", f->applied[0] ? ";" : "", wk_shard_step_format(s, text, sizeof text));
-  if (f->apply_fails) return shard_fail_test(err, "apply failed");
-  return true;
-}
-
-static bool fake_repair_wait(void *ctx) {
-  fake_repair *f = ctx;
-  f->waits++;
-  return f->wait_ok;
-}
-
-static bool fake_repair_plan(void *ctx, const wk_shard_names *n, const wk_shard_report *r, wk_shard_step **steps,
-                             size_t *count, wk_shard_error *err) {
-  fake_repair *f = ctx;
-  if (!f->plan_error) return wk_shard_repair_plan(n, r, steps, count, err);
-  err->kind = f->plan_error;
-  snprintf(err->message, sizeof err->message, "the plan failed");
-  return false;
-}
-
-/* Runs the loop over specs; *out the last report (freed here, after the
- * caller's checks, by repair_done). */
-static bool repair_loop(fake_repair *f, const char *const *specs, size_t count, wk_shard_report *out,
-                        wk_shard_error *err) {
-  memset(f, 0, sizeof *f);
-  f->specs = specs, f->count = count;
-  wk_shard_repair_io io = {fake_repair_report, fake_repair_apply, fake_repair_wait, fake_repair_plan, f};
-  return wk_shard_repair_run(&M, &io, out, err);
-}
-
-/* A repair refuses before its first step what it cannot compare, clean or
- * not. */
-static void test_repair_behind_vectors(void) {
-  lines v = vectors("shard/repair-behind-vectors.txt");
-  fake_repair *f = calloc(1, sizeof *f);
-  for (size_t i = 0; i < v.count; i++) {
-    const char *bar = strrchr(v.at[i], '|');
-    const char *two[] = {v.at[i], v.at[i]};
-    wk_shard_report out;
-    wk_shard_error err = {0};
-    bool ok = repair_loop(f, two, 2, &out, &err);
-    char got[128] = "goes on";
-    unsigned long long n, to;
-    char sp[48];
-    if (!ok) {
-      CHECK_LINE(err.kind == WK_SHARD_REFUSED && strstr(err.message, "does not compare them: run the repair of the Rust"),
-                 v.at[i]);
-      CHECK_LINE(sscanf(err.message, "shard %llu has rows in %47[^,], which the map gives to shard %llu", &n, sp, &to) == 3,
-                 v.at[i]);
-      snprintf(got, sizeof got, "%llu %s %llu", n, sp, to);
-      CHECK_STR(f->applied, "", v.at[i]);
-    } else {
-      wk_shard_report_free(&out);
-    }
-    CHECK_STR(got, bar + 1, v.at[i]);
-  }
-  CHECK(v.count == 11);
-  free(f);
-  lines_free(&v);
-}
-
-static bool report_empty(const wk_shard_report *r) {
-  return !r->lines && !r->line_count && !r->shards && !r->keeper && !r->map && !r->mem_;
-}
-
-static void test_repair_loop_on_a_clean_report(void) {
-  /* Clean: a copy in progress, the keeper granting, its target holding a
-   * copy (#835); its plan acts. */
-  const char *acting = "1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-"
-                       "max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5";
-  /* Clean, nothing in progress: its plan raises the counters only. */
-  const char *raise = "1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,"
-                      "8000000000000000-max:1|-/1";
-  /* Clean, a shard not held: its plan is refused. */
-  const char *refused = "1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,"
-                        "8000000000000000-max:1|-/1";
-  const char *unclean = "-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,"
-                        "8000000000000000-max:1|-/1";
-  fake_repair *f = calloc(1, sizeof *f);
-  wk_shard_report out;
-  wk_shard_error err;
-  /* Each is clean but the last. */
-  const char *all[] = {acting, raise, refused, unclean};
-  for (size_t i = 0; i < 4; i++) {
-    char *g[5], *own;
-    split(all[i], '|', g, 5, &own);
-    report_of(&f->parts[0], g);
-    CHECK_LINE(wk_shard_report_clean(&f->parts[0].r) == (i < 3), all[i]);
-    wk_shard_report_free(&f->parts[0].r);
-    free(own);
-  }
-  /* An acting plan is applied, then the next report, raise only, returned. */
-  const char *two[] = {acting, raise};
-  CHECK(repair_loop(f, two, 2, &out, &err));
-  CHECK_STR(f->applied, "raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6", "acting");
-  CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && out.line_count == f->parts[1].r.line_count);
-  wk_shard_report_free(&out);
-  /* Raise only: applied once, and the report read again after it. */
-  const char *once[] = {raise, raise};
-  CHECK(repair_loop(f, once, 2, &out, &err));
-  CHECK_STR(f->applied, "raise op=1 shard=2", "raise only");
-  CHECK(f->given == 2 && out.shards == f->parts[1].ptrs);
-  wk_shard_report_free(&out);
-  /* What happened meanwhile is in it, and the repair goes on. */
-  const char *meanwhile[] = {raise, acting, raise};
-  CHECK(repair_loop(f, meanwhile, 3, &out, &err));
-  CHECK_STR(f->applied,
-            "raise op=1 shard=2;raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6",
-            "meanwhile");
-  CHECK(f->given == 3 && out.shards == f->parts[2].ptrs);
-  wk_shard_report_free(&out);
-  /* A refused plan: returned, nothing applied. */
-  CHECK(repair_loop(f, &refused, 1, &out, &err));
-  CHECK_STR(f->applied, "", "refused");
-  CHECK(out.shards == f->parts[0].ptrs && !out.shards[1]->held);
-  wk_shard_report_free(&out);
-  /* Any other plan error is raised (#850), not taken for a clean map: the
-   * report freed, *out empty. */
-  const wk_shard_error_kind kinds[] = {WK_SHARD_INVALID, WK_SHARD_STORAGE};
-  for (size_t i = 0; i < 2; i++) {
-    memset(f, 0, sizeof *f);
-    f->specs = &raise, f->count = 1, f->plan_error = kinds[i];
-    wk_shard_repair_io io = {fake_repair_report, fake_repair_apply, fake_repair_wait, fake_repair_plan, f};
-    err.kind = WK_SHARD_CLOSED;
-    CHECK(!wk_shard_repair_run(&M, &io, &out, &err));
-    CHECK(err.kind == kinds[i] && strcmp(err.message, "the plan failed") == 0);
-    CHECK(report_empty(&out) && f->given == 1);
-    CHECK_STR(f->applied, "", "plan error");
-  }
-  /* Unclean, a refused plan is raised as before. */
-  CHECK(!repair_loop(f, &unclean, 1, &out, &err));
-  CHECK(err.kind == WK_SHARD_REFUSED && report_empty(&out));
-  /* A step that fails: raised, the report and the plan freed. */
-  memset(f, 0, sizeof *f);
-  f->specs = &acting, f->count = 1, f->apply_fails = true;
-  wk_shard_repair_io io = {fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
-  CHECK(!wk_shard_repair_run(&M, &io, &out, &err));
-  CHECK(err.kind == WK_SHARD_CALL && report_empty(&out));
-  CHECK_STR(f->applied, "raise op=6 shard=2", "apply fails");
-  /* No report: raised, nothing to free. */
-  CHECK(!repair_loop(f, NULL, 0, &out, &err));
-  CHECK(err.kind == WK_SHARD_CALL && report_empty(&out));
-  /* The same plan twice: the second report returned, the first freed. */
-  const char *both = "1|0-max:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1";
-  const char *again[] = {both, both};
-  CHECK(repair_loop(f, again, 2, &out, &err));
-  CHECK_STR(f->applied, "raise op=1 shard=2;aside 0 8000000000000000-max", "repeated");
-  CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && !wk_shard_report_clean(&out));
-  wk_shard_report_free(&out);
-  /* A move still running: waited for, then the next report planned. */
-  const char *moved[] = {acting, raise, raise};
-  memset(f, 0, sizeof *f);
-  f->specs = moved, f->count = 3, f->moving[0] = true, f->wait_ok = true;
-  io = (wk_shard_repair_io){fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
-  CHECK(wk_shard_repair_run(&M, &io, &out, &err));
-  CHECK(f->waits == 1 && f->given == 3 && out.shards == f->parts[2].ptrs);
-  CHECK_STR(f->applied, "raise op=1 shard=2", "moving");
-  wk_shard_report_free(&out);
-  /* ... and its time out: not built, the report freed, *out empty. */
-  memset(f, 0, sizeof *f);
-  f->specs = moved, f->count = 1, f->moving[0] = true;
-  io = (wk_shard_repair_io){fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
-  CHECK(!wk_shard_repair_run(&M, &io, &out, &err));
-  CHECK(err.kind == WK_SHARD_NOT_BUILT && f->waits == 1 && report_empty(&out));
-  free(f);
-}
-
-/* ------------------------------------------------- names, cuts, steps */
 
 static void test_names_and_widest_cut(void) {
   const char *addrs[] = {"kv/users.0", "kv/users.12", "kv/users.012", "kv/users.", "kv/users.x",
@@ -2248,48 +1803,90 @@ static void test_setup_brings_the_first_shards_word(void) {
 
 /* ------------------------------------------------ review fixes (0.17) */
 
-/* A report line is formatted inside its buffer, whatever its size (a
- * heap buffer of exactly `size` bytes, so the sanitizer sees any write or
- * read past it). */
-static void test_line_format_bounds(void) {
-  const uint64_t shards[] = {1, 22, 333, 4444};
-  wk_shard_line l;
-  memset(&l, 0, sizeof l);
-  l.kind = WK_SHARD_LINE_TWO;
-  l.span = span_of("0-max");
-  l.shards = shards;
-  l.shard_count = 4;
-  char want[128];
-  CHECK(wk_shard_line_format(&l, want, sizeof want) == want);
-  CHECK_STR(want, "two 0-max 1,22,333,4444", "two");
-  /* Size 0: nothing written, nothing read (a buffer with no terminator). */
-  char *raw = malloc(1);
-  raw[0] = 'x';
-  CHECK(wk_shard_line_format(&l, raw, 0) == raw && raw[0] == 'x');
-  free(raw);
-  size_t full = strlen(want);
-  for (size_t size = 1; size <= full + 2; size++) {
-    char *buf = malloc(size);
-    memset(buf, 'x', size);
-    CHECK(wk_shard_line_format(&l, buf, size) == buf);
-    size_t n = size - 1 < full ? size - 1 : full;
-    CHECK(buf[n] == 0 && memcmp(buf, want, n) == 0);
-    free(buf);
+static wk_bytes raw(const char *hex, uint8_t **own) {
+  wk_bytes b = {"", 0};
+  *own = NULL;
+  if (strcmp(hex, "-") == 0) return b;
+  *own = unhex(hex, &b.len);
+  b.ptr = (const char *)*own;
+  return b;
+}
+
+static void joined(char *out, size_t size, const char *const *texts, size_t n) {
+  out[0] = 0;
+  for (size_t i = 0; i < n; i++) cat(out, size, "%s%s", i ? ";" : "", texts[i]);
+  if (n == 0) cat(out, size, "-");
+}
+
+static void test_operator_vectors(void) {
+  lines v = vectors("shard/operator-vectors.txt");
+  for (size_t i = 0; i < v.count; i++) {
+    char *f[9] = {0}, *own, *a[7] = {0}, *own2 = NULL;
+    bool answer = strncmp(v.at[i], "answer|", 7) == 0;
+    split(v.at[i], '|', f, answer ? 9 : 3, &own);
+    if (answer) {
+      wk_map_answer got;
+      uint8_t *body, *accept, *again;
+      wk_bytes b = raw(f[8], &body), x = raw(f[5], &accept), y = raw(f[6], &again);
+      CHECK_LINE(wk_map_decode_answer(b.ptr, b.len, &got), v.at[i]);
+      CHECK_LINE(got.clean == (strcmp(f[1], "clean") == 0), v.at[i]);
+      char text[1024] = "";
+      for (size_t k = 0; k < got.line_count; k++)
+        cat(text, sizeof text, "%s%s%s", k ? ";" : "", got.lines[k].blocks ? "!" : "", got.lines[k].text);
+      CHECK_STR(got.line_count ? text : "-", f[2], v.at[i]);
+      joined(text, sizeof text, got.advice, got.advice_count);
+      CHECK_STR(text, f[3], v.at[i]);
+      joined(text, sizeof text, got.newer, got.newer_count);
+      CHECK_STR(text, f[4], v.at[i]);
+      CHECK_LINE(got.accept.len == x.len && memcmp(got.accept.ptr, x.ptr, x.len) == 0, v.at[i]);
+      CHECK_LINE(got.again.len == y.len && memcmp(got.again.ptr, y.ptr, y.len) == 0, v.at[i]);
+      CHECK_STR(*got.waits ? got.waits : "-", f[7], v.at[i]);
+      wk_map_answer_free(&got);
+      CHECK_LINE(!wk_map_decode_answer(b.ptr, b.len / 2, &got), v.at[i]);
+      free(body), free(accept), free(again), free(own);
+      continue;
+    }
+    size_t fields = 1;
+    for (const char *c = f[1]; *c; c++) fields += *c == ',';
+    split(f[1], ',', a, fields, &own2);
+    wk_shard_names n = {a[0], a[1], a[2]};
+    wk_writer w = {0};
+    if (strcmp(f[0], "missing") == 0) {
+      char text[400];
+      CHECK_STR(wk_map_no_operator(&n, text, sizeof text), f[2], v.at[i]);
+    } else if (strcmp(f[0], "about") != 0) {
+      uint64_t highest = strtoull(a[3], NULL, 10);
+      if (strcmp(f[0], "check") == 0) {
+        wk_map_encode_check(&w, &n, strcmp(a[3], "-") == 0 ? NULL : &highest);
+      } else if (strcmp(f[0], "repair") == 0) {
+        uint8_t *accept, *again;
+        wk_bytes x = raw(a[4], &accept), y = raw(a[5], &again);
+        wk_map_encode_repair(&w, &n, highest, x, y);
+        free(accept), free(again);
+      } else {
+        char *rows = strchr(a[6], ' ');
+        wk_map_drop drop = {0, ""};
+        if (rows) {
+          char *of;
+          drop.rows = strtoull(rows + 1, &of, 10);
+          drop.of = of + 1;
+        }
+        wk_map_encode_clear(&w, &n, highest, strtoull(a[4], NULL, 10), strtoull(a[5], NULL, 10), rows ? &drop : NULL);
+      }
+      size_t len;
+      uint8_t *want = unhex(f[2], &len);
+      CHECK_LINE(w.len == len && memcmp(w.ptr, want, len) == 0, v.at[i]);
+      free(want);
+    }
+    free(w.ptr), free(own), free(own2);
   }
-  /* Every other kind, on a one-byte and a zero-length buffer. */
-  for (int kind = WK_SHARD_LINE_NO_NUMBER; kind <= WK_SHARD_LINE_STALE; kind++) {
-    l.kind = (wk_shard_line_kind)kind;
-    l.target = "kv/m.1";
-    l.named = "kv/m.2";
-    l.step = "sealed";
-    char *one = malloc(1);
-    one[0] = 'x';
-    CHECK(wk_shard_line_format(&l, one, 1) == one && one[0] == 0);
-    one[0] = 'x';
-    wk_shard_line_format(&l, one, 0);
-    CHECK(one[0] == 'x');
-    free(one);
-  }
+  CHECK(v.count == 14);
+  lines_free(&v);
+  /* A count that lies: nothing is allocated for it. */
+  uint8_t lie[16] = {0};
+  memset(lie + 8, 0xff, 8);
+  wk_map_answer got;
+  CHECK(!wk_map_decode_answer(lie, sizeof lie, &got));
 }
 
 /* The policy's bounds are the directory's: max_shards up to
@@ -2783,17 +2380,13 @@ int main(void) {
   test_shard_client_budget();
   test_refusal_loop();
   test_mapped_list();
-  test_report_vectors();
-  test_a_keeper_put_back_is_told();
-  test_repair_vectors();
-  test_repair_behind_vectors();
-  test_repair_loop_on_a_clean_report();
+  test_a_keeper_put_back_says_so();
   test_names_and_widest_cut();
   test_next_boundary_step();
   test_policy();
   test_admin_summary_and_status();
   test_setup_brings_the_first_shards_word();
-  test_line_format_bounds();
+  test_operator_vectors();
   test_policy_bounds();
   test_nul_hint();
   test_snapshot_ownership();

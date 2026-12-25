@@ -892,5 +892,5 @@ make.
 
 ### SDKs without these classes
 
-The SDKs for Go, Python, C and Zig have `check` and `repair` at most, and refuse to repair where a
-keeper is not confirmed.
+The SDKs for Go, Python, C and Zig call the map and its operator, and have no `check` or `repair` of their own:
+the operator is one component, built with the Rust SDK.

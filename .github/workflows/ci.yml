@@ -988,6 +988,7 @@ jobs:
             examples/jobs/app
             examples/sharded-kv/kv
             examples/sharded-kv/directory
+            examples/sharded-kv/operator
             examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger
@@ -1295,6 +1296,7 @@ jobs:
             examples/jobs/app
             examples/sharded-kv/kv
             examples/sharded-kv/directory
+            examples/sharded-kv/operator
             examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger

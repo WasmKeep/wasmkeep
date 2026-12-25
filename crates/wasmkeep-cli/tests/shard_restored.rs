@@ -137,7 +137,7 @@ impl Shop {
         let hold = file("hold.env", hold);
         let mut args = vec!["deploy".to_owned(), "--app".into(), "acme/shop".into()];
         let kv = ("kv", self.kv.clone());
-        let others = ["directory", "app"].map(|class| (class, component(class)));
+        let others = ["directory", "operator", "app"].map(|class| (class, component(class)));
         let driver = self.driver.clone().map(|wasm| ("driver", wasm));
         let fixed = self.driver.clone().map(|wasm| ("fixed", wasm));
         for (class, wasm) in others.into_iter().chain([kv]).chain(driver).chain(fixed) {
@@ -414,6 +414,62 @@ async fn typescript_shards_are_repaired_as_before() {
         assert_eq!(&b.until("GET", &format!("kv/key-{n}"), "").await, value);
     }
     shop.seen("kv/users.0", ranges, upper, 10).await;
+}
+
+/// The operator reads the parts of a map several at once, and one that does not
+/// answer costs a call little: a shard that was put back a moment ago, which answers
+/// nobody for about 31 s, and those of a node that was killed. The call says `silent`,
+/// or it fails, before the time of an event is over; then it is clean again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_that_does_not_answer_is_said_soon() {
+    let shop = Shop::deployed().await;
+    let mut a = shop.node("a");
+    a.until("POST", "admin/setup", "").await;
+    for n in 0..8 {
+        a.until("PUT", &format!("kv/key-{n}"), "old").await;
+    }
+    a.until("POST", &format!("admin/split?lo=0&at={HALF}"), "")
+        .await;
+    let grants = "SELECT 'keeper: ' || state FROM wasmkeep_shard_grants";
+    shop.seen("kv/users", grants, "keeper: ended", 60).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let quiet = now();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    shop.restore("kv/users.1", &quiet);
+
+    // Until it is clean: how long the longest call took, and what was said.
+    let watch = |node: &Node| {
+        let mut said = std::collections::BTreeMap::<String, u32>::new();
+        let (begun, mut most) = (Instant::now(), Duration::ZERO);
+        loop {
+            let asked = Instant::now();
+            let last = node.ask("POST", "admin/check?highest=1", "");
+            most = most.max(asked.elapsed());
+            let text = last.as_ref().map_or("no answer".to_owned(), |(s, t)| {
+                format!("{s} {}", t.lines().next().unwrap_or_default())
+            });
+            *said.entry(text).or_default() += 1;
+            if matches!(last, Some((200, _))) {
+                break;
+            }
+            assert!(begun.elapsed().as_secs() < 120, "{said:?}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        eprintln!(
+            "clean after {:?}, longest call {most:?}: {said:#?}",
+            begun.elapsed()
+        );
+        (most, said)
+    };
+    let (most, said) = tokio::task::block_in_place(|| watch(&a));
+    assert!(said.contains_key("409 silent 1"), "{said:?}");
+    assert!(most < Duration::from_secs(10), "{most:?}");
+
+    // Another node; the parts are where they were, and that one is killed.
+    let b = shop.node("b");
+    a.kill();
+    let (most, _) = tokio::task::block_in_place(|| watch(&b));
+    assert!(most < Duration::from_secs(30), "{most:?}");
 }
 
 /// A row of a shard, by its key: its version and its value.

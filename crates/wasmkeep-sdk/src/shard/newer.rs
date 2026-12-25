@@ -645,6 +645,34 @@ fn get_one(r: &mut Reader<'_>) -> Option<Newer> {
         keys: Vec::new(),
     })
 }
+/// The whole list as one value, which an operator hands back. Without the keys: the
+/// digest speaks for them, or, from a shard that gives none, the range.
+pub(crate) fn to_value(all: &[Newer]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(TAG);
+    for n in all {
+        put_one(w.u64(1), n);
+        w.u64(u64::from(n.digest.is_some()));
+    }
+    w.finish()
+}
+pub(crate) fn from_value(value: &[u8]) -> Option<Vec<Newer>> {
+    let mut all = Vec::new();
+    if value.is_empty() {
+        return Some(all);
+    }
+    let mut r = Reader::new(value);
+    r.bytes().filter(|tag| *tag == TAG)?;
+    while !r.is_empty() {
+        r.u64().filter(|one| *one == 1)?;
+        let mut n = get_one(&mut r)?;
+        if r.u64()? == 0 {
+            n.digest = None;
+        }
+        all.push(n);
+    }
+    Some(all)
+}
 /// The list as a keeper of 0.19 gives it, read over.
 pub(crate) fn skip_0_19(r: &mut Reader<'_>) -> Option<()> {
     for _ in 0..r.u64()?.min(1_000) {

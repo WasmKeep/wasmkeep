@@ -338,8 +338,6 @@ bool wk_aggregate_get_stats(const wk_aggregate *a, wk_aggregate_stats *out, wk_a
 #define WK_SHARD_MAX_SHAPE WK_DIRECTORY_MAX_ENTRIES
 /* How long a key request waits out refusals by default. */
 #define WK_SHARD_RETRY_FOR_MS 10000
-/* The most shards wk_shard_admin_check visits. */
-#define WK_SHARD_MAX_CHECKED 65535
 /* Room for any address these functions write (a shard, the keeper, the
  * directory), NUL included. */
 #define WK_SHARD_ADDRESS_LEN 400
@@ -380,8 +378,8 @@ typedef struct wk_shard_error {
 void wk_shard_answer_error(uint16_t status, wk_bytes body, wk_shard_error *err);
 
 /* A map's actors: the keeper `<class>/<map>`, the shards
- * `<class>/<map>.<n>`, the directory `<directory class>/shard:<map>`
- * (strings borrowed). */
+ * `<class>/<map>.<n>`, the directory `<directory class>/shard:<map>` and the
+ * one actor that checks and repairs it, `operator/<map>` (strings borrowed). */
 typedef struct wk_shard_names {
   const char *class_name, *map, *directory_class;
 } wk_shard_names;
@@ -395,6 +393,7 @@ bool wk_shard_names_valid(const wk_shard_names *n);
 const char *wk_shard_address(const wk_shard_names *n, uint64_t shard, char *out);
 const char *wk_shard_keeper_address(const wk_shard_names *n, char *out);
 const char *wk_shard_directory_address(const wk_shard_names *n, char *out);
+const char *wk_shard_operator_address(const wk_shard_names *n, char *out);
 /* The number of this map's shard at `address`; false if it is not one (a
  * canonical decimal, at most 2^63 - 1). */
 bool wk_shard_number(const wk_shard_names *n, const char *address, size_t len, uint64_t *out);
@@ -625,124 +624,6 @@ void wk_shard_view_free(wk_shard_view *v);
  * them. */
 bool wk_shard_view_size(const wk_shard_view *v, uint64_t *rows, uint64_t *bytes);
 
-/* What a line of a check's report says. */
-typedef enum wk_shard_line_kind {
-  WK_SHARD_LINE_NO_NUMBER = 1, /* no highest shard number: the inventory is unknown */
-  WK_SHARD_LINE_NO_MAP,        /* the directory did not answer */
-  WK_SHARD_LINE_NO_KEEPER,     /* the keeper did not answer */
-  WK_SHARD_LINE_SILENT,        /* shard `shard` did not answer */
-  WK_SHARD_LINE_BEYOND,        /* the map names `target`, not a shard of 0 to the highest */
-  WK_SHARD_LINE_TWO,           /* `span` is served by more than one shard (`shards`) */
-  WK_SHARD_LINE_UNSERVED,      /* `span` is served by no shard and moved by no change */
-  WK_SHARD_LINE_INCOMING,      /* `shard` holds `span` incoming, brought by no change */
-  WK_SHARD_LINE_UNNAMED,       /* `shard` serves `span`, which the map gives to `named` */
-  WK_SHARD_LINE_GRANT,         /* the keeper's grant `op` has no change on its source `target` */
-  WK_SHARD_LINE_UNGRANTED,     /* `shard` has a source's change `op` the keeper does not hold */
-  WK_SHARD_LINE_ORPHAN,        /* `shard` has a target's change `op` no source names */
-  WK_SHARD_LINE_BEHIND,        /* `shard`, a source put back behind its change `op` */
-  WK_SHARD_LINE_ASIDE,         /* `shard` set `span` aside (not unclean) */
-  WK_SHARD_LINE_CHANGE,        /* `shard`'s change `op` at `step`, resumed after the hold (not unclean) */
-  WK_SHARD_LINE_NOT_HELD,      /* the hold does not name `shard` (not unclean) */
-  WK_SHARD_LINE_LOST,          /* `span`, which `shard`'s change `op` moved past its commit, is served by none */
-  WK_SHARD_LINE_STALE,         /* `span`, past `shard`'s change `op`'s seal, served by its target from before it */
-  WK_SHARD_LINE_UNCONFIRMED,   /* the keeper of 0.19 or its directory was put back: the repair of the Rust or the
-                                  TypeScript SDK confirms it, this one does not */
-} wk_shard_line_kind;
-
-/* One line of a check's report; the fields its kind names are set. */
-typedef struct wk_shard_line {
-  wk_shard_line_kind kind;
-  uint64_t shard;
-  wk_shard_span span;
-  const uint64_t *shards;
-  size_t shard_count;
-  const char *target; /* a beyond's target, a grant's source */
-  const char *named;  /* the target the map names for an unnamed range ("" if none) */
-  uint64_t op;
-  const char *step;
-  uint64_t sealed;
-  bool has_rows;
-  uint64_t rows;
-} wk_shard_line;
-
-/* Whether the line makes the report unclean. */
-bool wk_shard_line_blocks(const wk_shard_line *l);
-/* The line as report-vectors.txt writes it, into out (size bytes): cut
- * short, always NUL-terminated, when it does not fit; nothing is written
- * (not even a terminator) when size is 0. Returns out. */
-const char *wk_shard_line_format(const wk_shard_line *l, char *out, size_t size);
-
-/* What wk_shard_admin_check found (ADR 0049, section 9). Free with
- * wk_shard_report_free. */
-typedef struct wk_shard_report {
-  bool has_highest;
-  uint64_t highest;
-  wk_shard_line *lines;
-  size_t line_count;
-  /* Each shard of 0 to the highest, as read (NULL: silent). */
-  wk_shard_view **shards;
-  size_t shard_count;
-  /* What was read (NULL: silent). */
-  wk_shard_keeper_status *keeper;
-  wk_directory_map *map;
-  void *mem_;
-} wk_shard_report;
-void wk_shard_report_free(wk_shard_report *r);
-/* Clean only when the highest shard number was given and no line blocks. */
-bool wk_shard_report_clean(const wk_shard_report *r);
-
-/* Check's analysis, a pure function of what it read (report-vectors.txt):
- * fills r->lines from r's highest, shards, keeper and map. */
-void wk_shard_analyze(const wk_shard_names *n, wk_shard_report *r);
-
-/* What a step of a repair does. */
-typedef enum wk_shard_step_kind {
-  WK_SHARD_STEP_RAISE = 1, /* the keeper's counters past `op` and `shard` */
-  WK_SHARD_STEP_ABANDON,   /* the keeper's grant `op`, whose source has no change, ended */
-  WK_SHARD_STEP_END_TARGET,/* `shard`'s open target change `op`, which no source names, ended */
-  WK_SHARD_STEP_ADOPT,     /* `shard`'s source change `op` taken over (`how`) */
-  WK_SHARD_STEP_ASIDE,     /* `span` set aside on `shard` (`op`: the orphan change ended with it) */
-  WK_SHARD_STEP_OPEN,      /* `shard`'s sealed incoming `span` opened at `version`; change `op` ended */
-  WK_SHARD_STEP_MOVE,      /* `shard` gives `span` to the shard the map names */
-} wk_shard_step_kind;
-
-typedef struct wk_shard_step {
-  wk_shard_step_kind kind;
-  uint64_t shard, op;
-  wk_shard_span span;
-  /* For an adoption: "cancel", "commit", "forget" or "forget-aside". */
-  const char *how;
-  uint64_t version;
-} wk_shard_step;
-/* The step as repair-vectors.txt writes it. */
-const char *wk_shard_step_format(const wk_shard_step *s, char *out, size_t size);
-/* The plan of a repair from a complete report with every shard held, a
- * pure function (repair-vectors.txt): *steps is malloc'd (free it).
- * WK_SHARD_REFUSED when the report is incomplete or a shard is not held. */
-bool wk_shard_repair_plan(const wk_shard_names *n, const wk_shard_report *r, wk_shard_step **steps,
-                          size_t *count, wk_shard_error *err);
-
-/* What the repair's loop reaches (wk_shard_admin_repair's, through the
- * admin): check, a step's call, a wait (false once the repair's time is
- * out), and the plan (NULL: wk_shard_repair_plan). For tests. */
-typedef struct wk_shard_repair_io {
-  /* A report the loop owns (it calls wk_shard_report_free on each one it
-   * does not return). */
-  bool (*report)(void *ctx, wk_shard_report *out, wk_shard_error *err);
-  bool (*apply)(void *ctx, const wk_shard_step *s, wk_shard_error *err);
-  bool (*wait)(void *ctx);
-  bool (*plan)(void *ctx, const wk_shard_names *n, const wk_shard_report *r, wk_shard_step **steps, size_t *count,
-               wk_shard_error *err);
-  void *ctx;
-} wk_shard_repair_io;
-/* The repair's loop (ADR 0049, section 9): check, the plan, its steps (one
- * move at a time, waited for), then check again, until the report is clean
- * with nothing to end (#835) or a plan repeats; *out is the last report
- * (free it). On a clean report a refused plan (a shard not held) returns
- * it; any other error is raised (#850). On false *out is empty. */
-bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, wk_shard_report *out,
-                         wk_shard_error *err);
-
 /* A shard's size, as status reports it (has_size false: the shard did not
  * answer, or its store does not count). */
 typedef struct wk_shard_size {
@@ -813,8 +694,8 @@ bool wk_shard_admin_setup(const wk_shard_admin *a, uint64_t n, uint64_t *have, w
 /* Starts splitting the entry at lo at `at`; *op (may be NULL): the
  * change's op once the keeper granted it. */
 bool wk_shard_admin_split(const wk_shard_admin *a, uint64_t lo, uint64_t at, uint64_t *op, wk_shard_error *err);
-/* Starts merging the entry at lo into its left neighbour (keep_right: the
- * merged entry is this entry's shard's). */
+/* Asks the shard serving the entry at lo to give all of it to its left
+ * neighbour (keep_right: to its right one). */
 bool wk_shard_admin_merge(const wk_shard_admin *a, uint64_t lo, bool keep_right, uint64_t *op,
                           wk_shard_error *err);
 /* Moves the boundary at the end of the entry at lo to `at`: a split and a
@@ -837,17 +718,6 @@ bool wk_shard_admin_source(const wk_shard_admin *a, wk_shard_admin_status *out, 
 bool wk_shard_admin_sizes(const wk_shard_admin *a, wk_shard_admin_status *out, wk_shard_error *err);
 /* Source and sizes: every shard is asked. */
 bool wk_shard_admin_get_status(const wk_shard_admin *a, wk_shard_admin_status *out, wk_shard_error *err);
-/* Reads, after a restore, shards 0 to *highest (NULL: the shards the map
- * names), the keeper and the directory, and reports what is wrong. Never
- * clean without highest. Reads only. Free *out. */
-bool wk_shard_admin_check(const wk_shard_admin *a, const uint64_t *highest, wk_shard_report *out,
-                          wk_shard_error *err);
-/* Runs check and the repair's rule until the report is clean, with no
- * change left to end (#835), or nothing more can be done by it; *out is the last report (what is left in it is
- * the operator's). WK_SHARD_REFUSED without a complete report, or with a
- * shard not held unless the report is clean (then it is returned and
- * nothing changes). Free *out. */
-bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_report *out, wk_shard_error *err);
 /* The keeper's policy (a keeper before 0.17 reads as off). */
 bool wk_shard_admin_policy(const wk_shard_admin *a, wk_shard_auto_status *out, wk_shard_error *err);
 /* Gives the map a policy; WK_SHARD_INVALID out of its bounds,
@@ -856,6 +726,76 @@ bool wk_shard_admin_auto(const wk_shard_admin *a, const wk_shard_policy *p, wk_s
                          wk_shard_error *err);
 /* Turns the policy off. */
 bool wk_shard_admin_auto_off(const wk_shard_admin *a, wk_shard_auto_status *out, wk_shard_error *err);
+
+/* --------------------------------------------------------- the operator */
+
+/* The operator of a map: `map-operator.wasm` of a release, which checks and
+ * repairs it after a restore (operator-vectors.txt). Expose it only behind the
+ * app's own access rule. */
+#define WK_MAP_OPERATOR_PREFIX "/wasmkeep-map-operator/v1/"
+
+/* A line of a report. Its first word says of which kind it is; blocks: the map
+ * is not clean because of it. */
+typedef struct wk_map_finding {
+  const char *text;
+  bool blocks;
+} wk_map_finding;
+
+/* What the operator answers. Free with wk_map_answer_free. */
+typedef struct wk_map_answer {
+  /* Nothing is left to do, but to lift the hold. Never with rows in newer. */
+  bool clean;
+  const wk_map_finding *lines;
+  size_t line_count;
+  /* What to do next, in words. The calls that it names are Rust's. */
+  const char *const *advice;
+  size_t advice_count;
+  /* A repair stopped, and did nothing more: rows that the map leaves behind, one
+   * text for a range. Export and compare them, then repair with `accept`. */
+  const char *const *newer;
+  size_t newer_count;
+  /* Exactly those rows, as a repair takes them. */
+  wk_bytes accept;
+  /* Not empty: the repair has more to do than one call has time for, and `waits`
+   * says what for. */
+  wk_bytes again;
+  const char *waits;
+  void *mem_;
+} wk_map_answer;
+void wk_map_answer_free(wk_map_answer *a);
+
+/* The names of a map: set directory_class if it is not `directory`. */
+typedef struct wk_map_operator {
+  wk_shard_names names;
+} wk_map_operator;
+/* The operator of `map` of the shard class `class_name` (strings borrowed). */
+wk_map_operator wk_map_operator_of(const char *class_name, const char *map);
+
+/* Reads every part of the map, and says what is wrong and what to do about it:
+ * after a restore, with the map held. *highest is the highest shard number that
+ * `wasmkeep actor list --map` prints; without it (NULL) the answer is never
+ * clean. Changes nothing. Free *out. */
+bool wk_map_operator_check(const wk_map_operator *o, const uint64_t *highest, wk_map_answer *out,
+                           wk_shard_error *err);
+/* Repairs a held map, until it is clean or what is left is yours. If it stops
+ * with rows in `newer`, it has changed nothing more: export those shards,
+ * compare, and call it with `accept`. It goes on only if they are still exactly
+ * those rows. A call takes up to 20 s: if `again` is not empty, call it with
+ * that, and with the same `accept`, in another event. The first call has neither
+ * (empty). After an error, keep the map held and call it again. Free *out. */
+bool wk_map_operator_repair(const wk_map_operator *o, uint64_t highest, wk_bytes accept, wk_bytes again,
+                            wk_map_answer *out, wk_shard_error *err);
+/* Deletes the rows of a range that was set aside: at most rows, as they were
+ * read from its shard's incarnation `of`. */
+typedef struct wk_map_drop {
+  uint64_t rows;
+  const char *of;
+} wk_map_drop;
+/* Clears a range that a repair set aside, as the advice writes it out: served
+ * again by its shard (drop NULL), or its rows deleted. Answers what a check says
+ * then. Free *out. */
+bool wk_map_operator_clear_aside(const wk_map_operator *o, uint64_t highest, uint64_t shard, uint64_t lo,
+                                 const wk_map_drop *drop, wk_map_answer *out, wk_shard_error *err);
 
 #ifdef __cplusplus
 }

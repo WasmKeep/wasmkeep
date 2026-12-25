@@ -904,14 +904,11 @@ depends on the classes that the map's shards and directory are built with:**
 | Rust, SDK of 0.19 or later | [the steps below](#with-the-rust-classes-of-019): a part that was put back knows it, and serves nothing until the map names it |
 | TypeScript, or Rust before 0.19 | [the older procedure](#with-classes-in-typescript-or-an-sdk-before-019): nothing but your care protects the rows |
 
-**The app that calls `Admin` needs an SDK of 0.19 too,** Rust or TypeScript. An older one does not read all that the
-keeper says: its `check` can be clean although a part was put back, and its `repair` then confirms nothing. The calls below are Rust's; in
-TypeScript they are `admin.check(7n)`, `admin.advice(report)`, `admin.repair(7n)`. The Go, Python, C and
-Zig SDKs have no `advice`, and their `repair` does not confirm a keeper of 0.19 that was put back: from 0.19
-their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two. They do not compare rows either: their `repair`
-refuses before its first step if a shard has rows in a range that the map gives to another. They have no
-`clear_aside` either: where `check` says `blocked`, their `repair` can end nothing while the rows are there. Use the Rust
-or the TypeScript `Admin` for that map.
+**Who checks and repairs it:** from 0.20 the map's [operator](../kv-and-queues.md#the-operator-of-a-map), a component of
+the release that an app in any language calls, for a map of SDK 0.19 or later. The calls below are its own; its advice
+names Rust's, where `Admin::repair(7)` is `operator.repair(7)`. **Never both on one map:** the operator, and `check` and
+`repair` of an SDK in the app. An app that is built with 0.19 repairs in the order of 0.19, and does not read all that the
+keeper says: its `check` can be clean although a part was put back, and its `repair` then confirms nothing.
 
 #### With the Rust classes of 0.19
 
@@ -953,12 +950,14 @@ or the TypeScript `Admin` for that map.
 
    It reads the bucket's listing of the class's histories and nothing else. A name it
    cannot read back (one shortened with a hash) is an error, never skipped.
-4. **Run `Admin::check(Some(7))` and read `Admin::advice` of its report,** from the app, behind its own access
+4. **Run `operator.check(7)` and read the `advice` of its answer,** from the app, behind its own access
    rule (the example's `POST admin/check?highest=7` prints both). The advice says what to do
    next, as calls and commands to copy. For about 31 s a restored part answers nobody:
    `check` says `silent 3`, `no-keeper` or `no-map`. Run it again.
 5. **Do what the advice says, and run `check` again, until it says "Clean. Next: lift the hold".**
-   Mostly that is one `Admin::repair(7)` (the example's `POST admin/repair?highest=7`), or nothing at all.
+   Mostly that is one `operator.repair(7)` (the example's `POST admin/repair?highest=7`), or nothing at all.
+   The operator must be deployed:
+   with the map, in the deploy that sets the hold, or once the restore says that it is done; never between.
 6. **Lift the hold:** take the value out of the configuration, and deploy with `--lift-hold kv` (before 0.20, without
    that flag). Run `check` once more, and turn the policy on again
    (`Admin::auto`), if there is one: it stays stopped until you do.
@@ -974,10 +973,12 @@ or the TypeScript `Admin` for that map.
 | a shard, to before it was given a range | `none RANGE` or `lost ...`, and mostly `aside` | the shard's older rows are no use. The advice names the shard and the moment to put it back to |
 | a shard that was in a split or a merge then | `waits N RANGE`, `change ...`, `blocked ...` | the change ends by itself after the lift, or once the rows aside are cleared |
 
-**If `repair` stops with a list** (`Error::Newer`; in TypeScript a `shard.NewerError`), it has changed nothing. Those
+**If `repair` stops with a list** (`newer` of its answer), it has changed nothing. Those
 shards have rows that the map leaves behind: newer ones, or keys that a client has deleted since. Read its text
 first: it says so if putting the directory forward loses nothing. Otherwise export the shards that it names
-(`wasmkeep actor export`), and go on with that very list: `Admin::repair_accepting(7, &list)`.
+(`wasmkeep actor export`), and go on with that very list: give the answer's `accept` to the next `repair`.
+Keep the map held from the list to that call. From 0.20 it stops again, with a new list, if one of those rows has
+changed since; before, a row that a client wrote in between is left behind unseen.
 
 **`not-compared N RANGE M`**, at the end of a `repair`: shard `N` has rows in a range that the map gives shard `M`, and
 one of the two is built with TypeScript or with an SDK before 0.19, which cannot say whose rows are newer. Export that
@@ -990,7 +991,7 @@ write meanwhile, so there is nothing to accept yet. To look into it, hold the ma
 
 **`aside N RANGE`** are rows that a shard keeps and does not serve. They do not make the report unclean, but keep out
 a later merge. Export them and compare: versions do not say which write came last. Then
-`Admin::clear_aside`, as the advice writes it out, deletes them. Once the hold is lifted, write again
+`operator.clear_aside`, with the numbers of the advice, deletes them. Once the hold is lifted, write again
 through the map what only the export has.
 
 **A `repair` that returned an error has not ended. Keep the map held and run it again until it returns and `check` is

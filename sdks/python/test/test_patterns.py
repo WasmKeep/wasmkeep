@@ -368,30 +368,59 @@ class Shard(unittest.TestCase):
             self.assertEqual(got, f[3], f"shape {f[1]}")
         self.assertTrue(routes and shapes)
 
-    def test_a_keeper_put_back_is_told_and_repair_refuses(self):
-        # ADR 0058: only the repair of the Rust or the TypeScript SDK confirms it.
+    def test_a_keeper_put_back_says_so(self):
+        # ADR 0058: `unconfirmed`, until the map's operator has repaired it.
         seen = 0
-        names = shard.Names("kv", "users", "directory")
-        m = directory.Map(1, [directory.Entry(0, None, "kv/users.0", 1)])
         for line in vectors("shard/wire-019-vectors.txt"):
             message, body, want = line.split("|")
-            if message != "keeper-status-0.19":
-                continue
-            seen += 1
-            keeper = shard.decode_keeper_status(bytes.fromhex(body))
-            back = want.startswith("unconfirmed=1")
-            self.assertEqual(keeper.unconfirmed, back, line)
-            view = shard.ShardView(True, 1, 1, 1, [shard.RangeView(0, None, "serving", False, 1, 1, 1)], None)
-            lines = shard.analyze(names, 0, [view], keeper, m)
-            self.assertEqual([str(x) for x in lines if x.blocks()], ["unconfirmed"] if back else [], line)
-            report = shard.Report(0, lines, [view], keeper, m)
-            if back:
-                with self.assertRaisesRegex(shard.ShardError, "the Rust or the TypeScript SDK") as cm:
-                    shard.repair_plan(names, report)
-                self.assertEqual(cm.exception.kind, "refused")
-            else:
-                shard.repair_plan(names, report)
+            if message == "keeper-status-0.19":
+                seen += 1
+                keeper = shard.decode_keeper_status(bytes.fromhex(body))
+                self.assertEqual(keeper.unconfirmed, want.startswith("unconfirmed=1"), line)
         self.assertGreater(seen, 1)
+
+    def test_operator_vectors(self):
+        seen = 0
+        raw = lambda s: b"" if s == "-" else bytes.fromhex(s)  # noqa: E731
+        texts = lambda s: [] if s == "-" else s.split(";")  # noqa: E731
+        for line in vectors("shard/operator-vectors.txt"):
+            f = line.split("|")
+            seen += 1
+            if f[0] == "answer":
+                found = [shard.Finding(t.lstrip("!"), t.startswith("!")) for t in texts(f[2])]
+                want = shard.Answer(f[1] == "clean", found, texts(f[3]), texts(f[4]), raw(f[5]), raw(f[6]), "".join(texts(f[7])))
+                body = raw(f[8])
+                self.assertEqual(shard.decode_answer(body), want, line)
+                with self.assertRaises(shard.ShardError):
+                    shard.decode_answer(body[: len(body) // 2])
+                continue
+            a = f[1].split(",")
+            names = shard.Names(a[0], a[1], a[2])
+            if f[0] == "missing":
+                self.assertEqual(shard.no_operator(names), f[2])
+                continue
+            if f[0] == "about":
+                got = shard._ask(names).finish()
+            elif f[0] == "check":
+                got = shard.encode_check(names, None if a[3] == "-" else int(a[3]))
+            elif f[0] == "repair":
+                got = shard.encode_repair(names, int(a[3]), raw(a[4]), raw(a[5]))
+            else:
+                how = a[6].split(" ")
+                got = shard.encode_clear(names, int(a[3]), int(a[4]), int(a[5]), (int(how[1]), how[2]) if how[0] == "drop" else None)
+            self.assertEqual(got.hex(), f[2], line)
+        self.assertEqual(seen, 14)
+
+    def test_operator_errors(self):
+        for answer, kind, text in (
+            (Response(503, b"the map moves\n"), "not-built", "the map moves"),
+            (Response(409, b"refused: not held\n"), "refused", "not held"),
+        ):
+            calls = host(lambda a, r, n, answer=answer: answer)
+            with self.assertRaisesRegex(shard.ShardError, text) as cm:
+                shard.Operator("kv", "users").repair(1)
+            self.assertEqual(cm.exception.kind, kind)
+            self.assertEqual((calls[0][0], calls[0][2]), ("operator/users", "/wasmkeep-map-operator/v1/repair"))
 
     def test_setup_brings_the_first_shards_word_where_it_is_asked_for(self):
         # ADR 0058, section 4: a keeper that is set up asks for nothing more.
@@ -523,185 +552,6 @@ class Shard(unittest.TestCase):
                 hints += 1
                 self.assertEqual(shard.follows_hint(USERS, f[1], f[2]), f[3] == "follow", line)
         self.assertTrue(admins and hints)
-
-    def views(self, s):
-        out = []
-        for sh in s.split(";"):
-            if sh == "!":
-                out.append(None)
-                continue
-            ended = 0
-            if sh.startswith("@"):  # "@N ": the highest op the shard ended
-                n, _, sh = sh[1:].partition(" ")
-                ended = int(n)
-            held = not sh.startswith("~")
-            sh = sh.lstrip("~")
-            ranges, _, change = sh.partition("/")
-            v = shard.ShardView(held, 1, 0, ended)
-            if ranges != "-":
-                for r in ranges.split(","):
-                    sp, state = r.split(":")
-                    lo, hi = span(sp)
-                    # "*": it has rows; "?": not counted; else none.
-                    rows = {"*": 1, "?": None}.get(state[-1], 0)
-                    state = state.rstrip("*?")
-                    v.ranges.append(shard.RangeView(lo, hi, "serving" if state == "held" else state, held=state == "held", rows=rows))
-            if change:
-                f = change.split(":")
-                lo, hi = span(f[3])
-                # A field "rN" past the peer gives the round (1 if none).
-                rnd = next((int(x[1:]) for x in f[5:] if x.startswith("r")), 1)
-                sealed = int(f[5]) if len(f) > 5 and not f[5].startswith("r") else 0
-                v.change = shard.ChangeView(
-                    f[0] == "src", None if f[1] == "-" else int(f[1]), f[2], "", lo, hi, "" if f[4] == "-" else M.shard(int(f[4])), round=rnd, sealed=sealed
-                )
-            out.append(v)
-        return out
-
-    def report_of(self, f):
-        """What check read (highest|shards|map|keeper), analyzed."""
-        highest = None if f[0] == "-" else int(f[0])
-        m = None
-        if f[2] != "!":
-            m = directory.Map(1, [directory.Entry(*span(e.split(":")[0]), M.shard(int(e.split(":")[1])), 1) for e in f[2].split(",")])
-        keeper = None
-        if f[3] != "!":
-            grant, last = f[3].split("/")
-            current = None
-            if grant != "-":
-                # "op:source", or "op:source:target".
-                op, s, *t = grant.split(":")
-                current = shard.Granted(int(op), M.shard(int(s)), M.shard(int(t[0])) if t else "", "", 0, None)
-            keeper = shard.KeeperStatus(current, int(last), [])
-        shards = self.views(f[1])
-        return shard.Report(highest, shard.analyze(M, highest, shards, keeper, m), shards, keeper, m)
-
-    def test_report_vectors(self):
-        seen = 0
-        for line in vectors("shard/report-vectors.txt"):
-            f = line.split("|")
-            seen += 1
-            report = self.report_of(f)
-            highest, lines = report.highest, report.lines
-            got = ("clean" if shard.report_clean(highest, lines) else "unclean", ";".join(str(x) for x in lines))
-            self.assertEqual(got, (f[4], f[5]), line)
-        self.assertGreater(seen, 10)
-
-    def test_repair_vectors(self):
-        seen = 0
-        for line in vectors("shard/repair-vectors.txt"):
-            f = line.split("|")
-            seen += 1
-            try:
-                steps = shard.repair_plan(M, self.report_of(f))
-                got = ";".join(str(x) for x in steps)
-                for x in steps:
-                    self.assertEqual(shard.encode_step(x) is None, x.kind in ("raise", "abandon"), line)
-            except shard.ShardError as e:
-                self.assertEqual(e.kind, "refused", line)
-                got = "refused"
-            self.assertEqual(got, f[4], line)
-        self.assertGreater(seen, 20)
-
-    def test_repair_behind_vectors(self):
-        # A repair refuses before its first step what it cannot compare, clean
-        # or not.
-        seen = 0
-        for line in vectors("shard/repair-behind-vectors.txt"):
-            f = line.split("|")
-            seen += 1
-            report = self.report_of(f)
-            found = shard._left_behind(M, report, shard.repair_plan(M, report))
-            got = "goes on"
-            if found is not None:
-                n, (lo, hi), to = found
-                got = f"{n} {lo:x}-{'max' if hi is None else format(hi, 'x')} {to}"
-            self.assertEqual(got, f[4], line)
-            applied = []
-            if f[4] == "goes on":
-                shard._repair_run(M, lambda: report, applied.append, lambda: False)
-                continue
-            with self.assertRaises(shard.ShardError) as e:
-                shard._repair_run(M, lambda: report, applied.append, lambda: False)
-            self.assertEqual((e.exception.kind, applied), ("refused", []), line)
-            self.assertIn("does not compare them: run the repair of the Rust", str(e.exception))
-        self.assertEqual(seen, 11)
-
-    def test_repair_loop_on_a_clean_report(self):
-        # The repair's loop over a fake io: reports given in turn, steps
-        # recorded.
-        # Clean: a copy in progress, the keeper granting, its target holding
-        # a copy (#835); its plan acts.
-        acting = "1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5"
-        # Clean, nothing in progress: its plan raises the counters only.
-        raise_only = "1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"
-        # Clean, a shard not held: its plan is refused.
-        refused = "1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"
-        report = lambda l: self.report_of(l.split("|"))  # noqa: E731
-
-        def run(lines, plan_error=None):
-            reports, applied = [report(l) for l in lines], []
-
-            def plan(names, r):
-                raise plan_error
-
-            last = shard._repair_run(M, lambda: reports.pop(0), lambda s: applied.append(str(s)), lambda: False, plan if plan_error else None)
-            return last, applied, reports
-
-        for l in (acting, raise_only, refused):
-            self.assertTrue(report(l).clean, l)
-        # An acting plan is applied, then the next report, raise only, returned.
-        last, applied, left = run([acting, raise_only])
-        self.assertEqual(applied, ["raise op=6 shard=2", "adopt 0 6 forget", "aside 1 8000000000000000-max end 6"])
-        self.assertEqual(left, [])
-        self.assertIsNone(last.shards[1].change)
-        # Raise only: applied once, and the report read again after it.
-        _, applied, left = run([raise_only, raise_only])
-        self.assertEqual((applied, left), (["raise op=1 shard=2"], []))
-        # What happened meanwhile is in it, and the repair goes on.
-        _, applied, left = run([raise_only, acting, raise_only])
-        self.assertEqual((";".join(applied), left), ("raise op=1 shard=2;raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6", []))
-        # A refused plan: returned, nothing applied.
-        last, applied, _ = run([refused])
-        self.assertEqual(applied, [])
-        self.assertFalse(last.shards[1].held)
-        # Any other plan error is raised (#850), not taken for a clean map.
-        for e in (shard.ShardError("invalid", "bad"), shard.ShardError("storage", "corrupt"), TypeError("a bug")):
-            with self.assertRaises(type(e)) as got:
-                run([raise_only], e)
-            self.assertIs(got.exception, e)
-        # Unclean, a refused plan is raised as before.
-        with self.assertRaises(shard.ShardError) as got:
-            run(["-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"])
-        self.assertEqual(got.exception.kind, "refused")
-
-    def test_wire_vectors_repair_calls(self):
-        # The bytes a shard and the keeper read: each valid line starts with
-        # what this client writes; bytes after it are a later version's.
-        seen = 0
-        for line in vectors("shard/wire-vectors.txt"):
-            message, body, want = line.split("|")
-            if message not in ("repair", "keeper-raise") or want == "invalid":
-                continue
-            seen += 1
-            f = want.split(" ")
-            if message == "keeper-raise":
-                op, n = want.split(",")
-                wrote = Writer().u64(int(op)).u64(int(n)).finish()
-            elif f[0] == "adopt":
-                how = "commit" if f[3] == "committed" else f[3]
-                wrote = shard.encode_step(shard.Step("adopt", op=int(f[2]), how=how, version=int(f[4]) if how == "commit" else 0))
-                if how != "commit":
-                    wrote = wrote[:-8]  # the map's version, which the line does not decode
-            else:
-                lo, hi = span(f[2]) if f[0] != "end-target" else (0, None)
-                op = int(f[4]) if f[0] in ("aside", "open") else int(f[2]) if f[0] == "end-target" else 0
-                version = int(f[5][1:]) if f[0] == "open" else 0
-                wrote = shard.encode_step(shard.Step(f[0], lo=lo, hi=hi, op=op, version=version))
-            self.assertTrue(body.startswith(wrote.hex()), f"{line}: wrote {wrote.hex()}")
-        self.assertGreaterEqual(seen, 8)
-        with self.assertRaises(ValueError):
-            shard.encode_step(shard.Step("adopt", how="keep"))
 
     def test_boundary_step_and_names(self):
         def entries(s):
