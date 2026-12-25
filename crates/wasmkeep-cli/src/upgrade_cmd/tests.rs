@@ -99,26 +99,21 @@ async fn finalize_is_refused_while_a_live_node_is_older_then_writes_the_floor() 
     assert!(out.contains("older than the cluster"), "{out}");
 }
 
-/// From the change marker's floor (0.17), a finalize writes the
-/// marker of each app it raises or finds raised, so its nodes read a
-/// marker that exists from then on; below it, none.
+/// A finalize writes the change marker of each app it raises or finds raised,
+/// so its nodes read a marker that exists from then on.
 #[tokio::test]
-async fn finalize_at_the_markers_floor_writes_each_apps_marker() {
+async fn finalize_writes_each_apps_change_marker() {
     use wasmkeep_cluster::app_changed;
     let marker = |app: &str| app_changed::key("", "acme", app);
     let b = bucket();
-    put(&b, "acme/shop", "a", "0.16.0", "live").await;
-    let (out, code) = run(&b, None, v(0, 16), true).await;
-    assert_eq!(code, 0, "{out}");
-    assert_eq!(b.get(&marker("shop")).await.unwrap(), None);
-    put(&b, "acme/shop", "a", "0.17.0", "live").await;
-    put(&b, "acme/blog", "b", "0.17.0", "live").await;
-    let (out, code) = run(&b, None, app_changed::SINCE, true).await;
+    put(&b, "acme/shop", "a", "0.20.0", "live").await;
+    put(&b, "acme/blog", "b", "0.20.0", "live").await;
+    let (out, code) = run(&b, None, v(0, 20), true).await;
     assert_eq!(code, 0, "{out}");
     let first = b.get(&marker("shop")).await.unwrap().unwrap().0;
     assert!(b.get(&marker("blog")).await.unwrap().is_some());
     // Again, already finalized: written again.
-    let (out, code) = run(&b, Some("acme/shop"), app_changed::SINCE, true).await;
+    let (out, code) = run(&b, Some("acme/shop"), v(0, 20), true).await;
     assert_eq!(code, 0, "{out}");
     assert_ne!(b.get(&marker("shop")).await.unwrap().unwrap().0, first);
 }

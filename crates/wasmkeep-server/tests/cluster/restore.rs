@@ -80,7 +80,7 @@ async fn restore_fence_stops_nodes_and_invalidates_offline_files() {
         .await
         .unwrap();
     // Like the restore executor, announce the fence after writing it:
-    // from floor 0.17 the follower otherwise waits for its minute fallback.
+    // the follower otherwise waits for its minute fallback.
     wasmkeep_server::apps::announce_change(store.as_ref(), "", "default", "shop")
         .await
         .unwrap();

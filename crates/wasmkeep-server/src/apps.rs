@@ -53,9 +53,7 @@ pub use collect::KEEP_PREVIOUS;
 pub use delete::fence_app_nodes;
 pub use delete::{DeleteApp, LATE_WRITES, delete_app};
 pub use diff::Diff;
-pub use follow::{
-    AppReads, change_marker_fallback, change_marker_in_force, slow_follower_compiles,
-};
+pub use follow::{AppReads, change_marker_fallback, slow_follower_compiles};
 pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
     DEFAULT_TRANSACTION_TIMEOUT_MS, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES, MAX_CONNECTIONS,
@@ -349,7 +347,7 @@ pub const TOMBSTONE: &str = "deleted";
 /// `prefix` (`apps/<t>/<a>/changed`, [`wasmkeep_cluster::app_changed`])
 /// with a new body. Every writer of `current`, the tombstone, a restore's
 /// fence, `recreated`, `restored` or `secrets/current` calls it right
-/// after its object, and fails if it fails: from the app's floor 0.17 a
+/// after its object, and fails if it fails: a
 /// node reads those six only when the marker changed, or once a minute.
 ///
 /// # Errors
@@ -942,20 +940,6 @@ impl AppRef {
             .get(wasmkeep_cluster::app_changed::MARKER)
             .await?
             .map(|(body, _)| body))
-    }
-
-    /// The app's upgrade floor as read now: `None` when it does not
-    /// answer or holds what this version cannot read (which proves
-    /// nothing), for the deploy follower.
-    async fn upgrade_floor(&self) -> Option<Option<wasmkeep_cluster::app_format::floor::Minor>> {
-        use wasmkeep_cluster::app_format::floor;
-        let key = StorePath::from(floor::key(&self.prefix, &self.tenant, &self.app));
-        let body = match self.store.get(&key).await {
-            Ok(r) => bounded_bytes(r, MAX_RECORD).await.ok()??,
-            Err(object_store::Error::NotFound { .. }) => return Some(None),
-            Err(_) => return None,
-        };
-        floor::decode(Some(&body)).ok()
     }
 
     /// The app's [`RECREATED`] marker: `None` for an app that was never

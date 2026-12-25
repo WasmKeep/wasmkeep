@@ -51,8 +51,8 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
 - `deploy` compiles and checks every component before uploading anything;
   a broken one is refused and the current version keeps running.
 - Nodes check for a new version every 3 s and switch each actor at its next
-  event. No actor is dropped; `on-init` runs once per version. From the
-  app's upgrade floor 0.17 that check reads one key, the app's change
+  event. No actor is dropped; `on-init` runs once per version. That
+  check reads one key, the app's change
   marker (`apps/<tenant>/<app>/changed`), which every deploy, rollback,
   secrets change, delete and restore rewrites; the version is read when
   it changed, and once a minute anyway.
@@ -308,7 +308,7 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
 ```
 
 - **Reaching the nodes.** Each node reads the app's secrets at start and
-  checks for a change every 3 s (from the app's floor 0.17, through the
+  checks for a change every 3 s (through the
   app's change marker, as for a deploy). A class whose values changed drops its
   resident instances at their next event (the database is kept, `on-init`
   does not rerun); an event under way keeps the values it started with.

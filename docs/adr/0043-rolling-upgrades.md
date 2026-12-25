@@ -1549,7 +1549,8 @@ rule.
 
 **What went with it:** the check for a skipped minor version, the gates of the
 connectors and of `wasmkeep-assets 2`, and the per-actor markers in `upgrade
-status`.
+status`; the delete of `cluster forget` without a mark, move requests without an id,
+the reads of an app's six keys at every period, and the restore requests 1 and 2.
 
 ## Not settled
 

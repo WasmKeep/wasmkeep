@@ -304,8 +304,7 @@ async fn before<T>(
 /// makes the removal safe: a process that started under that id and
 /// wrote its lease first makes it fail ([`Forgot::Changed`]), and one
 /// that reads the mark waits for the key to be absent, then creates its
-/// lease. Only for a cluster whose every node knows the mark
-/// ([`crate::upgrade::forget_gate`]): an older node would write over it.
+/// lease.
 ///
 /// The delete is given up when `give_up` ends, a timer of
 /// [`forget_delete_bound_ms`] made before the call, so before the mark's

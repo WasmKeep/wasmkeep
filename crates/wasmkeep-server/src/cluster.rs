@@ -3156,28 +3156,6 @@ impl Cluster {
         }
     }
 
-    /// Writes the outcome of a request of a command before 0.19 where that command
-    /// looks for it, `<id>.<outcome>`: whether the bucket has it. Sent as
-    /// [`Self::write_restore_state`] is.
-    pub(crate) async fn write_earlier_outcome(
-        &self,
-        epoch: u64,
-        intent: &control::RestoreIntent,
-        outcome: &str,
-        said: &str,
-    ) -> bool {
-        use control::Keys as _;
-        let (keys, key) = (
-            self.bounded_control(),
-            format!("{}.{outcome}", intent.key()),
-        );
-        let written = keys.put_body(&key, said.as_bytes().to_vec());
-        matches!(
-            self.validity.while_valid(epoch, written).await,
-            Some(Ok(()))
-        )
-    }
-
     /// Writes what became of a restore request in the place of the version that was
     /// read: the new one, if the bucket is known to have it. Called with the actor
     /// held, in the lease of `epoch`, and sent only while that lease is valid, within

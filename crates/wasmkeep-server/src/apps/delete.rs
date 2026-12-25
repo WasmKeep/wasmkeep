@@ -178,8 +178,8 @@ pub async fn delete_app(
     }
     say(format!("Operation ID: {id}"));
     // Then the data, once no live node of the app is left. The wait counts
-    // from the change marker's write, made above after the tombstone: from
-    // the floor 0.17 nodes read the tombstone when the marker changed.
+    // from the change marker's write, made above after the tombstone:
+    // nodes read the tombstone when the marker changed.
     let started = tokio::time::Instant::now();
     let wait = args.wait;
     loop {

@@ -50,7 +50,7 @@ pub(super) async fn create(
 }
 
 /// Rewrites the app's change marker (`apps/<t>/<a>/changed`) after this
-/// restore wrote its fence and `restored`: from the app's floor 0.17 nodes
+/// restore wrote its fence and `restored`: nodes
 /// read those keys when the marker changed (or once a minute). Written
 /// while the fence stands, so a failure fails the restore with its fence
 /// kept for a retry.

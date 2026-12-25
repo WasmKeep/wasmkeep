@@ -2,12 +2,9 @@
 //! `wasmkeep_cluster::app_changed`): every writer of `current`, the
 //! tombstone, a restore's fence, `recreated`, `restored` or
 //! `secrets/current` rewrites it after its object, and fails if it cannot;
-//! from the app's floor 0.17 a node reads those keys only when the marker
+//! a node reads those keys only when the marker
 //! changed, and every minute. The "stops serving within" bounds of
 //! `app_delete.rs` are unchanged, and hold on the marker too.
-//!
-//! Tests can force the marker through `apps::change_marker_in_force`,
-//! independently of this build's minor version, as a floor of 0.17 would.
 
 use super::app_delete::{A_FEW_PERIODS, app_node_following, deploy};
 use super::*;
@@ -232,11 +229,9 @@ pub(super) fn reads_of(
 
 /// On the marker, a node at rest reads the marker each period and the
 /// app's keys not at all within the minute; a deploy and a delete, each
-/// followed by its marker, are seen within a few periods, as below the
-/// floor.
+/// followed by its marker, are seen within a few periods.
 #[tokio::test(flavor = "multi_thread")]
 async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
-    let _on = wasmkeep_server::apps::change_marker_in_force(&format!("{TENANT}/{APP}"));
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&bucket).await.unwrap();
     let (store, reads, _) = Watched::over(&bucket);
@@ -431,7 +426,6 @@ async fn a_deleted_app_keeps_its_marker_and_can_be_recreated() {
 #[tokio::test(flavor = "multi_thread")]
 async fn on_the_marker_a_tombstone_with_no_marker_is_seen_by_the_fallback() {
     let app = format!("{TENANT}/{APP}");
-    let _on = wasmkeep_server::apps::change_marker_in_force(&app);
     let fallback = Duration::from_millis(1_500);
     let _every = wasmkeep_server::apps::change_marker_fallback(&app, fallback);
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -459,7 +453,6 @@ fn secrets_of(store: &Arc<dyn ObjectStore>) -> wasmkeep_server::secret_store::Se
 #[tokio::test(flavor = "multi_thread")]
 async fn on_the_marker_secrets_are_read_at_a_change_only() {
     use wasmkeep_server::secrets::{SecretSet, SecretsKey};
-    let _on = wasmkeep_server::apps::change_marker_in_force(&format!("{TENANT}/{APP}"));
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&bucket).await.unwrap();
     let key = SecretsKey::generate().unwrap();
@@ -512,7 +505,6 @@ async fn on_the_marker_secrets_are_read_at_a_change_only() {
 async fn on_the_marker_secrets_are_read_while_the_deploy_follower_is_held_up() {
     use wasmkeep_server::secrets::{SecretSet, SecretsKey};
     let app = format!("{TENANT}/{APP}");
-    let _on = wasmkeep_server::apps::change_marker_in_force(&app);
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&bucket).await.unwrap();
     let key = SecretsKey::generate().unwrap();
@@ -604,7 +596,6 @@ async fn recreate_by_a_writer_below_the_floor_is_refused() {
 async fn a_secret_set_before_a_deploy_that_requires_it_is_open_at_the_first_event() {
     use wasmkeep_server::apps::Changes;
     use wasmkeep_server::secrets::{SecretSet, SecretsKey};
-    let _on = wasmkeep_server::apps::change_marker_in_force(&format!("{TENANT}/{APP}"));
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&bucket).await.unwrap();
     let key = SecretsKey::generate().unwrap();

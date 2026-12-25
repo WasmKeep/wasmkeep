@@ -1630,17 +1630,14 @@ pub(crate) const IDLE_COMPACTION_OUTCOMES: [&str; 7] = [
 /// fenced lease removed, a live one not written for the removal period
 /// fenced, a mark that stayed deleted, a lease found written since it
 /// was read, a mark whose delete got no answer, a lease kept because a
-/// record names its node, a round blocked by the gate of the mark (the
-/// app not finalized at 0.9, or a live older node), a round that stopped
-/// on a failed request.
-pub(crate) const LEASE_REMOVAL_OUTCOMES: [&str; 8] = [
+/// record names its node, a round that stopped on a failed request.
+pub(crate) const LEASE_REMOVAL_OUTCOMES: [&str; 7] = [
     "removed",
     "fenced",
     "ended",
     "changed",
     "unfinished",
     "named",
-    "blocked",
     "failed",
 ];
 
@@ -1660,7 +1657,6 @@ pub(crate) fn lease_removal(round: &wasmkeep_cluster::lease_removal::Round) {
     add("changed", round.changed.len());
     add("unfinished", round.unfinished.len());
     add("named", round.named.len());
-    add("blocked", usize::from(round.blocked.is_some()));
     add("failed", usize::from(round.failed.is_some()));
 }
 

@@ -357,21 +357,16 @@ pub(crate) fn status_json(apps: &[AppUpgrade], this: Minor) -> Value {
     })
 }
 
-/// From the floor [`app_changed::SINCE`] on, an app's nodes read its
-/// change marker each period: a finalize at or above it writes the
-/// marker, so it exists before any other writer's (a node then reads
+/// An app's nodes read its change marker each period: a finalize writes
+/// it, so it exists before any other writer's (a node then reads
 /// one key, never a missing one). `false` if the write failed, said.
 async fn write_marker(
     bucket: &ObjectStoreBucket,
     tenant: &str,
     app: &str,
-    floor: Minor,
     say: &mut (dyn FnMut(String) + Send),
 ) -> bool {
     use wasmkeep_cluster::control::Keys as _;
-    if !app_changed::in_force(Some(floor)) {
-        return true;
-    }
     let body = app_changed::body(&wasmkeep_cluster::control::new_request_id());
     match bucket
         .put_body(&app_changed::key("", tenant, app), body)
@@ -445,7 +440,7 @@ pub(crate) async fn finalize(
         match upgrade::finalize_write(bucket, tenant, name, target, now(), horizon).await {
             Ok(Finalize::Already(floor)) => {
                 say(format!("{}: already finalized at {floor}", app.app));
-                failed |= !write_marker(bucket, tenant, name, floor, say).await;
+                failed |= !write_marker(bucket, tenant, name, say).await;
                 settled.push((tenant, name, app, false));
             }
             Ok(Finalize::Raise(from, to)) => {
@@ -455,7 +450,7 @@ pub(crate) async fn finalize(
                     app.app,
                     from.map_or_else(|| app.floor_text(), |f| f.to_string())
                 ));
-                failed |= !write_marker(bucket, tenant, name, to, say).await;
+                failed |= !write_marker(bucket, tenant, name, say).await;
                 written.push((tenant, name, app, true));
             }
             Err(why) => {

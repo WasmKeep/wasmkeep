@@ -405,10 +405,7 @@ async fn a_node_forgotten_after_the_finalize_starts_again_with_its_lease() {
     use wasmkeep_cluster::node_lease::{
         Forgot, encode_forgotten, forget_finish, forget_released, forgotten,
     };
-    // 0.9, the version that introduces the mark, or this build's if later.
-    let minor = upgrade::this_minor()
-        .unwrap()
-        .max(floor::Minor { major: 0, minor: 9 });
+    let minor = upgrade::this_minor().unwrap();
     let version = format!("{minor}.0");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let bucket = ObjectStoreBucket::new(Arc::clone(&store), "");
@@ -427,15 +424,9 @@ async fn a_node_forgotten_after_the_finalize_starts_again_with_its_lease() {
         )
         .await
     };
-    let gate = async || {
-        upgrade::forget_gate(&bucket, "default/default", now_ms(), horizon())
-            .await
-            .unwrap()
-    };
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
 
-    // The first node of a fresh app creates its floor at its own version:
-    // the app is finalized at 0.9 from its first day.
+    // The first node of a fresh app creates its floor at its own version.
     let a = start("a", da.path()).await;
     a.service.node_id_checked().await.unwrap();
     assert_eq!(floor_record(&store).await, Some(floor::encode(minor)));
@@ -451,8 +442,6 @@ async fn a_node_forgotten_after_the_finalize_starts_again_with_its_lease() {
     stop_listening(a).await;
     let (released, checked) = bucket.get("nodes/a").await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&released).contains("\nreleased "));
-    // Every node that can start here knows the mark: it may be written.
-    assert_eq!(gate().await, Ok(()));
 
     // The command's first request: the mark, over the lease as checked.
     let mark = encode_forgotten(now_ms());
@@ -531,14 +520,6 @@ async fn a_node_forgotten_after_the_finalize_starts_again_with_its_lease() {
     assert!(String::from_utf8_lossy(&still).starts_with("wasmkeep-node 3\nlive "));
     let r = send(again.addr, "POST", "/actor/counter/alice", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "3"));
-
-    // A node of 0.8.1 live in the app (it passed its floor read before
-    // the finalize): no mark while it is.
-    lease_of(&store, "old", "0.8.1", "live", "take front").await;
-    assert!(matches!(
-        gate().await,
-        Err(upgrade::Blocked::OlderNodes { .. })
-    ));
 }
 
 /// The live nodes remove released node leases themselves (ADR 0020,
@@ -555,9 +536,7 @@ async fn released_leases_are_removed_by_the_live_nodes_after_the_finalize() {
     use wasmkeep_cluster::control::Keys as _;
     use wasmkeep_cluster::lease::Bucket as _;
     use wasmkeep_cluster::node_lease::encode_forgotten;
-    let minor = upgrade::this_minor()
-        .unwrap()
-        .max(floor::Minor { major: 0, minor: 9 });
+    let minor = upgrade::this_minor().unwrap();
     let version = format!("{minor}.0");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let bucket = ObjectStoreBucket::new(Arc::clone(&store), "");

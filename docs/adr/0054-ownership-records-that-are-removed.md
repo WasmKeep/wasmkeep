@@ -366,8 +366,7 @@ amendment of 2026-11-27 and changes only how it finds the records naming
 a node:
 
 - it still reads the records of every app under the prefix: a node id
-  is a key of the whole prefix and can move between apps
-  (`crates/wasmkeep-cluster/src/upgrade.rs`, `forget_gate`), so a record
+  is a key of the whole prefix and can move between apps, so a record
   of another app may name it as holder, witness or tail. Narrowing the
   scan to one app needs an enforced binding of node ids to apps, which
   is not decided here;

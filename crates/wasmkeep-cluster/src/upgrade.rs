@@ -140,10 +140,7 @@ pub enum Rule {
     Extend,
     /// Written only when the app's floor is at or above the version that
     /// introduced it and every live node of the app announces these
-    /// words. No word: every version since the first floor reads it. One
-    /// row gates its reader instead ([`APP_CHANGE_MARKER`]): the key is
-    /// written by every writer of its version, below the floor too (no
-    /// older node reads it), and relied on only from the floor.
+    /// words. No word: every version since the first floor reads it.
     Gate(&'static [&'static str]),
     /// A form from before this version's writers, still decoded.
     ReadOnly,
@@ -183,18 +180,6 @@ const fn row(name: &'static str, since: Minor, rule: Rule, unknown: &'static str
         unknown,
     }
 }
-
-/// The row of the mark `wasmkeep cluster forget` leaves while it removes
-/// a released node lease ([`crate::node_lease::forgotten`]): new in 0.9,
-/// so behind the floor, with no word of its own. The node it matters to
-/// is one that is starting, which no live-node gate sees; the floor is
-/// what keeps a node that does not know the mark from starting.
-const FORGOTTEN: Format = row(
-    crate::node_lease::FORGOTTEN_HEADER,
-    m(0, 9),
-    Rule::Gate(&[]),
-    "a_forgotten_mark_is_exact_or_not_one",
-);
 
 /// The row of an app's generation floor
 /// ([`crate::generation_floor`], ADR 0045, section 5): new in 0.10,
@@ -248,33 +233,6 @@ pub fn records_removed<'a>(
     gate(&RECORDS_REMOVED, floor, live)
 }
 
-/// The row of a move request with an id of its own
-/// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
-/// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
-/// word. A node before 0.14 skips the key and never expires it, so it is
-/// written only once no such node may run beside the writer.
-pub const MOVE_REQUEST_IDS: Format = row(
-    "keys: move request ids",
-    m(0, 14),
-    Rule::Gate(&[]),
-    "a_move_key_with_an_id_is_skipped_by_an_older_reader",
-);
-
-/// The row of an app's change marker (`apps/<tenant>/<app>/changed`,
-/// [`crate::app_changed`]): new in 0.17, behind the floor, with no word.
-/// Every 0.17 writer of `current`, the tombstone, a restore's fence, the
-/// incarnation markers or `secrets/current` rewrites it after its object,
-/// before the floor too: a node before 0.17 never reads it. What the floor
-/// gates is the reader: a node reads the six keys only when the marker
-/// changed (and every minute) once the app's floor is at 0.17, so once no
-/// writer that does not write it may write to the app.
-pub const APP_CHANGE_MARKER: Format = row(
-    "keys: app change marker",
-    crate::app_changed::SINCE,
-    Rule::Gate(&[]),
-    "a_node_relies_on_the_change_marker_only_from_its_floor",
-);
-
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -289,7 +247,14 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "a_later_header_is_never_read_as_a_known_one",
     ),
-    FORGOTTEN,
+    // The mark `wasmkeep cluster forget` leaves while it removes a released
+    // node lease ([`crate::node_lease::forgotten`]).
+    row(
+        crate::node_lease::FORGOTTEN_HEADER,
+        m(0, 9),
+        Rule::Gate(&[]),
+        "a_forgotten_mark_is_exact_or_not_one",
+    ),
     row(
         "wasmkeep-owner 1",
         m(0, 1),
@@ -499,22 +464,7 @@ pub const FORMATS: &[Format] = &[
         Rule::Extend,
         "a_count_under_another_header_is_no_count",
     ),
-    row(
-        "wasmkeep-restore 1",
-        m(0, 5),
-        Rule::Gate(&["actor-restore", "blobs"]),
-        "a_later_header_is_never_read_as_a_known_one",
-    ),
-    // From 0.18, gated on the words alone, never on the floor: a node
-    // before it refuses the request and replaces nothing. From 0.19 neither
-    // is carried out any more: the command that wrote it is told so.
-    row(
-        "wasmkeep-restore 2",
-        m(0, 18),
-        Rule::Gate(&["actor-restore", "blobs", crate::incarnation::WORD]),
-        "a_later_header_is_never_read_as_a_known_one",
-    ),
-    // From 0.19, gated as version 2 is: a node before it would restore the
+    // Gated on the words alone, never on the floor: a node before it would restore the
     // actor and let it run at once (ADR 0058, section 1.2).
     row(
         "wasmkeep-restore 3",
@@ -589,8 +539,22 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "junk_keys_are_ignored",
     ),
-    MOVE_REQUEST_IDS,
-    APP_CHANGE_MARKER,
+    // A move request with an id of its own (`<target>.<id>`; ADR 0017,
+    // amendment of 2026-12-10).
+    row(
+        "keys: move request ids",
+        m(0, 14),
+        Rule::Gate(&[]),
+        "a_move_key_with_an_id_is_skipped_by_an_older_reader",
+    ),
+    // An app's change marker (`apps/<tenant>/<app>/changed`,
+    // [`crate::app_changed`]).
+    row(
+        "keys: app change marker",
+        m(0, 17),
+        Rule::Gate(&[]),
+        "the_six_are_read_on_a_change_and_every_minute",
+    ),
     // The CLI's own.
     row(
         "backup run format 1",
@@ -982,45 +946,6 @@ pub fn gate<'a>(
         }
     }
     Ok(())
-}
-
-/// Whether `wasmkeep cluster forget` may leave its mark while it removes
-/// a released lease of `app` (`tenant/app`): [`gate`] on the mark's row,
-/// from the app's floor and its live nodes, read here at `now_ms`. Until
-/// the app's upgrade to 0.9 is finalized a node of 0.8.1 may start under
-/// that id, and it would write its lease over a mark it does not know.
-///
-/// The gate is per app, `app` being the one the released lease names,
-/// while a node id is a key of the whole prefix (`nodes/<id>`). It says
-/// nothing of the other apps under the prefix. Their nodes of 0.8.1 list
-/// the mark and skip it (an unknown first line is no heartbeat to them).
-/// But a node of 0.8.1 started under this very id for another app, one
-/// that is not finalized, passes that app's floor and writes its lease
-/// over the mark, which the command's delete then removes: the gap from
-/// before the mark, for a node id moved between apps during the removal.
-///
-/// # Errors
-/// The bucket did not answer. Inside: what blocks the mark.
-pub async fn forget_gate<B: Bucket + Directory>(
-    bucket: &B,
-    app: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-) -> Result<Result<(), Blocked>, BucketError> {
-    let (tenant, name) = app.split_once('/').unwrap_or((app, ""));
-    let floor = bucket.get(&floor::relative_key(tenant, name)).await?;
-    let floor = floor::decode(floor.as_ref().map(|(body, _)| body.as_slice()));
-    // The floor first, alone: before the finalize the nodes are not
-    // listed (a prefix that holds many released leases is why `forget`
-    // is run).
-    if let Err(blocked) = gate(&FORGOTTEN, floor.clone(), std::iter::empty()) {
-        return Ok(Err(blocked));
-    }
-    let nodes = crate::membership::all_heartbeats(bucket).await?;
-    let live = nodes
-        .iter()
-        .filter(|n| serves(n, app) && is_live(n, now_ms, horizon_ms));
-    Ok(gate(&FORGOTTEN, floor, live))
 }
 
 /// Whether a writer of minor version `this` may write to an app at all

@@ -1410,26 +1410,3 @@ fn a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refu
     );
     assert_eq!(Manifest::parse(&sixteen).unwrap().format(), sixteen);
 }
-
-/// The follower's read of the upgrade floor (what the marker hook of the
-/// cluster tests bypasses): absent is `Some(None)`; a record, its floor;
-/// what this version cannot read, or no answer, `None` (proves nothing).
-#[tokio::test]
-async fn the_followers_floor_read_tells_absent_from_unreadable() {
-    use wasmkeep_cluster::app_format::floor;
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "pre", "acme", "shop");
-    assert_eq!(app.upgrade_floor().await, Some(None));
-    let key = StorePath::from(floor::key("pre/", "acme", "shop"));
-    let v17 = wasmkeep_cluster::app_changed::SINCE;
-    store
-        .put(&key, PutPayload::from(floor::encode(v17)))
-        .await
-        .unwrap();
-    assert_eq!(app.upgrade_floor().await, Some(Some(v17)));
-    store
-        .put(&key, PutPayload::from(b"not a floor".to_vec()))
-        .await
-        .unwrap();
-    assert_eq!(app.upgrade_floor().await, None);
-}

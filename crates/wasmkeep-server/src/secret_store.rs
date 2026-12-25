@@ -569,7 +569,7 @@ impl SecretStore {
     ) {
         let mut stale_since: Option<tokio::time::Instant> = None;
         let mut warned_lower: Option<u64> = None;
-        // On the app's change marker (its floor at 0.17), `current` is read
+        // On the app's change marker, `current` is read
         // only after the deploy follower read the marker and then the
         // app's keys (`AppReads`): at a change, at start and every minute.
         // A read that left something to retry (a bucket outage, a newer

@@ -1592,7 +1592,7 @@ fn a_later_header_is_never_read_as_a_known_one() {
         moment: None,
     };
     type Reads = fn(&[u8]) -> bool;
-    let cases: [(&str, Vec<u8>, Reads); 13] = [
+    let cases: [(&str, Vec<u8>, Reads); 11] = [
         (
             "wasmkeep-node-forgotten 1",
             crate::node_lease::encode_forgotten(42),
@@ -1627,12 +1627,6 @@ fn a_later_header_is_never_read_as_a_known_one() {
             b"wasmkeep-blob-sweep 1\npending\n6e340b9cffb37a98\nn\n".to_vec(),
             |b| crate::blob_sweep::Record::decode(b).is_some(),
         ),
-        ("wasmkeep-restore 1", renumbered(&request.encode(), "1"), |b| {
-            Request::is_earlier(b)
-        }),
-        ("wasmkeep-restore 2", renumbered(&request.encode(), "2"), |b| {
-            Request::is_earlier(b)
-        }),
         ("wasmkeep-restore 3", request.encode(), |b| {
             Request::decode(b).is_some()
         }),
@@ -1742,67 +1736,6 @@ mod forgotten {
         b.delete("nodes/a").await.unwrap();
         assert!(!list_nodes(&b).await.unwrap().registered("acme/blog", "n"));
     }
-
-    /// The mark is written only where every node that can start knows it:
-    /// the app's floor at 0.9 or later, and no live node of the app
-    /// older. Before the finalize, `forget` deletes as it did.
-    #[tokio::test]
-    async fn the_forgotten_mark_waits_for_the_finalize() {
-        let b = bucket();
-        put(&b, "nodes/a", node_body("a", "0.9.0", "live", "take")).await;
-        put(
-            &b,
-            "nodes/gone",
-            node_body("gone", "0.9.0", "released", "take"),
-        )
-        .await;
-        let gate = async || forget_gate(&b, "acme/shop", NOW, HORIZON).await.unwrap();
-        // No floor record: 0.8, a node of 0.8.1 may still start.
-        let blocked = gate().await.unwrap_err();
-        assert_eq!(
-            blocked,
-            Blocked::Floor {
-                format: "wasmkeep-node-forgotten 1",
-                needs: v(0, 9),
-                floor: v(0, 8),
-            }
-        );
-        assert!(blocked.to_string().contains("cluster upgrade finalize"));
-        // Finalized at 0.9: allowed.
-        floor::raise(&b, "formats/acme/shop/floor", v(0, 9))
-            .await
-            .unwrap();
-        assert_eq!(gate().await, Ok(()));
-        // A live node of the app that passed its floor read before the
-        // finalize: not while it is live.
-        put(&b, "nodes/old", node_body("old", "0.8.1", "live", "take")).await;
-        assert!(matches!(
-            gate().await,
-            Err(Blocked::OlderNodes { nodes, .. }) if nodes == ["old (0.8.1)"]
-        ));
-        // Stopped, it no longer blocks; another app's older node never did.
-        put(
-            &b,
-            "nodes/old",
-            node_body("old", "0.8.1", "released", "take"),
-        )
-        .await;
-        put(
-            &b,
-            "nodes/other",
-            node_body_of("acme/blog", "other", "0.8.1", "live", "take"),
-        )
-        .await;
-        assert_eq!(gate().await, Ok(()));
-        // An unreadable floor: no mark.
-        put(&b, "formats/acme/shop/floor", b"junk".to_vec()).await;
-        assert_eq!(gate().await, Err(Blocked::FloorUnreadable { len: 4 }));
-        // An app nobody finalized, on the same prefix: its own floor.
-        assert!(matches!(
-            forget_gate(&b, "acme/blog", NOW, HORIZON).await.unwrap(),
-            Err(Blocked::Floor { .. })
-        ));
-    }
 }
 
 /// ADR 0045, section 5: the generation floor is written only at the floor
@@ -1895,51 +1828,4 @@ fn witness_calls_require_the_floor_and_every_live_nodes_word() {
     let local = format("wasmkeep-witness-store 1").unwrap();
     assert_eq!(local.rule, Rule::Local);
     assert_eq!(local.since, v(0, 12));
-}
-
-/// A move request with an id (ADR 0017, amendment of 2026-12-10) is
-/// written only once the app's floor is at 0.14 and no live node is
-/// older: a node of 0.13 skips its key and never expires it.
-#[test]
-fn move_request_ids_are_gated_on_the_floor_at_0_14() {
-    let row = format("keys: move request ids").unwrap();
-    assert_eq!(*row, MOVE_REQUEST_IDS);
-    let new = node("a", "0.14.0", "live", "take");
-    let old = node("b", "0.13.1", "live", "take");
-    for floor in [Ok(None), Ok(Some(v(0, 13)))] {
-        assert!(matches!(
-            gate(row, floor, [&new]),
-            Err(Blocked::Floor { .. })
-        ));
-    }
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 14))), [&new, &old]),
-        Err(Blocked::OlderNodes { ref nodes, .. }) if nodes.len() == 1
-    ));
-    assert!(matches!(
-        gate(row, Err(Unknown { len: 3 }), [&new]),
-        Err(Blocked::FloorUnreadable { len: 3 })
-    ));
-    assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
-}
-
-/// The change marker's row: new in 0.17, behind the floor, no word. A
-/// node relies on it only from the floor 0.17, which no writer older than
-/// 0.17 may write under: below it (no record, 0.16), a node reads the six
-/// keys every period, so a 0.16 CLI's delete is seen as before.
-#[test]
-fn a_node_relies_on_the_change_marker_only_from_its_floor() {
-    let row = format("keys: app change marker").expect("the marker has a row");
-    assert_eq!(*row, APP_CHANGE_MARKER);
-    assert_eq!(row.rule, Rule::Gate(&[]));
-    assert_eq!(row.since, v(0, 17));
-    assert_eq!(row.since, crate::app_changed::SINCE);
-    for floor in [None, Some(v(0, 8)), Some(v(0, 16))] {
-        assert!(!crate::app_changed::in_force(floor), "{floor:?}");
-    }
-    assert!(crate::app_changed::in_force(Some(v(0, 17))));
-    // The floor 0.17 shuts out a writer of 0.16: what the reader relies on.
-    let none = std::iter::empty::<&NodeInfo>;
-    assert!(writer(v(0, 16), Ok(Some(v(0, 17))), none()).is_err());
-    assert!(writer(v(0, 17), Ok(Some(v(0, 17))), none()).is_ok());
 }

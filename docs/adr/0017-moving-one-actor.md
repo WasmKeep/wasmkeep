@@ -415,7 +415,8 @@ That is why `actor move` waited and exited with code 3.
   and a `.` is no node id's character, so it skips the key and never
   expires it; the floor keeps such a node from running beside the
   writer. Before the finalize, the CLI writes the key without an id and
-  behaves as the amendment of 2026-11-28 says.
+  behaves as the amendment of 2026-11-28 says. From 0.20 there is no gate:
+  every app it writes to is at 0.19 at least (ADR 0043, amendment of 2026-12-25).
 - **Upgrade and rollback.** A key without an id written before the
   finalize is read, ordered and deleted beside keys with one until it
   expires (5 minutes). The floor is not lowered, so no node of 0.13 reads

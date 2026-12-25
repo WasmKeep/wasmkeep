@@ -915,7 +915,7 @@ async fn feed_f4_whole_app_restore_and_recreate() {
         .await
         .unwrap();
     // Then the app's change marker, as a restore writes after its fence:
-    // from the floor 0.17 nodes read the fence when it changed.
+    // nodes read the fence when it changed.
     wasmkeep_server::apps::announce_change(store.as_ref(), "", "default", "shop")
         .await
         .unwrap();

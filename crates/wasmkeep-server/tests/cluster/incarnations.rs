@@ -344,34 +344,6 @@ async fn a_restore_adds_one_to_the_count_of_what_it_replaces() {
         let now = incarnation(a.addr, "x").await;
         assert_eq!(now, format!("{}.{i}", scope(&first)));
     }
-    // One of a command before 0.19 is not carried out, and told so where it looks.
-    let body = String::from_utf8(stage.1.encode()).unwrap();
-    let v1 = body.replacen("wasmkeep-restore 3\n", "wasmkeep-restore 1\n", 1);
-    assert_ne!(v1, body);
-    let key = wasmkeep_cluster::control::checked_restore_key(
-        &StateRoot::new("", "default", "default"),
-        "t",
-        "x",
-        "00000000000000bb",
-    )
-    .unwrap();
-    store
-        .put(&Key::from(format!("{key}.ltx")), stage.0.clone().into())
-        .await
-        .unwrap();
-    store
-        .put(&Key::from(key.clone()), v1.into_bytes().into())
-        .await
-        .unwrap();
-    announce_intent(&store).await;
-    eventually("the request goes", async || {
-        store.head(&Key::from(key.clone())).await.is_err()
-    })
-    .await;
-    let told = store.get(&Key::from(format!("{key}.refused"))).await;
-    let told = told.unwrap().bytes().await.unwrap();
-    assert!(String::from_utf8_lossy(&told).contains("older command"));
-    assert_eq!(super::restore::restore_ended(&store, &key).await, None);
     assert_eq!(count(&incarnation(a.addr, "x").await), 4);
 }
 
