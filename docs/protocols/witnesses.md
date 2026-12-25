@@ -38,8 +38,7 @@ unless, in this order:
 
 1. every live node of the app announces `witness`: it has a cluster listener (TLS),
    and the word is not switched off;
-2. the app's upgrade floor is 0.12 or later;
-3. the app records heads: `wasmkeep app format --enable`.
+2. the app records heads: `wasmkeep app format --enable`.
 
 Each refusal says what to do.
 
@@ -184,9 +183,6 @@ An acquisition names no witness. The owner names it right after the restore:
 
 So a record never points at a store before that store has answered. A tenure that is
 lost before step 3 has acknowledged only what the bucket has.
-
-(While the app's upgrade floor is below 0.13, the acquisition names the witness, and
-no record is written twice.)
 
 A tenure without a possible witness is strict, and asks again later.
 
@@ -397,7 +393,6 @@ if **all** of this holds:
 | The floor was never seen lower than before under this marker | It tells a bucket that was put back to an earlier state |
 | The tenure began after the time in the marker | Only such bytes are known to be of this bucket. A new marker is dated after every tenure that is there already, so what is older than the marker always stays. |
 | The app is not deleted, not being restored, and still in the life that this node serves | In a restore, records are absent for a while |
-| The app's upgrade floor allows the removal of records | Below it, no record is ever removed |
 | This node's lease is valid, before these reads and after them | A node that was fenced decides nothing |
 | The record was absent at two judgements, an hour apart at least | One wrong answer deletes nothing |
 

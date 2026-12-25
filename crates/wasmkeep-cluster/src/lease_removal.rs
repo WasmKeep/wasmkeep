@@ -22,7 +22,8 @@
 //!   window `cluster forget` itself waits) is removed with the command's
 //!   steps: the lease read with its version; no ownership record of any app
 //!   under the prefix naming the node (as its holder, or as its witness or
-//!   tail, ADR 0046), found by a sweep of the records (below); then the mark written `If-Match` on that version and deleted
+//!   tail, ADR 0046), found by a sweep of the records (below); then the
+//!   mark written `If-Match` on that version and deleted
 //!   ([`crate::node_lease::forget_released`]). As in the command, an object
 //!   under `owners/` that cannot be read as a record may name any node, a
 //!   migration tombstone included: it keeps every lease (`names_of`).
