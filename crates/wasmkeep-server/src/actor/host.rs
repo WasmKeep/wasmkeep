@@ -307,16 +307,7 @@ impl ActorHost {
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
             retired = indexed.map(|p| (cluster, address, p, generation));
         }
-        let captured = self.take_changes_retrying().await?;
-        let shipped = match captured {
-            Ok(None) => Ok(()),
-            Ok(Some(changes)) => replica.ship(&changes).await,
-            Err(e) => {
-                replica.fail(format!("capture: {e}"));
-                Err(ReplicaError::Local(e.to_string()))
-            }
-        };
-        if let Err(e) = shipped {
+        if let Err(e) = self.ship_committed(&mut replica).await? {
             return Ok(Err(SqlError {
                 kind: SqlErrorKind::Internal,
                 message: format!("committed locally but not durable: {e}"),
@@ -410,16 +401,7 @@ impl ActorHost {
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
             retired = indexed.map(|p| (cluster, address, p, generation));
         }
-        let captured = self.take_changes_retrying().await?;
-        let shipped = match captured {
-            Ok(None) => Ok(()),
-            Ok(Some(changes)) => replica.ship(&changes).await,
-            Err(e) => {
-                replica.fail(format!("capture: {e}"));
-                Err(ReplicaError::Local(format!("capture: {e}")))
-            }
-        };
-        if let Err(e) = shipped {
+        if let Err(e) = self.ship_committed(&mut replica).await? {
             return Ok(Err(stopped(&e)));
         }
         // Its meaning does not change in a tenure with a witness (ADR
@@ -598,24 +580,42 @@ impl ActorHost {
         })
     }
 
-    /// What was committed since the last capture, a capture that failed
-    /// reading a file tried again first ([`super::state::capture_retry`]).
-    async fn take_changes_retrying(
+    /// Captures what was committed since the last capture, a capture that
+    /// failed reading a file tried again first ([`super::state::capture_retry`]),
+    /// and ships it: `Ok` means that every commit so far is durable
+    /// ([`crate::replica::Replica::ship_captured`]).
+    pub(super) async fn ship_committed(
         &mut self,
-    ) -> wasmtime::Result<
-        Result<Option<wasmkeep_storage::wal::Changes>, wasmkeep_storage::wal::CaptureError>,
-    > {
+        replica: &mut crate::replica::Replica,
+    ) -> wasmtime::Result<Result<(), ReplicaError>> {
         let mut attempt = 0;
         loop {
-            let captured = self.with_db(|db| db.take_changes()).await?;
-            if let Err(e) = &captured
-                && let Some(wait) = super::state::capture_retry(attempt, e)
-            {
-                attempt += 1;
-                tokio::time::sleep(wait).await;
-                continue;
-            }
-            return Ok(captured);
+            // Cut from here to the end of the upload, the changes are lost
+            // although the capture moved on: the next one finds it out.
+            #[cfg(feature = "test-hooks")]
+            let hold = std::time::Duration::from_millis(
+                super::state::CAPTURE_HOLD_MS.swap(0, std::sync::atomic::Ordering::SeqCst),
+            );
+            let captured = self
+                .with_db(move |db| {
+                    let captured = db.take_changes().map(|c| (c, db.captured_checksum()));
+                    #[cfg(feature = "test-hooks")]
+                    std::thread::sleep(hold);
+                    captured
+                })
+                .await?;
+            return Ok(match captured {
+                Ok((changes, at)) => replica.ship_captured(changes.as_ref(), at).await,
+                Err(e) => {
+                    if let Some(wait) = super::state::capture_retry(attempt, &e) {
+                        attempt += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    replica.fail(format!("capture: {e}"));
+                    Err(ReplicaError::Local(format!("capture: {e}")))
+                }
+            });
         }
     }
 

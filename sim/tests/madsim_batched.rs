@@ -213,3 +213,34 @@ fn idle_snapshots_at_hibernation_keep_every_restore_whole() {
 fn an_idle_snapshot_labelled_with_a_segment_in_flight_is_caught() {
     batched::snapshots_caught(Switch::IdleSnapshotInFlight, Violation::NotOwnerPrefix);
 }
+
+/// A strict flush cut at each of its steps: what a later flush promises is in
+/// the bucket, since a capture lost by the cut gives the hold up.
+#[test]
+fn a_strict_capture_lost_by_a_cut_is_never_promised() {
+    let mut totals = batched::CutCaptures::default();
+    for seed in 0..batched::seeds() {
+        let met = batched::simulate_cut_captures(seed, true);
+        assert!(met.violations.is_empty(), "seed {seed}: {met:?}");
+        for (total, n) in totals.cuts.iter_mut().zip(met.cuts) {
+            *total += n;
+        }
+        totals.flushes += met.flushes;
+        totals.given_up += met.given_up;
+    }
+    let count = batched::seeds();
+    assert!(totals.cuts.iter().all(|n| *n >= count), "{totals:?}");
+    assert!(totals.flushes >= count * 5, "{totals:?}");
+    assert!(totals.given_up >= count, "{totals:?}");
+}
+
+/// Without the comparison, a capture that finds nothing passes for nothing to
+/// ship: the lost commit is promised.
+#[test]
+fn a_strict_capture_lost_by_a_cut_is_caught_without_the_comparison() {
+    assert!((0..batched::seeds()).any(|seed| {
+        batched::simulate_cut_captures(seed, false)
+            .violations
+            .contains(&batched::Violation::DurableLost)
+    }));
+}

@@ -394,6 +394,43 @@ impl Replica {
         self.ship_inline(changes).await
     }
 
+    /// Uploads what a capture of the strict database found, `None` included:
+    /// `Ok` means that everything committed before the capture is durable.
+    ///
+    /// `None` alone does not mean that. A capture moves its position on, and
+    /// an event cut before its result was in hand loses it: the next capture
+    /// finds nothing, though the bucket lacks the commit. So the database
+    /// `at` the captured position is compared with the head's, and one that
+    /// differs stops replication: the actor is given up and restored from the
+    /// bucket. That commit goes with it, but no event was told it is durable.
+    pub(crate) async fn ship_captured(
+        &mut self,
+        changes: Option<&Changes>,
+        at: Option<DbChecksum>,
+    ) -> Result<(), ReplicaError> {
+        match changes {
+            Some(changes) => self.ship(changes).await,
+            None => self.nothing_lost(at),
+        }
+    }
+
+    /// Whether the database `at` its captured position is the one this
+    /// replica holds or has on its way ([`Self::ship_captured`]); replication
+    /// stops if it is not.
+    pub(crate) fn nothing_lost(&mut self, at: Option<DbChecksum>) -> Result<(), ReplicaError> {
+        let (head, shipped) = self.captured();
+        if at == Some(shipped) {
+            return Ok(());
+        }
+        let reason = format!(
+            "a committed change was captured and never shipped: the database is {:x}, the head {head:?} is {:x}",
+            at.map_or(0, DbChecksum::value),
+            shipped.value()
+        );
+        self.fail(reason.clone());
+        Err(ReplicaError::Local(reason))
+    }
+
     /// The next segment for `changes`, and its bytes: refused after a
     /// failure, beside a segment in flight, or when the changes do not
     /// follow the head.

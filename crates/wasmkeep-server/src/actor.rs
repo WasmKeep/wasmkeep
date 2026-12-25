@@ -1079,6 +1079,17 @@ impl ActorService {
         (suspected, backed_off)
     }
 
+    /// Tests: the next strict capture of this process is made, and its result
+    /// reaches the event that asked only `held` later: an event cut in
+    /// between loses it.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_next_capture_for_tests(&self, held: Duration) {
+        state::CAPTURE_HOLD_MS.store(
+            u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
     /// Tests: the next request event this node runs panics after its
     /// guest set a response (any durable write in it landed), before the
     /// response is handed back: a host bug part way through an event.
