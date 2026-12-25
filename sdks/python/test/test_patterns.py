@@ -655,9 +655,12 @@ class Shard(unittest.TestCase):
         self.assertEqual(applied, ["raise op=6 shard=2", "adopt 0 6 forget", "aside 1 8000000000000000-max end 6"])
         self.assertEqual(left, [])
         self.assertIsNone(last.shards[1].change)
-        # Raise only: applied once, and the report returned.
-        _, applied, _ = run([raise_only])
-        self.assertEqual(applied, ["raise op=1 shard=2"])
+        # Raise only: applied once, and the report read again after it.
+        _, applied, left = run([raise_only, raise_only])
+        self.assertEqual((applied, left), (["raise op=1 shard=2"], []))
+        # What happened meanwhile is in it, and the repair goes on.
+        _, applied, left = run([raise_only, acting, raise_only])
+        self.assertEqual((";".join(applied), left), ("raise op=1 shard=2;raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6", []))
         # A refused plan: returned, nothing applied.
         last, applied, _ = run([refused])
         self.assertEqual(applied, [])
