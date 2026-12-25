@@ -176,6 +176,7 @@ same words.
 | `bucket unreachable (node lease not renewed)` | The bucket refused or did not answer the node's lease writes for the lease's ttl less its margin (8 s by default) | Check the bucket and the network. `wasmkeep_node_lease_failures_total`, `wasmkeep_bucket_requests_total{status="error"}`. |
 | `cluster secret not loaded` | The node has not read the cluster secret from the bucket | Check bucket access; the node retries. |
 | `cluster identity not published for a heartbeat period yet` | A start-up step, one heartbeat period | Wait. |
+| `calls that other nodes sign now are still refused after the start` | A start-up step beside other nodes, a second after the app's runtime began: only the process before it could tell whether an older call was used already | Wait. |
 | `this node has not yet checked whether its app was deleted`, `the app was deleted` | A node following its app checks for a tombstone before it takes actors | Wait for the check; a deleted app is for good ([Deleting an app](cluster-operations.md#deleting-an-app)). |
 | `disk not checked yet`, `disk check stalled` | The data directory's free space was not sampled (every 5 s) | Wait; if it stalls, the file system holding `--data-dir` is hung. |
 | `disk almost full` | Less than 1 GiB free (or 5% of a smaller disk) where `--data-dir` is | Free space or grow the disk. The node is ready again at the next sample. |

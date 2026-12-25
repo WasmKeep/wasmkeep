@@ -402,6 +402,31 @@ fn a_clock_set_back_after_the_start_lowers_the_start_floor() {
     assert_eq!(seen.spend([3; 32], now - 5_000, || now), Spent::BeforeStart);
 }
 
+/// "Takes new ones" is what a signature made at that moment finds, to the millisecond
+/// around the end of the skew.
+#[test]
+fn taking_new_signatures_is_what_one_made_now_finds() {
+    let start = 10_000_000;
+    let mut taken = 0;
+    for skew in [0, 1, 40, 3_600_000] {
+        let seen = SeenSignatures::default().started_now(skew);
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_millis(60) {
+            let wall = || start + u64::try_from(began.elapsed().as_millis()).unwrap();
+            let before = seen.takes_new(wall);
+            let now = wall();
+            let fresh = seen.peek([1; 32], now, || now) == Spent::Fresh;
+            let after = seen.takes_new(wall);
+            // One of the two is as old as the signature.
+            assert!(before == fresh || after == fresh, "skew {skew}");
+            assert!(!before || fresh, "skew {skew}: it said so, and refused one");
+            taken += u32::from(before);
+        }
+        assert_eq!(seen.takes_new(|| start), skew < 3_600_000);
+    }
+    assert!(taken > 0);
+}
+
 /// A process that stands still between its two clocks takes no call signed
 /// before its start: the floor may only come out too high for it.
 #[test]
@@ -8848,6 +8873,59 @@ async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
     .expect("still waiting")
     .unwrap();
     assert!(a.node_lease_valid());
+}
+
+/// A node is not ready while it refuses the calls its peers sign: only where there are any.
+/// The skew is an hour here, and so is what follows from it.
+#[tokio::test]
+async fn a_node_waits_for_its_floor_only_where_a_peer_may_call_it() {
+    let words = "calls that other nodes sign now are still refused after the start";
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let hour = 3_600_000;
+    let put = async |id: &str, body: String| {
+        let key = StorePath::from(format!("nodes/{id}"));
+        store.put(&key, body.into_bytes().into()).await.unwrap();
+    };
+    let day = 24 * hour;
+    put(
+        "a",
+        node_lease_body("a", "released", "beef", now_ms() - 2 * day),
+    )
+    .await;
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_millis(hour);
+    config.lease = LeaseConfig::new(3 * hour, 2 * hour, 2_000, hour).unwrap();
+    let start = || Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let settled = async |c: &Cluster| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match c.not_ready() {
+                None => return None,
+                Some(why) if why == words && c.known.listed_for_tests() == c.publication() => {
+                    return Some(why);
+                }
+                why => assert!(tokio::time::Instant::now() < deadline, "{why:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // Alone, in a bucket where nobody else ever was: at once.
+    let a = start();
+    a.load_secret().await;
+    assert_eq!(settled(&a).await, None);
+    // Another app's node calls nobody here; one of this app does, from when it is seen.
+    let live = |app: &str| node_lease_body("b", "live", "cafe", now_ms()).replace("t/\n", app);
+    put("b", live("u/other\n")).await;
+    assert!(a.refresh_view(true).await);
+    assert_eq!(a.not_ready(), None);
+    put("b", live("t/default\n")).await;
+    assert!(a.refresh_view(true).await);
+    assert_eq!(a.not_ready(), Some(words));
+    // One that stopped an hour ago may be starting too.
+    let stopped = node_lease_body("b", "released", "cafe", now_ms() - hour);
+    put("b", stopped.replace("t/\n", "t/default\n")).await;
+    assert!(a.refresh_view(true).await);
+    assert_eq!(a.not_ready(), Some(words));
 }
 
 /// One start of node a under a lease of 2.5 s (ttl plus grace), with the first read `early`

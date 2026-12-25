@@ -476,6 +476,14 @@ impl SeenSignatures {
         seen.judge(&mac, ts, seen.read_clocks(wall), self.cap)
     }
 
+    /// Whether a signature made now, by a clock that agrees with the one `wall` reads, is
+    /// past the start ([`Seen::floor`]).
+    pub(super) fn takes_new(&self, wall: impl FnOnce() -> u64) -> bool {
+        let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        let (elapsed, now) = seen.read_clocks(wall);
+        now >= seen.floor(now, elapsed)
+    }
+
     /// Whether `mac`, signed at `ts`, is a replay or from before the start.
     #[cfg(test)]
     pub(super) fn used(&self, mac: [u8; 32], ts: u64, wall: impl FnOnce() -> u64) -> bool {
