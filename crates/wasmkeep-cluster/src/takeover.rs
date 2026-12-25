@@ -74,46 +74,6 @@ pub fn choose_witness_again<'a>(
     )
 }
 
-/// The witness an acquisition of a `peer-held` tenure writes in the new
-/// record, the gate of `wasmkeep-owner 3` read open (ADR 0046, amendment
-/// of 2026-12-14): none on a node that tends its tenures (`tends`, the
-/// floor at [`REWRITE_SINCE`]), whose holder names the store `chosen`
-/// would give by a second write of its record once its restore is
-/// verified and that store answered under its id. A record written at
-/// acquisition from a view that may still list a node that stopped would
-/// otherwise point at that node's store before the tenure can acknowledge
-/// anything, and a tenure lost before its restore finished would leave a
-/// takeover a tail on a store that may since have been replaced. Below
-/// that floor no record is written twice: the witness is named here, as
-/// before.
-pub fn named_at_acquisition(
-    tends: bool,
-    chosen: impl FnOnce() -> Option<Witness>,
-) -> Option<Witness> {
-    if tends { None } else { chosen() }
-}
-
-/// The first release in which a holder writes its own record a second
-/// time, or takes its level back on the store its record names.
-pub const REWRITE_SINCE: crate::app_format::floor::Minor = crate::app_format::floor::Minor {
-    major: 0,
-    minor: 13,
-};
-
-/// Whether a hold may write its record again, or resume its level, in an
-/// app whose upgrade floor is `floor` (`None`: no floor recorded) and
-/// whose gate of `wasmkeep-owner 3` reads `owner_3_gate` (ADR 0046): only
-/// with that gate open and the floor at [`REWRITE_SINCE`] or above. Below
-/// that floor a node of the release before may be live, and a holder
-/// behaves as that release does: it never writes its record twice. There
-/// is no format of its own: a rewritten record is a `wasmkeep-owner 3`
-/// record, or a version 2 one. The floor does not tell 0.13.0 from 0.13.1,
-/// which may run side by side above it: what a store of 0.13.0 refuses is
-/// asked of it only where [`opens`] says so.
-pub fn may_rewrite(floor: Option<crate::app_format::floor::Minor>, owner_3_gate: bool) -> bool {
-    owner_3_gate && crate::app_format::floor::in_force(floor) >= REWRITE_SINCE
-}
-
 /// Whether a hold may tell a store where the bucket is at `at`, for its
 /// tenure `generation`, before its level comes back there or a second
 /// write of its record names it: `at` is of the tenure's own generation,

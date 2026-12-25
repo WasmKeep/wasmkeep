@@ -2,8 +2,8 @@
 //! ([ADR 0045](../../../docs/adr/0045-the-generation-floor-of-a-restored-app.md)):
 //! one object per app, `state/<tenant>/<app>/generation-floor`, below
 //! which no actor of the app gets a first ownership record. A whole-app
-//! restore writes it once the app's upgrade floor is `0.10`, where it
-//! wrote one per-actor lease marker before. The cleanup that moved the
+//! restore writes it, where it
+//! wrote one per-actor lease marker before 0.10. The cleanup that moved the
 //! markers left into it, `wasmkeep cluster markers clean`, was removed in
 //! 0.15: an app whose floor does not say `markers none` is cleaned with a
 //! `wasmkeep` of 0.14 ([`CLEANED_BY`], [`clean_with`]).
@@ -27,8 +27,7 @@ pub const HEADER: &str = "wasmkeep-generation-floor 1";
 /// The object's name under the app's state root.
 pub const NAME: &str = "generation-floor";
 
-/// The minor version whose tree writes the object, and from whose floor
-/// the per-actor marker is no longer written (ADR 0045, section 5).
+/// The minor version whose tree writes the object (ADR 0045, section 5).
 pub const SINCE: Minor = Minor {
     major: 0,
     minor: 10,
@@ -261,13 +260,6 @@ pub enum SeedError {
         /// The key.
         key: String,
     },
-    /// The generation floor is absent, the app holds nothing, and its gate
-    /// is closed: the upgrade floor is below [`SINCE`].
-    #[error(
-        "the app has no generation floor and its upgrade floor is below {SINCE}: finish the \
-         upgrade to {SINCE} (`wasmkeep cluster upgrade finalize`)"
-    )]
-    Gated,
     /// The app is deleted or being restored: no floor is created for it.
     #[error("the app is deleted or being restored")]
     Fenced,
@@ -318,10 +310,6 @@ pub enum Empty {
     /// under way (`apps/<tenant>/<app>/restoring`): nothing written. The
     /// restore decides what carries the generations.
     Restoring,
-    /// It is absent, the app holds nothing, and the gate is closed (the
-    /// upgrade floor below [`SINCE`], or a live node without [`WORD`]):
-    /// nothing written.
-    Gated,
 }
 
 /// The folders of an app's state that no per-actor marker accompanies:
@@ -402,9 +390,7 @@ pub async fn read_or_absent(
 /// acquisition that needs it, once its lease is valid and the app's
 /// fences are checked: a whole-app restore then cannot run beside it (it
 /// refuses a live node of the app). When [`read_or_absent`] says
-/// [`Empty::Creatable`] and `gate` says the object's gate is open (the
-/// upgrade floor at [`SINCE`], every live node of the app announcing
-/// [`WORD`]; `Err` for no answer), it is created by a plain conditional
+/// [`Empty::Creatable`], it is created by a plain conditional
 /// create: never merged into a floor another writer left (one found by a
 /// lost race is read and given as found). Its tombstone and restore fence
 /// are read again after the create: a tombstone that appeared meanwhile
@@ -416,13 +402,11 @@ pub async fn read_or_absent(
 /// the state there is no marker to fold or delete.
 ///
 /// # Errors
-/// The object is unreadable, or the bucket did not answer (the gate's
-/// listing included).
+/// The object is unreadable, or the bucket did not answer.
 #[cfg(feature = "object-store")]
 pub async fn create_if_empty(
     bucket: &crate::object_store::ObjectStoreBucket,
     root: &StateRoot,
-    gate: impl AsyncFnOnce() -> Result<bool, FloorError>,
 ) -> Result<Empty, FloorError> {
     let found = match read_or_absent(bucket, root).await? {
         // State that appeared after the floor's read: another node may have
@@ -437,9 +421,15 @@ pub async fn create_if_empty(
     if found != Empty::Creatable {
         return Ok(found);
     }
-    if !gate().await? {
-        return Ok(Empty::Gated);
-    }
+    create_empty(bucket, root).await
+}
+
+/// The create of [`create_if_empty`], and what it checks after it.
+#[cfg(feature = "object-store")]
+async fn create_empty(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    root: &StateRoot,
+) -> Result<Empty, FloorError> {
     let floor_key = key(root);
     match bucket.create(&floor_key, EMPTY.encode()).await {
         Ok(_) => {}
@@ -492,15 +482,13 @@ pub async fn seed(
     bucket: &crate::object_store::ObjectStoreBucket,
     root: &StateRoot,
     keys_generation: u64,
-    gate: impl AsyncFnOnce() -> Result<bool, FloorError>,
 ) -> Result<u64, SeedError> {
-    let floor = match create_if_empty(bucket, root, gate).await? {
+    let floor = match create_if_empty(bucket, root).await? {
         Empty::Found(f) | Empty::Created(f) => f,
         Empty::HasState | Empty::Creatable => {
             return Err(SeedError::MarkersKept { key: key(root) });
         }
         Empty::Deleted | Empty::Restoring => return Err(SeedError::Fenced),
-        Empty::Gated => return Err(SeedError::Gated),
     };
     seed_from(floor, keys_generation).ok_or_else(|| SeedError::MarkersKept { key: key(root) })
 }

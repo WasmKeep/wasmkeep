@@ -479,28 +479,3 @@ fn a_landed_release_ends_only_its_own_entry() {
     heads.register(&hold(5, None, None));
     assert!(heads.is_empty());
 }
-
-#[test]
-fn a_collected_head_is_proven_from_0_18_5() {
-    for yes in [
-        "0.18.5",
-        "0.18.5+abc",
-        "0.18.12",
-        "0.19.0",
-        "0.19.0-rc.1",
-        "1.0.0",
-    ] {
-        assert!(proves_collected_heads(yes), "{yes}");
-    }
-    for no in [
-        "0.18.4",
-        "0.18.4+abc",
-        "0.18.5-rc.1",
-        "0.17.9",
-        "",
-        "0.19",
-        "x",
-    ] {
-        assert!(!proves_collected_heads(no), "{no}");
-    }
-}

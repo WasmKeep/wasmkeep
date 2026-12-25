@@ -337,7 +337,7 @@ impl Cluster {
             // Then the generation floor (ADR 0045, as built in 0.11): a node
             // that reads no per-actor marker never serves an app that may have
             // some left.
-            if let Err(why) = self.check_markers(floor).await {
+            if let Err(why) = self.check_markers().await {
                 tracing::error!("{why}");
                 self.identity.send_replace(Identity::MarkersLeft(why));
                 return None;

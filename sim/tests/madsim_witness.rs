@@ -1020,7 +1020,6 @@ fn owners(mem: &Mem, node: &str, instance: &str, fault: OwnersFault) -> Owners<M
     .with_fault(fault);
     o.set_recorded_head(true);
     o.set_witness_format(true);
-    o.set_floor(Some(takeover::REWRITE_SINCE));
     o
 }
 
@@ -4661,9 +4660,7 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
                 x.taken_over("a", "i1").await;
             }
             RwCase::NoneOnceAfterNaming => {
-                let named = takeover::named_at_acquisition(true, || Some(a_ref));
-                assert_eq!(named, None);
-                let mut h = Holder::first(&x, named).await;
+                let mut h = Holder::first(&x, None).await;
                 assert!(
                     !h.peers().named.has(None),
                     "the acquired record is not the tenure's \"no witness\""
@@ -4781,7 +4778,7 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
             RwCase::NamedAfterRestore => {
                 // `w` stops, and `a` acquires while its view still lists
                 // it: the real choice over that view gives `w`'s store. The
-                // real rule decides what the record names now.
+                // record names none.
                 let chosen = || {
                     takeover::choose_witness(
                         "tenant/counter/a",
@@ -4793,7 +4790,7 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
                 let named = if mutant == RwMutant::NamedAtAcquisition {
                     chosen()
                 } else {
-                    takeover::named_at_acquisition(true, chosen)
+                    None
                 };
                 let step = rng.below(3);
                 let mut h = Holder::acquired(&x, named, step > 0).await;

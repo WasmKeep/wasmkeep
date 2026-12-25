@@ -854,21 +854,17 @@ impl LeaseHold {
                 left.as_secs().max(1)
             )));
         }
-        // ADR 0046: the witness of the new tenure, for a class that
-        // acknowledges on one, while the gate of version 3 is open (read
-        // only for such a class: a strict one reads nothing more). The
-        // gate's read also reads the floor `tends` follows: on a node that
-        // tends its tenures none is named here, and the holder names it
-        // once its restore is verified (amendment of 2026-12-14).
-        let witness = if peer_held && listed.is_none() && cluster.witness_gate(false).await {
-            wasmkeep_cluster::takeover::named_at_acquisition(cluster.tends(), || {
-                cluster.choose_witness(address)
-            })
-        } else {
-            None
-        };
+        // ADR 0046: for a class that acknowledges on a witness, the gate of
+        // version 3 is read here (a strict one reads nothing more). No witness
+        // is named yet: the view may still list a node that stopped, and a
+        // tenure lost before its restore finished would leave a takeover a
+        // tail on that node's store. The holder names it once its restore is
+        // verified and that store answered (amendment of 2026-12-14).
+        if peer_held && listed.is_none() {
+            cluster.witness_gate(false).await;
+        }
         let naming = Naming {
-            witness,
+            witness: None,
             drained_own: cluster.pending.parked_drained(&key),
         };
         // A record that carries a pointer, refused while the gate looked
@@ -1623,9 +1619,6 @@ impl Cluster {
             FloorRead::Refused(_) => return Some(false),
             FloorRead::NoAnswer(_) => return None,
         };
-        // The floor as read: at the release that adds it, this node's
-        // holds may write their records a second time (ADR 0046).
-        self.owners.set_floor(floor);
         let listed = tokio::time::timeout(
             self.lease_attempt,
             wasmkeep_cluster::upgrade::list_nodes(&self.control_keys),
@@ -1642,26 +1635,10 @@ impl Cluster {
         Some(wasmkeep_cluster::upgrade::gate(format, Ok(floor), live).is_ok())
     }
 
-    /// The witness of a tenure of `address` this node acquires (ADR 0046,
-    /// section 3.2): the rendezvous choice over the peers it may send to
-    /// that serve the app, announce `witness`, publish a store id and a
-    /// cluster listener, and are not draining or suspected, this node left
-    /// out. `None`: a strict tenure. Its name on the witness must be valid.
-    pub(crate) fn choose_witness(
-        &self,
-        address: &ActorAddress,
-    ) -> Option<wasmkeep_cluster::recorded_head::Witness> {
-        crate::cluster::witness_actor(address)?;
-        let candidates = self.witness_candidates();
-        wasmkeep_cluster::takeover::choose_witness(
-            &encode_address(address),
-            &self.node_id,
-            candidates.iter().map(|(n, s)| (n.as_str(), *s)),
-        )
-    }
-
-    /// The nodes a tenure of this node may name as its witness, each with
-    /// the store id it publishes.
+    /// The nodes a tenure of this node may name as its witness (ADR 0046,
+    /// section 3.2), each with the store id it publishes: the peers it may
+    /// send to that serve the app, announce `witness`, publish a store id and
+    /// a cluster listener, and are not draining or suspected.
     pub(super) fn witness_candidates(&self) -> Vec<(String, wasmkeep_cluster::witness::StoreId)> {
         let eligible = self.eligible_peers();
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
@@ -1705,9 +1682,7 @@ impl Cluster {
     }
 
     /// Whether this node tends its tenures (ADR 0046, the holder's second
-    /// write): it announces `witness`, and read the app's upgrade floor at
-    /// the release that adds it. Below it a hold never writes its record
-    /// twice and never takes its level back, as the release before.
+    /// write): it announces `witness`, and the app has the recorded head.
     pub(crate) fn tends(&self) -> bool {
         self.witness_enabled() && self.owners.may_rewrite(false)
     }
@@ -1715,7 +1690,7 @@ impl Cluster {
     /// Whether a level may come back now: [`Self::tends`], and the gate of
     /// `wasmkeep-owner 3` reads open (read again if its last read is old).
     pub(crate) async fn may_resume(&self) -> bool {
-        self.witness_enabled() && self.witness_gate(false).await && self.owners.may_rewrite(true)
+        self.witness_gate(false).await && self.owners.may_rewrite(true)
     }
 
     /// Writes a hold's record a second time, at its generation (ADR 0046,
@@ -2000,8 +1975,7 @@ impl Cluster {
         let keys = crate::replica::highest_generation_in_bucket(self, address)
             .await
             .map_err(|_| AcquireError::Unavailable)?;
-        let gate = async || self.generation_floor_gate().await;
-        let seed = match generation_floor::seed(&self.control_keys, &self.root, keys, gate).await {
+        let seed = match generation_floor::seed(&self.control_keys, &self.root, keys).await {
             Ok(seed) => seed,
             Err(SeedError::Unavailable(_)) => return Err(AcquireError::Unavailable),
             Err(SeedError::Fenced) => return Err(AcquireError::Unavailable),

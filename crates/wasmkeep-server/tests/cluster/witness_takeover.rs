@@ -943,32 +943,18 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
         writes: vec![("t".into(), Writes::PeerHeld)],
         ..Changes::default()
     };
-    // The floor gates the class only while it is below the release that
-    // brought `peer-held`: on a later build, the previous minor's floor
-    // already lets it through, and the deploy is made after the finalize.
-    let gated = before < upgrade::PEER_HELD_SINCE;
-    if !over_tls() || gated {
+    if !over_tls() {
+        // No cluster listener: no node announces the word.
         let e = app
             .deploy_changes(&rt, peer_held())
             .await
             .unwrap_err()
             .to_string();
-        if !over_tls() {
-            // No cluster listener: no node announces the word.
-            assert!(
-                ["a (", "b (", "c ("].iter().all(|n| e.contains(n))
-                    && e.contains("cluster listener"),
-                "{e}"
-            );
-            return;
-        }
         assert!(
-            e.contains(&format!(
-                "upgrade floor at {}, and it is {before}",
-                upgrade::PEER_HELD_SINCE
-            )) && e.contains("cluster upgrade finalize"),
+            ["a (", "b (", "c ("].iter().all(|n| e.contains(n)) && e.contains("cluster listener"),
             "{e}"
         );
+        return;
     }
     assert_eq!(app.current().await.unwrap().unwrap(), strict.current);
     // The finalize, as `wasmkeep cluster upgrade finalize --yes` writes it.

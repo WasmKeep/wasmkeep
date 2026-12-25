@@ -343,11 +343,9 @@ impl AppRef {
     /// Refuses `manifest` while it may not be written (ADR 0043, section
     /// 2): its format's row of the gate table, through [`Readers::gate`].
     /// Format 5 needs `flush` (ADR 0034), and every format inherits the
-    /// words of those below it (4 needs `ends`, 3 needs `front`). Format 8
-    /// is the first that also needs the floor: at 0.9 or above, with every
-    /// live node at 0.9 or later and announcing `apart`. Format 9 (a
+    /// words of those below it (4 needs `ends`, 3 needs `front`). Format 9 (a
     /// `peer-held` class, ADR 0046) needs every live node announcing
-    /// `witness`, the floor at 0.12 and the app on the recorded-head
+    /// `witness` and the app on the recorded-head
     /// format ([`upgrade::peer_held`]). Then the writer itself: refused
     /// under a floor above this build's version, beside a live node outside
     /// its range, or in an app too old to be taken over. An app that holds
@@ -421,10 +419,8 @@ impl AppRef {
             }
         }
         // A `peer-held` class (manifest format 9, ADR 0046): the live
-        // nodes without `witness` named first (beside a node of the
-        // version before, the floor is always below the format's), then
-        // the floor, then the app's ownership format, then the rest of the
-        // gate, each naming what to do.
+        // nodes without `witness` named first, then the app's ownership
+        // format, then the rest of the gate, each naming what to do.
         if !manifest.peer_held.is_empty() {
             let format = format.ok_or_else(|| {
                 DeployError::Refused(format!(

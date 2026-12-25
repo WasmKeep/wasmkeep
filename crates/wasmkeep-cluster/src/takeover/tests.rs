@@ -130,25 +130,6 @@ fn the_witness_is_the_best_weight_with_the_owner_left_out() {
     assert_eq!(choose_witness("c/x", "a", []), None);
 }
 
-/// #581: a node that tends its tenures names none at acquisition (its
-/// holder names the store after the restore); below the floor that
-/// allows a second write, the acquisition names it, as before.
-#[test]
-fn a_tending_node_names_no_witness_at_acquisition() {
-    let w = choose_witness("c/x", "a", [("b", StoreId([2; 16]))]);
-    assert!(w.is_some());
-    let mut asked = false;
-    assert_eq!(
-        named_at_acquisition(true, || {
-            asked = true;
-            w
-        }),
-        None
-    );
-    assert!(!asked, "nothing is chosen for a record that names none");
-    assert_eq!(named_at_acquisition(false, || w), w);
-}
-
 #[test]
 fn rule_6_and_reaching_the_top() {
     assert!(covered(&tail(4), p(5, 1)));

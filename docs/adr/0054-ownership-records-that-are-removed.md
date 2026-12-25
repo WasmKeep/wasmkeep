@@ -540,7 +540,8 @@ What the build found, and what it changed in the record above.
    with history in the bucket and no sidecar). So the record's own
    fallback applies, narrowed: an empty history adopts no local database
    once the app's upgrade floor is `0.15` **and its generation floor is
-   above 0** (`removal::adopts_local`). A removal raises the generation
+   above 0** (`removal::adopts_local`; from 0.20 only the second is asked,
+   ADR 0043, amendment of 2026-12-25). A removal raises the generation
    floor to its generation (at least 1) before it deletes anything, so a
    removed actor's empty history is never read beside a floor of 0, and
    an app whose generation floor is still 0 (a new bucket under an

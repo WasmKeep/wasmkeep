@@ -1550,7 +1550,10 @@ rule.
 **What went with it:** the check for a skipped minor version, the gates of the
 connectors and of `wasmkeep-assets 2`, and the per-actor markers in `upgrade
 status`; the delete of `cluster forget` without a mark, move requests without an id,
-the reads of an app's six keys at every period, and the restore requests 1 and 2.
+the reads of an app's six keys at every period, and the restore requests 1 and 2;
+the node's gates of the generation floor, of the removal of ended records and of a
+holder's second write of its record; and the wait for an empty backlog before a
+snapshot beside a node older than 0.18.5.
 
 ## Not settled
 

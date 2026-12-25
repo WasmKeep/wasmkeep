@@ -181,58 +181,6 @@ const fn row(name: &'static str, since: Minor, rule: Rule, unknown: &'static str
     }
 }
 
-/// The row of an app's generation floor
-/// ([`crate::generation_floor`], ADR 0045, section 5): new in 0.10,
-/// behind the floor and the word every 0.10 node announces.
-pub const GENERATION_FLOOR: Format = row(
-    crate::generation_floor::HEADER,
-    crate::generation_floor::SINCE,
-    Rule::Gate(&[crate::generation_floor::WORD]),
-    "the_generation_floor_is_absent_exact_or_refused",
-);
-
-/// The row of the removal of ended actors' records (ADR 0054, section 7):
-/// the mark `wasmkeep-owner-removed 1` under `owners/`, which a node of
-/// 0.14 cannot decode (it would refuse the actor), the ended index
-/// `ended/`, which it skips and would not write, and the generation floor
-/// raised by a node. None of them is written until the app's floor is at
-/// 0.15 and every live node of the app runs 0.15 or later and announces
-/// `records-removed`; a node checks it once a pass
-/// ([`records_removed`]), and `cluster records backfill` before it writes.
-pub const RECORDS_REMOVED: Format = row(
-    crate::removal::MARK_HEADER,
-    crate::removal::SINCE,
-    Rule::Gate(&[crate::removal::WORD]),
-    "a_mark_is_never_read_as_a_record",
-);
-
-/// Whether the removal of ended actors' records may write now
-/// ([`RECORDS_REMOVED`]): every live node of the app at 0.15 or later, the
-/// floor at 0.15, and every node announcing `records-removed`. An older
-/// live node is named first: it is what blocks.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn records_removed<'a>(
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < crate::removal::SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: RECORDS_REMOVED.name,
-            needs: crate::removal::SINCE,
-            nodes,
-        });
-    }
-    gate(&RECORDS_REMOVED, floor, live)
-}
-
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -278,10 +226,15 @@ pub const FORMATS: &[Format] = &[
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // A removal's mark over a record, and the ended index (ADR 0054).
-    RECORDS_REMOVED,
+    row(
+        crate::removal::MARK_HEADER,
+        m(0, 15),
+        Rule::Gate(&[crate::removal::WORD]),
+        "a_mark_is_never_read_as_a_record",
+    ),
     row(
         "keys: ended index",
-        crate::removal::SINCE,
+        m(0, 15),
         Rule::Gate(&[crate::removal::WORD]),
         "an_ended_entry_is_a_hint_and_junk_is_skipped",
     ),
@@ -322,10 +275,14 @@ pub const FORMATS: &[Format] = &[
         Rule::ReadOnly,
         "a_later_header_is_never_read_as_a_known_one",
     ),
-    // An app's generation floor (ADR 0045): written by a restore once the
-    // floor is 0.10, in place of the markers, by a node (an empty app, a
-    // removal), and by `cluster markers clean` up to 0.14.
-    GENERATION_FLOOR,
+    // An app's generation floor (ADR 0045): written by a restore, by a node
+    // (an empty app, a removal), and by `cluster markers clean` up to 0.14.
+    row(
+        crate::generation_floor::HEADER,
+        crate::generation_floor::SINCE,
+        Rule::Gate(&[crate::generation_floor::WORD]),
+        "the_generation_floor_is_absent_exact_or_refused",
+    ),
     // The per-actor lease from before node leases (ADR 0020, section 6)
     // is no longer decoded (0.15): no node wrote one from 0.11, and its
     // last reader, `cluster markers clean`, is 0.14's. A restore in place
@@ -757,29 +714,15 @@ pub enum Blocked {
 /// ([`peer_held`], ADR 0046). Each names what to do.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PeerHeldBlocked {
-    /// Live nodes of the app do not announce `witness`: `older` run a
-    /// version before the word (each `id (version)`), `quiet` run one with
-    /// it but do not announce it (no cluster listener, or the word
-    /// withheld).
-    #[error("{}", peer_held_nodes(older, quiet))]
-    Nodes {
-        /// Below the word's version, each `id (version)`.
-        older: Vec<String>,
-        /// At or above it, without the word, each `id (version)`.
-        quiet: Vec<String>,
-    },
-    /// The app's floor is below the version of manifest 9.
+    /// Live nodes of the app do not announce `witness` (each `id (version)`):
+    /// no cluster listener, or the word withheld.
     #[error(
-        "a class with `writes = \"peer-held\"` (manifest format 9) needs the app's upgrade floor \
-         at {needs}, and it is {floor}: every live node runs {needs} or later, so run `wasmkeep \
-         cluster upgrade finalize`, then deploy again"
+        "a class with `writes = \"peer-held\"` (manifest format 9) needs every live node of the \
+         app to announce `witness`; nodes that do not announce it: {}. Start each with a cluster \
+         listener (TLS) and without `--no-witness` (or stop it), then deploy again",
+        .0.join(", ")
     )]
-    Floor {
-        /// The version that introduced manifest 9.
-        needs: Minor,
-        /// The floor in force.
-        floor: Minor,
-    },
+    Nodes(Vec<String>),
     /// The app writes ownership records of version 1: a record that names
     /// a witness is version 3, which needs the recorded head.
     #[error(
@@ -803,40 +746,12 @@ pub enum PeerHeldBlocked {
     Gate(#[from] Blocked),
 }
 
-/// [`PeerHeldBlocked::Nodes`]'s sentence.
-fn peer_held_nodes(older: &[String], quiet: &[String]) -> String {
-    let mut out =
-        "a class with `writes = \"peer-held\"` (manifest format 9) needs every live node \
-                   of the app to announce `witness`"
-            .to_owned();
-    if !older.is_empty() {
-        out.push_str(&format!(
-            "; older nodes without it: {}. Upgrade each to {} or later (or stop it)",
-            older.join(", "),
-            PEER_HELD_SINCE
-        ));
-    }
-    if !quiet.is_empty() {
-        out.push_str(&format!(
-            "; nodes that do not announce it: {}. Start each with a cluster listener (TLS) and \
-             without `--no-witness` (or stop it)",
-            quiet.join(", ")
-        ));
-    }
-    out.push_str(", then deploy again");
-    out
-}
-
-/// The version of manifest 9 and of the word `witness` (ADR 0046).
-pub const PEER_HELD_SINCE: Minor = m(0, 12);
-
 /// Whether a version with a `peer-held` class (manifest format 9, ADR
 /// 0046) may be deployed now, from the app's floor, its live nodes and its
 /// ownership-format setting as read. In this order, so that each refusal
 /// names what blocks first: every live node of the app announcing
-/// `witness` (a node of the version before is named, as is one that runs
-/// this version without the word), the floor at the version of manifest 9,
-/// the app on the recorded-head format, then the rest of the format's gate.
+/// `witness`, the app on the recorded-head format, then the rest of the
+/// format's gate.
 ///
 /// # Errors
 /// What blocks, and what to do.
@@ -847,30 +762,14 @@ pub fn peer_held<'a>(
 ) -> Result<(), PeerHeldBlocked> {
     let row =
         manifest_format(9).ok_or(PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: 0 }))?;
-    let (mut older, mut quiet) = (Vec::new(), Vec::new());
-    for n in live.clone() {
-        if n.announces("witness") {
-            continue;
-        }
-        let named = format!("{} ({})", n.id, n.version);
-        match Minor::of_node_version(&n.version) {
-            Some(v) if v >= row.since => quiet.push(named),
-            _ => older.push(named),
-        }
-    }
-    if !older.is_empty() || !quiet.is_empty() {
-        return Err(PeerHeldBlocked::Nodes { older, quiet });
-    }
-    let in_force = floor::in_force(
-        floor
-            .clone()
-            .map_err(|e| PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: e.len }))?,
-    );
-    if in_force < row.since {
-        return Err(PeerHeldBlocked::Floor {
-            needs: row.since,
-            floor: in_force,
-        });
+    let quiet: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| !n.announces("witness"))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !quiet.is_empty() {
+        return Err(PeerHeldBlocked::Nodes(quiet));
     }
     match format {
         Ok(crate::app_format::AppFormat::RecordedHead) => {}

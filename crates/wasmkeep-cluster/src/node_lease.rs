@@ -2803,11 +2803,6 @@ pub struct Owners<B, C> {
     witness_format: std::sync::atomic::AtomicBool,
     /// When (this process's clock, ms) the gate was last read open.
     witness_format_at: std::sync::atomic::AtomicU64,
-    /// The app's upgrade floor was read at or above the release in which
-    /// a holder writes its record a second time
-    /// ([`crate::takeover::REWRITE_SINCE`]). A floor never goes down, so
-    /// once read there it stays.
-    rewrite_floor: std::sync::atomic::AtomicBool,
     /// A simulation's deliberate fault.
     #[cfg(madsim)]
     fault: OwnersFault,
@@ -2845,7 +2840,6 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             recorded_head: std::sync::atomic::AtomicBool::new(false),
             witness_format: std::sync::atomic::AtomicBool::new(false),
             witness_format_at: std::sync::atomic::AtomicU64::new(0),
-            rewrite_floor: std::sync::atomic::AtomicBool::new(false),
             reads: std::sync::Arc::default(),
             own: std::sync::Mutex::default(),
             report: None,
@@ -3000,31 +2994,15 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             .store(open, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The app's upgrade floor as just read (`None`: none recorded). Only
-    /// ever called by a reader of the floor. Once it was read at or above
-    /// [`crate::takeover::REWRITE_SINCE`], this process's holds may write
-    /// their records a second time and take their levels back
-    /// ([`Self::may_rewrite`]): a floor is never lowered. The floor does
-    /// not tell 0.13.0 from 0.13.1, and a node may go back to 0.13.0: what
-    /// a store of 0.13.0 refuses is decided at each action instead
-    /// ([`crate::takeover::opens`]), never kept here.
-    pub fn set_floor(&self, floor: Option<crate::app_format::floor::Minor>) {
-        if crate::takeover::may_rewrite(floor, true) {
-            self.rewrite_floor
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
     /// Whether a hold of this process may write its record a second time
-    /// now ([`crate::takeover::may_rewrite`]), to name a witness
-    /// (`names_witness`) or none, or take its level back on the store its
-    /// record names (as naming one): the app's floor was read at 0.13 or
-    /// above and, to name a witness or resume on one, the gate of
-    /// `wasmkeep-owner 3` reads open now. A record that names none is a
-    /// version 2 record, which needs no gate beyond the floor.
+    /// now (ADR 0046), to name a witness (`names_witness`) or none, or take
+    /// its level back on the store its record names (as naming one): the
+    /// recorded-head format, and, to name a witness or resume on one, the
+    /// gate of `wasmkeep-owner 3` read open now. What a store of a node
+    /// without `witness-open` refuses is decided at each action
+    /// ([`crate::takeover::opens`]), never here.
     pub fn may_rewrite(&self, names_witness: bool) -> bool {
-        self.rewrite_floor.load(std::sync::atomic::Ordering::SeqCst)
-            && (!names_witness || self.witness_format())
+        self.recorded_head() && (!names_witness || self.witness_format())
     }
 
     /// Whether a record carrying a witness or a tail may be written: the
@@ -3779,9 +3757,9 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     ///
     /// # Errors
     /// Why not: see [`crate::hold_cell::NoRewrite`]. Any rewrite needs the
-    /// recorded-head format and the app's floor read at 0.13 or above
-    /// ([`Self::may_rewrite`]); one that names a witness also needs the
-    /// gate of `wasmkeep-owner 3` read open, and never names this node.
+    /// recorded-head format; one that names a witness also needs the gate
+    /// of `wasmkeep-owner 3` read open ([`Self::may_rewrite`]), and never
+    /// names this node.
     pub fn rewriting(
         &self,
         cell: &std::sync::Mutex<Option<Hold>>,
@@ -3789,8 +3767,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         witness: Option<crate::recorded_head::Witness>,
     ) -> Result<crate::hold_cell::Attempt, crate::hold_cell::NoRewrite> {
         use crate::hold_cell::NoRewrite;
-        if !self.recorded_head()
-            || !self.may_rewrite(witness.is_some())
+        if !self.may_rewrite(witness.is_some())
             || witness.is_some_and(|w| w.node.as_str() == self.node)
         {
             return Err(NoRewrite::Gate);
@@ -3846,7 +3823,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         let Some((generation, inherited, attempt)) = peek(cell) else {
             return Rewritten::NotSent;
         };
-        if !self.recorded_head() || !self.may_rewrite(attempt.witness.is_some()) {
+        if !self.may_rewrite(attempt.witness.is_some()) {
             return Rewritten::NotSent;
         }
         let Ok(body) = checked(&self.rewritten(generation, inherited.as_ref(), &attempt)) else {

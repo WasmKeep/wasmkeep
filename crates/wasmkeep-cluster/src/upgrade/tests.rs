@@ -47,36 +47,18 @@ fn this_build_has_a_minor_version() {
 }
 
 /// ADR 0046: a version with a `peer-held` class (manifest 9) is refused
-/// beside a live node without `witness` (named, whatever the floor), then
-/// below the floor, then on an app that writes version 1 records, each
-/// naming what to do; accepted once all three hold.
+/// beside a live node without `witness` (named), then on an app that writes
+/// version 1 records, each naming what to do; accepted once both hold.
 #[test]
 fn a_peer_held_deploy_names_what_blocks_it() {
     use crate::app_format::AppFormat;
     let nine = manifest_format(9).unwrap();
-    assert_eq!(nine.since, PEER_HELD_SINCE);
     assert_eq!(nine.since, v(0, 12));
     let every = "take front ends flush rate_limits assets apart recorded-head";
     let new = node("new", "0.12.0", "live", &format!("{every} witness"));
-    let old = node("old", "0.11.0", "live", every);
     let quiet = node("quiet", "0.12.0", "live", every);
     let rh = Ok(AppFormat::RecordedHead);
-    // Beside a 0.11 node: named before the floor, which cannot be 0.12.
-    let e = peer_held(Ok(Some(v(0, 11))), [&new, &old], rh.clone()).unwrap_err();
-    assert_eq!(
-        e,
-        PeerHeldBlocked::Nodes {
-            older: vec!["old (0.11.0)".into()],
-            quiet: vec![],
-        }
-    );
-    let text = e.to_string();
-    assert!(
-        text.contains("old (0.11.0)") && text.contains("Upgrade each to 0.12"),
-        "{text}"
-    );
-    // A node of this version without the word: no cluster listener, or
-    // the word withheld.
+    // A node without the word: no cluster listener, or the word withheld.
     let e = peer_held(Ok(Some(v(0, 12))), [&new, &quiet], rh.clone()).unwrap_err();
     let text = e.to_string();
     assert!(
@@ -85,16 +67,7 @@ fn a_peer_held_deploy_names_what_blocks_it() {
             && text.contains("--no-witness"),
         "{text}"
     );
-    // Every node new, not finalized: the floor and the finalize.
-    for floor in [None, Some(v(0, 11))] {
-        let e = peer_held(Ok(floor), [&new], rh.clone()).unwrap_err();
-        assert!(
-            matches!(e, PeerHeldBlocked::Floor { needs, .. } if needs == v(0, 12)),
-            "{e}"
-        );
-        assert!(e.to_string().contains("cluster upgrade finalize"), "{e}");
-    }
-    // Finalized, version 1 records: `app format --enable`.
+    // Version 1 records: `app format --enable`.
     let e = peer_held(Ok(Some(v(0, 12))), [&new], Ok(AppFormat::Version1)).unwrap_err();
     assert_eq!(e, PeerHeldBlocked::Version1);
     assert!(
@@ -1736,42 +1709,6 @@ mod forgotten {
         b.delete("nodes/a").await.unwrap();
         assert!(!list_nodes(&b).await.unwrap().registered("acme/blog", "n"));
     }
-}
-
-/// ADR 0045, section 5: the generation floor is written only at the floor
-/// 0.10, with every live node at 0.10 or later announcing `genfloor`.
-#[test]
-fn the_generation_floor_is_gated_on_the_floor_and_genfloor() {
-    let row = format("wasmkeep-generation-floor 1").unwrap();
-    assert_eq!(*row, GENERATION_FLOOR);
-    let new = node("a", "0.10.0", "live", "take genfloor");
-    let blind = node("b", "0.10.0", "live", "take");
-    let old = node("c", "0.9.0", "live", "take genfloor");
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 9))), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        gate(row, Ok(None), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 10))), [&new, &blind]),
-        Err(Blocked::Nodes { word: "genfloor", ref nodes, .. }) if nodes == &["b".to_owned()]
-    ));
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 10))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    assert!(matches!(
-        gate(row, Err(Unknown { len: 3 }), [&new]),
-        Err(Blocked::FloorUnreadable { len: 3 })
-    ));
-    assert_eq!(gate(row, Ok(Some(v(0, 10))), [&new]), Ok(()));
-    assert_eq!(
-        gate(row, Ok(Some(v(0, 10))), std::iter::empty::<&NodeInfo>()),
-        Ok(())
-    );
 }
 
 /// Ownership record version 3 (ADR 0046): written only once the app's

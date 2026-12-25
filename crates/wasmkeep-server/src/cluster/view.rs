@@ -946,7 +946,9 @@ impl Cluster {
     /// 4): its lease valid, not draining, and the lowest id among itself
     /// and the live peers of its app that serve (heartbeat line 9), are not
     /// asked to drain, are not suspected, and announce `ends`. Another node
-    /// takes over once this one stops heartbeating.
+    /// takes over once this one stops heartbeating. The same node removes the
+    /// records of ended actors (ADR 0054, section 5); two that each take
+    /// themselves for it are safe: each removal holds its actor.
     pub(crate) fn collects_expiry(&self) -> bool {
         self.collects(|_| true)
     }
@@ -956,19 +958,6 @@ impl Cluster {
     /// `ends` and `blobs`, as idle expiry chooses with `ends`.
     pub(crate) fn collects_blob_sweeps(&self) -> bool {
         self.collects(|peer| peer.can_blobs)
-    }
-
-    /// Whether this node removes the records of its app's ended actors
-    /// (ADR 0054, section 5): the lowest-id live node of the app, as idle
-    /// expiry chooses, among the peers of 0.15 or later (every one of
-    /// them announces `records-removed`). Two nodes that each take
-    /// themselves for it are safe: each removal holds its actor.
-    pub(crate) fn collects_removals(&self) -> bool {
-        use wasmkeep_cluster::app_format::floor::Minor;
-        self.collects(|peer| {
-            Minor::of_node_version(&peer.version)
-                .is_some_and(|v| v >= wasmkeep_cluster::removal::SINCE)
-        })
     }
 
     /// Whether this node removes its app's released node leases (ADR 0020,
@@ -984,34 +973,10 @@ impl Cluster {
         self.collects(|peer| Minor::of_node_version(&peer.version).is_some_and(|v| v >= own))
     }
 
-    /// Lowest live id among nodes implementing the 0.11 sweep or later.
-    /// An older peer cannot suppress discovery (ADR 0042 amendment).
+    /// Lowest live id among the nodes of this minor version or a later one:
+    /// an older peer cannot suppress discovery (ADR 0042 amendment).
     pub(crate) fn sweeps_idle(&self) -> bool {
-        use wasmkeep_cluster::app_format::floor::Minor;
-        let first = Minor {
-            major: 0,
-            minor: 11,
-        };
-        let Some(own) = Minor::of_node_version(&self.own_version) else {
-            return false;
-        };
-        if own < first {
-            return false;
-        }
-        self.collects(|peer| Minor::of_node_version(&peer.version).is_some_and(|v| v >= own))
-    }
-
-    /// Whether every other live node of the app would take over an actor whose
-    /// recorded head its own holder collected
-    /// ([`wasmkeep_cluster::local_heads::proves_collected_heads`]). Beside one
-    /// that would refuse it for good, a tenure with a witness makes no such
-    /// history more often than that node's release does.
-    pub(crate) fn peers_prove_collected_heads(&self) -> bool {
-        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
-        peers
-            .iter()
-            .filter(|(id, peer)| **id != self.node_id && peer.app == self.serves)
-            .all(|(_, peer)| wasmkeep_cluster::local_heads::proves_collected_heads(&peer.version))
+        self.removes_released_leases()
     }
 
     fn collects(&self, also: impl Fn(&Peer) -> bool) -> bool {
