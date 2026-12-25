@@ -95,4 +95,8 @@ Two things about `wasmkeep actor restore` are not fixed in 0.18:
   with batched writes, the alarm's entry in the bucket was removed before the delete
   was recorded there. If the node died in between, or the bucket refused the delete, the
   actor stayed, with an alarm that never rang. The entry now goes after the delete.
-  Since 0.10.0.
+  Since 0.5.0.
+- **An actor is not deleted before its idle limit.** With `expire-after-idle`, the node
+  compared its own clock with the bucket's time, which is in whole seconds. An actor
+  used a moment before its limit ended could be deleted up to two seconds early. The
+  limit is now never cut short. Since 0.5.0.

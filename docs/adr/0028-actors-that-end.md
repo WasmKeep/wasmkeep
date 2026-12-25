@@ -362,7 +362,10 @@ restores it. The minimum is one hour; seconds, minutes, hours and days.
 - **Finding idle actors cheaply.** An actor writes its ownership record
   when it is acquired and when it hibernates (the release). A record that
   names nobody and was last modified more than `expire-after-idle` ago is
-  an actor idle that long, plus the idle timeout. So one LIST of
+  an actor idle that long, plus the idle timeout. (Amended on 2026-12-24: the
+  largest clock skew that the leases allow and one second are added to the limit. A
+  collector's clock may be ahead of the bucket's, and a listing leaves out the fraction
+  of a second; an actor could go up to that much early.) So one LIST of
   `owners/<class>/` gives every candidate with its last-modified time,
   without reading a body, and one LIST of `alarms/` gives the actors
   with an alarm to leave alone.
