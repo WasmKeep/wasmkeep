@@ -230,6 +230,13 @@ test "malformed" {
 }
 
 ///|
+test "unknown outcome" {
+  assert_eq(@wire.outcome_unknown([("a", "b"), ("X-WasmKeep-Outcome", "unknown")]), true)
+  assert_eq(@wire.outcome_unknown([("x-wasmkeep-outcome", "known")]), false)
+  assert_eq(@wire.outcome_unknown([]), false)
+}
+
+///|
 test "utf8" {
   assert_true(@wire.utf8_valid(b""))
   assert_true(@wire.utf8_valid(bytes_of("clé € 😀")))

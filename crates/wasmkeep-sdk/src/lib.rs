@@ -77,6 +77,9 @@ pub mod blobs;
 pub mod broadcast;
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(all(test, feature = "actor"))]
+#[allow(clippy::unwrap_used, clippy::panic)] // test code
+mod client_error_tests;
 #[cfg(feature = "actor")]
 pub mod db;
 pub mod directory;

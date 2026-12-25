@@ -78,7 +78,8 @@ class QueueError(Exception):
     """Why a queue operation failed, as `kind`:
 
     - "storage": the queue's database refused the operation;
-    - "call": the call to the queue failed. For a send, the message may or
+    - "call": the call to the queue failed, or the host answered that the
+      request may have run. For a send, the message may or
       may not be queued;
     - "refused": the queue answered with an unexpected `status`.
     """

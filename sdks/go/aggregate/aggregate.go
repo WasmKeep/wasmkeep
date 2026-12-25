@@ -21,7 +21,6 @@ package aggregate
 import (
 	"math/bits"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/call"
@@ -37,9 +36,6 @@ const (
 	MaxAmounts = 64
 	// MaxRead is the most series one read asks for.
 	MaxRead = 1024
-	// outcomeHeader is the host's mark on an answer for a request that
-	// may have run although the answer is not the actor's (`unknown`).
-	outcomeHeader = "x-wasmkeep-outcome"
 )
 
 // Kind is why a call to the tree failed.
@@ -312,12 +308,7 @@ func outcome(address string, a call.Answer, err error) ([]byte, error, bool) {
 		return nil, &Error{Kind: Call, Detail: msg}, msg == "call to "+address+" failed: callee overloaded"
 	}
 	// Every such header is read: one of them `unknown` is enough.
-	unknown := false
-	for _, h := range a.Headers {
-		if strings.EqualFold(h[0], outcomeHeader) && h[1] == "unknown" {
-			unknown = true
-		}
-	}
+	unknown := a.OutcomeUnknown()
 	switch a.Status {
 	case 200, 204:
 		return a.Body, nil, false

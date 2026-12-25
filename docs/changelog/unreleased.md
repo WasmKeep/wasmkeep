@@ -10,7 +10,7 @@
 - **An integer read by a query that failed is not 0 in C and D any more:** `wk_query_int` and
   `queryInt` end the event, also when there is no row. `wk_try_query_int` and `tryQueryInt` are new and
   return false for both; use them where a row can be missing. In Zig, `queryInt` gives `error.Sql`
-  without a row, where it gave 0.
+  without a row, where it gave 0. In Goose and Blood, `query_int` fails without a row too.
 - **An actor without a hook for WebSockets refuses the connection in TypeScript, Python, C and Zig,**
   with close code 1008. Such a connection stayed open, and nothing ever answered on it. An actor
   that only sends needs an open hook that accepts.
@@ -21,6 +21,17 @@
 - **A timeout or a limit of 0 for a request out is the default in Rust, TypeScript and Python too:** 10 s
   and 16 MiB. A timeout of 0 failed every request, and a limit of 0 kept nothing of the body in Rust and
   TypeScript: ask for 1 byte where only the status counts.
+
+- **A write that may have happened is not `refused` any more.** When a node is lost under a call, the host
+  answers with `x-wasmkeep-outcome: unknown`: the request may have run. The clients of key-value stores,
+  queues, workflows, directories and databases reported that as `refused`, which says that nothing was
+  done, in every SDK. It is a `call` error now, as for a call that timed out, with the text
+  `call to ADDRESS answered 503 of unknown outcome: ...`. Code that sends again after `refused` could write
+  twice: after `call`, read first ([consistency and failure](../kv-and-queues.md#consistency-and-failure)).
+- **An error has one text in every SDK.** Those of an aggregation tree and a directory are sentences in
+  Rust, where they were its debug form (`Forbidden` is `forbidden` now), a range that stayed closed says
+  `closed: the key's range is moving; try again` everywhere, and TypeScript's directory errors start with
+  `directory STATUS:`. An alert that matches one of the old texts needs the new one.
 
 ### Added
 

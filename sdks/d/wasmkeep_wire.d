@@ -152,6 +152,16 @@ bool utf8Valid(const(void)[] data) {
     return true;
 }
 
+/// Whether an answer's header marks its outcome unknown: `x-wasmkeep-outcome`
+/// (in any case) whose value is `unknown`. The host sets it on an answer it
+/// made itself for a request that may have run, and takes it from an actor's.
+bool marksUnknown(const(char)[] name, const(char)[] value) {
+    enum want = "x-wasmkeep-outcome";
+    if (value != "unknown" || name.length != want.length) return false;
+    foreach (i, c; name) if ((c >= 'A' && c <= 'Z' ? c + 32 : c) != want[i]) return false;
+    return true;
+}
+
 /// A refusal's text: the body trimmed of ASCII white space, cut to 400
 /// bytes (the C SDK's cap; Rust keeps it whole).
 const(char)[] trimmed(const(ubyte)[] body) {

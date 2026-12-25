@@ -24,14 +24,13 @@ from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
 
 from . import directory
-from ._call import CallFailed, call_with_headers
+from ._call import CallFailed, call_with_headers, outcome_unknown
 from .wire import U64_MAX, Data, Reader, Writer, lossy
 
 __all__ = ["AggregateError", "Client", "Directory", "Leaves", "Page", "Snapshot", "Stats", "Total", "leaf_for"]
 
 PREFIX = "/wasmkeep-aggregate/v1/"
 MAX_LEAVES = 4096
-_OUTCOME = "x-wasmkeep-outcome"
 _I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
 _NAME = re.compile(r"[a-z0-9_-]{1,48}", re.ASCII)
 _CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
@@ -150,7 +149,7 @@ def outcome(address: str, result) -> Tuple[Optional[bytes], Optional[AggregateEr
         # The host's words for a full queue on this node (`actors.call`).
         return None, AggregateError("call", text), text == f"call to {address} failed: callee overloaded"
     status, headers, body = result
-    unknown = any(k.lower() == _OUTCOME and v == "unknown" for k, v in headers)
+    unknown = outcome_unknown(headers)
     if status in (200, 204):
         return body, None, False
     if status == 503:

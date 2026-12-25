@@ -1,0 +1,49 @@
+# What the clients of the patterns say of an answer: the error's kind and its
+# text, the same in every SDK. Read by the unit tests of each.
+#
+# <client>|<answer>|<kind>|<text>
+#
+# client: kv        put of `v` at `k`, through kv.Client("kv", 1)
+#         queue     send of `m`, through queue.Client("queue/jobs")
+#         workflow  status of `o1`, through workflow.Client("orders")
+#         aggregate read of the root of tree `t`, one leaf
+#         directory entries of `directory/d`; its errors have a status, and
+#                   the kind is that status, or `call`
+# answer: `<status> <body>`; `<status>? <body>` with the host's header
+#         `x-wasmkeep-outcome: unknown` (the request may have run);
+#         `call:<case>[:<detail>]`, a call that failed;
+#         `kind`, the error of that kind as the client makes it, where one
+#         answer is not enough to get it.
+#
+# An answer of unknown outcome is a `call` error, never `refused`: `refused`
+# says that the request was not carried out.
+kv|409 |conflict|conflict: the key changed
+kv|503 busy|refused|shard answered 503: busy
+kv|503? the actor's node did not answer in time|call|call to kv/shard-0 answered 503 of unknown outcome: the actor's node did not answer in time
+kv|500? cut|call|call to kv/shard-0 answered 500 of unknown outcome: cut
+kv|call:timeout|call|call to kv/shard-0 timed out
+kv|call:failed:callee overloaded|call|call to kv/shard-0 failed: callee overloaded
+kv|200 x|refused|shard answered 200: malformed reply from shard
+kv|kind|closed|closed: the key's range is moving; try again
+kv|kind|key-too-long|key longer than 1024 bytes
+queue|500 no such table|refused|queue answered 500: no such table
+queue|504? late|call|call to queue/jobs answered 504 of unknown outcome: late
+queue|call:reentrant|call|call to queue/jobs would re-enter an actor already in this call chain
+queue|200 x|refused|queue answered 200: malformed reply from queue
+workflow|404 |unknown|no such workflow instance
+workflow|409 |finished|the workflow instance has finished
+workflow|503 busy|refused|refused (503): busy
+workflow|503? late|call|call to orders/o1 answered 503 of unknown outcome: late
+workflow|call:too-large|call|call to orders/o1: body too large
+workflow|200 x|refused|refused (200): malformed status
+aggregate|400 |invalid|invalid aggregation request or reply
+aggregate|403 |forbidden|forbidden
+aggregate|409 |conflict|conflict
+aggregate|503 |full|full
+aggregate|500 why|call|aggregate answered 500: why
+aggregate|503? late|call|aggregate answered 503 of unknown outcome: late
+directory|403 |403|directory 403: directory refused request
+directory|404 |404|directory 404: directory refused request
+directory|400 |400|directory 400: directory refused request
+directory|503? late|call|call to directory/d answered 503 of unknown outcome: late
+directory|call:timeout|call|call to directory/d timed out

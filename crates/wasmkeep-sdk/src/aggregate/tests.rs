@@ -1121,7 +1121,7 @@ fn client_vectors() {
                         .collect();
                     Ok((
                         status.parse().unwrap(),
-                        outcome_unknown(&headers),
+                        wire::outcome_unknown(&headers),
                         b"text".to_vec(),
                     ))
                 } else {

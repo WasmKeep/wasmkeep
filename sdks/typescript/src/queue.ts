@@ -32,7 +32,7 @@
  * @module
  */
 
-import { call } from "./call";
+import { callKnown } from "./call";
 import {
   type DeadLetter,
   type Message,
@@ -65,7 +65,8 @@ export const MAX_BATCH = 1000;
 /** Why a queue operation failed, as `kind`:
  *
  * - `storage`: the queue's database refused the operation;
- * - `call`: the call to the queue failed. For a send, the message may or
+ * - `call`: the call to the queue failed, or the host answered that the
+ *   request may have run. For a send, the message may or
  *   may not be queued;
  * - `refused`: the queue answered with an unexpected `status`. */
 export class QueueError extends Error {
@@ -94,7 +95,7 @@ export class Client {
   constructor(readonly address: string) {}
 
   private call(method: string, path: string, headers: [string, string][], body: Uint8Array): Uint8Array {
-    const r = call(this.address, method, path, headers, body);
+    const r = callKnown(this.address, method, path, headers, body);
     if ("error" in r) throw new QueueError("call", r.error);
     if (r.reply.status !== 200) throw new QueueError("refused", lossy(r.reply.body), r.reply.status);
     return r.reply.body;

@@ -846,7 +846,8 @@ pub enum Error {
     Unknown,
     /// The instance has finished, so it takes no more events.
     Finished,
-    /// The call failed (the instance may or may not have recorded it).
+    /// The call failed, or the host answered that the request may have run
+    /// (the instance may or may not have recorded it).
     Call(String),
     /// The instance refused the request.
     Refused(u16, String),
@@ -865,6 +866,19 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// An instance's answer: its body, or its refusal.
+pub(crate) fn answered(r: crate::actors::Response) -> Result<Vec<u8>, Error> {
+    match r.status {
+        200 => Ok(r.body),
+        404 => Err(Error::Unknown),
+        409 => Err(Error::Finished),
+        status => Err(Error::Refused(
+            status,
+            String::from_utf8_lossy(&r.body).trim().to_owned(),
+        )),
+    }
+}
+
 /// Starts and queries instances of one workflow class.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -881,19 +895,12 @@ impl Client {
 
     fn call(&self, id: &str, method: &str, path: String, body: Vec<u8>) -> Result<Vec<u8>, Error> {
         let address = format!("{}/{id}", self.class);
-        let response = wire::call(&address, method, path, Vec::new(), body).map_err(Error::Call)?;
-        match response.status {
-            200 => Ok(response.body),
-            404 => Err(Error::Unknown),
-            409 => Err(Error::Finished),
-            status => Err(Error::Refused(
-                status,
-                String::from_utf8_lossy(&response.body).trim().to_owned(),
-            )),
-        }
+        let response =
+            wire::call_known(&address, method, path, Vec::new(), body).map_err(Error::Call)?;
+        answered(response)
     }
 
-    fn status_of(body: &[u8]) -> Result<Status, Error> {
+    pub(crate) fn status_of(body: &[u8]) -> Result<Status, Error> {
         decode_status(body).ok_or_else(|| Error::Refused(200, "malformed status".into()))
     }
 

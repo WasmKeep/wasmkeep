@@ -1,5 +1,5 @@
 /** The key-value API on an explicitly reshardable map. */
-import { call } from './call';
+import { callKnown } from './call';
 import { actors, CallError } from './actors';
 import { Reader, Writer, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, mergePages } from './wire';
 import { point } from './directory-state';
@@ -107,7 +107,7 @@ export class MapClient {
         try {
             return routed<T>(this.names, this.routing, this.snapshot, point(k), this.retryMs, liveIo(this.names), target => {
                 // This client reads the hint of a `409 moved` (ADR 0049).
-                const r = call(target, method, `${PREFIX}kv/k/${hex(k)}`, [...headers, [HINT_HEADER, '1']], body);
+                const r = callKnown(target, method, `${PREFIX}kv/k/${hex(k)}`, [...headers, [HINT_HEADER, '1']], body);
                 if ('error' in r)
                     throw new KvError('call', r.error);
                 const a = parseRefusal(r.reply.status, r.reply.body);

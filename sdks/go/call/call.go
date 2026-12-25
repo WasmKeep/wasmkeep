@@ -9,9 +9,10 @@ package call
 
 // Caller sends one request to the actor at address (`class/name`) and
 // returns the callee's status and body. It returns an error only when the
-// call itself failed (an answer, whatever its status, is not an error):
-// build that error with [Failure], so its message reads as in the Rust and
-// TypeScript SDKs.
+// call itself failed (an answer, whatever its status, is not an error), or
+// when the host answered that the request may have run (see [Plain], which
+// makes a Caller that does so). Build that error with [Failure], so its
+// message reads as in the Rust and TypeScript SDKs.
 type Caller func(address, method, path string, headers [][2]string, body []byte) (uint16, []byte, error)
 
 // Error is a failed call. Its message is the one the Rust and TypeScript
@@ -20,9 +21,11 @@ type Error struct {
 	// Address is the callee (`class/name`).
 	Address string
 	// Kind is the host's call-error case: "invalid-address", "reentrant",
-	// "too-large", "timeout" or "failed".
+	// "too-large", "timeout" or "failed"; or "unknown-outcome", an answer
+	// the host made for a request that may have run.
 	Kind string
-	// Detail is the case's text, for "invalid-address" and "failed".
+	// Detail is the case's text, for "invalid-address" and "failed", and
+	// the answer for "unknown-outcome".
 	Detail string
 }
 
@@ -38,6 +41,8 @@ func (e *Error) Error() string {
 		return "call to " + e.Address + " timed out"
 	case "failed":
 		return "call to " + e.Address + " failed: " + e.Detail
+	case "unknown-outcome":
+		return "call to " + e.Address + " answered " + e.Detail
 	}
 	// A case this SDK does not know (a newer host): name it.
 	if e.Detail == "" {

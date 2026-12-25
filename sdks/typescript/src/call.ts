@@ -3,12 +3,22 @@
 // the call failing, not the callee's answer (that is in the status).
 
 import * as wkActors from "wasmkeep:actor/actors@0.2.0";
+import { lossy, outcomeUnknown } from "./wire";
 
 export interface Reply {
   status: number;
   body: Uint8Array;
   /** The answer's headers (the host's `x-wasmkeep-outcome` among them). */
   headers?: [string, string][];
+}
+
+/** {@link call}, for the clients: `{ reply }` is the callee's own answer, or
+ * the host's for a request that did not run. An answer of unknown outcome is
+ * a call that failed, not the callee's refusal. */
+export function callKnown(...request: Parameters<typeof call>): ReturnType<typeof call> {
+  const r = call(...request);
+  if ("error" in r || r.reply.status === 200 || !outcomeUnknown(r.reply.headers)) return r;
+  return { error: `call to ${request[0]} answered ${r.reply.status} of unknown outcome: ${lossy(r.reply.body)}` };
 }
 
 /** `{ reply }` once the callee answered, or `{ error }` (text) if the call

@@ -188,6 +188,16 @@ bool wk_shard_next_boundary_step(const wk_directory_map *m, const char *last_sou
  * SDK's wire::call. Defined in wasmkeep_kv.c: it reads the host's last
  * error, so it is not part of the pure code above. */
 void wk_call_failure(char *out, size_t size, const char *address);
+/* Whether the host marked an answer as one of unknown outcome: any
+ * `x-wasmkeep-outcome` header (in any case) whose value is `unknown`. The
+ * host made such an answer itself, for a request that may have run. */
+bool wk_outcome_unknown(const wk_call_response *r);
+/* wk_call_with_headers, for the clients: true with the callee's own answer,
+ * or the host's for a request that did not run. False, with why in `failure`,
+ * when the call failed, and for an answer of unknown outcome: that is a call
+ * that failed, not the callee's refusal. */
+bool wk_call_known(const char *address, const char *method, const char *path, const wk_header *headers, size_t count,
+                   const void *body, size_t len, wk_call_response *out, char *failure, size_t size);
 
 #ifdef __cplusplus
 }

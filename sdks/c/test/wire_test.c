@@ -489,6 +489,12 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
   return true;
 }
 
+/* The fake's answers carry no header (patterns_test.c has some that do). */
+bool wk_call_response_header(const wk_call_response *r, size_t i, wk_bytes *name, wk_bytes *value) {
+  (void)r, (void)i, (void)name, (void)value;
+  return false;
+}
+
 void wk_call_response_free(wk_call_response *r) {
   free(r->raw_);
   memset(r, 0, sizeof *r);

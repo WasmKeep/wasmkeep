@@ -146,6 +146,14 @@ export function lossy(body: Uint8Array): string {
   return decoder.decode(body).trim();
 }
 
+/** Whether an answer's headers mark its outcome unknown: any
+ * `x-wasmkeep-outcome` header (in any case) whose value is `unknown`. The
+ * host sets it on an answer it made itself for a request that may have run,
+ * and takes it from an actor's. */
+export function outcomeUnknown(headers: ReadonlyArray<readonly [string, string]> | undefined): boolean {
+  return (headers ?? []).some(([k, v]) => k.toLowerCase() === "x-wasmkeep-outcome" && v === "unknown");
+}
+
 /** Byte-wise order, as Rust sorts `Vec<u8>`. */
 export function compareBytes(a: Uint8Array, b: Uint8Array): number {
   const n = Math.min(a.length, b.length);

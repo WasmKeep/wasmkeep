@@ -158,7 +158,7 @@ export function handle(req: ActorRequest): ActorResponse {
     }
     catch (e) {
         if (e instanceof DirectoryError)
-            return { status: e.status, body: e.status === 409 ? new Writer().u64(e.version!).finish() : e.message };
+            return { status: e.status, body: e.status === 409 ? new Writer().u64(e.version!).finish() : e.detail };
         return { status: 500, body: "directory storage failure" };
     }
 }

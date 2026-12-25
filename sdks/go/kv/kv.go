@@ -44,7 +44,8 @@ const (
 	KeyTooLong
 	// Storage: the shard's database refused the operation.
 	Storage
-	// Call: the call to the shard failed. The outcome of a write is then
+	// Call: the call to the shard failed, or the host answered that the
+	// request may have run. The outcome of a write is then
 	// not known (it may have applied): re-read before retrying a
 	// conditional write.
 	Call

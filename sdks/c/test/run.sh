@@ -25,5 +25,5 @@ fi
   wire_test.c ../wasmkeep_wire.c ../wasmkeep_kv.c ../wasmkeep_workflow.c -o "$out/wire_test"
 "$out/wire_test"
 "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -I.. "${san[@]}" \
-  patterns_test.c ../wasmkeep_patterns.c ../wasmkeep_wire.c ../wasmkeep_kv.c -o "$out/patterns_test"
+  patterns_test.c ../wasmkeep_patterns.c ../wasmkeep_wire.c ../wasmkeep_kv.c ../wasmkeep_workflow.c -o "$out/patterns_test"
 "$out/patterns_test"

@@ -35,13 +35,10 @@ func (req CallRequest) methodAndPath() (string, string) {
 }
 
 // Caller is the [call.Caller] the kv, queue and workflow clients send
-// through: kv.New("kv", 8, wasmkeep.Caller).
+// through: kv.New("kv", 8, wasmkeep.Caller). An answer the host marks as of
+// unknown outcome is an error, as [call.Plain] makes it.
 func Caller(address, method, path string, headers [][2]string, body []byte) (uint16, []byte, error) {
-	resp, err := Call(address, CallRequest{Method: method, Path: path, Headers: headers, Body: body})
-	if err != nil {
-		return 0, nil, err
-	}
-	return resp.Status, resp.Body, nil
+	return call.Plain(HeaderCaller)(address, method, path, headers, body)
 }
 
 var _ call.Caller = Caller

@@ -200,7 +200,8 @@ pub struct DeadLetter {
 pub enum Error {
     /// The queue's database refused the operation.
     Storage(String),
-    /// The call to the queue failed. For a send, the message may or may
+    /// The call to the queue failed, or the host answered that the request
+    /// may have run. For a send, the message may or may
     /// not be queued.
     Call(String),
     /// The queue answered with an unexpected status.
@@ -296,7 +297,7 @@ fn encode_counts(counts: &[u64]) -> Vec<u8> {
     w.finish()
 }
 
-fn decode_counts(buf: &[u8]) -> Option<Vec<u64>> {
+pub(crate) fn decode_counts(buf: &[u8]) -> Option<Vec<u64>> {
     let mut r = Reader::new(buf);
     let n = r.u64()?;
     let out: Option<Vec<u64>> = (0..n).map(|_| r.u64()).collect();
@@ -323,8 +324,17 @@ fn refused(status: u16, body: &[u8]) -> Error {
     Error::Refused(status, String::from_utf8_lossy(body).trim().to_owned())
 }
 
-fn bad_reply() -> Error {
+pub(crate) fn bad_reply() -> Error {
     Error::Refused(200, "malformed reply from queue".into())
+}
+
+/// A queue's answer: its body, or its refusal.
+pub(crate) fn answered(r: crate::actors::Response) -> Result<Vec<u8>, Error> {
+    if r.status == 200 {
+        Ok(r.body)
+    } else {
+        Err(refused(r.status, &r.body))
+    }
 }
 
 /// Reaches one queue actor.
@@ -349,11 +359,8 @@ impl Client {
         body: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
         let response =
-            wire::call(&self.address, method, path, headers, body).map_err(Error::Call)?;
-        if response.status != 200 {
-            return Err(refused(response.status, &response.body));
-        }
-        Ok(response.body)
+            wire::call_known(&self.address, method, path, headers, body).map_err(Error::Call)?;
+        answered(response)
     }
 
     /// Queues `body`; returns its id once it is durable.

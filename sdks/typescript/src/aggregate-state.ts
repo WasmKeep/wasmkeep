@@ -1,6 +1,6 @@
 // Pure aggregation-tree state and v1 framing (ADR 0047), the same bytes and
 // the same decisions as the Rust SDK's `aggregate` module. No host imports.
-import { Reader, Writer, toBytes, compareBytes } from "./wire";
+import { Reader, Writer, toBytes, compareBytes, outcomeUnknown } from "./wire";
 import { lookup as lookupEntry, type Map, type Change } from "./directory-state";
 
 export const PREFIX = "/wasmkeep-aggregate/v1/";
@@ -455,7 +455,7 @@ export function outcome(address: string, result: { reply: { status: number; body
         return { error: new AggregateError("call", result.error), next: result.error === `call to ${address} failed: callee overloaded` };
     const { status, body, headers } = result.reply;
     // The host's mark on an answer for a request that may have run.
-    const unknown = (headers ?? []).some(([k, v]) => k.toLowerCase() === "x-wasmkeep-outcome" && v === "unknown");
+    const unknown = outcomeUnknown(headers);
     switch (status) {
         case 200:
         case 204: return { body, next: false };

@@ -2398,7 +2398,116 @@ static void test_mapped_list_bounded(void) {
   fake_reset(NULL, NULL);
 }
 
+/* ---------------------------------- what each client says of an answer */
+
+static const char *said_answer;
+
+/* The answer of client-error-vectors.txt: `<status>[?] <body>`, or
+ * `call:<case>[:<detail>]`. */
+static void said_reply(int index, const call_seen *c, reply *r) {
+  (void)index, (void)c;
+  const char *a = said_answer;
+  if (strncmp(a, "call:", 5) == 0) {
+    static char kind[32];
+    size_t n = strcspn(a + 5, ":");
+    snprintf(kind, sizeof kind, "%.*s", (int)n, a + 5);
+    r->fail = true;
+    r->fail_kind = kind;
+    r->fail_message = a[5 + n] ? a + 6 + n : "";
+    return;
+  }
+  char *body;
+  r->status = (uint16_t)strtoul(a, &body, 10);
+  if (*body == '?') {
+    r->headers[r->header_count++] = (wk_header){"X-WasmKeep-Outcome", "unknown"};
+    body++;
+  }
+  body++;
+  wk_bytes copy = wk_bytes_dup(body, strlen(body));
+  r->body.ptr = (uint8_t *)copy.ptr;
+  r->body.len = r->body.cap = copy.len;
+}
+
+static void test_client_error_vectors(void) {
+  static const char *const kv_kinds[] = {[WK_KV_CONFLICT] = "conflict", [WK_KV_KEY_TOO_LONG] = "key-too-long",
+                                         [WK_KV_STORAGE] = "storage",   [WK_KV_CALL] = "call",
+                                         [WK_KV_REFUSED] = "refused",   [WK_KV_CLOSED] = "closed"};
+  static const char *const queue_kinds[] = {[WK_QUEUE_STORAGE] = "storage", [WK_QUEUE_CALL] = "call",
+                                            [WK_QUEUE_REFUSED] = "refused"};
+  static const char *const workflow_kinds[] = {[WK_WORKFLOW_UNKNOWN] = "unknown", [WK_WORKFLOW_FINISHED] = "finished",
+                                               [WK_WORKFLOW_CALL] = "call", [WK_WORKFLOW_REFUSED] = "refused"};
+  lines v = vectors("client-error-vectors.txt");
+  for (size_t i = 0; i < v.count; i++) {
+    char *f[4], *own, kind[32] = "";
+    split(v.at[i], '|', f, 4, &own);
+    said_answer = f[1];
+    fake_reset(said_reply, NULL);
+    const char *text = "";
+    wk_kv_error ke;
+    wk_queue_error qe;
+    wk_workflow_error we;
+    wk_aggregate_error ae;
+    wk_directory_error de;
+    bool ok = true;
+    if (strcmp(f[0], "kv") == 0) {
+      wk_kv kv = wk_kv_client("kv", 1);
+      uint64_t version;
+      char key[1026] = "k";
+      if (strcmp(f[2], "key-too-long") == 0) memset(key, 'k', 1025);
+      if (strcmp(f[2], "closed") == 0) {
+        fake_io fio;
+        memset(&fio, 0, sizeof fio);
+        two_shards(&fio.m);
+        wk_shard_io io = io_of(&fio);
+        wk_kv_map m = wk_kv_map_client("kv", "users");
+        m.retry_for_ms = 100;
+        m.io = &io;
+        fake_reset(closed_answer, NULL);
+        ok = wk_kv_map_put(&m, wk_str("k"), wk_str("v"), &version, &ke);
+        wk_kv_map_free(&m);
+      } else {
+        ok = wk_kv_put(&kv, wk_str(key), wk_str("v"), &version, &ke);
+      }
+      snprintf(kind, sizeof kind, "%s", ok ? "ok" : kv_kinds[ke.kind]);
+      text = ke.message;
+    } else if (strcmp(f[0], "queue") == 0) {
+      wk_queue q = wk_queue_client("queue/jobs");
+      uint64_t id;
+      ok = wk_queue_send(&q, wk_str("m"), &id, &qe);
+      snprintf(kind, sizeof kind, "%s", ok ? "ok" : queue_kinds[qe.kind]);
+      text = qe.message;
+    } else if (strcmp(f[0], "workflow") == 0) {
+      wk_workflow w = wk_workflow_client("orders");
+      wk_workflow_status s;
+      ok = wk_workflow_get_status(&w, wk_str("o1"), &s, &we);
+      snprintf(kind, sizeof kind, "%s", ok ? "ok" : workflow_kinds[we.kind]);
+      text = we.message;
+    } else if (strcmp(f[0], "aggregate") == 0) {
+      wk_aggregate t = wk_aggregate_client("t");
+      const char *series[] = {"s"};
+      wk_aggregate_total total;
+      ok = wk_aggregate_read(&t, series, 1, &total, &ae);
+      snprintf(kind, sizeof kind, "%s", agg_kind(ok, &ae));
+      text = ae.message;
+    } else {
+      wk_directory d = wk_directory_client("directory/d");
+      wk_directory_map m;
+      ok = wk_directory_entries(&d, &m, &de);
+      if (de.status) snprintf(kind, sizeof kind, "%u", (unsigned)de.status);
+      else snprintf(kind, sizeof kind, "call");
+      text = de.message;
+    }
+    CHECK(!ok);
+    CHECK_STR(kind, f[2], v.at[i]);
+    CHECK_STR(text, f[3], v.at[i]);
+    free(own);
+  }
+  lines_free(&v);
+  fake_reset(NULL, NULL);
+}
+
 int main(void) {
+  test_client_error_vectors();
   test_point_vectors();
   test_directory_map();
   test_directory_client();

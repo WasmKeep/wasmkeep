@@ -65,11 +65,9 @@ static bool call(const wk_workflow *wf, wk_bytes id, const char *method, const c
   if (id.len) memcpy(address + class_len + 1, id.ptr, id.len);
   address[class_len + 1 + id.len] = 0;
   bool ok = false;
-  if (!wk_call_with_headers(address, method, path, NULL, 0, body.ptr, body.len, r)) {
-    if (err) {
-      fail(err, WK_WORKFLOW_CALL, 0, "");
-      wk_call_failure(err->message, sizeof err->message, address);
-    }
+  char failure[512];
+  if (!wk_call_known(address, method, path, NULL, 0, body.ptr, body.len, r, failure, sizeof failure)) {
+    fail(err, WK_WORKFLOW_CALL, 0, failure);
   } else if (r->status == 200) {
     ok = true;
   } else {
