@@ -366,7 +366,8 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
     const lines: Line[] = [];
     if (highest === undefined)
         lines.push({ kind: 'no-number' });
-    if (map === undefined)
+    // Or the keeper had no answer from it: whether it was put back is not known.
+    if (map === undefined || keeper?.unconfirmed && keeper.incarnation !== undefined && keeper.directory === undefined && keeper.note?.kind === 'unknown' && keeper.note.op === undefined)
         lines.push({ kind: 'no-map' });
     if (keeper === undefined)
         lines.push({ kind: 'no-keeper' });

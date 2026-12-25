@@ -63,6 +63,13 @@ test('shared advice vectors: what an operator does next', () => {
     }
     assert.equal(seen, 21);
 });
+test('a keeper whose directory did not answer leaves no check clean', () => {
+    const line = lines('wire-019').find(l => l.includes('unconfirmed=1;note=unknown -;directory=-'))!;
+    const keeper = decodeKeeperStatus(Uint8Array.from(line.split('|')[1].match(/../g)!, h => parseInt(h, 16)));
+    const report = reportOf('0', 'held 0.19 0-max:serving:1:5:40', '0-max:0', keeper);
+    assert.deepEqual(report.lines.map(l => l.kind), ['no-map', 'unconfirmed']);
+    assert(advice(names, report).at(-1)!.startsWith('check is not complete (no-map)'));
+});
 test('shared older-map vectors: the way without a loss comes first', () => {
     let seen = 0;
     for (const [line, want] of withTexts('older-map')) {

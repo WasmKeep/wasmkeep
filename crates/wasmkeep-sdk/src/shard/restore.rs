@@ -438,7 +438,8 @@ pub fn analyze(
     if highest.is_none() {
         lines.push(Line::NoNumber);
     }
-    if map.is_none() {
+    // Or the keeper had no answer from it: whether it was put back is not known.
+    if map.is_none() || keeper.is_some_and(KeeperStatus::no_directory) {
         lines.push(Line::NoMap);
     }
     if keeper.is_none() {

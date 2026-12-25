@@ -993,12 +993,18 @@ pub(crate) fn alarm<E: Env, D: Dir>(
     row.begun = Some(now);
     save(env, &row)?;
     env.set_alarm(Some(next));
-    let reading = read(env, dir, &k.directory, &names, k.next_shard);
+    let reading = match read(env, dir, &k.directory, &names, k.next_shard) {
+        Err(why) => Err(why),
+        Ok(r) => match super::keeper::status_with(env, dir)? {
+            keeper if keeper.no_directory() => Err("the directory does not answer".to_owned()),
+            keeper => Ok((r, keeper)),
+        },
+    };
     let now = env.now_ms();
     let mut row = load(env)?;
     row.begun = None;
     row.last_at = now;
-    let reading = match reading {
+    let (reading, keeper) = match reading {
         Ok(r) => r,
         Err(why) => {
             row.missed += 1;
@@ -1015,7 +1021,6 @@ pub(crate) fn alarm<E: Env, D: Dir>(
     };
     row.missed = 0;
     // 4. Check what was read.
-    let keeper = super::keeper::status_with(env, dir)?;
     if let Some(line) = finding(&names, &reading, &keeper, k.next_op) {
         stop(&mut row, "check", &line, now);
         save(env, &row)?;

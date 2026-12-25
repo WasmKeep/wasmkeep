@@ -605,6 +605,11 @@ change has opened, and once taken on it needs no grant. Of a change not taken on
   a keeper hears of counts if it was never restored. *The version of the map alone does not tell*: a
   map put back, repaired, and then put back to a later moment goes forward, as if by a change. The
   keeper answered, and two shards served one range.
+- **A directory that does not answer it is not confirmed either**, in `status` too. One that was put back answers
+  nobody for 31 s. The keeper could ask it just before that ends, and `check` read the map just after: until
+  2026-12-25 `check` was clean then, and a `repair` ended without confirming anything. Now `check` says `no-map`
+  and `unconfirmed`, and is not complete. A policy counts it as a reading that it missed. The keeper itself never took
+  such a directory for confirmed: it asks at every call.
 - It also keeps the highest version that it has seen, for a directory that does not know the
   question. That record holds the version just committed, in the bucket before the commit is
   answered: a target opens only after that answer.

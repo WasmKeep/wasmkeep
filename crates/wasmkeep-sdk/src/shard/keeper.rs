@@ -1438,6 +1438,13 @@ impl KeeperStatus {
     pub(crate) fn old_directory(&self) -> bool {
         self.incarnation.is_some() && self.note == Note::Older
     }
+    /// Whether this keeper asked its directory, and had no answer.
+    pub(crate) fn no_directory(&self) -> bool {
+        self.unconfirmed
+            && self.incarnation.is_some()
+            && self.directory.is_none()
+            && matches!(self.note, Note::Unknown { op: None, .. })
+    }
     /// As every SDK reads it (`wire-vectors.txt`).
     pub(crate) fn encode_v1(&self) -> Vec<u8> {
         let mut w = Writer::default();
@@ -1533,14 +1540,23 @@ impl Open {
 /// for `check`, and for the policy's own.
 pub(crate) fn status_with<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<KeeperStatus, Error> {
     let mut s = status_of(env)?;
-    if let Some(k) = load(env)?
-        && let Ok((map, life)) = known(dir, &k.directory)
-    {
+    let Some(k) = load(env)? else {
+        return Ok(s);
+    };
+    s.incarnation = env.incarnation();
+    s.accepted = accepted(env)?;
+    // As for every other question to this keeper ([`trusted`]): without the
+    // directory's word it is not confirmed. One that was put back answers nobody
+    // for a while, and may again by the time that `check` asks it for the map.
+    s.unconfirmed = true;
+    s.note = Note::Unknown {
+        op: None,
+        name: String::new(),
+    };
+    if let Ok((map, life)) = known(dir, &k.directory) {
         let says = life.as_ref().map(|l| l.as_deref());
         s.unconfirmed = !super::life::confirmed(env, map.version, says)?;
         s.directory = life.flatten();
-        s.incarnation = env.incarnation();
-        s.accepted = accepted(env)?;
         s.note = match dir.named(&k.directory) {
             // One that a keeper of before ended: it could not take the note
             // out. The next question to this keeper does.
