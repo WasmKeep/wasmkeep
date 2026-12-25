@@ -627,6 +627,10 @@ pub(crate) struct Metrics {
     /// Node lease writes that failed or timed out: with the defaults, two
     /// in a row (a write every 3 s, valid for 8 s) and the lease runs out.
     pub(crate) node_lease_failures: AtomicU64,
+    /// Node lease writes whose condition failed although the lease is still
+    /// this process's, by what the re-read `found`: `landed` (an earlier
+    /// write, its answer lost), `unchanged` or `older` (`NotNewer`).
+    pub(crate) node_lease_conflicts: Family<AtomicU64>,
     /// Node lease reads made to judge an ownership record that returned a
     /// body older than one this process read before (ADR 0020, lease
     /// reads): read again.
@@ -1955,6 +1959,9 @@ impl Metrics {
         }
         for outcome in ["read", "used", "dropped"] {
             m.early_objects.get(&[("outcome", outcome)]);
+        }
+        for found in ["landed", "unchanged", "older"] {
+            m.node_lease_conflicts.get(&[("found", found)]);
         }
         for outcome in ["ok", "error"] {
             m.trace_exports.get(&[("outcome", outcome)]);

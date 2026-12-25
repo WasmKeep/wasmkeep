@@ -157,3 +157,9 @@
 - **A `repair` that ends says which ranges it did not compare:** a line `not-compared N RANGE M` in its report, for a
   shard whose class is written in TypeScript or built with an SDK before 0.19. An empty list looked like "nothing is
   newer". In the Rust and the TypeScript SDK.
+- **A write of the node's lease that the bucket refuses once, without cause, is no warning and no failure
+  any more.** The log said `the write found was not newer than the one held`, and the alert on
+  `wasmkeep_node_lease_failures_total` fired, though the next write landed and the lease stayed valid. It is
+  a line at `info` now, and a warning when the write before it had failed too.
+  `wasmkeep_node_lease_conflicts_total{found}` counts what the node found
+  ([metrics](../monitoring.md#metrics)).

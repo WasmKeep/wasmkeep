@@ -110,6 +110,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_failovers_total` | counter | none | Actor leases taken from another node whose lease expired without being released. |
 | `wasmkeep_node_lease_writes_total` | counter | none | Node lease (heartbeat) writes that reached the bucket. |
 | `wasmkeep_node_lease_failures_total` | counter | none | Node lease writes that failed or timed out. |
+| `wasmkeep_node_lease_conflicts_total` | counter | `found` (`landed`, `unchanged`, `older`) | Node lease writes the bucket refused although the lease is still this process's, by what a read then found. |
 | `wasmkeep_lease_reads_behind_total` | counter | none | Node lease reads, made to judge an ownership record, older than a body this process read before: read again. |
 | `wasmkeep_node_lease_removals_total` | counter | `outcome` (`removed`, `fenced`, `ended`, `changed`, `unfinished`, `named`, `blocked`, `failed`) | What this node, as its app's remover, did with released, fenced and stale node leases and marks a removal left behind, by outcome. |
 | `wasmkeep_lease_reads_stale_total` | counter | none | Ownership judgements refused because every node lease read was older than a body read before. |
