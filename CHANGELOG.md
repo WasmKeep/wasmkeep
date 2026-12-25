@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Upgrade soon if a class has `writes = "peer-held"`: after a stop of all nodes with a slow bucket, acknowledged writes could stay on one node's disk until somebody called the actor. The node now brings them into the bucket by itself.
+- A clean stop is no longer held up, or counted as incomplete, by a clean-up delete that a slow bucket does not answer. So the quick restart of 0.19 works more often.
+- `wasmkeep cluster forget` waits until a stopped node is 41 seconds old, so that nothing late from it can disturb a restore of the whole app right after.
+- Sharded maps (preview): if a class is written in TypeScript, build and deploy it with this version before you restore a part of a map. Until then, the restore could cost rows.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.19.0 (2026-12-25)
