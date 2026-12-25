@@ -8810,6 +8810,7 @@ async fn started_after(
     config.lease = LeaseConfig::new(2_000, 500, 200, 100).unwrap();
     config.first_read = early;
     config.data_dir_held = true;
+    config.after_removal_wait = Some(AFTER_A_REMOVAL);
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     let mut identity = a.identity.subscribe();
     let unique = identity.wait_for(|s| *s != super::identity::Identity::Checking);
@@ -8823,6 +8824,23 @@ async fn started_after(
 }
 
 const A_LAPSE: Duration = Duration::from_millis(2_500);
+const AFTER_A_REMOVAL: Duration = Duration::from_millis(4_000);
+
+/// The mark of a removal that only the first read saw: the key is watched for the longer
+/// wait all the same, since that removal's delete may be sent once more.
+#[tokio::test]
+async fn a_mark_that_only_the_first_read_saw_makes_the_wait_longer() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let key = StorePath::from("nodes/a");
+    let mark = wasmkeep_cluster::node_lease::encode_forgotten(now_ms());
+    store.put(&key, mark.into()).await.unwrap();
+    let early =
+        super::identity::first_lease_read(Arc::clone(&store), String::new(), "a".to_owned()).await;
+    assert!(early.is_some());
+    store.delete(&key).await.unwrap();
+    let took = started_after(&store, early, tokio::time::Instant::now()).await;
+    assert!(took >= AFTER_A_REMOVAL, "after {took:?}");
+}
 
 /// A first read that hangs, and then finds a lease renewed just now: the wait begins when
 /// the answer is there, not when the question was sent.

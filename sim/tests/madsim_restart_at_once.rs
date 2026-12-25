@@ -43,7 +43,9 @@ use wasmkeep_cluster::node_lease::{
     NodeLeaseObject, NodeState, encode_forgotten, is_stopped_complete,
 };
 use wasmkeep_sim::driver::{Env, SkewedClock};
-use wasmkeep_sim::node::{Breaks, LeaseNode, NodeBuckets, NodeSetup, Opening, UNRESOLVED_WAIT_MS};
+use wasmkeep_sim::node::{
+    Breaks, LeaseNode, NodeBuckets, NodeSetup, Opening, PAYLOAD, UNRESOLVED_WAIT_MS,
+};
 use wasmkeep_sim::rng::Rng;
 
 #[path = "support/runtime.rs"]
@@ -243,9 +245,9 @@ async fn one_life(
         }
     };
     let began = env.now();
+    let payload = PAYLOAD.to_vec();
     let Some((node, task)) =
-        LeaseNode::try_start_after(opening, setup, &instance, clock, buckets, Vec::new(), &env)
-            .await
+        LeaseNode::try_start_after(opening, setup, &instance, clock, buckets, payload, &env).await
     else {
         gone(&seen);
         return;

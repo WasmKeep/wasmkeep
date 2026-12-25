@@ -127,6 +127,9 @@ pub struct Breaks {
     pub end_only_shortens: bool,
 }
 
+/// A lease's payload as the server writes it, for the simulations of its words.
+pub const PAYLOAD: &[u8] = b"id\naddress\n0\napp\n\n\nserving\n\n\n";
+
 /// What holds up the start check's first read and the one after it (ms): the server makes
 /// the first while it compiles the app's components, and the second after that.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1130,10 +1133,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         let complete = lock(&self.shared).complete.take();
         if let Some(instance) = complete {
             // The words are the payload's ninth line: a payload of the server's shape.
-            self.lease.set_payload(stopped_complete(
-                b"id\naddress\n0\napp\n\n\nserving\n\n\n",
-                &instance,
-            ));
+            self.lease.set_payload(stopped_complete(PAYLOAD, &instance));
         }
         let _ = self.lease.release().await;
         lock(&self.shared).stopped = true;

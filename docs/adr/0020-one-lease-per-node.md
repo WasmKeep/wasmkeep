@@ -3554,6 +3554,12 @@ last app had started.
   if the lease says so, and never longer than 15 s from when the end was seen. Up to 0.18 the
   shorter of the two waits counted, which a renewal and a release between two reads, 1.5 s apart,
   could shorten in the same way.
+- **A removal's mark that only the first read saw** makes the wait the longer one of a start
+  after a removal, as one read later does.
+- **The dates are the wall clock's, the waits are not.** A date becomes a wait once, the wall
+  clock read before the one that nobody sets, so that a process that stands still between the
+  two waits longer. A wall clock set back during the wait does not make it longer: as everywhere
+  in this record, a clock is right within the skew allowed.
 - **The ports open with the first app that is ready.** Another answers 503 until it is, as while
   its runtime restarts.
 

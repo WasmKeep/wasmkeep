@@ -17,7 +17,9 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -365,18 +367,15 @@ impl HttpService for Observed {
         let result = self.inner.execute(req).await;
         self.settle.saw(&result);
         if body_says && result.as_ref().is_ok_and(|r| r.status().is_success()) {
-            let (head, body) = result?.into_parts();
-            let body = match body.bytes().await {
-                Ok(body) => {
-                    attempt.answered(!says_error(&body));
-                    body.into()
-                }
-                Err(e) => {
-                    attempt.answered(false);
-                    HttpResponseBody::new(BrokenOff(Some(e)))
-                }
-            };
-            return Ok(HttpResponse::from_parts(head, body));
+            return result.map(|r| {
+                r.map(|body| {
+                    HttpResponseBody::new(Listened {
+                        body,
+                        attempt: Some(attempt),
+                        tail: Vec::new(),
+                    })
+                })
+            });
         }
         attempt.answered(matches!(&result, Ok(response) if {
             let status = response.status();
@@ -388,29 +387,69 @@ impl HttpService for Observed {
     }
 }
 
-/// Whether the body of a 200 names an error, of the request or of one of its keys: any at
+/// What in the body of a 200 names an error, of the request or of one of its keys: any at
 /// all, whatever its code, and so whatever the store sends again. (One too many costs a
 /// wait.)
-fn says_error(body: &[u8]) -> bool {
-    let body = String::from_utf8_lossy(body);
-    ["<Error", "InternalError", "SlowDown"]
-        .iter()
-        .any(|word| body.contains(word))
+const ERRORS: [&[u8]; 3] = [b"<Error", b"InternalError", b"SlowDown"];
+
+/// The body of a 200, as the store reads it: its attempt was answered once it was read to
+/// the end and named no error. Nothing is kept but the last bytes, for a word cut in two.
+struct Listened {
+    body: HttpResponseBody,
+    /// Taken at the end, or at the first error; dropped before, it had no answer.
+    attempt: Option<Attempt>,
+    tail: Vec<u8>,
 }
 
-/// The rest of a body whose reading ended in this error, for the store to find it too.
-#[derive(Debug)]
-struct BrokenOff(Option<HttpError>);
+impl Listened {
+    fn hears(&mut self, data: &[u8]) {
+        let longest = ERRORS.iter().map(|word| word.len()).max().unwrap_or(0);
+        self.tail.extend_from_slice(data);
+        let says = |word: &&[u8]| self.tail.windows(word.len()).any(|w| w == *word);
+        if ERRORS.iter().any(says) {
+            // Dropped: without an answer.
+            self.attempt = None;
+        }
+        let read = self.tail.len().saturating_sub(longest - 1);
+        self.tail.drain(..read);
+    }
+}
 
-impl http_body::Body for BrokenOff {
+impl http_body::Body for Listened {
     type Data = Bytes;
     type Error = HttpError;
 
     fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, HttpError>>> {
-        std::task::Poll::Ready(self.0.take().map(Err))
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, HttpError>>> {
+        let me = self.get_mut();
+        let read = std::task::ready!(Pin::new(&mut me.body).poll_frame(cx));
+        match &read {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    me.hears(data);
+                }
+            }
+            Some(Err(_)) => me.attempt = None,
+            None => {}
+        }
+        // Its reader may ask no more once it knows that this was all.
+        if (read.is_none() || me.body.is_end_stream())
+            && let Some(attempt) = me.attempt.take()
+        {
+            attempt.answered(true);
+        }
+        Poll::Ready(read)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        // Asked for its end until its attempt knows it.
+        self.attempt.is_none() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -536,20 +575,39 @@ mod tests {
         }
     }
 
-    /// Answers every request with 200 and this body; `None` is one that breaks off.
+    /// A body that comes in pieces, and may break off after them.
     #[derive(Debug)]
-    struct Says(Option<&'static str>);
+    struct Pieces(std::collections::VecDeque<&'static str>, Option<HttpError>);
+
+    impl http_body::Body for Pieces {
+        type Data = Bytes;
+        type Error = HttpError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, HttpError>>> {
+            Poll::Ready(match self.0.pop_front() {
+                Some(piece) => Some(Ok(http_body::Frame::data(piece.into()))),
+                None => self.1.take().map(Err),
+            })
+        }
+    }
+
+    /// Answers every request with 200 and a body in these pieces, which breaks off after
+    /// them or not.
+    #[derive(Debug)]
+    struct Says(&'static [&'static str], bool);
 
     #[async_trait]
     impl HttpService for Says {
         async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
-            Ok(HttpResponse::new(match self.0 {
-                Some(body) => body.to_owned().into(),
-                None => HttpResponseBody::new(BrokenOff(Some(HttpError::new(
-                    HttpErrorKind::Interrupted,
-                    std::io::Error::other("connection lost"),
-                )))),
-            }))
+            let broken = self.1.then(|| {
+                let lost = std::io::Error::other("connection lost");
+                HttpError::new(HttpErrorKind::Interrupted, lost)
+            });
+            let pieces = Pieces(self.0.iter().copied().collect(), broken);
+            Ok(HttpResponse::new(HttpResponseBody::new(pieces)))
         }
     }
 
@@ -557,7 +615,7 @@ mod tests {
     /// ends, and says so in the body: the client sends such a request again by itself.
     #[tokio::test]
     async fn an_error_in_the_body_of_a_200_is_no_answer() {
-        let sent = async |method: &str, copy: bool, says: Option<&'static str>| {
+        let sent = async |method: &str, copy: bool, says: &'static [&'static str], breaks| {
             let mut request = http::Request::builder()
                 .method(method)
                 .uri("http://bucket/key?uploadId=1");
@@ -568,27 +626,56 @@ mod tests {
                 .body(object_store::client::HttpRequestBody::from(Vec::new()))
                 .unwrap();
             let settle = Settle::new();
-            let client = observe(HttpClient::new(Says(says)), Arc::clone(&settle));
+            let client = observe(HttpClient::new(Says(says, breaks)), Arc::clone(&settle));
             let body = client.execute(request).await.unwrap().into_body();
             // The store reads the same body, or finds the same break in it.
-            match (body.bytes().await, says) {
-                (Ok(read), Some(said)) => assert_eq!(read, said.as_bytes()),
-                (Err(e), None) => assert_eq!(e.kind(), HttpErrorKind::Interrupted),
-                (other, _) => panic!("{other:?}"),
+            match body.bytes().await {
+                Ok(read) => assert_eq!((read, breaks), (says.concat().into(), false)),
+                Err(e) => assert_eq!((e.kind(), breaks), (HttpErrorKind::Interrupted, true)),
             }
             settle.unsettled_ms().is_none()
         };
-        let slow = "<?xml version=\"1.0\"?>\n<Error><Code>SlowDown</Code></Error>";
-        let one_key = "<DeleteResult><Error><Code>InternalError</Code></Error></DeleteResult>";
-        let done = "<CompleteMultipartUploadResult/>";
-        assert!(sent("POST", false, Some(done)).await);
-        assert!(sent("PUT", true, Some("<CopyObjectResult/>")).await);
-        for says in [Some(slow), Some(one_key), None] {
-            assert!(!sent("POST", false, says).await, "{says:?}");
-            assert!(!sent("PUT", true, says).await, "a copy: {says:?}");
+        let errors: [&[&str]; 4] = [
+            &["<?xml version=\"1.0\"?>\n<Error><Code>AccessDenied</Code></Error>"],
+            &[
+                "<DeleteResult><Deleted/><Err",
+                "or><Code>X</Code></Error></DeleteResult>",
+            ],
+            &["Slow", "", "D", "own"],
+            &[
+                "a long answer before it ",
+                "InternalError",
+                " and one after it",
+            ],
+        ];
+        for (method, copy) in [("POST", false), ("PUT", true)] {
+            assert!(sent(method, copy, &["<Done/>"], false).await);
+            assert!(sent(method, copy, &["<Err", "and/>", "Internal Error"], false).await);
+            assert!(sent(method, copy, &[], false).await);
+            assert!(!sent(method, copy, &["<Done/>"], true).await);
+            for says in errors {
+                assert!(!sent(method, copy, says, false).await, "{method}: {says:?}");
+            }
         }
         // The answer to a plain PUT is its headers, whatever follows.
-        assert!(sent("PUT", false, None).await);
+        assert!(sent("PUT", false, &[], true).await);
+    }
+
+    /// An answer whose body nobody read to its end is none.
+    #[tokio::test]
+    async fn a_200_that_is_dropped_unread_is_no_answer() {
+        let settle = Settle::new();
+        let client = observe(
+            HttpClient::new(Says(&["<Done/>"], false)),
+            Arc::clone(&settle),
+        );
+        let request = http::Request::post("http://bucket/key?uploadId=1")
+            .body(object_store::client::HttpRequestBody::from(Vec::new()))
+            .unwrap();
+        let answer = client.execute(request).await.unwrap();
+        assert!(settle.answered_within(std::time::Duration::from_secs(40)));
+        drop(answer);
+        assert!(!settle.answered_within(std::time::Duration::from_secs(40)));
     }
 
     #[tokio::test]

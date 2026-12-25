@@ -97,7 +97,9 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
     let claims_write = Arc::clone(&c.claims_write);
     drop(c);
     // When (this node's clock, ms) the next renewal is due, made an
-    // instant of the runtime's: one already due goes at once.
+    // instant of the runtime's: one already due goes at once. The runtime's
+    // clock is read first: standing still between the two makes a renewal
+    // early, never late (a wait for another's lease needs the other order).
     let at = |due_ms: u64| {
         tokio::time::Instant::now() + Duration::from_millis(due_ms.saturating_sub(now_ms()))
     };
