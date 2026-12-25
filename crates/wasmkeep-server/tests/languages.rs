@@ -343,7 +343,7 @@ const SMALL: [(&str, &str); 7] = [
 ];
 
 /// Those of the SDKs with the clients.
-const FULL: [(&str, &str); 14] = [
+const FULL: [(&str, &str); 9] = [
     // Rolled back, an exec_durable inside refused, committed by exec_durable.
     ("tx", "0 not-allowed 1"),
     // An integer, a query that fails, one without a row.
@@ -363,6 +363,10 @@ const FULL: [(&str, &str); 14] = [
     ("keep", "1"),
     ("keep", "2"),
     ("delete", "deleted"),
+];
+
+/// What is saved and what is gone, asked of a new actor: before `alarm`.
+const SAVED: [(&str, &str); 5] = [
     ("keep", "1"),
     // Writes, flushes, is refused inside a transaction, writes again.
     (
@@ -399,7 +403,7 @@ async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
     let at = |route: &str| format!("/actor/counter/a{prefix}/{route}");
 
     let full: &[_] = if sdk.small { &[] } else { &FULL };
-    for (route, want) in full.iter().chain(&SMALL) {
+    for (route, want) in full.iter().chain(&SAVED).chain(&SMALL) {
         if !sdk.lacks.contains(route) {
             let got = send(addr, "GET", &at(route)).await;
             asked.check(route, &got, &(200, (*want).to_owned()));

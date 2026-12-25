@@ -66,6 +66,18 @@ fn values() -> str needs { wasmkeep.Host } fails { wasmkeep.Error } {
     "${r.len()} ${r.columns()} ${r.is_null(0, 0)} ${r.int(0, 1)} ${r.real(0, 2)} ${r.text(0, 3)} ${blob.len()}:${blob[1]}"
 }
 
+fn keep() needs { wasmkeep.Host } fails { wasmkeep.Error } {
+    let _ = wasmkeep.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')", [])?
+}
+
+fn flush_said() -> str needs { wasmkeep.Host } {
+    try { wasmkeep.flush()?; "ran" } catch { wasmkeep.Error { kind, message } => "${kind}: ${message}" }
+}
+
+fn delete_said() -> str needs { wasmkeep.Host } {
+    try { wasmkeep.delete_self_durable()?; "ran" } catch { wasmkeep.Error { kind, message } => "${kind}: ${message}" }
+}
+
 fn handle(req: wasmkeep.Request) -> wasmkeep.Response needs { wasmkeep.Host } fails { wasmkeep.Error } {
     let path = req.path()
     if path.starts_with("/fetch?") { return wasmkeep.reply(200, fetched(path)) }
@@ -79,6 +91,31 @@ fn handle(req: wasmkeep.Request) -> wasmkeep.Response needs { wasmkeep.Host } fa
         let n = wasmkeep.exec_durable("INSERT INTO t VALUES ('durable', ?)", [.Int(1)])?
         let begin = try { let _ = wasmkeep.exec_durable("BEGIN", [])?; "began" } catch { wasmkeep.Error { .. } => "refused" }
         return wasmkeep.reply(200, "$n $begin")
+    }
+    if path == "/keep" {
+        keep()?
+        return wasmkeep.reply(200, "${wasmkeep.query_int("SELECT count(*) FROM t WHERE v = 'kept'", [])?}")
+    }
+    // After a write, inside a transaction, then a write that no flush covers.
+    if path == "/flush" {
+        keep()?
+        let flushed = flush_said()
+        let _ = wasmkeep.exec("BEGIN", [])?
+        let inside = flush_said()
+        let _ = wasmkeep.exec("ROLLBACK", [])?
+        keep()?
+        return wasmkeep.reply(200, "${flushed} | ${inside}")
+    }
+    // Inside a transaction, outside, then a statement.
+    if path == "/delete-durable" {
+        let _ = wasmkeep.exec("BEGIN", [])?
+        let inside = delete_said()
+        let _ = wasmkeep.exec("ROLLBACK", [])?
+        let deleted = delete_said()
+        let after = try { let _ = wasmkeep.query("SELECT 1", [])?; "ran" } catch {
+            wasmkeep.Error { kind, message } => "${kind}: ${message}"
+        }
+        return wasmkeep.reply(200, "${inside} | ${deleted} | ${after}")
     }
     // Two rows with one key: the failure is not caught here.
     if path == "/fails" {

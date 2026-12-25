@@ -17,6 +17,8 @@ void wk_flat_param_text(const uint8_t *p, size_t n);
 void wk_flat_param_blob(const uint8_t *p, size_t n);
 int64_t wk_flat_exec(const uint8_t *sql, size_t n);
 int64_t wk_flat_exec_durable(const uint8_t *sql, size_t n);
+int64_t wk_flat_flush(void);
+int64_t wk_flat_delete_self_durable(void);
 int32_t wk_flat_query(const uint8_t *sql, size_t n);
 uint32_t wk_flat_row_count(uint32_t set);
 uint32_t wk_flat_column_count(uint32_t set);

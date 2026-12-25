@@ -154,6 +154,14 @@ static int64_t run(statement *f, const uint8_t *sql, size_t n) {
 int64_t wk_flat_exec(const uint8_t *sql, size_t n) { return run(wk_exec_v, sql, n); }
 int64_t wk_flat_exec_durable(const uint8_t *sql, size_t n) { return run(wk_exec_durable_v, sql, n); }
 
+/* 0, or -1: failed. */
+static int64_t done(bool ok) {
+  if (!ok) sdk_error();
+  return ok ? 0 : -1;
+}
+int64_t wk_flat_flush(void) { return done(wk_flush()); }
+int64_t wk_flat_delete_self_durable(void) { return done(wk_delete_self_durable()); }
+
 /* The result's number, for the calls below; -1: failed. */
 int32_t wk_flat_query(const uint8_t *sql, size_t n) {
   size_t count = param_count;

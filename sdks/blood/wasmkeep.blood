@@ -15,6 +15,8 @@ pub extern service Host {
     fn param_blob(v: [u8]) = "wk_flat_param_blob"
     fn exec(sql: [u8]) -> i64 = "wk_flat_exec"
     fn exec_durable(sql: [u8]) -> i64 = "wk_flat_exec_durable"
+    fn flush() -> i64 = "wk_flat_flush"
+    fn delete_self_durable() -> i64 = "wk_flat_delete_self_durable"
     fn query(sql: [u8]) -> i32 = "wk_flat_query"
     fn row_count(set: u32) -> u32 = "wk_flat_row_count"
     fn column_count(set: u32) -> u32 = "wk_flat_column_count"
@@ -108,6 +110,27 @@ pub fn exec_durable(sql: str, params: [Value]) -> u64 needs { Host } fails { Err
     let changed = Host.exec_durable(std.bytes.of_str(sql))
     if changed < 0 { fail last_error() }
     changed.to_u64()
+}
+
+// Returns once every write this actor committed before the call is durable (in
+// the cluster's bucket, or fsynced on a single node), without running a
+// statement. Fails with the kind `not-allowed` inside a transaction (use
+// exec_durable("COMMIT")), and `internal` when those writes are not known to be
+// durable: answer a failure. A message that starts `not durable: still
+// uploading` means that they stay committed here and usually become durable
+// soon after.
+pub fn flush() needs { Host } fails { Error } {
+    if Host.flush() < 0 { fail last_error() }
+}
+
+// Deletes this actor now, and returns only once the delete is durable (recorded
+// in the cluster's bucket, or the files removed and fsynced on a single node).
+// Later storage calls in the same event fail with `not-allowed`. Fails with the
+// kind `not-allowed` inside a transaction (nothing changed), and `internal`
+// when the delete is not known to be durable (it may still land; calling it
+// again is safe).
+pub fn delete_self_durable() needs { Host } fails { Error } {
+    if Host.delete_self_durable() < 0 { fail last_error() }
 }
 
 // A query's rows, held until the event ends.

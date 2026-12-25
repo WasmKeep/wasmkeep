@@ -124,6 +124,16 @@ fn outgrow(path: const u8[:]) {
     else if how == "given" { given(n); }
 }
 
+fn keep() { wasmkeep::exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')"); }
+
+// `ran`, or the last error as `kind: message`.
+fn said(ran: bool) -> u8[>..] {
+    var s: u8[>..] = [];
+    if ran { s.append("ran"); }
+    else { s.append(wasmkeep::error_kind()); s.append(": "); s.append(wasmkeep::error()); }
+    return s;
+}
+
 export fn actor_fetch() {
     let path = wasmkeep::path();
     if starts_with(path, "/fetch?") { fetched(path); }
@@ -140,6 +150,29 @@ export fn actor_fetch() {
         let n = wasmkeep::exec_durable("INSERT INTO t VALUES ('durable', ?)", 1);
         let began = wasmkeep::try_exec_durable("BEGIN") >= 0;
         wasmkeep::reply(200, str(n, if began { " began" } else { " refused" }));
+    }
+    else if path == "/keep" {
+        keep();
+        wasmkeep::reply(200, str(wasmkeep::query_int("SELECT count(*) FROM t WHERE v = 'kept'")));
+    }
+    // After a write, inside a transaction, then a write that no flush covers.
+    else if path == "/flush" {
+        keep();
+        let flushed = said(wasmkeep::try_flush() >= 0);
+        wasmkeep::exec("BEGIN");
+        let inside = said(wasmkeep::try_flush() >= 0);
+        wasmkeep::exec("ROLLBACK");
+        keep();
+        wasmkeep::reply(200, str(flushed, " | ", inside));
+    }
+    // Inside a transaction, outside, then a statement.
+    else if path == "/delete-durable" {
+        wasmkeep::exec("BEGIN");
+        let inside = said(wasmkeep::try_delete_self_durable() >= 0);
+        wasmkeep::exec("ROLLBACK");
+        let deleted = said(wasmkeep::try_delete_self_durable() >= 0);
+        let after = said(wasmkeep::try_exec("SELECT 1") >= 0);
+        wasmkeep::reply(200, str(inside, " | ", deleted, " | ", after));
     }
     // Two rows with one key: exec ends the event.
     else if path == "/fails" {
