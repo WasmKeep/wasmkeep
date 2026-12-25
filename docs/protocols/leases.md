@@ -655,7 +655,8 @@ failed request the next removals wait 15, then 30, then 60 s.
 every node.
 
 `wasmkeep cluster forget <node>` does the same by hand for a `released` lease
-more than 25 s old. It also removes an unreadable object. It never removes a
+more than 41 s old. Until then a request of the old process may still land, and a
+restore of the whole app waits for that only while it finds the lease. It also removes an unreadable object. It never removes a
 `live` or `fenced` lease. For an unreadable object, or an app whose floor is
 below 0.9, there is no mark: the command reads the object again, then deletes it.
 

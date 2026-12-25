@@ -66,8 +66,8 @@ pub(super) enum ClusterCommand {
     /// from now.
     Fence(NodeArgs),
     /// Remove an unreadable node object by key, after stopping its writer,
-    /// or a released node lease older than 25 s (its horizon plus a lease's
-    /// ttl and grace). No ownership record may name the node.
+    /// or a released node lease older than 41 s (a request of its process
+    /// may still land until then). No ownership record may name the node.
     /// Refuses a recent one (that node may still run), a released lease a
     /// record still names (it is what frees that record), and a live or
     /// fenced node lease (never deleted: fence a live one instead). Once

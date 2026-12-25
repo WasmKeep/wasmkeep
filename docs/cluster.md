@@ -133,7 +133,7 @@ status`, `cluster verify`, draining, moving and deleting) and
   own; `released` node leases are, by the live nodes (below).
   `wasmkeep cluster forget <node>` removes a `released` node
   lease (a node that stopped cleanly) that no ownership record of any app
-  on the prefix still names, once it is older than 25 s, or an object under
+  on the prefix still names, once it is older than 41 s, or an object under
   that id that it cannot read; it refuses a
   live or fenced node lease, and a released one a record still names (that
   lease is what frees the record; each such record is taken over by the
