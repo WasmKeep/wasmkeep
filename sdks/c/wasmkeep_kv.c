@@ -7,6 +7,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 
 #define KV_PREFIX "/wasmkeep-kv/v1"
 #define KV_EXPECT "x-wasmkeep-kv-expect"
@@ -44,15 +45,43 @@ void wk_call_failure(char *out, size_t size, const char *address) {
   else snprintf(out, size, "call to %s failed: %s", address, wk_error());
 }
 
+/* An answer's body for an error's text: trimmed, at most 400 bytes. */
+static wk_bytes trimmed(wk_bytes body) {
+  const char *p = body.ptr, *space = " \t\n\r\f\v";
+  size_t n = body.len;
+  while (n && *p && strchr(space, *p)) p++, n--;
+  while (n && p[n - 1] && strchr(space, p[n - 1])) n--;
+  return wk_bytes_of(p, n > 400 ? 400 : n);
+}
+
+bool wk_outcome_unknown(const wk_call_response *r) {
+  static const char name[] = "x-wasmkeep-outcome";
+  wk_bytes n, v;
+  for (size_t i = 0; wk_call_response_header(r, i, &n, &v); i++)
+    if (n.len == sizeof name - 1 && strncasecmp(n.ptr, name, n.len) == 0 && v.len == 7 &&
+        memcmp(v.ptr, "unknown", 7) == 0)
+      return true;
+  return false;
+}
+
+bool wk_call_known(const char *address, const char *method, const char *path, const wk_header *headers, size_t count,
+                   const void *body, size_t len, wk_call_response *out, char *failure, size_t size) {
+  if (!wk_call_with_headers(address, method, path, headers, count, body, len, out)) {
+    wk_call_failure(failure, size, address);
+    return false;
+  }
+  if (out->status == 200 || !wk_outcome_unknown(out)) return true;
+  wk_bytes said = trimmed(out->body);
+  snprintf(failure, size, "call to %s answered %u of unknown outcome: %.*s", address, (unsigned)out->status,
+           (int)said.len, said.ptr);
+  wk_call_response_free(out);
+  return false;
+}
+
 /* A refusal's text: `who answered <status>: <body, trimmed>`. */
 static void refusal(char *out, size_t size, const char *who, uint16_t status, wk_bytes body) {
-  const char *p = body.ptr;
-  size_t n = body.len;
-  while (n && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')) p++, n--;
-  while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\n' || p[n - 1] == '\r' || p[n - 1] == '\f' ||
-               p[n - 1] == '\v'))
-    n--;
-  snprintf(out, size, "%s answered %u: %.*s", who, (unsigned)status, (int)(n > 400 ? 400 : n), p);
+  wk_bytes said = trimmed(body);
+  snprintf(out, size, "%s answered %u: %.*s", who, (unsigned)status, (int)said.len, said.ptr);
 }
 
 static const char MALFORMED_SHARD[] = "malformed reply from shard";
@@ -79,12 +108,6 @@ static void kv_refused(wk_kv_error *err, const wk_call_response *r) {
   if (!err) return;
   kv_fail(err, WK_KV_REFUSED, r->status, "");
   refusal(err->message, sizeof err->message, "shard", r->status, r->body);
-}
-
-static void kv_call_failed(wk_kv_error *err, const char *address) {
-  if (!err) return;
-  kv_fail(err, WK_KV_CALL, 0, "");
-  wk_call_failure(err->message, sizeof err->message, address);
 }
 
 static bool check_key(wk_bytes key, wk_kv_error *err) {
@@ -165,9 +188,10 @@ int wk_kv_get_fresh(const wk_kv *kv, wk_bytes key, wk_kv_entry *entry, wk_kv_err
   key_path(path, key);
   char *address = shard_address(kv, wk_kv_shard_for(key, kv->shards));
   wk_call_response r;
+  char failure[512];
   int found = -1;
-  if (!wk_call_with_headers(address, "GET", path, NULL, 0, NULL, 0, &r)) {
-    kv_call_failed(err, address);
+  if (!wk_call_known(address, "GET", path, NULL, 0, NULL, 0, &r, failure, sizeof failure)) {
+    kv_fail(err, WK_KV_CALL, 0, failure);
     free(address);
     return -1;
   }
@@ -220,9 +244,10 @@ bool wk_kv_put_with(const wk_kv *kv, wk_bytes key, wk_bytes value, const wk_kv_p
   invalidate(kv, key);
   uint64_t sent = (uint64_t)wk_now_ms();
   wk_call_response r;
+  char failure[512];
   bool ok = false;
-  if (!wk_call_with_headers(address, "PUT", path, headers, options->has_ttl ? 3 : 2, value.ptr, value.len, &r)) {
-    kv_call_failed(err, address);
+  if (!wk_call_known(address, "PUT", path, headers, options->has_ttl ? 3 : 2, value.ptr, value.len, &r, failure, sizeof failure)) {
+    kv_fail(err, WK_KV_CALL, 0, failure);
     free(address);
     return false;
   }
@@ -257,9 +282,10 @@ static bool delete_with(const wk_kv *kv, wk_bytes key, wk_kv_expect expect, bool
   char *address = shard_address(kv, wk_kv_shard_for(key, kv->shards));
   invalidate(kv, key);
   wk_call_response r;
+  char failure[512];
   bool ok = false;
-  if (!wk_call_with_headers(address, "DELETE", path, headers, 1, NULL, 0, &r)) {
-    kv_call_failed(err, address);
+  if (!wk_call_known(address, "DELETE", path, headers, 1, NULL, 0, &r, failure, sizeof failure)) {
+    kv_fail(err, WK_KV_CALL, 0, failure);
     free(address);
     return false;
   }
@@ -307,8 +333,9 @@ bool wk_kv_list(const wk_kv *kv, wk_bytes prefix, const wk_bytes *after, uint32_
   for (uint32_t index = 0; ok && index < kv->shards; index++) {
     char *address = shard_address(kv, index);
     wk_call_response r;
-    if (!wk_call_with_headers(address, "GET", path, NULL, 0, NULL, 0, &r)) {
-      kv_call_failed(err, address);
+    char failure[512];
+    if (!wk_call_known(address, "GET", path, NULL, 0, NULL, 0, &r, failure, sizeof failure)) {
+      kv_fail(err, WK_KV_CALL, 0, failure);
       ok = false;
     } else {
       if (r.status != 200) {
@@ -354,10 +381,11 @@ wk_queue wk_queue_client(const char *address) {
 /* One call to the queue; true with *r (free it) when it answered 200. */
 static bool queue_call(const wk_queue *q, const char *method, const char *path, const wk_header *headers,
                        size_t count, const void *body, size_t body_len, wk_call_response *r, wk_queue_error *err) {
-  if (!wk_call_with_headers(q->address, method, path, headers, count, body, body_len, r)) {
+  char failure[512];
+  if (!wk_call_known(q->address, method, path, headers, count, body, body_len, r, failure, sizeof failure)) {
     if (err) {
       queue_fail(err, WK_QUEUE_CALL, 0);
-      wk_call_failure(err->message, sizeof err->message, q->address);
+      snprintf(err->message, sizeof err->message, "%s", failure);
     }
     return false;
   }

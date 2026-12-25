@@ -2,7 +2,7 @@
 // `actors.call`, as the Rust SDK's `db::Client`. No storage import, so the
 // unit tests run it under node against fake actors.
 
-import { call } from "./call";
+import { callKnown } from "./call";
 import { rowObject } from "./sql-value";
 import {
   DbError,
@@ -52,7 +52,7 @@ export class Client {
 
   private send(path: string, statements: readonly Statement[]): Outcome[] {
     const body = new TextEncoder().encode(encodeRequest(statements));
-    const r = call(this.address, "POST", path, [["content-type", "application/json"]], body);
+    const r = callKnown(this.address, "POST", path, [["content-type", "application/json"]], body);
     if ("error" in r) throw new DbError("call", r.error);
     return decodeReply(r.reply.status, r.reply.body, statements);
   }

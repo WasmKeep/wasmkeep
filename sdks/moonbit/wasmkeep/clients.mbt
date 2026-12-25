@@ -45,8 +45,8 @@ pub(all) suberror ClientError {
   Unknown
   /// The workflow instance has finished, so it takes no more events.
   Finished
-  /// The call itself failed: the outcome of a write is then not known (it
-  /// may have applied).
+  /// The call itself failed, or the host answered that the request may have
+  /// run: the outcome of a write is then not known (it may have applied).
   CallFailed(String)
   /// An unexpected status (the status, then the message); a malformed reply
   /// counts as status 200.
@@ -73,7 +73,8 @@ pub impl Show for ClientError with output(self, logger) {
 
 ///|
 /// Calls address; a failed call raises CallFailed, worded as the Rust SDK's
-/// wire::call.
+/// wire::call. An answer of unknown outcome is a failed call too, not the
+/// callee's refusal.
 fn call_actor(
   address : String,
   verb : String,
@@ -83,7 +84,14 @@ fn call_actor(
 ) -> (Int, Bytes) raise ClientError {
   let req : @actors.Request = { method_: verb, path, headers, body: body.to_fixedarray() }
   match @actors.call(address, req) {
-    Ok(r) => (r.status.reinterpret_as_int(), Bytes::from_array(r.body[:]))
+    Ok(r) => {
+      let status = r.status.reinterpret_as_int()
+      let body = Bytes::from_array(r.body[:])
+      if status != 200 && @wire.outcome_unknown(r.headers) {
+        raise CallFailed("call to \{address} answered \{status} of unknown outcome: \{@wire.lossy(body)}")
+      }
+      (status, body)
+    }
     Err(InvalidAddress(s)) => raise CallFailed("invalid address \{address}: \{s}")
     Err(Reentrant) => raise CallFailed("call to \{address} would re-enter an actor already in this call chain")
     Err(TooLarge) => raise CallFailed("call to \{address}: body too large")

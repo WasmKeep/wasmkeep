@@ -152,7 +152,8 @@ pub enum Error {
     KeyTooLong,
     /// The shard's database refused the operation.
     Storage(String),
-    /// The call to the shard failed: the outcome of a write is then not
+    /// The call to the shard failed, or the host answered that the request
+    /// may have run: the outcome of a write is then not
     /// known (it may have applied). Re-read before retrying a conditional
     /// write.
     Call(String),
@@ -171,7 +172,7 @@ impl fmt::Display for Error {
             Error::Storage(m) => write!(f, "storage: {m}"),
             Error::Call(m) => f.write_str(m),
             Error::Refused(s, m) => write!(f, "shard answered {s}: {m}"),
-            Error::Closed => f.write_str("closed: the key's range is being moved"),
+            Error::Closed => f.write_str("closed: the key's range is moving; try again"),
         }
     }
 }
@@ -228,7 +229,7 @@ impl ClientIo for HostIo {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<crate::actors::Response, String> {
-        wire::call(address, method, path, headers, body)
+        wire::call_known(address, method, path, headers, body)
     }
     fn now_ms(&mut self) -> u64 {
         now_ms()
@@ -459,7 +460,7 @@ impl Client {
         let mut pages = Vec::new();
         for index in 0..self.shards {
             let address = format!("{}/{}", self.class, shard_name(index));
-            let response = wire::call(&address, "GET", path.clone(), Vec::new(), Vec::new())
+            let response = wire::call_known(&address, "GET", path.clone(), Vec::new(), Vec::new())
                 .map_err(Error::Call)?;
             if response.status != 200 {
                 return Err(refused(response.status, &response.body));
@@ -562,8 +563,9 @@ impl MapClient {
             self.retry_for_ms,
             &mut io,
             |target| {
-                let r = wire::call(target, method, path.clone(), headers.clone(), body.to_vec())
-                    .map_err(Error::Call)?;
+                let r =
+                    wire::call_known(target, method, path.clone(), headers.clone(), body.to_vec())
+                        .map_err(Error::Call)?;
                 if let Some((answer, hint)) = parse_refusal(r.status, &r.body) {
                     return Ok(Reply::Refused(answer, hint));
                 }

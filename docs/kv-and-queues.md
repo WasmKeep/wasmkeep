@@ -855,7 +855,9 @@ The differences from Rust:
   calling, the call's write stays: treat it as a side effect, like
   outbound HTTP.
 - **A failed call is ambiguous.** `Error::Call` on a write or a send means
-  it may have applied. Re-read before retrying a compare-and-set; a send
+  it may have applied: the call failed or timed out, or the host answered
+  for it with `x-wasmkeep-outcome: unknown` (its node was lost under the
+  request). `Refused` means it did not. Re-read before retrying a compare-and-set; a send
   retried after a lost reply may queue the message twice.
 - **At-least-once delivery.** A message may be delivered again after a
   lost ack, a lease that ran out, a failed push call or a failover, with

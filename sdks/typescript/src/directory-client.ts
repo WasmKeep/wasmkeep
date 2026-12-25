@@ -1,4 +1,4 @@
-import { call } from "./call";
+import { callKnown } from "./call";
 import { Reader, Writer, toBytes } from "./wire";
 import { PREFIX, DirectoryError, decodeMap, encodeChange, readEntry, number, end, targetMeta, type Map, type Entry, type Change } from "./directory-state";
 /** Reaches one directory actor. No lookup cache. Retry the latest change
@@ -6,7 +6,7 @@ import { PREFIX, DirectoryError, decodeMap, encodeChange, readEntry, number, end
 export class Client {
     constructor(readonly address: string) { }
     private call(op: string, body: Uint8Array = new Uint8Array()): Uint8Array {
-        const result = call(this.address, "POST", PREFIX + op, [], body);
+        const result = callKnown(this.address, "POST", PREFIX + op, [], body);
         if ("error" in result)
             throw new Error(result.error);
         const { status, body: reply } = result.reply;

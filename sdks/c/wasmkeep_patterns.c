@@ -186,9 +186,7 @@ static void put_hi(wk_writer *w, uint64_t hi, bool unbounded) {
 /* One call; on failure *failure (WK 512) says why, worded as the Rust SDK's. */
 static bool call(const char *address, const char *method, const char *path, const wk_header *headers, size_t count,
                  const void *body, size_t len, wk_call_response *out, char *failure, size_t size) {
-  if (wk_call_with_headers(address, method, path, headers, count, body ? body : "", body ? len : 0, out)) return true;
-  wk_call_failure(failure, size, address);
-  return false;
+  return wk_call_known(address, method, path, headers, count, body ? body : "", body ? len : 0, out, failure, size);
 }
 
 /* ----------------------------------------------------------- directory */
@@ -490,17 +488,6 @@ bool wk_aggregate_next_leaf(const wk_aggregate *a, uint64_t p, const char *first
   return strcmp(out, first) != 0;
 }
 
-static bool header_is(wk_bytes name, const char *want) {
-  size_t n = strlen(want);
-  if (name.len != n) return false;
-  for (size_t i = 0; i < n; i++) {
-    char c = name.ptr[i];
-    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    if (c != want[i]) return false;
-  }
-  return true;
-}
-
 /* A call's answer as the client reports it, and whether an add tries the
  * next leaf after it: only when the leaf never ran the add (its queue was
  * full, or it refused the add before writing it). An answer the host marks
@@ -511,20 +498,15 @@ static bool agg_attempt(const char *address, const char *op, const void *body, s
   char path[64], failure[512], text[512];
   snprintf(path, sizeof path, WK_AGGREGATE_PREFIX "%s", op);
   *next = false;
-  if (!call(address, "POST", path, NULL, 0, body, len, r, failure, sizeof failure)) {
+  if (!wk_call_with_headers(address, "POST", path, NULL, 0, body ? body : "", body ? len : 0, r)) {
+    wk_call_failure(failure, sizeof failure, address);
     char overloaded[WK_SHARD_ADDRESS_LEN + 64];
     snprintf(overloaded, sizeof overloaded, "call to %s failed: callee overloaded", address);
     *next = strcmp(failure, overloaded) == 0;
     agg_fail(err, WK_AGGREGATE_CALL, failure);
     return false;
   }
-  bool unknown = false;
-  for (size_t i = 0; i < wk_call_response_header_count(r); i++) {
-    wk_bytes name, value;
-    if (wk_call_response_header(r, i, &name, &value) && header_is(name, "x-wasmkeep-outcome") && value.len == 7 &&
-        memcmp(value.ptr, "unknown", 7) == 0)
-      unknown = true;
-  }
+  bool unknown = wk_outcome_unknown(r);
   uint16_t status = r->status;
   if (status == 200 || status == 204) return true;
   lossy(text, sizeof text, r->body.ptr, r->body.len);

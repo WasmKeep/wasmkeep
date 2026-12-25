@@ -205,7 +205,7 @@ async fn aggregation_tree_real_node_and_persisted_outbox_restart() {
         loop {
             let r = request(addr, "/actor/driver/control/test/result").await.1;
             if r != "pending" {
-                assert!(r.contains("Conflict"), "{r}");
+                assert!(r.contains("conflict"), "{r}");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

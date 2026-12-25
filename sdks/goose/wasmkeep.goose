@@ -92,10 +92,15 @@ fn query(sql: const u8[:], a, b) -> Rows { bind(a); bind(b); return query(sql); 
 fn query(sql: const u8[:], a, b, c) -> Rows { bind(a); bind(b); bind(c); return query(sql); }
 fn query(sql: const u8[:], a, b, c, d) -> Rows { bind(a); bind(b); bind(c); bind(d); return query(sql); }
 
-// The first column of the first row; 0 without a row.
-fn query_int(sql: const u8[:]) -> i64 { return query(sql).int(0, 0); }
-fn query_int(sql: const u8[:], a) -> i64 { return query(sql, a).int(0, 0); }
-fn query_int(sql: const u8[:], a, b) -> i64 { return query(sql, a, b).int(0, 0); }
+// The first column of the first row. A query that failed or gave no row ends
+// the event: use try_query where a row can be missing.
+fn query_int(sql: const u8[:]) -> i64 { return query(sql).first_int(); }
+fn query_int(sql: const u8[:], a) -> i64 { return query(sql, a).first_int(); }
+fn query_int(sql: const u8[:], a, b) -> i64 { return query(sql, a, b).first_int(); }
+fn first_int(r: Rows) -> i64 {
+    if r.rows() == 0 { abort("query_int failed: internal: query returned no rows"); }
+    return r.int(0, 0);
+}
 
 extern fn row_count(set: u32) -> u32 = "wk_flat_row_count";
 extern fn column_count(set: u32) -> u32 = "wk_flat_column_count";

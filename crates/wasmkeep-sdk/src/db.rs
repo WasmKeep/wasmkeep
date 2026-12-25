@@ -243,7 +243,7 @@ impl Client {
     fn send(&self, path: &str, statements: &[Statement]) -> Result<Vec<Outcome>, Error> {
         let body = encode_request(statements).into_bytes();
         let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-        let response = wire::call(&self.address, "POST", path.to_owned(), headers, body)
+        let response = wire::call_known(&self.address, "POST", path.to_owned(), headers, body)
             .map_err(Error::Call)?;
         decode_reply(response.status, &response.body, statements)
     }

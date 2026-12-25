@@ -36,7 +36,8 @@ export interface State {
     lastResult?: Uint8Array;
 }
 export class DirectoryError extends Error {
-    constructor(readonly status: number, message: string, readonly version?: bigint) { super(message); this.name = "DirectoryError"; }
+    /** What the directory said, or why its answer cannot be read. */
+    constructor(readonly status: number, readonly detail: string, readonly version?: bigint) { super(`directory ${status}: ${detail}`); this.name = "DirectoryError"; }
 }
 export function invalid(): never { throw new DirectoryError(400, "invalid directory request or reply"); }
 export function targetMeta(target: string, meta: Uint8Array): void {

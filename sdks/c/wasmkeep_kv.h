@@ -70,7 +70,8 @@ typedef enum wk_kv_error_kind {
   WK_KV_KEY_TOO_LONG,
   /* The shard's database refused the operation. */
   WK_KV_STORAGE,
-  /* The call to the shard failed: the outcome of a write is then not known
+  /* The call to the shard failed, or the host answered that the request may
+   * have run: the outcome of a write is then not known
    * (it may have applied). Re-read before retrying a conditional write. */
   WK_KV_CALL,
   /* The shard answered with an unexpected status (`status`); a malformed

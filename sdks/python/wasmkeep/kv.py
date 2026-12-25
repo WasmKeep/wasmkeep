@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import shard
 from .directory import point
-from ._call import CallFailed, call, call_with_headers
+from ._call import CallFailed, call, call_known
 from .wire import (
     MAX_KEY_LEN,
     READ_CACHE_BYTES,
@@ -76,7 +76,8 @@ class KvError(Exception):
       it expected none);
     - "key-too-long": the key is longer than `MAX_KEY_LEN` bytes;
     - "storage": the shard's database refused the operation;
-    - "call": the call to the shard failed. The outcome of a write is then
+    - "call": the call to the shard failed, or the host answered that the
+      request may have run. The outcome of a write is then
       not known (it may have applied): re-read before retrying a conditional
       write;
     - "refused": the shard answered with an unexpected `status`;
@@ -422,7 +423,7 @@ class MapClient:
 
         def attempt(target: str):
             try:
-                status, answer_headers, reply = call_with_headers(target, method, path, headers, body)
+                status, answer_headers, reply = call_known(target, method, path, headers, body)
             except CallFailed as e:
                 # The request may have run: never sent again.
                 raise KvError("call", str(e)) from None

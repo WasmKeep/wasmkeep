@@ -27,8 +27,8 @@ Conventions, as in the rest of the SDK:
   as in the Rust SDK) and `lastErrorKind()`: "conflict" (a conditional
   write found another version), "key-too-long" (over `maxKeyLen` bytes),
   "unknown" (no such workflow instance), "finished" (the instance takes no
-  more events), "call" (the call itself failed: the outcome of a write is
-  then not known) or "refused" (an unexpected status or a malformed reply).
+  more events), "call" (the call itself failed, or the host answered that
+  the request may have run: the outcome of a write is then not known) or "refused" (an unexpected status or a malformed reply).
 - Keys are bytes (`const(char)[]`, any bytes); values and bodies take
   `const(char)[]` or `const(ubyte)[]`.
 - What an operation returns lives until the current event ends, like the
@@ -83,13 +83,23 @@ private const(char)[] join(Args...)(Args parts) {
 }
 
 /// Calls address; on a failed call sets lastError (kind "call") worded as
-/// the Rust SDK's wire::call and returns false.
+/// the Rust SDK's wire::call and returns false. An answer of unknown outcome
+/// is a failed call too, not the callee's refusal.
 private bool callActor(const(char)[] address, const(char)[] method, const(char)[] path,
         const(Header)[] headers, const(void)[] body, out CallResponse r) {
     r = call(address, method, path, cast(const(ubyte)[]) body, headers);
-    if (r.ok) return true;
-    const kind = lastErrorKind(), detail = lastError();
     const a = cast(int) address.length;
+    if (r.ok) {
+        if (r.status != 200) foreach (h; r.headers) {
+            if (!marksUnknown(h.name, h.value)) continue;
+            auto said = trimmed(r.body);
+            failWith("call", "call to %.*s answered %u of unknown outcome: %.*s", a, address.ptr, cast(uint) r.status,
+                cast(int) said.length, said.ptr);
+            return false;
+        }
+        return true;
+    }
+    const kind = lastErrorKind(), detail = lastError();
     if (kind == "invalid-address")
         failWith("call", "invalid address %.*s: %.*s", a, address.ptr, cast(int) detail.length, detail.ptr);
     else if (kind == "reentrant")

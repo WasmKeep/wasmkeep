@@ -176,6 +176,15 @@ pub fn utf8_valid(data : Bytes) -> Bool {
 }
 
 ///|
+/// Whether an answer's headers mark its outcome unknown: any
+/// `x-wasmkeep-outcome` header (in any case) whose value is `unknown`. The
+/// host sets it on an answer it made itself for a request that may have run,
+/// and takes it from an actor's.
+pub fn outcome_unknown(headers : Array[(String, String)]) -> Bool {
+  headers.iter().any(fn(h) { h.0.to_lower() == "x-wasmkeep-outcome" && h.1 == "unknown" })
+}
+
+///|
 /// A refusal's text: the body as UTF-8 (invalid bytes replaced), trimmed.
 pub fn lossy(body : Bytes) -> String {
   @utf8.decode_lossy(body).trim(chars=" \t\n\r\u{0c}\u{0b}").to_string()

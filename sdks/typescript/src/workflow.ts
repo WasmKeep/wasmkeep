@@ -34,7 +34,7 @@
  */
 
 import { getRandomBytes } from "wasi:random/random@0.2.12";
-import { call } from "./call";
+import { callKnown } from "./call";
 import * as wkAlarms from "wasmkeep:actor/alarms@0.2.0";
 // The host's modules themselves, not `./index`: the runner's tests run it
 // under node (test/workflow-runner.test.ts).
@@ -697,7 +697,7 @@ export class Client {
   constructor(private readonly cls: string) {}
 
   private request(id: string, method: string, path: string, body: Uint8Array): Uint8Array {
-    const r = call(`${this.cls}/${id}`, method, path, [], body);
+    const r = callKnown(`${this.cls}/${id}`, method, path, [], body);
     if ("error" in r) throw new WorkflowError("call", r.error);
     switch (r.reply.status) {
       case 200:
@@ -713,7 +713,7 @@ export class Client {
 
   private status_(body: Uint8Array): Status {
     const s = decodeStatus(body);
-    if (!s) throw new WorkflowError("refused", "malformed status");
+    if (!s) throw new WorkflowError("refused", "refused (200): malformed status");
     return s;
   }
 

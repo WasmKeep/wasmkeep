@@ -204,6 +204,9 @@ Among them:
   actor and in that of a server. Each SDK also has all of them.
 - A WebSocket message that was not queued has a reason: the connection is gone, or its client reads too
   slowly. Broadcasts skip both.
+- The clients of the patterns give each error one kind and one text. `refused` means that the request was
+  not carried out; `call` that it may have been.
+- An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
 

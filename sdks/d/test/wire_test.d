@@ -352,7 +352,16 @@ void workflowStatus() {
     bad.release();
 }
 
+/// The host's mark on an answer whose request may have run, in any case.
+void testUnknownOutcome() {
+    check(marksUnknown("x-wasmkeep-outcome", "unknown"));
+    check(marksUnknown("X-WasmKeep-Outcome", "unknown"));
+    check(!marksUnknown("x-wasmkeep-outcome", "known"));
+    check(!marksUnknown("x-wasmkeep-outcomes", "unknown"));
+}
+
 extern (C) int main() {
+    testUnknownOutcome();
     framing();
     shardHash();
     expectations();

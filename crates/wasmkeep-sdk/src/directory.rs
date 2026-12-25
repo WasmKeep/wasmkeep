@@ -119,9 +119,28 @@ pub enum Error {
     Storage(String),
     Call(String),
 }
+impl Error {
+    /// What a directory says in the body of its refusal.
+    #[cfg(feature = "actor")]
+    fn said(&self) -> &str {
+        match self {
+            Self::NotFound => "no such map",
+            Self::Forbidden => "not the owner",
+            Self::Conflict(_) => "version conflict",
+            Self::Invalid(m) | Self::Storage(m) | Self::Call(m) => m,
+        }
+    }
+}
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        let refused = "directory refused request";
+        match self {
+            Self::NotFound => write!(f, "directory 404: {refused}"),
+            Self::Forbidden => write!(f, "directory 403: {refused}"),
+            Self::Conflict(_) => write!(f, "directory 409: {refused}"),
+            Self::Invalid(m) => write!(f, "directory 400: {m}"),
+            Self::Storage(m) | Self::Call(m) => f.write_str(m),
+        }
     }
 }
 impl std::error::Error for Error {}
@@ -584,6 +603,23 @@ fn decode_change(operation: &str, r: &mut Reader<'_>) -> Result<Change, Error> {
 pub struct Client {
     address: String,
 }
+/// A directory's answer: its body, or its refusal.
+pub(crate) fn answered(r: crate::actors::Response) -> Result<Vec<u8>, Error> {
+    match r.status {
+        200 => Ok(r.body),
+        400 => Err(Error::Invalid("directory refused request".into())),
+        403 => Err(Error::Forbidden),
+        404 => Err(Error::NotFound),
+        409 => Err(Error::Conflict(
+            Reader::new(&r.body).u64().ok_or_else(invalid)?,
+        )),
+        _ => Err(Error::Call(format!(
+            "directory answered {}: {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+        ))),
+    }
+}
 impl Client {
     pub fn new(address: impl Into<String>) -> Self {
         Self {
@@ -591,21 +627,9 @@ impl Client {
         }
     }
     fn call(&self, op: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let r = wire::call(&self.address, "POST", format!("{PREFIX}{op}"), vec![], body)
+        let r = wire::call_known(&self.address, "POST", format!("{PREFIX}{op}"), vec![], body)
             .map_err(Error::Call)?;
-        match r.status {
-            200 => Ok(r.body),
-            403 => Err(Error::Forbidden),
-            404 => Err(Error::NotFound),
-            409 => Err(Error::Conflict(
-                Reader::new(&r.body).u64().ok_or_else(invalid)?,
-            )),
-            _ => Err(Error::Call(format!(
-                "directory answered {}: {}",
-                r.status,
-                String::from_utf8_lossy(&r.body)
-            ))),
-        }
+        answered(r)
     }
     /// Creates the map durably, or returns its current map if already owned.
     pub fn create(&self, target: &str, meta: &[u8]) -> Result<Map, Error> {
@@ -1114,7 +1138,7 @@ pub mod handler {
                     Error::Invalid(_) => 400,
                     _ => 500,
                 };
-                (status, e.to_string().into_bytes())
+                (status, e.said().as_bytes().to_vec())
             }
         };
         crate::http::respond(out, status, "application/octet-stream", &body);

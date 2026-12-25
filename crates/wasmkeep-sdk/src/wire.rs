@@ -132,7 +132,11 @@ pub(crate) fn call(
             body,
         },
     )
-    .map_err(|e| match e {
+    .map_err(|e| call_failed(address, e))
+}
+
+pub(crate) fn call_failed(address: &str, e: actors::CallError) -> String {
+    match e {
         actors::CallError::InvalidAddress(m) => format!("invalid address {address}: {m}"),
         actors::CallError::Reentrant => {
             format!("call to {address} would re-enter an actor already in this call chain")
@@ -140,7 +144,42 @@ pub(crate) fn call(
         actors::CallError::TooLarge => format!("call to {address}: body too large"),
         actors::CallError::Timeout => format!("call to {address} timed out"),
         actors::CallError::Failed(m) => format!("call to {address} failed: {m}"),
-    })
+    }
+}
+
+/// Whether an answer's headers mark its outcome unknown: any
+/// `x-wasmkeep-outcome` header (in any case) whose value is `unknown`,
+/// wherever it is among them. The host sets it on an answer it made itself
+/// for a request that may have run, and takes it from an actor's.
+pub(crate) fn outcome_unknown(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("x-wasmkeep-outcome") && v == "unknown")
+}
+
+/// An answer of unknown outcome as what it is to a client: a call that
+/// failed, not the callee's refusal.
+pub(crate) fn known(address: &str, r: actors::Response) -> Result<actors::Response, String> {
+    if r.status == 200 || !outcome_unknown(&r.headers) {
+        return Ok(r);
+    }
+    Err(format!(
+        "call to {address} answered {} of unknown outcome: {}",
+        r.status,
+        String::from_utf8_lossy(&r.body).trim()
+    ))
+}
+
+/// [`call`], for the clients: `Ok` is the callee's own answer, or the host's
+/// for a request that did not run ([`known`]).
+pub(crate) fn call_known(
+    address: &str,
+    method: &str,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> Result<actors::Response, String> {
+    known(address, call(address, method, path, headers, body)?)
 }
 
 /// The caller's address (`tenant/class/name`) when the request came from

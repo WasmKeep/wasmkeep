@@ -229,6 +229,17 @@ impl ClientIo for FakeIo {
     }
 }
 
+impl Client {
+    /// What a put says of this answer (`client_error_tests`).
+    pub(crate) fn put_answered(
+        &self,
+        r: Result<crate::actors::Response, String>,
+    ) -> Result<u64, Error> {
+        let mut io = FakeIo([r].into());
+        self.put_on(&mut io, b"k", b"v", PutOptions::default())
+    }
+}
+
 #[test]
 fn every_write_drops_the_shared_cached_entry() {
     let mut io = FakeIo(Default::default());

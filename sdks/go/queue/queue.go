@@ -47,7 +47,8 @@ type Kind uint8
 const (
 	// Storage: the queue's database refused the operation.
 	Storage Kind = iota + 1
-	// Call: the call to the queue failed. For a send, the message may or
+	// Call: the call to the queue failed, or the host answered that the
+	// request may have run. For a send, the message may or
 	// may not be queued.
 	Call
 	// Refused: the queue answered with an unexpected status.

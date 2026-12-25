@@ -203,7 +203,6 @@ impl Actor for TestActor {
         ] {
             storage::exec(sql, &[]).map_err(|e| e.to_string())?;
         }
-        script::init();
         keep_told("init");
         // Actors named alarm-on-init... set an alarm from on-init, 1.5 s out.
         if actors::self_address().name.starts_with("alarm-on-init") && alarms::get_alarm().is_none()
@@ -322,7 +321,6 @@ impl Actor for TestActor {
             return Err("failing on purpose".into());
         }
         storage::exec("INSERT INTO fired VALUES (?1)", &params![now]).map_err(|e| e.to_string())?;
-        script::alarm();
         let left = get("on_alarm_left");
         if left > 0 {
             set("on_alarm_left", left - 1);

@@ -20,7 +20,7 @@
  * @module
  */
 
-import { call } from "./call";
+import { callKnown } from "./call";
 import { MapClient } from "./kv-map-client";
 export { MapClient, type Answered, type MapEntry, type MapExpect, type MapPutOptions } from "./kv-map-client";
 export { READ_CACHE_BYTES, READ_CACHE_ENTRIES } from "./wire";
@@ -73,7 +73,8 @@ export interface PutOptions {
  *   it expected none);
  * - `key-too-long`: the key is longer than `MAX_KEY_LEN` bytes;
  * - `storage`: the shard's database refused the operation;
- * - `call`: the call to the shard failed. The outcome of a write is then
+ * - `call`: the call to the shard failed, or the host answered that the
+ *   request may have run. The outcome of a write is then
  *   not known (it may have applied): re-read before retrying a conditional
  *   write;
  * - `refused`: the shard answered with an unexpected `status`. */
@@ -87,7 +88,7 @@ export class KvError extends Error {
   constructor(kind: KvError["kind"], detail = "", status?: number) {
     super(
       kind === "closed"
-        ? "closed: the key range stayed unavailable"
+        ? "closed: the key's range is moving; try again"
         : kind === "conflict"
         ? "conflict: the key changed"
         : kind === "key-too-long"
@@ -185,7 +186,7 @@ export class Client {
   getFresh(key: string | Uint8Array): Entry | undefined {
     const k = toBytes(key);
     checkKey(k);
-    const r = call(this.address(k), "GET", `${PREFIX}/k/${hex(k)}`, [], new Uint8Array());
+    const r = callKnown(this.address(k), "GET", `${PREFIX}/k/${hex(k)}`, [], new Uint8Array());
     if ("error" in r) throw new KvError("call", r.error);
     let entry: Entry | undefined;
     if (r.reply.status === 200) {
@@ -221,7 +222,7 @@ export class Client {
     if (options.ttlMs !== undefined) headers.push([TTL, toU64(options.ttlMs).toString()]);
     this.invalidate(k);
     const sent = Date.now();
-    const r = call(this.address(k), "PUT", `${PREFIX}/k/${hex(k)}`, headers, v);
+    const r = callKnown(this.address(k), "PUT", `${PREFIX}/k/${hex(k)}`, headers, v);
     if ("error" in r) throw new KvError("call", r.error);
     if (r.reply.status === 200) {
       const raw = new Reader(r.reply.body).u64();
@@ -252,7 +253,7 @@ export class Client {
     checkKey(k);
     const headers: [string, string][] = [[EXPECT, encodeExpect(expect)]];
     this.invalidate(k);
-    const r = call(this.address(k), "DELETE", `${PREFIX}/k/${hex(k)}`, headers, new Uint8Array());
+    const r = callKnown(this.address(k), "DELETE", `${PREFIX}/k/${hex(k)}`, headers, new Uint8Array());
     if ("error" in r) throw new KvError("call", r.error);
     if (r.reply.status === 200) {
       const removed = new Reader(r.reply.body).u64();
@@ -274,7 +275,7 @@ export class Client {
     if (after !== undefined) path += `&after=${hex(toBytes(after))}`;
     const pages: Uint8Array[][] = [];
     for (let index = 0; index < this.shards; index++) {
-      const r = call(`${this.class}/${shardName(index)}`, "GET", path, [], new Uint8Array());
+      const r = callKnown(`${this.class}/${shardName(index)}`, "GET", path, [], new Uint8Array());
       if ("error" in r) throw new KvError("call", r.error);
       if (r.reply.status !== 200) throw refused(r.reply.status, r.reply.body);
       const keys = decodeKeys(r.reply.body);
