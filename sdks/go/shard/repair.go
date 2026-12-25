@@ -680,14 +680,18 @@ func repairRun(names Names, io repairIo) (Report, error) {
 				// 0.19, or in TypeScript, does not notice that it was put back, and would give
 				// a number a second time. The counters alone, which change nothing if they
 				// are high enough.
+				// Then the report is read again: a part can be put back
+				// meanwhile, and the answer is from after the last step.
+				if last != "" {
+					return report, nil
+				}
 				for _, s := range steps {
-					if last == "" {
-						if err := io.apply(s); err != nil {
-							return Report{}, err
-						}
+					if err := io.apply(s); err != nil {
+						return Report{}, err
 					}
 				}
-				return report, nil
+				last = "raised"
+				continue
 			}
 		}
 		if err != nil {

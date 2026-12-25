@@ -626,10 +626,15 @@ func TestRepairLoopOnACleanReport(t *testing.T) {
 	if err != nil || strings.Join(r.applied, ";") != want || len(r.reports) != 0 || len(last.Shards) != 2 || last.Shards[1].Change != nil {
 		t.Fatalf("acting: %v %q %d", err, r.applied, len(r.reports))
 	}
-	// Raise only: applied once, and the report returned.
-	r, _, err = loop([]string{cleanRaise}, nil)
-	if err != nil || strings.Join(r.applied, ";") != "raise op=1 shard=2" {
+	// Raise only: applied once, and the report read again after it.
+	r, _, err = loop([]string{cleanRaise, cleanRaise}, nil)
+	if err != nil || strings.Join(r.applied, ";") != "raise op=1 shard=2" || len(r.reports) != 0 {
 		t.Fatalf("raise only: %v %q", err, r.applied)
+	}
+	// What happened meanwhile is in it, and the repair goes on.
+	r, _, err = loop([]string{cleanRaise, cleanActing, cleanRaise}, nil)
+	if err != nil || strings.Join(r.applied, ";") != "raise op=1 shard=2;raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6" || len(r.reports) != 0 {
+		t.Fatalf("meanwhile: %v %q", err, r.applied)
 	}
 	// A refused plan: returned, nothing applied.
 	r, last, err = loop([]string{cleanRefused}, nil)

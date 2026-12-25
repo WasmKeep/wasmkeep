@@ -44,9 +44,11 @@ fn seeds_from(from: u64, n: u64) -> std::ops::Range<u64> {
 ///   had met. The first shard put back to before it served; a call lost in such a
 ///   shard's first alarm; a policy's change towards the third shard, put back; and a
 ///   policy that filled the time in which the operator waited.
-const FAILED: [u64; 9] = [
+/// - 8100034, 8100586: a part put back after the last `check` of a repair and before
+///   its last step, the counters: it ended with that `check`, clean and with no list.
+const FAILED: [u64; 11] = [
     7_600_030, 7_600_377, 7_900_014, 7_600_012, 7_800_023, 7_800_139, 8_600_230, 8_600_127,
-    7_800_318,
+    7_800_318, 8_100_034, 8_100_586,
 ];
 /// Those, but in a run that names its own seeds.
 fn failed() -> impl Iterator<Item = u64> {
