@@ -40,7 +40,8 @@
   them. The node that holds such writes now brings them into the bucket by itself,
   about a minute after the owner is gone. On 0.19.0, call each actor once that
   `wasmkeep cluster verify` names as waiting.
-**The first three are about sharded maps with classes in TypeScript.** They hold only when every shard of the map runs a
+
+**Sharded maps (preview).** The first three are about classes in TypeScript. They hold only when every shard of the map runs a
 class built with this version: build and deploy it, and only then restore a part of the map.
 
 - **A shard written in TypeScript no longer deletes rows because its change "has ended".** During a split or
