@@ -490,7 +490,7 @@ impl ObjectStoreBucket {
     /// # Errors
     ///
     /// [`BucketError::Conflict`]: another body is there. [`BucketError::Unavailable`]:
-    /// it may have been written or not.
+    /// it may have been written or not, and may still land.
     pub async fn create_request(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
         match self.put_mode(key, body.clone(), PutMode::Create).await {
             Ok(_) => Ok(()),

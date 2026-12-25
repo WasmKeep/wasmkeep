@@ -402,7 +402,15 @@ pub(super) fn actor_delete_on(
             !rt.block_on(keys.list_keys(&history))?.is_empty(),
             "no such actor: {actor} has nothing in the bucket (nothing was written)"
         );
-        rt.block_on(keys.create_request(&key, Vec::new()))?;
+        // Before the request is filed: it may stand though the write of it fails.
+        println!("Operation ID: {id}");
+        rt.block_on(crate::file_request(&keys, &key, &[]))
+            .with_context(|| {
+                format!(
+                    "writing the delete request got no answer. It may have been filed, and \
+                     {actor} be deleted: run this command again with --resume {id} to see"
+                )
+            })?;
 
         // Deleted meanwhile (ADR 0028): the request is taken back.
         if let Err(e) = rt.block_on(refuse_deleted_async(&app_store, &app_prefix, &tenant, &app)) {
@@ -412,8 +420,9 @@ pub(super) fn actor_delete_on(
         // Nodes list the requests when `control/changed` changes (ADR 0014,
         // amendment of 2026-11-14).
         rt.block_on(announce_intent_async(&keys));
+    } else {
+        println!("Operation ID: {id}");
     }
-    println!("Operation ID: {id}");
     let written = listed(&keys)?
         .into_iter()
         .find(|(k, _)| *k == key)
