@@ -99,6 +99,9 @@ impl World {
         }
     }
 }
+/// A row beside the map: its shard, the one that the map names, the key, and when it
+/// expires.
+type Beside = (u64, u64, Vec<u8>, Option<u64>);
 /// Every shard's ranges, live and in its bucket.
 type Ranges = Vec<[Vec<Range>; 2]>;
 fn ranges_of(w: &World) -> Ranges {
@@ -223,12 +226,18 @@ fn world_at(
     w
 }
 
+thread_local! {
+    /// The steps of the last repair, with the one that a cut kept back.
+    pub(super) static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
 /// The repair's loop over the model: `check` through the handlers, each
 /// step a call, each wait one alarm with the invariant after it.
 pub(super) struct Io<'w> {
     w: &'w World,
     waits: usize,
     pub(super) steps: Vec<String>,
+    /// How many of them were taken before this call.
+    begun: usize,
     /// The ranges after the restore: a repair never has two shards serve a
     /// point that one served then.
     baseline: Ranges,
@@ -243,6 +252,24 @@ impl Io<'_> {
         assert!(new.is_empty(), "{new:x?} served by two ({context})");
     }
 }
+/// A repair, by as many calls as it takes when each has time for `CALL` steps.
+fn in_calls(names: &Names, io: &mut Io<'_>, accepted: &[newer::Newer]) -> Result<Report, Error> {
+    let mut after = Vec::new();
+    // Far more than any repair here has steps: one that goes on for ever fails.
+    for _ in 0..200 {
+        io.begun = io.steps.len();
+        match repair::run_on(names, io, accepted, &after)? {
+            repair::End::Done(report) => return Ok(*report),
+            repair::End::Again { waits, .. } if CALL.with(Cell::get) == 0 => {
+                return Err(Error::NotBuilt(waits));
+            }
+            repair::End::Again { after: next, .. } => after = next,
+        }
+        let done = io.steps.len() - io.begun;
+        assert!(done <= CALL.with(Cell::get), "a step after its time");
+    }
+    panic!("a repair in parts never ends: {:?}", io.steps)
+}
 /// An operator who exports what the list names, and goes on with it.
 fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
     let names = Names::new("kv", "m");
@@ -253,7 +280,7 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
     };
     let (first, parts) = (unconfirmed(io.w), io.w.incarnations());
     for _ in 0..6 {
-        match repair::run(&names, io, &accepted) {
+        match in_calls(&names, io, &accepted) {
             Err(Error::Newer(list, _)) => {
                 // Once the keeper is confirmed, the shards serve what the map gives
                 // them: what they stand beside was shown before that.
@@ -263,6 +290,14 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
                     "SHOWN AFTER THE KEEPER WAS CONFIRMED: {list:?} after {:?}",
                     io.steps
                 );
+                // What the repair itself did since makes no other list.
+                let but_map = |n: &newer::Newer| newer::Newer {
+                    map: 0,
+                    ..n.clone()
+                };
+                let twice = |n: &&newer::Newer| accepted.iter().any(|a| but_map(a) == but_map(n));
+                let twice: Vec<_> = list.iter().filter(twice).collect();
+                assert!(twice.is_empty(), "accepted, and shown again: {twice:?}");
                 io.w.accepted.borrow_mut().extend(list.clone());
                 accepted.extend(list);
             }
@@ -286,6 +321,70 @@ impl World {
         let of = |a: &RefCell<Actor>| (a.borrow().scope, a.borrow().restores);
         let dir = (0, self.dir_restores.get());
         self.actors.values().map(of).chain([dir]).collect()
+    }
+    /// Whether the keeper answers for the map.
+    pub(super) fn confirmed(&self) -> bool {
+        let dir = &mut MDir { w: self };
+        crate::shard::keeper::trusted(&mut self.ctx(KEEPER, true), dir).unwrap_or(false)
+    }
+    /// The rows of each shard that the map gives another shard, which lacks them, or has
+    /// them under no higher number and with another value. From the rows
+    /// and the map alone, not as a repair works it out.
+    pub(super) fn beside_the_map(&self) -> Vec<Beside> {
+        let map = self.map();
+        let all: Vec<_> = (0..SHARDS).map(|n| self.held_by(&shard(n))).collect();
+        let names = Names::new("kv", "m");
+        let mut out = Vec::new();
+        for (n, rows) in (0..).zip(&all) {
+            for (k, (v, value)) in rows {
+                let to = &map.lookup(directory::point(k)).unwrap().target;
+                let named = names.shard_number(to).unwrap();
+                let there = all[named as usize].get(k);
+                let same = there.is_some_and(|(t, theirs)| t > v || theirs == value);
+                if named != n && !same {
+                    let q = "SELECT expires_at FROM wasmkeep_shard_kv WHERE key = ?1";
+                    let row = self
+                        .ctx(&shard(n), true)
+                        .query(q, &[Value::Blob(k.clone())]);
+                    let ends = node::int(row.unwrap().first().and_then(|r| r.first()));
+                    out.push((n, named, k.clone(), ends));
+                }
+            }
+        }
+        out
+    }
+    /// At the confirmation: each of those rows is on a list that an operator has
+    /// accepted, which counts exactly the ones that are there.
+    fn told_before_it_is_confirmed(&self, context: &str) {
+        let older = self.older.borrow();
+        let beside: Vec<_> = self
+            .beside_the_map()
+            .into_iter()
+            .filter(|(n, to, ..)| !older.contains(&shard(*n)) && !older.contains(&shard(*to)))
+            .collect();
+        let kept = self.report(Some(self.highest())).keeper;
+        let kept = kept.map(|k| k.accepted).unwrap_or_default();
+        let accepted = self.accepted.borrow();
+        let on = |a: &newer::Newer, (n, to, k, _): &Beside| {
+            let p = directory::point(k);
+            (a.shard, a.named) == (*n, *to) && a.lo <= p && a.hi.is_none_or(|h| p < h)
+        };
+        let exact = |a: &&newer::Newer| {
+            let lives = |r: &&Beside| r.3.is_none_or(|t| t > a.at);
+            let there = beside.iter().filter(lives).filter(|r| on(a, r)).count() as u64;
+            there == a.gone + a.older + a.other
+        };
+        let good: Vec<_> = accepted.iter().chain(&kept).filter(exact).collect();
+        let lives = |r: &&Beside| r.3.is_none_or(|t| t > self.now.get());
+        let not = beside.iter().filter(lives);
+        let not = not.filter(|r| !good.iter().any(|a| on(a, r)));
+        let not: Vec<_> = not
+            .map(|(n, to, k, _)| format!("{} of {n}, for {to}", String::from_utf8_lossy(k)))
+            .collect();
+        assert!(
+            not.is_empty(),
+            "CONFIRMED, AND NOT TOLD: {not:?} ({context}); accepted {accepted:?}"
+        );
     }
     /// After a repair that ended clean: a row that the map's shard lacks, or has
     /// under a lower number, or the same with another value, is on a shard that a
@@ -338,6 +437,7 @@ impl RepairIo for Io<'_> {
     }
     fn apply(&mut self, step: &RepairStep, of: Option<&str>) -> Result<(), Error> {
         self.steps.push(step.to_string());
+        STEPS.with_borrow_mut(|s| s.push(step.to_string()));
         let cut = CUT.with(Cell::get);
         if cut > 0 && self.steps.len() > cut {
             return Err(Error::Call("the repair was cut off".into()));
@@ -362,10 +462,15 @@ impl RepairIo for Io<'_> {
                 repair::encode_step_of(s, of).unwrap(),
             ),
         };
+        let first = op == "raise" && self.w.lives.get() && !self.w.confirmed();
         let r = self
             .w
             .deliver(DRIVER, &to, op, &body)
             .map_err(Error::Call)?;
+        if first && self.w.confirmed() {
+            self.w
+                .told_before_it_is_confirmed(&format!("{:?}", self.steps));
+        }
         self.meanwhile(&format!("after {step}"));
         match r.0 {
             200 => Ok(()),
@@ -378,12 +483,20 @@ impl RepairIo for Io<'_> {
     fn accept(&mut self, list: &[newer::Newer]) -> Result<(), Error> {
         let mut w = Writer::default();
         newer::put(&mut w, list);
-        match self.w.deliver(DRIVER, KEEPER, "accept", &w.finish()) {
+        match self
+            .w
+            .deliver(DRIVER, KEEPER, "accept-exactly", &w.finish())
+        {
             Ok((200, _)) => Ok(()),
             r => Err(Error::Call(format!("accept: {r:?}"))),
         }
     }
-    fn newer(&mut self, report: &Report, steps: &[RepairStep]) -> Result<Vec<newer::Newer>, Error> {
+    fn newer(
+        &mut self,
+        report: &Report,
+        steps: Option<&[RepairStep]>,
+        known: &[newer::Newer],
+    ) -> Result<Vec<newer::Newer>, Error> {
         if !self.w.lives.get() {
             return Ok(Vec::new());
         }
@@ -392,6 +505,7 @@ impl RepairIo for Io<'_> {
             &Names::new("kv", "m"),
             report,
             steps,
+            (known, w.now.get()),
             &mut |to, op, body| {
                 for _ in 0..20 {
                     match w.deliver(DRIVER, to, op, &body) {
@@ -408,6 +522,10 @@ impl RepairIo for Io<'_> {
                 Err(Error::Call(format!("{to} does not answer {op}")))
             },
         )
+    }
+    fn time(&mut self) -> bool {
+        let call = CALL.with(Cell::get);
+        call == 0 || self.steps.len() - self.begun < call
     }
     fn wait(&mut self) -> bool {
         self.waits += 1;
@@ -452,6 +570,7 @@ fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Er
         waits: 0,
         moved_pages: 0,
         steps: Vec::new(),
+        begun: 0,
         baseline: ranges_of(w),
     };
     let report = match accepting(&mut io) {
@@ -539,11 +658,13 @@ fn lifted(w: &World, c: &Clients, context: &str) {
 /// One repair of the held map, whatever came before.
 pub(super) fn repair_once(w: &World) -> Result<Report, Error> {
     w.set_hold(Some("m"));
+    STEPS.with_borrow_mut(Vec::clear);
     let mut io = Io {
         w,
         waits: 0,
         moved_pages: 0,
         steps: vec![],
+        begun: 0,
         baseline: ranges_of(w),
     };
     accepting(&mut io)
@@ -555,6 +676,7 @@ pub(super) fn list_of(w: &World) -> Option<String> {
         waits: 0,
         moved_pages: 0,
         steps: vec![],
+        begun: 0,
         baseline: ranges_of(w),
     };
     match repair::run(&Names::new("kv", "m"), &mut io, &[]) {
@@ -572,15 +694,58 @@ pub(super) fn stops_for(w: &World) -> usize {
         waits: 0,
         moved_pages: 0,
         steps: vec![],
+        begun: 0,
         baseline: ranges_of(w),
     };
     match repair::run(&Names::new("kv", "m"), &mut io, &[]) {
         Err(Error::Newer(list, _)) => {
+            w.accepted.borrow_mut().extend(list.clone());
             repair::run(&Names::new("kv", "m"), &mut io, &list).unwrap();
             list.len()
         }
         r => r.map(|_| 0).unwrap(),
     }
+}
+/// What a repair with that list in hand stops for, if anything.
+pub(super) fn listed(w: &World, accepted: &[newer::Newer]) -> Option<Vec<newer::Newer>> {
+    let mut io = Io {
+        w,
+        waits: 0,
+        moved_pages: 0,
+        steps: vec![],
+        begun: 0,
+        baseline: ranges_of(w),
+    };
+    let names = Names::new("kv", "m");
+    // Only asked: its steps are not taken.
+    let report = io.report().unwrap();
+    let steps = repair::plan(&names, &report).unwrap();
+    let before = report.keeper.as_ref().unwrap().accepted.clone();
+    let known = [accepted, &before].concat();
+    let confirmed = !report.keeper.as_ref().unwrap().unconfirmed;
+    let list = io
+        .newer(&report, confirmed.then_some(&steps), &known)
+        .unwrap();
+    if newer::not_accepted(&list, accepted, &before).is_empty() {
+        return None;
+    }
+    let Err(Error::Newer(shown, _)) = repair::run(&names, &mut io, accepted) else {
+        panic!("it goes on with {list:?}");
+    };
+    assert!(io.steps.is_empty(), "{:?}", io.steps);
+    Some(shown)
+}
+pub(super) fn repaired_with(w: &World, accepted: &[newer::Newer]) {
+    let mut io = Io {
+        w,
+        waits: 0,
+        moved_pages: 0,
+        steps: vec![],
+        begun: 0,
+        baseline: ranges_of(w),
+    };
+    w.accepted.borrow_mut().extend(accepted.to_vec());
+    repair::run(&Names::new("kv", "m"), &mut io, accepted).unwrap();
 }
 pub(super) fn io_of(w: &World) -> Io<'_> {
     Io {
@@ -588,6 +753,7 @@ pub(super) fn io_of(w: &World) -> Io<'_> {
         waits: 0,
         moved_pages: 0,
         steps: vec![],
+        begun: 0,
         baseline: ranges_of(w),
     }
 }
@@ -599,11 +765,15 @@ pub(super) fn repair_first(w: &World) -> Result<(), Error> {
         waits: 0,
         moved_pages: 0,
         steps: vec![],
+        begun: 0,
         baseline: ranges_of(w),
     };
     for _ in 0..3 {
         let report = io.report()?;
         let steps = repair::plan(&Names::new("kv", "m"), &report)?;
+        // Its list is accepted unread.
+        let list = io.newer(&report, None, &[])?;
+        w.accepted.borrow_mut().extend(list);
         for s in &steps {
             let n = repair::step_shard(s).map_or(0, |n| n as usize);
             let of = report.shards.get(n).and_then(Option::as_ref);
@@ -652,6 +822,7 @@ pub(super) fn repair_checked(w: &World, rows: bool) -> String {
             waits: 19_500,
             moved_pages: 0,
             steps: vec![],
+            begun: 0,
             baseline: ranges_of(w),
         };
         let before = w.rows();
@@ -1693,6 +1864,7 @@ fn a_target_put_back_beside_a_source_at_its_last_step_is_told() {
             waits: 0,
             moved_pages: 0,
             steps: Vec::new(),
+            begun: 0,
             baseline: ranges_of(w),
         };
         repair::run(&names, &mut io, &[]).map(|r| (r.clean(), io.steps))
@@ -2055,6 +2227,7 @@ fn several_actors_put_back_are_repaired() {
                         waits: 15_000,
                         moved_pages: 0,
                         steps: vec![],
+                        begun: 0,
                         baseline: ranges_of(&w),
                     };
                     match accepting(&mut io) {

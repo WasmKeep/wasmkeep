@@ -736,11 +736,7 @@ impl Admin {
     }
     #[cfg(feature = "actor")]
     fn keeper_status(&self) -> Result<KeeperStatus, Error> {
-        let (status, body) = self.call(
-            &self.names.keeper(),
-            "status",
-            keeper::STATUS_MORE.to_be_bytes().to_vec(),
-        )?;
+        let (status, body) = self.call(&self.names.keeper(), "status", keeper::asks_all())?;
         if status != 200 {
             return Err(answer_error(status, &body));
         }
@@ -992,9 +988,26 @@ impl Admin {
                     .filter(|n| *n <= MAX_CHECKED)
             })
         });
+        // Sixteen at once: one that does not answer costs its batch the wait, not
+        // each shard after it its own.
         let mut shards = Vec::new();
-        for n in visit.map_or(0..0, |h| 0..h.saturating_add(1)) {
-            shards.push(self.inspect(&self.names.shard(n)).ok());
+        let all: Vec<_> = visit.map_or(0..0, |h| 0..h.saturating_add(1)).collect();
+        for some in all.chunks(16) {
+            let ask = |n: &u64| {
+                let r = crate::actors::Request {
+                    method: "POST".into(),
+                    path: format!("{PREFIX}inspect"),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+                (self.names.shard(*n), r)
+            };
+            let calls: Vec<_> = some.iter().map(ask).collect();
+            let read = |r: Result<crate::actors::Response, _>| {
+                let r = r.ok().filter(|r| r.status == 200)?;
+                ShardView::decode(&r.body).ok()
+            };
+            shards.extend(crate::calls::call_many(&calls).into_iter().map(read));
         }
         let lines = restore::analyze(&self.names, highest, &shards, keeper.as_ref(), map.as_ref());
         Ok(Report {
@@ -1025,13 +1038,26 @@ impl Admin {
     /// aside. A list that no longer speaks of what is there stops it again.
     #[cfg(feature = "actor")]
     pub fn repair_accepting(&self, highest: u64, accepted: &[Newer]) -> Result<Report, Error> {
+        match self.repair_part(highest, accepted, &[])? {
+            repair::End::Done(report) => Ok(*report),
+            repair::End::Again { waits, .. } => Err(Error::NotBuilt(waits)),
+        }
+    }
+    /// What one call has time for ([`repair::run_on`]).
+    #[cfg(feature = "actor")]
+    fn repair_part(
+        &self,
+        highest: u64,
+        accepted: &[Newer],
+        after: &[u8],
+    ) -> Result<repair::End, Error> {
         self.names.validate()?;
         let mut io = LiveRepair {
             admin: self,
             highest,
             deadline: crate::now_ms().saturating_add(SETUP_FOR_MS),
         };
-        repair::run(&self.names, &mut io, accepted)
+        repair::run_on(&self.names, &mut io, accepted, after)
     }
     /// Moves the boundary at the end of the entry at `lo` to `at`: a split
     /// and a merge, one after the other (`lo < at`, and `at` at most the next
@@ -1394,27 +1420,40 @@ impl repair::RepairIo for LiveRepair<'_> {
         let mut w = Writer::default();
         newer::put(&mut w, list);
         let keeper = self.admin.names.keeper();
-        match self.admin.call(&keeper, "accept", w.finish())? {
-            // A keeper before 0.19 keeps no list: the next repair shows it again.
+        match self.admin.call(&keeper, "accept-exactly", w.finish())? {
+            // A keeper before 0.20 keeps no list: the next repair shows it again.
             (200 | 404, _) => Ok(()),
             (s, answer) => Err(answer_error(s, &answer)),
         }
     }
-    fn newer(&mut self, report: &Report, steps: &[RepairStep]) -> Result<Vec<Newer>, Error> {
+    fn newer(
+        &mut self,
+        report: &Report,
+        steps: Option<&[RepairStep]>,
+        known: &[Newer],
+    ) -> Result<Vec<Newer>, Error> {
         let admin = self.admin;
         let deadline = self.deadline;
-        newer::list(&admin.names, report, steps, &mut |to, op, body| {
-            loop {
+        let known = (known, crate::now_ms());
+        newer::list(
+            &admin.names,
+            report,
+            steps,
+            known,
+            &mut |to, op, body| loop {
                 match admin.ask(to, op, body.clone())? {
                     (200, answer) => return Ok(answer),
                     (503, _) if crate::now_ms() < deadline => pause(50),
                     (s, answer) => return Err(answer_error(s, &answer)),
                 }
-            }
-        })
+            },
+        )
     }
     fn wait(&mut self) -> bool {
         pause(50);
+        self.time()
+    }
+    fn time(&mut self) -> bool {
         crate::now_ms() < self.deadline
     }
 }

@@ -2391,11 +2391,17 @@ fn the_list_says_which_keys() {
         assert_eq!(n.unwrap(), 1);
     }
     let report = w.report(Some(1));
-    let got = list(&Names::new("kv", "m"), &report, &[], &mut |to, op, body| {
-        let r = w.deliver(DRIVER, to, op, &body).unwrap();
-        assert_eq!(r.0, 200, "{}", String::from_utf8_lossy(&r.1));
-        Ok(r.1)
-    })
+    let got = list(
+        &Names::new("kv", "m"),
+        &report,
+        Some(&[]),
+        (&[], w.now.get()),
+        &mut |to, op, body| {
+            let r = w.deliver(DRIVER, to, op, &body).unwrap();
+            assert_eq!(r.0, 200, "{}", String::from_utf8_lossy(&r.1));
+            Ok(r.1)
+        },
+    )
     .unwrap();
     assert_eq!(got.len(), 1, "{got:?}");
     let (l, here, there) = (&got[0], w.held_by("kv/m.1"), w.held_by("kv/m.0"));
@@ -2625,12 +2631,7 @@ fn a_keeper_without_its_map_is_told_and_made_again() {
         assert_eq!(w.map(), map);
     }
     let w = not_set_up();
-    let status = w.deliver(
-        DRIVER,
-        KEEPER,
-        "status",
-        &crate::shard::keeper::STATUS_MORE.to_be_bytes(),
-    );
+    let status = w.deliver(DRIVER, KEEPER, "status", &crate::shard::keeper::asks_all());
     let keeper = crate::shard::keeper::KeeperStatus::decode(&status.unwrap().1).unwrap();
     let new = crate::shard::restore::analyze(&names, Some(0), &[None], Some(&keeper), None);
     let new: Vec<_> = new.iter().map(ToString::to_string).collect();
@@ -2665,6 +2666,96 @@ fn a_list_is_accepted_once() {
         1,
         "the map's shard put back, and nobody was told"
     );
+}
+/// What was accepted holds for those rows. The hold is lifted and set again, and a
+/// client has written meanwhile, on either side: the list is shown again.
+#[test]
+fn rows_written_between_two_holds_are_not_accepted_yet() {
+    use super::repairs::{listed, repaired_with};
+    WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
+    let film = film(700, Second::None);
+    let (last, back) = (film.frames.last().unwrap(), &film.frames[0]);
+    let w = restored_with(small(), 7, last, &[("kv/m.0", back), ("directory", back)]);
+    let write = |who: &str, key: &[u8], value: &[u8]| {
+        w.set_hold(None);
+        assert_eq!(put_at(&w, who, key, value), 200);
+        w.set_hold(Some("m"));
+    };
+    w.set_hold(Some("m"));
+    let first = listed(&w, &[]).expect("rows that the map leaves behind");
+    // The split's target serves that range still, and takes a write in it.
+    write("kv/m.1", &film.keys[1], b"after the list");
+    let second = listed(&w, &first).expect("nobody has seen that row");
+    assert!(first[0].of == second[0].of && first[0].latest < second[0].latest);
+    assert!(second[0].keys.iter().any(|k| k.key == film.keys[1]));
+    repaired_with(&w, &second);
+    assert_eq!(listed(&w, &[]), None, "the keeper has it");
+    // Now the map's shard serves it. The same key again: the rows aside are the
+    // same, but what they stand beside is not.
+    write("kv/m.0", &film.keys[1], b"and served");
+    assert!(listed(&w, &[]).is_some(), "accepted beside another row");
+}
+/// Sessions: rows on both sides that expire, one each second, while an operator reads
+/// the list. What is accepted is compared for the moment that it was read at.
+#[test]
+fn a_list_with_rows_that_expire_can_be_accepted() {
+    use super::repairs::{listed, repaired_with};
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let (last, back) = (film.frames.last().unwrap(), &film.frames[0]);
+    let w = restored_with(small(), 7, last, &[("kv/m.0", back), ("directory", back)]);
+    let mut n = 0;
+    for key in film.keys.iter().take(20) {
+        let options = crate::kv::PutOptions {
+            ttl_ms: Some(1_000 * (n + 1)),
+            ..Default::default()
+        };
+        let value = format!("session {n}").into_bytes();
+        let put = KeyOp::Put { value, options };
+        n += u64::from(w.client("kv/m.1", key, put).is_ok_and(|r| r.0 == 200));
+    }
+    assert!(n > 5, "{n}");
+    w.set_hold(Some("m"));
+    let first = listed(&w, &[]).unwrap();
+    let count = |l: &[crate::shard::Newer]| l.iter().map(|n| n.gone + n.older + n.other).sum();
+    let all: u64 = count(&first);
+    for second in 1..=3 {
+        w.now.set(w.now.get() + 1_000);
+        let now = listed(&w, &[]).unwrap();
+        assert_eq!(count(&now), all - second, "one has expired");
+        assert_eq!(listed(&w, &first), None, "and the list holds");
+    }
+    // A row written since is another list all the same, with or without an expiry.
+    w.set_hold(None);
+    assert_eq!(put_at(&w, "kv/m.1", &film.keys[1], b"after the list"), 200);
+    w.set_hold(Some("m"));
+    let second = listed(&w, &first).expect("a row that nobody has seen");
+    assert_eq!(second[0].at, w.now.get(), "as it is now");
+    repaired_with(&w, &second);
+    w.now.set(w.now.get() + 5_000);
+    assert_eq!(listed(&w, &[]), None, "the keeper has it, and its moment");
+}
+/// A keeper that has the list of 0.19 only: of which shards, not of which rows.
+#[test]
+fn a_list_that_0_19_kept_is_asked_for_again() {
+    WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
+    let film = film(700, Second::None);
+    let (last, back) = (film.frames.last().unwrap(), &film.frames[0]);
+    let w = restored_with(small(), 7, last, &[("kv/m.0", back), ("directory", back)]);
+    let r = w.report(Some(1));
+    let of = |n: usize| r.shards[n].as_ref().unwrap().incarnation.clone().unwrap();
+    let mut old = Writer::default();
+    old.u64(1).u64(1).bytes(of(1).as_bytes()).u64(HALF).u64(0);
+    old.u64(0).bytes(of(0).as_bytes());
+    w.ctx(KEEPER, true)
+        .exec(
+            "INSERT INTO wasmkeep_shard_accepted (id, list) VALUES (1, ?1)",
+            &[Value::Blob(old.finish())],
+        )
+        .unwrap();
+    w.set_hold(Some("m"));
+    assert_eq!(crate::shard::model::repairs::stops_for(&w), 1);
+    assert_eq!(crate::shard::model::repairs::stops_for(&w), 0);
 }
 /// A merge is running, its source fenced, and the directory and the shard that
 /// receives are put back to before the split. The operator is shown the source's rows,
@@ -2740,6 +2831,180 @@ fn an_operator_who_stops_at_the_list_has_no_key_read_as_absent() {
     assert_eq!(absent.count(), 0, "read as absent, {steps:?}");
     assert!(matches!(r, Err(Error::Newer(..))), "{steps:?}: {r:?}");
     assert!(steps.is_empty(), "{steps:?}");
+}
+/// The directory alone is put back to before a split, and both shards have the same rows
+/// yet: no row differs. The repair would take the range from the shard that serves it by
+/// the later map, and a client's delete there would come undone. So it stops all the
+/// same, says how to put the directory forward, and goes on only once that is accepted.
+#[test]
+fn a_shard_that_serves_by_a_later_map_is_not_stopped_unasked() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let names = Names::new("kv", "m");
+    let last = film.frames.last().unwrap();
+    let w = restored_with(small(), 7, last, &[("directory", &film.frames[0])]);
+    // What the source gave away it has again, as if it had not cleaned it yet.
+    for (k, (version, value)) in w.held_by("kv/m.1") {
+        let point = directory::point(&k).to_be_bytes().to_vec();
+        let row = [
+            Value::Blob(k),
+            Value::Blob(point),
+            Value::Blob(value),
+            Value::Integer(version as i64),
+        ];
+        let q = "INSERT OR REPLACE INTO wasmkeep_shard_kv (key, point, value, version) VALUES (?1, ?2, ?3, ?4)";
+        w.ctx("kv/m.0", true).exec(q, &row).unwrap();
+    }
+    w.set_hold(Some("m"));
+    let mut io = super::repairs::io_of(&w);
+    let r = crate::shard::repair::run(&names, &mut io, &[]);
+    let Err(Error::Newer(list, Some(first))) = r else {
+        panic!("{r:?}")
+    };
+    assert!(io.steps.is_empty(), "{:?}", io.steps);
+    let [one] = &list[..] else { panic!("{list:?}") };
+    assert_eq!((one.shard, one.named, one.serves), (1, 0, true));
+    assert_eq!(one.gone + one.older + one.other, 0);
+    assert!(
+        one.to_string()
+            .contains("takes it from the one that serves"),
+        "{one}"
+    );
+    assert!(first.contains("put the directory forward again"), "{first}");
+    w.accepted.borrow_mut().extend(list.clone());
+    crate::shard::repair::run(&names, &mut io, &list).unwrap();
+    assert_eq!(io.steps[0], "aside 1 8000000000000000-max");
+}
+/// A source that a repair ends while the keeper is not confirmed: its range is closed,
+/// and waits. Nobody has said yet whom the map names.
+#[test]
+fn a_change_that_is_ended_before_the_keeper_is_confirmed_serves_nothing_yet() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let closed = |f: &&Frame| {
+        let row = restored_with(small(), 7, f, &[]).change_row("kv/m.0");
+        row.is_some_and(|c| c.side == change::Side::Source && c.step == Step::Closed)
+    };
+    let now = film.frames.iter().find(closed).unwrap();
+    let w = restored_with(small(), 7, now, &[(KEEPER, &film.frames[0])]);
+    w.set_hold(Some("m"));
+    let mut io = super::repairs::io_of(&w);
+    CUT.with(|c| c.set(1));
+    let _ = crate::shard::repair::run(&Names::new("kv", "m"), &mut io, &[]);
+    CUT.with(|c| c.set(0));
+    assert_eq!(io.steps[0], "adopt 0 1 forget");
+    assert!(w.change_row("kv/m.0").is_none());
+    assert_eq!(state_of(&w, "kv/m.0", HALF), Some(State::Closed));
+    w.set_hold(None);
+    runs_all(&w, 60);
+    assert_eq!(
+        state_of(&w, "kv/m.0", HALF),
+        Some(State::Closed),
+        "nobody has confirmed"
+    );
+    assert!(repair_and_lift(&w).starts_with("ok"));
+    assert!(all_served(&w));
+}
+/// What clients read once the hold is lifted and everything has run: the keys for which
+/// a shard has something newer than the answer, that no client has deleted and that is
+/// on no accepted list.
+fn older_than_it_is(w: &World) -> std::collections::BTreeSet<String> {
+    w.set_hold(None);
+    runs_all(w, 80);
+    let (map, accepted) = (w.map(), w.accepted.borrow().clone());
+    let deletes = w.deletes.borrow().clone();
+    let mut out = std::collections::BTreeSet::new();
+    let all: Vec<_> = (0..SHARDS).map(|n| w.held_by(&shard(n))).collect();
+    for (n, rows) in (0..).zip(&all) {
+        for (k, (version, value)) in rows {
+            let p = directory::point(k);
+            let to = map.lookup(p).unwrap().target.clone();
+            let on = |a: &crate::shard::newer::Newer| {
+                a.shard == n && a.lo <= p && a.hi.is_none_or(|h| p < h)
+            };
+            let known = deletes.get(k).is_some_and(|d| d >= version) || accepted.iter().any(on);
+            if to == shard(n) || known {
+                continue;
+            }
+            let Ok((status, _)) = asked(w, &to, k, KeyOp::Get) else {
+                continue;
+            };
+            let has = w.held_by(&to).get(k).cloned();
+            let older = has.is_some_and(|(v, there)| v < *version && there != *value);
+            if status == 404 || status == 200 && older {
+                out.insert(format!("{} of {n}", String::from_utf8_lossy(k)));
+            }
+        }
+    }
+    out
+}
+/// A repair is cut off after each of its steps, and the hold lifted there: nobody reads
+/// an older row than another shard has, but for what an operator has accepted. And a
+/// repair that has ended says the same when it is run again.
+#[test]
+fn the_hold_lifted_after_any_step_serves_nothing_older() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let (parts, part) = part_of(1_999);
+    let (mut worlds, mut lifts, mut bad) = (0, 0, BTreeMap::new());
+    for (second, seed) in [(Second::Back, 700), (Second::None, 701)] {
+        let film = film(seed, second);
+        let n = film.frames.len();
+        // And one that was red while a change still counted as bringing its rows.
+        let once = matches!(second, Second::Back).then_some((99 + n) * 12 + 5);
+        for i in (part..n * n * 12).step_by(parts).chain(once) {
+            // Not confirmed: the keeper or the directory put back, or both, and any of
+            // the shards.
+            let (now, then, mask) = (i / 12 % n, i / 12 / n, i % 12 + 4);
+            {
+                if then > now {
+                    continue;
+                }
+                let who = ["kv/m.0", "kv/m.1", KEEPER, "directory"];
+                let back: Vec<_> = who
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, w)| (w, &film.frames[then]))
+                    .collect();
+                let world = || restored_with(small(), seed, &film.frames[now], &back);
+                worlds += 1;
+                let before = older_than_it_is(&world());
+                for cut in 1..40 {
+                    let w = world();
+                    CUT.with(|c| c.set(cut));
+                    let end = super::repairs::repair_once(&w);
+                    CUT.with(|c| c.set(0));
+                    let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+                    let whole = steps.len() <= cut;
+                    if let (true, Ok(end)) = (whole, &end) {
+                        let lines = |r: &Report| {
+                            let all = r.lines.iter().map(ToString::to_string);
+                            all.collect::<Vec<_>>()
+                        };
+                        let again = super::repairs::repair_once(&w);
+                        assert_eq!(lines(end), lines(&again.unwrap()));
+                    }
+                    lifts += 1;
+                    let older = older_than_it_is(&w);
+                    let new: Vec<_> = older.difference(&before).collect();
+                    if !new.is_empty() {
+                        let last = &steps[steps.len().min(cut) - 1];
+                        let kind = last.split(' ').next().unwrap().to_owned();
+                        let first = format!(
+                            "seed {seed} now {now} then {then} mask {mask:04b}, {:?}: {new:?}",
+                            &steps[..steps.len().min(cut)]
+                        );
+                        bad.entry(kind).or_insert((0, first)).0 += 1;
+                    }
+                    if whole {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{worlds} worlds, the hold lifted {lifts} times");
+    assert!(bad.is_empty(), "READ OLDER: {bad:#?}");
 }
 /// The keeper put back between a repair's reading and its first step.
 #[test]

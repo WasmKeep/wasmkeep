@@ -498,18 +498,29 @@ It says nothing of rows that only a history or an export has.
 that it can do. It refuses if a shard does not answer or is not held, if the map or its note names a
 shard above the highest number, or if a range is `lost` or `stale`.
 
-*While the keeper is not confirmed,* it does this first:
+*While the keeper is not confirmed,* no row moves under the hold, and nobody can say yet what will become
+of a change. So a repair (from 0.20) asks first, then only takes away, then confirms, and only after that gives:
 
-1. Every shard that serves what the map gives to another sets that range aside, and leaves the
+1. **It compares,** for each range, the shard that the map names with every other that has rows there. No
+   change counts as bringing them. If a shard serves what the map gives to another, mostly because the directory
+   was put back, that range is on the list also if no row differs. It stops with the list, and has changed
+   nothing.
+2. Every shard that serves what the map gives to another sets that range aside, and leaves the
    change that it is in there.
-2. It reads everything again. Then it confirms the keeper, in one transaction: the numbers are
-   raised, and the keeper stores the map's version and the directory's incarnation. The keeper
-   refuses if the map, the directory or the keeper itself is not the one that was read. An old note
+3. Changes that are left over end: at their source, which closes its range and waits for the map's word, and
+   then the target's copy goes aside. Nothing is cancelled here, since a cancel deletes the copy. A change past
+   its commit, or whose target the map names, stays: that target has to serve.
+4. It reads and compares everything again. Then, with no step between, it confirms the keeper, in one
+   transaction: the numbers are raised, and the keeper stores the map's version and the directory's incarnation.
+   The keeper refuses if the map, the directory or the keeper itself is not the one that was read. An old note
    of a change that no shard is in goes.
-3. The restored shards come back by themselves, since the keeper answers now.
+5. The restored shards come back by themselves, since the keeper answers now, and the changes that stayed go on.
+   One is taken on from its commit only if its two shards had the same rows, or its target none.
 
 **Not the other way round.** As soon as the keeper is confirmed, a restored shard may serve what the
-map gives it. If another shard still served that range by a later map, there would be two.
+map gives it. If another shard still served that range by a later map, there would be two. And if the list came
+after that, whoever stops at it and lifts the hold would have older rows served. A move and a commit come after the
+confirmation all the same, since a keeper has to grant them: neither leaves a row behind that was not compared.
 
 *With a confirmed keeper,* it ends or finishes changes that were cut off. Of two shards that serve a
 range, the one that the map does not name sets it aside. A range that only a wrong shard serves is moved
@@ -541,10 +552,20 @@ has under the same version with another value or another expiry. If there are an
 called again with that list (`repair_accepting`). The last comparison is made however the rounds
 end, also if the hold was lifted meanwhile: only then can a client have written.
 
-> **What you accept is a range, not the keys that you saw.** The list is compared by the two shards,
-> the incarnation of each, and the range. Neither keys nor counts nor values are. The keeper keeps
-> it (the last 200), and `repair` does not stop again for this pair, or for a part of this range, until one
-> of the two is put back. So export and compare first, every key and not only those shown.
+> **From 0.20 you accept exactly the rows that were compared.** The value that you hand back has the
+> incarnations of the keeper and the directory, both shards with theirs, the range, the counts, the newest
+> version, and a digest over every key that differs with its version on both sides, shown or not. `repair`
+> compares again in the same call and goes on only if all of it is equal. A row that a client wrote since,
+> because the hold was lifted and set again, stops it with the new list. The value also has the moment for
+> which a row counted as expired, and the second comparison is for that moment: sessions that expire while you
+> read make no other list. (It has the map's version too, which says nothing here: a repair's own steps move
+> it.) The keeper keeps what was accepted (the last 200), and a later `repair` stops again as soon as anything
+> of it has changed: also if only the served side did. The digest finds changes; it is no proof against
+> somebody who forges one. A shard of 0.19 gives none, and judges expiry by its own clock: then the two shards
+> and the range are compared, as in 0.19, and the keeper keeps nothing.
+>
+> In 0.19, what you accept is the two shards, their incarnations and the range: rows written since are
+> accepted unseen. Never lift the hold between the list and the `repair` that accepts it.
 
 The list leaves out:
 
@@ -619,7 +640,7 @@ compared by something that a restore does not bring back, or it is not kept.
 | The keeper: the source of its grant | The incarnation, stored with the grant | The source's name |
 | The keeper: the map that a change was asked for | The version **and** the entries | The version, then the map that comes back |
 | `repair`: every shard, the keeper, the directory | The incarnation, in the steps that change them | Not compared |
-| The operator: the list of rows that was accepted | The incarnations of both shards, and the range | Not kept |
+| The operator: the list of rows that was accepted | All that was compared, with a digest over the keys and their versions; before 0.20 the incarnations of both shards and the range | Not kept |
 | A client: its copy of the map | Only a hint. The shard decides. | The same |
 
 **A new fact of this kind needs its line here.**
@@ -708,7 +729,7 @@ map's owner may make these four.
 
 <!-- typescript: begin -->
 > **TypeScript.** Unknown there, and answered with `404`: at a shard `beside`, `have`, `aside` and `middle`; at a
-> keeper `named`, `fate`, `accept`, `auto` and `policy`; at a directory `named`, `note`, `settle` and
+> keeper `named`, `fate`, `accept-exactly` (`accept` in 0.19), `auto` and `policy`; at a directory `named`, `note`, `settle` and
 > `fence`.
 <!-- typescript: end -->
 
@@ -723,7 +744,7 @@ message. They are in `crates/wasmkeep-sdk/src/shard/`:
 | `shape-vectors.txt` | The cuts of `setup`, and the shard of a key |
 | `incarnation-vectors.txt` | How incarnations are compared; what a target notes of its source; `reset` and `drop` |
 | `report-vectors.txt`, `advice-vectors.txt`, `older-map-vectors.txt` | What `check` says and advises |
-| `repair-vectors.txt`, `repair-019-vectors.txt`, `aside-vectors.txt` | The plan of `repair`; what may be cleared |
+| `repair-vectors.txt`, `repair-019-vectors.txt`, `aside-vectors.txt`, `accepted-vectors.txt` | The plan of `repair`; what may be cleared; which rows were accepted |
 | `policy-vectors.txt` | What the policy decides |
 
 **Names that others rely on, and that must not change:**

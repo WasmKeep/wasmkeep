@@ -59,6 +59,8 @@ export interface ShardView {
     /** The incarnation that answered: what is decided from this view is for
      * that one alone. */
     incarnation?: string;
+    /** The release of its SDK: 20 for 0.20, 1002 for 1.2. Absent: before 0.20. */
+    sdk?: bigint;
 }
 const opt = (v: bigint | undefined): bigint => v === undefined ? 0n : v >= U64_MAX ? U64_MAX : v + 1n;
 const unopt = (n: bigint): bigint | undefined => n === 0n ? undefined : n - 1n;
@@ -77,8 +79,10 @@ export function encodeShardView(v: ShardView): Uint8Array {
         w.u64(1);
         for (const r of v.ranges)
             w.u64(opt(r.latest));
-        if (v.incarnation !== undefined)
-            w.bytes(toBytes(v.incarnation));
+        if (v.incarnation !== undefined || v.sdk)
+            w.bytes(toBytes(v.incarnation ?? ''));
+        if (v.sdk)
+            w.u64(v.sdk);
     }
     return w.finish();
 }
@@ -112,6 +116,9 @@ export function decodeShardView(body: Uint8Array): ShardView {
         const own = r.bytes();
         if (own && own.length)
             view.incarnation = new TextDecoder().decode(own);
+        const sdk = own ? r.u64() : undefined;
+        if (sdk)
+            view.sdk = sdk;
     }
     return view;
 }

@@ -10,6 +10,16 @@
   in the class's configuration, or lift it with the new `--lift-hold CLASS`. A script that lifted it by
   leaving it out needs that flag ([after a
   restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **`repair` of a sharded map goes on only with exactly the rows that you accepted** (Rust and TypeScript). It
+  compared the shards and the range alone: rows that a client wrote after the hold was lifted and set again were
+  left behind without a word. `Newer` has the digest, the map's version, the incarnations of the keeper
+  and the directory, and the moment of the comparison besides, so code that builds one by hand must give them; hand back the list as `repair` gave it. A
+  list that a keeper of 0.19 kept is asked for again.
+- **A repair whose keeper is not confirmed shows its list before it does anything, and shows more:** every row that
+  the map leaves behind, also of a change that would still have brought it, and each range that a shard serves
+  though the map names another, also if no row differs. Accepting the list is the word that it may take that range from
+  the shard that serves it: put the directory forward instead if it was put back by mistake. `Newer` has the field
+  `serves` for it.
 - **Errors in Rust keep the text of the actor that refused:** `Forbidden` and `Conflict` of
   `shard::Error`, `Full`, `Forbidden` and `Conflict` of `aggregate::Error`, `NotFound` and `Forbidden` of
   `directory::Error`. Write `Forbidden(_)` where you match them. And every `Error` of the clients and

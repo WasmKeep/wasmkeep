@@ -253,6 +253,8 @@ thread_local! {
     static CALLS: RefCell<Option<Vec<(u64, LateCall)>>> = const { RefCell::new(None) };
     /// A repair is cut off after this many of its steps (0: not).
     static CUT: Cell<usize> = const { Cell::new(0) };
+    /// How many steps one call of a repair has time for; 0: all of them.
+    static CALL: Cell<usize> = const { Cell::new(0) };
     /// The directory does not answer that one of the owner's next questions,
     /// counted from 1; 0: it answers all.
     static NO_ANSWER: Cell<usize> = const { Cell::new(0) };
@@ -528,7 +530,9 @@ impl World {
             }
             assert!(
                 newer.is_empty(),
-                "OLD ROWS SERVED by {me}, newer whole on {n}: {newer:?}"
+                "OLD ROWS SERVED by {me}, newer whole on {n}: {newer:?} (map {map}, of {}, the directory put back {} times)",
+                MAPS.with(Cell::get),
+                self.dir_restores.get()
             );
         }
         // From here on what it lacks, a client deleted.
@@ -793,7 +797,7 @@ impl World {
                 })
             };
             match op {
-                "beside" | "have" | "named" | "fate" | "lived" | "accept" => {
+                "beside" | "have" | "named" | "fate" | "lived" | "accept-exactly" => {
                     return Ok((404, b"no such call\n".to_vec()));
                 }
                 "repair" if forgets(body) && late(self.change_row(to).map(|c| c.step)) => {

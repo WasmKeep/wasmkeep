@@ -1043,6 +1043,7 @@ fn first_bytes(message: &str) -> Vec<u8> {
                 directory: Some("3f9a1c0e5b7d2a44.1".into()),
                 incarnation: Some("0123456789abcdef.0".into()),
                 accepted: Vec::new(),
+                sdk: 0,
                 note: node::Note::Open(node::Open {
                     op: 2,
                     lo: 1 << 63,
@@ -1070,6 +1071,7 @@ fn first_bytes(message: &str) -> Vec<u8> {
                 directory: None,
                 incarnation: None,
                 accepted: Vec::new(),
+                sdk: 0,
                 note: node::Note::Ended,
                 current: Some(g(2, "granted", 100, None)),
                 last_ended: 1,
@@ -1113,6 +1115,7 @@ fn first_bytes(message: &str) -> Vec<u8> {
         "inspect" => {
             return ShardView {
                 marks: false,
+                sdk: 0,
                 incarnation: None,
                 held: true,
                 version: 2,
@@ -1185,6 +1188,83 @@ fn wire_vectors() {
         include_str!("wire-vectors.txt")
             .contains(&format!("refusal:503|{}|none", wire::hex(&body)))
     );
+}
+/// The ranges of a line of accepted-vectors.txt.
+fn ranges_accepted(text: &str) -> Vec<super::newer::Newer> {
+    if text == "-" {
+        return Vec::new();
+    }
+    let one = |text: &str| {
+        let f: Vec<_> = text.split(' ').collect();
+        let n = |i: usize| f[i].parse::<u64>().unwrap();
+        let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
+        let of = |i: usize| Some(f[i].to_owned());
+        let (lo, hi) = f[2].split_once('-').unwrap();
+        super::newer::Newer {
+            shard: n(0),
+            of: of(1),
+            lo: hex(lo),
+            hi: (hi != "max").then(|| hex(hi)),
+            named: n(3),
+            named_of: of(4),
+            gone: n(5),
+            older: n(6),
+            other: n(7),
+            latest: n(8),
+            digest: f[9].split_once(',').map(|(a, b)| (hex(a), hex(b))),
+            map: n(10),
+            keeper_of: of(11),
+            directory_of: of(12),
+            at: n(13),
+            serves: f.get(14) == Some(&"serves"),
+            keys: Vec::new(),
+        }
+    };
+    text.split(';').map(one).collect()
+}
+#[test]
+fn accepted_vectors() {
+    use super::newer::{get, not_accepted, put};
+    let mut seen = 0;
+    for line in vector_lines(include_str!("accepted-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        if matches!(p[0], "left" | "first") {
+            let names = Names::new("kv", "m");
+            let mut report = report_of(&names, p[1], p[2], p[3]);
+            let keeper = report.keeper.as_mut().unwrap();
+            keeper.unconfirmed = p[4] == "unconfirmed";
+            keeper.note = node::Note::Ended;
+            let (keeper, map) = (report.keeper.as_ref(), report.map.as_ref());
+            report.lines = analyze(&names, report.highest, &report.shards, keeper, map);
+            let got = if p[0] == "left" {
+                repair::compared_first(&names, &report)
+            } else {
+                let steps = repair_plan(&names, &report).unwrap();
+                steps
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(";")
+            };
+            assert_eq!(if got.is_empty() { "-" } else { &*got }, p[5], "{line}");
+            seen += 1;
+            continue;
+        }
+        let first = ranges_accepted(p[1]);
+        if p[0] == "bytes" {
+            let mut w = Writer::default();
+            put(&mut w, &first);
+            let body = w.finish();
+            assert_eq!(wire::hex(&body), p[2], "{line}");
+            assert_eq!(get(&mut Reader::new(&body)), Some(first), "{line}");
+        } else {
+            let (accepted, kept) = (ranges_accepted(p[2]), ranges_accepted(p[3]));
+            let left = not_accepted(&first, &accepted, &kept);
+            assert_eq!(left, ranges_accepted(p[4]), "{line}");
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 37);
 }
 #[test]
 fn client_vectors() {
@@ -1490,6 +1570,7 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
     });
     Some(ShardView {
         marks: false,
+        sdk: 0,
         incarnation: None,
         held,
         version: 1,
@@ -1536,6 +1617,7 @@ fn report_vectors() {
                 directory: None,
                 incarnation: None,
                 accepted: Vec::new(),
+                sdk: 0,
                 note: node::Note::Ended,
                 current: grant.split_once(':').map(|(op, n)| Granted {
                     op: op.parse().unwrap(),
@@ -1691,6 +1773,7 @@ fn repair_report(names: &Names, p: &[&str]) -> Report {
             directory: None,
             incarnation: None,
             accepted: Vec::new(),
+            sdk: 0,
             note: node::Note::Ended,
             // "op:source", or "op:source:target".
             current: grant.split_once(':').map(|(op, rest)| {
@@ -2227,7 +2310,8 @@ fn report_of(names: &Names, highest: &str, shards: &str, map: &str) -> Report {
     let opt = |s: &str| (s != "-").then(|| s.parse::<u64>().unwrap());
     let view = |s: &str| {
         let mut p = s.split(' ');
-        let (held, marks) = (p.next() == Some("held"), p.next() == Some("0.19"));
+        let (held, sdk) = (p.next() == Some("held"), p.next().unwrap());
+        let marks = matches!(sdk, "0.19" | "0.20");
         let ranges = p.next().unwrap().split(',').filter(|r| *r != "-");
         let ranges = ranges.map(|r| {
             let f: Vec<_> = r.split(':').collect();
@@ -2278,6 +2362,7 @@ fn report_of(names: &Names, highest: &str, shards: &str, map: &str) -> Report {
             ranges,
             change,
             marks,
+            sdk: if sdk == "0.20" { 20 } else { 0 },
             incarnation: None,
         };
         // Through the wire, as `check` reads it: 0.17 says none of it.
