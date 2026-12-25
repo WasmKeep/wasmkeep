@@ -527,10 +527,7 @@ const PYTHON: Sdk = Sdk {
     drifts: &["gone", "bad-header", "first", "zero", "why", "no-websocket"],
     ..Sdk::new("python")
 };
-const GO: Sdk = Sdk {
-    drifts: &["ttl"],
-    ..Sdk::new("go")
-};
+const GO: Sdk = Sdk::new("go");
 const GO_STANDARD: Sdk = Sdk {
     lang: "go-std",
     ..GO
@@ -552,11 +549,11 @@ const ZIG: Sdk = Sdk {
     ..Sdk::new("zig")
 };
 const D: Sdk = Sdk {
-    drifts: &["int", "ttl", "gone", "type", "why"],
+    drifts: &["int", "gone", "type", "why"],
     ..Sdk::new("d")
 };
 const MOONBIT: Sdk = Sdk {
-    drifts: &["ttl", "gone", "why"],
+    drifts: &["gone", "why"],
     ..Sdk::new("moonbit")
 };
 

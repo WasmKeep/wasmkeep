@@ -153,7 +153,7 @@ func kvRoute(req *wasmkeep.Request, body []byte, key string) response {
 			} else if absent {
 				expect = kv.Absent()
 			}
-			v, err = store.PutWith(key, body, kv.PutOptions{Expect: expect, TTLMs: ttl})
+			v, err = store.PutWith(key, body, kv.PutOptions{Expect: expect, TTLMs: kv.TTL(ttl)})
 		case hasVersion:
 			v, err = store.CompareAndSet(key, kv.Version(version), body)
 		case absent:

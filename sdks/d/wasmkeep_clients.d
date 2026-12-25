@@ -118,12 +118,16 @@ private const(char)[] number(ulong v) {
 
 private enum kvPrefix = "/wasmkeep-kv/v1";
 
+/// The `PutOptions.ttlMs` of a key that does not expire.
+enum ulong never = ulong.max;
+
 /// The options of `KvClient.put`. The default is a plain durable write.
 struct PutOptions {
     /// The condition the write needs (default: none).
     Expect expect;
-    /// Expires the key this many milliseconds after the write; 0 means never.
-    ulong ttlMs;
+    /// Expires the key this many milliseconds after the write, at once for
+    /// 0; `never` unless given.
+    ulong ttlMs = never;
     /// Acknowledges the write once committed on the shard's node, without
     /// waiting for it to be durable: faster, but a node lost in that window
     /// loses it. The default waits.
@@ -233,12 +237,12 @@ struct KvClient {
         Header[3] headers = [
             Header("x-wasmkeep-kv-expect", options.expect.encode(expect)),
             Header("x-wasmkeep-kv-durable", options.local ? "0" : "1"),
-            Header("x-wasmkeep-kv-ttl-ms", options.ttlMs ? number(options.ttlMs) : null),
+            Header("x-wasmkeep-kv-ttl-ms", options.ttlMs != never ? number(options.ttlMs) : null),
         ];
         invalidate(key);
         const sent = cast(ulong) nowMs();
         CallResponse r;
-        if (!callActor(address(key), "PUT", join(kvPrefix, "/k/", hex(key, &arena)), headers[0 .. options.ttlMs ? 3 : 2],
+        if (!callActor(address(key), "PUT", join(kvPrefix, "/k/", hex(key, &arena)), headers[0 .. options.ttlMs != never ? 3 : 2],
                 value, r))
             return false;
         if (r.status == 409) {
@@ -256,7 +260,7 @@ struct KvClient {
             return false;
         }
         auto entry = KvEntry(cast(const(ubyte)[]) value, v, 0);
-        if (options.ttlMs) entry.expiresAt = sent + options.ttlMs < sent ? ulong.max : sent + options.ttlMs;
+        if (options.ttlMs != never) entry.expiresAt = sent + options.ttlMs < sent ? ulong.max : sent + options.ttlMs;
         remember(key, &entry);
         version_ = v;
         return true;

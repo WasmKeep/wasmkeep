@@ -93,7 +93,7 @@ func ttl() string {
 		}
 		return "none"
 	}
-	must(store.PutWith("at-once", []byte("v"), kv.PutOptions{TTLMs: 0}))
+	must(store.PutWith("at-once", []byte("v"), kv.PutOptions{TTLMs: kv.TTL(0)}))
 	must(store.Put("kept", []byte("v")))
 	return value("at-once") + " " + value("kept")
 }

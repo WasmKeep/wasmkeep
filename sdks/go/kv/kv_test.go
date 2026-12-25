@@ -74,7 +74,7 @@ func TestPutPutWithAndCompareAndSetSendWhatRustSends(t *testing.T) {
 	if !reflect.DeepEqual((*calls)[0], want) {
 		t.Fatalf("%+v", (*calls)[0])
 	}
-	if _, err := store.PutWith("user:42", []byte{0, 1}, PutOptions{Expect: Version(5), TTLMs: 60_000, Local: true}); err != nil {
+	if _, err := store.PutWith("user:42", []byte{0, 1}, PutOptions{Expect: Version(5), TTLMs: TTL(60_000), Local: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got := (*calls)[1].headers; !reflect.DeepEqual(got, [][2]string{
@@ -85,6 +85,12 @@ func TestPutPutWithAndCompareAndSetSendWhatRustSends(t *testing.T) {
 	if !reflect.DeepEqual((*calls)[1].body, []byte{0, 1}) {
 		t.Fatal((*calls)[1].body)
 	}
+	// An expiry of 0 is sent: the key expires at once, not never.
+	store.PutWith("user:42", nil, PutOptions{TTLMs: TTL(0)})
+	if got := (*calls)[2].headers[2]; got != [2]string{"x-wasmkeep-kv-ttl-ms", "0"} {
+		t.Fatal(got)
+	}
+	*calls = (*calls)[:2]
 	store.CompareAndSet("user:42", Version(6), []byte("x"))
 	store.CompareAndSet("user:42", Absent(), []byte("x"))
 	if (*calls)[2].headers[0][1] != "6" || (*calls)[3].headers[0][1] != "absent" {
@@ -334,7 +340,7 @@ func TestReadCacheServesGetAndFollowsThisClientsWrites(t *testing.T) {
 		t.Fatal("a failed write forgets the key")
 	}
 	// A ttl write caches its expiry, from when it was sent.
-	cached.PutWith("session", []byte("s"), PutOptions{TTLMs: 5_000})
+	cached.PutWith("session", []byte("s"), PutOptions{TTLMs: TTL(5_000)})
 	if e, _ := cached.Get("session"); e == nil || e.ExpiresAt != clock+5_000 {
 		t.Fatal(e)
 	}

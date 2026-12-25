@@ -468,7 +468,7 @@ entry, err := store.Get("user:42")                  // *kv.Entry, nil if absent
 _, err = store.CompareAndSet("user:42", kv.Version(v1), []byte("Ada L."))
 if errors.Is(err, kv.ErrConflict) { /* it moved */ }
 _, err = store.CompareAndSet("user:43", kv.Absent(), []byte("Bob"))
-_, err = store.PutWith("session:9", []byte("..."), kv.PutOptions{TTLMs: 60_000})
+_, err = store.PutWith("session:9", []byte("..."), kv.PutOptions{TTLMs: kv.TTL(60_000)})
 keys, err := store.List("user:", 100)               // in byte order; ListAfter pages
 
 emails := queue.New("queue/emails", wasmkeep.Caller)
@@ -504,8 +504,8 @@ The names and semantics follow the Rust ones (`GetFresh`,
   fields.
 - **Zero values are the defaults.** `kv.PutOptions{}` is a durable,
   unconditional write without expiry: `Local: true` asks for a local
-  write (Rust's `PutOptions::local()`), and `TTLMs: 0` means no expiry (so
-  a zero TTL cannot be asked for). The zero `kv.Expect` is `kv.Any()`, the
+  write (Rust's `PutOptions::local()`), and a `TTLMs` of nil means no
+  expiry (`kv.TTL(0)` expires the key at once). The zero `kv.Expect` is `kv.Any()`, the
   zero `queue.Outcome` is `queue.Ack()`.
 - **Keys are strings** (any bytes, so the same bytes reach the same shard
   from every SDK); values and bodies are `[]byte`. `List` and `ListAfter`

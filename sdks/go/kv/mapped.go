@@ -187,8 +187,8 @@ func (c *MapClient) PutWith(key string, value []byte, options PutOptions) (uint6
 		durable = "0"
 	}
 	headers := [][2]string{{hdrExpect, options.Expect.encode()}, {hdrDurable, durable}}
-	if options.TTLMs > 0 {
-		headers = append(headers, [2]string{hdrTTL, strconv.FormatUint(options.TTLMs, 10)})
+	if options.TTLMs != nil {
+		headers = append(headers, [2]string{hdrTTL, strconv.FormatUint(*options.TTLMs, 10)})
 	}
 	if value == nil {
 		value = []byte{}
