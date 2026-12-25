@@ -57,6 +57,9 @@
 - **A shard written in TypeScript takes no copy for whole once it has begun to delete it.** The copy kept its seal
   until the last batch. A `repair` that came between two batches could open it with rows missing. It now loses the seal
   with the first batch, takes no page, and is copied again, as in Rust. Since 0.16.0.
+- **A split or a merge of shards written in TypeScript notices a target that was put back by one page.** If the answer to
+  an earlier page had been lost, it did not, and an acknowledged write could be missing in the copy when the source
+  deleted its own rows ([#920](https://github.com/WasmKeep/wasmkeep/issues/920), fixed for Rust in 0.19.0).
 - **`Admin::cancel` of a split or a merge answers only once the bucket has it.** It could say `cancelling` while
   the upload was still on its way. If the shard's node died then, the change went on. It is an error now, and
   you call it again. In the Rust and the TypeScript shards, since 0.12.0.

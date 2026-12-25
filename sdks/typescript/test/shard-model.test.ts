@@ -442,6 +442,43 @@ test('a copy whose cleanup has begun has no seal, takes no page, and is copied a
         }
     }
 });
+// #920, as the Rust SDK's test of that name.
+test('a page confirmed by progress counts for the guard', () => {
+    const w = new World(109, 40);
+    try {
+        const source = w.start(split), target = names.shard(1), keys = [...w.known.values()].map(e => e.key).filter(k => point(k) >= HALF);
+        const until = (what: string, done: () => boolean) => {
+            for (let i = 0; i < 2000 && !done(); i++)
+                w.step();
+            assert(done(), what);
+        };
+        // The answer to one page of the walk is lost: `progress` confirms it.
+        let lost = false;
+        w.script = (_f, _t, op) => op === 'page' && !lost ? (lost = true, 'after') : 'deliver';
+        const walked = () => hex(loadChange(w.env(source))?.cursor ?? new Uint8Array()) === '02';
+        until('two pages', () => (loadChange(w.env(target))?.have ?? 0n) >= 2n);
+        assert(!walked() && lost);
+        // More writes than a page holds: a page of them leaves while the source
+        // still copies.
+        for (const k of keys)
+            w.put(k, toBytes('acknowledged'));
+        const sent = () => keys.filter(k => { const r = KvStore.row(w.env(target), k); return r && hex(r.data).includes(hex(toBytes('acknowledged'))); }).length;
+        until("the walk's end", walked);
+        // One page back, from the last that left in that event.
+        let back = w.bucketOf(target);
+        const before = sent();
+        w.script = (_f, _t, op) => { if (op === 'page')
+            back = w.bucketOf(target); return 'deliver'; };
+        until('a page of the writes', () => sent() > before);
+        assert.equal(loadChange(w.env(source))!.step, 'copying');
+        w.putBack(target, back);
+        until("the split's end", () => loadChange(w.env(source)) === undefined);
+        assert.equal(sent(), keys.length, 'an acknowledged write is on no shard');
+    }
+    finally {
+        w.close();
+    }
+});
 test('a cancel is answered only once it is in the bucket', () => {
     for (const step of ['asked', 'copying'] as const) {
         const w = new World(107, 16);

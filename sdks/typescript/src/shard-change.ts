@@ -295,7 +295,10 @@ function walk(env: Env, store: Store, config: Config, r: ChangeRow, now: bigint)
         return resetTarget(env, r, now, p.round);
     adopt(r, p, now);
     if (eq(p.lastId, page.id)) {
-        r.pages++;
+        // Its number, not one more: a page whose answer was lost and that
+        // `progress` confirmed is counted too, or the guard would miss a target
+        // put back to it (#920).
+        r.pages = page.seq;
         r.started = now;
     }
     succeeded(r);
@@ -342,7 +345,7 @@ function sendDelta(env: Env, r: ChangeRow, d: DeltaPage, last: bigint, seal: Uin
         return resetTarget(env, r, now, p.round);
     adopt(r, p, now);
     if (eq(p.lastId, page.id)) {
-        r.pages++;
+        r.pages = page.seq; // As in `walk` (#920).
         transaction(env, false, db => { for (const k of d.keys)
             db.exec('DELETE FROM wasmkeep_shard_delta WHERE key = ?1', [k]); });
     }
