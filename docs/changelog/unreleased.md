@@ -49,3 +49,8 @@
 - One response header that is not valid is left out alone, and logged, in every SDK. In C and Zig all
   headers were lost with it, and in TypeScript and Python the request ended with a `500` after its
   writes.
+- **A shard written in TypeScript no longer deletes rows because its change "has ended".** During a split or
+  a merge, the source deletes its rows once the target serves them. It also took the answer that the change had
+  ended for that. After a restore or a `repair` it can mean something else: the target's copy is aside, and rows can be
+  missing in it. The source now keeps its rows, aside, and ends the change, as a Rust shard does. Since 0.16.0. We
+  know of no way there without a restore. Build the shards' class again to have it.
