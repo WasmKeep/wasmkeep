@@ -1,0 +1,1709 @@
+{
+ "steps": [
+  [
+   0.0,
+   "25 s of writes, so that each actor has a witness"
+  ],
+  [
+   30.5,
+   "*: delay-1000"
+  ],
+  [
+   32.3,
+   "20 more each, acknowledged"
+  ],
+  [
+   46.1,
+   "a: stop 2448037, exit 0"
+  ],
+  [
+   54.1,
+   "b: stop 2448041, exit 0"
+  ],
+  [
+   62.1,
+   "c: stop 2448045, exit 0"
+  ],
+  [
+   62.1,
+   "*: delay-15"
+  ],
+  [
+   62.1,
+   "writes that the bucket lacks: {'left-0': 17, 'left-1': 17, 'left-2': 17, 'left-3': 17, 'left-4': 17, 'left-5': 17}"
+  ],
+  [
+   62.1,
+   "all three nodes started; nobody calls the actors"
+  ],
+  [
+   783.6,
+   "writes that the bucket lacks now: {'left-0': 17, 'left-1': 17, 'left-2': 17, 'left-3': 17, 'left-4': 17, 'left-5': 17}"
+  ],
+  [
+   784.7,
+   "verify: exit 0"
+  ],
+  [
+   786.1,
+   "left-0 asked: 200, 70 rows of 70"
+  ],
+  [
+   787.5,
+   "left-1 asked: 200, 70 rows of 70"
+  ],
+  [
+   788.9,
+   "left-2 asked: 200, 70 rows of 70"
+  ],
+  [
+   790.1,
+   "left-3 asked: 200, 70 rows of 70"
+  ],
+  [
+   791.3,
+   "left-4 asked: 200, 70 rows of 70"
+  ],
+  [
+   792.5,
+   "left-5 asked: 200, 70 rows of 70"
+  ],
+  [
+   792.6,
+   "the bucket has everything 7.9 s after the first was asked: True"
+  ]
+ ],
+ "acknowledged": {
+  "left-4": 71,
+  "left-1": 71,
+  "left-5": 71,
+  "left-2": 71,
+  "left-0": 71,
+  "left-3": 71
+ },
+ "bucket": [
+  [
+   30.5,
+   {
+    "left-0": 51,
+    "left-1": 51,
+    "left-2": 51,
+    "left-3": 51,
+    "left-4": 51,
+    "left-5": 51
+   }
+  ],
+  [
+   62.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   62.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   67.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   72.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   77.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   82.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   87.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   92.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   97.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   102.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   107.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   113.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   118.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   123.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   128.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   133.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   138.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   143.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   148.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   153.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   158.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   163.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   168.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   173.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   178.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   184.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   189.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   194.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   199.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   204.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   209.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   214.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   219.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   224.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   229.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   234.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   239.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   245.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   250.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   255.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   260.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   265.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   270.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   275.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   280.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   285.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   290.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   295.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   300.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   305.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   311.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   316.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   321.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   326.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   331.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   336.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   341.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   346.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   351.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   356.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   362.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   367.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   372.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   377.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   382.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   387.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   392.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   397.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   402.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   407.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   413.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   418.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   423.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   428.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   433.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   438.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   443.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   448.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   453.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   458.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   463.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   468.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   473.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   479.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   484.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   489.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   494.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   499.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   504.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   509.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   514.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   519.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   524.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   529.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   534.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   539.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   545.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   550.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   555.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   560.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   565.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   570.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   575.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   580.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   585.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   590.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   595.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   600.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   605.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   611.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   616.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   621.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   626.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   631.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   636.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   641.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   646.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   651.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   656.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   661.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   666.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   672.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   677.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   682.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   687.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   692.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   697.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   702.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   707.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   712.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   717.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   722.7,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   727.8,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   732.9,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   738.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   743.0,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   748.1,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   753.2,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   758.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   763.3,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   768.4,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   773.5,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   778.6,
+   {
+    "left-0": 54,
+    "left-1": 54,
+    "left-2": 54,
+    "left-3": 54,
+    "left-4": 54,
+    "left-5": 54
+   }
+  ],
+  [
+   792.6,
+   {
+    "left-0": 71,
+    "left-1": 71,
+    "left-2": 71,
+    "left-3": 71,
+    "left-4": 71,
+    "left-5": 71
+   }
+  ]
+ ],
+ "left_on_the_witness": {
+  "left-0": 17,
+  "left-1": 17,
+  "left-2": 17,
+  "left-3": 17,
+  "left-4": 17,
+  "left-5": 17
+ },
+ "left_after_the_wait": {
+  "left-0": 17,
+  "left-1": 17,
+  "left-2": 17,
+  "left-3": 17,
+  "left-4": 17,
+  "left-5": 17
+ },
+ "verify": {
+  "exit": 0,
+  "said": "Verifying s3://dry/x\napp kill/held: deployed 09f066912c8cdfd5 (deploy 2), recorded-head format, floor 0.19\n  actors: 6 with history, 6 restorable (324 objects, 311 KiB); 6 ownership records, 6 read\n  alarms: 0 entries; lease markers left: 0\n  generation floor: 0, markers none\nnodes: 6 leases\nwaiting: kill/held: ledgerh/left-0 waits for its witness held-c: the last writes acknowledged before its own node stopped may be on held-c only, and the actor answers 503 until held-c says. held-c is live: the next request for the actor ends the wait. Start held-c with that data directory; or, if it is lost, give those writes up: wasmkeep actor accept-loss --app kill/held ledgerh/left-0 --bucket s3://dry/x\nwaiting: kill/held: ledgerh/left-1 waits for its witness held-a: the last writes acknowledged before its own node stopped may be on held-a only, and the actor answers 503 until held-a says. held-a is live: the next request for the actor ends the wait. Start held-a with that data directory; or, if it is lost, give those writes up: wasmkeep actor accept-loss --app kill/held ledgerh/left-1 --bucket s3://dry/x\nwaiting: kill/held: ledgerh/left-2 waits for its witness held-a: the last writes acknowledged before its own node stopped may be on held-a only, and the actor answers 503 until held-a says. held-a is live: the next request for the actor ends the wait. Start held-a with that data directory; or, if it is lost, give those writes up: wasmkeep actor accept-loss --app kill/held ledgerh/left-2 --bucket s3://dry/x\nwaiting: kill/held: ledgerh/left-3 waits for its witness held-b: the last writes acknowledged before its own node stopped may be on held-b only, and the actor answers 503 until held-b says. held-b is live: the next request for the actor ends the wait. Start held-b with that data directory; or, if it is lost, give those writes up: wasmkeep actor accept-loss --app kill/held ledgerh/left-3 --bucket s3://dry/x\nwaiting: kill/held: ledgerh/left-4 waits for its witness held-a: the last writes acknowledged before its own node stopped may be on held-a only, and the actor answers 503 until held-a says. held-a is live: the next request for the actor ends the wait. Start held-a with that data directory; or, if it is lost, give those writes up: wasmkeep actor accept-loss --app kill/held ledgerh/left-4 --bucket s3://dry/x\nwaiting: kill/held: ledgerh/left-5 waits for its witness held-a: the last writes acknowledged before its own node stopped may be on held-a only, and the actor answers 503 until held-a says. held-a is live: the next request for the actor ends the wait. Start held-a with that data directory; or, if it is lost, give those writes up: wasmkeep actor accept-loss --app kill/held ledgerh/left-5 --bucket s3://dry/x\nRead 24 objects (318 KiB) and listed 391 keys in 44 requests, 1.1 s.\nWhat the bucket holds is whole (history bodies not read: --deep reads them), but 6 actors wait for a witness, which may have writes the bucket lacks.\n"
+ },
+ "rows_when_asked": {
+  "left-0": 70,
+  "left-1": 70,
+  "left-2": 70,
+  "left-3": 70,
+  "left-4": 70,
+  "left-5": 70
+ }
+}

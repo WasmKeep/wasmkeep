@@ -6,8 +6,8 @@ committed before each cell began.
 **0.19.0 lost no acknowledged durable write by itself and doubled none**, in any cell that
 has ended. Writes were lost only where the loss was accepted with `wasmkeep actor
 accept-loss`, after a node and its witness had died together. Not every cell passed: one
-run of Starts failed its gate on how long a start waits, one run of old tenures is void,
-and in one round of a node and its witness our own tool gave up three writes that it should
+run of Starts failed its gate on how long a start waits, the other is void, one run of old
+tenures is void, and in one round of a node and its witness our own tool gave up three writes that it should
 not have. Every run is listed.
 
 | Cell | Commit | SIGKILLs | Durable writes acknowledged | Lost | Verdict |
@@ -17,7 +17,7 @@ not have. Every run is listed.
 | Old tenures, short history, 1 h 55 | `276dacb2` | 6 | 917,058 | 0 | **PASS** ([verdict](verdict-short.txt)) |
 | Old tenures, as shipped, 3 h | `276dacb2` | 3 | 1,424,173 | 0 | **VOID** ([verdict](verdict-shipped-1.txt)) |
 | A node and its witness, 30 rounds | `276dacb2` | 60 | 167,050 | within the contract, but for 3 that our tool gave up | **FAIL** ([verdict](verdict-pairs-1.txt)) |
-| Starts, a second time | `d9c63129` | 5 | to come | | |
+| Starts, a second time | `d9c63129` | 5 | 326,141 | 0 | **VOID** ([verdict](verdict-starts-2.txt)) |
 | A node and its witness, a second time | the published 0.19.0 | 60 | to come | | |
 | Old tenures, as shipped, a second time | the published 0.19.0 | 3 | to come | | |
 
@@ -39,19 +39,20 @@ not run again for it: neither changes how a write is made durable.
 ## What it shows
 
 - **Every actor answered again after every death.** The longest that a write waited was
-  39.3 s, in Starts, where nodes die just after they started. In many deaths the first
+  63.0 s, in Starts, where nodes die just after they started. In many deaths the first
   write after a kill was acknowledged after 17.6 s in the median, strict and batched, and
   16.9 s `peer-held`; 21.3 s at worst.
 - **Actors held for long do not get stuck.** On 0.18.4 and before, a `peer-held` actor
   whose node had held it for longer than the history is kept could be refused by every
   node for good. In the cell with the short history, 25 to 36 such actors of that mode were
   on the node at each of the six kills. All answered.
-- **`peer-held` actors get their snapshots.** No restore replayed more than 64 segments, in
-  any mode, in 7,987 restores. On 0.18.4 it was up to 1,140.
-- **What a flush said was durable was durable**: 321,001 answers of `storage.flush`, with
-  1,771 flushes cut in the middle of their upload, 825 of them in a strict class.
+- **`peer-held` actors get their snapshots.** Of 9,750 restores in the cells
+  but the rounds, 3 replayed more than 64 segments, and none more than 66. On 0.18.4 it was
+  up to 1,140.
+- **What a flush said was durable was durable**: 360,509 answers of `storage.flush`, with
+  1,965 flushes cut in the middle of their upload, 916 of them in a strict class.
 - **Nodes read early for a takeover**, and restores used what they had read.
-- **A node that says it is ready takes its peers' calls**: 0 of 549 sent just after that
+- **A node that says it is ready takes its peers' calls**: 0 of 671 sent just after that
   were refused.
 
 ## The run of Starts that failed
@@ -82,8 +83,21 @@ about the quick restart of 0.19 on a bucket in trouble:
 - Nodes lost their leases with nobody killed, and their actors were given up and restored,
   some from their witness. No write was lost.
 
-It was not the test's own load that did it: in the hour and three quarters after 12:04 the same load had no
-delete without an answer. What it was, we do not know.
+It was not the test's load alone: in the hour and three quarters after 12:04 the same load had no
+delete without an answer. What it was, we do not know. Later that day, with nothing else
+running, the same bucket answered 946 of 946 requests to delete in ten minutes
+([numbers](deletes.csv), `deletes.py`): one key in 0.02 s in the median, 100 keys in one
+request in 1.1 s, 1,000 in 11.7 s, and 100 keys in 2.9 s, 11.1 s at worst, with 20 such requests at once.
+It seems to delete the keys of a request one after another.
+
+## The second run of Starts, void
+
+All its gates passed. By the leases in the bucket, 27 starts after a kill or a stop that
+was not complete took their lease 15.1 s after the last write of the one before at the
+soonest, where 15 s are due, and 11 starts after a complete stop waited for nothing. It is
+void because 5 of 14 clean stops were complete and 8 were wanted: the bucket lost answers
+again, for 84 lease writes and 144 releases. So on such a day the quick restart comes for
+one stop in three. It was not run a third time.
 
 ## The run of old tenures that is void
 
@@ -106,9 +120,17 @@ command takes every actor that waits for the node, so it gave this one up as wel
 said so in its output. The tool names its actors now.
 
 Two things to know from it. **A clean stop does not always empty the witness**: with a slow
-bucket, keep the data directories of all nodes until `cluster verify` ends with 0. And
+bucket, keep the data directories of all nodes until `cluster verify` names no actor that
+waits. Its exit code does not tell while the witness is up: it is 0 then. And
 **`accept-loss --node` can take more than you expect**: run `cluster verify` first and read
 which actors wait.
+
+**What is left on the witness stays there until somebody calls the actor.** Tried apart,
+on one workstation ([numbers](leftover.json)): six actors got 20 writes each just as the
+bucket began to answer a second late, and all three nodes were stopped cleanly. 17 writes of each were
+left. The nodes were started again and nobody called the actors: 12 minutes later the
+bucket still had none of the 17. Then each was read once. All 120 writes were there, and in the bucket 7.9 s after
+the first of the six was asked. Until then they are on one disk.
 
 In the 19 valid rounds in which the loss was accepted, writes were lost every time, as the
 contract allows: the newest ones of an actor, 1.9 s of them at most.
