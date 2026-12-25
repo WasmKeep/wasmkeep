@@ -3143,6 +3143,58 @@ static bool apply_step(const wk_shard_admin *a, const wk_shard_step *s, wk_shard
   return ok;
 }
 
+/* Rows of a shard in a range that the map gives another can be newer than what is
+ * served. The Rust and the TypeScript SDK compare them, and stop with a list. This
+ * one cannot, and would leave them aside without a word: it refuses instead
+ * (repair-behind-vectors.txt).
+ * True for the first of them: the shard, the range, and whose the map says it is. */
+static bool left_behind(const wk_shard_names *names, const wk_shard_report *r, const wk_shard_step *steps,
+                        size_t count, uint64_t *shard, wk_shard_span *span, uint64_t *named) {
+  char addr[WK_SHARD_ADDRESS_LEN];
+  for (size_t i = 0; r->map && i < r->map->count; i++) {
+    const wk_directory_entry *e = &r->map->entries[i];
+    uint64_t to;
+    if (!is_shard(names, e->target, &to) || to >= r->shard_count || !r->shards[to]) continue;
+    const wk_shard_view *sender = r->shards[to];
+    for (size_t n = 0; n < r->shard_count; n++) {
+      const wk_shard_view *v = r->shards[n];
+      if (!v || n == to) continue;
+      const wk_shard_change_view *c = v->has_change ? &v->change : NULL;
+      bool stops = false, kept = false;
+      for (size_t k = 0; k < count; k++) {
+        const wk_shard_step *s = &steps[k];
+        if (s->shard != n || (s->kind != WK_SHARD_STEP_ASIDE && s->kind != WK_SHARD_STEP_ADOPT)) continue;
+        if (s->kind == WK_SHARD_STEP_ASIDE) kept = stops = true;
+        else if (strcmp(s->how, "commit") != 0) stops = true;
+      }
+      /* The map's shard sends them this very copy, and goes on with it. */
+      if (c && !c->source && strcmp(c->step, "incoming") == 0 && c->has_op && sender->has_change &&
+          sender->change.source && sender->change.has_op && sender->change.op == c->op &&
+          strcmp(sender->change.peer, wk_shard_address(names, n, addr)) == 0 && !kept)
+        continue;
+      /* On their way there, unless the plan stops them. */
+      bool brings = c && c->source && strcmp(c->peer, e->target) == 0 && !stops &&
+                    (strcmp(c->step, "closed") == 0 || strcmp(c->step, "sealed") == 0 ||
+                     strcmp(c->step, "committed") == 0 || strcmp(c->step, "cleaning") == 0 ||
+                     (strcmp(c->kind, "move") == 0 && strcmp(c->step, "copying") == 0));
+      for (size_t k = 0; k < v->range_count; k++) {
+        const wk_shard_range_view *g = &v->ranges[k];
+        wk_shard_span part;
+        if (!meet(g->span, entry_span(e), &part) || (g->has_rows && g->rows == 0) ||
+            (brings && overlaps(c->span, part)))
+          continue;
+        bool moved = false;
+        for (size_t s = 0; s < count; s++)
+          if (steps[s].kind == WK_SHARD_STEP_MOVE && steps[s].shard == n && overlaps(steps[s].span, part)) moved = true;
+        if (moved) continue;
+        *shard = n, *span = part, *named = to;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, wk_shard_report *out,
                          wk_shard_error *err) {
   memset(out, 0, sizeof *out);
@@ -3179,6 +3231,19 @@ bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, 
         return true;
       }
       if (err) *err = planned;
+      wk_shard_report_free(&report);
+      break;
+    }
+    uint64_t behind, named;
+    wk_shard_span part;
+    if (left_behind(n, &report, steps, count, &behind, &part, &named)) {
+      char text[400], sp[48];
+      snprintf(text, sizeof text,
+               "shard %" PRIu64 " has rows in %s, which the map gives to shard %" PRIu64 ", and this SDK's repair "
+               "does not compare them: run the repair of the Rust or the TypeScript SDK",
+               behind, wk_shard_span_format(part, sp), named);
+      shard_fail(err, WK_SHARD_REFUSED, text);
+      free(steps);
       wk_shard_report_free(&report);
       break;
     }

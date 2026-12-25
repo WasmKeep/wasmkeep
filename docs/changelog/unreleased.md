@@ -58,3 +58,7 @@
   else to do. A keeper of an SDK before 0.19, or in TypeScript, that had been put back could then give the number of
   a change or of a shard a second time. A Rust keeper of 0.19 is not concerned: it asks for a repair after every
   restore. In every SDK that has `repair`.
+- **`repair` in Go, Python, C and Zig no longer leaves newer rows behind without a word.** The Rust and the TypeScript
+  SDK compare the rows first, and stop with a list. The other four set them aside, and could end clean. They refuse now,
+  before their first step, if a shard has rows in a range that the map gives to another, and name the two SDKs whose
+  `Admin` compares them.

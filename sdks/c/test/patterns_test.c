@@ -1618,7 +1618,12 @@ static void report_of(report_parts *p, char **f) {
         *colon = 0;
         wk_shard_range_view *rv = &p->ranges[i][k];
         rv->span = span_of(g[k]);
-        const char *state = colon + 1;
+        char *state = colon + 1;
+        /* "*": it has rows; "?": not counted; else none. */
+        char *last = state + strlen(state) - 1;
+        rv->has_rows = *last != '?';
+        rv->rows = *last == '*';
+        if (*last == '*' || *last == '?') *last = 0;
         rv->state = strcmp(state, "serving") == 0 ? "serving" : strcmp(state, "held") == 0 ? "serving"
                   : strcmp(state, "closed") == 0  ? "closed"
                   : strcmp(state, "incoming") == 0 ? "incoming"
@@ -1827,6 +1832,37 @@ static bool repair_loop(fake_repair *f, const char *const *specs, size_t count, 
   f->specs = specs, f->count = count;
   wk_shard_repair_io io = {fake_repair_report, fake_repair_apply, fake_repair_wait, fake_repair_plan, f};
   return wk_shard_repair_run(&M, &io, out, err);
+}
+
+/* A repair refuses before its first step what it cannot compare, clean or
+ * not. */
+static void test_repair_behind_vectors(void) {
+  lines v = vectors("shard/repair-behind-vectors.txt");
+  fake_repair *f = calloc(1, sizeof *f);
+  for (size_t i = 0; i < v.count; i++) {
+    const char *bar = strrchr(v.at[i], '|');
+    const char *two[] = {v.at[i], v.at[i]};
+    wk_shard_report out;
+    wk_shard_error err = {0};
+    bool ok = repair_loop(f, two, 2, &out, &err);
+    char got[128] = "goes on";
+    unsigned long long n, to;
+    char sp[48];
+    if (!ok) {
+      CHECK_LINE(err.kind == WK_SHARD_REFUSED && strstr(err.message, "does not compare them: run the repair of the Rust"),
+                 v.at[i]);
+      CHECK_LINE(sscanf(err.message, "shard %llu has rows in %47[^,], which the map gives to shard %llu", &n, sp, &to) == 3,
+                 v.at[i]);
+      snprintf(got, sizeof got, "%llu %s %llu", n, sp, to);
+      CHECK_STR(f->applied, "", v.at[i]);
+    } else {
+      wk_shard_report_free(&out);
+    }
+    CHECK_STR(got, bar + 1, v.at[i]);
+  }
+  CHECK(v.count == 11);
+  free(f);
+  lines_free(&v);
 }
 
 static bool report_empty(const wk_shard_report *r) {
@@ -2420,6 +2456,7 @@ int main(void) {
   test_report_vectors();
   test_a_keeper_put_back_is_told();
   test_repair_vectors();
+  test_repair_behind_vectors();
   test_repair_loop_on_a_clean_report();
   test_names_and_widest_cut();
   test_next_boundary_step();
