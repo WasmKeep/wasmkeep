@@ -402,3 +402,50 @@ async fn deliveries_in_flight_are_bounded() {
             .is_err()
     );
 }
+
+/// The start's scan read these actors before the events that ended meanwhile: what an
+/// event registered or cleared stays as it is, wherever the timer is with it.
+#[test]
+fn the_start_scan_arms_only_actors_that_no_event_told_of() {
+    let at = |name: &str| ActorAddress::new("t", "c", name).unwrap();
+    let mut timer = Timer::default();
+    timer.apply(Cmd::ScanBegins, 0);
+    timer.apply(Cmd::Sync(at("sooner"), 50), 0);
+    timer.apply(Cmd::Sync(at("later"), 900), 0);
+    timer.apply(Cmd::Clear(at("cleared")), 0);
+    timer.apply(Cmd::Sync(at("handed-over"), 1), 0);
+    let (_, delivery) = timer.pop_due(1).unwrap();
+    timer.apply(Cmd::Sync(at("ran"), 2), 2);
+    let (_, ran) = timer.pop_due(2).unwrap();
+    timer.apply(Cmd::Complete(at("ran"), ran), 2);
+    timer.apply(Cmd::Sweep(at("swept"), 3, 0), 2);
+    let names = [
+        "sooner",
+        "later",
+        "cleared",
+        "handed-over",
+        "ran",
+        "swept",
+        "asleep",
+    ];
+    let found = names.map(|name| (at(name), 100));
+    timer.apply(Cmd::Scanned(found.to_vec()), 2);
+    let mut due = Vec::new();
+    while let Some((address, delivery)) = timer.pop_due(u64::MAX) {
+        due.push((address.name().to_owned(), delivery.hint));
+    }
+    let want = [
+        ("swept", 3),
+        ("sooner", 50),
+        ("asleep", 100),
+        ("later", 900),
+    ];
+    assert_eq!(due, want.map(|(name, at)| (name.to_owned(), at)));
+    // The delivery under way is still the one the timer knows.
+    timer.apply(Cmd::Sync(at("handed-over"), 1), 3);
+    timer.apply(Cmd::Complete(at("handed-over"), delivery), 3);
+    assert_eq!(timer.pop_due(u64::MAX).unwrap().1.hint, 1);
+    // Once the scan is over nothing is remembered.
+    timer.apply(Cmd::Sync(at("cleared"), 7), 4);
+    assert!(timer.told.is_none());
+}
