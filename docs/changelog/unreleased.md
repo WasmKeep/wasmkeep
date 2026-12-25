@@ -68,19 +68,6 @@ upgrade a node of an older version can still carry a request out twice. Ask for 
 `actor delete` or `actor restore` until it is done.
 - A node that stalled for longer than an `actor delete` or `actor restore` request may
   live no longer carries it out on what was written since.
-
-Two things about `wasmkeep actor restore` are not fixed in 0.18:
-
-- **"Refused", or "absent", can be read of a restore that happens all the same,** if the
-  node that said it lost the actor before its word reached the bucket, and another node
-  carried the request out. After either, wait a minute and run the command again with
-  `--resume <operation ID>`: it says "done" if the restore happened.
-- **`--at` of an actor with `writes = "peer-held"` can miss a write from before that
-  moment** that only its witness had yet: it is gone after the restore. Choose a moment
-  that is some seconds old. If the actor's node was lost, ask the actor once first, so
-  that its new node fetches those writes.
-
-0.19 closes both.
 - **An actor created again right after its last traces were removed keeps what it
   writes.** A day after an actor was deleted, a node removes its ownership record. If
   the bucket's answer to that last request was lost, or was a 5xx, the bucket client
@@ -109,3 +96,22 @@ Two things about `wasmkeep actor restore` are not fixed in 0.18:
   After a 5xx, the bucket client sent the write again for up to three minutes, also once
   another node had the actor, and could put the older content back. The write is now
   given up at the end of the node's lease, and answers `unavailable`. Since 0.6.0.
+
+Three things about `wasmkeep actor restore` are not fixed in 0.18:
+
+- **"Refused", or "absent", can be read of a restore that happens all the same,** if the
+  node that said it lost the actor before its word reached the bucket, and another node
+  carried the request out. After either, wait a minute and run the command again with
+  `--resume <operation ID>`: it says "done" if the restore happened.
+- **`--at` of an actor with `writes = "peer-held"` can miss a write from before that
+  moment** that only its witness had yet: it is gone after the restore. Choose a moment
+  that is some seconds old. If the actor's node was lost, ask the actor once first, so
+  that its new node fetches those writes.
+- **In rare cases its answer is wrong, or comes too early.** Ask for one restore of an
+  actor at a time, and for the next only once the first has answered: one that ran can be
+  told as "conflict" if a second followed at once. With `writes = "peer-held"`, "refused"
+  can be said some moments before the bucket has what makes it final. If the command
+  itself stood still for 50 minutes (a laptop that slept), stop it, and ask with
+  `--resume <operation ID>` instead of letting it go on.
+
+0.19 closes all three.
