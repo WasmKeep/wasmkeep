@@ -126,8 +126,14 @@
   deploy: they keep the rows and the map, and go on with a split or a merge in progress. `kv.Client` and
   `shard.Admin` stay
   ([from the TypeScript classes](../kv-and-queues.md#from-the-typescript-classes-to-the-components)).
+
 ### Fixed
 
+- **With several apps in one process, a restart answers no visitor with `503` while the second app still
+  starts:** the public port opens once every app has started, or failed to, and until then a balancer
+  tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not
+  start holds the others up for 10 s at most
+  ([retries at the balancer](../deploy/front-door.md#route-by-actor-recommended)).
 - A Zig handler that returned an error sent its name to the caller and logged nothing. The answer is
   `actor error`, as in the other SDKs, and the error is in the log.
 - A `content-type` added as a header in C, Zig and D is the response's only one; it was sent beside

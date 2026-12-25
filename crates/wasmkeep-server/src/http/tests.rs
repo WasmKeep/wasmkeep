@@ -51,7 +51,7 @@ async fn an_answer_before_admission_closes_the_connection() {
     ));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(serve_served(
-        listener,
+        std::future::ready(Ok(listener)),
         None,
         Served::Table(table),
         async {

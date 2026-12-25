@@ -30,10 +30,13 @@ reason (the port faces clients); `wasmkeep_not_ready{reason}` at 1 on the
 metrics page does.
 
 A process serving several apps, or apps by hostname, from a node file
-(`serve --node-file`) listens on its ports, metrics included, only once
+(`serve --node-file`) listens on its public port only once
 every app's first start, that check included, has returned: until then a
 connection is refused, as by a stopped node, so a balancer or a client
-tries another node at once.
+tries another node at once. An app that takes longer holds the others up for
+10 s after the first of them started, at most; from then on, and while an app's runtime
+is started again later, its hostnames answer `503` with `Retry-After`. The cluster port and
+the metrics page open with the first app that has started.
 
 A node that stops for good says why in the same words in that reason and
 at the start of `serve`'s exit line, followed there by the details:

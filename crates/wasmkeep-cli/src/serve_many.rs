@@ -206,8 +206,8 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     let cluster = file.listen.cluster.context("a cluster listener")?;
     rt.block_on(async move {
         // Bound now, so a port in use stops the start at once; listened on
-        // once the first app has started, so a starting process refuses
-        // connections instead of holding them unread.
+        // later, so a starting process refuses connections instead of holding
+        // them unread.
         let public_listener =
             wasmkeep_server::bind_port(public).with_context(|| format!("binding {public}"))?;
         let metrics = match file.listen.metrics {
@@ -220,7 +220,8 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         let cluster_listener = wasmkeep_server::bind_port(cluster)
             .with_context(|| format!("binding {cluster} for the cluster listener"))?;
         tracing::info!(
-            "ports {} (public), {} (cluster) bound; listening once an app has started",
+            "ports {} (public), {} (cluster) bound; listening once an app has started, the \
+             public one once every app has, or 10 s later",
             public_listener.local_addr()?,
             cluster_listener.local_addr()?
         );

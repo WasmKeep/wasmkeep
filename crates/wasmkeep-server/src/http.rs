@@ -530,6 +530,10 @@ pub struct ServeLimits {
     /// The process's front reservations, shared between the apps it serves
     /// (ADR 0038, section 8); by default the first front's.
     pub front_reservations: Option<usize>,
+    /// With several apps, how long the public port stays closed for the
+    /// others once one of them has started
+    /// ([`crate::Supervisor::serve_apps`]).
+    pub start_together: Duration,
 }
 
 impl Default for ServeLimits {
@@ -541,6 +545,7 @@ impl Default for ServeLimits {
             front_wall: Duration::from_secs(30),
             cluster_connections: crate::fds::CLUSTER_CONNECTIONS,
             front_reservations: None,
+            start_together: Duration::from_secs(10),
         }
     }
 }
@@ -725,6 +730,7 @@ pub(crate) async fn serve_with_cluster(
     if let Some(front) = app.front.as_mut() {
         front.wall = limits.front_wall;
     }
+    let listener = std::future::ready(Ok(listener));
     serve_served(listener, cluster, Served::One(app), shutdown, limits).await
 }
 
@@ -758,9 +764,11 @@ impl Served {
     }
 }
 
-/// [`serve_with_cluster`] for what `served` names.
+/// [`serve_with_cluster`] for what `served` names, the public port from when
+/// `listener` gives it: the cluster port is served meanwhile. If it gives an
+/// error, everything is stopped as at a shutdown, and the error returned.
 pub(crate) async fn serve_served(
-    listener: TcpListener,
+    listener: impl Future<Output = Result<TcpListener, Error>>,
     cluster: Option<ClusterPort>,
     app: Served,
     shutdown: impl Future<Output = ()>,
@@ -782,7 +790,14 @@ pub(crate) async fn serve_served(
         ))
     });
 
-    loop {
+    let (listener, listening) = tokio::select! {
+        listener = listener => match listener {
+            Ok(listener) => (Some(listener), Ok(())),
+            Err(e) => (None, Err(e)),
+        },
+        () = &mut shutdown => (None, Ok(())),
+    };
+    while let Some(listener) = &listener {
         // Reap finished connection tasks so the set does not grow.
         while connections.try_join_next().is_some() {}
 
@@ -882,7 +897,7 @@ pub(crate) async fn serve_served(
             .map(|actors| actors.shutdown(SHUTDOWN_GRACE))
     }))
     .await;
-    Ok(())
+    listening
 }
 
 /// The cluster port's accept loop, until `stop`: each connection completes

@@ -87,6 +87,21 @@ async fn process_inner(
     wait: bool,
     hold: Option<tokio::sync::watch::Receiver<usize>>,
 ) -> Proc {
+    let together = wasmkeep_server::ServeLimits::default().start_together;
+    process_limited(store, data, defs, pool, wait, hold, together).await
+}
+
+/// [`process_inner`], its public port waiting for `together` at most for the apps that have
+/// not started once one has.
+async fn process_limited(
+    store: &Arc<dyn ObjectStore>,
+    data: &Path,
+    defs: &[Def],
+    pool: Option<usize>,
+    wait: bool,
+    hold: Option<tokio::sync::watch::Receiver<usize>>,
+    together: Duration,
+) -> Proc {
     // The guests the apps' starts compile, built here, before any wait: a
     // guest not built yet in this run is built by cargo (cold, release with
     // LTO), which on a loaded machine outlasted the 10 s wait for every app
@@ -254,7 +269,10 @@ async fn process_inner(
                         }
                     }
                 },
-                wasmkeep_server::ServeLimits::default(),
+                wasmkeep_server::ServeLimits {
+                    start_together: together,
+                    ..wasmkeep_server::ServeLimits::default()
+                },
             )
             .await;
     });
@@ -272,7 +290,7 @@ async fn process_inner(
         .await;
     }
     if !held {
-        // Its ports listen once an app's first start has returned.
+        // Its public port listens once every app's first start has returned.
         eventually("the public port listens", async || {
             tokio::net::TcpStream::connect(public_addr).await.is_ok()
         })
@@ -286,38 +304,131 @@ async fn process_pooled_quiet(store: &Arc<dyn ObjectStore>, data: &Path, defs: &
     process_inner(store, data, defs, None, false, None).await
 }
 
-/// A process started from a node file refuses connections on its public
-/// and cluster ports until one of its apps is ready (a client or a
-/// balancer tries another node at once), as a stopped one does. From then
-/// on it serves that app, and answers 503 for one that still starts.
+/// Whether `addr` takes connections.
+async fn listens(addr: SocketAddr) -> bool {
+    tokio::net::TcpStream::connect(addr).await.is_ok()
+}
+
+/// A process started from a node file refuses connections on its public port until each
+/// of its apps has started (a client or a balancer tries another node at once), as a
+/// stopped one does; its peers reach it with the first. Then every app answers.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_starting_process_refuses_connections_until_an_app_is_ready() {
+async fn a_starting_process_refuses_clients_until_every_app_has_started() {
     if !over_tls() {
         return;
     }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let d = tempfile::tempdir().unwrap();
     let (open, held) = tokio::sync::watch::channel(0);
-    let p = process_inner(&store, d.path(), &SHOP_BLOG, None, false, Some(held)).await;
+    // No bound of time: the order alone opens the port.
+    let p = process_limited(
+        &store,
+        d.path(),
+        &SHOP_BLOG,
+        None,
+        false,
+        Some(held),
+        Duration::from_secs(3_600),
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     for addr in [p.public, p.cluster] {
         not_served_yet(addr).await;
     }
     open.send(1).unwrap();
-    eventually("both ports listen", async || {
-        tokio::net::TcpStream::connect(p.public).await.is_ok()
-            && tokio::net::TcpStream::connect(p.cluster).await.is_ok()
+    eventually("the cluster port listens", async || {
+        listens(p.cluster).await
     })
     .await;
-    let r = to_reachable(p.public, "shop.test", "POST", "/actor/counter/alice").await;
+    assert!(p.service("shop-1").is_some());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    not_served_yet(p.public).await;
+    open.send(2).unwrap();
+    eventually("the public port listens", async || listens(p.public).await).await;
+    // From the first connection on, once each: nobody is told to come back.
+    for host in ["shop.test", "blog.test"] {
+        let r = to(p.public, host, "POST", "/actor/counter/alice", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{host}: {}", r.body);
+    }
+}
+
+/// Nor is the first client told to come back while a node that follows its app looks for
+/// the app's tombstone, which it does once it has started (here each read takes 0.1 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_client_of_a_deployed_app_is_served() {
+    if !over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let deployed = def("shop-1", "default", "shop", &["shop.test"]);
+    AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .deploy(
+            &deploy_runtime(),
+            vec![("t".to_owned(), test_actor_wasm().to_vec())],
+        )
+        .await
+        .unwrap();
+    let slow = super::restart_at_once::Hangs::over(&store);
+    slow.reads_after
+        .store(100, std::sync::atomic::Ordering::SeqCst);
+    let slow: Arc<dyn ObjectStore> = slow;
+    let d = tempfile::tempdir().unwrap();
+    let defs = [Def {
+        deployed: true,
+        ..deployed
+    }];
+    let p = process_inner(&slow, d.path(), &defs, None, false, None).await;
+    let r = to(p.public, "shop.test", "POST", "/actor/t/x/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
-    let r = to(p.public, "blog.test", "GET", "/_wasmkeep/ready", "").await;
-    assert_eq!(r.status, 503, "{}", r.body);
-    let r = to(p.public, "blog.test", "POST", "/actor/counter/alice", "").await;
-    assert_eq!(r.status, 503, "{}", r.body);
+}
+
+/// An app that does not start keeps the others away for the bound at most, and answers 503
+/// from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_does_not_start_holds_the_others_up_for_the_bound_only() {
+    if !over_tls() {
+        return;
+    }
+    let bound = Duration::from_secs(2);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let d = tempfile::tempdir().unwrap();
+    let (open, held) = tokio::sync::watch::channel(0);
+    let p = process_limited(&store, d.path(), &SHOP_BLOG, None, false, Some(held), bound).await;
+    open.send(1).unwrap();
+    eventually("shop started", async || p.service("shop-1").is_some()).await;
+    let shop = tokio::time::Instant::now();
+    eventually("the public port listens", async || listens(p.public).await).await;
+    // Its service is there a moment before the supervisor hears of it.
+    assert!(shop.elapsed() + Duration::from_millis(100) >= bound);
+    let r = to(p.public, "shop.test", "POST", "/actor/counter/alice", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    for path in ["/_wasmkeep/ready", "/actor/counter/alice"] {
+        let r = to(p.public, "blog.test", "GET", path, "").await;
+        assert_eq!(r.status, 503, "{}", r.body);
+        assert_eq!(r.retry_after.as_deref(), Some("1"));
+    }
     open.send(2).unwrap();
     let r = to_reachable(p.public, "blog.test", "POST", "/actor/counter/alice").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
+/// An app whose first try fails is not waited for: here the bound is an hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_whose_start_fails_holds_nobody_up() {
+    if !over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let d = tempfile::tempdir().unwrap();
+    let mut defs = SHOP_BLOG;
+    // Nothing is deployed: its start fails.
+    defs[1].deployed = true;
+    let hour = Duration::from_secs(3_600);
+    let p = process_limited(&store, d.path(), &defs, None, false, None, hour).await;
+    let r = to(p.public, "shop.test", "POST", "/actor/counter/alice", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let r = to(p.public, "blog.test", "GET", "/_wasmkeep/ready", "").await;
+    assert_eq!(r.status, 503, "{}", r.body);
 }
 
 /// `method path` to `addr` with `Host: host` (none if empty) and `extra`

@@ -301,16 +301,32 @@ impl Supervisor {
         // (ADR 0038, section 8): sized once the first front is known.
         let fronts: Arc<std::sync::OnceLock<Arc<crate::shares::Shares>>> = Arc::default();
         let front_members: Arc<std::sync::Mutex<Vec<crate::shares::Member>>> = Arc::default();
-        // The ports listen with the first app that is ready. Until then a
-        // connection is refused (the ports are bound, not listening), as by a
-        // stopped process, rather than completed by the kernel and left unread.
-        // An app that starts later answers 503 until it is ready, as while its
-        // runtime is started again.
+        // Until a port listens a connection to it is refused (it is bound), as by
+        // a stopped process, rather than completed by the kernel and left unread:
+        // a client or a balancer tries another node at once, which it does not for
+        // a 503. So the public port waits for every app, each to have started or
+        // to have failed once; for `start_together` after the first of them at
+        // most, so that one that does not start keeps no other away. From then on
+        // an app that is not started answers 503, as while its runtime is started
+        // again.
+        //
+        // The cluster port listens with the first app that has started: a peer
+        // that names another gets an answer it knows, and nodes that start
+        // together wait for each other's.
         let mut runners = Vec::new();
         let mut started = Vec::new();
+        let mut tried = tokio::task::JoinSet::new();
         for (spec, slot) in apps.into_iter().zip(table.slots.iter().cloned()) {
-            let (first_tx, first_rx) = tokio::sync::oneshot::channel::<bool>();
-            started.push(first_rx);
+            let (first_tx, first_rx) = tokio::sync::oneshot::channel::<Option<App>>();
+            let (up_tx, up_rx) = tokio::sync::oneshot::channel::<bool>();
+            started.push(up_rx);
+            tried.spawn(async move {
+                let app = first_rx.await.ok().flatten();
+                let _ = up_tx.send(app.is_some());
+                if let Some(actors) = app.and_then(|app| app.actors) {
+                    actors.app_looked_up().await;
+                }
+            });
             let index = runners.len();
             runners.push(tokio::spawn(run_app(
                 spec,
@@ -332,7 +348,19 @@ impl Supervisor {
                 break;
             }
         }
-        let public = listen(public, Port::Public)?;
+        let together = tokio::time::Instant::now() + limits.start_together;
+        let names = Arc::clone(&table);
+        let public = async move {
+            let all = async { while tried.join_next().await.is_some() {} };
+            if tokio::time::timeout_at(together, all).await.is_err() {
+                tracing::warn!(
+                    waited_for = %names.not_running().join(", "),
+                    "an app has not started yet; the public port listens for the others, and \
+                     answers 503 for it"
+                );
+            }
+            listen(public, Port::Public)
+        };
         let cluster = cluster.map(|c| listen(c, Port::Cluster)).transpose()?;
         // The metrics page as before: served once the first starts return.
         let metrics = metrics.map(|m| listen(m, Port::Metrics)).transpose()?;
@@ -409,7 +437,7 @@ const RESTART_MOST: std::time::Duration = std::time::Duration::from_secs(60);
 /// starts it, then waits for a verdict on its node id (it is stopped and
 /// started again in place, after a backoff) or its tombstone (stopped for
 /// good), until the process stops. `started` is sent once the first try ended:
-/// whether the app is served.
+/// the app, if it is served.
 #[allow(clippy::too_many_arguments)] // one runner's state, passed once
 async fn run_app(
     spec: AppSpec,
@@ -421,7 +449,7 @@ async fn run_app(
     fronts: Arc<std::sync::OnceLock<Arc<crate::shares::Shares>>>,
     front_members: Arc<std::sync::Mutex<Vec<crate::shares::Member>>>,
     mut stopping: tokio::sync::watch::Receiver<bool>,
-    started: tokio::sync::oneshot::Sender<bool>,
+    started: tokio::sync::oneshot::Sender<Option<App>>,
 ) {
     use crate::http::apps::SlotState;
     let mut started = Some(started);
@@ -435,7 +463,7 @@ async fn run_app(
             // Before the ports listen: on the first page already.
             slot.start_failed();
             if let Some(s) = started.take() {
-                let _ = s.send(false);
+                let _ = s.send(None);
             }
         }
         let Runtime { mut app, tasks } = match built {
@@ -474,16 +502,16 @@ async fn run_app(
             }
         }
         let Some(actors) = app.actors.clone() else {
-            slot.set(SlotState::Running(app));
+            slot.set(SlotState::Running(app.clone()));
             if let Some(s) = started.take() {
-                let _ = s.send(true);
+                let _ = s.send(Some(app));
             }
             let _ = stopping.wait_for(|s| *s).await;
             return;
         };
-        slot.set(SlotState::Running(app));
+        slot.set(SlotState::Running(app.clone()));
         if let Some(s) = started.take() {
-            let _ = s.send(true);
+            let _ = s.send(Some(app));
         }
         tracing::info!(app = %slot.name, "the app's runtime started");
         let deleted = tokio::select! {
