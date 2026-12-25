@@ -84,6 +84,7 @@
 
 - [Node leases and ownership records](protocols/leases.md)
 - [Hand-over: the recorded head](protocols/hand-over.md)
+- [Witnesses: a write held by a second node](protocols/witnesses.md)
 
 # Changelog
 

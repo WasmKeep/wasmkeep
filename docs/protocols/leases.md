@@ -126,7 +126,7 @@ node-a 5f0c1d2e3a4b5c6d
 Line 2 names the node and its instance, or `- -` for nobody. Line 3 is the
 generation. A released record keeps its generation. Versions 2 and 3 of the
 record add lines for [the recorded head](hand-over.md)
-and [the witness](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md).
+and [the witness](witnesses.md).
 The rules on this page are the same for all three.
 
 The key of an ended actor may hold a removal's mark instead of a record
@@ -585,7 +585,7 @@ start a new id leaves old ones behind. The live nodes remove them.
   bucket's, is fenced first. An operator's fence without an instance names no app
   and stays.
 - **Only if no ownership record names the node,** as owner or as
-  [witness](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md), in
+  [witness](witnesses.md), in
   any app of the prefix: the lease is what frees such a record. An unreadable
   record may name any node, and keeps every lease.
 - **Only if the app's floor is 0.9 or later,** and no older node of the app is

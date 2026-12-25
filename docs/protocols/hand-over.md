@@ -80,7 +80,7 @@ generation is at most `set-at`, and `set-at` is at most the record's generation.
 record that breaks a rule is unreadable, and the actor is refused. The decoder
 also reads `complete-inherited`, which nothing writes.
 
-Version 3 adds two lines for [the witness](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md).
+Version 3 adds two lines for [the witness](witnesses.md#in-the-ownership-record).
 
 `complete` is information. No rule relies on it: every head is a minimum that a
 restore must reach.
@@ -234,7 +234,7 @@ must then find a lost write.
 - **A crash after a write.** The record then holds the head of the hand-over
   before, as a minimum. If the bucket's listing hides a later write, nobody
   notices. Such a bucket is not supported. For classes with
-  [a witness](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md) the
+  [a witness](witnesses.md) the
   second node's copy helps.
 - **A clean stop waits 3 s for the last releases.** An actor whose release did not
   land by then counts as after a crash.
