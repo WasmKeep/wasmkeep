@@ -562,7 +562,9 @@ mod tests {
                             && text.contains(&format!("{mode:o}")),
                         "{text}"
                     );
-                    assert!(!text.contains("zq") && !text.contains("postgres"), "{text}");
+                    // Not the path: the name of a temporary folder can have "zq" in it.
+                    let said = text.replace(&path.display().to_string(), "");
+                    assert!(!said.contains("zq") && !said.contains("postgres"), "{text}");
                 }
             }
         }
