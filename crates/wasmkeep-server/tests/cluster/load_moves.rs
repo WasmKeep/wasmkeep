@@ -623,6 +623,8 @@ async fn resting(a: &Node, n: usize) {
     }
 }
 
+/// No second move within a test, however slow the machine: one that took 65 s saw
+/// another actor move, rightly, once a rest of 60 s was over.
 fn long_rest(config: &mut ActorConfig) {
     config
         .cluster
@@ -631,7 +633,7 @@ fn long_rest(config: &mut ActorConfig) {
         .load_move_settings
         .as_mut()
         .unwrap()
-        .rest = Duration::from_secs(60);
+        .rest = Duration::from_secs(600);
 }
 
 /// The close wait of [`load_rule_event_after_the_look_ends_the_move_busy`]:
