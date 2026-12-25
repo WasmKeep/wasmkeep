@@ -6,10 +6,14 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.18.7 (2026-12-25)
+
 - Upgrade soon if you run a cluster: after an event was cut at one exact moment, a later `flush` could say that everything is durable though that event's writes were not in the bucket. A failover then lost them. Classes with strict writes, the default. We know of no case outside our tests.
 - Nothing else changes, and there is nothing to do but upgrade.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.18.7.md)
 
 ## 0.18.6 (2026-12-25)
 
@@ -166,17 +170,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.14.1.md)
 
-## 0.14.0 (2026-12-11)
-
-- **Breaking:** the Go SDK needs Go 1.27.1 or newer, and TinyGo 0.43 or newer.
-- Apps can connect to Redis and Valkey.
-- Actors built for WASI 0.3 can run beside the others (experimental, off by default).
-- The Go SDK builds with standard Go as well as TinyGo (experimental).
-
-[Full notes](docs/changelog/0.14.0.md)
-
 ## Older versions
 
+- [0.14.0](docs/changelog/0.14.0.md) (2026-12-11, breaking): The Go SDK needs Go 1.27.1 or newer, and TinyGo 0.43 or newer. Apps can connect to Redis and Valkey.
 - [0.13.1](docs/changelog/0.13.1.md) (2026-12-10, breaking): Read an HTTP response in the event that sent the request, and pass at most 32 MiB to one SQL call. Deleting an actor erases its data once more after 30 seconds, in case a late upload brought it back.
 - [0.13.0](docs/changelog/0.13.0.md) (2026-12-08, breaking): An outbound HTTP request ends with the event that sent it, and in Go, `Body()` and `Text()` panic when a request's body was cut short. Apps can connect to PostgreSQL through a pool the node keeps, without seeing the database's URL.
 - [0.12.0](docs/changelog/0.12.0.md) (2026-12-07, breaking): The data that waits for slow WebSocket clients is limited per client address, app and node. Behind a load balancer, raise `--max-queued-bytes-per-node`. A write can be confirmed as soon as a second node holds it (you choose this per class).
