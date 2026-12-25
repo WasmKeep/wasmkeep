@@ -9,11 +9,14 @@ GET /fetch-all?u=I&u=... (each I percent-encoded `N URL`) sends those
 requests, GETs or POSTs of N bytes, with `http.fetch_all`, and answers one
 line each, as /fetch words it; with seq=1, one `http.fetch` after the other
 instead.
+
+/sdk/... is the behaviour script of every SDK (script.py).
 """
 
 from urllib.parse import parse_qs
 
-from wasmkeep import Actor, Response, http
+import script
+from wasmkeep import Actor, Response, http, storage
 
 TIMEOUT_MS = 5000
 LIMIT = 4096
@@ -41,8 +44,19 @@ def line(result):
 
 
 class Fetch(Actor):
+    def init(self):
+        storage.exec("CREATE TABLE IF NOT EXISTS t (k TEXT PRIMARY KEY, v)")
+
+    def alarm(self):
+        storage.exec("INSERT OR REPLACE INTO t VALUES ('fired', 1)")
+
+    def websocket_message(self, conn, data):
+        script.fill(conn)
+
     def fetch(self, req):
         path, _, query = req.path.partition("?")
+        if path.startswith("/sdk/"):
+            return script.serve(req, path[len("/sdk/") :], query.removeprefix("url="))
         q = parse_qs(query)
         if req.method == "GET" and path == "/fetch":
             return line(fetch_one(request(q.get("url", [""])[0], int(q.get("send", ["0"])[0]))))

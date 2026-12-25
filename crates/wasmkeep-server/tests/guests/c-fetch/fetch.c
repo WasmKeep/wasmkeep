@@ -8,7 +8,9 @@
  * GET /fetch-all?u=I&u=... (each I percent-encoded `N URL`) sends those
  * requests, GETs or POSTs of N bytes, with wk_http_fetch_all, and answers
  * one line each, as /fetch words it; with seq=1, one wk_http_fetch after
- * the other instead. */
+ * the other instead.
+ *
+ * /sdk/... is the behaviour script of every SDK (script.c). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,10 +104,18 @@ static void line(text *t, wk_http_response *r) {
 
 #define MAX_BATCH 64
 
+wk_response script(wk_request *req, const char *route, const char *url);
+
 wk_response wk_fetch(wk_request *req) {
   const char *q = strchr(req->path, '?');
   size_t path_len = q ? (size_t)(q - req->path) : strlen(req->path);
   const char *query = q ? q + 1 : "";
+  if (strncmp(req->path, "/sdk/", 5) == 0) {
+    char *route = decode(req->path + 5, path_len - 5);
+    wk_response r = script(req, route, strncmp(query, "url=", 4) == 0 ? query + 4 : "");
+    free(route);
+    return r;
+  }
   if (strcmp(req->method, "GET") != 0) return wk_reply(404, "GET /fetch?url=...\n");
   text out = {0};
   put(&out, "", 0);

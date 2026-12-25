@@ -1,0 +1,192 @@
+"""The behaviour script's routes (/sdk/...): what every SDK must answer
+alike. crates/wasmkeep-server/tests/languages.rs holds the answers; the
+guests of the other languages have the same routes."""
+
+import time
+
+from wasmkeep import Response, SqlError, actors, alarms, env, http, kv, sockets, storage
+
+
+def fill(conn):
+    """Sends to a client that does not read, until a send fails: /sdk/why
+    says why it did."""
+    frame = bytes(65536)
+    for _ in range(4096):
+        if not sockets.send(conn, frame):
+            storage.exec("INSERT OR REPLACE INTO t VALUES ('why', ?)", "false")
+            return
+
+
+def kind(f, sql):
+    try:
+        f(sql)
+        return "ran"
+    except SqlError as e:
+        return e.kind
+
+
+def count(sql):
+    [row] = storage.query(sql)
+    return row["n"]
+
+
+def values(req, url):
+    said = "déjà vu, plus long que vingt-trois octets"
+    rows = storage.query(
+        "SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e", None, -9007199254740993, 1.5, said, bytes([0, 255, 7])
+    )
+    r = rows[0]
+    null = str(r["a"] is None).lower()
+    return f"{len(rows)} {len(r)} {null} {r['b']} {r['c']} {r['d']} {len(r['e'])}:{r['e'][1]}"
+
+
+def syntax(req, url):
+    return kind(storage.exec, "NOT SQL")
+
+
+def durable(req, url):
+    n = storage.exec_durable("INSERT INTO t VALUES ('durable', ?)", 1)
+    return f"{n} {'began' if kind(storage.exec_durable, 'BEGIN') == 'ran' else 'refused'}"
+
+
+def tx(req, url):
+    sql = "SELECT count(*) AS n FROM t WHERE k = 'tx'"
+    storage.exec("BEGIN")
+    storage.exec("INSERT INTO t VALUES ('tx', 1)")
+    storage.exec("ROLLBACK")
+    rolled_back = count(sql)
+    storage.exec("BEGIN")
+    storage.exec("INSERT INTO t VALUES ('tx', 1)")
+    inside = kind(storage.exec_durable, "INSERT INTO t VALUES ('tx2', 1)")
+    storage.exec_durable("COMMIT")
+    return f"{rolled_back} {inside} {count(sql)}"
+
+
+def keep(req, url):
+    storage.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')")
+    return str(count("SELECT count(*) AS n FROM t WHERE v = 'kept'"))
+
+
+def delete(req, url):
+    storage.delete_self()
+    return "deleted"
+
+
+def who(req, url):
+    a = actors.self_address()
+    return f"{a.tenant}/{a.class_name}/{a.name}"
+
+
+def many(req, url):
+    kilobyte = bytes(1000)
+    return str(sum(storage.query("SELECT length(?) AS n", kilobyte)[0]["n"] for _ in range(2000)))
+
+
+def alarm(req, url):
+    alarms.set(int(time.time() * 1000) + 50)
+    return str(alarms.get() is not None).lower()
+
+
+def fired(req, url):
+    return str(count("SELECT count(*) AS n FROM t WHERE k = 'fired'"))
+
+
+def fails(req, url):
+    storage.exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)")
+
+
+def ttl(req, url):
+    store = kv.Client("kv", 1)
+    store.put_with("at-once", "v", ttl_ms=0)
+    store.put("kept", "v")
+    found = [store.get("at-once"), store.get("kept")]
+    return " ".join("none" if e is None else e.value.decode() for e in found)
+
+
+def texts(req, url):
+    store = kv.Client("kv", 1)
+    store.put("taken", "v")
+    said = []
+    for fails_ in (
+        lambda: store.compare_and_set("taken", None, "w"),
+        lambda: store.get("k" * 1025),
+        lambda: kv.Client("nowhere", 1).get("k"),
+    ):
+        try:
+            fails_()
+        except kv.KvError as e:
+            said.append(str(e))
+    return " | ".join(said)
+
+
+def gone(req, url):
+    return str(sockets.send(999999, "x")).lower()
+
+
+def why(req, url):
+    rows = storage.query("SELECT v FROM t WHERE k = 'why'")
+    return rows[0]["v"] if rows else "nothing"
+
+
+def zero(req, url):
+    try:
+        r = http.fetch(url, timeout_ms=0, limit=0)
+    except http.FetchError as e:
+        return f"error: {e}"
+    return f"{r.status}:{r.text()}"
+
+
+def first(req, url):
+    """The header x-twice of this request, of an actor's answer and of a
+    server's: each has it twice."""
+    found = [req.headers, actors.call("counter/other", path="/sdk/twice").headers, http.fetch(url).headers]
+    return " ".join(h["x-twice"] for h in found)
+
+
+def twice(req, url):
+    return Response("ok", headers=[("x-twice", "one"), ("x-twice", "two")])
+
+
+def typed(req, url):
+    return Response("ok", headers={"content-type": "a/b"})
+
+
+def bad_header(req, url):
+    return Response("ok", headers={"x-good": "1", "bad name": "2", "x-bad": "a\nb", "x-after": "3"})
+
+
+def echo(req, url):
+    return Response(req.bytes(), 201, {"content-type": req.headers["content-type"], "x-method": req.method})
+
+
+ROUTES = {
+    "values": values,
+    "syntax": syntax,
+    "durable": durable,
+    "tx": tx,
+    "keep": keep,
+    "delete": delete,
+    "who": who,
+    "env": lambda req, url: env.get("NOT_SET", "none"),
+    "many": many,
+    "alarm": alarm,
+    "fired": fired,
+    "fails": fails,
+    "ttl": ttl,
+    "texts": texts,
+    "gone": gone,
+    "why": why,
+    "zero": zero,
+    "first": first,
+    "twice": twice,
+    "type": typed,
+    "bad-header": bad_header,
+    "echo": echo,
+}
+
+
+def serve(req, route, url):
+    """Answers `route` (the path after /sdk/); `url` is the query's."""
+    if route not in ROUTES:
+        return Response("no such route\n", 404)
+    return ROUTES[route](req, url)

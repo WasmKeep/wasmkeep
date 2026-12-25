@@ -8,8 +8,18 @@
 // GET /fetch-all?u=I&u=... (each I percent-encoded `N URL`) sends those
 // requests, GETs or POSTs of N bytes, with `fetchAll`, and answers one line
 // each, as /fetch words it; with seq=1, one `fetch` after the other instead.
+//
+// /sdk/... is the behaviour script of every SDK (script.zig).
 const std = @import("std");
 const wk = @import("wasmkeep");
+const script = @import("script.zig");
+
+pub const init = script.init;
+pub const alarm = script.alarm;
+
+pub fn wsMessage(conn: u64, _: []const u8, _: bool) void {
+    script.fill(conn);
+}
 
 const max_batch = 64;
 
@@ -85,6 +95,12 @@ fn line(r: *const wk.Fetched) void {
 pub fn fetch(req: *wk.Request) !wk.Response {
     out_len = 0;
     decoded_count = 0;
+    if (std.mem.startsWith(u8, req.path, "/sdk/")) {
+        const at = std.mem.indexOf(u8, req.path, "?url=");
+        // The path is NUL-terminated.
+        const url: [*:0]const u8 = if (at) |i| req.raw.path + i + 5 else "";
+        return script.serve(req, req.path[5 .. at orelse req.path.len], url);
+    }
     if (!std.mem.eql(u8, req.method, "GET")) return wk.reply(404, "GET /fetch?url=...\n", .{});
     const q = std.mem.indexOfScalar(u8, req.path, '?');
     const path = if (q) |i| req.path[0..i] else req.path;

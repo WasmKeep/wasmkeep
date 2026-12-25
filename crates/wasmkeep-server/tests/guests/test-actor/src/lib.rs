@@ -99,6 +99,10 @@
 //! - `POST /fields?n=N&bytes=B`: holds N `wasi:http` `fields` of one
 //!   B-byte header each, then drops them; answers `held N`, or `err:E` for
 //!   the first one refused (past the store's table, the call traps)
+//! - `/sdk/...`: the behaviour script of every SDK ([`script`]); a message
+//!   `fill` sends until a send fails
+
+mod script;
 
 use wasmkeep_sdk::actors::{self, CallError};
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
@@ -199,6 +203,7 @@ impl Actor for TestActor {
         ] {
             storage::exec(sql, &[]).map_err(|e| e.to_string())?;
         }
+        script::init();
         keep_told("init");
         // Actors named alarm-on-init... set an alarm from on-init, 1.5 s out.
         if actors::self_address().name.starts_with("alarm-on-init") && alarms::get_alarm().is_none()
@@ -261,6 +266,10 @@ impl Actor for TestActor {
         // `sleep:N`: a slow event of N ms, echoed after; `hush:N`: the
         // same, not echoed.
         if let wasmkeep_sdk::Message::Text(t) = &msg {
+            if t == "fill" {
+                script::fill(conn);
+                return;
+            }
             let (ms, echo) = match (t.strip_prefix("sleep:"), t.strip_prefix("hush:")) {
                 (Some(n), _) => (n.parse::<u64>().ok(), true),
                 (_, Some(n)) => (n.parse::<u64>().ok(), false),
@@ -313,6 +322,7 @@ impl Actor for TestActor {
             return Err("failing on purpose".into());
         }
         storage::exec("INSERT INTO fired VALUES (?1)", &params![now]).map_err(|e| e.to_string())?;
+        script::alarm();
         let left = get("on_alarm_left");
         if left > 0 {
             set("on_alarm_left", left - 1);
@@ -483,6 +493,11 @@ impl http::Guest for TestActor {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        if let Some(route) = path.strip_prefix("/sdk/") {
+            let url = query_param(&full, "url").unwrap_or_default();
+            script::serve(&request, out, route, &url);
+            return;
+        }
         let body = match (request.method(), path.as_str()) {
             (Method::Post, "/alarm") => {
                 let rollback = query_param(&full, "rollback").is_some();
@@ -990,18 +1005,20 @@ impl http::Guest for TestActor {
                 let name = "A".repeat(usize::try_from(num("mb")).unwrap_or(0) << 20);
                 format!("{:?}", env::get(&name))
             }
-            (Method::Get, "/told") => storage::query("SELECT kind, value FROM told ORDER BY kind", &[])
-                .map(|rows| {
-                    let text = |i, column| match rows.get(i, column) {
-                        Some(Value::Text(t)) => t.clone(),
-                        _ => String::new(),
-                    };
-                    (0..rows.len())
-                        .map(|i| format!("{}={}", text(i, "kind"), text(i, "value")))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default(),
+            (Method::Get, "/told") => {
+                storage::query("SELECT kind, value FROM told ORDER BY kind", &[])
+                    .map(|rows| {
+                        let text = |i, column| match rows.get(i, column) {
+                            Some(Value::Text(t)) => t.clone(),
+                            _ => String::new(),
+                        };
+                        (0..rows.len())
+                            .map(|i| format!("{}={}", text(i, "kind"), text(i, "value")))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default()
+            }
             (Method::Get, "/env") => {
                 // `env.get`, and whether the same name leaked into the WASI
                 // environment (it must not).

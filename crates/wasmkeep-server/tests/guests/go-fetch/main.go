@@ -9,6 +9,8 @@
 // requests, GETs or POSTs of N bytes, with FetchAll, and answers one line
 // each, as /fetch words it; with seq=1, one Fetch after the other instead.
 //
+// /sdk/... is the behaviour script of every SDK (script.go).
+//
 // GET /alarm-set?in=MS sets the alarm MS milliseconds from now,
 // GET /alarm-clear clears it, and GET /alarm-state answers
 // `fired=N pending=yes|no`: N counts the Alarm hook's runs, which it
@@ -27,19 +29,25 @@ import (
 func init() {
 	wasmkeep.Serve(wasmkeep.Actor{
 		Init: func() error {
+			run("CREATE TABLE IF NOT EXISTS t (k TEXT PRIMARY KEY, v)")
 			_, err := wasmkeep.Exec("CREATE TABLE IF NOT EXISTS fired (at INTEGER NOT NULL)")
 			return err
 		},
 		Fetch: fetch,
 		Alarm: func() error {
+			run("INSERT OR REPLACE INTO t VALUES ('fired', 1)")
 			_, err := wasmkeep.Exec("INSERT INTO fired (at) VALUES (?)", wasmkeep.NowMs())
 			return err
 		},
+		Message: fill,
 	})
 }
 
 func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	path, query, _ := strings.Cut(req.Path, "?")
+	if route, ok := strings.CutPrefix(path, "/sdk/"); ok {
+		return script(req, route, strings.TrimPrefix(query, "url="))
+	}
 	if req.Method == "GET" && path == "/fetch-all" {
 		return fetchAll(query)
 	}
