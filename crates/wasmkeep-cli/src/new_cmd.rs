@@ -1,9 +1,9 @@
 //! `wasmkeep new`: writes a project that builds and runs the first time
 //! (`wasmkeep dev`), from templates compiled into the binary: no network.
 //!
-//! A project is a class `counter` (one durable counter per actor) and,
-//! with `--front`, a front over it, in Rust or TypeScript, with its
-//! `wasmkeep.toml` (ADR 0026), a README, a `.gitignore` and an
+//! A project is a class `counter` (one durable counter per actor), in Rust,
+//! TypeScript, Python or Go, and with `--front` a front over it (Rust or
+//! TypeScript, the languages that have fronts), with its `wasmkeep.toml` (ADR 0026), a README, a `.gitignore` and an
 //! `.env.local.example`. The SDK is pinned to this binary's own version:
 //! the version the release publishes the SDKs at, so a released `wasmkeep`
 //! writes a project its registries can build. A `wasmkeep` built from a
@@ -26,7 +26,7 @@ pub(crate) struct NewArgs {
     lang: Lang,
     /// Add a front: a page and an API over the class, which then stays
     /// `internal` (only the front reaches it). Without one, the class is
-    /// `open`, at /actor/counter/<name>.
+    /// `open`, at /actor/counter/<name>. In Rust and TypeScript only.
     #[arg(long)]
     front: bool,
     /// TENANT/APP for `[app]` (each `[a-z][a-z0-9-]{0,63}`). Default:
@@ -40,6 +40,8 @@ pub(crate) enum Lang {
     Rust,
     #[value(name = "typescript", alias = "ts")]
     TypeScript,
+    Python,
+    Go,
 }
 
 /// The version the SDKs are pinned to: the workspace version, which a
@@ -59,6 +61,11 @@ const TS_PACKAGE_FRONT: &str = include_str!("../templates/typescript/package-fro
 const TS_CONFIG: &str = include_str!("../templates/typescript/tsconfig.json.txt");
 const TS_COUNTER: &str = include_str!("../templates/typescript/counter.ts");
 const TS_FRONT: &str = include_str!("../templates/typescript/front.ts");
+const PY_COUNTER: &str = include_str!("../templates/python/counter.py");
+const PY_REQUIREMENTS: &str = include_str!("../templates/python/requirements.txt");
+const GO_MOD: &str = include_str!("../templates/go/go.mod.txt");
+const GO_COUNTER: &str = include_str!("../templates/go/main.go.txt");
+const GO_BUILD: &str = include_str!("../templates/go/build.sh.txt");
 const GITIGNORE: &str = include_str!("../templates/common/gitignore.txt");
 const ENV_EXAMPLE: &str = include_str!("../templates/common/env.local.example.txt");
 const README: &str = include_str!("../templates/common/README.md.txt");
@@ -87,6 +94,11 @@ pub(crate) fn run(args: &NewArgs) -> anyhow::Result<()> {
              and '-', starting with a letter): pass --app TENANT/APP"
         );
     }
+    anyhow::ensure!(
+        !args.front || matches!(args.lang, Lang::Rust | Lang::TypeScript),
+        "a front is written in Rust or TypeScript: leave --front out, or pass --lang rust or \
+         --lang typescript (the classes of an app can each have a language of their own)"
+    );
     refuse_unless_empty(&args.dir)?;
     let plan = Plan {
         tenant,
@@ -177,6 +189,15 @@ fn files(plan: &Plan) -> Vec<(&'static str, String)> {
                 files.push(("src/front.ts", fill(TS_FRONT)));
             }
         }
+        Lang::Python => {
+            files.push(("counter.py", fill(PY_COUNTER)));
+            files.push(("requirements.txt", fill(PY_REQUIREMENTS)));
+        }
+        Lang::Go => {
+            files.push(("go.mod", fill(GO_MOD)));
+            files.push(("main.go", fill(GO_COUNTER)));
+            files.push(("build.sh", fill(GO_BUILD)));
+        }
     }
     files.push(("wasmkeep.toml", project_file(plan)));
     files.push(("README.md", readme(plan)));
@@ -213,6 +234,17 @@ fn part(lang: Lang, front: bool) -> Part {
             component: "front.wasm",
             build: "npm run build:front",
             watch: r#"["src/front.ts"]"#,
+        },
+        // Neither has a front: `run` refuses one.
+        (Lang::Python, _) => Part {
+            component: "counter.wasm",
+            build: ".venv/bin/python -m wasmkeep build counter -o counter.wasm",
+            watch: r#"["counter.py", "requirements.txt"]"#,
+        },
+        (Lang::Go, _) => Part {
+            component: "counter.wasm",
+            build: "sh build.sh",
+            watch: r#"["main.go", "go.mod", "build.sh"]"#,
         },
     }
 }
@@ -263,6 +295,14 @@ fn readme(plan: &Plan) -> String {
             "`wasmkeep`, and Node.js 22 or later with npm",
             "npm install",
         ),
+        Lang::Python => ("Python", "`wasmkeep`, and Python 3.10 or later", PY_INSTALL),
+        Lang::Go => (
+            "Go",
+            "`wasmkeep`, [Go](https://go.dev/dl/) 1.27.1 or later, and \
+             [TinyGo](https://tinygo.org/getting-started/install/) 0.45 or later \
+             (or standard Go alone: `build.sh` says how)",
+            "go mod tidy",
+        ),
     };
     let mut layout = String::new();
     let row = |path: &str, what: &str| format!("| `{path}` | {what} |\n");
@@ -291,6 +331,20 @@ fn readme(plan: &Plan) -> String {
                 ));
             }
         }
+        Lang::Python | Lang::Go => {
+            let file = if plan.lang == Lang::Go {
+                "main.go"
+            } else {
+                "counter.py"
+            };
+            layout.push_str(&row(
+                file,
+                "class `counter`: one durable counter per actor, in its own SQLite database",
+            ));
+            if plan.lang == Lang::Go {
+                layout.push_str(&row("build.sh", "the build, with TinyGo or standard Go"));
+            }
+        }
     }
     let try_it = if plan.front {
         "curl localhost:8080/                           # the page (or open it in a browser)\n\
@@ -313,16 +367,23 @@ fn readme(plan: &Plan) -> String {
         .replace("{{app}}", &plan.app)
 }
 
+/// The SDK, and componentize-py with it, in an environment of the project's own.
+const PY_INSTALL: &str = "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt";
+
 fn next_steps(plan: &Plan, dir: &Path) -> String {
     let what = match (plan.lang, plan.front) {
         (Lang::Rust, false) => "Rust: class counter",
         (Lang::Rust, true) => "Rust: class counter and a front",
         (Lang::TypeScript, false) => "TypeScript: class counter",
         (Lang::TypeScript, true) => "TypeScript: class counter and a front",
+        (Lang::Python, _) => "Python: class counter",
+        (Lang::Go, _) => "Go: class counter",
     };
     let install = match plan.lang {
         Lang::Rust => "rustup target add wasm32-wasip2",
         Lang::TypeScript => "npm install",
+        Lang::Python => PY_INSTALL,
+        Lang::Go => "go mod tidy",
     };
     format!(
         "wrote {tenant}/{app} in {dir} ({what})\n\nnext:\n  cd {dir}\n  {install}\n  \
@@ -344,8 +405,11 @@ mod tests {
 
     fn every_plan() -> Vec<Plan> {
         let mut plans = Vec::new();
-        for lang in [Lang::Rust, Lang::TypeScript] {
+        for lang in [Lang::Rust, Lang::TypeScript, Lang::Python, Lang::Go] {
             for front in [false, true] {
+                if front && matches!(lang, Lang::Python | Lang::Go) {
+                    continue;
+                }
                 plans.push(Plan {
                     tenant: "acme".into(),
                     app: "hits".into(),
@@ -385,17 +449,25 @@ mod tests {
         for plan in every_plan() {
             let files = files(&plan);
             for (path, text) in &files {
+                // Go's own, of `go list -f`.
+                let text = text.replace("{{.Dir}}", "");
                 assert!(!text.contains("{{"), "{plan:?} {path}: {text}");
             }
             let pinned = files
                 .iter()
-                .filter(|(p, _)| p.ends_with("Cargo.toml") || *p == "package.json")
-                .all(|(p, t)| {
+                .filter_map(|(p, t)| {
                     // cargo reads a bare version as "or later": `=` pins it.
-                    let pin = if *p == "package.json" { "" } else { "=" };
-                    t.contains(&format!("\"{pin}{SDK_VERSION}\""))
-                });
-            assert!(pinned, "{plan:?}");
+                    let pin = match *p {
+                        "package.json" => format!("\"{SDK_VERSION}\""),
+                        "requirements.txt" => format!("wasmkeep=={SDK_VERSION}\n"),
+                        "go.mod" => format!("/sdks/go v{SDK_VERSION}\n"),
+                        p if p.ends_with("Cargo.toml") => format!("\"={SDK_VERSION}\""),
+                        _ => return None,
+                    };
+                    Some(t.contains(&pin))
+                })
+                .collect::<Vec<_>>();
+            assert!(!pinned.is_empty() && pinned.iter().all(|p| *p), "{plan:?}");
             let front_file = |p: &str| p.starts_with("front/") || p == "src/front.ts";
             assert_eq!(files.iter().any(|(p, _)| front_file(p)), plan.front);
         }
@@ -417,8 +489,10 @@ mod tests {
             RUST_FRONT_CARGO,
             TS_PACKAGE,
             TS_PACKAGE_FRONT,
+            PY_REQUIREMENTS,
+            GO_MOD,
         ] {
-            assert!(template.contains("{{version}}\""), "{template}");
+            assert!(template.contains("{{version}}"), "{template}");
             assert!(!template.contains(SDK_VERSION), "{template}");
         }
     }

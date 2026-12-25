@@ -230,8 +230,8 @@ It answers at `localhost:8080/actor/counter/<name>`, and keeps its data under
 `counter-c.wasm` and `counter-zig.wasm`. `THIRD_PARTY_NOTICES-components.txt`
 holds the notices of what is compiled into them.
 
-`wasmkeep new` writes a project in Rust or TypeScript, with a front (a page and
-an API) or without:
+`wasmkeep new` writes a project in Rust, TypeScript, Python or Go, and in the first
+two with a front (a page and an API) if you ask for one:
 [what it writes](docs/tutorials/first-actor.md#starting-a-project-with-wasmkeep-new).
 For the other languages, install the SDK, at the version of your server:
 

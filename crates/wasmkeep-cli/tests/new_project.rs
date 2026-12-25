@@ -1,5 +1,5 @@
 //! `wasmkeep new`: every variant (Rust or TypeScript, with or without a
-//! front) written into an empty directory, linted, then built and served by
+//! front; Python; Go, with TinyGo and with standard Go) written into an empty directory, linted, then built and served by
 //! `wasmkeep dev` as its README says, and answering the README's requests.
 //! A non-empty directory, or a bad `--app`, is refused before anything is
 //! written.
@@ -10,9 +10,11 @@
 //! generated file: Rust through a `[patch.crates-io]` in a
 //! `.cargo/config.toml` beside the project (cargo reads the configuration
 //! of every parent directory), TypeScript through `node_modules` links to
-//! `sdks/typescript` in place of `npm install`. The TypeScript variants run
-//! when `sdks/typescript` has its `node_modules` (`npm ci` there), and must
-//! with `WASMKEEP_REQUIRE_LANGS=1`.
+//! `sdks/typescript` in place of `npm install`, Python through a
+//! `.venv/bin/python` that finds `sdks/python`, Go through a `go.work` beside
+//! the project. A variant whose tools are missing (`node_modules` in
+//! `sdks/typescript`, componentize-py, TinyGo 0.45, componentize-go) is skipped,
+//! and fails with `WASMKEEP_REQUIRE_LANGS=1`.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -266,6 +268,119 @@ fn a_typescript_actor_with_a_front_builds_and_dev_serves_it() {
     counts_through_the_front(&dev(temp, dir));
 }
 
+/// Whether `ready`; without, the variant is skipped, or fails where every
+/// language must run.
+fn or_skip(ready: bool, needs: &str) -> bool {
+    assert!(
+        ready || std::env::var("WASMKEEP_REQUIRE_LANGS").as_deref() != Ok("1"),
+        "this variant needs {needs}"
+    );
+    if !ready {
+        eprintln!("skipped: it needs {needs}");
+    }
+    ready
+}
+
+/// What `program args` prints, if it runs.
+fn output(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn a_python_actor_builds_and_dev_serves_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
+    let ready = output("componentize-py", &["--version"]).is_some()
+        || output(&python, &["-c", "import componentize_py"]).is_some();
+    if !or_skip(ready, "componentize-py") {
+        return;
+    }
+    let (temp, dir) = generate(&["--lang", "python"]);
+    assert_eq!(
+        read(&dir, "requirements.txt"),
+        format!("wasmkeep=={VERSION}\n")
+    );
+    // What the README's `pip install` would do, from this checkout.
+    let bin = dir.join(".venv/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nPYTHONPATH='{}' exec {python} \"$@\"\n",
+        repo().join("sdks/python").display()
+    );
+    std::fs::write(bin.join("python"), script).unwrap();
+    std::fs::set_permissions(bin.join("python"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    counts_without_a_front(&dev(temp, dir));
+}
+
+/// The Go project against this checkout's SDK: a workspace beside it, which
+/// `go` finds as cargo finds its configuration, in place of `go mod tidy`.
+fn link_go_sdk(temp: &Path, dir: &Path) {
+    let manifest = read(dir, "go.mod");
+    assert!(
+        manifest.contains(&format!("/sdks/go v{VERSION}\n")),
+        "{manifest}"
+    );
+    let sdk = repo().join("sdks/go");
+    run(
+        temp,
+        "go",
+        &["work", "init", "./hits", sdk.to_str().unwrap()],
+    );
+    let listed = Command::new("gofmt").arg("-l").arg(dir).output().unwrap();
+    assert!(listed.stdout.is_empty(), "gofmt: {listed:?}");
+    run(dir, "go", &["vet", "."]);
+}
+
+#[test]
+fn a_go_actor_builds_with_tinygo_and_dev_serves_it() {
+    // `tinygo version 0.45.0 linux/amd64 ...`
+    let version = output("tinygo", &["version"]).unwrap_or_default();
+    let minor = version
+        .split(' ')
+        .nth(2)
+        .and_then(|v| v.strip_prefix("0."))
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok());
+    if !or_skip(minor.is_some_and(|m| m >= 45), "TinyGo 0.45 or later") {
+        return;
+    }
+    let (temp, dir) = generate(&["--lang", "go"]);
+    link_go_sdk(temp.path(), &dir);
+    counts_without_a_front(&dev(temp, dir));
+}
+
+#[test]
+fn a_go_actor_builds_with_standard_go_and_dev_serves_it() {
+    let componentize = std::env::var("COMPONENTIZE_GO").unwrap_or("componentize-go".into());
+    if !or_skip(
+        output(&componentize, &["--version"]).is_some(),
+        "componentize-go",
+    ) {
+        return;
+    }
+    let (temp, dir) = generate(&["--lang", "go"]);
+    link_go_sdk(temp.path(), &dir);
+    // The line build.sh gives for it, in place of TinyGo's.
+    let script = read(&dir, "build.sh");
+    let command = script
+        .lines()
+        .find_map(|l| l.strip_prefix("# GOFLAGS="))
+        .unwrap()
+        .replace("componentize-go", &componentize);
+    let go = match std::env::var("GO_STD") {
+        Ok(go) => format!("export PATH=\"$(dirname '{go}'):$PATH\" GOTOOLCHAIN=local\n"),
+        Err(_) => String::new(),
+    };
+    std::fs::write(
+        dir.join("build.sh"),
+        format!("set -eu\n{go}GOFLAGS={command}\n"),
+    )
+    .unwrap();
+    counts_without_a_front(&dev(temp, dir));
+}
+
 #[test]
 fn the_app_comes_from_the_flag() {
     let temp = tempfile::tempdir().unwrap();
@@ -313,6 +428,13 @@ fn a_directory_that_is_not_empty_or_a_bad_name_is_refused_and_nothing_is_written
         let (ok, out) = new(temp.path(), &args);
         assert!(!ok, "{args:?}: {out}");
         assert!(!temp.path().join(dir).exists(), "{args:?}: {out}");
+    }
+
+    // A front has no Python or Go.
+    for lang in ["python", "go"] {
+        let (ok, out) = new(temp.path(), &["paged", "--lang", lang, "--front"]);
+        assert!(!ok && out.contains("Rust or TypeScript"), "{out}");
+        assert!(!temp.path().join("paged").exists(), "{out}");
     }
 
     // An empty directory is fine.

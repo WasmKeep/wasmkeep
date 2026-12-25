@@ -1,0 +1,54 @@
+// Class `counter`: each actor (`counter/alice`, `counter/bob`, ...) is a counter
+// of its own, in its own SQLite database, so it survives restarts.
+//
+//   - `GET /` answers the value
+//   - `POST /` adds one and answers the new value
+package main
+
+import (
+	"fmt"
+
+	"github.com/wasmkeep/wasmkeep/sdks/go/wasmkeep"
+)
+
+func init() {
+	wasmkeep.Serve(wasmkeep.Actor{Init: tables, Fetch: fetch})
+}
+
+// tables runs before an actor's first request, once for each version of the
+// code.
+func tables() error {
+	_, err := wasmkeep.Exec("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)")
+	if err != nil {
+		return err
+	}
+	_, err = wasmkeep.Exec("INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)")
+	return err
+}
+
+func fetch(req *wasmkeep.Request) wasmkeep.Response {
+	switch req.Method {
+	case "GET":
+	case "POST":
+		// Durable: the caller gets an answer only once the write is safe.
+		if _, err := wasmkeep.ExecDurable("UPDATE counter SET value = value + 1 WHERE id = 1"); err != nil {
+			return failed(err)
+		}
+	default:
+		return wasmkeep.Text(405, "use GET or POST\n")
+	}
+	value, err := wasmkeep.QueryInt("SELECT value FROM counter WHERE id = 1")
+	if err != nil {
+		return failed(err)
+	}
+	return wasmkeep.Text(200, fmt.Sprintln(value))
+}
+
+// failed logs err for you, and tells the caller nothing of it.
+func failed(err error) wasmkeep.Response {
+	fmt.Println("counter:", err)
+	return wasmkeep.Text(500, "internal error\n")
+}
+
+// main is never called: the host calls what init registered.
+func main() {}

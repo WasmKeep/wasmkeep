@@ -1,0 +1,13 @@
+#!/bin/sh
+# Builds counter.wasm: `wasmkeep dev` and `wasmkeep deploy` run it.
+set -eu
+cd "$(dirname "$0")"
+
+# With TinyGo: a small component, against the interfaces the SDK ships.
+sdk=$(go list -m -f '{{.Dir}}' github.com/wasmkeep/wasmkeep/sdks/go)
+tinygo build -target=wasip2 -no-debug -opt=2 --wit-package "$sdk/wit" --wit-world actor-tinygo -o counter.wasm .
+
+# With standard Go, put this in place of the two commands above: about 2.7 MB,
+# and all of the standard library. It needs componentize-go
+# (go install github.com/bytecodealliance/componentize-go@v0.5.4).
+# GOFLAGS=-buildvcs=false componentize-go build -o counter.wasm

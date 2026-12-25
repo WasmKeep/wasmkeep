@@ -227,7 +227,7 @@ echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test connect_langs -E "$tests" "${threads[@]}"
 echo '-- the TypeScript aggregation tree against the default CPU budget'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
-echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes'
+echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes (four languages)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
 echo '-- a sharded map whose shards are TypeScript, repaired with the Rust SDK'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test shard_restored -E 'test(/^typescript_/)' "${threads[@]}"

@@ -749,7 +749,7 @@ Usage: `wasmkeep new [OPTIONS] --lang <LANG> <DIR>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `<DIR>` | | The directory to write the project in: created if it does not exist, refused if it is not empty |
-| `--lang <LANG>` |  | The language of the class and of the front. One of: rust, typescript. |
+| `--lang <LANG>` |  | The language of the class and of the front. One of: rust, typescript, python, go. |
 | `--front` |  | Add a front: a page and an API over the class, which then stays `internal` (only the front reaches it). |
 | `--app <TENANT/APP>` |  | TENANT/APP for `[app]` (each `[a-z][a-z0-9-]{0,63}`). |
 

@@ -584,10 +584,10 @@ the app does not have, naming that node. Upgrade every node of the app,
 then deploy. What the check cannot see is in
 [cluster](cluster-upgrades.md#rolling-upgrades-and-new-storage-functions).
 
-`wasmkeep new` writes Rust and TypeScript
+`wasmkeep new` writes Rust, TypeScript, Python and Go
 projects, pinned to its own version
 ([Starting a project](tutorials/first-actor.md#starting-a-project-with-wasmkeep-new));
-the other languages are to come, and start from their examples until then.
+C, Zig and the experimental languages start from their examples.
 Its templates name the version by a placeholder, so they are not in the
 list below.
 
