@@ -1428,15 +1428,19 @@ fn rounds(
                 // 0.19, or in TypeScript, does not notice that it was put back, and would give
                 // a number a second time. The counters alone, which change nothing if they
                 // are high enough.
+                // Then the report is read again: a part can be put back meanwhile, and
+                // the answer, with its list, is from after the last step.
+                Ok(_) if last.is_some() => return Ok(report),
                 Ok(s) => {
                     told(names, io.newer(&report, &s)?, &report, accepted)?;
-                    for step in s.iter().filter(|_| last.is_none()) {
+                    for step in &s {
                         if let RepairStep::Raise { op, shard, .. } = *step {
                             let read = None;
                             io.apply(&RepairStep::Raise { op, shard, read }, None)?;
                         }
                     }
-                    return Ok(report);
+                    last = Some(s);
+                    continue;
                 }
                 // The hold was lifted under it, or never set.
                 Err(Error::Refused(_)) => return Ok(report),

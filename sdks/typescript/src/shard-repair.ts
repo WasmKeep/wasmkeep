@@ -820,11 +820,16 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
                 // 0.19, or in TypeScript, does not notice that it was put back, and would give
                 // a number a second time. The counters alone, which change nothing if they
                 // are high enough.
+                // Then the report is read again: a part can be put back meanwhile,
+                // and the answer, with its list, is from after the last step.
+                if (last !== undefined)
+                    return report;
                 told(report, steps);
                 for (const s of steps)
-                    if (last === undefined && s.kind === 'raise')
+                    if (s.kind === 'raise')
                         io.apply({ kind: 'raise', op: s.op, shard: s.shard });
-                return report;
+                last = 'raised';
+                continue;
             }
         }
         else

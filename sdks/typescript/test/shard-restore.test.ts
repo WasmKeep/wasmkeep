@@ -189,10 +189,14 @@ test('the repair loop on a clean report', () => {
     assert.deepEqual(r.last().shards, report(CLEAN_RAISE).shards);
     assert.deepEqual(r.applied, ['raise op=6 shard=2', 'adopt 0 6 forget', 'aside 1 8000000000000000-max end 6']);
     assert.equal(r.reports.length, 0);
-    // Raise only: applied once, and the report returned.
-    r = run([CLEAN_RAISE]);
+    // Raise only: applied once, and the report read again after it.
+    r = run([CLEAN_RAISE, CLEAN_RAISE]);
     r.last();
-    assert.deepEqual(r.applied, ['raise op=1 shard=2']);
+    assert.deepEqual([r.applied, r.reports.length], [['raise op=1 shard=2'], 0]);
+    // What happened meanwhile is in it, and the repair goes on.
+    r = run([CLEAN_RAISE, CLEAN_ACTING, CLEAN_RAISE]);
+    r.last();
+    assert.deepEqual([r.applied.join(';'), r.reports.length], ['raise op=1 shard=2;raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6', 0]);
     // A refused plan: returned, nothing applied.
     r = run([CLEAN_REFUSED]);
     assert.deepEqual(r.last().shards, report(CLEAN_REFUSED).shards);
