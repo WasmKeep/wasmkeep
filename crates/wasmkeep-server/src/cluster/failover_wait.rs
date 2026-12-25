@@ -494,8 +494,12 @@ impl FailoverWait {
     ) -> wasmkeep_cluster::failover::Verdict {
         self.watch().verdict(node, now_ms(), Some(held_since_ms))
     }
+}
 
-    pub(super) fn kept(&self) -> usize {
+/// How many requests are kept now (tests).
+#[cfg(any(test, feature = "test-hooks"))]
+impl FailoverWait {
+    pub(crate) fn kept(&self) -> usize {
         self.counts.lock().unwrap_or_else(|p| p.into_inner()).total
     }
 }
