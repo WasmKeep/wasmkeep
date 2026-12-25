@@ -27,7 +27,10 @@ What --do can do, SECONDS after the start:
 
 Just before each action on a node, actors.jsonl gets, for every actor it holds, what
 the bucket has of its history (the snapshots, the oldest and the newest segment, with
-their times). actions.jsonl gets the time of each step. Bucket settings come from
+their times). actions.jsonl gets the time of each step. While a node
+starts again, actors on the two others call one on it, until 3 s after it said that it
+is ready: calls.jsonl has what each call was told. (Not where the next step is a kill
+or stop, nor when all three start.) Bucket settings come from
 AWS_*. Standard library only.
 """
 
@@ -39,6 +42,7 @@ import pathlib
 import re
 import sys
 import time
+import urllib.parse
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect  # noqa: E402
@@ -111,7 +115,7 @@ class Load:
 
     async def flusher(self, class_, index):
         """One client an actor: each answer `ok:N` says that N plain writes are
-        durable. About once a minute the event is cut in the middle of its flush, and
+        durable. Once in two and a half minutes the event is cut in the middle of its flush, and
         the next one writes nothing itself: what it says is about the cut one's write."""
         name, log = f"f{index}", self.logs[class_]
         node, n = index % 3, 0
@@ -119,8 +123,8 @@ class Load:
         await asyncio.sleep(index)
         while time.monotonic() < self.end - 35:
             n += 1
-            cut = n % 40 == 20
-            op = f"{'cut' if cut else 'look' if n % 40 == 21 else 'flush'}-{index}-{n}"
+            cut = n % 120 == 20
+            op = f"{'cut' if cut else 'look' if n % 120 == 21 else 'flush'}-{index}-{n}"
             log.line("sent", name, op)
             status, _, body = await client.ask("POST", class_, f"{name}/flush?n={0 if op.startswith('look') else 1}" + (f"&sleep={CUT_MS + n % 7 * 10}" if cut else ""), 40)
             said = re.fullmatch(r"ok:(\d+)", body.strip()) if status == 200 else None
@@ -142,6 +146,7 @@ class Deaths:
     def __init__(self, args, begun):
         self.args, self.begun = args, begun
         self.pool = concurrent.futures.ThreadPoolExecutor(16)
+        self.round, self.calling = 0, []
         self.bucket, _, self.prefix = args.bucket.removeprefix("s3://").partition("/")
 
     def note(self, what, **more):
@@ -161,7 +166,7 @@ class Deaths:
         if wanted not in said:
             raise RuntimeError(f"{what} {node}: {said}")
 
-    async def ready(self, node):
+    async def ready(self, node, moment=None):
         """Until both apps say so; how long each took since the call."""
         begun, took = time.monotonic(), {}
         for class_ in ("ledger", "ledgerh"):
@@ -179,7 +184,10 @@ class Deaths:
                 if time.monotonic() - begun > 120:
                     self.note("not ready in 120 s", node=node, app=collect.APP[class_])
                     return
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.02)
+            if moment is not None:
+                # Of the app that `t` is in, asked first.
+                moment.setdefault("ready", time.monotonic())
             took[collect.APP[class_]] = round(time.monotonic() - begun, 2)
         self.note("ready", node=node, seconds=took)
 
@@ -199,6 +207,62 @@ class Deaths:
             except (OSError, TimeoutError) as error:
                 out[node] = type(error).__name__
         self.note("early", nodes=out)
+
+    async def callers(self, nodes):
+        """One actor on each other node, before anything happens to `nodes`."""
+        self.round += 1
+        self.calling = [n for n in "abc" if n not in nodes] or list("abc")
+        for n in self.calling:
+            client = Client(f"{self.args.nodes[n]}:{self.args.http}")
+            await client.ask("GET", "t", f"caller-{self.round}-{n}/fired", 20)
+            client.close()
+
+    async def started(self, node):
+        """Starts the node, waits until it is ready, and has the others call an actor on
+        it from before that moment until 3 s after it."""
+        await self.control(node, "start")
+        moment = {}
+        calling = asyncio.create_task(self.calls(node, moment))
+        await self.ready(node, moment)
+        await calling
+
+    async def calls(self, node, moment):
+        """Calls between actors to a node that starts: `after` says whether one was sent
+        once the node had said that it is ready."""
+        target, called, lines = f"{self.args.nodes[node]}:{self.args.http}", f"called-{self.round}-{node}", []
+        give_up = time.monotonic() + 130
+
+        def over():
+            return time.monotonic() > moment.get("ready", give_up) + 3
+
+        def note(origin, sent, status, body):
+            lines.append({"node": node, "from": origin, "after": sent >= moment.get("ready", give_up), "status": status, "body": body[:200],
+                          "at_ms": time.time_ns() // 1_000_000})
+
+        client = Client(target)
+        while not over():
+            sent = time.monotonic()
+            status, _, body = await client.ask("POST", "t", f"{called}/durable", 5)
+            note(node, sent, status, body)
+            if status == 200:
+                break
+            client.close()
+            await asyncio.sleep(0.02)
+        client.close()
+
+        asked = urllib.parse.urlencode({"to": f"t/{called}", "path": "/" + "durable"}, safe="/")
+
+        async def one(origin):
+            client = Client(f"{self.args.nodes[origin]}:{self.args.http}")
+            while not over():
+                sent = time.monotonic()
+                status, _, body = await client.ask("POST", "t", f"caller-{self.round}-{origin}/call?{asked}", 10)
+                note(origin, sent, status, body)
+                await asyncio.sleep(0.01)
+            client.close()
+        await asyncio.gather(*(one(n) for n in self.calling if n != node))
+        with open(self.args.out / "calls.jsonl", "a", encoding="utf-8") as out:
+            out.writelines(json.dumps(line) + "\n" for line in lines)
 
     def history(self, class_, name):
         """What the bucket has of one actor: snapshots, first and last segment."""
@@ -242,22 +306,21 @@ class Deaths:
 
     async def one(self, words):
         what, node = words[0], words[1] if len(words) > 1 else None
+        await self.callers(node or "abc")
         await self.look(node or "abc")
         if what in ("kill", "kill0"):
             await self.control(node, "kill")
             await asyncio.sleep(75 if what == "kill" else 0)
-            await self.control(node, "start")
-            await self.ready(node)
+            await self.started(node)
         elif what in ("stop", "stop2", "stopkill"):
-            for _ in range(2 if what == "stop2" else 1):
+            if what != "stop":
                 await self.control(node, "stop")
                 await self.control(node, "start")
                 await self.ready(node)
             if what == "stopkill":
                 await asyncio.sleep(float(words[2]))
-                await self.control(node, "kill")
-                await self.control(node, "start")
-                await self.ready(node)
+            await self.control(node, "kill" if what == "stopkill" else "stop")
+            await self.started(node)
         elif what in ("all", "allkill"):
             await asyncio.gather(*(self.control(n, "stop") for n in "abc"))
             await asyncio.gather(*(self.control(n, "start") for n in "abc"))
@@ -265,8 +328,7 @@ class Deaths:
             if what == "allkill":
                 await asyncio.sleep(1)
                 await self.control(node, "kill")
-                await self.control(node, "start")
-                await self.ready(node)
+                await self.started(node)
         else:
             raise ValueError(f"--do: {what}")
 

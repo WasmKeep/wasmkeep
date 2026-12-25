@@ -2,7 +2,8 @@
 
 Written and committed before any run on the servers. They do not change once a run
 has started; a correction to the tools after that is listed in the results with its
-reason. What the test must contain is [the plan](../../kill/PLAN.md).
+reason. One addition was made while the first cell ran, before any other had begun:
+[a second binary](#a-second-binary), and line 11. What the test must contain is [the plan](../../kill/PLAN.md).
 
 ## What runs
 
@@ -12,6 +13,8 @@ reason. What the test must contain is [the plan](../../kill/PLAN.md).
   candidate and not the published file: if the release differs from it in the
   product, this test does not speak for the release. The guests are built from the
   same source.
+- That binary runs the first cell, many deaths. The others run
+  [the second one](#a-second-binary).
 - Three OVH VPS-2 (4 vCPU, 8 GB, Debian 13) in Beauharnois, one node each, mutual
   TLS between nodes, one bucket at OVHcloud Object Storage in the same region, a new
   prefix for each cell. The machines also run another small service, which is not
@@ -46,7 +49,7 @@ again with it until acknowledged. A third write steadily, a third pause for 30 s
 node, half of its clients write again at once; the other half ask until a read is
 answered, and write ten seconds later. 12 more strict actors (`t`) and 12 batched
 ones (`tb`) answer after `storage.flush` with the number of plain writes before it. One
-event in 40 begins its flush at the very end of its 30 s, so that many are cut in it. The
+event in 120 begins its flush at the very end of its 30 s, so that many are cut in it. The
 one after that writes nothing and flushes: its answer is about the cut one's write.
 
 Starts, seconds after the beginning. Unless it says otherwise, a node is started again
@@ -104,6 +107,10 @@ cause is looked for, and the failure is published with the rest.
 10. A node and its witness: the eight lines of
     [its own gates](../2026-12-24-v0.18.3-two-nodes-lost/gates.md), unchanged.
 
+11. **A node that says it is ready takes its peers' calls** (the cells of `tenures.py`):
+    while it starts, actors on the other two nodes call one on it, until 3 s after it said
+    so. Of the calls sent after it did, none is refused as signed before it started.
+
 Reported and not judged: how long a write waited, how long each start took and after
 what, how long the slowest restore took, how many objects were read early and used.
 
@@ -122,6 +129,7 @@ what, how long the slowest restore took, how many objects were read early and us
   then, `t` is given up, which the node logs.
 - Starts: fewer than 8 of its 14 clean stops complete. A stop gives an event 20 s, and one
   whose flush is on its way then leaves it unfinished, as documented.
+- Starts: no call to a node just ready was answered by it.
 - Many deaths, and a node and its witness: as in their earlier gates.
 
 A void cell is run again at most once, and both are listed.
@@ -151,7 +159,31 @@ A void cell is run again at most once, and both are listed.
 - **Everything stops** if one of the other service's two pages does not answer for 30 s,
   its process changes, a disk is 80 % full, a machine has less than 1,000 MB of memory
   left for 30 s, or less than 5 % of its CPU idle over 5 minutes. What was cut is void.
+- **One event in 120 and not in 40** begins its flush at its end. That was changed with
+  the second binary, before any cell that has these events: in trials they left half of
+  the clean stops incomplete, and Starts needs complete ones.
 - Pauses are no part of line 3: it is measured from each write's first attempt.
+
+## A second binary
+
+Every cell after many deaths runs a build of `main` at `276dacb2`, made the same way, its
+version set to 0.19.0 too, SHA-256
+`7f9ddadff88f3c93d183a3c23045ec55515825532a9ccbedf5dec92622911404`, with guests from its
+source. Many deaths ran on the earlier one because it had been going for an hour when an
+upgrade test, run elsewhere, found a fault that this build fixes
+([#1058](https://github.com/WasmKeep/wasmkeep/pull/1058)): a node restarted fast said that
+it was ready, and for up to a second still refused what its peers signed, so that a call
+between actors got a 503. With the fix a node says that it is ready a little later, at
+most by that second. It changes no write, lease or record, and those are what many deaths
+judges, so that cell is not run again for it.
+
+No other gate moves: none expects a node to be ready within a second.
+
+Line 11 can fail: tried on one workstation with a bucket that answers in 1 ms, nodes of
+the earlier build said that they were ready after 0.3 and 0.9 s, and refused 158 calls
+sent after that. The second build refused 249 before it said so and none of 1,482 after.
+With a bucket 15 ms away the earlier build took 1.6 s and refused none either, so on the
+servers a pass says that the fault did not show, not that this test would have found it.
 
 ## Before the servers
 

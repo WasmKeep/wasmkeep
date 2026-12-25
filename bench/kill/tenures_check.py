@@ -26,6 +26,7 @@ from check import ledger_check, metric, percentile  # noqa: E402
 MODE = check.MODE
 ACTORS = {"ledger": 24, "hledger": 24, "ledgerb": 24, "hledgerb": 24, "ledgerh": 48}
 AGAIN = 120  # seconds until an actor must acknowledge a write again
+BEFORE = "before this node started"  # why a node refuses a call signed before its start
 WAITED = 10  # seconds: a start that waited out a lease took longer than this
 
 
@@ -211,6 +212,17 @@ def judge(run, retention, deaths, quick):
         verdict.valid("starts right after a complete stop", len(clean) >= quick, f"{len(clean)}, {quick} wanted")
     if clean:
         metric("tenures/start_after_stop_max", round(max(clean) * 1e9), "ns")
+
+    calls = rows(run / "calls.jsonl") if (run / "calls.jsonl").exists() else []
+    before = sum(BEFORE in c["body"] for c in calls if not c["after"])
+    calls = [c for c in calls if c["after"]]
+    refused = [c for c in calls if BEFORE in c["body"]]
+    fine = sum(c["body"].startswith("200:") for c in calls if c["from"] != c["node"])
+    verdict.gate("a node that is ready takes its peers' calls", not refused, f"{len(calls)} calls, {len(refused)} refused as signed before the node started; {before} were before it said so")
+    metric("tenures/calls_after_ready", len(calls))
+    metric("tenures/calls_after_ready_answered", fine)
+    if quick:
+        verdict.valid("calls to nodes just ready", fine > 0, f"{fine} of {len(calls)} answered by the node")
 
     used = collections.Counter()
     last = {}

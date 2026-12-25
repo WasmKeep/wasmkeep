@@ -64,6 +64,8 @@ def cell(run):
                ("ready", {"node": "b", "seconds": {"kill/main": 4.0}}), ("end", {"action": "kill a"}),
                ("early", {"nodes": {"a": {"read": 0}, "b": {"read": 9, "used": 8}, "c": "TimeoutError"}})]
     (run / "actions.jsonl").write_text("".join(json.dumps({"at_ms": (KILL + n) * 1000, "what": w, **more}) + "\n" for n, (w, more) in enumerate(actions)))
+    calls = [{"node": "b", "from": "b", "after": False, "status": 503, "body": "signature made before this node started", "at_ms": 1}, {"node": "b", "from": "c", "after": True, "status": 200, "body": "200:2", "at_ms": 2}]
+    (run / "calls.jsonl").write_text("".join(json.dumps(c) + "\n" for c in calls))
     (run / "actors.jsonl").write_text(json.dumps({"at_ms": KILL * 1000, "nodes": "a", "owners": owners, "histories": histories}) + "\n")
 
 
@@ -145,6 +147,10 @@ class TenuresCheck(unittest.TestCase):
         self.assertEqual(failed, waits)
         failed, _ = self.judged(("actions.jsonl", "16.0", "2.0"))
         self.assertEqual(failed, waits)
+
+    def test_a_ready_node_that_refuses_a_call(self):
+        failed, void = self.judged(("calls.jsonl", "200:2", "err:503 signature made before this node started"))
+        self.assertEqual((failed, void), (["a node that is ready takes its peers' calls"], ["calls to nodes just ready"]))
 
     def test_a_node_that_ended_by_itself(self):
         failed, _ = self.judged(("events-c.jsonl", '"start"', '"exit-unasked"'))
