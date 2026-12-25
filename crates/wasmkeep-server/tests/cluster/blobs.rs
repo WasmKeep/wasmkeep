@@ -717,6 +717,34 @@ async fn the_rust_sdk_keeps_files_and_streams_them() {
     assert_eq!(r.body, format!("read=70000 sum={}", sum(100..70_100)));
 }
 
+/// The host closes a read stream when its event ends. A reader kept for a later
+/// event must say so: told as the end of the file, a cut file looks whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_kept_for_a_later_event_fails_and_is_not_at_the_files_end() {
+    let d = tempfile::tempdir().unwrap();
+    let node = class_node(None, d.path(), "files", files_rust_wasm()).await;
+    for (method, path, status, want) in [
+        ("POST", "/stream/big?n=300000", 200, "ok 300000"),
+        ("GET", "/stream/big?keep=1", 200, "kept"),
+        (
+            "GET",
+            "/kept",
+            500,
+            "err:read:the file ended early: a reader works only within the event that opened it",
+        ),
+        // In one event, whole and in part, the end is the end.
+        ("GET", "/stream/big?start=299000&len=5000", 200, "read=1000"),
+        ("GET", "/stream/big?start=300000&len=5000", 200, "read=0"),
+        ("POST", "/stream/none?n=0", 200, "ok 0"),
+        ("GET", "/stream/none", 200, "read=0"),
+    ] {
+        let path = format!("/actor/files/alice{path}");
+        let r = call(node.addr, method, &path, "", b"").await;
+        assert_eq!(r.status, status, "{method} {path}: {}", r.body);
+        assert!(r.body.starts_with(want), "{method} {path}: {}", r.body);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_streamed_write_left_open_goes_when_its_event_ends() {
     if over_tls() {

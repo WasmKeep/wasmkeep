@@ -10,8 +10,6 @@
 
 ### Fixed
 
-### Fixed
-
 - **After you put the directory and a shard of a sharded map back, `repair` shows the rows that it would leave
   behind before it does anything** (Rust and TypeScript). In 0.19.0 and 0.19.1 it could confirm the keeper
   first and show the list, or refuse, after that. It happened when another shard was in the middle of giving a
@@ -29,3 +27,12 @@
   written or deleted since; nothing in the exports tells a deleted key from one that never arrived. Then clear the
   range as `advice` writes it out. A later `actor restore` of the serving shard to a moment before that loses those
   rows again.
+- **Rust: a file reader kept for a later event no longer tells the end of the file where it was
+  only closed.** The host closes every reader of `blobs::open_read` when its event ends. Read on
+  in the next request, message or alarm, it answered "end of file", so what was read until then
+  looked like the whole file: a copy made of it could be finished, short, over a good one. It is
+  an error now (`UnexpectedEof`). The file that was read is untouched, and a reader used within
+  one event was never concerned. This is in the SDK since 0.6.0: build the app again with 0.19.2.
+  If yours keeps a `blobs::Reader` in a `static`, a `thread_local!` or a struct that lives on,
+  check the files it wrote from it, and open the file again in each event, from where the last
+  one stopped (`open_read(key, Some((start, length)))`, while the ETag is the same).

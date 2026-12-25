@@ -6,6 +6,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Sharded maps (preview): after you put the directory and a shard back, `repair` could take its first step before it showed which newer rows it would leave behind. Build the app that calls `repair` again; the notes say how to look at a map that was repaired so.
+- Rust, files: a `blobs::Reader` kept for a later event told the end of the file where the host had only closed it, so a cut file could be taken for a whole one. It is an error now. Build apps that keep one again.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.19.1 (2026-12-25)
