@@ -33,7 +33,10 @@ pub(super) fn changes(body: &[u8]) -> Changes {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assets_http_switch_missing_index_repair_and_rollback() {
-    assets_http_switch_missing_index_repair_and_rollback_on(Arc::new(InMemory::new())).await;
+    Box::pin(assets_http_switch_missing_index_repair_and_rollback_on(
+        Arc::new(InMemory::new()),
+    ))
+    .await;
 }
 
 async fn assets_http_switch_missing_index_repair_and_rollback_on(store: Arc<dyn ObjectStore>) {

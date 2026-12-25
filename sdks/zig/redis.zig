@@ -61,13 +61,25 @@ fn failed() Error {
     return error.UnknownOutcome;
 }
 
-/// What the last failure means: `unknown_outcome`, what the call changes may
-/// have happened (run it again only if it is keyed); `safe_to_retry`, nothing
-/// of it reached the server.
-pub const Failure = c.wk_redis_error;
+/// What the last failure means.
+pub const Failure = struct {
+    raw: c.wk_redis_error,
+
+    /// What the call changes may have happened: run it again only if it is
+    /// keyed.
+    pub fn unknownOutcome(self: *const Failure) bool {
+        return self.raw.unknown_outcome;
+    }
+
+    /// Nothing of the call reached the server: running it again cannot run it
+    /// twice.
+    pub fn safeToRetry(self: *const Failure) bool {
+        return self.raw.safe_to_retry;
+    }
+};
 
 pub fn lastFailure() Failure {
-    return c.wk_redis_last_error();
+    return .{ .raw = c.wk_redis_last_error() };
 }
 
 /// A reply, or a part of one; it lives until the reply's `deinit`.

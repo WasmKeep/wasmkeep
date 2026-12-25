@@ -31,7 +31,7 @@
 
 /* This SDK's version: the WasmKeep release it comes with, the server's
  * version (scripts/check-versions.py keeps them equal). */
-#define WASMKEEP_SDK_VERSION "0.19.0"
+#define WASMKEEP_SDK_VERSION "0.19.1"
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -404,9 +404,10 @@ void wk_ws_close(uint64_t conn, uint16_t code, const char *reason);
  *     }
  *
  * A key is 1 to 512 bytes of [A-Za-z0-9._~-] and /, in segments that are not
- * empty, . or .. . The calls are buffered (a whole file, up to 16 MiB);
- * streams are not in this SDK yet. A component that calls none of these
- * imports no wasmkeep:actor/blobs.
+ * empty, . or .. . wk_blobs_get and wk_blobs_put take a whole file, up to
+ * 16 MiB; wk_blobs_open_read and wk_blobs_open_write take a larger one in
+ * parts. A component that calls none of these imports no
+ * wasmkeep:actor/blobs.
  *
  * On failure wk_error_kind() is one of invalid-key, too-large,
  * quota-exceeded, conflict (a write's condition did not hold), not-allowed
@@ -456,6 +457,69 @@ typedef struct wk_blobs_put_options {
  * and `out` may be NULL; free out with wk_blobs_info_free. */
 bool wk_blobs_put(wk_bytes key, const void *body, size_t len, const wk_blobs_put_options *options,
                   wk_blobs_info *out);
+
+/* A file being read in parts:
+ *
+ *     wk_blobs_reader file;
+ *     if (wk_blobs_open_read(wk_str("videos/1.mp4"), 0, 0, &file) == 1) {
+ *       int64_t n;
+ *       while ((n = wk_blobs_read(&file, buf, sizeof buf)) > 0) hash(buf, (size_t)n);
+ *       wk_blobs_reader_close(&file); // n < 0: it broke off, wk_error() says why
+ *     }
+ */
+typedef struct wk_blobs_reader {
+  wk_blobs_info info;
+  uint64_t left; /* the bytes still to read */
+  void *raw_;    /* private */
+} wk_blobs_reader;
+
+/* Opens a file of any size: 1 found, 0 no such file, -1 failed. Reads at most
+ * `length` bytes (0: to the end) from `start` (past the file's end:
+ * not-allowed). The reader works only within the event that opened it. At most
+ * 16 are open at once (else not-allowed): one counts until it is read to its end
+ * or closed. */
+int wk_blobs_open_read(wk_bytes key, uint64_t start, uint64_t length, wk_blobs_reader *out);
+
+/* The next bytes into `buf`, at most `max` and 64 KiB: how many, 0 at the end,
+ * -1 (unavailable) when the file breaks off before it: what was read then is not
+ * the file. */
+int64_t wk_blobs_read(wk_blobs_reader *reader, void *buf, size_t max);
+
+/* Ends the read, before the file's end too, and frees `info`. */
+void wk_blobs_reader_close(wk_blobs_reader *reader);
+
+/* A file being written in parts:
+ *
+ *     wk_blobs_writer file;
+ *     bool ok = wk_blobs_open_write(wk_str("exports/1.csv"), NULL, &file);
+ *     for (size_t i = 0; ok && i < rows; i++) ok = wk_blobs_write(&file, row[i], strlen(row[i]));
+ *     ok = ok && wk_blobs_writer_finish(&file, NULL); // now it is the file
+ *     wk_blobs_writer_abandon(&file);                 // nothing, once finished
+ */
+typedef struct wk_blobs_writer {
+  void *raw_; /* private */
+} wk_blobs_writer;
+
+/* Starts a write of up to the node's limit for one file (--max-blob-bytes,
+ * 1 GiB by default; with a condition, 16 MiB). `options` may be NULL. The writer
+ * works only within the event that opened it. At most 16 are open at once (else
+ * not-allowed). */
+bool wk_blobs_open_write(wk_bytes key, const wk_blobs_put_options *options, wk_blobs_writer *out);
+
+/* Adds a part. False: too-large past the node's limit for one file, unavailable
+ * when it has no room to keep the parts; the write is over then, and nothing is
+ * written. */
+bool wk_blobs_write(wk_blobs_writer *writer, const void *part, size_t len);
+
+/* Makes what was written the file, with the condition; returns once it is
+ * durable. Until then nothing of it can be read. `out` may be NULL; free it with
+ * wk_blobs_info_free. False: conflict when the condition does not hold. */
+bool wk_blobs_writer_finish(wk_blobs_writer *writer, wk_blobs_info *out);
+
+/* Gives up a write that is not finished: nothing is written. Frees the writer:
+ * call it last, always. A write neither finished nor given up is given up when
+ * its event ends. */
+void wk_blobs_writer_abandon(wk_blobs_writer *writer);
 
 /* Removes the file if it exists; durable when it returns. */
 bool wk_blobs_delete(wk_bytes key);

@@ -116,7 +116,7 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/repair?highest=7"
 ```
 
 Each prints the report's lines and `clean` (`200`) or `not clean` (`409`).
-Deploy without the hold once it is clean
+Take the hold out and deploy with `--lift-hold kv` once it is clean
 ([back up and restore](../../docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 ## Run on three nodes

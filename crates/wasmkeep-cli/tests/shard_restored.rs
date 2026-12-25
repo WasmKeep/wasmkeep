@@ -140,6 +140,9 @@ impl Shop {
         args.push(format!("app={env}"));
         args.push("--config".into());
         args.push(format!("kv={hold}"));
+        if !held {
+            args.extend(["--lift-hold".to_owned(), "kv".into()]);
+        }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = wasmkeep(&self.live, &args);
         assert!(output.status.success(), "{}", text(&output));

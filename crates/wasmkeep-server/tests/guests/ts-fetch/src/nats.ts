@@ -2,6 +2,7 @@
 // (../../nats-actor/src/langs.rs is the Rust one;
 // crates/wasmkeep-server/tests/connect_langs.rs asks).
 import * as nats from "@wasmkeep/sdk/nats";
+import { bytes } from "./script";
 
 const yes = (b: boolean) => (b ? "yes" : "no");
 
@@ -15,7 +16,7 @@ function publish(binding: string, subject: string, payload: string | Uint8Array)
   return "published";
 }
 
-const replied = (r: nats.Reply) => `${nats.text(r)} ${nats.header(r, "x-langs") ?? "nothing"}`;
+const replied = (r: nats.Reply) => `${new TextDecoder().decode(bytes(r.payload))} ${nats.header(r, "x-langs") ?? "nothing"}`;
 
 /** Answers `question` (the path after /nats/) on `name`. */
 export function answer(question: string, name: string): string {

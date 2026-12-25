@@ -81,10 +81,7 @@ defer file.deinit();
 
 Every SDK gives an error the same kind and the same text (`conflict`,
 `unavailable: ...`), and one contract test asks each of them the same
-questions. Outside Rust the calls are buffered (a whole file, up to 16 MiB):
-streams are in the Rust SDK only for now
-([#1073](https://github.com/WasmKeep/wasmkeep/issues/1073)). D and MoonBit
-have no files. A component that uses no files imports none, and links on a
+questions. D and MoonBit have no files. A component that uses no files imports none, and links on a
 node of any release; in Python and TypeScript, importing the module is using
 it.
 
@@ -95,6 +92,77 @@ segments that are not empty, `.` or `..`. A write takes a content type
 condition that does not hold answers `conflict`. Every file has a size,
 a content type, an `etag` and a modified time; `list` returns them in
 key order, 1,000 at most per page.
+
+## Larger files, in parts
+
+`get` and `put` hold a whole file in memory, up to 16 MiB. A larger one is read
+and written in parts, in every SDK:
+
+```rust
+let mut w = blobs::open_write("exports/1.csv", &PutOptions::new())?;
+std::io::Write::write_all(&mut w, &part)?; // as often as you like
+w.finish()?; // now it is the file
+let Some((info, mut r)) = blobs::open_read("exports/1.csv", None)? else { return };
+std::io::copy(&mut r, &mut hash)?;
+```
+
+```ts
+const w = blobs.openWrite("exports/1.csv", { contentType: "text/csv" });
+w.write(part);
+w.finish();
+for (const part of blobs.openRead("exports/1.csv") ?? []) hash.update(part);
+```
+
+```python
+with blobs.open_write("exports/1.csv", content_type="text/csv") as w:
+    w.write(part)
+    w.finish()  # left without it, nothing is written
+for part in blobs.open_read("exports/1.csv") or ():
+    digest.update(part)
+```
+
+```go
+w, err := blobs.OpenWrite("exports/1.csv", blobs.PutOptions{ContentType: "text/csv"}) // an io.Writer
+defer w.Abandon()
+_, err = w.Write(part)
+info, err := w.Finish()
+r, err := blobs.OpenRead("exports/1.csv", blobs.ReadOptions{}) // an io.ReadCloser, nil if there is none
+```
+
+```c
+wk_blobs_writer w;
+bool ok = wk_blobs_open_write(wk_str("exports/1.csv"), NULL, &w) && wk_blobs_write(&w, part, len) &&
+          wk_blobs_writer_finish(&w, NULL);
+wk_blobs_writer_abandon(&w); /* always, and last: nothing, once finished */
+wk_blobs_reader r;
+if (wk_blobs_open_read(wk_str("exports/1.csv"), 0, 0, &r) == 1) {
+  while ((n = wk_blobs_read(&r, buf, sizeof buf)) > 0) hash(buf, n); /* n < 0: it broke off */
+  wk_blobs_reader_close(&r);
+}
+```
+
+```zig
+var w = try wk.blobs.openWrite("exports/1.csv", .{ .content_type = "text/csv" });
+defer w.abandon();
+try w.write(part);
+var info = try w.finish();
+defer info.deinit();
+```
+
+- **Nothing of a write can be read until `finish` returns,** and then all of it
+  can, durably. A write you give up (`abandon`; in Rust, a dropped writer), one
+  that failed, and one still open when its event ends leave nothing: the file
+  that was there before is untouched. An event that is cut in the middle, or a
+  node that stops, is the same.
+- **A read that breaks off is an error, never a shorter file:** `unavailable`,
+  whatever was read until then. Start again from `start` (`openRead(key,
+  { start })`) only if the `etag` is the same.
+- **A reader and a writer work only within the event that opened them.** Used in
+  a later event, they fail (`unavailable`, `not-allowed`).
+- A write past `--max-blob-bytes` is `too-large`. With a condition, 16 MiB is
+  the most.
+- At most 16 readers and 16 writers are open at once (`not-allowed` past it): a
+  reader counts until it is read to its end or closed.
 
 ## Limits
 

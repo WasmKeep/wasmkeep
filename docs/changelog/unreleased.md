@@ -4,6 +4,12 @@
 
 ### Breaking changes
 
+- **A deploy no longer lifts the hold of a sharded map by leaving it out.** While a class has
+  `WASMKEEP_SHARD_HOLD`, a deploy or rollback to a version that does not name it is refused and changes
+  nothing: from the file or with flags, for example one that CI runs in the middle of a repair. Name the hold
+  in the class's configuration, or lift it with the new `--lift-hold CLASS`. A script that lifted it by
+  leaving it out needs that flag ([after a
+  restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 - **Errors in Rust keep the text of the actor that refused:** `Forbidden` and `Conflict` of
   `shard::Error`, `Full`, `Forbidden` and `Conflict` of `aggregate::Error`, `NotFound` and `Forbidden` of
   `directory::Error`. Write `Forbidden(_)` where you match them. And every `Error` of the clients and
@@ -56,8 +62,16 @@
   TypeScript, Go, Python, C or Zig names them in `wasmkeep.toml`
   ([how](../kv-and-queues.md#the-map-without-a-rust-toolchain)); `examples/ts-sharded-kv` and
   `examples/go-sharded-kv` are new.
+- **Files larger than one call takes, in every supported SDK:** read and write them in parts, as Rust did
+  (`openRead` and `openWrite`, `open_read` and `open_write`, `OpenRead` and `OpenWrite`,
+  `wk_blobs_open_read` and `wk_blobs_open_write`). A file is there once `finish` says so, or never
+  ([files](../files.md#larger-files-in-parts)).
+- **`wasmkeep new` writes Python and Go projects too:** `--lang python` and `--lang go`, a counter that
+  answers once its write is durable
+  ([what it writes](../tutorials/first-actor.md#starting-a-project-with-wasmkeep-new)).
 - **Python, Go, C and Zig are clients of a big room,** as Rust and TypeScript are: publish into it, read its
-  history, and get the page a browser reads (`wasmkeep.room`, `sdks/go/room`, `wk_room_*`, `wk.room`). The
+  history, and get the page a browser reads (`wasmkeep.room`, `sdks/go/room`, `wk_room_*`, `wk.room`; it is
+  `room` in Rust and TypeScript too now, beside `broadcast`). The
   room's classes and the front stay Rust or TypeScript
   ([big rooms](../designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
 - **Python, Go, C and Zig reach PostgreSQL, MySQL, Redis and NATS** through a connection of the app, as
@@ -108,32 +122,6 @@
 - One response header that is not valid is left out alone, and logged, in every SDK. In C and Zig all
   headers were lost with it, and in TypeScript and Python the request ended with a `500` after its
   writes.
-
-**The next three are about sharded maps with classes in TypeScript.** They hold only when every shard of the map runs a
-class built with this version: build and deploy it, and only then restore a part of the map.
-
-- **A shard written in TypeScript no longer deletes rows because its change "has ended".** During a split or
-  a merge, the source deletes its rows once the target serves them. It also took the answer that the change had
-  ended for that. After a restore or a `repair` it can mean something else: the target's copy is aside, and rows can be
-  missing in it. The source now keeps its rows, aside, and ends the change, as a Rust shard does. Since 0.16.0. We
-  know of no way there without a restore.
-- **A shard written in TypeScript takes no copy for whole once it has begun to delete it.** The copy kept its seal
-  until the last batch. A `repair` that came between two batches could open it with rows missing. It now loses the seal
-  with the first batch, takes no page, and is copied again, as in Rust. Since 0.16.0.
-- **A split or a merge of shards written in TypeScript notices a target that was put back by one page.** If the answer to
-  an earlier page had been lost, it did not, and an acknowledged write could be missing in the copy when the source
-  deleted its own rows ([#920](https://github.com/WasmKeep/wasmkeep/issues/920), fixed for Rust in 0.19.0).
-- **`Admin::cancel` of a split or a merge answers only once the bucket has it.** It could say `cancelling` while
-  the upload was still on its way. If the shard's node died then, the change went on. It is an error now, and
-  you call it again. In the Rust and the TypeScript shards, since 0.12.0.
 - **A `repair` that ends says which ranges it did not compare:** a line `not-compared N RANGE M` in its report, for a
   shard whose class is written in TypeScript or built with an SDK before 0.19. An empty list looked like "nothing is
   newer". In the Rust and the TypeScript SDK.
-- **`Admin::repair` raises the keeper's counters also when `check` is clean.** It left them out if there was nothing
-  else to do. A keeper of an SDK before 0.19, or in TypeScript, that had been put back could then give the number of
-  a change or of a shard a second time. A Rust keeper of 0.19 is not concerned: it asks for a repair after every
-  restore. In every SDK that has `repair`.
-- **`repair` in Go, Python, C and Zig no longer leaves newer rows behind without a word.** The Rust and the TypeScript
-  SDK compare the rows first, and stop with a list. The other four set them aside, and could end clean. They refuse now,
-  before their first step, if a shard has rows in a range that the map gives to another, and name the two SDKs whose
-  `Admin` compares them.

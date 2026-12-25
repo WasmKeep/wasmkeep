@@ -12,10 +12,10 @@ for info in blobs.list_all("photos/"):
 
 A module of its own, never imported by `wasmkeep`: `python -m wasmkeep build`
 gives a component `wasmkeep:actor/blobs` only when the app imports this
-module, so the others link on a node of any release. The calls are buffered
-(a whole file, up to 16 MiB); streams are not in this SDK yet. A key is 1 to
-512 bytes of `[A-Za-z0-9._~-]` and `/`, in segments that are not empty, `.`
-or `..`.
+module, so the others link on a node of any release. `get` and `put` take a
+whole file, up to 16 MiB; `open_read` and `open_write` take a larger one in
+parts. A key is 1 to 512 bytes of `[A-Za-z0-9._~-]` and `/`, in segments that
+are not empty, `.` or `..`.
 
 Every call raises a `BlobError` when the host refuses or fails it.
 """
@@ -46,7 +46,9 @@ __all__ = [
     "BlobFile",
     "BlobInfo",
     "Listing",
+    "Reader",
     "UploadLink",
+    "Writer",
     "delete",
     "get",
     "head",
@@ -54,6 +56,8 @@ __all__ = [
     "link_upload",
     "list",
     "list_all",
+    "open_read",
+    "open_write",
     "put",
 ]
 
@@ -174,6 +178,11 @@ def put(
     (`application/octet-stream` by default). With `if_absent`, writes only if
     no file has this key; with `if_match`, only if the file's ETag is this
     one: `conflict` otherwise."""
+    data = body.encode() if isinstance(body, str) else bytes(body)
+    return _info(_host(_blobs.put, key, data, _write_options(content_type, if_absent, if_match)))
+
+
+def _write_options(content_type: Optional[str], if_absent: bool, if_match: Optional[str]):
     if if_absent and if_match is not None:
         raise ValueError("put: if_absent and if_match are exclusive")
     if if_match is not None:
@@ -182,8 +191,186 @@ def put(
         condition = _blobs.Condition_Absent()
     else:
         condition = _blobs.Condition_Any()
-    data = body.encode() if isinstance(body, str) else bytes(body)
-    return _info(_host(_blobs.put, key, data, _blobs.WriteOptions(content_type, condition)))
+    return _blobs.WriteOptions(content_type, condition)
+
+
+_ENDED = "the file ended early: a reader works only within the event that opened it"
+
+
+def _release(resource) -> None:
+    if resource is not None:
+        resource.__exit__(None, None, None)
+
+
+def _stream_failed(e: Err) -> Optional[str]:
+    """Why a stream's call failed; None when the stream is closed. The host's
+    error is released."""
+    if type(e.value).__name__ != "StreamError_LastOperationFailed":
+        return None
+    error = e.value.value
+    try:
+        return error.to_debug_string()
+    finally:
+        _release(error)
+
+
+class Reader:
+    """A file being read in parts, by `open_read`. `with` closes it."""
+
+    def __init__(self, info: BlobInfo, stream, left: int):
+        self.info = info
+        self._stream = stream
+        self._left = left
+
+    def read(self, max: int = 65_536) -> bytes:
+        """The next bytes, at least one and at most `max` (64 KiB by default;
+        the host gives no more at once); `b""` at the end. Raises a `BlobError`
+        `unavailable` when the file breaks off before its end: what was read
+        then is not the file."""
+        if max < 1:
+            raise ValueError(f"read: {max} is not a number of bytes")
+        while self._left > 0:
+            if self._stream is None:
+                raise BlobError("unavailable", _ENDED)
+            try:
+                part = bytes(self._stream.blocking_read(min(max, self._left)))
+            except Err as e:
+                said = _stream_failed(e)
+                self.close()
+                raise BlobError("unavailable", said or _ENDED) from None
+            if part:
+                self._left -= len(part)
+                if self._left == 0:
+                    self.close()
+                return part
+        return b""
+
+    def close(self) -> None:
+        """Ends the read, before the file's end too. At most 16 are open at
+        once: one counts until it is read to its end or closed."""
+        stream, self._stream = self._stream, None
+        _release(stream)
+
+    def __iter__(self) -> Iterator[bytes]:
+        """Every part to the end; a loop left before it closes the reader."""
+        try:
+            while part := self.read():
+                yield part
+        finally:
+            self.close()
+
+    def __enter__(self) -> "Reader":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+
+def open_read(key: str, *, start: int = 0, length: Optional[int] = None) -> Optional[Reader]:
+    """Opens a file of any size to read in parts, or None if there is none:
+
+    ```python
+    for part in blobs.open_read("videos/1.mp4") or ():
+        digest.update(part)
+    ```
+
+    Reads at most `length` bytes from `start` (past the file's end:
+    `not-allowed`). The reader works only within the event that opened it. At
+    most 16 are open at once (`not-allowed` past it)."""
+    whole = start == 0 and length is None
+    span = None if whole else (start, (1 << 64) - 1 - start if length is None else length)
+    found = _host(_blobs.open_read, key, span)
+    if found is None:
+        return None
+    info, rest = _info(found[0]), found[0].size - start
+    return Reader(info, found[1], rest if length is None else min(rest, length))
+
+
+class Writer:
+    """A file being written in parts, by `open_write`. `with` gives up what was
+    not finished."""
+
+    def __init__(self, upload):
+        self._stream = _host(upload.body)
+        self._upload = upload
+        # Why the write failed: every later call says it again.
+        self._failed = BlobError("not-allowed", "the upload is closed")
+
+    def write(self, part: Union[str, bytes, bytearray, memoryview]) -> None:
+        """Adds `part` to the file (a str as UTF-8). Raises a `BlobError`:
+        `too-large` past the node's limit for one file, `unavailable` when it
+        has no room to keep the parts; the write is over then, and nothing is
+        written."""
+        data = part.encode() if isinstance(part, str) else bytes(part)
+        if self._stream is None:
+            raise self._failed
+        at = 0
+        try:
+            while at < len(data):
+                room = self._stream.check_write()
+                if room == 0:
+                    self._stream.blocking_flush()
+                    continue
+                self._stream.write(data[at : at + room])
+                at += room
+        except Err as e:
+            said = _stream_failed(e)
+            # The host keeps a failed write from becoming the file, and says
+            # why.
+            try:
+                self._end()
+                self._failed = BlobError("unavailable", said or "the write is closed")
+            except BlobError as why:
+                self._failed = why
+            raise self._failed from None
+
+    def finish(self) -> BlobInfo:
+        """Makes what was written the file, with the condition; returns once it
+        is durable. Until then nothing of it can be read. Raises a `BlobError`:
+        `conflict` when the condition does not hold."""
+        if self._upload is None:
+            raise self._failed
+        return _info(self._end())
+
+    def _end(self):
+        upload, stream = self._upload, self._stream
+        self._upload = self._stream = None
+        # The stream is the upload's child: dropped first.
+        _release(stream)
+        return _host(_blobs.Upload.finish, upload)
+
+    def abandon(self) -> None:
+        """Gives the write up: nothing is written. After `finish` it does
+        nothing. A write neither finished nor given up is given up when its
+        event ends."""
+        upload, stream = self._upload, self._stream
+        self._upload = self._stream = None
+        _release(stream)
+        _release(upload)
+
+    def __enter__(self) -> "Writer":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.abandon()
+
+
+def open_write(
+    key: str, *, content_type: Optional[str] = None, if_absent: bool = False, if_match: Optional[str] = None
+) -> Writer:
+    """Starts writing a file in parts, up to the node's limit for one file
+    (`--max-blob-bytes`, 1 GiB by default; with a condition, 16 MiB):
+
+    ```python
+    with blobs.open_write("exports/1.csv", content_type="text/csv") as file:
+        for row in rows:
+            file.write(line(row))
+        file.finish()  # now it is the file
+    ```
+
+    The options are `put`'s. The writer works only within the event that opened
+    it. At most 16 are open at once (`not-allowed` past it)."""
+    return Writer(_host(_blobs.open_write, key, _write_options(content_type, if_absent, if_match)))
 
 
 def delete(key: str) -> None:

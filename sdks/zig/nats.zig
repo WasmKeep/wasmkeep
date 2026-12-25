@@ -39,7 +39,7 @@ const c = @import("wasmkeep_c");
 /// - `NoResponders`: nobody listens (no subscriber for a request, no stream for
 ///   a publish to a stream): nothing was kept, safe to retry;
 /// - `JetStream`: the stream refused the message and did not keep it
-///   (`lastFailure().code`, and `err_code`: 10071 for a wrong last sequence);
+///   (`lastFailure().code()`, and `errCode()`: 10071 for a wrong last sequence);
 /// - `NotAllowed`: the binding does not exist, this class is not listed, it has
 ///   no URL, or the subject or a header was refused before anything was sent
 ///   (`$SYS.`, `_INBOX.`, a wildcard);
@@ -67,13 +67,34 @@ fn failed() Error {
     return error.UnknownOutcome;
 }
 
-/// What the last failure means: `code` and `err_code` of `error.JetStream`;
-/// `unknown_outcome`, the message may have been delivered or kept (send it
-/// again only if it is keyed); `safe_to_retry`, nothing was published.
-pub const Failure = c.wk_nats_error;
+/// What the last failure means.
+pub const Failure = struct {
+    raw: c.wk_nats_error,
+
+    /// The status code, for `error.JetStream`, else 0.
+    pub fn code(self: *const Failure) u16 {
+        return self.raw.code;
+    }
+
+    /// JetStream's own code, for `error.JetStream`, else 0.
+    pub fn errCode(self: *const Failure) u16 {
+        return self.raw.err_code;
+    }
+
+    /// The message may have been delivered or kept: send it again only if it is
+    /// keyed.
+    pub fn unknownOutcome(self: *const Failure) bool {
+        return self.raw.unknown_outcome;
+    }
+
+    /// Nothing was published: sending it again cannot deliver it twice.
+    pub fn safeToRetry(self: *const Failure) bool {
+        return self.raw.safe_to_retry;
+    }
+};
 
 pub fn lastFailure() Failure {
-    return c.wk_nats_last_error();
+    return .{ .raw = c.wk_nats_last_error() };
 }
 
 /// A message header. A name may come more than once.

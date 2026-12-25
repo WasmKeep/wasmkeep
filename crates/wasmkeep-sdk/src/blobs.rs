@@ -234,15 +234,34 @@ pub fn link_upload(
     )
 }
 
-/// A file being read: an [`io::Read`] of its bytes.
+/// A file being read: an [`io::Read`] of its bytes. A file that breaks off
+/// before its end is an error, never a shorter file.
 #[derive(Debug)]
 pub struct Reader {
     stream: wasip2::io::streams::InputStream,
+    left: u64,
 }
 
 impl io::Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        io::Read::read(&mut self.stream, buf)
+        use wasip2::io::streams::StreamError;
+        while self.left > 0 && !buf.is_empty() {
+            let want = self.left.min(buf.len() as u64);
+            let part = self.stream.blocking_read(want).map_err(|e| match e {
+                StreamError::LastOperationFailed(e) => io::Error::other(e.to_debug_string()),
+                StreamError::Closed => io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the file ended early: a reader works only within the event that opened it",
+                ),
+            })?;
+            // Nothing yet is not the end.
+            if let Some(into) = buf.get_mut(..part.len()).filter(|b| !b.is_empty()) {
+                into.copy_from_slice(&part);
+                self.left -= part.len() as u64;
+                return Ok(part.len());
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -258,7 +277,12 @@ pub fn open_read(
     key: &str,
     range: Option<(u64, u64)>,
 ) -> Result<Option<(BlobInfo, Reader)>, BlobError> {
-    Ok(wit::open_read(key, range)?.map(|(info, stream)| (info, Reader { stream })))
+    Ok(wit::open_read(key, range)?.map(|(info, stream)| {
+        let left = range.map_or(info.size, |(start, length)| {
+            info.size.saturating_sub(start).min(length)
+        });
+        (info, Reader { stream, left })
+    }))
 }
 
 /// A streamed write: an [`io::Write`] of the body, made the file by

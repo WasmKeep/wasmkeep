@@ -20,7 +20,7 @@ On Linux, x86_64 or aarch64 (glibc 2.28 or newer). Get the binary:
 
 <!-- test: download -->
 ```bash
-v=0.19.0
+v=0.19.1
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
@@ -206,7 +206,7 @@ We want this comparison measured independently too: see the
 
 - **The binary**, for Linux: [Start here](#start-here).
 - **The container image**, for linux/amd64 and linux/arm64:
-  `ghcr.io/wasmkeep/wasmkeep:0.19.0`
+  `ghcr.io/wasmkeep/wasmkeep:0.19.1`
   ([running it](deploy/compose/README.md#the-image-on-its-own)). It serves apps;
   it does not build them.
 - **The toolchain image**, `ghcr.io/wasmkeep/toolchain:0.18.7`, with `wasmkeep`
@@ -230,8 +230,8 @@ It answers at `localhost:8080/actor/counter/<name>`, and keeps its data under
 `counter-c.wasm` and `counter-zig.wasm`. `THIRD_PARTY_NOTICES-components.txt`
 holds the notices of what is compiled into them.
 
-`wasmkeep new` writes a project in Rust or TypeScript, with a front (a page and
-an API) or without:
+`wasmkeep new` writes a project in Rust, TypeScript, Python or Go, and in the first
+two with a front (a page and an API) if you ask for one:
 [what it writes](docs/tutorials/first-actor.md#starting-a-project-with-wasmkeep-new).
 For the other languages, install the SDK, at the version of your server:
 
@@ -240,8 +240,8 @@ For the other languages, install the SDK, at the version of your server:
 | Rust | `cargo add wasmkeep-sdk` | [Your first hour](docs/tutorials/first-actor.md) |
 | TypeScript | `npm install @wasmkeep/sdk` | [its README](sdks/typescript/README.md) |
 | Python | `pip install wasmkeep` | [its README](sdks/python/README.md) |
-| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.19.0` | [its README](sdks/go/README.md) |
-| C, Zig | `wasmkeep-c-sdk-0.19.0.tar.gz`, `wasmkeep-zig-sdk-0.19.0.tar.gz` from the release | the README in each archive |
+| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.19.1` | [its README](sdks/go/README.md) |
+| C, Zig | `wasmkeep-c-sdk-0.19.1.tar.gz`, `wasmkeep-zig-sdk-0.19.1.tar.gz` from the release | the README in each archive |
 
 [Languages](docs/languages.md) has the trade-offs of each, with numbers.
 

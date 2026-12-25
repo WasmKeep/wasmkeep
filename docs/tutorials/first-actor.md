@@ -20,7 +20,7 @@ tested it.
 
 <!-- test: download -->
 ```bash
-v=0.19.0
+v=0.19.1
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
@@ -380,7 +380,7 @@ moto kept the buckets in memory, so they are gone too.
 ## Starting a project with `wasmkeep new`
 
 ```bash
-wasmkeep new DIR --lang rust|typescript [--front] [--app TENANT/APP]
+wasmkeep new DIR --lang rust|typescript|python|go [--front] [--app TENANT/APP]
 ```
 
 It writes into `DIR` (created, or empty: anything else is refused) a class
@@ -391,10 +391,13 @@ It writes into `DIR` (created, or empty: anything else is refused) a class
   `/actor/counter/<name>`. This page does that.
 - With `--front`, the project also has a **front**, a page and an API at `/`
   that call the class. The class is then `internal`, and
-  `/actor/counter/<name>` answers 403.
+  `/actor/counter/<name>` answers 403. Fronts are Rust or TypeScript.
 - `--app` names the app. The default is the tenant `my-team` and the
   directory's name. Choose both before the first real deploy: nodes find the
   app by them.
+
+The Python project builds in a `.venv` of its own. The Go one builds with TinyGo,
+or with standard Go if you change two lines of its `build.sh`.
 
 The templates are in the binary, so it needs no network. The SDK is pinned to
 the version of the `wasmkeep` that wrote the project: upgrade the two together.
@@ -420,4 +423,6 @@ wasmkeep-sdk = { path = "<clone>/crates/wasmkeep-sdk" }
 ```
 
 For TypeScript, run `npm install <clone>/sdks/typescript` in place of
-`npm install` (and first `npm ci` in the clone's `sdks/typescript`).
+`npm install` (and first `npm ci` in the clone's `sdks/typescript`). For Python,
+`.venv/bin/pip install <clone>/sdks/python` in place of `-r requirements.txt`. For
+Go, `go work init . <clone>/sdks/go` in place of `go mod tidy`.

@@ -75,6 +75,111 @@ static wk_response link_url(bool ok, wk_blobs_link *link) {
   return r;
 }
 
+/* What an event left open, for a later one. */
+static wk_blobs_reader left_reader;
+static wk_blobs_writer left_writer;
+
+/* Reads to the end in parts of `part`: how much, or -1; *good: each part of it
+ * is the pattern's from `at`. */
+static long long read_parts(wk_blobs_reader *r, size_t part, size_t at, bool *good) {
+  uint8_t *buf = malloc(part);
+  if (!buf) abort();
+  long long read = 0;
+  int64_t n;
+  *good = true;
+  while ((n = wk_blobs_read(r, buf, part)) > 0) {
+    if (buf[0] != at % 251 || buf[n - 1] != (at + (size_t)n - 1) % 251) *good = false;
+    read += n;
+    at += (size_t)n;
+  }
+  free(buf);
+  return n < 0 ? -1 : read;
+}
+
+static wk_response write_parts(wk_request *req, wk_bytes key, size_t n, size_t part, wk_bytes then) {
+  const char *none = wk_request_header(req, "if-none-match");
+  wk_blobs_put_options how = {.if_absent = none && strcmp(none, "*") == 0};
+  wk_blobs_writer w;
+  if (!wk_blobs_open_write(key, &how, &w)) return failed();
+  uint8_t *pattern = malloc(part + 251);
+  if (!pattern) abort();
+  for (size_t i = 0; i < part + 251; i++) pattern[i] = (uint8_t)(i % 251);
+  bool ok = true;
+  for (size_t at = 0; ok && at < n; at += part)
+    ok = wk_blobs_write(&w, pattern + at % 251, part < n - at ? part : n - at);
+  free(pattern);
+  wk_response r;
+  wk_blobs_info i;
+  if (!ok) {
+    r = failed();
+  } else if (then.len == 5) { /* leave */
+    left_writer = w;
+    return wk_reply(200, "left");
+  } else if (then.len == 7) { /* abandon */
+    r = wk_reply(200, "abandoned");
+  } else if (wk_blobs_writer_finish(&w, &i)) {
+    r = wk_reply(200, "ok %llu", (unsigned long long)i.size);
+    wk_blobs_info_free(&i);
+  } else {
+    r = failed();
+  }
+  wk_blobs_writer_abandon(&w);
+  return r;
+}
+
+static wk_response many_reads(wk_bytes key) {
+  wk_blobs_reader open[32], again;
+  int n = 0;
+  while (n < 32 && wk_blobs_open_read(key, 0, 0, &open[n]) == 1) n++;
+  char said[256];
+  snprintf(said, sizeof said, "%s", wk_error());
+  for (int i = 0; i < n; i++) wk_blobs_reader_close(&open[i]);
+  int got = wk_blobs_open_read(key, 0, 0, &again);
+  if (got == 1) wk_blobs_reader_close(&again);
+  return wk_reply(200, "%d err:%s %d", n, said, got);
+}
+
+/* The streams' routes: parts, left and many. */
+static wk_response parts(wk_request *req, char route, wk_bytes key, const char *query) {
+  size_t part = (size_t)atoi(param(query, "part").ptr), start = (size_t)atoi(param(query, "start").ptr);
+  wk_bytes then = param(query, "then");
+  bool good;
+  if (!part) part = 65536;
+  if (route == 'm') return many_reads(key);
+  if (route == 'l' && key.len == 4) { /* left/read */
+    long long n = read_parts(&left_reader, part, part, &good);
+    wk_response r = n < 0 ? failed() : wk_reply(200, "read %lld", n);
+    wk_blobs_reader_close(&left_reader);
+    return r;
+  }
+  if (route == 'l') {
+    wk_blobs_info i = {0};
+    bool ok = wk_blobs_write(&left_writer, "more", 4) && wk_blobs_writer_finish(&left_writer, &i);
+    wk_response r = ok ? wk_reply(200, "ok %llu", (unsigned long long)i.size) : failed();
+    wk_blobs_info_free(&i);
+    wk_blobs_writer_abandon(&left_writer);
+    return r;
+  }
+  if (strcmp(req->method, "POST") == 0) return write_parts(req, key, (size_t)atoi(param(query, "n").ptr), part, then);
+  wk_blobs_reader r;
+  int got = wk_blobs_open_read(key, start, (uint64_t)atoi(param(query, "len").ptr), &r);
+  if (got < 0) return failed();
+  if (got == 0) return wk_reply(404, "none");
+  if (then.len) {
+    uint8_t *buf = malloc(part);
+    if (!buf) abort();
+    int64_t n = wk_blobs_read(&r, buf, part);
+    free(buf);
+    left_reader = r;
+    return n < 0 ? failed() : wk_reply(200, "left");
+  }
+  long long n = read_parts(&r, part, start, &good);
+  wk_response out = n < 0 ? failed()
+                          : wk_reply(200, "%llu %lld %s", (unsigned long long)r.info.size, n, good ? "good" : "bad");
+  wk_blobs_reader_close(&r);
+  return out;
+}
+
 /* Answers a files route into *out; false for another path. */
 bool files(wk_request *req, const char *query, wk_response *out) {
   size_t path_len = strcspn(req->path, "?");
@@ -115,6 +220,8 @@ bool files(wk_request *req, const char *query, wk_response *out) {
     *out = wk_reply(200, "%.*snext=%.*s", (int)all.len, all.len ? all.ptr : "", (int)next.len, next.ptr);
     free(all.ptr);
     wk_blobs_listing_free(&page);
+  } else if (ROUTE("parts") || ROUTE("left") || ROUTE("many")) {
+    *out = parts(req, req->path[1], key, query);
   } else if (ROUTE("link")) {
     wk_blobs_download_options how = {.show_inline = strncmp(query, "inline", 6) == 0};
     *out = link_url(wk_blobs_link_download(key, &how, &link), &link);

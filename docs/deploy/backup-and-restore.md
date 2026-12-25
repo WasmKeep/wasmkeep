@@ -926,6 +926,13 @@ or the TypeScript `Admin` for that map.
    change and deletes nothing, but for a move `repair` started. `status`,
    `check`, `repair` and the calls of a change between shards are still
    served.
+
+   **If the app has a project file, set the hold there:** `config = "hold.env"` under `[classes.kv]`. A deploy that
+   does not name the hold is refused from 0.20, and changes nothing. **Before 0.20 it lifts the hold:** a deploy from
+   `wasmkeep.toml` takes away what the file does not name, also a hold that was set with `--no-project --config`, and
+   the shards then take writes in the middle of a repair. So set it in the file, or stop every automatic deploy until
+   the map is clean and the hold is lifted.
+
    Wait 31 s after the deploy.
 2. **Restore,** one part or several, each to a moment after the last split or merge that it was in (the
    keeper's `status` lists the last 64):
@@ -952,7 +959,8 @@ or the TypeScript `Admin` for that map.
    `check` says `silent 3`, `no-keeper` or `no-map`. Run it again.
 5. **Do what the advice says, and run `check` again, until it says "Clean. Next: lift the hold".**
    Mostly that is one `Admin::repair(7)` (the example's `POST admin/repair?highest=7`), or nothing at all.
-6. **Lift the hold:** deploy without it. Run `check` once more, and turn the policy on again
+6. **Lift the hold:** take the value out of the configuration, and deploy with `--lift-hold kv` (before 0.20, without
+   that flag). Run `check` once more, and turn the policy on again
    (`Admin::auto`), if there is one: it stays stopped until you do.
 
 **What `check` says on the way:**

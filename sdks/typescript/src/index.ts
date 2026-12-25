@@ -30,6 +30,7 @@ import { explainMissing } from "./engines";
 import { describeError } from "./errors";
 import * as wkAlarms from "wasmkeep:actor/alarms@0.2.0";
 import * as wkSockets from "wasmkeep:actor/websockets@0.2.0";
+import { own } from "./bytes";
 import type { IncomingRequest, ResponseOutparam } from "wasi:http/types@0.2.12";
 import { release, respond, toRequest } from "./handler";
 import type { ActorRequest, ActorResponse } from "./request";
@@ -41,6 +42,7 @@ export * as shard from "./shard";
 export * as directory from "./directory";
 export * as aggregate from "./aggregate";
 export * as broadcast from "./broadcast";
+export * as room from "./room";
 /** Key-value storage over shard actors (`new kv.Client("kv", 8)`); see ./kv.ts. */
 export * as kv from "./kv";
 /** Queues over queue actors (`new queue.Client("queue/jobs")`,
@@ -193,7 +195,7 @@ export function exportsFor(definition: ActorDefinition) {
     },
     onWebsocketMessage(conn: bigint, msg: { tag: "text"; val: string } | { tag: "binary"; val: Uint8Array }): void {
       try {
-        definition.websocket?.message?.(conn, msg.val);
+        definition.websocket?.message?.(conn, msg.tag === "text" ? msg.val : own(msg.val));
       } catch (e) {
         throw Error(failed(e));
       }

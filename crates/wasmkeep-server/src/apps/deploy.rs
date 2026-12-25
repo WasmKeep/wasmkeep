@@ -546,6 +546,12 @@ impl AppRef {
                 .replace(class, spec)
                 .map_err(|e| DeployError::Invalid(class.clone(), e))?;
         }
+        // Of what is kept: configuration that is given says for itself.
+        for class in &changes.lift_hold {
+            if !changes.config.iter().any(|(c, _)| c == class) {
+                super::hold::lift(&mut set.config, class);
+            }
+        }
         let front_config = front_config.map(|v| (FRONT.to_owned(), v));
         for (class, vars) in changes.config.into_iter().chain(front_config) {
             if !scoped(&class) {
@@ -796,6 +802,15 @@ impl AppRef {
             uploads.push((format!("{class}.config"), bytes));
         }
 
+        if keep_requires {
+            let none = Settings::default();
+            let before = base.as_ref().map_or(&none, |(_, _, s)| s);
+            let old = base.as_ref().map(|(_, m, _)| &m.classes);
+            let known = |c: &str| {
+                manifest.classes.contains_key(c) || old.is_some_and(|m| m.contains_key(c))
+            };
+            super::hold::check(&self.name(), (before, &set), known, &changes.lift_hold)?;
+        }
         let mut diff = Diff::between(base.as_ref().map(|(_, m, s)| (m, s)), (&manifest, &set));
         let replaced = (!lost_notes.is_empty())
             .then(|| read.as_ref().map(|(current, _)| current.version.clone()))
@@ -1216,6 +1231,20 @@ impl AppRef {
     /// gone back to, and its deletes may land at any later time: the copy
     /// is either made whole before `current` changes, or not at all.
     pub async fn rollback(&self, allow_reopen: bool) -> Result<Deployed, DeployError> {
+        self.rollback_lifting(allow_reopen, &Default::default())
+            .await
+    }
+
+    /// [`Self::rollback`], also to a version without the hold of sharded maps that
+    /// these classes have now ([`Changes::lift_hold`]).
+    ///
+    /// # Errors
+    /// As [`Self::rollback`].
+    pub async fn rollback_lifting(
+        &self,
+        allow_reopen: bool,
+        lift_hold: &std::collections::BTreeSet<String>,
+    ) -> Result<Deployed, DeployError> {
         self.check_not_deleted().await?;
         self.check_layout().await?;
         let (current, read) = self
@@ -1241,6 +1270,8 @@ impl AppRef {
         let now = Settings { access, config };
         let (access, config) = self.settings(&previous, &back).await?;
         let then = Settings { access, config };
+        let known = |c: &str| manifest.classes.contains_key(c) || back.classes.contains_key(c);
+        super::hold::check(&self.name(), (&now, &then), known, lift_hold)?;
         let diff = Diff::between(Some((&manifest, &now)), (&back, &then));
         if !allow_reopen && !diff.reopened.is_empty() {
             return Err(DeployError::Reopens(diff.reopened.join(", ")));

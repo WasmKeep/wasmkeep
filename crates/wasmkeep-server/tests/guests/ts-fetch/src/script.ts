@@ -3,6 +3,12 @@
 // guests of the other languages have the same routes.
 import { CallError, SqlError, actors, alarms, env, http, kv, sockets, storage, type ActorRequest, type ActorResponse } from "@wasmkeep/sdk";
 
+/** Bytes the SDK handed out: the app's own `Uint8Array` on every engine. */
+export function bytes(v: unknown): Uint8Array {
+  if (!(v instanceof Uint8Array)) throw new TypeError("not a Uint8Array of this realm");
+  return v;
+}
+
 /** Sends to a client that does not read, until a send fails: /sdk/why says
  * why it did. */
 export function fill(conn: bigint): void {
@@ -71,7 +77,7 @@ function values(): string {
     new Uint8Array([0, 255, 7]),
   );
   const r = rows[0];
-  const blob = r.e as Uint8Array;
+  const blob = bytes(r.e);
   return `${rows.length} ${Object.keys(r).length} ${r.a === null} ${r.b} ${r.c} ${r.d} ${blob.length}:${blob[1]}`;
 }
 
@@ -99,7 +105,7 @@ function ttl(): string {
   const store = new kv.Client("kv", 1);
   store.putWith("at-once", "v", { ttlMs: 0 });
   store.put("kept", "v");
-  return [store.get("at-once"), store.get("kept")].map((e) => (e ? new TextDecoder().decode(e.value) : "none")).join(" ");
+  return [store.get("at-once"), store.get("kept")].map((e) => (e ? new TextDecoder().decode(bytes(e.value)) : "none")).join(" ");
 }
 
 function texts(): string {
@@ -126,6 +132,7 @@ function texts(): string {
  * server's: each has it twice. */
 function first(req: ActorRequest, url: string): string {
   const called = actors.call("counter/other", { path: "/sdk/twice" });
+  bytes(called.body);
   return [req, called, http.fetch(url)].map((h) => h.headers["x-twice"]).join(" ");
 }
 

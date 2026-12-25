@@ -21,8 +21,7 @@ function attempt(f: () => unknown): string {
 
 function cell(v: pg.PgValue | undefined): string {
   if (v === undefined) return "none";
-  // On StarlingMonkey, bytes from the host are of another realm.
-  if (ArrayBuffer.isView(v)) return [...(v as Uint8Array)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  if (v instanceof Uint8Array) return [...v].map((b) => b.toString(16).padStart(2, "0")).join("");
   return String(v);
 }
 

@@ -51,7 +51,7 @@ TinyGo against the WIT the module ships (`wit/`), and serve it (see also
 
 ```bash
 go mod init hits
-go get github.com/wasmkeep/wasmkeep/sdks/go@v0.19.0
+go get github.com/wasmkeep/wasmkeep/sdks/go@v0.19.1
 go mod tidy   # records the module's dependencies
 SDK=$(go list -m -f '{{.Dir}}' github.com/wasmkeep/wasmkeep/sdks/go)
 tinygo build -target=wasip2 -no-debug -opt=2 \
@@ -108,7 +108,7 @@ for. The component is about 2.7 MB, most of it Go's runtime
 ## Install
 
 Add the module to an app at the version of the WasmKeep release it runs
-on, as above (`go get github.com/wasmkeep/wasmkeep/sdks/go@v0.19.0`, then
+on, as above (`go get github.com/wasmkeep/wasmkeep/sdks/go@v0.19.1`, then
 `go mod tidy` once the app imports a package).
 
 The module carries the same version number as the server (in the
@@ -147,7 +147,7 @@ line at the release's version; it fails while the line still names
 | `FetchAll([]FetchRequest{{URL: url, Options: FetchOptions{...}}, ...})` | Several outbound requests at once, waited for together: one `FetchResult` (`Fetched`, `Err`) per request, in input order ([below](#several-outbound-requests-at-once)) |
 | `Env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins), and whether it is set |
 | `Self()` | This actor's `Address` (`Tenant`, `Class`, `Name`) |
-| `blobs` (package `sdks/go/blobs`) | [Files](../../docs/files.md): `Put` (`ContentType`, `IfAbsent`, `IfMatch`), `Get`, `Head`, `Delete`, `List`, `ListAll`, `LinkDownload`, `LinkUpload`; a `*blobs.Error`, or `errors.Is(err, blobs.ErrConflict)` |
+| `blobs` (package `sdks/go/blobs`) | [Files](../../docs/files.md): `Put` (`ContentType`, `IfAbsent`, `IfMatch`), `Get`, `Head`, `Delete`, `List`, `ListAll`, `OpenRead`, `OpenWrite`, `LinkDownload`, `LinkUpload`; a `*blobs.Error`, or `errors.Is(err, blobs.ErrConflict)` |
 | `pg` (package `sdks/go/pg`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app: `Query`, `Exec`, `Batch`, `Begin` (a `*Transaction`), each with a `...With(Options)`; a `*pg.Error` with `SQLState`, `UnknownOutcome` and `SafeToRetry()` |
 | `mysql` (package `sdks/go/mysql`) | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way: `Query`, `Exec` (a `Changed`, with the `AUTO_INCREMENT` value), `Batch`; a `*mysql.Error` with `Code` |
 | `redis` (package `sdks/go/redis`) | [Redis and Valkey](../../docs/connect-redis.md), the same way: `Command`, `Pipeline`, `Atomic`, `Text`; a `*redis.Error` |

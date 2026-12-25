@@ -1,9 +1,9 @@
 // An actor that stores and lists files with the TypeScript SDK
 // (`@wasmkeep/sdk/blobs`, ADR 0030): the routes of the Rust one in
-// ../files-rust but its streams (crates/wasmkeep-server/tests/cluster/blobs.rs
+// ../files-rust that every SDK has (crates/wasmkeep-server/tests/cluster/blobs.rs
 // runs both).
 
-import { defineActor } from "@wasmkeep/sdk";
+import { defineActor, type ActorRequest } from "@wasmkeep/sdk";
 import * as blobs from "@wasmkeep/sdk/blobs";
 
 const STATUS: Record<string, number> = {
@@ -59,6 +59,7 @@ export default defineActor({
       return answer(() => {
         const f = blobs.get(key);
         if (f === undefined) throw new NotFound();
+        if (!(f.body instanceof Uint8Array)) throw new TypeError("a body of another realm");
         return f.text();
       });
     }
@@ -91,9 +92,87 @@ export default defineActor({
     if (path.startsWith("/upload-link/")) {
       return answer(() => blobs.linkUpload(path.slice("/upload-link/".length), { size: 10, contentType: "image/png" }).url);
     }
-    return { status: 404, body: "no route" };
+    return parts(req, path) ?? { status: 404, body: "no route" };
   },
 });
+
+/** What an event left open, for a later one. */
+let reader: blobs.Reader | undefined;
+let writer: blobs.Writer | undefined;
+
+/** Reads `r` to its end in parts of `part`: how much, and whether each part of
+ * it is the pattern's from `at`. */
+function readParts(r: blobs.Reader, part: number, at: number): [number, string] {
+  let read = 0;
+  let good = "good";
+  for (let p = r.read(part); p !== undefined; p = r.read(part)) {
+    if (!(p instanceof Uint8Array) || p[0] !== at % 251 || p[p.length - 1] !== (at + p.length - 1) % 251) good = "bad";
+    read += p.length;
+    at += p.length;
+  }
+  return [read, good];
+}
+
+function openRead(key: string, options?: blobs.ReadOptions): blobs.Reader {
+  const r = blobs.openRead(key, options);
+  if (r === undefined) throw new NotFound();
+  return r;
+}
+
+/** The streams' routes; `undefined` for another. */
+function parts(req: ActorRequest, path: string) {
+  const number = (name: string) => (query(req.path, name) === undefined ? undefined : Number(query(req.path, name)));
+  const [, route, ...rest] = path.split("/");
+  const key = rest.join("/");
+  const then = query(req.path, "then");
+  const part = number("part") ?? 65_536;
+  if (route === "left") {
+    return answer(() => {
+      if (key === "read") return `read ${readParts(reader!, part, part)[0]}`;
+      writer!.write("more");
+      return `ok ${writer!.finish().size}`;
+    });
+  }
+  if (route === "many") {
+    return answer(() => {
+      const open: blobs.Reader[] = [];
+      for (;;) {
+        try {
+          open.push(openRead(key));
+        } catch (e) {
+          if (!(e instanceof blobs.BlobError)) throw e;
+          for (const r of open) r.close();
+          openRead(key).close();
+          return `${open.length} err:${e.message} 1`;
+        }
+      }
+    });
+  }
+  if (route !== "parts") return undefined;
+  if (req.method === "POST") {
+    return answer(() => {
+      const w = blobs.openWrite(key, { ifAbsent: req.headers["if-none-match"] === "*" });
+      // Doubled, not made byte by byte: within the event's CPU budget.
+      const pattern = new Uint8Array(part + 251);
+      for (let i = 0; i < 251; i++) pattern[i] = i;
+      for (let made = 251; made < pattern.length; made *= 2) pattern.copyWithin(made, 0, made);
+      const n = number("n") ?? 0;
+      for (let at = 0; at < n; at += part) w.write(pattern.subarray(at % 251, (at % 251) + Math.min(part, n - at)));
+      if (then === "leave") writer = w;
+      if (then === "abandon") w.abandon();
+      return then === "leave" ? "left" : then === "abandon" ? "abandoned" : `ok ${w.finish().size}`;
+    });
+  }
+  return answer(() => {
+    const r = openRead(key, { start: number("start"), length: number("len") });
+    if (then === "leave") {
+      r.read(part);
+      reader = r;
+      return "left";
+    }
+    return `${r.info.size} ${readParts(r, part, number("start") ?? 0).join(" ")}`;
+  });
+}
 
 /** A missing file: answered 404 `none`. */
 class NotFound extends Error {}

@@ -38,6 +38,7 @@
  */
 
 import * as wk from "wasmkeep:connect/redis@0.1.0";
+import { own } from "./bytes";
 
 /** One node of a reply as the host sends it (`{ tag: "array", val: 2 }`). */
 export type Node = wk.Node;
@@ -231,6 +232,9 @@ export function fromNodes(nodes: readonly Node[]): Value {
         v = value;
         break;
       }
+      case "bulk":
+        v = { tag: "bulk", val: own(n.val) };
+        break;
       default:
         v = { tag: n.tag, val: n.val } as Value;
     }

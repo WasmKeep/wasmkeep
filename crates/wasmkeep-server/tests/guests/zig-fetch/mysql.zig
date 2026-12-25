@@ -58,7 +58,7 @@ fn values() mysql.Error!void {
         -2.25,
         mysql.decimal("-12.50"),
         "h\u{e9}llo",
-        mysql.binary(&.{ 0, 1, 254, 255 }),
+        mysql.bytes(&.{ 0, 1, 254, 255 }),
         mysql.json("{\"a\": [1, 2]}"),
         mysql.date("2026-11-14"),
         mysql.time("-838:59:59"),

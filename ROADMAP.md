@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.19.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.0).
+published release is [0.19.1](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.1).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.19.md)
@@ -27,6 +27,10 @@ process itself are lost at the wrong moment.
 - **Restarts.** After a clean stop, a node of a cluster of three was ready in 4 s instead of 20
   ([measured](docs/benchmarks.md#restarting-a-node-of-three)).
 - **One server without a bucket.** `wasmkeep serve --project PATH` is all it takes.
+
+**[0.19.1](docs/changelog/0.19.1.md)** brings acknowledged writes that only one node's disk holds into the bucket by
+itself, and makes the quick restart work more often on a bucket that is slow to delete. Upgrade soon if a class has
+`writes = "peer-held"`.
 
 Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
 upgrade can meet.

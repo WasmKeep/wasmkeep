@@ -1,6 +1,8 @@
 # Build output
 target/
 node_modules/
+.venv/
+__pycache__/
 *.wasm
 
 # wasmkeep dev: local values (they may hold secrets) and the actors' data

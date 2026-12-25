@@ -37,7 +37,7 @@ const Keys = struct {
 /// Answers a files route; null for another path.
 pub fn serve(req: *wk.Request, path: []const u8, query: []const u8) ?wk.Response {
     const slash = std.mem.indexOfScalarPos(u8, path, 1, '/') orelse path.len;
-    const Route = enum { files, info, all, page, link, @"upload-link" };
+    const Route = enum { files, info, all, page, parts, left, many, link, @"upload-link" };
     const route = std.meta.stringToEnum(Route, path[1..slash]) orelse return null;
     const key = if (slash < path.len) path[slash + 1 ..] else "";
     const answer = switch (route) {
@@ -45,6 +45,9 @@ pub fn serve(req: *wk.Request, path: []const u8, query: []const u8) ?wk.Response
         .info => info(key),
         .all => all(query),
         .page => page(query),
+        .parts => parts(req, key, query),
+        .left => left(key),
+        .many => many(key),
         .link => link(wk.blobs.linkDownload(key, .{ .@"inline" = param(query, "inline") != null })),
         .@"upload-link" => link(wk.blobs.linkUpload(key, .{ .size = 10, .content_type = "image/png" })),
     };
@@ -102,6 +105,90 @@ fn page(query: []const u8) wk.blobs.Error!wk.Response {
     defer found.deinit();
     for (0..found.len()) |i| keys.add(found.at(i).key);
     return wk.reply(200, "{s}next={s}", .{ keys_buf[0..keys.len], found.next() orelse "-" });
+}
+
+/// What an event left open, for a later one.
+var left_reader: wk.blobs.Reader = undefined;
+var left_writer: wk.blobs.Writer = undefined;
+
+/// A part being read, and the pattern being written.
+var part_buf: [1024 * 1024 + 251]u8 = undefined;
+
+/// Reads `r` to its end in parts of `part`: how much, and whether each part of
+/// it is the pattern's from `from`.
+fn readParts(r: *wk.blobs.Reader, part: usize, from: usize) wk.blobs.Error!struct { usize, bool } {
+    var at = from;
+    var good = true;
+    while (true) {
+        const n = try r.read(part_buf[0..part]);
+        if (n == 0) return .{ at - from, good };
+        good = good and part_buf[0] == at % 251 and part_buf[n - 1] == (at + n - 1) % 251;
+        at += n;
+    }
+}
+
+fn left(key: []const u8) wk.blobs.Error!wk.Response {
+    if (std.mem.eql(u8, key, "read")) {
+        defer left_reader.close();
+        return wk.reply(200, "read {d}", .{(try readParts(&left_reader, 65_536, 0))[0]});
+    }
+    defer left_writer.abandon();
+    try left_writer.write("more");
+    var i = try left_writer.finish();
+    defer i.deinit();
+    return wk.reply(200, "ok {d}", .{i.size});
+}
+
+fn many(key: []const u8) wk.blobs.Error!wk.Response {
+    var open: [32]wk.blobs.Reader = undefined;
+    var n: usize = 0;
+    while (n < open.len) : (n += 1) open[n] = wk.blobs.openRead(key, .{}) catch break orelse return missing();
+    var said: [256]u8 = undefined;
+    const why = std.fmt.bufPrint(&said, "{s}", .{wk.lastError()}) catch unreachable;
+    for (open[0..n]) |*r| r.close();
+    var again = try wk.blobs.openRead(key, .{}) orelse return missing();
+    defer again.close();
+    return wk.reply(200, "{d} err:{s} 1", .{ n, why });
+}
+
+fn parts(req: *wk.Request, key: []const u8, query: []const u8) wk.blobs.Error!wk.Response {
+    const size = struct {
+        fn of(q: []const u8, name: []const u8) usize {
+            return std.fmt.parseInt(usize, param(q, name) orelse "0", 10) catch 0;
+        }
+    }.of;
+    const part = if (size(query, "part") == 0) 65_536 else size(query, "part");
+    const then = param(query, "then") orelse "";
+    if (std.mem.eql(u8, req.method, "POST")) {
+        var w = try wk.blobs.openWrite(key, .{ .condition = if (req.header("if-none-match") != null) .absent else .any });
+        errdefer w.abandon();
+        for (part_buf[0 .. part + 251], 0..) |*b, i| b.* = @intCast(i % 251);
+        const n = size(query, "n");
+        var at: usize = 0;
+        while (at < n) : (at += part) try w.write(part_buf[at % 251 ..][0..@min(part, n - at)]);
+        if (std.mem.eql(u8, then, "leave")) {
+            left_writer = w;
+            return wk.reply(200, "left", .{});
+        }
+        if (!std.mem.eql(u8, then, "abandon")) {
+            var i = try w.finish();
+            defer i.deinit();
+            w.abandon();
+            return wk.reply(200, "ok {d}", .{i.size});
+        }
+        w.abandon();
+        return wk.reply(200, "abandoned", .{});
+    }
+    const start = size(query, "start");
+    var r = try wk.blobs.openRead(key, .{ .start = start, .length = size(query, "len") }) orelse return missing();
+    if (then.len > 0) {
+        _ = try r.read(part_buf[0..part]);
+        left_reader = r;
+        return wk.reply(200, "left", .{});
+    }
+    defer r.close();
+    const read, const good = try readParts(&r, part, start);
+    return wk.reply(200, "{d} {d} {s}", .{ r.info().size, read, if (good) "good" else "bad" });
 }
 
 fn link(made: wk.blobs.Error!wk.blobs.Link) wk.blobs.Error!wk.Response {
