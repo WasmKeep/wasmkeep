@@ -24,6 +24,9 @@
 
 ### Added
 
+- Python (`sockets.try_send`), C, Zig, D (the last error's kind) and MoonBit (`try_send`) say why a
+  WebSocket message was not queued: the connection is gone, or its client reads too slowly.
+
 ### Changed
 
 ### Fixed

@@ -77,7 +77,7 @@ after `npm ci` in `sdks/typescript`).
 | `actors.call("class/name", { method, path, headers, body })` | call another actor, wherever it runs |
 | `actors.callMany([["class/name", request], ...])` | up to 16 calls at once: one entry per call, in input order, a response or the `CallError` it failed with (returned, not thrown) ([ADR 0025](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/adr/0025-calling-several-actors-at-once.md)) |
 | `actorClient()`, `defineOperation`, `codec` | typed operation contracts and a typed client over `actors.call` and `actors.callMany`, with run-time checks and a structured error envelope (`problem(status, code, message)`) ([below](#typed-actor-clients)) |
-| `sockets.send(conn, data)`, `sockets.broadcast(data, except?)`, `sockets.close(conn)`, `sockets.connections()` | WebSockets held by the host, open across hibernation |
+| `sockets.send(conn, data)`, `sockets.trySend(conn, data)` (`"ok"`, `"gone"` or `"backpressure"`), `sockets.broadcast(data, except?)`, `sockets.close(conn)`, `sockets.connections()` | WebSockets held by the host, open across hibernation |
 | `json(value, status?)` | a JSON response |
 | `caller(req)` | who sent the request: `{ kind: "front" }`, `{ kind: "actor", address }` or `{ kind: "outside" }` (see [Writing a front](#writing-a-front)) |
 | `host(req)`, `scheme(req)`, `unavailable(err)` | the request's authority, `"https"` or `"http"`, and the answer to a failed call (see [Writing a front](#writing-a-front)) |

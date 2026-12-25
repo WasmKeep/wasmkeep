@@ -83,7 +83,8 @@ pub fn lastError() []const u8 {
 }
 
 /// The last failure's kind: syntax, constraint, ... for SQL; timeout, ...
-/// for calls; body for request body reads.
+/// for calls; body for request body reads; unknown-connection or
+/// backpressure for WebSocket messages.
 pub fn lastErrorKind() []const u8 {
     return std.mem.span(c.wk_error_kind());
 }
@@ -227,8 +228,9 @@ pub fn clearAlarm() void {
 
 // ---------------------------------------------------------- WebSockets
 
-/// Sends a text message. False if the connection is gone or its buffer is
-/// full.
+/// Sends a text message. False if it was not queued; `lastErrorKind()` says
+/// why: `unknown-connection` (gone) or `backpressure` (the client is not
+/// reading fast enough, and this message was dropped).
 pub fn send(conn: u64, text: []const u8) bool {
     return c.wk_send_n(conn, text.ptr, text.len);
 }

@@ -13,13 +13,23 @@ fn fired() -> Unit raise {
 }
 
 ///|
+fn why(sent : Result[Unit, @wasmkeep.SendError]) -> String {
+  match sent {
+    Ok(_) => "sent"
+    Err(UnknownConnection) => "gone"
+    Err(Backpressure) => "backpressure"
+  }
+}
+
+///|
 /// Sends to a client that does not read, until a send fails: /sdk/why says
 /// why it did.
 fn fill(conn : UInt64, _msg : @wasmkeep.Message) -> Unit raise {
   let frame = Bytes::make(65536, b'\x00')
   for _ in 0..<4096 {
-    if !@wasmkeep.send_binary(conn, frame) {
-      @wasmkeep.exec("INSERT OR REPLACE INTO t VALUES ('why', ?)", params=[@wasmkeep.text("false")]) |> ignore
+    let sent = why(@wasmkeep.try_send(conn, Binary(frame)))
+    if sent != "sent" {
+      @wasmkeep.exec("INSERT OR REPLACE INTO t VALUES ('why', ?)", params=[@wasmkeep.text(sent)]) |> ignore
       return
     }
   }
@@ -187,7 +197,7 @@ fn script(req : @wasmkeep.Request, route : String, url : String) -> @wasmkeep.Re
     }
     "ttl" => ttl()
     "texts" => texts()
-    "gone" => @wasmkeep.send(999999, "x").to_string()
+    "gone" => why(@wasmkeep.try_send(999999, Text("x")))
     "why" => {
       let r = @wasmkeep.query("SELECT v FROM t WHERE k = 'why'")
       if r.count() > 0 { r.get_text(0, 0) } else { "nothing" }

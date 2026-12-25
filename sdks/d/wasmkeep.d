@@ -117,7 +117,8 @@ const(char)[] lastError() @trusted => errorBuf[0 .. errorLen];
 /// "multiple-statements", "quota-exceeded", "not-allowed", "internal") or
 /// a call-error case ("invalid-address", "reentrant", "too-large",
 /// "timeout", "failed"), "body" for request body reads, "fetch" for
-/// outbound requests, or a client's kind (see wasmkeep_clients).
+/// outbound requests, "unknown-connection" or "backpressure" for WebSocket
+/// messages, or a client's kind (see wasmkeep_clients).
 const(char)[] lastErrorKind() @trusted => errorKindName;
 
 private __gshared const(char)[] failure;
@@ -453,14 +454,24 @@ CallResponse call(const(char)[] address, const(char)[] method, const(char)[] pat
 
 // -------------------------------------------------------------- websockets
 
-/// Queues a text message on conn; false if the connection is gone or the
-/// client is not reading fast enough (the message was dropped).
+/// Queues a text message on conn. False if it was not; `lastErrorKind` says
+/// why: "unknown-connection" (gone) or "backpressure" (the client is not
+/// reading fast enough, and this message was dropped).
 bool send(ulong conn, const(char)[] text) @trusted =>
-    websockets.send(conn, websockets.Message.text(ws(text))).isOk;
+    sent(websockets.send(conn, websockets.Message.text(ws(text))));
 
-/// Queues a binary message on conn.
+/// Queues a binary message on conn; as `send`.
 bool sendBinary(ulong conn, const(ubyte)[] data) @trusted =>
-    websockets.send(conn, websockets.Message.binary(wb(cast(const(ubyte)[]) data))).isOk;
+    sent(websockets.send(conn, websockets.Message.binary(wb(cast(const(ubyte)[]) data))));
+
+private bool sent(R)(R r) @trusted {
+    if (r.isOk) return true;
+    if (r.unwrapErr == websockets.SendError.backpressure)
+        setError("backpressure", "websocket send: backpressure");
+    else
+        setError("unknown-connection", "websocket send: unknown-connection");
+    return false;
+}
 
 /// Sends text to every open connection of this actor except `except` (0:
 /// none).

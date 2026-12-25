@@ -12,8 +12,9 @@ def fill(conn):
     says why it did."""
     frame = bytes(65536)
     for _ in range(4096):
-        if not sockets.send(conn, frame):
-            storage.exec("INSERT OR REPLACE INTO t VALUES ('why', ?)", "false")
+        sent = sockets.try_send(conn, frame)
+        if sent != "ok":
+            storage.exec("INSERT OR REPLACE INTO t VALUES ('why', ?)", sent)
             return
 
 
@@ -120,7 +121,7 @@ def texts(req, url):
 
 
 def gone(req, url):
-    return str(sockets.send(999999, "x")).lower()
+    return sockets.try_send(999999, "x")
 
 
 def why(req, url):

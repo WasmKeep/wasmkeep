@@ -314,15 +314,21 @@ env = _Env()
 
 
 class _Sockets:
-    def send(self, conn: int, data: Union[str, bytes]) -> bool:
-        """Sends a text or binary message. Returns False if the connection
-        is gone or its buffer is full."""
+    def try_send(self, conn: int, data: Union[str, bytes]) -> str:
+        """Sends a text or binary message: "ok", or why it was not queued,
+        "gone" (closed, or another actor's) or "backpressure" (the client is
+        not reading fast enough, and this message was dropped)."""
         msg = _ws.Message_Text(data) if isinstance(data, str) else _ws.Message_Binary(bytes(data))
         try:
             _ws.send(conn, msg)
-            return True
-        except Err:
-            return False
+            return "ok"
+        except Err as e:
+            return "backpressure" if isinstance(e.value, _ws.SendError_Backpressure) else "gone"
+
+    def send(self, conn: int, data: Union[str, bytes]) -> bool:
+        """Sends a text or binary message. Returns False if the connection
+        is gone or its buffer is full (`try_send` says which)."""
+        return self.try_send(conn, data) == "ok"
 
     def broadcast(self, data: Union[str, bytes], except_conn: Optional[int] = None) -> None:
         """Sends to every open connection of this actor, except `except_conn`."""

@@ -81,7 +81,8 @@ const char *wk_error(void);
 /* SQL failures: syntax, constraint, bind, multiple-statements,
  * quota-exceeded, not-allowed, internal. Calls: invalid-address, reentrant,
  * too-large, timeout, failed. Request body reads: body. Outbound HTTP
- * (wk_http_fetch): fetch. */
+ * (wk_http_fetch): fetch. WebSocket messages: unknown-connection,
+ * backpressure. */
 const char *wk_error_kind(void);
 
 /* Runs a statement that returns no rows. Returns the rows changed, or -1
@@ -162,8 +163,9 @@ void wk_alarm_clear(void);
 
 /* --------------------------------------------------------- WebSockets */
 
-/* Sends a message. Returns false if the connection is gone or its buffer is
- * full. */
+/* Sends a message. Returns false if it was not queued; wk_error_kind says why:
+ * "unknown-connection" (closed, or another actor's) or "backpressure" (the
+ * client is not reading fast enough, and this message was dropped). */
 bool wk_send(uint64_t conn, const char *text);
 bool wk_send_n(uint64_t conn, const char *text, size_t len);
 bool wk_send_binary(uint64_t conn, const void *data, size_t len);

@@ -572,7 +572,6 @@ const STARLINGMONKEY: Sdk = Sdk {
 };
 const PYTHON: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["gone", "why"],
     ..Sdk::new("python")
 };
 const GO: Sdk = Sdk::new("go");
@@ -583,22 +582,14 @@ const GO_STANDARD: Sdk = Sdk {
 const C: Sdk = Sdk {
     // No errors that a handler can return: the app ends the event itself.
     lacks: &["fails-log"],
-    drifts: &["gone", "why"],
     ..Sdk::new("c")
 };
-const ZIG: Sdk = Sdk {
-    drifts: &["gone", "why"],
-    ..Sdk::new("zig")
-};
+const ZIG: Sdk = Sdk::new("zig");
 const D: Sdk = Sdk {
     lacks: &["fails-log"],
-    drifts: &["gone", "why"],
     ..Sdk::new("d")
 };
-const MOONBIT: Sdk = Sdk {
-    drifts: &["gone", "why"],
-    ..Sdk::new("moonbit")
-};
+const MOONBIT: Sdk = Sdk::new("moonbit");
 
 /// The behaviour script, for the guest at this path, if it is built.
 async fn behaviour_of(sdk: &Sdk, guest: &str) {

@@ -202,6 +202,8 @@ Among them:
   left out and logged, and the others are sent.
 - A header that came more than once reads as its first value, in a request, in the answer of another
   actor and in that of a server. Each SDK also has all of them.
+- A WebSocket message that was not queued has a reason: the connection is gone, or its client reads too
+  slowly. Broadcasts skip both.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
 

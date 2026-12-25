@@ -245,7 +245,12 @@ void wk_alarm_clear(void) { wasmkeep_actor_alarms_clear_alarm(); }
 
 static bool send_message(uint64_t conn, wasmkeep_actor_websockets_message_t *msg) {
   wasmkeep_actor_websockets_send_error_t err;
-  return wasmkeep_actor_websockets_send(conn, msg, &err);
+  if (wasmkeep_actor_websockets_send(conn, msg, &err)) return true;
+  if (err.tag == WASMKEEP_ACTOR_WEBSOCKETS_SEND_ERROR_BACKPRESSURE)
+    fail_with("backpressure", "websocket send: backpressure");
+  else
+    fail_with("unknown-connection", "websocket send: unknown-connection");
+  return false;
 }
 
 bool wk_send_n(uint64_t conn, const char *text, size_t len) {
