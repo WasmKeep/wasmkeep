@@ -1505,7 +1505,9 @@ commit goes with it, openly: its event ended without an answer that calls it
 durable, and no later event ran on it. The check is made where a capture is
 shipped (`Replica::ship_captured`), so at a `flush`, at an `exec-durable`
 and at every event's end. It covers any way to lose a capture, not only this
-one, and costs a comparison of two numbers. A batched hold makes the same
+one, and costs a comparison of two numbers. A capture that found changes and
+could not ship them stops replication too, whatever refused them: it is as
+used up as a lost one. A batched hold makes the same
 check where it finds nothing to flush, and at its barrier.
 
 Keeping the changes with the database until their upload ended was the other

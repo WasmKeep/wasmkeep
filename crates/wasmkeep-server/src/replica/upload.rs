@@ -589,10 +589,13 @@ impl Replica {
         changes: Option<&Changes>,
         at: Option<DbChecksum>,
     ) -> Result<(), ReplicaError> {
-        match changes {
-            Some(changes) => self.ship(changes).await,
-            None => self.nothing_lost(at),
-        }
+        let Some(changes) = changes else {
+            return self.nothing_lost(at);
+        };
+        // Any error, one before the upload began too: the capture is used
+        // up, so a later event would read a commit the bucket lacks.
+        let shipped = self.ship(changes).await;
+        shipped.inspect_err(|e| self.fail(e.to_string()))
     }
 
     /// Whether the database `at` its captured position is the one this
