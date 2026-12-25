@@ -280,6 +280,12 @@ The checkout must report a different version from the old release. Each
 release adds its SHA-256, from its signed `SHA256SUMS`, to the script, and
 becomes the default.
 
+What becomes of an app that is older than that is a drill of its own, a few minutes long:
+`./scripts/drills/old-app.sh` makes an app and a backup with the released v0.17.6 and v0.18.7. It then
+checks that this checkout refuses the app without a write, restores the backup, and starts the app once
+it was finalized on v0.19.0. Run it before the tag of a release that takes out a reader or moves the
+oldest floor.
+
 The old version must be 0.17.0 or later: for an older pair, use the script of
 the tag of its newer version. It runs in one of two modes, by
 the minor versions of the old release and of the checkout's build, and
