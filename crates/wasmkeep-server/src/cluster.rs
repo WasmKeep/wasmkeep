@@ -638,32 +638,6 @@ impl AlarmShards {
     }
 }
 
-/// Rendezvous (highest random weight) choice among `candidates` for
-/// `key`: every node picks the same one for the same key, and keys spread
-/// evenly; when a candidate leaves, only its keys move (ADR 0014).
-pub(crate) fn rendezvous<'a>(
-    key: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
-    let weight = |node: &str| {
-        // FNV-1a (stable across processes and Rust versions), then
-        // SplitMix64's finalizer so similar ids still spread.
-        let mut h = key
-            .bytes()
-            .chain([0])
-            .chain(node.bytes())
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-            });
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^ (h >> 31)
-    };
-    candidates
-        .into_iter()
-        .max_by_key(|node| (weight(node), *node))
-}
-
 /// Heartbeat periods a move request's key goes unread before the log says so.
 const MOVE_UNREAD_PERIODS: u32 = 3;
 

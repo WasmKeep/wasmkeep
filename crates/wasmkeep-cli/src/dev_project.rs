@@ -215,18 +215,11 @@ pub(crate) fn dev_scan(
 }
 
 pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> {
-    // Connections (ADR 0032): the URLs file read and checked, then refused
-    // by a build without the connector, naming the release that carries it.
+    // Connections (ADR 0032): the URLs file read and checked.
     let urls = match &project.dev.connections {
         Some(path) => crate::serve::read_connections_file(path)?,
         None => BTreeMap::new(),
     };
-    if !project.connections.is_empty() || !urls.is_empty() {
-        crate::serve::refuse_unbuilt_connections(&format!(
-            "{}: [connections]",
-            project.path.display()
-        ))?;
-    }
     if options.no_huge_pages {
         crate::huge_pages(crate::HugePages::Off);
     }

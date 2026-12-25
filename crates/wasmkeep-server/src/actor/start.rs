@@ -441,7 +441,6 @@ impl ActorService {
                 ),
                 rate_limits_pending: std::sync::atomic::AtomicBool::new(false),
                 start_rules: rules,
-                flag_access: config.flag_access,
                 deploy_behind: std::sync::atomic::AtomicBool::new(false),
                 deployed_config: std::sync::RwLock::new(config.config.clone()),
                 secrets: std::sync::RwLock::new(Arc::new(config.secrets.clone())),

@@ -413,16 +413,13 @@ impl AppRef {
         let number = manifest.format_number();
         let app = self.name();
         // A connection (manifest format 10, ADR 0032, section 15): the
-        // live nodes without `connect` named first, then a `wasmkeep`
-        // without the connector, then the floor, then the rest of the
-        // gate. Its words depend on the content: a version that also has a
+        // live nodes without `connect` named first, then the floor, then
+        // the rest of the gate. Its words depend on the content: a version that also has a
         // `peer-held` class passes the check below too, and only then
         // needs `witness`.
         if !manifest.connections.is_empty() {
             upgrade::connections(
                 upgrade::ConnectionUse::Deploy,
-                self.connections_built(),
-                wasmkeep_cluster::VERSION,
                 readers.floor().clone(),
                 readers.live(),
             )
@@ -852,8 +849,7 @@ impl AppRef {
         }
         // An import of `wasmkeep:connect` (ADR 0032, section 15), whether
         // or not the version declares a connection: refused while a live
-        // node lacks `connect`, this `wasmkeep` lacks the connector, or the
-        // floor is below its version. Checked on the components given; a
+        // node lacks `connect`, or the floor is below its version. Checked on the components given; a
         // kept one is read below only when a node lacks another word, and
         // was written past this check.
         self.check_connect_imports(&readers, given.iter())?;
@@ -946,8 +942,7 @@ impl AppRef {
 impl AppRef {
     /// [`Self::check_connect_imports`] on the live nodes as read now, only
     /// when one of `imports` imports `wasmkeep:connect`: what a deploy runs
-    /// before the link check, so a component a build without the connector
-    /// cannot link is refused with what blocks it, not a link error.
+    /// before the link check.
     pub(super) async fn check_connect_imports_early(
         &self,
         imports: &[(String, StorageImports)],
@@ -982,8 +977,6 @@ impl AppRef {
         };
         upgrade::connections(
             upgrade::ConnectionUse::Import,
-            self.connections_built(),
-            wasmkeep_cluster::VERSION,
             readers.floor().clone(),
             readers.live(),
         )

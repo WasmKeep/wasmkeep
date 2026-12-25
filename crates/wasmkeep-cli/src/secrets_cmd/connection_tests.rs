@@ -123,19 +123,3 @@ fn a_url_with_several_hosts_is_gated_and_never_quoted() {
     let old = readers(words, "0.14.1", Some((0, 14)));
     refuse_hosts(one.has_several_hosts(), &old, "acme", "shop").unwrap();
 }
-
-/// A build without the connector refuses connections on a node and in
-/// `wasmkeep dev`, naming the release that carries them.
-#[test]
-fn a_build_without_the_connector_refuses_them_at_start() {
-    use wasmkeep_cluster::upgrade::{CONNECTIONS_BUILT, CONNECTIONS_RELEASE};
-    let refused = crate::serve::refuse_unbuilt_connections("--connection");
-    assert_eq!(refused.is_ok(), CONNECTIONS_BUILT);
-    if let Err(e) = refused {
-        let e = e.to_string();
-        assert!(
-            e.contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
-            "{e}"
-        );
-    }
-}

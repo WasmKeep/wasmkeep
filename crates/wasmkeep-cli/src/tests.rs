@@ -1347,24 +1347,16 @@ fn a_node_following_an_app_takes_its_rules_from_the_deploy() {
     deployed.apply("monitor", "existing").unwrap();
     let flags = vec![("monitor".to_owned(), "internal".to_owned())];
     let served = ["hub", "monitor"];
-    // Rules deployed (marker): --access refused, with the command to run.
-    let e = super::serve_app_rules(&flags, &served, true, deployed.clone(), "t", "a")
+    // --access refused, with the command to run.
+    let e = super::serve_app_rules(&flags, &served, deployed.clone(), "t", "a")
         .unwrap_err()
         .to_string();
     assert!(
         e.contains("wasmkeep deploy --app t/a --bucket ... --access monitor=internal"),
         "{e}"
     );
-    let rules = super::serve_app_rules(&[], &served, true, deployed.clone(), "t", "a").unwrap();
+    let rules = super::serve_app_rules(&[], &served, deployed, "t", "a").unwrap();
     assert_eq!(rules.of("monitor"), wasmkeep_server::Access::Existing);
-    // Never deployed: the flags, during the migration; else nothing.
-    let rules =
-        super::serve_app_rules(&flags, &served, false, Default::default(), "t", "a").unwrap();
-    assert_eq!(rules.of("monitor"), wasmkeep_server::Access::Internal);
-    let rules = super::serve_app_rules(&[], &served, false, Default::default(), "t", "a").unwrap();
-    assert_eq!(rules.of("monitor"), wasmkeep_server::Access::Open);
-    let typo = vec![("monitr".to_owned(), "existing".to_owned())];
-    assert!(super::serve_app_rules(&typo, &served, false, Default::default(), "t", "a").is_err());
 }
 
 /// `wasmkeep serve` with the cluster flags and `extra`.

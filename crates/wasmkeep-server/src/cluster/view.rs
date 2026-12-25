@@ -881,7 +881,7 @@ impl Cluster {
     /// them, the rendezvous choice for the actor. `None`: no eligible peer.
     pub(crate) fn chosen_peer(&self, address: &ActorAddress) -> Option<String> {
         let eligible = self.eligible_peers();
-        rendezvous(
+        wasmkeep_cluster::placement::best(
             &encode_address(address),
             eligible.iter().map(String::as_str),
         )

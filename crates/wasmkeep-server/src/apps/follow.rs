@@ -456,7 +456,7 @@ impl AppRef {
                 assets,
                 current.seq,
                 &compiled,
-                &service.effective_rules(current.marked, &access),
+                &access,
                 &config,
                 &requires,
                 &batched,

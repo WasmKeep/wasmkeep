@@ -104,7 +104,7 @@ and goes on from there.
    version its entry in `CHANGELOG.md` and adds its page to
    `docs/SUMMARY.md`. It refuses, with nothing changed, a release that has
    no notes or no points, and a minor release that `upgrade.rs` names for
-   something not built (`STATE_SEALING_RELEASE`, `CONNECTIONS_RELEASE`). It
+   something not built (`STATE_SEALING_RELEASE`). It
    fails if a lockfile changed anywhere but in WasmKeep's own package
    versions (a dependency that drifted is fixed on `main` first), runs
    `scripts/check-versions.py`, commits `release: X.Y.Z` and opens the pull

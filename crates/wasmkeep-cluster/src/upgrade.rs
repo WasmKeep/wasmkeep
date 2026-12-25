@@ -346,11 +346,6 @@ pub const CONNECT_REDIS: Format = row(
 /// The version of the Redis connector and of the word `connect-redis`.
 pub const CONNECT_REDIS_SINCE: Minor = m(0, 14);
 
-/// Whether this build carries the Redis connector: announced as
-/// `connect-redis` (ADR 0032, section 4). Set by the change that adds its
-/// host functions.
-pub const CONNECT_REDIS_BUILT: bool = true;
-
 /// Whether a version with a Redis connection, or a component that imports
 /// `wasmkeep:connect/redis`, may be written now ([`CONNECT_REDIS`]): every
 /// live node of the app at 0.14 or later, the floor at 0.14, and every
@@ -399,10 +394,6 @@ pub const CONNECT_MYSQL: Format = row(
 /// The version of the MySQL connector and of the word `connect-mysql`.
 pub const CONNECT_MYSQL_SINCE: Minor = m(0, 15);
 
-/// Whether this build carries the MySQL connector: announced as
-/// `connect-mysql` (ADR 0032, section 4).
-pub const CONNECT_MYSQL_BUILT: bool = true;
-
 /// Whether a version with a MySQL connection, or a component that imports
 /// `wasmkeep:connect/mysql`, may be written now ([`CONNECT_MYSQL`]): every
 /// live node of the app at 0.15 or later, the floor at 0.15, and every
@@ -449,10 +440,6 @@ pub const CONNECT_NATS: Format = row(
 /// The version of the NATS connector and of the word `connect-nats`.
 pub const CONNECT_NATS_SINCE: Minor = m(0, 15);
 
-/// Whether this build carries the NATS connector: announced as
-/// `connect-nats` (ADR 0032, section 4).
-pub const CONNECT_NATS_BUILT: bool = true;
-
 /// Whether a version with a NATS connection, or a component that imports
 /// `wasmkeep:connect/nats`, may be written now ([`CONNECT_NATS`]): every
 /// live node of the app at 0.15 or later, the floor at 0.15, and every
@@ -498,10 +485,6 @@ pub const CONNECT_POSTGRES_TRANSACTIONS: Format = row(
 /// The version of transactions across calls and of the word
 /// `connect-postgres-transactions`.
 pub const CONNECT_POSTGRES_TRANSACTIONS_SINCE: Minor = m(0, 15);
-
-/// Whether this build links `wasmkeep:connect/postgres-transactions`:
-/// announced as `connect-postgres-transactions` (ADR 0032, section 6).
-pub const CONNECT_POSTGRES_TRANSACTIONS_BUILT: bool = true;
 
 /// Whether a component that imports
 /// `wasmkeep:connect/postgres-transactions` may be written now
@@ -1471,20 +1454,6 @@ pub fn peer_held<'a>(
 /// the word `connect` (ADR 0032, section 15).
 pub const CONNECT_SINCE: Minor = m(0, 13);
 
-/// Whether this build carries the connector itself: the `wasmkeep:connect`
-/// host functions and the pool behind them (ADR 0032). A build that reads
-/// manifest 10 and the `_connection` scope without them never announces
-/// `connect`, and refuses to write either, naming [`CONNECTIONS_RELEASE`].
-/// Set by the change that adds the host functions, and by nothing else:
-/// there is no flag or setting that turns it on. This build carries them
-/// (`wasmkeep-server`'s `connect` module).
-pub const CONNECTIONS_BUILT: bool = true;
-
-/// The release that carries connections, as a build without them names it
-/// ([`ConnectionsBlocked::NotBuilt`]). Always above this build's version
-/// while [`CONNECTIONS_BUILT`] is off (a test holds it there).
-pub const CONNECTIONS_RELEASE: Minor = m(0, 13);
-
 /// What a connection gate is asked about (ADR 0032, section 15), as its
 /// refusal names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1513,7 +1482,7 @@ impl std::fmt::Display for ConnectionUse {
 pub enum ConnectionsBlocked {
     /// Live nodes of the app do not announce `connect`: `older` run a
     /// version before the word (each `id (version)`), `quiet` run one at
-    /// or after it built without the connector.
+    /// or after it.
     #[error("{}", connection_nodes(*what, older, quiet))]
     Nodes {
         /// What was asked.
@@ -1522,19 +1491,6 @@ pub enum ConnectionsBlocked {
         older: Vec<String>,
         /// At or above it, without the word, each `id (version)`.
         quiet: Vec<String>,
-    },
-    /// This `wasmkeep` does not carry the connector.
-    #[error(
-        "{what} needs a `wasmkeep` that carries connections, and this one ({this}) does not \
-         carry connections: they arrive with WasmKeep {release}. Nothing was written"
-    )]
-    NotBuilt {
-        /// What was asked.
-        what: ConnectionUse,
-        /// This build's version.
-        this: &'static str,
-        /// [`CONNECTIONS_RELEASE`].
-        release: Minor,
     },
     /// The app's floor is below the version of manifest 10.
     #[error(
@@ -1562,13 +1518,12 @@ fn connection_nodes(what: ConnectionUse, older: &[String], quiet: &[String]) -> 
         out.push_str(&format!(
             "; older nodes without it: {}. Upgrade each to {} or later (or stop it)",
             older.join(", "),
-            CONNECT_SINCE.max(CONNECTIONS_RELEASE)
+            CONNECT_SINCE
         ));
     }
     if !quiet.is_empty() {
         out.push_str(&format!(
-            "; nodes whose build does not carry connections: {}. They arrive with \
-             WasmKeep {CONNECTIONS_RELEASE}: run such a build on each (or stop it)",
+            "; nodes that do not announce it: {}. Stop each",
             quiet.join(", ")
         ));
     }
@@ -1576,14 +1531,11 @@ fn connection_nodes(what: ConnectionUse, older: &[String], quiet: &[String]) -> 
     out
 }
 
-/// Whether `what` may be written now (ADR 0032, section 15), from whether
-/// the asking `wasmkeep` carries the connector (`built`: this build's is
-/// [`CONNECTIONS_BUILT`]; `this` names its version), the app's floor and
-/// its live nodes as read. In this order, so that each refusal names what
-/// blocks first: every live node of the app announcing `connect` (a node
-/// of a version before the word is named, as is one built without the
-/// connector), this `wasmkeep` carrying it, the floor at the version of
-/// manifest 10, then the rest of manifest 10's gate (the words of manifest
+/// Whether `what` may be written now (ADR 0032, section 15), from the app's
+/// floor and its live nodes as read. In this order, so that each refusal
+/// names what blocks first: every live node of the app announcing `connect`
+/// (a node of a version before the word is named), the floor at the version
+/// of manifest 10, then the rest of manifest 10's gate (the words of manifest
 /// 8; a version with a connection needs `witness` only if it also has a
 /// `peer-held` class, which [`peer_held`] checks).
 ///
@@ -1595,8 +1547,6 @@ fn connection_nodes(what: ConnectionUse, older: &[String], quiet: &[String]) -> 
 /// What blocks, and what to do.
 pub fn connections<'a>(
     what: ConnectionUse,
-    built: bool,
-    this: &'static str,
     floor: Result<Option<Minor>, floor::Unknown>,
     live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
 ) -> Result<(), ConnectionsBlocked> {
@@ -1613,13 +1563,6 @@ pub fn connections<'a>(
     }
     if !older.is_empty() || !quiet.is_empty() {
         return Err(ConnectionsBlocked::Nodes { what, older, quiet });
-    }
-    if !built {
-        return Err(ConnectionsBlocked::NotBuilt {
-            what,
-            this,
-            release: CONNECTIONS_RELEASE,
-        });
     }
     let in_force = floor::in_force(
         floor
@@ -1654,15 +1597,13 @@ pub fn connections<'a>(
 pub fn connection_secrets<'a>(
     had: bool,
     has: bool,
-    built: bool,
-    this: &'static str,
     floor: Result<Option<Minor>, floor::Unknown>,
     live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
 ) -> Result<(), ConnectionsBlocked> {
     if had || !has {
         return Ok(());
     }
-    connections(ConnectionUse::Secrets, built, this, floor, live)
+    connections(ConnectionUse::Secrets, floor, live)
 }
 
 /// The ids of the nodes among `live` that do not announce every word of

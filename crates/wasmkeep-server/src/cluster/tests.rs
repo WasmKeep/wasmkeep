@@ -905,26 +905,27 @@ fn the_signature_covers_the_alarm_hand_off_marker() {
 
 #[test]
 fn rendezvous_is_stable_and_spreads_actors() {
+    use wasmkeep_cluster::placement::best;
     let nodes = ["node-a", "node-b", "node-c", "node-d"];
     let mut per_node = std::collections::HashMap::new();
     for i in 0..4_000 {
         let key = format!("t/room/{i}");
-        let pick = rendezvous(&key, nodes).unwrap();
+        let pick = best(&key, nodes.into_iter()).unwrap();
         // The same answer whatever the order of the candidates.
         let mut reversed = nodes;
         reversed.reverse();
-        assert_eq!(rendezvous(&key, reversed), Some(pick));
+        assert_eq!(best(&key, reversed.into_iter()), Some(pick));
         *per_node.entry(pick).or_insert(0) += 1;
         // Taking another node away moves none of this one's actors.
         let other = nodes.iter().find(|n| **n != pick).unwrap();
         let fewer = nodes.iter().copied().filter(|n| n != other);
-        assert_eq!(rendezvous(&key, fewer), Some(pick));
+        assert_eq!(best(&key, fewer), Some(pick));
     }
     for n in nodes {
         let got = per_node[n];
         assert!((800..1_200).contains(&got), "{n}: {got} of 4000");
     }
-    assert_eq!(rendezvous("k", []), None);
+    assert_eq!(best("k", std::iter::empty()), None);
 }
 
 #[tokio::test]

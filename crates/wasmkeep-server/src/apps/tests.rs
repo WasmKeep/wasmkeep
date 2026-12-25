@@ -1328,9 +1328,7 @@ async fn format_10_names_the_node_the_floor_and_the_finalize() {
         minor: 13,
     };
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(thirteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(thirteen);
     let mut m = two_classes();
     m.connections
         .insert("main".into(), connection("postgres", &["counter"]));
@@ -1358,11 +1356,11 @@ async fn format_10_names_the_node_the_floor_and_the_finalize() {
         e.contains("old (0.12.1)") && e.contains("Upgrade each to 0.13") && e.contains("connect"),
         "{e}"
     );
-    // A node of 0.13 without the word: built without the connector.
+    // A node of 0.13 without the word.
     heartbeat_of(&store, "old", "0.13.0", &format!("{every} witness")).await;
     let e = app.check_readers(&m).await.unwrap_err().to_string();
     assert!(
-        e.contains("old (0.13.0)") && e.contains("does not carry connections"),
+        e.contains("old (0.13.0)") && e.contains("do not announce it"),
         "{e}"
     );
     // Every node announces it: the floor and the finalize.
@@ -1410,60 +1408,6 @@ async fn format_10_names_the_node_the_floor_and_the_finalize() {
     app.check_readers(&two_classes()).await.unwrap();
 }
 
-/// ADR 0032, section 15: a `wasmkeep` without the connector refuses a
-/// version with a connection, naming the release that carries it, even
-/// on an app finalized at 0.13 whose nodes all announce `connect`; this
-/// build is such a `wasmkeep` until the connector lands. Its nodes refuse
-/// it too: none announces the word.
-#[tokio::test]
-async fn a_build_without_the_connector_refuses_a_connection_naming_the_release() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    use wasmkeep_cluster::upgrade::{CONNECTIONS_BUILT, CONNECTIONS_RELEASE};
-    let thirteen = Minor {
-        major: 0,
-        minor: 13,
-    };
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    store
-        .put(
-            &"formats/default/shop/floor".into(),
-            floor::encode(thirteen).into(),
-        )
-        .await
-        .unwrap();
-    let every =
-        "take front handoff ends flush rate_limits assets blobs apart recorded-head witness";
-    heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
-    let mut m = two_classes();
-    m.connections
-        .insert("main".into(), connection("postgres", &["counter"]));
-    let release = format!("arrive with WasmKeep {CONNECTIONS_RELEASE}");
-    let without = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(thirteen)
-        .with_connections_built(false);
-    let e = without.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("does not carry connections") && e.contains(&release),
-        "{e}"
-    );
-    // A node of 0.13 built without the connector announces no `connect`:
-    // named, with the release.
-    heartbeat_of(&store, "n", "0.13.0", every).await;
-    let e = without.check_readers(&m).await.unwrap_err().to_string();
-    assert!(e.contains("n (0.13.0)") && e.contains(&release), "{e}");
-    // This build's own writer, as every command builds it.
-    let own = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(thirteen);
-    if !CONNECTIONS_BUILT {
-        let e = own.check_readers(&m).await.unwrap_err().to_string();
-        assert!(e.contains(&release), "{e}");
-    } else {
-        // This build carries the connector: once its node announces the
-        // word, the version is accepted.
-        heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
-        own.check_readers(&m).await.unwrap();
-    }
-}
-
 /// ADR 0032, section 15: a component that imports `wasmkeep:connect` is
 /// refused at deploy while a live node lacks `connect`, whether or not the
 /// version declares a connection; one that imports nothing of it is not.
@@ -1482,9 +1426,7 @@ async fn an_import_of_the_connect_package_is_gated() {
         )
         .await
         .unwrap();
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(thirteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(thirteen);
     let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
     heartbeat_of(&store, "n", "0.13.0", every).await;
     let importing = StorageImports {
@@ -1511,8 +1453,7 @@ async fn an_import_of_the_connect_package_is_gated() {
 
 /// ADR 0032, section 15: a real component importing `wasmkeep:connect`,
 /// given to a deploy, is refused by the gate, naming what blocks it, and
-/// never reaches the link check, which a build without the connector
-/// fails.
+/// never reaches the link check.
 #[tokio::test]
 async fn a_deploy_of_a_component_importing_connect_names_the_gate() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -1536,9 +1477,6 @@ async fn a_deploy_of_a_component_importing_connect_names_the_gate() {
         e.contains("class counter") && e.contains("imports `wasmkeep:connect`"),
         "{e}"
     );
-    if !wasmkeep_cluster::upgrade::CONNECTIONS_BUILT {
-        assert!(e.contains("does not carry connections"), "{e}");
-    }
 }
 
 /// ADR 0032, section 4: a version with a Redis connection, and a component
@@ -1577,9 +1515,7 @@ async fn a_redis_connection_and_its_import_are_gated() {
     let every =
         "take front handoff ends flush rate_limits assets blobs apart recorded-head connect";
     heartbeat_of(&store, "old", "0.13.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fourteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(fourteen);
     let mut pg = two_classes();
     pg.connections
         .insert("main".into(), connection("postgres", &["counter"]));
@@ -1663,9 +1599,7 @@ async fn a_mysql_connection_and_its_import_are_gated() {
     floor_at(fourteen).await;
     let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis";
     heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(fifteen);
     let mut mysql = two_classes();
     mysql
         .connections
@@ -1747,9 +1681,7 @@ async fn a_postgres_transactions_import_is_refused_before_the_finalize() {
     floor_at(fourteen).await;
     let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis";
     heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(fifteen);
     let plain = [(
         "counter".to_owned(),
         StorageImports {
@@ -1850,9 +1782,7 @@ async fn a_nats_connection_and_its_import_are_gated() {
     floor_at(fourteen).await;
     let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis connect-mysql";
     heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(fifteen);
     let mut nats = two_classes();
     nats.connections
         .insert("main".into(), connection("nats", &["counter"]));
@@ -1943,9 +1873,7 @@ async fn connection_keys_are_gated_on_the_floor_at_0_15() {
     let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
                  connect connect-redis";
     heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(fifteen);
     let mut plain = two_classes();
     plain
         .connections
@@ -2084,9 +2012,7 @@ async fn a_pool_total_is_gated_on_the_floor_at_0_16() {
     let new_words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
                      connect connect-redis pool-total";
     heartbeat_of(&store, "old", "0.15.1", old_words).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(sixteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(sixteen);
     let mut plain = two_classes();
     plain
         .connections
@@ -2238,9 +2164,7 @@ async fn allow_connection_is_gated_on_the_floor_at_0_16() {
     let words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
                  connect connect-redis";
     heartbeat_of(&store, "old", "0.15.1", words).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(sixteen)
-        .with_connections_built(true);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(sixteen);
     let mut plain = two_classes();
     plain
         .connections

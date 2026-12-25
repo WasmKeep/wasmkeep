@@ -265,12 +265,8 @@ async fn start_runtime(
         &crate::serve::told_addresses(args),
     );
     let front_env = load_front_env(&args.front_env)?;
-    // This app's connection URLs (ADR 0032): read and checked, and refused
-    // by a build without the connector, naming the release that carries it.
+    // This app's connection URLs (ADR 0032): read and checked.
     let connection_urls = crate::serve::load_connections(&args.connection)?;
-    if !connection_urls.is_empty() {
-        crate::serve::refuse_unbuilt_connections(&format!("{tenant}/{name}: connection"))?;
-    }
     // Its own ranges, the process's budgets (ADR 0038).
     let connect = crate::connect_policy(
         args.allow_connection.clone(),
@@ -401,17 +397,7 @@ async fn start_runtime(
     let served: Vec<&str> = classes.iter().map(|(c, _, _)| c.as_str()).collect();
     config.env = load_env(&args.env, &served, false)?;
     serve_writes(&args.writes, &served, true)?;
-    config.access = serve_app_rules(
-        &args.access,
-        &served,
-        current.marked,
-        deployed.access,
-        &tenant,
-        &name,
-    )?;
-    if !current.marked && !args.access.is_empty() {
-        config.flag_access = Some(config.access.clone());
-    }
+    config.access = serve_app_rules(&args.access, &served, deployed.access, &tenant, &name)?;
     config.mailbox.idle_timeout = std::time::Duration::from_secs(args.idle_timeout_secs);
     config.idle_memory_trim = std::time::Duration::from_secs(args.idle_memory_trim_secs);
     // Residents from the process's pool, this app's floor kept; its own

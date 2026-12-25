@@ -794,28 +794,6 @@ impl ActorService {
             .deploy_behind
             .store(behind, std::sync::atomic::Ordering::Release);
     }
-
-    /// The rules a deployed version is run with: its own once the app is
-    /// marked (`marked`), else this node's `--access` if given (ADR 0013's
-    /// migration), else the version's (none, for a format-1 version).
-    #[must_use]
-    pub fn effective_rules(
-        &self,
-        marked: bool,
-        deployed: &crate::access::AccessRules,
-    ) -> crate::access::AccessRules {
-        match (&self.inner.flag_access, marked) {
-            (Some(flags), false) => flags.clone(),
-            (Some(_), true) => {
-                tracing::warn!(
-                    "access rules now come with deploys: this node's --access is ignored; \
-                     remove it (it is refused at the next start)"
-                );
-                deployed.clone()
-            }
-            (None, _) => deployed.clone(),
-        }
-    }
 }
 
 #[cfg(test)]

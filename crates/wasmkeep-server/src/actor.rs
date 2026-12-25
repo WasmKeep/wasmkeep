@@ -226,10 +226,6 @@ pub struct ActorConfig {
     /// Who may reach each class from outside (ADR 0010): the deployed
     /// version's rules, or `--access` for classes not from a deploy.
     pub access: crate::access::AccessRules,
-    /// `--access` on a node following an app that has never deployed rules
-    /// (no marker in `current`, ADR 0013): applied to deployed versions
-    /// until one with the marker arrives, then ignored with a warning.
-    pub flag_access: Option<crate::access::AccessRules>,
     /// The deploy sequence the classes given to [`ActorService::new`] come
     /// from (0: not from `wasmkeep deploy`). Stamped on them before anything
     /// runs, so no event (an alarm at startup, say) runs deployed code
@@ -330,7 +326,6 @@ impl std::fmt::Debug for ActorConfig {
             limits,
             max_unsent_age,
             access,
-            flag_access,
             deploy_seq,
             max_front_requests,
             front_env,
@@ -389,7 +384,6 @@ impl std::fmt::Debug for ActorConfig {
             .field("limits", limits)
             .field("max_unsent_age", max_unsent_age)
             .field("access", access)
-            .field("flag_access", flag_access)
             .field("deploy_seq", deploy_seq)
             .field("max_front_requests", max_front_requests)
             .field("front_env", &names(front_env))
@@ -446,7 +440,6 @@ impl ActorConfig {
             limits: Default::default(),
             max_unsent_age: DEFAULT_UNSENT_AGE,
             access: crate::access::AccessRules::default(),
-            flag_access: None,
             deploy_seq: 0,
             max_front_requests: None,
             front_env: crate::env::Vars::new(),
@@ -551,8 +544,6 @@ struct ServiceInner {
     rate_limits_pending: std::sync::atomic::AtomicBool,
     /// The rules given at start, for classes `replace_class` adds.
     start_rules: Arc<crate::access::AccessRules>,
-    /// `--access` during the migration of ADR 0013 (`ActorConfig::flag_access`).
-    flag_access: Option<crate::access::AccessRules>,
     /// The deployed version is ahead of what this node could apply (it read
     /// one it cannot build or parse): not ready until it catches up.
     deploy_behind: std::sync::atomic::AtomicBool,

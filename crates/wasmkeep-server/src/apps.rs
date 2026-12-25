@@ -337,10 +337,6 @@ pub struct AppRef {
     /// The minor version this writer acts as, when it is not this build's
     /// ([`AppRef::as_version`]).
     writer: Option<wasmkeep_cluster::app_format::floor::Minor>,
-    /// Whether this writer carries the connector (ADR 0032, section 15):
-    /// this build's [`wasmkeep_cluster::upgrade::CONNECTIONS_BUILT`], which
-    /// only this crate's tests change.
-    connections_built: bool,
     /// What a collection and [`AppRef::recreate`] send their deletes through
     /// ([`AppRef::with_collector_store`]): `store` unless set.
     deletes: Arc<dyn ObjectStore>,
@@ -432,7 +428,6 @@ impl AppRef {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
             writer: None,
-            connections_built: wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
         }
     }
 
@@ -446,22 +441,6 @@ impl AppRef {
     pub fn with_collector_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
         self.deletes = crate::counted_store::counted(store);
         self
-    }
-
-    /// The same app, written to by a `wasmkeep` that carries the connector
-    /// or not, whatever this build is: for this crate's tests only, so no
-    /// command can write a connection a build without the connector
-    /// cannot serve.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_connections_built(mut self, built: bool) -> Self {
-        self.connections_built = built;
-        self
-    }
-
-    /// Whether this writer carries the connector ([`Self::connections_built`]).
-    pub(crate) fn connections_built(&self) -> bool {
-        self.connections_built
     }
 
     /// The same app, written to as a `wasmkeep` of minor version `minor`

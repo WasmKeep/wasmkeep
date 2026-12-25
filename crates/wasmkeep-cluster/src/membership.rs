@@ -185,8 +185,7 @@ pub struct NodeInfo {
     /// (heartbeat line 11, `connect`, ADR 0032, section 15): a version
     /// with a connection, a set that gains its first `_connection` entry
     /// and a component that imports the package are written only while
-    /// every live node of the app announces it. Announced only by a build
-    /// that carries the connector ([`crate::upgrade::CONNECTIONS_BUILT`]).
+    /// every live node of the app announces it.
     pub can_connect: bool,
     /// It carries the Redis connector: it reads a `connection` line of
     /// kind `redis` and links `wasmkeep:connect/redis` (heartbeat line 11,
@@ -1137,14 +1136,12 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_witness: self.witness_enabled(),
             can_witness_landings: self.witness_enabled(),
             can_witness_open: self.witness_enabled(),
-            // ADR 0032, section 15: announced only by a build that carries
-            // the connector itself, never by one that only reads its
-            // manifest lines and secrets scope.
-            can_connect: crate::upgrade::CONNECTIONS_BUILT,
-            can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
-            can_connect_mysql: crate::upgrade::CONNECT_MYSQL_BUILT,
-            can_connect_nats: crate::upgrade::CONNECT_NATS_BUILT,
-            can_connect_postgres_transactions: crate::upgrade::CONNECT_POSTGRES_TRANSACTIONS_BUILT,
+            // ADR 0032, section 15.
+            can_connect: true,
+            can_connect_redis: true,
+            can_connect_mysql: true,
+            can_connect_nats: true,
+            can_connect_postgres_transactions: true,
             // ADR 0054, section 7: every node of this version knows the
             // mark and the ended index.
             can_remove_records: true,

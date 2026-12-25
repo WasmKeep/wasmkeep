@@ -316,9 +316,9 @@ fn refuse_front(
 
 /// Refuses a set that gains its first `_connection` entry (`had`: the set
 /// before had one) unless the app's floor is at the version that
-/// introduced the scope, every live node of the app announces `connect`
-/// (one run without the app's secrets too: it still reads the manifest)
-/// and this `wasmkeep` carries the connector (ADR 0032, section 15). No
+/// introduced the scope and every live node of the app announces `connect`
+/// (one run without the app's secrets too: it still reads the manifest;
+/// ADR 0032, section 15). No
 /// `--force`: one entry an older node cannot check makes it fail to open
 /// the whole set, refuse every event and drain.
 fn refuse_connection(
@@ -331,8 +331,6 @@ fn refuse_connection(
     wasmkeep_cluster::upgrade::connection_secrets(
         had,
         set.has_connection(),
-        wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
-        wasmkeep_cluster::VERSION,
         readers.floor().clone(),
         readers.live(),
     )

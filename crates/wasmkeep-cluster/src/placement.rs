@@ -207,7 +207,7 @@ pub fn decide<'a>(
             ))
         })
         .collect();
-    // Same total ordering as server cluster.rs::rendezvous, including the
+    // Same total ordering as [`best`], including the
     // node-id fallback for hash collisions. The third peer is never tried.
     candidates.sort_unstable_by(|a, b| (b.1, b.0.node).cmp(&(a.1, a.0.node)));
     candidates.truncate(2);
@@ -517,9 +517,10 @@ impl Asked {
     }
 }
 
-/// The highest rendezvous weight, ties by node id: server
-/// `cluster.rs::rendezvous`'s choice.
-pub(crate) fn best<'a>(key: &str, nodes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+/// Rendezvous (highest random weight) choice among `nodes` for `key`: every
+/// node picks the same one for the same key, and keys spread evenly; when a
+/// candidate leaves, only its keys move (ADR 0014). Ties by node id.
+pub fn best<'a>(key: &str, nodes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     nodes.max_by_key(|node| (weight(key, node), *node))
 }
 
@@ -530,8 +531,8 @@ fn ratio(count: u128, capacity: u128) -> u128 {
     (count * 1000).checked_div(capacity).unwrap_or(1000)
 }
 
-/// Byte-for-byte algorithm of server cluster.rs::rendezvous. Kept local so
-/// P2 does not refactor/wire that caller; golden unit vectors guard parity.
+/// FNV-1a (stable across processes and Rust versions), then SplitMix64's
+/// finalizer so similar ids still spread. Golden unit vectors hold it.
 pub(crate) fn weight(key: &str, node: &str) -> u64 {
     let mut h = key
         .bytes()

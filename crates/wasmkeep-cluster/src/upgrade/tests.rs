@@ -150,16 +150,6 @@ fn manifest_10_and_the_connection_scope_have_their_rows() {
     assert_eq!(scope.rule, Rule::Gate(&["connect"]));
 }
 
-/// A build without the connector names a release that is still to come,
-/// so a build of that release without it fails here until the name moves.
-#[test]
-fn a_build_without_the_connector_names_a_later_release() {
-    if !CONNECTIONS_BUILT {
-        assert!(CONNECTIONS_RELEASE > this_minor().unwrap());
-    }
-    assert!(CONNECTIONS_RELEASE >= CONNECT_SINCE);
-}
-
 /// ADR 0051, section 9: a build that does not seal state names a release that
 /// is still to come, the one both forms are gated on. Held against the
 /// workspace's version, not `this_minor()`: these tests run as the next minor
@@ -179,9 +169,7 @@ fn a_build_that_does_not_seal_state_names_a_later_release() {
 /// ADR 0032, section 15: a version with a connection, a set's first
 /// `_connection` entry and an import of the package are refused beside a
 /// live node without `connect` (named, a node of 0.12 and one of 0.13
-/// built without the connector alike, whatever the floor), then by a
-/// `wasmkeep` without the connector (naming the release that carries it),
-/// then below the floor, then on the rest of manifest 10's gate; accepted
+/// alike, whatever the floor), then below the floor, then on the rest of manifest 10's gate; accepted
 /// once all hold. A node without `witness` does not block.
 #[test]
 fn a_connections_write_names_what_blocks_it() {
@@ -196,7 +184,7 @@ fn a_connections_write_names_what_blocks_it() {
         ConnectionUse::Import,
     ] {
         // Beside a 0.12 node: named before the floor, which cannot be 0.13.
-        let e = connections(what, true, "0.13.0", Ok(Some(v(0, 12))), [&new, &old]).unwrap_err();
+        let e = connections(what, Ok(Some(v(0, 12))), [&new, &old]).unwrap_err();
         assert_eq!(
             e,
             ConnectionsBlocked::Nodes {
@@ -212,33 +200,12 @@ fn a_connections_write_names_what_blocks_it() {
                 && text.contains("`connect`"),
             "{text}"
         );
-        // A node of 0.13 built without the connector: named, with the
-        // release that carries it.
-        let e = connections(what, true, "0.13.0", Ok(Some(v(0, 13))), [&new, &quiet]).unwrap_err();
-        let text = e.to_string();
-        assert!(
-            text.contains("quiet (0.13.0)")
-                && text.contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
-            "{text}"
-        );
-        // Every node announces it, and this `wasmkeep` lacks the connector.
-        let e = connections(what, false, "0.13.0", Ok(Some(v(0, 13))), [&new]).unwrap_err();
-        assert_eq!(
-            e,
-            ConnectionsBlocked::NotBuilt {
-                what,
-                this: "0.13.0",
-                release: CONNECTIONS_RELEASE,
-            }
-        );
-        assert!(
-            e.to_string()
-                .contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
-            "{e}"
-        );
+        // A node of 0.13 that does not announce it: named.
+        let e = connections(what, Ok(Some(v(0, 13))), [&new, &quiet]).unwrap_err();
+        assert!(e.to_string().contains("quiet (0.13.0)"), "{e}");
         // Every node new, not finalized: the floor and the finalize.
         for floor in [None, Some(v(0, 12))] {
-            let e = connections(what, true, "0.13.0", Ok(floor), [&new]).unwrap_err();
+            let e = connections(what, Ok(floor), [&new]).unwrap_err();
             assert!(
                 matches!(e, ConnectionsBlocked::Floor { needs, .. } if needs == v(0, 13)),
                 "{e}"
@@ -246,26 +213,17 @@ fn a_connections_write_names_what_blocks_it() {
             assert!(e.to_string().contains("cluster upgrade finalize"), "{e}");
         }
         assert!(matches!(
-            connections(what, true, "0.13.0", Err(Unknown { len: 2 }), [&new]),
+            connections(what, Err(Unknown { len: 2 }), [&new]),
             Err(ConnectionsBlocked::Gate(Blocked::FloorUnreadable {
                 len: 2
             }))
         ));
         // Finalized: accepted, a node without `witness` included.
         assert_eq!(
-            connections(
-                what,
-                true,
-                "0.13.0",
-                Ok(Some(v(0, 13))),
-                [&new, &unwitnessed]
-            ),
+            connections(what, Ok(Some(v(0, 13))), [&new, &unwitnessed]),
             Ok(())
         );
-        assert_eq!(
-            connections(what, true, "0.14.0", Ok(Some(v(0, 14))), [&new]),
-            Ok(())
-        );
+        assert_eq!(connections(what, Ok(Some(v(0, 14))), [&new]), Ok(()));
     }
     // The rest of the deploy's gate: a word of manifest 8.
     let apartless = node(
@@ -277,8 +235,6 @@ fn a_connections_write_names_what_blocks_it() {
     assert!(matches!(
         connections(
             ConnectionUse::Deploy,
-            true,
-            "0.13.0",
             Ok(Some(v(0, 13))),
             [&new, &apartless]
         ),
@@ -291,8 +247,6 @@ fn a_connections_write_names_what_blocks_it() {
     assert_eq!(
         connections(
             ConnectionUse::Secrets,
-            true,
-            "0.13.0",
             Ok(Some(v(0, 13))),
             [&new, &apartless]
         ),
@@ -308,23 +262,16 @@ fn only_a_sets_first_connection_entry_is_gated() {
     let old = node("old", "0.12.1", "live", "take front");
     let floor = Ok(Some(v(0, 12)));
     assert_eq!(
-        connection_secrets(false, false, false, "0.13.0", floor.clone(), [&old]),
+        connection_secrets(false, false, floor.clone(), [&old]),
         Ok(())
     );
     assert_eq!(
-        connection_secrets(true, true, false, "0.13.0", floor.clone(), [&old]),
+        connection_secrets(true, true, floor.clone(), [&old]),
         Ok(())
     );
     assert!(matches!(
-        connection_secrets(false, true, true, "0.13.0", floor, [&old]),
+        connection_secrets(false, true, floor, [&old]),
         Err(ConnectionsBlocked::Nodes {
-            what: ConnectionUse::Secrets,
-            ..
-        })
-    ));
-    assert!(matches!(
-        connection_secrets(false, true, false, "0.13.0", Ok(Some(v(0, 13))), []),
-        Err(ConnectionsBlocked::NotBuilt {
             what: ConnectionUse::Secrets,
             ..
         })
