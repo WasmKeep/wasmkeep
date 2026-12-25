@@ -238,7 +238,9 @@ impl<'a> FetchRequest<'a> {
 /// Sends an outbound HTTP request and waits for the response: `url` is
 /// `http://` or `https://`, `timeout` bounds connecting, the first byte of the
 /// response, and each gap between bytes. The body is read up to `limit`
-/// bytes (the rest is dropped unread, and the response still succeeds).
+/// bytes (the rest is dropped unread, and the response still succeeds). A
+/// zero of either is the default of the other SDKs: [`DEFAULT_TIMEOUT`] and
+/// [`DEFAULT_LIMIT`].
 /// Errors are described as text (DNS, refused, timeout, ...), ready to log
 /// or record. A body that breaks before its end, and before the limit (the
 /// connection closes short of its Content-Length or inside a chunk, a
@@ -268,6 +270,11 @@ pub fn fetch(
         .next()
         .unwrap_or_else(|| Err(format!("{url}: no answer")))
 }
+
+/// The `timeout` of [`fetch`] and [`fetch_all`] for a zero one.
+pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The `limit` of [`fetch`] and [`fetch_all`] for a zero one: 16 MiB.
+pub const DEFAULT_LIMIT: usize = 16 << 20;
 
 /// Requests a batch keeps open at once: the host's limit per actor
 /// (`PER_ACTOR_REQUESTS` in the server's egress rules).
@@ -300,6 +307,12 @@ pub fn fetch_all(
     use wasip2::http::types::ErrorCode;
     use wasip2::io::poll::{Pollable, poll};
 
+    let timeout = if timeout.is_zero() {
+        DEFAULT_TIMEOUT
+    } else {
+        timeout
+    };
+    let limit = if limit == 0 { DEFAULT_LIMIT } else { limit };
     let mut states: Vec<State> = requests.iter().map(|_| State::Queued(0)).collect();
     // A refused request is started again only once a retry wait has passed.
     let mut waited = false;

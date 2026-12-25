@@ -560,12 +560,10 @@ fn prebuilt(lang: &str, relative: &str) -> Option<Vec<u8>> {
 const RUST: Sdk = Sdk {
     // No helper: a query gives its rows, or its error.
     lacks: &["int"],
-    drifts: &["zero"],
     ..Sdk::new("rust")
 };
 const TYPESCRIPT: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["zero"],
     ..Sdk::new("typescript")
 };
 const STARLINGMONKEY: Sdk = Sdk {
@@ -574,7 +572,7 @@ const STARLINGMONKEY: Sdk = Sdk {
 };
 const PYTHON: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["gone", "zero", "why"],
+    drifts: &["gone", "why"],
     ..Sdk::new("python")
 };
 const GO: Sdk = Sdk::new("go");

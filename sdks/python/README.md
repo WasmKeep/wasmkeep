@@ -161,8 +161,8 @@ class Prices(Actor):
 | `method` | `GET` unless given |
 | `headers` | A dict (a list value sends one header per value), pairs in order, or a `Headers` |
 | `body` | bytes, or a str sent as UTF-8; sent with its `content-length` |
-| `timeout_ms` | Bounds connecting, the first byte of the response and each gap between bytes; 10 s unless given |
-| `limit` | Bytes of the response body kept (the rest is dropped unread, and that is not an error); 16 MiB unless given |
+| `timeout_ms` | Bounds connecting, the first byte of the response and each gap between bytes; 10 s unless given, and for 0 |
+| `limit` | Bytes of the response body kept (the rest is dropped unread, and that is not an error); 16 MiB unless given, and for 0 |
 
 The response, a `Fetched`, has `status`, `headers` (by name, the first value
 of a repeated one; deprecated), `header_list` (every header in the order received),

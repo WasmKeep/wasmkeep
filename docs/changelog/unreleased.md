@@ -18,6 +18,9 @@
   a request or of an actor's answer had the last one, and that of `http.fetch` had them joined with
   commas (TypeScript) or the last (Python). `headers` is deprecated: `fields` finds a name in any case
   and has every value (`getAll`, `get_all`).
+- **A timeout or a limit of 0 for a request out is the default in Rust, TypeScript and Python too:** 10 s
+  and 16 MiB. A timeout of 0 failed every request, and a limit of 0 kept nothing of the body in Rust and
+  TypeScript: ask for 1 byte where only the status counts.
 
 ### Added
 
