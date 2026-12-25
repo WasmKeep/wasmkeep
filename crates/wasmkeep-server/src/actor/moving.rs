@@ -285,7 +285,19 @@ impl ActorState {
             Ok(None) => {}
             Err(e) => return Taken::Refused(format!("reading the alarm: {e}")),
         }
-        Taken::Held
+        self.still_held()
+    }
+
+    /// What a take answers after its reads: `held` only under a lease still
+    /// valid. One that lapsed while the alarm was read ended the hold with
+    /// it, and the sender, told `held`, would drop the actor's alarm and the
+    /// move's request for an actor nobody holds.
+    fn still_held(&self) -> Taken {
+        if self.cluster.is_none() || self.held.as_ref().is_some_and(Held::is_valid) {
+            Taken::Held
+        } else {
+            Taken::Refused("the lease ran out while the actor's alarm was read".into())
+        }
     }
 
     /// Arms the committed alarm for a path that may start no instance (the
@@ -1428,3 +1440,6 @@ mod stay_tests;
 
 #[cfg(test)]
 mod withdrawn_tests;
+
+#[cfg(test)]
+mod lapse_tests;
