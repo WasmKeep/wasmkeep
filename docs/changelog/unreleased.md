@@ -2,12 +2,6 @@
 
 [All versions](../../CHANGELOG.md)
 
-### Breaking changes
-
-### Added
-
-### Changed
-
 ### Fixed
 
 - **A write could be called durable and be lost at a failover.** This concerns
