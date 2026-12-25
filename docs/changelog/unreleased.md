@@ -55,7 +55,8 @@
 - One response header that is not valid is left out alone, and logged, in every SDK. In C and Zig all
   headers were lost with it, and in TypeScript and Python the request ended with a `500` after its
   writes.
-**The first three are about sharded maps with classes in TypeScript.** They hold only when every shard of the map runs a
+
+**The next three are about sharded maps with classes in TypeScript.** They hold only when every shard of the map runs a
 class built with this version: build and deploy it, and only then restore a part of the map.
 
 - **A shard written in TypeScript no longer deletes rows because its change "has ended".** During a split or
