@@ -585,7 +585,6 @@ function cancel(env: Env, body: Uint8Array): Reply {
         case 'asked':
             r.cancel = true;
             saveChange(env, r);
-            flush(env);
             break;
         case 'copying':
             cancelNow(env, r, now);
@@ -599,7 +598,9 @@ function cancel(env: Env, body: Uint8Array): Reply {
         default: return textReply(409, 'sealed: the change can no longer be cancelled');
     }
     env.setAlarm(now);
-    return textReply(200, 'cancelling');
+    // A shard that begins again from its bucket has it only then: not known
+    // until then, and asked again.
+    return flush(env) ? textReply(200, 'cancelling') : textReply(503, 'not durable: still uploading');
 }
 function status(env: Env, c: Config): Reply {
     const now = env.nowMs(), delta = int(env.query('SELECT count(*) FROM wasmkeep_shard_delta')[0]?.[0]) ?? 0n, r = loadChange(env);

@@ -2804,6 +2804,59 @@ fn a_retried_done_is_answered_only_once_the_end_is_in_the_bucket() {
 }
 
 #[test]
+fn a_cancel_is_answered_only_once_it_is_in_the_bucket() {
+    // Answered before, a shard that dies then would begin again from its bucket
+    // with the change going on, and the operator would think it cancelled.
+    for (seed, step) in [Step::Asked, Step::Copying, Step::Closed]
+        .into_iter()
+        .enumerate()
+    {
+        let mut r = Run::new(16 + seed as u64, small());
+        let s = split_half(&mut r);
+        // Its last page lost, the source stays closed.
+        r.w.faults(true);
+        r.w.f.borrow_mut().script = Some(Box::new(|_, _, op, body| {
+            if op == "page" && change::Page::decode(body).is_ok_and(|p| p.last > 0) {
+                return Fate::LostBefore;
+            }
+            Fate::Deliver
+        }));
+        for _ in 0..2_000 {
+            if r.w.change_row(&s).is_some_and(|c| c.step == step) {
+                break;
+            }
+            let _ = r.go(1, 0);
+        }
+        let row = r.w.change_row(&s).unwrap();
+        assert_eq!(row.step, step);
+        let mut b = Writer::default();
+        b.u64(0).bytes(&row.request);
+        let ask = b.finish();
+        r.w.f.borrow_mut().p.uploading = 1.0;
+        for _ in 0..2 {
+            assert_eq!(
+                r.w.deliver(DRIVER, &s, "cancel", &ask).unwrap().0,
+                503,
+                "{step:?}"
+            );
+        }
+        r.w.kill(&s);
+        r.w.f.borrow_mut().p.uploading = 0.0;
+        assert_eq!(
+            r.w.deliver(DRIVER, &s, "cancel", &ask).unwrap().0,
+            200,
+            "{step:?}"
+        );
+        r.w.kill(&s);
+        r.w.faults(false);
+        let c = r.w.change_row(&s).unwrap();
+        assert!(c.cancel || c.step == Step::Cancelling, "{step:?}: {c:?}");
+        r.finish("cancelled");
+        assert_eq!(r.w.map().entries.len(), 1, "{step:?}");
+    }
+}
+
+#[test]
 fn a_retried_drop_is_answered_only_once_the_end_is_in_the_bucket() {
     // The same for a cancelled change: the last `drop` commits while its
     // flush is still uploading; no retry ends it before the bucket has it.
