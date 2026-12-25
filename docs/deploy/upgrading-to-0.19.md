@@ -3,9 +3,9 @@
 This page covers the upgrade from 0.18 to 0.19. The previous page is
 [upgrading to 0.18](upgrading-to-0.18.md).
 
-**One node at a time, from 0.18.6.** From an older 0.18, go to 0.18.6 first: it closes faults that
-an upgrade can meet ([its notes](../changelog/0.18.6.md)). The
-[mixed-version check](../releasing.md#the-mixed-version-check) from 0.18.6 passed on 0.19.0 before
+**One node at a time, from 0.18.7.** From an older 0.18, go to 0.18.7 first: [0.18.6](../changelog/0.18.6.md)
+and [0.18.7](../changelog/0.18.7.md) close faults that an upgrade can meet. The
+[mixed-version check](../releasing.md#the-mixed-version-check) from 0.18.7 passed on 0.19.0 before
 its tag: three nodes under load, moved one at a time, one of them back to 0.18 and up again.
 Components need no rebuild, but for an app that calls `Admin::repair` of a sharded map.
 
@@ -25,7 +25,7 @@ Components need no rebuild, but for an app that calls `Admin::repair` of a shard
 
 ## The order
 
-1. **Check the floor** with the 0.18.6 command: `wasmkeep cluster upgrade status --bucket
+1. **Check the floor** with the 0.18.7 command: `wasmkeep cluster upgrade status --bucket
    s3://BUCKET/PREFIX` must say `floor: 0.18` and `state: one version` for each app. If not,
    [finalize at 0.18](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) first: a 0.19 node
    does not start on an app whose floor is lower.
