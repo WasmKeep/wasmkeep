@@ -65,11 +65,14 @@ function pairs(names: Names, report: Checked, steps: RepairStep[]): Pair[] {
             const n = BigInt(i), c = v?.change, sent = nv.change;
             if (!v || n === named)
                 return;
-            // The map's shard is sending them this very copy: they came from it.
-            if (c && !c.source && c.step === 'incoming' && sent && sent.source && sent.op === c.op && sent.peer === names.shard(n))
+            const stopped = (n: bigint) => steps.some(s => s.kind === 'aside' && s.shard === n || s.kind === 'adopt' && s.shard === n && s.how !== 'commit');
+            // The map's shard is sending them this very copy: they came from it. A copy
+            // that the plan stops is compared: its source can have been put back to
+            // before some of it.
+            if (c && !c.source && c.step === 'incoming' && sent && sent.source && sent.op === c.op && sent.peer === names.shard(n) && !stopped(n) && !stopped(named))
                 return;
             // On their way there, unless the plan stops them.
-            const stops = steps.some(s => s.kind === 'aside' && s.shard === n || s.kind === 'adopt' && s.shard === n && s.how !== 'commit');
+            const stops = stopped(n);
             const brings = !!c && c.source && c.peer === e.target && !stops && (['closed', 'sealed', 'committed', 'cleaning'].includes(c.step) || c.kind === 'move' && c.step === 'copying');
             for (const r of v.ranges) {
                 const part = r.rows === 0n ? undefined : meet([r.lo, r.hi], [e.lo, e.hi]);
