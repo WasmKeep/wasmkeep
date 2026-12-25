@@ -5,7 +5,7 @@
 //! contents. It goes on only with that very list in hand.
 use super::node::{Env, Row, Store};
 use super::repair::{Adopt, RepairStep};
-use super::restore::{ChangeView, Report};
+use super::restore::{ChangeView, Line, Report};
 use super::*;
 use crate::wire::{Reader, Writer};
 
@@ -281,6 +281,17 @@ pub(crate) fn not_compared(names: &Names, report: &Report) -> Vec<String> {
         )
     })
     .collect()
+}
+/// The same, as lines of the report that a repair ends with.
+pub(crate) fn lines_not_compared(names: &Names, report: &Report) -> Vec<Line> {
+    let pairs = pairs(names, report, &[]).into_iter();
+    let line = |p: Pair| Line::NotCompared {
+        shard: p.shard,
+        named: p.named,
+        lo: p.lo,
+        hi: p.hi,
+    };
+    pairs.filter(|p| !asked(report, p)).map(line).collect()
 }
 /// The list, by the calls of `call` (a shard, an op, a body). Rows that the plan
 /// brings to the named shard, or that a running change does, are not on it, nor

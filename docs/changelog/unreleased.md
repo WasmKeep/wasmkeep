@@ -57,3 +57,6 @@
 - **`Admin::cancel` of a split or a merge answers only once the bucket has it.** It could say `cancelling` while
   the upload was still on its way. If the shard's node died then, the change went on. It is an error now, and
   you call it again. In the Rust and the TypeScript shards, since 0.12.0.
+- **A `repair` that ends says which ranges it did not compare:** a line `not-compared N RANGE M` in its report, for a
+  shard whose class is written in TypeScript or built with an SDK before 0.19. An empty list looked like "nothing is
+  newer". `Line` has that variant more, in the Rust and the TypeScript SDK.

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Names, ShardError, decodeKeeperStatus, type Granted, type KeeperStatus, type State } from '../src/shard-state';
 import type { Map } from '../src/directory-state';
-import { analyze, decodeShardView, encodeShardView, reportClean, type ShardView } from '../src/shard-restore';
+import { analyze, decodeShardView, encodeShardView, lineText, reportClean, type ShardView } from '../src/shard-restore';
 import { decodeStep, encodeRaise, encodeStep, repairRun, stepText, type Checked, type RepairIo, type RepairStep } from '../src/shard-repair';
 import { advice, beforeARepair } from '../src/shard-advice';
 import { asideDecision, encodeAside, type AsideHow } from '../src/shard-aside';
@@ -188,6 +188,19 @@ test('a repair stops at the list before its first step, and goes on with it', ()
     assert(!reportClean(last), 'nobody serves the range now, and the report says so');
     // Put back since: another list, though the rows are the same.
     assert.throws(() => repairRun(names, io([first]), [{ ...list[0], of: 'x.1' }]), e => e instanceof NewerError);
+});
+test('a repair that ends says which ranges it did not compare', () => {
+    const run = (sdk: string) => {
+        const io: RepairIo<Checked> = {
+            report: () => reportOf('1', `held ${sdk} 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.19 8000000000000000-max:serving:2:4:44`, '0-8000000000000000:0,8000000000000000-max:1'),
+            apply: () => { }, wait: () => false, newer: () => [],
+        };
+        return repairRun(names, io);
+    };
+    const end = run('0.18');
+    assert(reportClean(end));
+    assert.deepEqual(end.lines.map(lineText), ['aside 0 8000000000000000-max', 'not-compared 0 8000000000000000-max 1']);
+    assert.deepEqual(run('0.19').lines.map(lineText), ['aside 0 8000000000000000-max']);
 });
 test('a shard put back during a repair has it plan again', () => {
     let asked = 0, refused = 0;

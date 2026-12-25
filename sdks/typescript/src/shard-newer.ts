@@ -6,6 +6,7 @@
 import { Reader, Writer, toBytes } from './wire';
 import { ShardError, num, bytes, type Accepted, type Names } from './shard-state';
 import type { Checked, RepairStep } from './shard-repair';
+import type { Line } from './shard-restore';
 
 /** One key of a list, for an operator to judge by. A row has no time of its
  * write. */
@@ -92,6 +93,10 @@ export function notCompared(names: Names, report: Checked): string[] {
         const range = `${p.lo.toString(16)}-${p.hi === undefined ? 'max' : p.hi.toString(16)}`;
         return old.length ? [`Not compared: the rows of ${names.shard(p.shard)} in ${range}, which the map gives ${names.shard(p.named)}. An SDK before 0.19 runs ${old.join(' and ')}, and cannot say whether a row is newer than the one that is served. Export that range of both and compare before you delete any of it.`] : [];
     });
+}
+/** The same, as lines of the report that a repair ends with. */
+export function linesNotCompared(names: Names, report: Checked): Line[] {
+    return pairs(names, report, []).filter(p => older(report, p).length).map(p => ({ kind: 'not-compared', shard: p.shard, named: p.named, lo: p.lo, hi: p.hi }));
 }
 /** The list, by the calls of `call` (a shard, an op, a body). Rows that the
  * plan brings to the named shard, or that a running change does, are not on

@@ -1351,8 +1351,11 @@ pub(crate) fn run(
 ) -> Result<Report, Error> {
     // The one way out: however the loop ends, clean or not, held or not, what the
     // map leaves behind is told. The loop answers nobody but this.
-    let report = rounds(names, io, accepted)?;
+    let mut report = rounds(names, io, accepted)?;
     told(names, io.newer(&report, &[])?, &report, accepted)?;
+    // Nor does an empty list pass for one that says that nothing is newer.
+    let not = newer::lines_not_compared(names, &report);
+    report.lines.extend(not);
     Ok(report)
 }
 /// Ends a repair with those of a list that nobody has accepted yet, if any.

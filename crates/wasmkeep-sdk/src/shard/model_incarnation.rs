@@ -2573,6 +2573,14 @@ fn a_repair_over_shards_of_an_older_sdk_ends_as_it_did() {
                 let advice = crate::shard::advice::advice(&Names::new("kv", "m"), &report);
                 let said = advice.iter().any(|l| l.starts_with("Not compared: "));
                 assert!(said || !aside, "{context}: {advice:?}");
+                // The repair that ended says it too, once for each.
+                if let Ok(r) = &end {
+                    let not = |l: &&Line| matches!(l, Line::NotCompared { .. });
+                    let not: Vec<_> = r.lines.iter().filter(not).collect();
+                    let told = |l: &&String| l.starts_with("Not compared: ");
+                    assert_eq!(not.len(), advice.iter().filter(told).count(), "{context}");
+                    assert!(not.iter().all(|l| !l.blocks()), "{context}");
+                }
                 told += u64::from(said);
             }
         }
