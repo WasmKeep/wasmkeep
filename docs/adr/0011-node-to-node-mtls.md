@@ -498,9 +498,10 @@ Readiness is asked by whoever sends traffic: a load balancer, a rolling restart.
   before its runtime began plus the clock skew allowed (1 s): only the process before it could
   tell whether such a call was used. The 4.5 s covered that second, and a start that waits for
   nothing over a fast bucket does not, with TLS or without. The refusal stays as it is, and
-  **the node is not ready before that second is over**, for each runtime of a process, also
-  one started again in place. Where nobody can call it (no live node of the app by a listing
-  made since its own lease landed, and none within a day) it waits for nothing.
+  **the node is not ready before that second is over** (and two milliseconds, since dates are
+  whole milliseconds), for each runtime of a process, also one started again in place. A node
+  that is alone waits too: its view cannot rule out a peer that joins, or one whose lease is
+  gone and whose process still calls. So the reason ends once and never comes back.
 
   The wait is in the readiness and not before the lease, because clients come to a node that says it
   is ready, and its actors are called from then on. What peers send by themselves earlier does no
