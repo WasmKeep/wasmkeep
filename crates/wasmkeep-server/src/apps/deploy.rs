@@ -41,6 +41,9 @@ struct Contents<'a> {
     manifest: &'a Manifest,
     uploads: &'a [(String, Vec<u8>)],
     copies: &'a [(String, String)],
+    /// The version whose manifest alone names the static assets of this one: they are
+    /// neither written nor waited for, and stay as long as a manifest names them.
+    assets_of: Option<&'a str>,
 }
 
 impl AppRef {
@@ -872,6 +875,7 @@ impl AppRef {
                 manifest: &manifest,
                 uploads: &uploads,
                 copies: &copies,
+                assets_of: None,
             };
             let current = self
                 .publish(DEPLOY, &contents, read, recreated, marker.as_ref())
@@ -931,6 +935,7 @@ impl AppRef {
             manifest,
             uploads,
             copies,
+            assets_of,
         } = contents;
         let first = read.is_none();
         let text = manifest.format();
@@ -959,6 +964,27 @@ impl AppRef {
                         return Err(DeployError::Bucket(format!(
                             "{}: {from}/{file} is gone from the bucket: `current` was not \
                              changed; deploy again, giving every component",
+                            self.name()
+                        )));
+                    }
+                    Err(e) => return Err(bucket(e)),
+                }
+            }
+            // This version's manifest is there since the first write above. If the other
+            // one still is, too, then no moment was without one that names the assets, and
+            // no collection took them. A late DELETE may take it from now on.
+            if let Some(other) = assets_of {
+                match self
+                    .store
+                    .head(&self.path(&format!("{other}/manifest")))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(object_store::Error::NotFound { .. }) => {
+                        return Err(DeployError::Bucket(format!(
+                            "{}: the manifest of {other} was removed meanwhile, and its static \
+                             files may be gone with it: `current` was not changed; deploy that \
+                             version again from its files",
                             self.name()
                         )));
                     }
@@ -1244,6 +1270,9 @@ impl AppRef {
             manifest: &back,
             uploads: &[],
             copies: &copies,
+            // Those of the current version are its own to keep.
+            assets_of: (back.assets.is_some() && back.assets != manifest.assets)
+                .then_some(previous.as_str()),
         };
         let was = current.clone();
         let current = self
