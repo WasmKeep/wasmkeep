@@ -76,6 +76,10 @@ fn bad() -> Error {
 /// `have`: for each `key version content`, what this shard has: 0 the same, 1 the
 /// same number and other contents, 2 a lower number, 3 a higher one, 4 nothing; and
 /// the number.
+///
+/// After them the highest number that the caller has given, of any key (0.19.3). This
+/// shard gives none of those from now on: it serves these keys, and a client can hold
+/// one of the caller's, also of a row that is the same here, or is gone.
 pub(crate) fn have<E: Env, S: Store>(
     env: &mut E,
     store: &S,
@@ -98,6 +102,12 @@ pub(crate) fn have<E: Env, S: Store>(
             _ => 1,
         })
         .u64(there.unwrap_or(0));
+    }
+    if let Some(version) = r.u64() {
+        store.count_from(env, version)?;
+        if !super::node::flush(env)? {
+            return Ok((503, b"not durable: still uploading\n".to_vec()));
+        }
     }
     Ok((200, w.finish()))
 }
@@ -131,6 +141,9 @@ pub(crate) fn beside<E: Env, S: Store>(
     let version = |r: &Row| store.version(r).unwrap_or(0);
     for r in &rows {
         ask.bytes(&r.key).u64(version(r)).bytes(&store.content(r));
+    }
+    if let Some(given) = store.counted(env)? {
+        ask.u64(given);
     }
     let Ok((200, said)) = env.call(&named, "have", ask.finish()) else {
         return Ok((503, format!("{named} did not answer\n").into_bytes()));
@@ -184,7 +197,10 @@ struct Pair {
 }
 /// Every such range but those whose rows the plan brings to the named shard, or a
 /// running change does.
-fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
+///
+/// `empty`: those without a row too. They are on no list, but their shard has given
+/// versions there, and `have` hears of them.
+fn pairs(names: &Names, report: &Report, steps: &[RepairStep], empty: bool) -> Vec<Pair> {
     let mut out = Vec::new();
     let Some(map) = &report.map else {
         return out;
@@ -223,7 +239,7 @@ fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
                 let copies = c.kind == "move" && c.step == "copying";
                 c.source && c.peer == e.target && (step || copies) && !stops
             };
-            for r in v.ranges.iter().filter(|r| r.rows != Some(0)) {
+            for r in v.ranges.iter().filter(|r| empty || r.rows != Some(0)) {
                 let Some(part) = meet((r.lo, r.hi), (e.lo, e.hi)) else {
                     continue;
                 };
@@ -261,7 +277,7 @@ fn asked(report: &Report, p: &Pair) -> bool {
 /// before 0.19 runs one of the two shards. Not said, a short list would read as
 /// "nothing newer".
 pub(crate) fn not_compared(names: &Names, report: &Report) -> Vec<String> {
-    let pairs = pairs(names, report, &[]);
+    let pairs = pairs(names, report, &[], false);
     let not = pairs.iter().filter(|p| !asked(report, p));
     not.map(|p| {
         let hi = p.hi.map_or("max".into(), |h| format!("{h:x}"));
@@ -300,7 +316,8 @@ pub(crate) fn list(
         v.and_then(|v| v.incarnation.clone())
     };
     let mut out = Vec::new();
-    for p in pairs(names, report, steps) {
+    let unconfirmed = report.keeper.as_ref().is_some_and(|k| k.unconfirmed);
+    for p in pairs(names, report, steps, unconfirmed) {
         if !asked(report, &p) {
             continue;
         }

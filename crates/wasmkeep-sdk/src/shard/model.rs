@@ -310,6 +310,10 @@ pub(super) struct World {
     /// The highest change that a shard had seen when the directory was put back last,
     /// and what an operator has accepted since.
     line: Cell<u64>,
+    /// The value that a client was told a version of a key for: nobody else is ever told
+    /// that version for another one, or a compare-and-set succeeds over a value that
+    /// its client has not seen.
+    given: RefCell<Given>,
     accepted: RefCell<Vec<super::newer::Newer>>,
     /// Which of its lives by that name: one more each time it is deleted.
     dir_scope: Cell<u64>,
@@ -364,6 +368,14 @@ struct Ctx<'w> {
     quiet: bool,
 }
 type Keys = BTreeSet<Vec<u8>>;
+type Given = BTreeMap<(Vec<u8>, u64), Told>;
+/// The value under a version, and, unless the write waited for the bucket, the shard
+/// that took it and how often that had died: it can lose such a write with its version.
+#[derive(Debug, Clone)]
+struct Told {
+    value: Vec<u8>,
+    lost_with: Option<(String, u64)>,
+}
 fn mark_of_copy(name: &str, copy: &Snapshot) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -631,6 +643,7 @@ impl World {
             running: RefCell::new(Vec::new()),
             dir_restores: Cell::new(0),
             line: Cell::new(0),
+            given: RefCell::default(),
             accepted: RefCell::default(),
             dir_scope: Cell::new(0),
             now: Cell::new(1_000_000),
@@ -969,7 +982,42 @@ impl World {
             let mut all = self.deletes.borrow_mut();
             all.insert(key.to_vec(), had.map_or(v, |h| h.max(v)));
         }
+        let value = match &op {
+            KeyOp::Put { value, options } => Some((value.clone(), options.durable)),
+            _ => None,
+        };
         let r = self.client_as_is(to, key, op);
+        if let (Some((value, durable)), Ok((200, body))) = (value, &r) {
+            let died = |who: &str| {
+                let a = self.actors[who].borrow();
+                a.restarts.saturating_sub(a.restores)
+            };
+            let told = Told {
+                value: value.clone(),
+                lost_with: (!durable).then(|| (to.to_owned(), died(to))),
+            };
+            let version = Reader::new(body).u64().unwrap();
+            let was = self
+                .given
+                .borrow_mut()
+                .insert((key.to_vec(), version), told);
+            // A shard that nobody told of its restore cannot know better.
+            let knows = self.lives.get() && !self.unaware.get();
+            let older = self.older.borrow().contains(to) || released(to);
+            let lost = |t: &Told| {
+                let by = t.lost_with.as_ref();
+                by.is_some_and(|(who, n)| died(who) > *n)
+            };
+            let was = was.filter(|was| was.value != value && !lost(was));
+            if let Some(was) = was.filter(|_| knows && !older) {
+                panic!(
+                    "VERSION {version} GIVEN TWICE to {} by {to}: {} and {}",
+                    String::from_utf8_lossy(key),
+                    String::from_utf8_lossy(&was.value),
+                    String::from_utf8_lossy(&value)
+                );
+            }
+        }
         if before.is_some() && version().is_some() {
             let mut all = self.deletes.borrow_mut();
             match had {

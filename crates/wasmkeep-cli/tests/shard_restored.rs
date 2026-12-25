@@ -260,6 +260,14 @@ async fn a_shard_put_back_finds_out_by_itself_though_its_node_is_killed() {
     for n in 0..8 {
         assert_eq!(b.until("GET", &format!("kv/key-{n}"), "").await, "old");
     }
+    // No version of before comes again: the shard counts on from the clock.
+    let mut versions = Vec::new();
+    for n in 0..8 {
+        let version = b.until("PUT", &format!("kv/key-{n}"), "new").await;
+        versions.push(version.trim().parse::<u64>().unwrap());
+    }
+    let (back, other): (Vec<u64>, Vec<u64>) = versions.iter().copied().partition(|v| *v > 1 << 50);
+    assert!(!back.is_empty() && !other.is_empty(), "{versions:?}");
 }
 
 /// A split stands still before its commit, since what its target receives does
