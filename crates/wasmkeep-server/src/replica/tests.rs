@@ -725,7 +725,7 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
         }
     ));
     assert_eq!(count().await, 253);
-    // 249 segments and one snapshot below 250: three batches, of which the
+    // 249 segments and one snapshot below 250: thirteen batches, of which the
     // first lapses the lease at its first answer.
     let done = collector
         .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false, &|| {

@@ -22,3 +22,6 @@
   and the next start waited up to 15 s. Those deletes no longer count, since nobody needs
   or writes such an object again. A stop, or a request for the actor, is not held up by
   one either.
+- A node deletes old history, and the files of deleted actors, 20 objects at a time
+  instead of 100 or 1,000. A bucket that is slow to delete no longer lets those requests
+  run into the 30 s limit, after which they were sent again.
