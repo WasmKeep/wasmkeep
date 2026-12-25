@@ -487,8 +487,10 @@ async fn execute(
         format!(
             "this restore may have been asked for all the same, and may still be carried out. Do \
              not ask for another: it could replace what is written after the first. Ask what \
-             became of it: `wasmkeep actor restore {} --app {served} --bucket {} --resume {id}`",
-            args.actor, args.bucket
+             became of it: `wasmkeep actor restore {}/{} --app {served} --bucket {} --resume {id}`",
+            address.class(),
+            address.name(),
+            args.bucket
         )
     })?;
     wait(args, &keys, &key, &id, Some(export.position)).await
@@ -805,7 +807,13 @@ mod tests {
             #[command(flatten)]
             args: RestoreArgs,
         }
-        let mut args = vec!["restore", "c/n", "--bucket", "s3://live", "--no-wait"];
+        let mut args = vec![
+            "restore",
+            "default/c/n",
+            "--bucket",
+            "s3://live",
+            "--no-wait",
+        ];
         args.extend(match archive {
             Some(_) => ["--from", "s3://archive"],
             None => ["--txid", "1"],
@@ -1498,6 +1506,8 @@ mod tests {
         let id = tail.strip_suffix(".ltx").unwrap();
         let id = id.rsplit_once('/').unwrap().1;
         assert!(failed.contains(&format!("--resume {id}")), "{failed}");
+        // Not as it was given: with --app that would be another actor.
+        assert!(failed.contains("restore c/n --app t/a "), "{failed}");
         assert!(failed.contains("announcing restore failed"), "{failed}");
     }
 
