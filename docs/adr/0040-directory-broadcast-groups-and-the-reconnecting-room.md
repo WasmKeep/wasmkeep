@@ -1437,7 +1437,9 @@ ends:
   and is sent again, newly signed, under the `503` rule above. If the
   first try ends this way, the 2 s begin when the refusal arrives. A
   stall can otherwise spend the whole window in the first handshake
-  (#642). No later try restarts the window, and the 10 s deadline still
+  (#642). A first `503` begins them the same way (amended 2026-12-24):
+  a target that waited for the actor's queue, or for a restore, can send
+  it after more than 2 s. No later try restarts the window, and the 10 s deadline still
   runs from the first send. Refused throughout, the take is
   `unavailable` (counted `busy`, the target
   backed off for a heartbeat horizon, not suspected). The cold take of a

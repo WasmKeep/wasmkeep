@@ -2683,13 +2683,13 @@ impl Cluster {
     /// that cannot take the actor at this moment (a restore or an
     /// acquisition under way, a signature made before it started), so the
     /// take is signed and sent again after [`TAKE_RETRY_PAUSE`] while
-    /// `retry_for` lasts, then answered [`TakeAnswer::Unavailable`]. A take
-    /// the node refused at the TLS handshake (it does not see this node's
-    /// heartbeat live yet, as just after either restarted), or that a new
-    /// connection gave back unsent, gets its retry window from the first
-    /// refusal if that was the first try: the node never
-    /// read it, so it is not ready, not failed (ADR 0040, section 14,
-    /// amendment of 2026-12-15). Every try ends within the take's
+    /// `retry_for` lasts, then answered [`TakeAnswer::Unavailable`]. So is a
+    /// take the node refused at the TLS handshake (it does not see this
+    /// node's heartbeat live yet, as just after either restarted), or that a
+    /// new connection gave back unsent: the node never read it, so it is not
+    /// ready, not failed (ADR 0040, section 14, amendment of 2026-12-15).
+    /// `retry_for` runs from the first such answer, however late it came.
+    /// Every try ends within the take's
     /// [`TAKE_TIMEOUT`] from the first; one sent after such a refusal that
     /// is not answered in time is `Unavailable` too, so a node that asked
     /// for a retry or refused the handshake is never suspected for it. A
@@ -2706,7 +2706,7 @@ impl Cluster {
         let started = tokio::time::Instant::now();
         let deadline = started + TAKE_TIMEOUT;
         let retry_for = retry_for.min(TAKE_TIMEOUT);
-        let mut retries_end = started + retry_for;
+        let mut retries_end = deadline;
         let mut tries = 0u32;
         let mut last = String::new();
         loop {
@@ -2714,16 +2714,15 @@ impl Cluster {
             match self.take_once(peer, address, left).await {
                 Err(reason) => {
                     let now = tokio::time::Instant::now();
+                    // The first answer can come later than the whole retry
+                    // window: a stall in the handshake (#642), or a node that
+                    // waited for the actor's queue or a restore before its
+                    // `503`. The window begins with it, the deadline unmoved.
+                    if tries == 0 {
+                        retries_end = (now + retry_for).min(deadline);
+                    }
                     let why = match reason {
-                        TakeRetry::HandshakeRefused => {
-                            // A stall can consume the whole retry window before
-                            // the first handshake answers (#642). Allow time for
-                            // a heartbeat refresh, without moving the deadline.
-                            if tries == 0 {
-                                retries_end = (now + retry_for).min(deadline);
-                            }
-                            CallFailure::HandshakeRefused.message(peer)
-                        }
+                        TakeRetry::HandshakeRefused => CallFailure::HandshakeRefused.message(peer),
                         TakeRetry::ServiceUnavailable => format!("node {peer} answered 503"),
                     };
                     tries += 1;
