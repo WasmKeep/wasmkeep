@@ -78,3 +78,15 @@ async fn a_move_job_keeps_the_actor_if_its_request_was_withdrawn() {
     assert!(matches!(out, MoveOut::Released { .. }), "{out:?}");
     assert_eq!(state().await.unwrap(), (false, true));
 }
+
+/// The peer these tests move to stays one: the node reads its view again every
+/// 100 ms, and a job that looked after that found no target.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tests_peer_outlives_the_nodes_own_look() {
+    let f = fixture().await;
+    f.cluster.add_take_peer_for_tests("b");
+    for _ in 0..50 {
+        assert!(f.cluster.can_take("b"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

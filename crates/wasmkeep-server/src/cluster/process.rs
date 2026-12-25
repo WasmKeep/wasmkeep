@@ -795,7 +795,11 @@ impl Transport {
                     *at = (n.app.clone(), until);
                 }
             }
-            live.retain(|id, (_, until)| *until >= now && all.iter().any(|n| n.id == *id));
+            // `u64::MAX`: a test's peer ([`Self::live_for_tests`]).
+            live.retain(|id, (_, until)| {
+                (cfg!(test) && *until == u64::MAX)
+                    || (*until >= now && all.iter().any(|n| n.id == *id))
+            });
         }
         if let Some(tls) = &self.tls
             && tls.refresh(nodes, horizon_ms)
