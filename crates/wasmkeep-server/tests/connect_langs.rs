@@ -1,12 +1,12 @@
 //! The connectors' clients of every SDK (ADR 0032) against real servers: for
 //! each connector one list of questions, asked of a guest in each language (`pg.*`,
-//! `mysql.*` and `redis.*` in tests/guests/*-fetch, and `langs.rs` of the connector's own
+//! `mysql.*`, `redis.*` and `nats.*` in tests/guests/*-fetch, and `langs.rs` of the connector's own
 //! guest for Rust), and each answer the one Rust gives: the values of every type,
 //! both ways, what an error is called and what it means for a retry, a batch that
 //! is kept whole or not at all, and a transaction left in each of its ways.
 //!
-//! Gated on `WASMKEEP_TEST_POSTGRES_URL`, `WASMKEEP_TEST_MYSQL_URL` and
-//! `WASMKEEP_TEST_REDIS_URL`, as tests/connect_examples.rs: without its server a test passes and does nothing.
+//! Gated on `WASMKEEP_TEST_POSTGRES_URL`, `WASMKEEP_TEST_MYSQL_URL`,
+//! `WASMKEEP_TEST_REDIS_URL` and `WASMKEEP_TEST_NATS_URL`, as tests/connect_examples.rs: without its server a test passes and does nothing.
 //! The guests of the other languages are prebuilt: a missing one is skipped, or
 //! fails with `WASMKEEP_REQUIRE_LANGS=1`.
 
@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::apps::Connection;
@@ -154,6 +154,41 @@ const REDIS: Connector = Connector {
     ],
 };
 
+const NATS: Connector = Connector {
+    kind: "nats",
+    route: "nats",
+    variable: "WASMKEEP_TEST_NATS_URL",
+    plain: "",
+    guest: ("tests/guests/nats-actor", "nats_actor"),
+    questions: &[
+        ("publish", "published"),
+        ("stream", "TABLE 1 false"),
+        // The same `Nats-Msg-Id`: the stream keeps the first.
+        ("stream", "TABLE 1 true"),
+        (
+            "stream-refused",
+            "jetstream 400 10071 no no: jetstream 400 (10071): ",
+        ),
+        (
+            "no-stream",
+            "no-responders - - no yes: no responders: nothing was kept",
+        ),
+        ("request", "re: h\u{e9} asked one"),
+        (
+            "nobody",
+            "no-responders - - no yes: no responders: nothing was kept",
+        ),
+        (
+            "late",
+            "timeout - - yes no: timeout: the message may have been delivered",
+        ),
+        ("refused", "not-allowed - - no no: not allowed: "),
+        ("nowhere", "not-allowed - - no no: not allowed: "),
+        ("down", "unavailable - - no yes: unavailable: "),
+        ("large", "too-large - - no no: too large: nothing was sent"),
+    ],
+};
+
 /// The server's URL, pointed at the address it answers on (`localhost` can name
 /// one it does not listen on), and that address: the only one the connection is
 /// allowed to.
@@ -259,6 +294,88 @@ async fn scripting_user(server: SocketAddr) -> String {
     format!("redis://langs:langs-test@{server}/0")
 }
 
+/// The next message of a NATS connection: its subject, where to answer, its
+/// headers, and its body.
+async fn next_message(
+    io: &mut BufReader<TcpStream>,
+) -> std::io::Result<(String, String, String, String)> {
+    loop {
+        let mut line = String::new();
+        if io.read_line(&mut line).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let headers: usize = match words.first() {
+            Some(&"MSG") => 0,
+            Some(&"HMSG") => words[words.len() - 2].parse().unwrap(),
+            Some(&"PING") => {
+                io.write_all(b"PONG\r\n").await?;
+                continue;
+            }
+            Some(&"-ERR") => panic!("{line}"),
+            _ => continue,
+        };
+        let mut body = vec![0; words[words.len() - 1].parse::<usize>().unwrap() + 2];
+        io.read_exact(&mut body).await?;
+        body.truncate(body.len() - 2);
+        let body = String::from_utf8(body).unwrap();
+        let (head, body) = body.split_at(headers);
+        return Ok((words[1].into(), words[3].into(), head.into(), body.into()));
+    }
+}
+
+/// What the questions need of a NATS server: a stream called `name` over
+/// `NAME.stream`, one that answers `NAME.echo` with what it got and two headers,
+/// and one that hears `NAME.silent` and says nothing.
+async fn answer_requests(url: &str, server: SocketAddr, name: &str) {
+    let rest = url.split_once("://").unwrap().1;
+    let user = rest.rsplit_once('@').and_then(|(u, _)| u.split_once(':'));
+    let (user, pass) = user.unwrap_or(("", ""));
+    let connect = serde_json::json!({
+        "verbose": false, "pedantic": false, "headers": true, "user": user, "pass": pass,
+    });
+    let stream = serde_json::json!({
+        "name": name, "subjects": [format!("{name}.stream")], "storage": "memory",
+        "duplicate_window": 60_000_000_000_u64,
+    })
+    .to_string();
+    let mut io = BufReader::new(TcpStream::connect(server).await.unwrap());
+    let hello = format!(
+        "CONNECT {connect}\r\nSUB {name}.echo 1\r\nSUB {name}.silent 2\r\nSUB {name}.made 3\r\n\
+         PUB $JS.API.STREAM.CREATE.{name} {name}.made {}\r\n{stream}\r\n",
+        stream.len()
+    );
+    io.write_all(hello.as_bytes()).await.unwrap();
+    // The stream's API answers `made`, a message without a reply subject.
+    let made = loop {
+        let mut line = String::new();
+        assert!(io.read_line(&mut line).await.unwrap() > 0);
+        assert!(!line.starts_with("-ERR"), "{line}");
+        if line.starts_with("MSG") {
+            let mut body = String::new();
+            io.read_line(&mut body).await.unwrap();
+            break body;
+        }
+    };
+    assert!(!made.contains("\"error\""), "{made}");
+    let echo = format!("{name}.echo");
+    tokio::spawn(async move {
+        while let Ok((subject, answer_to, head, body)) = next_message(&mut io).await {
+            if subject != echo {
+                continue;
+            }
+            let asked = head.lines().find_map(|l| l.strip_prefix("X-Asked: "));
+            let headers = "NATS/1.0\r\nX-Langs: one\r\nX-Langs: two\r\n\r\n";
+            let body = format!("re: {body} {}", asked.unwrap_or("nothing"));
+            let (h, all) = (headers.len(), headers.len() + body.len());
+            let answer = format!("HPUB {answer_to} {h} {all}\r\n{headers}{body}\r\n");
+            if io.write_all(answer.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 /// Every answer of a guest, each checked for its start.
 async fn transcript(connector: &Connector, lang: &str, wasm: &[u8]) -> Option<Vec<String>> {
     let (mut url, server) = server(connector)?;
@@ -268,14 +385,18 @@ async fn transcript(connector: &Connector, lang: &str, wasm: &[u8]) -> Option<Ve
     let data = tempfile::tempdir().unwrap();
     let node = start(data.path(), wasm, connector.kind, &url, server).await;
     let table = format!("langs_{lang}_{}", std::process::id());
+    if connector.kind == "nats" {
+        answer_requests(&url, server, &table).await;
+    }
     let mut answers = Vec::new();
     for (question, start) in connector.questions {
         let answer = ask(node, connector.route, question, &table).await;
+        let answer = answer.replace(&table, "TABLE");
         assert!(
             answer.starts_with(start),
             "{lang}: {question}: {answer:?}, not {start:?}..."
         );
-        answers.push(format!("{question}: {}", answer.replace(&table, "TABLE")));
+        answers.push(format!("{question}: {answer}"));
     }
     Some(answers)
 }
@@ -325,4 +446,4 @@ macro_rules! in_each_language {
     )*};
 }
 
-in_each_language!(postgres POSTGRES, mysql MYSQL, redis REDIS);
+in_each_language!(postgres POSTGRES, mysql MYSQL, redis REDIS, nats NATS);

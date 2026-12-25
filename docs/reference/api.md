@@ -1333,7 +1333,7 @@ payload is `too-large`, and not sent.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `nats::publish` | `nats.publish` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `nats::publish` | `nats.publish` | `nats.publish, nats.publish_to_stream` | `nats.Publish, nats.PublishToStream` | `wk_nats_publish, wk_nats_publish_to_stream` | `wk.nats.publish, wk.nats.publishToStream` |
 
 ### `request`
 
@@ -1346,7 +1346,7 @@ for the first reply under the timeout (`timeout` if none came).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `nats::request` | `nats.request` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `nats::request` | `nats.request` | `nats.request` | `nats.Request` | `wk_nats_request` | `wk.nats.request` |
 
 ## Also available
 

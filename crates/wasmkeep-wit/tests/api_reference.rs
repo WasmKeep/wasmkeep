@@ -22,8 +22,7 @@ use wit_parser::{
 /// listed here (and implemented in the SDKs). `gap:NAME`: that SDK does not
 /// have it, for the reason of that gap in `sdks/gaps.txt`.
 const SDK_NAMES: &[(&str, [&str; 6])] = &[
-    // Connectors (ADR 0032): Rust and TypeScript first (`@wasmkeep/sdk/pg`,
-    // `@wasmkeep/sdk/redis`).
+    // Connectors (ADR 0032), each in a module of its own.
     (
         "connect/postgres.query",
         [
@@ -185,10 +184,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "nats::publish",
             "nats.publish",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "nats.publish, nats.publish_to_stream",
+            "nats.Publish, nats.PublishToStream",
+            "wk_nats_publish, wk_nats_publish_to_stream",
+            "wk.nats.publish, wk.nats.publishToStream",
         ],
     ),
     (
@@ -196,10 +195,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "nats::request",
             "nats.request",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "nats.request",
+            "nats.Request",
+            "wk_nats_request",
+            "wk.nats.request",
         ],
     ),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
@@ -986,7 +985,7 @@ fn every_name_is_in_its_sdk() {
         let mut text = String::new();
         source(&repository().join(directory), extension, &mut text);
         if *directory == "sdks/go/wasmkeep" {
-            for package in ["blobs", "pg", "mysql", "redis"] {
+            for package in ["blobs", "pg", "mysql", "redis", "nats"] {
                 source(
                     &repository().join("sdks/go").join(package),
                     extension,

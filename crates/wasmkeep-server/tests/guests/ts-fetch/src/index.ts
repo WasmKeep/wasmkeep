@@ -15,10 +15,11 @@
 // throws an object with a secret field, which no answer may show.
 //
 // /sdk/... is the behaviour script of every SDK (script.ts), and /pg/...,
-// /mysql/... and /redis/... the connectors' questions (pg.ts, ...).
+// /mysql/..., /redis/... and /nats/... the connectors' questions (pg.ts, ...).
 
 import { defineActor, http, storage } from "@wasmkeep/sdk";
 import * as mysql from "./mysql";
+import * as nats from "./nats";
 import * as pg from "./pg";
 import * as redis from "./redis";
 import { fill, script } from "./script";
@@ -59,6 +60,7 @@ export default defineActor({
     if (path.startsWith("/sdk/")) return script(req, path.slice(5), (query ?? "").slice("url=".length));
     const [, route, question] = path.split("/");
     if (route === "pg") return pg.answer(question, query ?? "");
+    if (route === "nats") return nats.answer(question, query ?? "");
     if (route === "redis") return redis.answer(question, query ?? "");
     if (route === "mysql") return mysql.answer(question, query ?? "");
     if (req.method !== "GET") return { status: 404, body: "GET only\n" };

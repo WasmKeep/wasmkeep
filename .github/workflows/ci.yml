@@ -1126,6 +1126,17 @@ jobs:
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
         run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/sdk_keeps_files/)'
+      # A NATS server with JetStream is a service with arguments, which `services`
+      # cannot give.
+      - name: nats-server
+        run: |
+          docker run -d --name langs-nats -p 127.0.0.1:4222:4222 nats:2.12.2 -js --user langsuser --pass langs-test
+          for _ in $(seq 30); do
+            if docker logs langs-nats 2>&1 | grep -q 'Server is ready'; then exit 0; fi
+            sleep 1
+          done
+          docker logs langs-nats
+          exit 1
       # The connectors' clients of each language against the services above, and
       # the PostgreSQL example in Rust and TypeScript.
       - name: the connectors from every language
@@ -1133,6 +1144,7 @@ jobs:
           WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:langs-test@localhost:5432/langs_test
           WASMKEEP_TEST_MYSQL_URL: mysql://root:langs-test@127.0.0.1:3306/langs_test
           WASMKEEP_TEST_REDIS_URL: redis://127.0.0.1:6379
+          WASMKEEP_TEST_NATS_URL: nats://langsuser:langs-test@127.0.0.1:4222
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --locked
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the

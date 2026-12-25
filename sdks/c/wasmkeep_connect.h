@@ -1,6 +1,6 @@
-/* External databases through a binding the app declares (ADR 0032):
+/* External databases and brokers through a binding the app declares (ADR 0032):
  * PostgreSQL (wk_pg_*), MySQL and MariaDB (wk_mysql_*), Redis and Valkey
- * (wk_redis_*). Included by wasmkeep.h; add wasmkeep_connect.c to the build to
+ * (wk_redis_*), and NATS (wk_nats_*). Included by wasmkeep.h; add wasmkeep_connect.c to the build to
  * use it. The app names the binding (`[connections.main]` in wasmkeep.toml);
  * the node holds the URL and its password, and never hands them over.
  *
@@ -501,6 +501,78 @@ bool wk_redis_pipeline(const char *binding, const wk_redis_command_args *command
 bool wk_redis_atomic(const char *binding, const wk_redis_command_args *commands, size_t count, uint32_t timeout_ms,
                      wk_redis_reply *out);
 void wk_redis_replies_free(wk_redis_reply *out, size_t count);
+
+/* ============================================================== NATS */
+
+/* Why the last call failed, beside wk_error_kind() and wk_error():
+ * - server: the server's permissions refused the message (the node's text);
+ * - no-responders: nobody listens (no subscriber for a request, no stream for a
+ *   publish to a stream): nothing was kept, safe to retry;
+ * - jetstream: the stream refused the message and did not keep it (`code`, and
+ *   `err_code`: 10071 for a wrong last sequence);
+ * - not-allowed: the binding does not exist, this class is not listed, it has no
+ *   URL, or the subject or a header was refused before anything was sent ($SYS.,
+ *   _INBOX., a wildcard);
+ * - unavailable: nothing was sent: safe to retry;
+ * - timeout: no answer in time after the message was sent: an unknown outcome;
+ * - unknown-outcome: the connection broke once the message may have left;
+ * - too-large: the message passed the server's largest payload or the request cap
+ *   (nothing sent), or a request's reply passed the binding's caps (it went).
+ *
+ * The host never sends a message twice: a publish into a stream retried after an
+ * unknown outcome carries a Nats-Msg-Id header, so that the stream keeps it once
+ * (within its duplicate window). */
+typedef struct wk_nats_error {
+  uint16_t code;        /* for jetstream, else 0 */
+  uint16_t err_code;    /* for jetstream, else 0 */
+  bool unknown_outcome; /* the message may have been delivered or kept: send it again only if it is keyed */
+  bool safe_to_retry;   /* nothing was published */
+} wk_nats_error;
+wk_nats_error wk_nats_last_error(void);
+
+/* What a call takes, or NULL. Zero what you do not set. */
+typedef struct wk_nats_options {
+  uint32_t timeout_ms;      /* 0: 2,000; never past the event's deadline */
+  const wk_header *headers; /* `header_count` of them; a name may come more than once */
+  size_t header_count;
+} wk_nats_options;
+
+/* Publishes a message: returns once the server has it, which says nothing of a
+ * JetStream stream. There is no subscribe: an actor cannot be woken by a
+ * message. */
+bool wk_nats_publish(const char *binding, const char *subject, const void *payload, size_t len,
+                     const wk_nats_options *options);
+
+/* A JetStream stream's acknowledgement. Free with wk_nats_ack_free. */
+typedef struct wk_nats_ack {
+  wk_bytes stream;
+  uint64_t sequence;
+  bool duplicate; /* the stream already held a message with this Nats-Msg-Id, and kept the earlier one */
+  void *raw_;     /* private */
+} wk_nats_ack;
+void wk_nats_ack_free(wk_nats_ack *ack);
+
+/* Publishes into the JetStream stream that holds the subject. No stream for it is
+ * no-responders. */
+bool wk_nats_publish_to_stream(wk_nats_ack *ack, const char *binding, const char *subject, const void *payload,
+                               size_t len, const wk_nats_options *options);
+
+/* A request's reply. Free with wk_nats_reply_free. */
+typedef struct wk_nats_reply {
+  wk_bytes payload;
+  size_t header_count;
+  void *raw_; /* private */
+} wk_nats_reply;
+void wk_nats_reply_free(wk_nats_reply *reply);
+/* The first value of a header (compared without case), or the i-th header; false
+ * without one. */
+bool wk_nats_reply_header(const wk_nats_reply *reply, const char *name, wk_bytes *value);
+bool wk_nats_reply_header_at(const wk_nats_reply *reply, size_t i, wk_bytes *name, wk_bytes *value);
+
+/* Sends a message with a reply subject the node owns, and waits for the first
+ * reply. Nobody listening is no-responders; no reply in time is timeout. */
+bool wk_nats_request(wk_nats_reply *reply, const char *binding, const char *subject, const void *payload, size_t len,
+                     const wk_nats_options *options);
 
 #ifdef __cplusplus
 }

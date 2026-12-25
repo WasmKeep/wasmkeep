@@ -761,3 +761,150 @@ bool wk_redis_atomic(const char *binding, const wk_redis_command_args *commands,
                      wk_redis_reply *out) {
   return redis_several(wasmkeep_connect_redis_atomic, binding, commands, count, timeout_ms, out);
 }
+
+/* -------------------------------------------------------------- NATS */
+
+wk_nats_error wk_nats_last_error(void) {
+  wk_nats_error e = {(uint16_t)last.code, (uint16_t)last.err_code, last.unknown_outcome, last.safe_to_retry};
+  return e;
+}
+
+/* A request that is too large may have gone: its reply can be the one over the
+ * cap. */
+static void nats_failed(wasmkeep_connect_nats_error_t *e, bool request) {
+  switch (e->tag) {
+    case WASMKEEP_CONNECT_NATS_ERROR_SERVER: failed("server", "server", &e->val.server, false); break;
+    case WASMKEEP_CONNECT_NATS_ERROR_NO_RESPONDERS:
+      failed("no-responders", "no responders: nothing was kept", NULL, false);
+      last.safe_to_retry = true;
+      break;
+    case WASMKEEP_CONNECT_NATS_ERROR_JETSTREAM: {
+      const wasmkeep_connect_nats_jetstream_error_t *j = &e->val.jetstream;
+      char words[48];
+      snprintf(words, sizeof words, "jetstream %u (%u)", j->code, j->err_code);
+      failed("jetstream", words, &j->description, false);
+      last.code = j->code;
+      last.err_code = j->err_code;
+      break;
+    }
+    default:
+      connect_failed(&e->val.connect, "timeout: the message may have been delivered",
+                     request ? "too large: the request may have been delivered" : "too large: nothing was sent", request);
+      break;
+  }
+  wasmkeep_connect_nats_error_free(e);
+}
+
+/* The headers themselves are borrowed: free the list's `ptr` alone. */
+static wasmkeep_connect_nats_list_header_t nats_headers(const wk_nats_options *options) {
+  wasmkeep_connect_nats_list_header_t list = {NULL, options ? options->header_count : 0};
+  if (list.len == 0) return list;
+  list.ptr = checked(malloc(list.len * sizeof *list.ptr));
+  for (size_t i = 0; i < list.len; i++) {
+    list.ptr[i].name = str(options->headers[i].name);
+    list.ptr[i].value = str(options->headers[i].value);
+  }
+  return list;
+}
+
+static bool nats_publish(const char *binding, const char *subject, const void *payload, size_t len,
+                         const wk_nats_options *options, bool stream, wasmkeep_connect_nats_option_ack_t *ack) {
+  actor_string_t b = str(binding), s = str(subject);
+  wasmkeep_connect_nats_list_header_t headers = nats_headers(options);
+  actor_list_u8_t body = {(uint8_t *)payload, len};
+  wasmkeep_connect_nats_publish_options_t o;
+  o.timeout_ms.is_some = options && options->timeout_ms > 0;
+  o.timeout_ms.val = options ? options->timeout_ms : 0;
+  o.jetstream = stream;
+  wasmkeep_connect_nats_error_t err;
+  bool ok = wasmkeep_connect_nats_publish(&b, &s, &headers, &body, &o, ack, &err);
+  free(headers.ptr);
+  if (!ok) nats_failed(&err, false);
+  return ok;
+}
+
+bool wk_nats_publish(const char *binding, const char *subject, const void *payload, size_t len,
+                     const wk_nats_options *options) {
+  wasmkeep_connect_nats_option_ack_t none;
+  return nats_publish(binding, subject, payload, len, options, false, &none);
+}
+
+bool wk_nats_publish_to_stream(wk_nats_ack *ack, const char *binding, const char *subject, const void *payload,
+                               size_t len, const wk_nats_options *options) {
+  memset(ack, 0, sizeof *ack);
+  wasmkeep_connect_nats_option_ack_t raw;
+  if (!nats_publish(binding, subject, payload, len, options, true, &raw)) return false;
+  if (!raw.is_some) {
+    actor_string_t missing = str("the stream's acknowledgement is missing");
+    failed("unknown-outcome", "unknown outcome", &missing, true);
+    return false;
+  }
+  ack->stream = view(&raw.val.stream);
+  ack->sequence = raw.val.sequence;
+  ack->duplicate = raw.val.duplicate;
+  ack->raw_ = checked(malloc(sizeof raw.val));
+  memcpy(ack->raw_, &raw.val, sizeof raw.val);
+  return true;
+}
+
+void wk_nats_ack_free(wk_nats_ack *ack) {
+  if (ack->raw_) {
+    wasmkeep_connect_nats_ack_free(ack->raw_);
+    free(ack->raw_);
+  }
+  memset(ack, 0, sizeof *ack);
+}
+
+bool wk_nats_request(wk_nats_reply *reply, const char *binding, const char *subject, const void *payload, size_t len,
+                     const wk_nats_options *options) {
+  memset(reply, 0, sizeof *reply);
+  actor_string_t b = str(binding), s = str(subject);
+  wasmkeep_connect_nats_list_header_t headers = nats_headers(options);
+  actor_list_u8_t body = {(uint8_t *)payload, len};
+  wasmkeep_connect_nats_request_options_t o;
+  o.timeout_ms.is_some = options && options->timeout_ms > 0;
+  o.timeout_ms.val = options ? options->timeout_ms : 0;
+  wasmkeep_connect_nats_reply_t raw;
+  wasmkeep_connect_nats_error_t err;
+  bool ok = wasmkeep_connect_nats_request(&b, &s, &headers, &body, &o, &raw, &err);
+  free(headers.ptr);
+  if (!ok) {
+    nats_failed(&err, true);
+    return false;
+  }
+  reply->payload.ptr = (const char *)raw.payload.ptr;
+  reply->payload.len = raw.payload.len;
+  reply->header_count = raw.headers.len;
+  reply->raw_ = checked(malloc(sizeof raw));
+  memcpy(reply->raw_, &raw, sizeof raw);
+  return true;
+}
+
+bool wk_nats_reply_header_at(const wk_nats_reply *reply, size_t i, wk_bytes *name, wk_bytes *value) {
+  const wasmkeep_connect_nats_reply_t *raw = reply->raw_;
+  if (!raw || i >= raw->headers.len) return false;
+  *name = view(&raw->headers.ptr[i].name);
+  *value = view(&raw->headers.ptr[i].value);
+  return true;
+}
+
+static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+
+bool wk_nats_reply_header(const wk_nats_reply *reply, const char *name, wk_bytes *value) {
+  size_t len = strlen(name);
+  wk_bytes n;
+  for (size_t i = 0; wk_nats_reply_header_at(reply, i, &n, value); i++) {
+    size_t same = 0;
+    while (n.len == len && same < len && lower(n.ptr[same]) == lower(name[same])) same++;
+    if (n.len == len && same == len) return true;
+  }
+  return false;
+}
+
+void wk_nats_reply_free(wk_nats_reply *reply) {
+  if (reply->raw_) {
+    wasmkeep_connect_nats_reply_free(reply->raw_);
+    free(reply->raw_);
+  }
+  memset(reply, 0, sizeof *reply);
+}

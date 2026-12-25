@@ -51,12 +51,13 @@
 
 ### Added
 
-- **Python, Go, C and Zig reach PostgreSQL, MySQL and Redis** through a connection of the app, as Rust
-  and TypeScript do, with the same values, error kinds and texts: `wasmkeep.pg` (and
-  `wasmkeep.pg_transactions`), `wasmkeep.mysql`, `wasmkeep.redis`; the packages `sdks/go/pg`, `mysql`,
-  `redis`; `wk_pg_*`, `wk_mysql_*`, `wk_redis_*`; `wk.pg`, `wk.mysql`, `wk.redis`
+- **Python, Go, C and Zig reach PostgreSQL, MySQL, Redis and NATS** through a connection of the app, as
+  Rust and TypeScript do, with the same values, error kinds and texts: `wasmkeep.pg` (and
+  `wasmkeep.pg_transactions`), `wasmkeep.mysql`, `wasmkeep.redis`, `wasmkeep.nats`; the packages
+  `sdks/go/pg`, `mysql`, `redis`, `nats`; `wk_pg_*`, `wk_mysql_*`, `wk_redis_*`, `wk_nats_*`; `wk.pg`,
+  `wk.mysql`, `wk.redis`, `wk.nats`
   ([PostgreSQL](../connect-postgres.md#call-it), [MySQL](../connect-mysql.md#call-it),
-  [Redis](../connect-redis.md#call-it),
+  [Redis](../connect-redis.md#call-it), [NATS](../connect-nats.md#call-it),
   [#1070](https://github.com/WasmKeep/wasmkeep/issues/1070)). In C and Zig, add `wasmkeep_connect.c` to the
   build.
 - **Python, Go, C and Zig keep files** (`wasmkeep.blobs`, the package `sdks/go/blobs`, `wk_blobs_*`,

@@ -237,6 +237,9 @@ Among them:
 - Files are written under the same conditions, and refused with the same kinds: `conflict` when the
   condition did not hold, `unavailable` when it is not known whether the write landed
   ([files](files.md#writing-over-a-file)). Not in D and MoonBit.
+- PostgreSQL, MySQL, Redis and NATS ([connections](connections.md)) give the same values, and each error
+  the same kind, text and answer to "may it have run?" and "is it safe to run again?". Not in D and
+  MoonBit.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
