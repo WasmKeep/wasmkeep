@@ -987,8 +987,9 @@ object, every write of it conditional on what its writer has read:
 A word that was sent before a claim and lands after it is refused by the bucket. A node
 that finds a claim says that nothing was restored only once **its own generation** has a
 segment after what it read (step 5's fence): a replacement that lands later is of a lower
-generation, on no chain. If it holds the actor at the very generation of the claim, a
-write of its own takes the place that the replacement was sent to. Without a claim there
+generation, on no chain. (A hold whose replacement gets no answer is given up, also on the
+same node, and the next one has a new generation.) A request whose key is gone, with a
+claim beside it, is dropped the same way. Without a claim there
 is no fence, so that a refusal leaves the head alone. A conflict names the head as it is
 after that, to ask again with.
 

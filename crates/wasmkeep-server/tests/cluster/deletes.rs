@@ -459,7 +459,7 @@ async fn a_request_older_than_it_may_live_deletes_nothing() {
     let ttl = Duration::from_millis(wasmkeep_cluster::control::DELETE_TTL_MS);
     let (left, listed) = (Duration::from_secs(4), std::time::Instant::now());
     *flaky_b.listed_aged.lock().unwrap() = Some((key.clone(), ttl - left));
-    let at = object_store::path::Path::from(key);
+    let at = object_store::path::Path::from(key.clone());
     store.put(&at, Vec::new().into()).await.unwrap();
     announce_intent(&store).await;
     eventually("b found the request pending", async || {
@@ -472,6 +472,8 @@ async fn a_request_older_than_it_may_live_deletes_nothing() {
     b.service.hold_deletes_for_tests(false);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(read(b.addr, "old").await, "2", "acknowledged writes went");
+    let expired = object_store::path::Path::from(format!("{key}.expired"));
+    assert!(exists(&store, &expired).await, "ended without a word");
 }
 
 /// Whether the request still stands cannot be read: nothing is deleted

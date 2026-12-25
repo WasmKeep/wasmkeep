@@ -61,6 +61,8 @@ pub(super) enum Deleted {
     NoSuchActor,
     /// The submitted incarnation no longer exists.
     Superseded,
+    /// Older than a request may live: nothing deleted by this job.
+    Expired,
     /// Another node holds the actor: it acts.
     HeldBy(String),
     /// A socket is open or closing: tried again on a later pass.
@@ -176,7 +178,7 @@ impl ActorState {
         }
         let ttl = wasmkeep_cluster::control::DELETE_TTL_MS;
         if !wasmkeep_cluster::control::still_lives(at_ms, now_ms(), ttl) {
-            return Deleted::Ended;
+            return Deleted::Expired;
         }
         // Not known to be pending: nothing is deleted on a doubt.
         if let Err(e) = ended {
@@ -433,6 +435,12 @@ async fn delete_one(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, intent: &
             tracing::info!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), "delete request: no such actor; dropped");
             cluster
                 .end_delete_request(intent, Some(DeleteOutcome::Absent))
+                .await;
+            inner.mailboxes.hibernate(&address);
+        }
+        Deleted::Expired => {
+            cluster
+                .end_delete_request(intent, Some(DeleteOutcome::Expired))
                 .await;
             inner.mailboxes.hibernate(&address);
         }

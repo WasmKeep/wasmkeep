@@ -486,6 +486,11 @@ pub(super) fn actor_delete_on(
                 control::DeleteOutcome::Superseded => anyhow::bail!(
                     "delete {id} superseded: target incarnation changed; nothing deleted"
                 ),
+                control::DeleteOutcome::Expired => anyhow::bail!(
+                    "delete {id} expired: a node came to it more than an hour after it was filed, \
+                     and did not carry it out. Nothing says whether another node had: look at the \
+                     actor, and delete it again if it is still there"
+                ),
                 control::DeleteOutcome::Absent => anyhow::bail!(
                     "no such actor: the node found nothing for {actor}; nothing was deleted"
                 ),

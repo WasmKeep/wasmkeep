@@ -323,7 +323,9 @@ to 60 s (`--wait SECS`, at most 3000, below the request's expiry;
 `--no-wait` returns at once). `.done` within the wait: it prints
 "Deleted" and retains the outcome. `.absent`: "no such actor", non-zero.
 `.superseded`: the actor was replaced after submission, non-zero; its data
-is left intact. `--resume ID` reads the original operation without filing
+is left intact. `.expired` (from 0.19): a node came to it once it was older than a
+request may live, and did not carry it out; whether another node had is not known,
+non-zero. `--resume ID` reads the original operation without filing
 a request.
 The request gone with no outcome (expired, by a node's clock, or not an
 actor address): "dropped", non-zero, nothing known to be deleted. Still

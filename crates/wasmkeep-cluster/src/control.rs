@@ -209,16 +209,20 @@ pub enum DeleteOutcome {
     Absent,
     /// The target was replaced since this request was submitted.
     Superseded,
+    /// Older than a request may live when a node came to it: not carried out by that
+    /// node, and nothing says any more whether another had.
+    Expired,
 }
 
 impl DeleteOutcome {
-    const ALL: [Self; 3] = [Self::Done, Self::Absent, Self::Superseded];
+    const ALL: [Self; 4] = [Self::Done, Self::Absent, Self::Superseded, Self::Expired];
 
     fn suffix(self) -> &'static str {
         match self {
             Self::Done => ".done",
             Self::Absent => ".absent",
             Self::Superseded => ".superseded",
+            Self::Expired => ".expired",
         }
     }
 

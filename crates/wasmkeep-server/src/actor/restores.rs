@@ -104,9 +104,10 @@ enum Restored {
     /// How the request ends, still to be written: [`ActorState::operator_restore`]
     /// does, before the actor can go to another node.
     End(&'static str, String),
-    /// The request has ended, as its state says (or its key is gone): by this job,
-    /// or before it.
+    /// The request has ended, as its state says: by this job, or before it.
     Ended,
+    /// Its key is gone, and its state does not say how it ended.
+    Gone,
     Retry,
     Busy(Box<Prepared>),
 }
@@ -247,19 +248,20 @@ fn deploy_ends(hold: HoldNow) -> Option<Restored> {
     }
 }
 
-/// Written over the place that a replacement of the hold's own generation was sent to.
-const SHUT_OUT_KEY: &str = "restore_shut_out";
+/// Why a request that a node had stalled on is not carried out.
+const TOO_OLD: &str = "the request is older than it may live, so that nothing says any more \
+     whether it was carried out; ask for the restore again if it is still needed";
 
 /// Whether the request has ended meanwhile, or that cannot be read; `None`: it
 /// goes on.
 async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
     use wasmkeep_cluster::control::{RESTORE_TTL_MS, still_lives};
     if !still_lives(intent.written_at_ms, now_ms(), RESTORE_TTL_MS) {
-        return Some(Restored::Ended);
+        return Some(Restored::End("refused", TOO_OLD.into()));
     }
     match cluster.restore_request_ended(&intent.key()).await {
         Ok(false) => None,
-        Ok(true) => Some(Restored::Ended),
+        Ok(true) => Some(Restored::Gone),
         Err(_) => Some(Restored::Retry),
     }
 }
@@ -280,6 +282,7 @@ impl ActorState {
         let now = match pass.await {
             Restored::End(outcome, why) => (outcome, why),
             Restored::Busy(_) if last => ("refused", "sockets did not close".into()),
+            Restored::Gone => return self.drop_gone(&intent).await,
             other => return other,
         };
         // The first decision stands, whatever a later round came to.
@@ -291,6 +294,22 @@ impl ActorState {
             Restored::Ended
         } else {
             Restored::Retry
+        }
+    }
+
+    /// A request whose key is gone is not carried out. One that a node had claimed may
+    /// have its replacement on the way: shut out, as before a word that says that
+    /// nothing was restored.
+    async fn drop_gone(&mut self, intent: &RestoreIntent) -> Restored {
+        let Some(cluster) = self.cluster.clone() else {
+            return Restored::Retry;
+        };
+        match cluster.restore_state(intent).await {
+            Ok(Some((RestoreState::Claimed { .. }, _))) if !self.fence_out().await => {
+                Restored::Retry
+            }
+            Ok(_) => Restored::Ended,
+            Err(()) => Restored::Retry,
         }
     }
 
@@ -313,9 +332,9 @@ impl ActorState {
             Ok(read) => read,
             Err(()) => return false,
         };
-        if let Some((RestoreState::Claimed { generation, .. }, _)) = &read
+        if matches!(read, Some((RestoreState::Claimed { .. }, _)))
             && outcome != "done"
-            && !self.fence_out(*generation, intent).await
+            && !self.fence_out().await
         {
             return false;
         }
@@ -336,22 +355,13 @@ impl ActorState {
         written.await.is_some()
     }
 
-    /// Makes sure that a replacement that the holder of `generation` may have sent
-    /// never becomes the actor's state. An actor that is not in the bucket has no
-    /// place for a segment, and `false` leaves its request open.
-    async fn fence_out(&mut self, generation: u64, intent: &RestoreIntent) -> bool {
+    /// Makes sure that a replacement that an earlier hold may have sent never becomes
+    /// the actor's state. This hold has sent none: one whose replacement gets no answer
+    /// is given up, and the next has a generation of its own. An actor that is not in
+    /// the bucket has no place for a segment, and `false` leaves its request open.
+    async fn fence_out(&mut self) -> bool {
         // The database that the fence is written in.
-        if self.delete_marks().await.is_err() || !self.fence().await {
-            return false;
-        }
-        if self.hold_generation().is_none_or(|own| generation < own) {
-            return true;
-        }
-        // Of this very generation, given up and taken again: a write takes the place
-        // that the replacement was sent to.
-        let why = "shutting out a restore's replacement that got no answer";
-        self.write_host_meta(SHUT_OUT_KEY, mark_of(intent), why)
-            .await
+        self.delete_marks().await.is_ok() && self.fence().await
     }
 
     async fn restore_pass(
@@ -499,7 +509,7 @@ impl ActorState {
                 Some(r) => r,
                 None => return Restored::End("refused", "invalid restore request".into()),
             },
-            Ok(None) => return Restored::Ended,
+            Ok(None) => return Restored::Gone,
             Err(_) => return Restored::Retry,
         };
         let head = slot.lock().await.head();

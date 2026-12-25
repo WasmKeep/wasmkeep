@@ -626,6 +626,16 @@ pub(super) async fn restore_ended(
         State::Claimed { .. } => None,
     }
 }
+/// Waits until it ended as `outcome`, and gives what was said of it.
+async fn actor_restore_outcome_as(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    outcome: &str,
+) -> String {
+    let ended = async || ended_as(store, key, outcome).await;
+    super::removal::within("the request ends", Duration::from_secs(20), ended).await;
+    restore_ended(store, key).await.unwrap().1
+}
 /// Whether it ended as `outcome`.
 pub(super) async fn ended_as(store: &Arc<dyn ObjectStore>, key: &str, outcome: &str) -> bool {
     restore_ended(store, key)
@@ -1736,9 +1746,62 @@ async fn a_restore_request_older_than_it_may_live_restores_nothing() {
     held.expect("a never read it").unwrap();
     tokio::time::sleep(left + Duration::from_secs(1)).await;
     release.send(()).unwrap();
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(restore_ended(&store, &key).await, None);
+    let why = actor_restore_outcome_as(&store, &key, "refused").await;
+    assert!(why.contains("older than it may live"), "{why}");
     assert_eq!(read(a.addr, "aged").await, "2", "restored");
+}
+
+/// `a`'s replacement stalls, and `a` is gone. The request is removed while `b` is
+/// about to look: `b` finds nothing to carry out, and is gone. The replacement lands then, and must not become the state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_whose_request_was_taken_back_does_not_land_later() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let of = || Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let (by_a, by_b) = (of(), of());
+    let seen: [Arc<dyn ObjectStore>; 2] = [by_a.clone(), by_b.clone()];
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(30);
+    let node = async |id: &'static str, at: usize, store: &Arc<dyn ObjectStore>| {
+        node_with(id, dirs[at].path(), store, idle, "t", test_actor_wasm()).await
+    };
+    let a = node("a", 0, &seen[0]).await;
+    super::deletes::write(a.addr, "back", 1).await;
+    let stage = actor_restore_stage(&store, "back").await;
+    let r = send(a.addr, "POST", "/actor/t/back/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let head = head_of(&store, "back").await;
+    by_a.strand_wal_puts.store(100, Ordering::SeqCst);
+    let key = actor_restore_submit(&store, "back", "00000000000000d2", &stage).await;
+    let sent = async || by_a.strand_wal_puts.load(Ordering::SeqCst) < 100;
+    super::removal::within("the reset is sent", Duration::from_secs(30), sent).await;
+    drop(a);
+    // `b` has listed the request, and stalls right before it looks at it.
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *by_b.hold_next_list_of.lock().unwrap() = Some(super::HeldListing {
+        prefix: key.rsplit_once('/').unwrap().0.to_owned(),
+        entered,
+        release: released,
+    });
+    let b = node("b", 1, &seen[1]).await;
+    let held = tokio::time::timeout(Duration::from_secs(30), held).await;
+    held.expect("b never looked").unwrap();
+    store.delete(&Key::from(key.clone())).await.unwrap();
+    store
+        .delete(&Key::from(format!("{key}.ltx")))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let moved = async || head_of(&store, "back").await != head;
+    super::removal::within("b's fence", Duration::from_secs(10), moved).await;
+    drop(b);
+    by_a.land_stranded.send_replace(true);
+    eventually("it lands", async || {
+        by_a.stranded_landed.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let c = node("c", 2, &store).await;
+    assert_eq!(read(c.addr, "back").await, "2", "taken back, and restored");
 }
 
 /// A request is carried out, and nobody can say so; the client that filed it had no
