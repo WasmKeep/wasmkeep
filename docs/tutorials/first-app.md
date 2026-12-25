@@ -27,7 +27,7 @@ to build:
 <!-- test: clone -->
 ```bash
 wasmkeep --version
-git clone --depth 1 --branch v0.18.5 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
+git clone --depth 1 --branch v0.18.6 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
 ```
 
 You should see `wasmkeep` and its version: clone the tag of the same version.

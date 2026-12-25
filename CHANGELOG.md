@@ -8,6 +8,15 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/unreleased.md)
 
+## 0.18.6 (2026-12-25)
+
+- Upgrade soon: this version closes a group of faults that could lose data in rare moments, such as a node that dies or an answer of the bucket that is lost at one exact point. Found by reading; we know of no case outside our tests.
+- An actor created again just as its last traces were removed, a file written again just after its delete, and the alarm of an actor that deletes itself are safe now, and an idle limit never comes early.
+- `wasmkeep actor restore` and `actor delete` are carried out once only, and "refused" means it, as far as 0.18 can: the notes name what 0.19 closes.
+- A backup beside an in-place restore of the same app is refused: it could lack actors and still verify. And if you use sharded maps, build the app that calls `Admin::repair` again: one that stopped half way could cost rows.
+
+[Full notes](docs/changelog/0.18.6.md)
+
 ## 0.18.5 (2026-12-24)
 
 - Upgrade soon if a class has `writes = "peer-held"`: since 0.13, an actor that one node held for over an hour could answer `503` for good after that node was lost. No write was lost, and an actor that is stuck answers again once a node runs this version.
@@ -163,17 +172,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.14.0.md)
 
-## 0.13.1 (2026-12-10)
-
-- **Breaking:** read an HTTP response in the event that sent the request, and pass at most 32 MiB to one SQL call.
-- **Breaking:** your rate limits now also count file download and upload links, and a WebSocket request that is not valid gets a 400.
-- Deleting an actor erases its data once more after 30 seconds, in case a late upload brought it back.
-- Sending HTTP requests right after an event that left some open no longer fails with `connection limit reached`.
-
-[Full notes](docs/changelog/0.13.1.md)
-
 ## Older versions
 
+- [0.13.1](docs/changelog/0.13.1.md) (2026-12-10, breaking): Read an HTTP response in the event that sent the request, and pass at most 32 MiB to one SQL call. Deleting an actor erases its data once more after 30 seconds, in case a late upload brought it back.
 - [0.13.0](docs/changelog/0.13.0.md) (2026-12-08, breaking): An outbound HTTP request ends with the event that sent it, and in Go, `Body()` and `Text()` panic when a request's body was cut short. Apps can connect to PostgreSQL through a pool the node keeps, without seeing the database's URL.
 - [0.12.0](docs/changelog/0.12.0.md) (2026-12-07, breaking): The data that waits for slow WebSocket clients is limited per client address, app and node. Behind a load balancer, raise `--max-queued-bytes-per-node`. A write can be confirmed as soon as a second node holds it (you choose this per class).
 - [0.11.0](docs/changelog/0.11.0.md) (2026-12-01, breaking): Run `wasmkeep cluster markers clean` for every app before you upgrade a node. A 0.11 node does not start without it. Apps can count and sum across many actors (preview).

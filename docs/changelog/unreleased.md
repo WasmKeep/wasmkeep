@@ -325,12 +325,6 @@
   at the wrong moment could leave one. Once the actor's record was gone too, it
   was tried every five minutes for ever, each time with a write to the bucket
   ([#1005](https://github.com/WasmKeep/wasmkeep/pull/1005)).
-- **An `Admin::repair` that stops half way no longer costs rows or stops the map.** It ended a change at
-  the target first, then at the source. If it stopped between the two and the hold was then lifted, a
-  shard that had sent all its rows could delete them, also after a second `repair`. One that still copied
-  went on for an hour, or for ever with `give_up_after_ms` at 0. It now ends the source's side first, and
-  ends what an older `repair` left. Every SDK from 0.17.0 to 0.18.5 has the fault: build the app that
-  calls `repair` again, also if the shards' class stays as it is.
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a
   merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
   offered only the moment before, and refused the one after as too close to a
@@ -360,20 +354,6 @@
   slower than the writes for more than 10 s, no snapshot is made, and the next try is
   30 s later. Before 0.19, upgrade every node to 0.18.5: beside an older one nothing
   changes ([why](../deploy/upgrading-to-0.19.md#an-app-with-a-peer-held-class)).
-- **A backup made while a restore in place of the same app began could lack actors, and
-  `backup verify` found nothing.** It is refused now. It took a restore that began within
-  the few requests in which `backup create` looks at the app, and that ended while the
-  backup was still copying. If a backup of yours ran beside such a restore, make a new
-  one: the old one cannot be told by looking at it. **The fix is in the command that makes
-  the backup:** a scheduled `backup create` stays exposed until the machine that runs it
-  is upgraded, also when the nodes are.
-- **`wasmkeep actor accept-loss` no longer relies on the clock of the machine that runs it.** On a
-  machine whose clock was more than about 5 s fast, run right after `cluster fence`, it could free an
-  actor whose old node still acknowledged writes for some seconds. It now watches that node's lease for
-  15 s, once for each node.
-- The guide says what to do with a node that was put back from an older copy of its disk, if a class has
-  `writes = "peer-held"`: remove `witness/` from its data directory before you start it
-  ([an actor that waits for its witness](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - **Moving actors, and draining a node:**
   - A node whose lease ran out while it took a moved actor said that it held it. The actor's alarm
     could then wait up to a minute for the next sweep. It now asks the sender to try again.
