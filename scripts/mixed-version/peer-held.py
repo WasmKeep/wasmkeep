@@ -630,6 +630,9 @@ def planted(c):
     actor = find(c, 'planted-', owner, [(witness, None)])[witness][0]
     time.sleep(2)
     tail = tail_on_witness(c, owner, [actor])[actor]
+    # The witness too: from 0.19.1 on it brings such a tail into the bucket by itself.
+    c.child[witness].kill()
+    c.child[witness].wait()
     for writer in c.writers.values():
         writer.stop()
     given = []
@@ -637,10 +640,12 @@ def planted(c):
     def give_up():
         given[:] = c.cli('new', 'actor', 'accept-loss', '--app', APP, f'{CLASS}/{actor}', ok=False)
         return given[0] == 0 and c.record(actor)['holder'] is None and c.record(actor)['witness'] is None
-    if not until(give_up, 60, 2):
+    if not until(give_up, 90, 2):
         raise Stop(f'accept-loss of {actor}: exit {given[0]}: {given[1][-400:]}')
-    c.start(owner, 'new')
-    c.ready(owner)
+    for node in (witness, owner):
+        c.start(node, 'new')
+    for node in (witness, owner):
+        c.ready(node)
     sent, acked = c.load.copy()
     for who, exports in read_all(c, sorted(set(sent.values()))).items():
         lost, other = missing(sent, acked, exports)

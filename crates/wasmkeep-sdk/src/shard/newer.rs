@@ -199,21 +199,25 @@ fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
             let Some(v) = v.as_ref().filter(|_| n != named) else {
                 continue;
             };
+            let stopped = |shard: u64| {
+                steps.iter().any(|s| {
+                    matches!(s, RepairStep::Aside { shard: n, .. } if *n == shard)
+                        || matches!(s, RepairStep::Adopt { shard: n, how, .. }
+                            if *n == shard && !matches!(how, Adopt::Commit))
+                })
+            };
             // The map's shard is sending them this very copy: they came from it.
-            // Put back since, it would be in no change.
+            // Put back since, it would be in no change. A copy that the plan stops is
+            // compared: its source can have been put back to before some of it.
             let receives = v.change.as_ref().is_some_and(|t| {
                 let sends = |c: &ChangeView| c.source && c.op == t.op && c.peer == names.shard(n);
                 !t.source && t.step == "incoming" && nv.change.as_ref().is_some_and(sends)
             });
-            if receives {
+            if receives && !stopped(n) && !stopped(named) {
                 continue;
             }
             // On their way there, unless the plan stops them.
-            let stops = steps.iter().any(|s| {
-                matches!(s, RepairStep::Aside { shard, .. } if *shard == n)
-                    || matches!(s, RepairStep::Adopt { shard, how, .. }
-                        if *shard == n && !matches!(how, Adopt::Commit))
-            });
+            let stops = stopped(n);
             let brings = |c: &ChangeView| {
                 let step = matches!(&*c.step, "closed" | "sealed" | "committed" | "cleaning");
                 let copies = c.kind == "move" && c.step == "copying";

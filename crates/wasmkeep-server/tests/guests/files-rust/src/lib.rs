@@ -14,6 +14,8 @@
 //!   `open_write` (with `&leave=1`, returns `left` with the write still
 //!   open); `GET /stream/KEY[?start=S&len=L]` reads through
 //!   `open_read`: `read=N sum=SUM`
+//! - Rust only: `GET /stream/KEY?keep=1` reads the first 1,000 bytes and keeps
+//!   the reader for a later event: `kept`; `GET /kept` reads it to its end
 //! - Rust only: `POST /init-open?n=N&then=clear|later&alarm=MS` sets an
 //!   alarm MS from now and arms the next `on-init` (the next version's) to
 //!   write N bytes to `init-open` through `open_write`, leave the write
@@ -189,6 +191,13 @@ fn route(
     if let Some(key) = path.strip_prefix("/upload-link/") {
         return text(blobs::link_upload(key, 10, "image/png", None).map(|l| l.url));
     }
+    if path == "/kept" {
+        let mut r = KEPT.take().expect("a kept reader");
+        return match std::io::copy(&mut r, &mut std::io::sink()) {
+            Ok(n) => (200, format!("the end after {n}").into_bytes()),
+            Err(e) => (500, format!("err:read:{e}").into_bytes()),
+        };
+    }
     if let Some(key) = path.strip_prefix("/stream/") {
         if method == "POST" {
             let n: usize = query(q, "n").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -221,6 +230,11 @@ fn route(
             _ => None,
         };
         return match blobs::open_read(key, range) {
+            Ok(Some((_, mut r))) if query(q, "keep").is_some() => {
+                r.read_exact(&mut [0; 1_000]).unwrap();
+                KEPT.set(Some(r));
+                (200, b"kept".to_vec())
+            }
             Ok(Some((_, mut r))) => {
                 // Read and added up a buffer at a time, never all of it
                 // held: within the event's CPU budget on a slow machine.
@@ -243,6 +257,11 @@ fn route(
         };
     }
     (404, b"no route".to_vec())
+}
+
+thread_local! {
+    /// The reader an event kept for a later one.
+    static KEPT: std::cell::RefCell<Option<blobs::Reader>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The bytes of `b` added up, eight at a time: cheap enough for the
