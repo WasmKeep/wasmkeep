@@ -217,6 +217,8 @@ python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmke
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
   --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test big_room "${threads[@]}"
+echo '-- what each language was told is saved, on two nodes'
+WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "test(/^saved_langs/) and ($tests)" "${threads[@]}"
 echo '-- the TypeScript aggregation tree against the default CPU budget'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
 echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes'

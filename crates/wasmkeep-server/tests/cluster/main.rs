@@ -176,6 +176,8 @@ mod routing;
 // Seals an app's history as the CLI's tests do.
 #[path = "../../../wasmkeep-cli/tests/support/sealed_app.rs"]
 mod sealed_app;
+// `flush` and the durable delete of every SDK, on two nodes.
+mod saved_langs;
 #[path = "sealed_state.rs"]
 mod sealed_state;
 #[path = "shard_restored.rs"]
@@ -2672,6 +2674,11 @@ struct Pair {
 }
 
 async fn pair(wall: Duration, idle: Duration) -> Pair {
+    pair_of(test_actor_wasm(), wall, idle).await
+}
+
+/// [`pair`], of another component.
+async fn pair_of(wasm: &[u8], wall: Duration, idle: Duration) -> Pair {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky = Arc::new(Flaky::new(
         Arc::clone(&shared),
@@ -2679,26 +2686,8 @@ async fn pair(wall: Duration, idle: Duration) -> Pair {
     ));
     let seen_by_a: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let a = node_full(
-        "a",
-        dirs.0.path(),
-        &seen_by_a,
-        idle,
-        "t",
-        test_actor_wasm(),
-        wall,
-    )
-    .await;
-    let b = node_full(
-        "b",
-        dirs.1.path(),
-        &shared,
-        idle,
-        "t",
-        test_actor_wasm(),
-        wall,
-    )
-    .await;
+    let a = node_full("a", dirs.0.path(), &seen_by_a, idle, "t", wasm, wall).await;
+    let b = node_full("b", dirs.1.path(), &shared, idle, "t", wasm, wall).await;
     settle().await;
     Pair {
         a,
