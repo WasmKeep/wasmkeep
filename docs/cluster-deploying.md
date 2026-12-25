@@ -278,6 +278,9 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo \
 - **Rollback** brings back the previous version's rules too. One that
   would make a class more open (`existing` to `open`, say) is refused
   unless `--allow-reopen` is given.
+- **A hold of a sharded map stays until you lift it** (from 0.20): a deploy or rollback
+  that would take `WASMKEEP_SHARD_HOLD` out of a class's configuration by not naming it is
+  refused; `--lift-hold CLASS` does it on purpose.
 - New values drop the class's resident instances at their next event (the
   database is kept, `on-init` does not rerun); rules alone do not. A class
   made `internal` closes its open sockets (1008) at their next message.

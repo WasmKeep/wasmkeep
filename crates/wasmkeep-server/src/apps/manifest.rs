@@ -87,6 +87,9 @@ pub struct Changes {
     /// `(class, values)`: replaces the class's configuration (`None`, or
     /// no values, removes it).
     pub config: Vec<(String, Option<Vars>)>,
+    /// The classes whose hold of sharded maps (`WASMKEEP_SHARD_HOLD`) this lifts on
+    /// purpose. A deploy that would lift another's is refused.
+    pub lift_hold: std::collections::BTreeSet<String>,
     /// `(class, names)`: replaces the names the class requires among its
     /// values (ADR 0016); empty removes them.
     pub requires: Vec<(String, std::collections::BTreeSet<String>)>,

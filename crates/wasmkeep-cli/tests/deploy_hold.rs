@@ -89,15 +89,92 @@ const FLAGS_HOLD: [&str; 5] = [
     "kv=hold.env",
 ];
 
-/// The file is the whole version, and it does not name the hold.
+fn refused((done, said): (bool, String)) {
+    assert!(!done, "{said}");
+    for words in [
+        "class kv holds the sharded maps users",
+        "WASMKEEP_SHARD_HOLD=users",
+        "Nothing was written",
+        "--lift-hold kv",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+}
+
+/// The file is the whole version. It does not name the hold, which was set with
+/// flags: before 0.20 such a deploy lifted it, with one line in its plan.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_deploy_from_a_file_without_the_hold_lifts_it() {
+async fn a_deploy_from_a_file_without_the_hold_is_refused() {
     let app = App::new().await;
     app.hold_with_flags();
+    refused(app.deploy(&[]));
+    // Nothing changed: the version with the hold is the current one still.
+    let again = app.good(&FLAGS_HOLD);
+    assert!(
+        again.contains("unchanged") || again.contains("nothing changed"),
+        "{again}"
+    );
+    // A class that goes takes its hold with it.
+    let kv = "[classes.kv]\ncomponent = \"c.wasm\"\n";
+    let path = app.dir.path().join("wasmkeep.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace(kv, "")).unwrap();
+    refused(app.deploy(&[]));
+
+    // The first way out: the file names it.
+    app.file("config = \"hold.env\"");
+    app.good(&[]);
+    // For another map, or one more: that is said, not left out.
+    std::fs::write(
+        app.dir.path().join("hold.env"),
+        "WASMKEEP_SHARD_HOLD=users,orders\n",
+    )
+    .unwrap();
     let said = app.good(&[]);
+    assert!(
+        said.contains("config kv: WASMKEEP_SHARD_HOLD changed"),
+        "{said}"
+    );
+    // The flag and the value contradict each other.
+    let (done, said) = app.deploy(&["--lift-hold", "kv"]);
+    assert!(!done && said.contains("take that line out"), "{said}");
+    // The second way out.
+    app.file("");
+    let (done, said) = app.deploy(&["--lift-hold", "kw"]);
+    assert!(!done && said.contains("does not have"), "{said}");
+    let said = app.good(&["--lift-hold", "kv"]);
     assert!(
         said.contains("config kv: WASMKEEP_SHARD_HOLD removed"),
         "{said}"
     );
-    assert!(!said.contains("warning"), "{said}");
+    // The same command again, as a script may run it.
+    app.good(&["--lift-hold", "kv"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_with_flags_lifts_the_hold_on_purpose_only() {
+    let app = App::new().await;
+    let flags = |more: &[&'static str]| [&FLAGS_HOLD[..3], more].concat();
+    std::fs::write(
+        app.dir.path().join("hold.env"),
+        "MODE=a\nWASMKEEP_SHARD_HOLD=users\n",
+    )
+    .unwrap();
+    app.hold_with_flags();
+    // Another class, and the hold is kept, as before.
+    app.good(&flags(&["--access", "other=open"]));
+    std::fs::write(app.dir.path().join("mode.env"), "MODE=b\n").unwrap();
+    refused(app.deploy(&flags(&["--config", "kv=mode.env"])));
+    refused(app.deploy(&flags(&["--config", "kv="])));
+    // Back to the version before the hold, and forward again.
+    app.good(&flags(&["--access", "other=internal"]));
+    let said = app.good(&flags(&["--lift-hold", "kv"]));
+    assert!(
+        said.contains("config kv: WASMKEEP_SHARD_HOLD removed"),
+        "{said}"
+    );
+    assert!(!said.contains("MODE"), "the rest is kept: {said}");
+    app.good(&flags(&["--config", "kv=hold.env"]));
+    refused(app.deploy(&flags(&["--rollback"])));
+    app.good(&flags(&["--rollback", "--lift-hold", "kv"]));
 }

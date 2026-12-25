@@ -4,6 +4,12 @@
 
 ### Breaking changes
 
+- **A deploy no longer lifts the hold of a sharded map by leaving it out.** While a class has
+  `WASMKEEP_SHARD_HOLD`, a deploy or rollback to a version that does not name it is refused and changes
+  nothing: from the file or with flags, for example one that CI runs in the middle of a repair. Name the hold
+  in the class's configuration, or lift it with the new `--lift-hold CLASS`. A script that lifted it by
+  leaving it out needs that flag ([after a
+  restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 - **Errors in Rust keep the text of the actor that refused:** `Forbidden` and `Conflict` of
   `shard::Error`, `Full`, `Forbidden` and `Conflict` of `aggregate::Error`, `NotFound` and `Forbidden` of
   `directory::Error`. Write `Forbidden(_)` where you match them. And every `Error` of the clients and

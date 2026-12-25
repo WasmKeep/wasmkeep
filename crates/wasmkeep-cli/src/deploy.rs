@@ -51,6 +51,13 @@ pub(super) struct DeployArgs {
     #[arg(long = "config", value_name = "CLASS=FILE", value_parser = parse_actor)]
     config: Vec<(String, PathBuf)>,
 
+    /// Lift the hold of a class's sharded maps (`WASMKEEP_SHARD_HOLD` in its
+    /// configuration) on purpose, once their `check` is clean. Without it, a deploy or
+    /// rollback to a version that does not name the hold is refused. With flags alone,
+    /// it takes the value out of the configuration that is kept. Repeatable.
+    #[arg(long, value_name = "CLASS")]
+    lift_hold: Vec<String>,
+
     /// Names a class requires among its values, as CLASS=NAME,NAME... (ADR
     /// 0016): while one is not set (by the configuration, the app's secrets
     /// or a node's --env), the class refuses its events with 503 instead of
@@ -377,6 +384,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     parse_bucket(&args.bucket)?;
     // Builds run and files are read before the bucket is opened: a failed
     // build writes nothing. A rollback runs no build (ADR 0026).
+    let lift_hold: std::collections::BTreeSet<String> = args.lift_hold.iter().cloned().collect();
     let mut file_changes = None;
     let mut asset_scan = None;
     let app = match &project {
@@ -398,6 +406,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                     asset_scan = Some(scan);
                 }
                 changes.assets_verify = args.assets_verify;
+                changes.lift_hold = lift_hold.clone();
                 changes.replace_lost = args.replace_lost_version.then(|| args.without.clone());
                 file_changes = Some(changes);
             }
@@ -444,7 +453,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         println!("{tenant}/{name}: the deleted app's tombstone is removed; deploying it anew");
     }
     let deployed = if args.rollback {
-        rt.block_on(app_ref.rollback(args.allow_reopen))
+        rt.block_on(app_ref.rollback_lifting(args.allow_reopen, &lift_hold))
             .map_err(named)?
     } else if let (Some(changes), Some(p)) = (file_changes, &project) {
         // Reads components of either world: the live nodes decide (`wasi3`).
@@ -464,6 +473,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             !(args.actors.is_empty()
                 && args.access.is_empty()
                 && args.config.is_empty()
+                && args.lift_hold.is_empty()
                 && args.requires.is_empty()
                 && args.front.is_none()
                 && !args.no_front
@@ -475,7 +485,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                 && !args.no_assets
                 && !args.assets_verify
                 && !args.replace_lost_version),
-            "nothing to deploy: give --actor, --access, --config, --requires, \
+            "nothing to deploy: give --actor, --access, --config, --lift-hold, --requires, \
              --expire-after-idle, --writes or a front flag (--front, --no-front, --front-config, \
              --front-requires), or --rollback"
         );
@@ -542,6 +552,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             classes: (!classes.is_empty()).then_some(classes),
             access: args.access.clone(),
             config,
+            lift_hold,
             requires: {
                 let mut seen = std::collections::BTreeSet::new();
                 for (class, _) in &args.requires {

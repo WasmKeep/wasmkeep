@@ -362,6 +362,12 @@ file. A rollback that would make a class more open (from a file's
 `internal` back to a flag deploy's `open`, say) is refused without
 `--allow-reopen`.
 
+**The hold of a sharded map is lifted on purpose only** (from 0.20). While the current
+version has `WASMKEEP_SHARD_HOLD` in a class's configuration, a deploy or a rollback to a
+version that does not name it is refused, and changes nothing. Name it in the file that
+`config` gives, or pass `--lift-hold CLASS`
+([after a restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+
 **Builds run commands from the file**, as yourself, as `make` or `npm
 run` would: run `wasmkeep deploy` or `dev` only on a `wasmkeep.toml` you
 would run as a script.
