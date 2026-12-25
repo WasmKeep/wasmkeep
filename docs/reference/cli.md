@@ -554,7 +554,7 @@ Usage: `wasmkeep actor delete [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--wait <WAIT>` | `60` | How long to wait for the delete to be recorded, in seconds (at most 3000: the request expires after an hour) |
 | `--no-wait` |  | Write the request and return at once |
-| `--accept-orphans` |  | Delete the keeper of a sharded map, or a directory, though actors that it names are still there: nobody finds them any more, and their rows stay in the bucket |
+| `--accept-orphans` |  | Delete the keeper of a sharded map, or a directory, though actors that it names are still there: nobody finds them any more, and their rows stay in the bucket. |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 #### `wasmkeep actor restore`

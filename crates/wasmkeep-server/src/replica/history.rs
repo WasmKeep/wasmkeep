@@ -80,6 +80,10 @@ pub enum Error {
     /// Invalid LTX or broken checksum chain: terminal, never retried.
     #[error("corrupt history: {0}")]
     Corrupt(String),
+    /// The database is larger than the caller asked for, in bytes: nothing is wrong
+    /// with it.
+    #[error("the database is larger than {0} bytes")]
+    TooLarge(u64),
     /// SQLite verification failed.
     #[error("export SQLite: {0}")]
     Sql(#[from] wasmkeep_storage::SqlError),
@@ -571,9 +575,10 @@ async fn attempt_from_objects(
             let expected = u64::from(header.commit) * u64::from(header.page_size);
             let present = std::fs::metadata(&path)?.len();
             check_space(scratch.path(), expected.saturating_sub(present))?;
-            restorer
-                .apply(&bytes)
-                .map_err(|e| Error::Corrupt(e.to_string()))?;
+            restorer.apply(&bytes).map_err(|e| match e {
+                wal::RestoreError::TooLarge(most) => Error::TooLarge(most),
+                e => Error::Corrupt(e.to_string()),
+            })?;
         }
     }
     let checksum = restorer

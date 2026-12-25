@@ -522,6 +522,11 @@ fn actor_delete_writes_its_request_and_waits_for_it() {
     ));
     rt.block_on(store.put(&segment, PutPayload::from("x")))
         .unwrap();
+    // That is no history that says what the actor is.
+    let e = super::actor_delete_on(&delete_args(&["--no-wait"]), open, poll).unwrap_err();
+    assert!(e.to_string().contains("could not be checked"), "{e}");
+    assert_eq!(keys_of(&store).len(), 1);
+    let delete_args = |more: &[&str]| delete_args(&[&["--accept-orphans"], more].concat());
     super::actor_delete_on(&delete_args(&["--no-wait"]), open, poll).unwrap();
     // The request, and `control/changed` rewritten after it, so nodes
     // list it within a period (ADR 0014, amendment of 2026-11-14).
@@ -1595,7 +1600,8 @@ fn stable_id_actor_delete_timeout_finish_recreate_resume() {
         .unwrap();
     let open = || Ok((store.clone(), "wk".into()));
     let poll = std::time::Duration::ZERO;
-    assert!(super::actor_delete_on(&delete_args(&["--wait", "0"]), open, poll).is_err());
+    let args = delete_args(&["--accept-orphans", "--wait", "0"]);
+    assert!(super::actor_delete_on(&args, open, poll).is_err());
     let request = keys_of(&store)
         .into_iter()
         .find(|k| k.contains("/deletes/"))
@@ -2753,7 +2759,8 @@ fn actor_delete_sends_a_request_without_an_answer_again() {
         });
         let open = || Ok((std::sync::Arc::clone(&store), "wk".to_owned()));
         let poll = std::time::Duration::from_millis(20);
-        let asked = super::actor_delete_on(&delete_args(&["--no-wait"]), open, poll);
+        let args = delete_args(&["--accept-orphans", "--no-wait"]);
+        let asked = super::actor_delete_on(&args, open, poll);
         let requests = keys_of(&inner)
             .iter()
             .filter(|k| k.contains("/deletes/"))

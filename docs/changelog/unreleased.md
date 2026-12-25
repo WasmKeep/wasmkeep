@@ -153,7 +153,7 @@
   any more, though its rows stay in the bucket. Delete the actors they name first, or
   the whole app with `wasmkeep app delete`. `--accept-orphans` deletes one all the same:
   add it to a script that relies on that, or that deletes many ordinary actors, since
-  the command now reads each one first
+  the command now reads each one first, and refuses one that it cannot read
   ([deleting one actor](../cluster-operations.md#deleting-one-actor)).
 - Every option of `wasmkeep --help` says what it does. About 30 of them, in `backup`,
   `feed`, `actor` and `deploy`, said nothing.

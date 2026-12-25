@@ -14,12 +14,12 @@ use wasmkeep_runtime::ActorAddress;
 use wasmkeep_server::history::{self, Opener, Point};
 use wasmkeep_storage::{ActorDb, SqlValue};
 
-/// The most that is read of an actor's history to see what it is. A directory has
-/// 4,096 entries of 2 KiB at most, and a keeper less: whatever is larger is
-/// neither, and costs a listing.
-const SMALL: u64 = 16 << 20;
-/// The largest database made of that.
+/// The largest database that is looked into. A directory has 4,096 entries of 2 KiB at
+/// most, and a keeper less: whatever is larger is neither.
 const DATABASE: u64 = 64 << 20;
+/// A history that takes a moment to read, which is said first. And one that no delete
+/// leaves: an actor with that much is there.
+const SMALL: u64 = 16 << 20;
 /// Actors looked at together.
 const TOGETHER: usize = 16;
 
@@ -41,8 +41,8 @@ enum Finds {
 }
 
 /// Refuses the delete of `actor` if others that are still there are found by it.
-/// What cannot be read is said, and refuses nothing: the delete needs no key and
-/// no right to read.
+/// So is one that cannot be read: a delete is for good, and `--accept-orphans` does
+/// without the look.
 pub(crate) async fn check(
     store: &Store,
     root: &StateRoot,
@@ -53,13 +53,12 @@ pub(crate) async fn check(
     let (what, found) = match look(store, root, secrets, actor).await {
         Ok(None) => return Ok(()),
         Ok(Some(found)) => found,
-        Err(e) => {
-            eprintln!(
-                "warning: not checked whether {shown} is the keeper of a sharded map or a \
-                 directory, whose shards or other actors nobody finds without it: {e:#}"
-            );
-            return Ok(());
-        }
+        Err(e) => bail!(
+            "it could not be checked whether {shown} is the keeper of a sharded map or a \
+             directory, whose shards or other actors nobody finds without it: {e:#}. Nothing was \
+             changed. Try again, with --secrets-key for an app that is encrypted in the bucket; \
+             --accept-orphans deletes it without this check"
+        ),
     };
     bail!(
         "{shown} is {what}, and {found}: without {shown} nobody finds it any more, \
@@ -92,20 +91,35 @@ impl Bucket<'_> {
         &self,
         actor: &ActorAddress,
     ) -> anyhow::Result<Option<(&'static str, String)>> {
-        let Some((_, finds)) = self.read(actor, finds).await? else {
+        let read = self.size(actor).await?;
+        if read > SMALL {
+            eprintln!(
+                "Reading {} MiB of the actor's history, to see whether others are found by it \
+                 (--accept-orphans does without)",
+                read >> 20
+            );
+        }
+        let Some((_, Some(finds))) = self.read(actor, finds).await? else {
             return Ok(None);
         };
-        let shards = matches!(finds, Some(Finds::Shards));
-        let (what, named) = match finds {
-            None => return Ok(None),
-            Some(Finds::Shards) => ("the keeper of a sharded map", self.shards(actor).await?),
-            Some(Finds::Named(named)) => ("a directory", named),
+        let (what, mut named) = match finds {
+            Finds::Shards => ("the keeper of a sharded map", None),
+            Finds::Named(named) => ("a directory", Some(named)),
         };
-        // Before the history: a restore that ends in between shows there.
-        if let Some(name) = self.brought_back(actor, shards, &named).await? {
+        // It goes, and is not missed.
+        let own = format!("{}/{}", actor.class(), actor.name());
+        if let Some(named) = &mut named {
+            named.retain(|name| *name != own);
+        }
+        // The requests before any history: a restore that ends in between shows there.
+        if let Some(name) = self.brought_back(actor, named.as_deref()).await? {
             let waits = format!("a restore that brings back {name} has not ended yet");
             return Ok(Some((what, waits)));
         }
+        let named = match named {
+            Some(named) => named,
+            None => self.shards(actor).await?,
+        };
         let there = futures_util::stream::iter(named)
             .map(|name| async move {
                 let there = self.is_there(actor.tenant(), &name).await?;
@@ -118,16 +132,15 @@ impl Bucket<'_> {
         Ok(there.map(|name| (what, format!("{name} is still there"))))
     }
 
-    /// One with a pending restore, of the shards of the keeper `actor`, also one whose
-    /// history is all gone, or of the actors `named` by a directory.
+    /// One with a pending restore, of the actors `named` by a directory, or (`None`) of
+    /// the shards of the keeper `actor`, also one whose history is all gone.
     async fn brought_back(
         &self,
         actor: &ActorAddress,
-        shards: bool,
-        named: &[String],
+        named: Option<&[String]>,
     ) -> anyhow::Result<Option<String>> {
         let keys = ObjectStoreBucket::new(self.store.clone(), self.root.prefix().to_owned());
-        if shards {
+        let Some(named) = named else {
             let class = actor.class();
             let names: Vec<_> = pending_restores(&keys, self.root, class)
                 .await?
@@ -135,7 +148,7 @@ impl Bucket<'_> {
                 .collect();
             let shards = crate::actor_list::shards_of(&names, actor.name()).0;
             return Ok(shards.first().map(|(_, name)| format!("{class}/{name}")));
-        }
+        };
         let classes = named.iter().filter_map(|name| name.split_once('/'));
         let classes: std::collections::BTreeSet<_> = classes.map(|(class, _)| class).collect();
         for class in classes {
@@ -187,10 +200,12 @@ impl Bucket<'_> {
         let Ok(actor) = ActorAddress::new(tenant, class, name) else {
             return Ok(false);
         };
-        if self.size(&actor).await? == 0 {
-            return Ok(false);
+        match self.size(&actor).await? {
+            0 => return Ok(false),
+            // Too large to be a delete's.
+            size if size > SMALL => return Ok(true),
+            _ => {}
         }
-        // Too large to be a delete's.
         let read = self.read(&actor, |_| Ok(())).await?;
         Ok(read.is_none_or(|(deleted, ())| !deleted))
     }
@@ -210,15 +225,12 @@ impl Bucket<'_> {
     }
 
     /// What `read` finds in the actor's database, and whether a delete left it.
-    /// `None`: the history is too large to be read for this.
+    /// `None`: the database is larger than [`DATABASE`].
     async fn read<T: Send + 'static>(
         &self,
         actor: &ActorAddress,
         read: impl FnOnce(&mut ActorDb) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<Option<(bool, T)>> {
-        if self.size(actor).await? > SMALL {
-            return Ok(None);
-        }
         let scratch = wasmkeep_cli::backup::ActorScratch::new()?;
         let temp = scratch.tempdir()?;
         let storage = wasmkeep_storage::Storage::new(
@@ -236,8 +248,11 @@ impl Bucket<'_> {
         }
         let point = Point::Head;
         let export =
-            history::export_raw_with(self.store, &self.opener, actor, point, &path, DATABASE)
-                .await?;
+            history::export_raw_with(self.store, &self.opener, actor, point, &path, DATABASE).await;
+        let export = match export {
+            Err(history::Error::TooLarge(_)) => return Ok(None),
+            export => export?,
+        };
         let opened = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let mut db = storage.open(&class, &name)?;
             let (label, head) = (export.verification.replaced.as_deref(), export.position);
@@ -280,7 +295,12 @@ fn finds(db: &mut ActorDb) -> anyhow::Result<Option<Finds>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use object_store::{ObjectStoreExt as _, memory::InMemory};
+    use futures_util::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        memory::InMemory,
+    };
     use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
 
     const KEEPER: &str = "CREATE TABLE wasmkeep_shard_keeper (id INTEGER)";
@@ -453,6 +473,179 @@ mod tests {
         }
     }
 
+    /// A directory that changes often has more than a small actor's history to read:
+    /// it is read all the same. One with a database larger than any directory is not one.
+    #[tokio::test]
+    async fn a_busy_directory_is_read_whatever_its_history_weighs() {
+        let store: Store = std::sync::Arc::new(InMemory::new());
+        let named = "INSERT INTO wasmkeep_directory_entries VALUES ('kv/users.0')";
+        put(&store, "users.0", &["CREATE TABLE t (a)"], false).await;
+        let sql = [MAP, MAP_ROW, ENTRIES, named, "CREATE TABLE pad (a)"];
+        let (mut db, _dir) = put(&store, "busy", &sql, false).await;
+        // 12 MiB that do not compress, written over: 24 MiB of segments.
+        for txid in 2..=3 {
+            db.exec("DELETE FROM pad", &[]).unwrap();
+            db.exec("INSERT INTO pad VALUES (randomblob(12 << 20))", &[])
+                .unwrap();
+            let changes = db.take_changes().unwrap().unwrap();
+            let ltx = changes.to_ltx(txid, txid, 100).unwrap();
+            let segment = segment_key(&Segment {
+                id: SegmentId {
+                    generation: 1,
+                    txid,
+                },
+                parent_generation: 1,
+            });
+            store.put(&at("busy", &segment), ltx.into()).await.unwrap();
+        }
+        let why = refused(&store, "busy").await.unwrap();
+        assert!(why.contains("kv/users.0 is still there"), "{why}");
+        let mut sql = vec![MAP, MAP_ROW, ENTRIES, named, "CREATE TABLE pad (a)"];
+        sql.extend(["INSERT INTO pad VALUES (zeroblob(10 << 20))"; 7]);
+        put(&store, "large", &sql, false).await;
+        assert_eq!(refused(&store, "large").await, None);
+    }
+
+    /// A directory may name itself: that alone keeps nobody else from being found.
+    #[tokio::test]
+    async fn a_directory_that_names_itself_can_be_deleted() {
+        let store: Store = std::sync::Arc::new(InMemory::new());
+        let named = "INSERT INTO wasmkeep_directory_entries VALUES ('kv/me'), ('kv/users.0')";
+        put(&store, "me", &[MAP, MAP_ROW, ENTRIES, named], false).await;
+        assert_eq!(refused(&store, "me").await, None);
+        put(&store, "users.0", &["CREATE TABLE t (a)"], false).await;
+        let why = refused(&store, "me").await.unwrap();
+        assert!(why.contains("kv/users.0 is still there"), "{why}");
+    }
+
+    /// A bucket where a restore of `kv/users.1` ends right after the first listing of
+    /// the class's history, or of its requests, whichever comes first.
+    #[derive(Debug)]
+    struct EndsAfterAListing {
+        inner: InMemory,
+        /// The request, and the object that the restore writes.
+        ends: std::sync::Arc<std::sync::Mutex<Option<(Key, Key, bytes::Bytes)>>>,
+    }
+    impl std::fmt::Display for EndsAfterAListing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("EndsAfterAListing")
+        }
+    }
+    impl EndsAfterAListing {
+        fn listed(
+            &self,
+            prefix: Option<&Key>,
+            found: BoxStream<'static, object_store::Result<ObjectMeta>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let of_the_class = prefix.is_some_and(|p| {
+                p.as_ref().ends_with("/actors/kv") || p.as_ref().ends_with("/restores/kv")
+            });
+            let ends = of_the_class.then(|| self.ends.lock().unwrap().take());
+            let Some((request, object, body)) = ends.flatten() else {
+                return found;
+            };
+            let inner = self.inner.clone();
+            futures_util::stream::once(async move {
+                let found: Vec<_> = found.collect().await;
+                inner.put(&object, body.into()).await.unwrap();
+                inner.delete(&request).await.unwrap();
+                futures_util::stream::iter(found)
+            })
+            .flatten()
+            .boxed()
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for EndsAfterAListing {
+        async fn put_opts(
+            &self,
+            at: &Key,
+            body: PutPayload,
+            options: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(at, body, options).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            at: &Key,
+            options: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(at, options).await
+        }
+        async fn get_opts(&self, at: &Key, options: GetOptions) -> object_store::Result<GetResult> {
+            self.inner.get_opts(at, options).await
+        }
+        fn delete_stream(
+            &self,
+            keys: BoxStream<'static, object_store::Result<Key>>,
+        ) -> BoxStream<'static, object_store::Result<Key>> {
+            self.inner.delete_stream(keys)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Key>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.listed(prefix, self.inner.list(prefix))
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Key>,
+            offset: &Key,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.listed(prefix, self.inner.list_with_offset(prefix, offset))
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Key>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Key,
+            to: &Key,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A restore that ends while the guard looks shows in one of its two listings: the
+    /// requests are listed first.
+    #[tokio::test]
+    async fn a_restore_that_ends_between_the_listings_is_seen() {
+        let ends = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let bucket = EndsAfterAListing {
+            inner: InMemory::new(),
+            ends: std::sync::Arc::clone(&ends),
+        };
+        let store: Store = std::sync::Arc::new(bucket);
+        put(&store, "users", &[KEEPER, KEEPER_ROW], false).await;
+        // What the restore writes: made here, and taken away again.
+        put(&store, "users.1", &["CREATE TABLE t (a)"], false).await;
+        let object = at(
+            "users.1",
+            &snapshot_key(SegmentId {
+                generation: 1,
+                txid: 1,
+            }),
+        );
+        let body = store.get(&object).await.unwrap().bytes().await.unwrap();
+        store.delete(&object).await.unwrap();
+        let relative = StateRoot::new("", "t", "a");
+        let id = "0123456789abcdef";
+        let key = wasmkeep_cluster::control::checked_restore_key(&relative, "kv", "users.1", id);
+        let request = Key::from(root().whole(&key.unwrap()));
+        store.put(&request, "".into()).await.unwrap();
+        *ends.lock().unwrap() = Some((request, object, body));
+        let actor = ActorAddress::new("t", "kv", "users").unwrap();
+        let none = wasmkeep_cli::SecretsKeyArgs::default();
+        let checked = check(&store, &root(), &none, &actor).await;
+        let why = checked.unwrap_err().to_string();
+        assert!(why.contains("kv/users.1"), "{why}");
+        assert!(ends.lock().unwrap().is_none(), "nothing ended meanwhile");
+    }
+
     /// An older snapshot counts for nothing: it is not read.
     #[tokio::test]
     async fn only_what_a_restore_reads_counts() {
@@ -488,7 +681,10 @@ mod tests {
         store.put(&broken, "x".into()).await.unwrap();
         let broken = ActorAddress::new("t", "kv", "broken").unwrap();
         let none = wasmkeep_cli::SecretsKeyArgs::default();
-        assert!(look(&store, &root(), &none, &broken).await.is_err());
-        check(&store, &root(), &none, &broken).await.unwrap();
+        let refused = check(&store, &root(), &none, &broken).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("could not be checked"), "{why}");
+        assert!(why.contains("--accept-orphans"), "{why}");
+        assert!(why.contains("Nothing was changed"), "{why}");
     }
 }

@@ -83,7 +83,7 @@ pub(super) struct DeleteArgs {
 
     /// Delete the keeper of a sharded map, or a directory, though actors that it
     /// names are still there: nobody finds them any more, and their rows stay in
-    /// the bucket.
+    /// the bucket. Also an actor of which it could not be read whether it is one.
     #[arg(long)]
     accept_orphans: bool,
 
