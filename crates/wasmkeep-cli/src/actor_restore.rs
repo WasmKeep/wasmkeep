@@ -467,7 +467,7 @@ async fn execute(
     // Before the request: whatever fails from here on, a node may carry it out.
     println!("Operation ID: {id}");
     let filed = async {
-        keys.create_request(&key, request.encode())
+        crate::file_request(&keys, &key, &request.encode())
             .await
             .context("writing the restore request")?;
         app_ref.check_not_deleted().await?;
