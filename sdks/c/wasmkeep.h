@@ -91,8 +91,8 @@ int64_t wk_exec_v(const char *sql, const wk_value *params, size_t n);
 #define wk_exec(sql, ...) wk_exec_v((sql), WK_PARAMS(__VA_ARGS__))
 
 /* Like wk_exec, but returns only once the write is durable (replicated to
- * the cluster's bucket, or fsynced on a single node). Not inside a
- * transaction. */
+ * the cluster's bucket, or fsynced on a single node). Inside a transaction it
+ * takes only COMMIT (or END), which makes the whole transaction durable. */
 int64_t wk_exec_durable_v(const char *sql, const wk_value *params, size_t n);
 #define wk_exec_durable(sql, ...) wk_exec_durable_v((sql), WK_PARAMS(__VA_ARGS__))
 

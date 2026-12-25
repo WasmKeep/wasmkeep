@@ -100,8 +100,9 @@ pub fn exec(sql: [*:0]const u8, params: anytype) Error!i64 {
 }
 
 /// Like `exec`, but returns only once the write is durable (replicated to
-/// the cluster's bucket, or fsynced on a single node). Not inside a
-/// transaction.
+/// the cluster's bucket, or fsynced on a single node). Inside a transaction
+/// it takes only `COMMIT` (or `END`), which makes the whole transaction
+/// durable.
 pub fn execDurable(sql: [*:0]const u8, params: anytype) Error!i64 {
     const values = toValues(params);
     const n = c.wk_exec_durable_v(sql, &values, values.len);

@@ -80,7 +80,7 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
 | `@export("actor_init")`, `@export("actor_alarm")` | End them with `finish(try f())`. A failure fails the event, which is tried again |
 | `@export("actor_fetch")` | `answer(try handle(request()))`. A failure is logged and answers 500 `actor error`, without its text |
 | `exec(sql, params)` | Rows changed; fails with `Error` (`kind`, `message`) |
-| `exec_durable(sql, params)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Not inside a transaction |
+| `exec_durable(sql, params)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Inside a transaction it takes only `COMMIT` |
 | `query(sql, params)` | `Rows`: `len()`, `columns()`, `is_null`, `int`, `real`, `text`, `blob`, each `(row, column)`. Valid until the event ends |
 | `query_int(sql, params)` | First column of the first row |
 | `.Null`, `.Int(i)`, `.Real(f)`, `.Text(s)`, `.Blob(bytes)` | Parameters |
