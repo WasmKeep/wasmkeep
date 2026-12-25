@@ -906,7 +906,9 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
     use wasmkeep_cluster::upgrade::{self, Finalize};
     use wasmkeep_server::apps::{Changes, Writes};
     let this = upgrade::this_minor().unwrap();
-    let before = this.previous().unwrap();
+    // An older floor than this is not taken over: at that version itself there
+    // is nothing left to raise.
+    let before = this.previous().unwrap().max(floor::OLDEST);
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     // The app as the upgrade before this one left it: finalized at the
     // previous minor version, on the recorded-head format, its markers
@@ -926,6 +928,16 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
         .await
         .unwrap();
     markers_cleaned(&shared, "default", "shop").await;
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&shared), "");
+    let floor = async || {
+        let read = shared.get(&"formats/default/shop/floor".into()).await;
+        read.unwrap().bytes().await.unwrap()
+    };
+    assert_eq!(
+        floor().await,
+        floor::encode(before),
+        "as the fixture left it"
+    );
     let rt = deploy_runtime();
     let app = AppRef::new(Arc::clone(&shared), "", "default", "shop");
     let strict = app
@@ -958,11 +970,20 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
     }
     assert_eq!(app.current().await.unwrap().unwrap(), strict.current);
     // The finalize, as `wasmkeep cluster upgrade finalize --yes` writes it.
-    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&shared), "");
+    // No deploy and no node's start raised it: only an operator does.
+    assert_eq!(
+        floor().await,
+        floor::encode(before),
+        "raised without a finalize"
+    );
     let (now, horizon) = (now_ms(), super::upgrade::horizon());
     assert_eq!(
         upgrade::finalize_write(&bucket, "default", "shop", this, now, horizon).await,
-        Ok(Finalize::Raise(Some(before), this))
+        Ok(if before < this {
+            Finalize::Raise(Some(before), this)
+        } else {
+            Finalize::Already(this)
+        })
     );
     // Finalized, every node announcing the word, the gate open: a class
     // still strict names no witness.
