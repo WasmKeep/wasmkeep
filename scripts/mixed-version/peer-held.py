@@ -60,6 +60,7 @@ STEADY = 9        # actors written to through every node, from start to end
 RATE = 4.0        # writes a second of each actor
 PER_CASE = 2      # actors of each case of a kill
 LEAST_TAIL = 3    # writes that must be on the witness alone, for each of them
+SETUPS = 5        # tries to get them there before the owner is killed
 
 
 def say(kind, text=''):
@@ -490,15 +491,27 @@ def tail_on_witness(c, owner, actors):
     holds: {actor: ids}. The uploads are kept back between two writes of those
     actors, so that a write is of the tail or in the bucket, never in doubt."""
     proxy = c.proxy[owner]
-    if not all([c.writers[a].pause() for a in actors]):
-        raise Stop(f'a write to {actors} does not end')
-    time.sleep(0.4)  # what they wrote is uploaded
-    passed, dropped = proxy.passed, proxy.dropped
-    proxy.holding = True
-    since = time.time()
-    for actor in actors:
-        c.writers[actor].going.set()
-    enough = until(lambda: all(len(c.load.acknowledged(a, since)) >= LEAST_TAIL for a in actors), 1.9, 0.02)
+    for go in range(1, SETUPS + 1):
+        if not all([c.writers[a].pause() for a in actors]):
+            raise Stop(f'a write to {actors} does not end')
+        time.sleep(0.4)  # what they wrote is uploaded
+        passed, dropped = proxy.passed, proxy.dropped
+        proxy.holding = True
+        since = time.time()
+        for actor in actors:
+            c.writers[actor].going.set()
+        enough = until(lambda since=since: all(len(c.load.acknowledged(a, since)) >= LEAST_TAIL for a in actors), 1.9, 0.02)
+        if enough or go == SETUPS:
+            break
+        # A witness whose disk stood still acknowledges nothing for a moment, on
+        # a busy machine. Nobody is killed yet: the uploads go on, and the tail
+        # is made again once the level is back.
+        short = ', '.join(f'{a} {len(c.load.acknowledged(a, since))}' for a in actors)
+        proxy.holding = False
+        say('NOTE', f'peer-held: no tail of {LEAST_TAIL} for each actor yet ({short}); made again ({go} of {SETUPS - 1})')
+        if not until(lambda: proxy.kept == 0, 10, 0.05):
+            raise Stop(f'the proxy of {owner} still keeps {proxy.kept} writes that it was to send on')
+        time.sleep(3)
     c.child[owner].kill()
     c.child[owner].wait()
     leaked = proxy.passed - passed
