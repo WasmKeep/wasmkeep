@@ -521,8 +521,7 @@ impl Cluster {
     /// or an operator's fence, or a deletion. This process stops at once
     /// (ADR 0020, section 1), through the same path as a twin found by the
     /// listing: holds dropped without releasing, `wasmkeep serve` exits.
-    fn node_lease_lost(&self, cause: wasmkeep_cluster::node_lease::LostCause) {
-        self.invalidate_node_lease(false);
+    pub(super) fn node_lease_lost(&self, cause: wasmkeep_cluster::node_lease::LostCause) {
         let stopped = Stopped::of(cause);
         let then = match stopped {
             Stopped::Fenced => {
@@ -547,10 +546,12 @@ impl Cluster {
             "this node's lease ({}) was replaced by another writer: {then}",
             self.node_key()
         ));
+        // Why first: whoever sees the lease end counts what it gives up by this.
+        self.identity.send_replace(verdict.clone());
+        self.invalidate_node_lease(false);
         if let Identity::Taken(_, why) = &verdict {
             tracing::error!("{why}");
         }
-        self.identity.send_replace(verdict);
     }
 
     /// A clean stop's last write: the node lease made locally invalid

@@ -702,6 +702,29 @@ async fn a_new_node_id_waits_ttl_plus_grace_too() {
     assert!(text.starts_with("wasmkeep-node 3\nlive "), "{text}");
 }
 
+/// Whoever sees the lease of a replaced node end finds why: what is given up then is
+/// counted as `lost_lease`, not as a lapse.
+#[tokio::test]
+async fn a_replaced_lease_says_so_before_it_ends() {
+    for _ in 0..20 {
+        let a = node("a");
+        a.validity.set_until(Some(now_ms() + 60_000));
+        let seen = Arc::clone(&a);
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let looking = Arc::clone(&started);
+        let look = std::thread::spawn(move || {
+            looking.wait();
+            while seen.node_lease_valid() {
+                std::hint::spin_loop();
+            }
+            seen.identity_taken()
+        });
+        started.wait();
+        a.node_lease_lost(wasmkeep_cluster::node_lease::LostCause::Fenced);
+        assert!(look.join().unwrap(), "the lease ended without a reason");
+    }
+}
+
 fn node(id: &str) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     Cluster::new(
