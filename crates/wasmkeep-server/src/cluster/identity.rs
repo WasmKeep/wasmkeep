@@ -292,9 +292,10 @@ impl Cluster {
         if let Identity::Taken(_, why) = &verdict {
             tracing::error!("{why}");
         }
+        self.identity.send_replace(verdict);
         // The other process may take this id's actors: stop acting now,
         // without releasing anything.
-        self.lose_node_id(verdict);
+        self.invalidate_node_lease(false);
     }
 
     /// Waits for the node id check; `Err` (why) if another process runs

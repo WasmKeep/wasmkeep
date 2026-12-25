@@ -300,7 +300,9 @@ reads only the three lease lines.
   every hold at once, without releasing anything, as for a twin,
   and `wasmkeep serve` exits at once with a non-zero status: no connection
   drain, no releases, no `released` write (the fence, or the other
-  instance, already frees the records). A supervisor restarts it (systemd
+  instance, already frees the records). A release under way when it finds
+  out sends no further request; one already on the wire may still land,
+  which is safe by the ordering given for a release after a lapse below. A supervisor restarts it (systemd
   `Restart=on-failure`, as the deployment guides set); the new process
   goes through the start check.
 - **A lease that only ran out** (the bucket unreachable for longer than

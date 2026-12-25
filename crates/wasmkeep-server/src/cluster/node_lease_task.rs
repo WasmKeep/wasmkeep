@@ -517,20 +517,6 @@ impl Cluster {
         self.idle_passes.end_all_armed();
     }
 
-    /// This process's node id is lost for good, for the reason `verdict`: every hold is
-    /// dropped without a release, and then whoever waits for this ([`Self::identity_lost`])
-    /// stops the node. In this order: a stop that began before the holds are gone would
-    /// release them one by one. The reason can be read before they go: what sees the lease
-    /// end counts what it gives up by it.
-    pub(super) fn lose_node_id(&self, verdict: Identity) {
-        self.identity.send_if_modified(|identity| {
-            *identity = verdict;
-            false
-        });
-        self.invalidate_node_lease(false);
-        self.identity.send_modify(|_| ());
-    }
-
     /// Another writer replaced this node's lease object: a twin, a peer's
     /// or an operator's fence, or a deletion. This process stops at once
     /// (ADR 0020, section 1), through the same path as a twin found by the
@@ -560,7 +546,10 @@ impl Cluster {
             "this node's lease ({}) was replaced by another writer: {then}",
             self.node_key()
         ));
-        self.lose_node_id(verdict.clone());
+        // Why first: whoever sees the lease end counts what it gives up by this, and a
+        // stop that begins in between releases nothing ([`Self::send_release`]).
+        self.identity.send_replace(verdict.clone());
+        self.invalidate_node_lease(false);
         if let Identity::Taken(_, why) = &verdict {
             tracing::error!("{why}");
         }

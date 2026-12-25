@@ -405,7 +405,16 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
             || !inner.has_peer_held_class()
             || named.counted(&cluster);
         let state = match (left, any_peer) {
-            (0, _) if cluster.nothing_pending() && witness_empty && counted => DrainState::Drained,
+            // Nor once its lease was replaced: it dropped its holds without
+            // releasing them.
+            (0, _)
+                if cluster.nothing_pending()
+                    && witness_empty
+                    && counted
+                    && !cluster.identity_taken() =>
+            {
+                DrainState::Drained
+            }
             (0, _) => DrainState::Draining,
             (_, true) => DrainState::Draining,
             (_, false) => DrainState::Stuck,
