@@ -25,6 +25,10 @@ What --do can do, SECONDS after the start:
     all             clean stops of all three together; all started again at once
     allkill X       that, and SIGKILL of X one second after it was ready
 
+No flush that is to be cut begins from 80 s before a clean stop to 45 s after its
+time, since a stop with such an event running, or with its upload cut within 40 s, is
+not complete. A time with ! after it ("2040! all") lets them go on beside that stop.
+
 Just before each action on a node, actors.jsonl gets, for every actor it holds, what
 the bucket has of its history (the snapshots, the oldest and the newest segment, with
 their times). actions.jsonl gets the time of each step. leases.jsonl
@@ -70,6 +74,8 @@ class Load:
     def __init__(self, args, logs):
         self.args, self.begun, self.end = args, time.monotonic(), time.monotonic() + args.seconds
         self.targets = [f"{args.nodes[n]}:{args.http}" for n in "abc"]
+        # When clean stops are due that such an event would spoil.
+        self.stops = [float(at) for at, what, *_ in (d.split() for d in args.do) if what[0] in "sa" and not at.endswith("!")]
         self.logs = {c: Log(logs / f"{c}.log") for c, _ in LEDGERS}
         self.logs.update({c: Log(logs / f"{c}.log") for c in FLUSHERS})
 
@@ -121,13 +127,16 @@ class Load:
         durable. Once in two and a half minutes the event is cut in the middle of its flush, and
         the next one writes nothing itself: what it says is about the cut one's write."""
         name, log = f"f{index}", self.logs[class_]
-        node, n = index % 3, 0
+        node, n, due, look = index % 3, 0, False, False
         client = Client(self.targets[node])
         await asyncio.sleep(index)
         while time.monotonic() < self.end - 35:
             n += 1
-            cut = n % 120 == 20
-            op = f"{'cut' if cut else 'look' if n % 120 == 21 else 'flush'}-{index}-{n}"
+            since = time.monotonic() - self.begun
+            due = due or n % 120 == 20
+            cut = due and not any(at - 80 < since < at + 45 for at in self.stops)
+            op = f"{'cut' if cut else 'look' if look else 'flush'}-{index}-{n}"
+            due, look = due and not cut, cut
             log.line("sent", name, op)
             status, _, body = await client.ask("POST", class_, f"{name}/flush?n={0 if op.startswith('look') else 1}" + (f"&sleep={CUT_MS + n % 7 * 10}" if cut else ""), 40)
             said = re.fullmatch(r"ok:(\d+)", body.strip()) if status == 200 else None
@@ -369,7 +378,7 @@ class Deaths:
     async def run(self):
         for asked in self.args.do:
             at, *words = asked.split()
-            await asyncio.sleep(max(0, self.begun + float(at) - time.monotonic()))
+            await asyncio.sleep(max(0, self.begun + float(at.rstrip("!")) - time.monotonic()))
             self.note("begin", action=" ".join(words))
             await self.one(words)
             self.note("end", action=" ".join(words))

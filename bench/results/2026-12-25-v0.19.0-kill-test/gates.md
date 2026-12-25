@@ -203,8 +203,12 @@ finding about 0.19 on such a bucket, and stays in the results.
 
 The second run, decided on after the first and written down before it starts:
 
-- **The same list of stops, kills and starts and the same load.** It runs alone, after the
-  other cells.
+- **The same list of stops, kills and starts and the same load, but for one thing.** A
+  stop that finds an event of 30 s running, or a flush cut in the 40 s before it, is not
+  complete, by design. In trials the flushes that are to be cut spoiled about half of the
+  stops. None begins now from 80 s before a clean stop to 45 s after its time, except
+  around the last stop of all three nodes (2,040 s), where they go on as before. It runs
+  alone, after the other cells.
 - **A third binary, the final one:** a build of `main` at `d9c63129`, made as the two
   before, its version set to 0.19.0, SHA-256
   `544786ab523abbfed0fa9de0686fa6759a2ccd0737e7ff512075c9fc2777e378`, with guests from its
