@@ -331,6 +331,26 @@ impl MultipartUpload for TrackedUpload {
     }
 }
 
+/// Whether an earlier attempt of one write may have landed, although the call has an
+/// answer: put in a request's extensions (`PutOptions::extensions`), and raised by the
+/// client [`observe`] wraps at each attempt without a definite answer. The store sends
+/// such a request again by itself, and a refusal of the repeat may be of what the first
+/// one wrote.
+#[derive(Debug, Clone, Default)]
+pub struct Doubt(Arc<std::sync::atomic::AtomicBool>);
+
+impl Doubt {
+    pub(crate) fn raise(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether one was raised.
+    #[must_use]
+    pub fn raised(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// `client`, with every mutating HTTP attempt (any method but GET, HEAD and
 /// OPTIONS) recorded in `settle`: answered once a response with a status
 /// other than 5xx, 408 or 429 arrived. Every attempt, a read's too, counts in
@@ -364,6 +384,7 @@ impl HttpService for Observed {
         let body_says = *req.method() == Method::POST
             || (*req.method() == Method::PUT && req.headers().contains_key("x-amz-copy-source"));
         let attempt = self.settle.begin();
+        let doubt = req.extensions().get::<Doubt>().cloned();
         let result = self.inner.execute(req).await;
         self.settle.saw(&result);
         if body_says && result.as_ref().is_ok_and(|r| r.status().is_success()) {
@@ -372,17 +393,22 @@ impl HttpService for Observed {
                     HttpResponseBody::new(Listened {
                         body,
                         attempt: Some(attempt),
+                        doubt,
                         tail: Vec::new(),
                     })
                 })
             });
         }
-        attempt.answered(matches!(&result, Ok(response) if {
+        let answered = matches!(&result, Ok(response) if {
             let status = response.status();
             !(status.is_server_error()
                 || status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::TOO_MANY_REQUESTS)
-        }));
+        });
+        attempt.answered(answered);
+        if let Some(doubt) = doubt.filter(|_| !answered) {
+            doubt.raise();
+        }
         result
     }
 }
@@ -398,20 +424,36 @@ struct Listened {
     body: HttpResponseBody,
     /// Taken at the end, or at the first error; dropped before, it had no answer.
     attempt: Option<Attempt>,
+    /// Raised when it had no answer.
+    doubt: Option<Doubt>,
     tail: Vec<u8>,
 }
 
 impl Listened {
+    /// It ends without an answer.
+    fn unanswered(&mut self) {
+        self.attempt = None;
+        if let Some(doubt) = self.doubt.take() {
+            doubt.raise();
+        }
+    }
+
     fn hears(&mut self, data: &[u8]) {
         let longest = ERRORS.iter().map(|word| word.len()).max().unwrap_or(0);
         self.tail.extend_from_slice(data);
         let says = |word: &&[u8]| self.tail.windows(word.len()).any(|w| w == *word);
         if ERRORS.iter().any(says) {
-            // Dropped: without an answer.
-            self.attempt = None;
+            self.unanswered();
         }
         let read = self.tail.len().saturating_sub(longest - 1);
         self.tail.drain(..read);
+    }
+}
+
+/// Dropped before its end, it had no answer.
+impl Drop for Listened {
+    fn drop(&mut self) {
+        self.unanswered();
     }
 }
 
@@ -431,7 +473,7 @@ impl http_body::Body for Listened {
                     me.hears(data);
                 }
             }
-            Some(Err(_)) => me.attempt = None,
+            Some(Err(_)) => me.unanswered(),
             None => {}
         }
         // Its reader may ask no more once it knows that this was all.
@@ -439,6 +481,7 @@ impl http_body::Body for Listened {
             && let Some(attempt) = me.attempt.take()
         {
             attempt.answered(true);
+            me.doubt = None;
         }
         Poll::Ready(read)
     }
@@ -523,6 +566,41 @@ mod tests {
                 .status(status)
                 .body(object_store::client::HttpResponseBody::from(Vec::new()))
                 .unwrap())
+        }
+    }
+
+    /// The bucket's own client over `Statuses`, as a node's is over the network.
+    #[derive(Debug)]
+    struct Answering(Mutex<Vec<u16>>);
+    impl object_store::client::HttpConnector for Answering {
+        fn connect(&self, _: &object_store::ClientOptions) -> Result<HttpClient> {
+            let statuses = std::mem::take(&mut *self.0.lock().unwrap());
+            let client = HttpClient::new(Statuses(Mutex::new(statuses)));
+            Ok(observe(client, Settle::new()))
+        }
+    }
+
+    /// A write that the client sent twice, and whose second try is refused, may have
+    /// landed with the first: whoever sent it can tell that from a refusal at once.
+    #[tokio::test]
+    async fn a_refusal_after_an_error_is_in_doubt() {
+        for (statuses, doubted) in [(vec![412], false), (vec![503, 412], true)] {
+            let store = object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name("bucket")
+                .with_access_key_id("test")
+                .with_secret_access_key("test")
+                .with_http_connector(Answering(Mutex::new(statuses)))
+                .build()
+                .unwrap();
+            let doubt = Doubt::default();
+            let mut options = PutOptions::from(PutMode::Create);
+            options.extensions.insert(doubt.clone());
+            let sent = store.put_opts(&Path::from("f"), "x".into(), options).await;
+            assert!(
+                matches!(sent, Err(object_store::Error::AlreadyExists { .. })),
+                "{sent:?}"
+            );
+            assert_eq!(doubt.raised(), doubted);
         }
     }
 
@@ -622,7 +700,9 @@ mod tests {
             if copy {
                 request = request.header("x-amz-copy-source", "bucket/other");
             }
+            let doubt = Doubt::default();
             let request = request
+                .extension(doubt.clone())
                 .body(object_store::client::HttpRequestBody::from(Vec::new()))
                 .unwrap();
             let settle = Settle::new();
@@ -633,7 +713,9 @@ mod tests {
                 Ok(read) => assert_eq!((read, breaks), (says.concat().into(), false)),
                 Err(e) => assert_eq!((e.kind(), breaks), (HttpErrorKind::Interrupted, true)),
             }
-            settle.unsettled_ms().is_none()
+            let settled = settle.unsettled_ms().is_none();
+            assert_eq!(doubt.raised(), !settled);
+            settled
         };
         let errors: [&[&str]; 4] = [
             &["<?xml version=\"1.0\"?>\n<Error><Code>AccessDenied</Code></Error>"],
@@ -669,13 +751,17 @@ mod tests {
             HttpClient::new(Says(&["<Done/>"], false)),
             Arc::clone(&settle),
         );
+        let doubt = Doubt::default();
         let request = http::Request::post("http://bucket/key?uploadId=1")
+            .extension(doubt.clone())
             .body(object_store::client::HttpRequestBody::from(Vec::new()))
             .unwrap();
         let answer = client.execute(request).await.unwrap();
         assert!(settle.answered_within(std::time::Duration::from_secs(40)));
+        assert!(!doubt.raised());
         drop(answer);
         assert!(!settle.answered_within(std::time::Duration::from_secs(40)));
+        assert!(doubt.raised());
     }
 
     #[tokio::test]

@@ -391,3 +391,10 @@
   try one again for 20 s and a second more per megabyte. A whole-app restore waits 41 s
   for such a node, so a large first snapshot could land on the restored history
   ([the wait before a restore](../deploy/backup-and-restore.md#what-the-restore-waits-for)).
+- **A server that lost its actor in the middle of a file write no longer writes over the
+  file of the server that has it now.** It took a pause of the first one, or a write that
+  the bucket kept refusing, for longer than the actor's hold lasted.
+- **A file written with a condition is no longer reported as `conflict` when the write
+  itself may have made it.** The bucket had answered it with an error and refused the
+  repeat. It is `unavailable` now: read the file before you write it again
+  ([writing over a file](../files.md#writing-over-a-file)).

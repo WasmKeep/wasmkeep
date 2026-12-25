@@ -9,7 +9,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, PutPayload};
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, Condition, WriteOptions};
-use wasmtime::component::ResourceTable;
+use wasmtime::component::{Resource, ResourceTable};
 
 use super::host::{Caller, Gate};
 use super::*;
@@ -554,7 +554,9 @@ impl ObjectStore for LapseOnWrite {
         location: &StorePath,
         opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        let begun = self.inner.put_multipart_opts(location, opts).await;
+        self.validity.invalidate();
+        begun
     }
 
     async fn get_opts(
@@ -1511,6 +1513,13 @@ struct Late {
     lose: std::sync::Mutex<Option<bool>>,
     /// Every PUT is refused for good, as with a 400.
     refuses: std::sync::atomic::AtomicBool,
+    /// The lease of the caller's node ends while the next look at a file is answered.
+    lapse_at_head: std::sync::Mutex<Option<Arc<crate::cluster::NodeValidity>>>,
+    /// The next PUT waits here first, as in the client's own repeats.
+    waits: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// The next PUT lands and is answered with an error; the client sends it again by
+    /// itself, and gives the answer to that.
+    repeats: std::sync::atomic::AtomicBool,
     heads: std::sync::atomic::AtomicUsize,
 }
 
@@ -1556,6 +1565,18 @@ impl ObjectStore for Late {
                 source: "Server returned non-2xx status code: 400".into(),
             });
         }
+        let waits = self.waits.lock().unwrap().take();
+        if let Some(gate) = waits {
+            gate.acquire().await.unwrap().forget();
+        }
+        let repeats = &self.repeats;
+        if repeats.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let first = self.inner.put_opts(path, body.clone(), options.clone());
+            let _ = first.await;
+            if let Some(doubt) = options.extensions.get::<crate::settle::Doubt>() {
+                doubt.raise();
+            }
+        }
         let lose = self.lose.lock().unwrap().take();
         if lose != Some(false) {
             let done = self.inner.put_opts(path, body, options).await;
@@ -1584,6 +1605,9 @@ impl ObjectStore for Late {
     ) -> object_store::Result<object_store::GetResult> {
         if options.head {
             self.heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(validity) = self.lapse_at_head.lock().unwrap().take() {
+                validity.invalidate();
+            }
         }
         self.inner.get_opts(path, options).await
     }
@@ -1617,9 +1641,116 @@ impl ObjectStore for Late {
 }
 
 fn caller_on(store: &Arc<Late>) -> (tempfile::TempDir, Caller) {
+    caller_under(store, Gate::Free)
+}
+
+fn caller_under(store: &Arc<Late>, gate: Gate) -> (tempfile::TempDir, Caller) {
     let Fixture { _tmp, blobs } = bucket_with(Arc::clone(store) as _, DEFAULT_MAX_FILE);
-    let caller = Caller::new(Some(blobs), Namespace::actor("c", "n", "0"), Gate::Free);
+    let caller = Caller::new(Some(blobs), Namespace::actor("c", "n", "0"), gate);
     (_tmp, caller)
+}
+
+/// A server pauses in the middle of a write: another one takes the actor, writes the
+/// file, and that is acknowledged. The first goes on, finds a version that it did not
+/// know, and does not write over it: its lease is gone.
+#[tokio::test]
+async fn a_former_owner_never_writes_over_the_file_of_the_next() {
+    let store = Arc::new(Late::default());
+    let (view, validity) = LeaseView::lapsable(1);
+    let (_a, a) = caller_under(&store, Gate::Held(view));
+    let (_b, b) = caller_on(&store);
+    a.put("f".into(), b"zero".to_vec(), any()).await.unwrap();
+    b.put("f".into(), b"theirs".to_vec(), any()).await.unwrap();
+    *store.lapse_at_head.lock().unwrap() = Some(validity);
+    let e = a
+        .put("f".into(), b"mine".to_vec(), any())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BlobError::Unavailable(_)), "{e:?}");
+    assert_eq!(b.get("f".into()).await.unwrap().unwrap().1, b"theirs");
+}
+
+/// A write that is under way when the lease ends, the client's own repeats included, is
+/// given up: whatever its condition is.
+#[tokio::test]
+async fn a_write_under_way_when_the_lease_ends_is_given_up() {
+    let store = Arc::new(Late::default());
+    for (name, condition) in [("f", Condition::Any), ("g", Condition::Absent)] {
+        let (view, validity) = LeaseView::lapsable(1);
+        let (_a, a) = caller_under(&store, Gate::Held(view));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.waits.lock().unwrap() = Some(Arc::clone(&gate));
+        let write = opts(None, condition);
+        let mut going = std::pin::pin!(a.put(name.into(), b"mine".to_vec(), write));
+        let soon = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, &mut going).await.is_err());
+        validity.invalidate();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), &mut going);
+        let ended = ended.await.expect("it went on past the lease");
+        assert!(matches!(ended, Err(BlobError::Unavailable(_))), "{ended:?}");
+        gate.add_permits(1);
+        tokio::time::sleep(soon).await;
+        assert!(a.get(name.into()).await.unwrap().is_none(), "it landed");
+    }
+}
+
+/// A large file whose upload meets the end of the lease is never completed.
+#[tokio::test]
+async fn a_large_write_stops_at_the_end_of_the_lease() {
+    let (view, validity) = LeaseView::lapsable(1);
+    let store = Arc::new(LapseOnWrite {
+        inner: InMemory::new(),
+        validity,
+    });
+    let f = bucket_with(Arc::clone(&store) as _, DEFAULT_MAX_FILE);
+    let ns = Namespace::actor("c", "n", "0");
+    let mut c = Caller::new(Some(Arc::clone(&f.blobs)), ns.clone(), Gate::Held(view));
+    let mut table = ResourceTable::new();
+    let upload = c.open_write(&mut table, "f".into(), any()).await;
+    let upload = upload.unwrap().unwrap();
+    let borrowed = Resource::new_borrow(upload.rep());
+    let body = c.body(&mut table, &borrowed).unwrap().unwrap();
+    for _ in 0..17 {
+        let stream = table.get_mut(&body).unwrap();
+        stream.ready().await;
+        stream.write_ready().await.unwrap();
+        stream.write(vec![1; 1 << 20].into()).unwrap();
+    }
+    table.delete(body).unwrap();
+    let e = c.finish(&mut table, upload).await.unwrap().unwrap_err();
+    assert!(matches!(e, BlobError::Unavailable(_)), "{e:?}");
+    assert!(f.blobs.head(&ns, "f").await.unwrap().is_none(), "completed");
+}
+
+/// A write that creates a file, or replaces a named version, lands with an error for an
+/// answer, and the client's own repeat is refused: that is no conflict, and is not told as
+/// one. A refusal of the first try is.
+#[tokio::test]
+async fn a_repeat_refused_for_what_the_first_try_wrote_is_no_conflict() {
+    let store = Arc::new(Late::default());
+    let (_tmp, c) = caller_on(&store);
+    let repeats = || {
+        store
+            .repeats
+            .store(true, std::sync::atomic::Ordering::SeqCst)
+    };
+    repeats();
+    let absent = || opts(None, Condition::Absent);
+    let e = c.put("f".into(), b"x".to_vec(), absent()).await;
+    assert!(
+        matches!(&e, Err(BlobError::Unavailable(why)) if why.contains("may have landed")),
+        "{e:?}"
+    );
+    let info = c.head("f".into()).await.unwrap().unwrap();
+    let e = c.put("f".into(), b"x".to_vec(), absent()).await;
+    assert!(matches!(e, Err(BlobError::Conflict)), "{e:?}");
+    repeats();
+    let over = opts(None, Condition::Etag(info.etag.clone()));
+    let e = c.put("f".into(), b"y".to_vec(), over).await;
+    assert!(matches!(e, Err(BlobError::Unavailable(_))), "{e:?}");
+    let over = opts(None, Condition::Etag(info.etag));
+    let e = c.put("f".into(), b"z".to_vec(), over).await;
+    assert!(matches!(e, Err(BlobError::Conflict)), "{e:?}");
 }
 
 /// ADR 0030, amendment of 2026-12-24: once a write over a file was acknowledged, no copy
