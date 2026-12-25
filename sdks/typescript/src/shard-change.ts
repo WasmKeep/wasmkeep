@@ -253,8 +253,12 @@ function progress(env: Env, r: ChangeRow, now: bigint): Next {
     saveChange(env, r);
     return 'continue';
 }
-function send(env: Env, r: ChangeRow, page: Page): Progress | undefined {
+/** `'emptying'`: a cleanup began on the copy and did not end: what is left of it
+ * is not a copy of anything. */
+function send(env: Env, r: ChangeRow, page: Page): Progress | 'emptying' | undefined {
     const a = callOrFail(env, peer(r), 'page', encodePage(page));
+    if (a?.status === 409 && new TextDecoder().decode(a.body).startsWith('emptying:'))
+        return 'emptying';
     if (a?.status !== 200)
         return;
     try {
@@ -283,6 +287,8 @@ function walk(env: Env, store: Store, config: Config, r: ChangeRow, now: bigint)
     page.end = more && last ? walkCursor(last.point, last.key) : WALKED;
     page.rows = rows;
     const p = send(env, r, page);
+    if (p === 'emptying')
+        return resetTarget(env, r, now);
     if (!p)
         return failed(env, r, now);
     if (behind(r, p))
@@ -328,6 +334,8 @@ function sendDelta(env: Env, r: ChangeRow, d: DeltaPage, last: bigint, seal: Uin
         return now + 50n;
     Object.assign(page, { after: WALKED, end: WALKED, rows: d.rows, absent: d.absent, last, seal });
     const p = send(env, r, page);
+    if (p === 'emptying')
+        return resetTarget(env, r, now);
     if (!p)
         return failed(env, r, now);
     if (behind(r, p))
@@ -643,6 +651,10 @@ function page(env: Env, store: Store, caller: string, body: Uint8Array): Reply {
     }
     else if (r.side !== 'target' || r.op !== p.op || r.peer !== from || r.lo !== p.lo || r.hi !== p.hi)
         return textReply(409, 'busy: another change holds this shard');
+    // A cleanup has deleted rows of this copy: a page that came late could seal
+    // it with rows missing.
+    if (r.cancel)
+        return textReply(409, 'emptying: a cleanup of this copy has begun');
     // A page of a round older than one this target took (#686) is from a
     // source put back by a restore: nothing of it is applied, and the answer
     // names the newer round so that the source moves past it.
@@ -730,8 +742,20 @@ function targetOpen(env: Env, caller: string, body: Uint8Array): Reply {
         env.setAlarm(now);
     return textReply(200, 'open');
 }
+/** Deletes a batch of an unopened copy; true once none is left. The first one
+ * marks the copy (a target's `cancel`) and takes its seal: with rows missing it
+ * takes no page and opens for nobody, a repair included, until it is emptied. */
+function deleteBatch(db: Db, store: Store, c: Config, r: ChangeRow): boolean {
+    const batch = Math.max(c.cleanRows, 1), n = store.deleteRange(db, r.lo, r.hi, batch);
+    if (n > 0n && !r.cancel) {
+        r.cancel = true;
+        r.sealed = 0n;
+        saveChange(db, r);
+    }
+    return n < BigInt(batch);
+}
 function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
-    const batch = Math.max(c.cleanRows, 1), op = one(body)[0];
+    const op = one(body)[0];
     let r = targetRow(env, caller, op);
     // Ended here: a retry answers once that end is in the bucket, as the first
     // call does, or the source would end a change a restored target still holds.
@@ -745,7 +769,8 @@ function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uin
     if (r) {
         if (r.step === 'open')
             return textReply(409, 'open: an opened range is never dropped');
-        if (store.deleteRange(env, r.lo, r.hi, batch) === BigInt(batch))
+        const row = r;
+        if (!transaction(env, false, db => deleteBatch(db, store, c, row)))
             return { status: 200, body: u64s(0n) };
     }
     const row = r;
@@ -760,7 +785,7 @@ function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uin
  * starts again; answers 1 once done. A target with no row for the change
  * has nothing to empty. Never an opened range. */
 function targetReset(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
-    const batch = Math.max(c.cleanRows, 1), rd = new Reader(body), op = num(rd);
+    const rd = new Reader(body), op = num(rd);
     // The source's new round, after the `op`, from 0.17 (#686).
     const round = rd.u64() ?? 0n;
     let r = targetRow(env, caller, op);
@@ -784,8 +809,9 @@ function targetReset(env: Env, store: Store, c: Config, caller: string, body: Ui
         // old copy, nor an empty range under the old round.
         const row = r;
         const emptied = transaction(env, false, db => {
-            if (store.deleteRange(db, row.lo, row.hi, batch) === BigInt(batch))
+            if (!deleteBatch(db, store, c, row))
                 return false;
+            row.cancel = false;
             row.have = 0n;
             row.cursor = new Uint8Array();
             row.lastId = new Uint8Array();

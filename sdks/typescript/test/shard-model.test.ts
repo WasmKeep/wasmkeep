@@ -409,6 +409,39 @@ test('a target opens only the copy that the source names, and any of a source be
         w.close();
     }
 });
+test('a copy whose cleanup has begun has no seal, takes no page, and is copied again', () => {
+    for (const op of ['drop', 'reset'] as const) {
+        const w = new World(108, 24);
+        try {
+            const source = w.start(split), pages: Uint8Array[] = [];
+            w.script = (_f, _t, o, body) => { if (o === 'page')
+                pages.push(body); return o === 'open' ? 'before' : 'deliver'; };
+            for (let i = 0; i < 2000 && loadChange(w.env(source))?.step !== 'committed'; i++)
+                w.step();
+            const c = loadChange(w.env(source))!, target = c.peer!, copy = () => loadChange(w.env(target))!;
+            assert(copy().step === 'incoming' && copy().sealed === 1n);
+            // The first batch of a cleanup, and its caller is gone.
+            const r = w.deliver(source, target, op, op === 'drop' ? u64s(c.op!) : u64s(c.op!, 2n));
+            assert(r.status === 200 && hex(r.body) === hex(u64s(0n)), 'one batch, not the last');
+            w.env(target).flush();
+            w.restart(target);
+            assert.equal(copy().sealed, 0n, op);
+            assert(rowsOf(w, target).length > 0);
+            const late = w.deliver(source, target, 'page', pages.at(-1)!);
+            assert(late.status === 409 && new TextDecoder().decode(late.body).startsWith('emptying:'));
+            w.hold = 'm';
+            const open: RepairStep = { kind: 'open', shard: 1n, lo: c.lo, hi: c.hi, op: c.op!, version: 2n };
+            assert.equal(w.deliver('driver/main', target, 'repair', encodeStep(open)!).status, 409, 'a repair opened it');
+            w.hold = undefined;
+            // The source sends the copy again, and the change ends.
+            w.finish();
+            assert.equal(w.directory.map.entries.length, 2);
+        }
+        finally {
+            w.close();
+        }
+    }
+});
 test('a cancel is answered only once it is in the bucket', () => {
     for (const step of ['asked', 'copying'] as const) {
         const w = new World(107, 16);
