@@ -1,5 +1,6 @@
-/** Sharding on a directory map (ADR 0049). See kv.defineMapped() for the
- * ready-made store, or implement node.Store for application rows. */
+/** Sharding on a directory map (ADR 0049): `Admin`, and what it reads. The
+ * server side (a shard class) is deprecated in 0.20 and goes in 0.21: deploy the
+ * release's `sharded-kv.wasm`. */
 import * as storage from 'wasmkeep:actor/storage@0.2.0';
 import * as alarms from 'wasmkeep:actor/alarms@0.2.0';
 import { selfAddress } from 'wasmkeep:actor/actors@0.2.0';
@@ -20,7 +21,9 @@ export { HOLD_VAR, HOLD_RECHECK_MS, holdNames, heldIn, heldAnswer } from './shar
 export { NewerError, newerText, NEWER_KEYS, type Newer, type NewerKey } from './shard-newer';
 export { type AsideHow } from './shard-aside';
 export { repairPlan, repairRun, stepText, encodeStep, decodeStep, stepShard, type RepairStep, type Adopt, type RepairIo } from './shard-repair';
+/** @deprecated As `init`. */
 export * as node from './shard-node';
+/** @deprecated As `init`. */
 export { drive, serveWith, serveKeeperWith };
 export type { Env, Db, Dir, Store, Me } from './shard-node';
 function lower(v: Value): WitValue { return v === null ? { tag: 'null' } : typeof v === 'bigint' ? { tag: 'integer', val: v > 0x7fffffffffffffffn ? 0x7fffffffffffffffn : v } : typeof v === 'string' ? { tag: 'text', val: v } : { tag: 'blob', val: v }; }
@@ -52,9 +55,15 @@ export const host: Env = {
     var: name => wkEnv.get(name) ?? undefined,
 };
 export const hostDir: Dir = { create: (a, t) => new Directory(a).create(t), entries: a => new Directory(a).entries(), change: (a, c) => new Directory(a).change(c) };
+/** @deprecated A shard class of your own goes in 0.21, as `kv.defineMapped`:
+ * deploy the release's `sharded-kv.wasm`, or write the class with the Rust SDK. */
 export function init(): void { initWith(host); }
+/** @deprecated As `init`. */
 export function admit(point: bigint) { return admitIn(host, point); }
+/** @deprecated As `init`. */
 export function ranges() { return rangesIn(host); }
+/** @deprecated As `init`. */
 export function serving() { return servingIn(host); }
-/** Return the requested next alarm; combine it with your application's uses. */
+/** Return the requested next alarm; combine it with your application's uses.
+ * @deprecated As `init`. */
 export function onAlarm(store: Store, config: Config = defaultConfig): bigint | undefined { return drive(host, store, config); }

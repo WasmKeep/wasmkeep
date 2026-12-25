@@ -101,6 +101,9 @@ but puts every request through one directory actor. PUT is durable by default;
 this example does not use local-only writes. Lists cover serving ranges once,
 but are not a snapshot across shards.
 
+`POST /admin/cancel?op=N` cancels that change, if the map has not changed yet: `true`, or
+`false` when it is not in progress.
+
 ## After a restore
 
 Before the restored app takes requests, hold the map: deploy the `kv` class

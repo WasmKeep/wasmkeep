@@ -182,7 +182,7 @@ It needs `wit-bindgen` to generate the C declarations.
 The callers of the aggregation tree
 ([ADR 0047](../../docs/adr/0047-aggregation-trees-on-the-directory.md)) and
 the sharded map ([ADR 0049](../../docs/adr/0049-sharding-on-the-directory.md)),
-whose node classes stay Rust or TypeScript: `wk_directory` (a map's
+whose classes are a release's components or Rust (maps), Rust or TypeScript (trees): `wk_directory` (a map's
 lookup), `wk_aggregate` (adds, reads, setup, list, stats), `wk_kv_map` (the
 key-value calls on a sharded map) and `wk_shard_admin` (setup, split,
 merge, boundary moves, status, check, repair and the keeper's policy); and

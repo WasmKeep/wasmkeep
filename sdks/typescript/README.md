@@ -81,7 +81,7 @@ after `npm ci` in `sdks/typescript`).
 | `json(value, status?)` | a JSON response |
 | `caller(req)` | who sent the request: `{ kind: "front" }`, `{ kind: "actor", address }` or `{ kind: "outside" }` (see [Writing a front](#writing-a-front)) |
 | `host(req)`, `scheme(req)`, `unavailable(err)` | the request's authority, `"https"` or `"http"`, and the answer to a failed call (see [Writing a front](#writing-a-front)) |
-| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, `kv.defineMapped()` class and `shard.Admin` ([usage](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
+| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, and `shard.Admin`; the class is a component of the release, `kv.defineMapped()` is deprecated ([usage](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
 | `new kv.Client(class, shards)` | key-value over Rust shard actors: `get`, `getFresh`, `put`, `putWith`, `compareAndSet`, `delete`, `deleteIf`, `list`, `withReadCache` |
 | `new queue.Client("class/name")` | a Rust queue actor: `send`, `sendDelayed`, `sendBatch`, `lease`, `ack`, `retry`, `settle`, `stats`, `deadLetters` |
 | `queue.isDelivery(req)`, `queue.handleDelivery(req, handle)` | answer a queue's push delivery, one outcome per message |
@@ -89,6 +89,11 @@ after `npm ci` in `sdks/typescript`).
 | `http.fetchAll([{ url, ...options }, ...])` | several outbound requests at once, waited for together: one `{ ok: true, response }` or `{ ok: false, error }` per request, in input order ([below](#several-outbound-requests-at-once)) |
 | `db.define({ migrations })`, `new db.Client(address)` | a database kept by one actor: the class's handler and the client (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
 | `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/workflows.md#typescript)) |
+
+**`kv.defineMapped()`, the server side of `shard` and `directory.define()` are deprecated, and go in 0.21.** Deploy
+`sharded-kv.wasm` and `directory.wasm` of a release as classes of the same names, both in one deploy: they keep the map
+and its rows, and `kv.Client` and `shard.Admin` stay as they are
+([how](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/kv-and-queues.md#from-the-typescript-classes-to-the-components)).
 
 **A map whose classes are written in TypeScript does not notice a restore.** After `wasmkeep actor restore` of one
 of its parts, two shards can serve one range. Use the Rust shard and directory classes where that matters: `kv.Client`
@@ -647,7 +652,8 @@ override in your root `package.json`:
 ## Directory (ADR 0040, R1)
 
 Export `directory.define()` from an app-owned internal class, or delegate
-its hooks to `directory.init` and `directory.handle`. Each actor holds one
+its hooks to `directory.init` and `directory.handle`: deprecated, deploy `directory.wasm` of a
+release as that class instead. Each actor holds one
 map. `new directory.Client("class/name")` provides `create`, `lookup`,
 `entries`, `change` (a `kind: "split"` or `kind: "merge"` request), and
 `delete`. `directory.point(key)` accepts bytes or a UTF-8 string.

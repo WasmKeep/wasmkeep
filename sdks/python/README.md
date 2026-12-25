@@ -257,7 +257,7 @@ limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.19.0/e
 ## Aggregation trees and sharded maps
 
 The callers of the scaling patterns (ADR 0047, ADR 0049). The
-node classes stay Rust or TypeScript; these speak their frozen `v1` wire,
+classes are a release's components or Rust (maps), Rust or TypeScript (trees); these speak their frozen `v1` wire,
 and their tests read the shared vectors in
 [`conformance/patterns`](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/conformance/patterns/README.md)
 ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/kv-and-queues.md#python)).

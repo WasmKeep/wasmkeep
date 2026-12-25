@@ -182,6 +182,20 @@ fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), S
                     Err(e) => Err(e.to_string()),
                 }
             }
+            // The change `op` that split or merge answered: `false` once it is
+            // past the point where the map changes, or not in progress.
+            (Method::Post, "/admin/cancel") => {
+                let Some(op) = param(&path, "op").and_then(|v| v.parse::<u64>().ok()) else {
+                    return Ok((400, b"give op as a decimal u64\n".to_vec()));
+                };
+                match admin.cancel(op) {
+                    Ok(cancelled) => text(format!("{cancelled}\n")),
+                    Err(e @ wasmkeep_sdk::shard::Error::Refused(_)) => {
+                        Ok((409, format!("{e}\n").into_bytes()))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             _ => Ok((405, b"use the documented operator method\n".to_vec())),
         };
     }

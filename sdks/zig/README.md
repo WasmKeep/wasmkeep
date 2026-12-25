@@ -143,7 +143,7 @@ wrap the C SDK's callers of the aggregation tree
 ([ADR 0047](https://github.com/WasmKeep/wasmkeep/blob/main/docs/adr/0047-aggregation-trees-on-the-directory.md))
 and the sharded map
 ([ADR 0049](https://github.com/WasmKeep/wasmkeep/blob/main/docs/adr/0049-sharding-on-the-directory.md)),
-whose node classes stay Rust or TypeScript:
+whose classes are a release's components or Rust (maps), Rust or TypeScript (trees):
 
 ```zig
 const admin = wk.shard.Admin.init("kv", "users");

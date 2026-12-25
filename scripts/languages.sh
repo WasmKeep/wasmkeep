@@ -161,6 +161,8 @@ echo '-- crates/wasmkeep-server/tests/guests/ts-fetch'
 (cd crates/wasmkeep-server/tests/guests/ts-fetch && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm run --silent build:starlingmonkey)
 echo '-- crates/wasmkeep-server/tests/guests/files-ts'
 (cd crates/wasmkeep-server/tests/guests/files-ts && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm run --silent build:starlingmonkey)
+echo '-- crates/wasmkeep-server/tests/guests/ts-released'
+(cd crates/wasmkeep-server/tests/guests/ts-released && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build)
 echo '-- bench/channels-room'
 (cd bench/channels-room && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build)
 # Standard Go: componentize-go ($COMPONENTIZE_GO, or on PATH) and Go 1.27.1+

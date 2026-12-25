@@ -1,0 +1,26 @@
+# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "users"
+
+# The map's shards and its keeper: a component of the release, the same in
+# every language. The app's actors call it, nobody from outside.
+[classes.kv]
+component = "sharded-kv.wasm"
+access = "internal"
+
+# The published map: which shard has which keys. From the release too.
+[classes.directory]
+component = "directory.wasm"
+access = "internal"
+
+[classes.app]
+component = "app.wasm"
+build = "./build.sh"
+access = "open"
+watch = ["main.go"]
+
+[dev]
+port = 8080

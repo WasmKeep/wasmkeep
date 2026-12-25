@@ -946,6 +946,7 @@ jobs:
             examples/ts-*/package-lock.json
             examples/react-todos/package-lock.json
             crates/wasmkeep-server/tests/guests/ts-fetch/package-lock.json
+            crates/wasmkeep-server/tests/guests/ts-released/package-lock.json
             bench/channels-room/package-lock.json
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -1067,6 +1068,8 @@ jobs:
           crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
           (cd crates/wasmkeep-server/tests/guests/ts-fetch && npm ci && npm run build && npm run build:starlingmonkey)
           (cd crates/wasmkeep-server/tests/guests/files-ts && npm ci && npm run build && npm run build:starlingmonkey)
+          # A map's classes on released SDKs, from the registry.
+          (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
           for ex in examples/d-*/; do "$ex/build.sh"; done
@@ -1121,7 +1124,7 @@ jobs:
           sdks/python/scripts/package.sh "$RUNNER_TEMP/python-package"
           cp "$RUNNER_TEMP/python-package/counter.wasm" examples/py-counter/counter.wasm
       - name: the counter contract and the chat suite, against every language
-        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --locked
+        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test typescript_to_rust_maps --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test room_langs --locked
       # `flush` and the durable delete of each language: written on one node,
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
@@ -1165,8 +1168,10 @@ jobs:
         run: cargo nextest run -p wasmkeep-server --test big_room --locked --run-ignored only -E 'test(=typescript_big_room_full_window_at_default_budget_starlingmonkey)'
       - name: the todo front, in Rust and in TypeScript, with its actor; the projects wasmkeep new writes
         run: cargo nextest run -p wasmkeep-cli --test todo_front --test new_project --locked
-      - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK
+      - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK, then with the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
+      - name: the sharded examples from their project files, with the components as a release names them
+        run: cargo nextest run -p wasmkeep-cli --test sharded_examples --locked
 
   docs:
     name: docs site

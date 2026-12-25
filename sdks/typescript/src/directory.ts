@@ -135,13 +135,15 @@ function serve(caller: string, op: string, body: Uint8Array): Uint8Array {
     }
 }
 /** Initializes the directory's tables (no map yet). Throws when they are
- * in a form this SDK does not read (`wasmkeep_schema`). */
+ * in a form this SDK does not read (`wasmkeep_schema`).
+ * @deprecated As `define`. */
 export function init(): void {
     ensure(fromStorage(storage), DIRECTORY);
     for (const t of DIRECTORY.tables)
         storage.exec(t.ddl, []);
 }
-/** Trusted inside callers only, including for reads. */
+/** Trusted inside callers only, including for reads.
+ * @deprecated As `define`. */
 export function handle(req: ActorRequest): ActorResponse {
     try {
         const caller = header(req.headers, "x-wasmkeep-caller");
@@ -162,4 +164,7 @@ export function handle(req: ActorRequest): ActorResponse {
         return { status: 500, body: "directory storage failure" };
     }
 }
+/** The directory's class.
+ * @deprecated Goes in 0.21: deploy the release's `directory.wasm` as this class.
+ * It keeps the map. `Client` stays. */
 export function define(): ActorDefinition { return { init, fetch: handle }; }

@@ -180,8 +180,8 @@ jobs:
           }
 
   # The example components a release carries: the counter of the README's
-  # quickstart, and the Rust classes that the key-value, queue and workflow
-  # guides have actors in other languages call, with the third-party
+  # quickstart, and the Rust classes that the key-value (with a map's shards
+  # and directory), queue and workflow guides have actors in other languages call, with the third-party
   # notices of the crates they link (THIRD_PARTY_NOTICES-components.txt);
   # and the same counter in each other Recommended and Supported language,
   # counter-<lang>.wasm, built with the tools and versions of CI's
@@ -234,11 +234,13 @@ jobs:
           # The file in the release, the example's directory, the file
           # cargo writes there. `counter` is the default build (no feature).
           components='
-            counter.wasm           counter           counter
-            kv.wasm                jobs/kv           jobs_kv
-            queue.wasm             jobs/queue        jobs_queue
-            workflows-orders.wasm  workflows/orders  workflows_orders
-            workflows-ledger.wasm  workflows/ledger  workflows_ledger
+            counter.wasm           counter               counter
+            kv.wasm                jobs/kv               jobs_kv
+            queue.wasm             jobs/queue            jobs_queue
+            sharded-kv.wasm        sharded-kv/kv         sharded_kv_kv
+            directory.wasm         sharded-kv/directory  sharded_kv_directory
+            workflows-orders.wasm  workflows/orders      workflows_orders
+            workflows-ledger.wasm  workflows/ledger      workflows_ledger
           '
           # rustup installs what rust-toolchain.toml names, target included,
           # on first use: check that this is the compiler that answers.
@@ -294,7 +296,7 @@ jobs:
           # The runtimes they embed (QuickJS-ng, CPython, TinyGo, wasi-libc,
           # Zig's library, the WASI adapter): their notices, in the same file.
           ./scripts/runtime-notices.sh dist/THIRD_PARTY_NOTICES-components.txt
-          [ "$(ls dist/*.wasm | wc -l)" = 10 ] || { echo "::error::expected ten components"; ls dist; exit 1; }
+          [ "$(ls dist/*.wasm | wc -l)" = 12 ] || { echo "::error::expected twelve components"; ls dist; exit 1; }
           ls -l dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

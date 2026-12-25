@@ -221,7 +221,7 @@ their tests run on the host against a fake one.
 ## Aggregation trees and sharded maps
 
 The callers of the scaling patterns (ADR 0047, ADR 0049). The
-node classes stay Rust or TypeScript; these speak their frozen `v1` wire,
+classes are a release's components or Rust (maps), Rust or TypeScript (trees); these speak their frozen `v1` wire,
 and their tests read the shared vectors in
 [`conformance/patterns`](../../conformance/patterns/README.md).
 

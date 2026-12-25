@@ -439,6 +439,24 @@ async fn zig() {
     let _ = stop.send(());
 }
 
+/// The examples that a guide shows (`examples/ts-sharded-kv`, `npm run build`,
+/// and `examples/go-sharded-kv/build.sh`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn examples_in_typescript_and_go() {
+    for (engine, dir) in [
+        ("typescript", "examples/ts-sharded-kv"),
+        ("tinygo", "examples/go-sharded-kv"),
+    ] {
+        let Some(app) = prebuilt(dir, "app.wasm") else {
+            continue;
+        };
+        let data = tempfile::tempdir().unwrap();
+        let (addr, stop) = start(data.path(), &app).await;
+        map_under_split(engine, addr).await;
+        let _ = stop.send(());
+    }
+}
+
 /// heap_stays_bounded on TinyGo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn go_heap() {

@@ -51,6 +51,11 @@
 
 ### Added
 
+- **A sharded map needs no Rust toolchain.** A release carries its two classes as components:
+  `sharded-kv.wasm` (the shards and their keeper) and `directory.wasm`, signed like the others. An app in
+  TypeScript, Go, Python, C or Zig names them in `wasmkeep.toml`
+  ([how](../kv-and-queues.md#the-map-without-a-rust-toolchain)); `examples/ts-sharded-kv` and
+  `examples/go-sharded-kv` are new.
 - **Python, Go, C and Zig are clients of a big room,** as Rust and TypeScript are: publish into it, read its
   history, and get the page a browser reads (`wasmkeep.room`, `sdks/go/room`, `wk_room_*`, `wk.room`). The
   room's classes and the front stay Rust or TypeScript
@@ -88,6 +93,12 @@
 
 ### Changed
 
+- **The server side of a sharded map is deprecated in TypeScript, and goes in 0.21:** `kv.defineMapped`,
+  `kv.mapped`, `directory.define`, `directory.init`, `directory.handle` and the functions of `shard` for a
+  shard class. Deploy `sharded-kv.wasm` and `directory.wasm` as classes of the same names, both in one
+  deploy: they keep the rows and the map, and go on with a split or a merge in progress. `kv.Client` and
+  `shard.Admin` stay
+  ([from the TypeScript classes](../kv-and-queues.md#from-the-typescript-classes-to-the-components)).
 ### Fixed
 
 - A Zig handler that returned an error sent its name to the caller and logged nothing. The answer is

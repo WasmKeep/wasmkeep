@@ -13,7 +13,7 @@ mod fuel;
 #[path = "support/guests.rs"]
 #[allow(dead_code)]
 mod guests;
-async fn example(suffix: &str) {
+async fn example(suffix: &str, rust_directory: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep=debug")
         .with_test_writer()
@@ -49,7 +49,14 @@ async fn example(suffix: &str) {
         .zip(&paths[1..])
     {
         cfg.access.set(class, wasmkeep_server::Access::Internal);
-        let wasm = std::fs::read(path).unwrap();
+        let wasm = if rust_directory && *class == "directory" {
+            guests::build_guest(
+                "../../examples/sharded-kv/directory",
+                "sharded_kv_directory",
+            )
+        } else {
+            std::fs::read(path).unwrap()
+        };
         classes.push(((*class).into(), guests::compile(&rt, &wasm), wasm));
     }
     let service = ActorService::new(rt, cfg, classes).unwrap();
@@ -144,11 +151,17 @@ async fn example(suffix: &str) {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typescript_big_room() {
-    example("").await;
+    example("", false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typescript_big_room_starlingmonkey() {
-    example("-starlingmonkey").await;
+    example("-starlingmonkey", false).await;
+}
+/// With a release's directory component in place of the example's own class,
+/// which is deprecated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_big_room_on_the_released_directory() {
+    example("", true).await;
 }
 
 /// One node serving the example's front and classes on `data`, at the

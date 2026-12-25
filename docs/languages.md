@@ -623,12 +623,16 @@ tables (it names the column and both types) instead of loading no state
 and overwriting it at the next save. A workflow's step results are
 stored as the code encodes them (a `Stored` value in Rust, JSON in
 TypeScript), which no column type tells apart: keep a workflow class in
-one language. The other SDKs keep no pattern tables of their own.
+one language. A sharded map and a directory are the exception: the Rust classes [take over what the
+TypeScript ones wrote](kv-and-queues.md#from-the-typescript-classes-to-the-components). The other SDKs
+keep no pattern tables of their own.
 
 **The scaling patterns' callers.** The aggregation tree
 ([ADR 0047](adr/0047-aggregation-trees-on-the-directory.md)) and the
-sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) keep their
-node classes (leaf, sum, shard, keeper, directory) in Rust or TypeScript.
+sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) have node classes. Those of a map
+(shard, keeper, directory) are Rust, and a release carries them [as
+components](kv-and-queues.md#the-map-without-a-rust-toolchain): no language needs a class of its own.
+TypeScript has them too, deprecated in 0.20 and gone in 0.21. A tree's (leaf, sum) are Rust or TypeScript.
 The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 (`kv.NewMap` in Go, `kv.MapClient` in Python) and `shard.Admin`
@@ -636,8 +640,8 @@ map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
 the C and Zig SDKs (`wk_directory`, `wk_aggregate`, `wk_kv_map` and
 `wk_shard_admin` in C; `wk.directory`, `wk.aggregate`, `wk.kv.MapClient`
 and `wk.shard.Admin` in Zig: [C](kv-and-queues.md#c),
-[Zig](kv-and-queues.md#zig)). An app in these languages deploys the Rust or
-TypeScript classes as internal classes and calls them; their `v1` wire is
+[Zig](kv-and-queues.md#zig)). An app in these languages deploys the
+classes as internal ones and calls them; their `v1` wire is
 the same from every SDK, the SDKs' tests read the shared vectors
 ([`conformance/patterns`](../conformance/patterns/README.md)), and a front
 in Go, C and Zig passes the same split-under-writes and growing-tree tests

@@ -648,6 +648,12 @@ async fn typescript_tree_drains_a_backlog_at_default_budget() {
     for (class, kind) in [("sum", "fetch"), ("leaf", "fetch"), ("leaf", "alarm")] {
         print_fuel(class, kind);
     }
+    // And the directory is the Rust one from here on, over the map that the
+    // TypeScript one made: a tree's classes stay when that class goes.
+    let directory = guests::build_guest(
+        "../../examples/sharded-kv/directory",
+        "sharded_kv_directory",
+    );
     let server = start_classes(data.path(), [&leaf, &sum, &directory, &rust], 16 << 20).await;
     until(server.addr, "spread-check/tree/1000", "1000,1000").await;
     server.stop().await;

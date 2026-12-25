@@ -24,7 +24,7 @@ How the parts about TypeScript are marked, so that they can go in one step: ever
 -->
 
 <!-- typescript: begin -->
-> **TypeScript.** Shards, keepers and directories can also be written in TypeScript. They move ranges by the
+> **TypeScript.** Shards, keepers and directories can also be written in TypeScript, until 0.21. They move ranges by the
 > same steps, but do not follow every rule of this page. Where they differ, a box like this one or a last
 > column says so, and [Classes in TypeScript](#classes-in-typescript) says what follows from it. Treat
 > Rust classes of an SDK before 0.19 in the same way.
