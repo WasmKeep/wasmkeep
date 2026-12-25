@@ -579,6 +579,12 @@ impl ActorService {
                     Arc::downgrade(witness),
                     Arc::downgrade(&cluster),
                 ));
+                // The writes it alone holds of an owner that is gone, though
+                // nobody calls the actor (amendment of 2026-12-25).
+                tokio::spawn(owed::owed_loop(
+                    Arc::downgrade(&service.inner),
+                    Arc::clone(&cluster),
+                ));
             }
             // Close sockets whose actor this node no longer owns.
             tokio::spawn(socket_owners::close_sockets_at_lapse(

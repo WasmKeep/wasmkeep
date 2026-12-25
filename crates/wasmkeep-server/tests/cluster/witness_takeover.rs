@@ -33,6 +33,8 @@ use super::*;
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 
+#[path = "witness_owed.rs"]
+mod owed;
 #[path = "witness_rewrite.rs"]
 mod rewrite;
 #[path = "witness_sweep.rs"]

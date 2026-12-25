@@ -907,10 +907,14 @@ async fn start_node(
         prefix,
         adjust,
         count_peers,
-        16,
+        INSTANCES.load(Ordering::SeqCst),
     )
     .await
 }
+
+/// The instance pool of a test's nodes, unless the test says otherwise: set
+/// before its first node, for the whole process, as [`leases_run_out`].
+static INSTANCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
 
 /// [`start_node`] with an instance pool of `instances` (16 there): room
 /// for more residents below placement's floor (a fifth of them).
