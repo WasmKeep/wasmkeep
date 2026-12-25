@@ -119,5 +119,64 @@ class KeptBack(unittest.TestCase):
         self.assertEqual(len(self.got), 1)
 
 
+
+class Tail(unittest.TestCase):
+    """The owner is killed only once each actor has its writes on the witness."""
+
+    def setUp(self):
+        test = self
+        self.killed, self.goes, self.slow = [], 0, 1
+
+        class Writer:
+            going = threading.Event()
+
+            def pause(self):
+                return True
+
+        class Proxy:
+            passed = dropped = kept = 0
+            holding = False
+
+        class Load:
+            def acknowledged(self, _actor, since):
+                if since not in test.sinces:
+                    test.sinces.append(since)
+                return set() if len(test.sinces) <= test.slow else {'1', '2', '3'}
+
+        class Child:
+            def kill(self):
+                test.killed.append(len(test.sinces))
+
+            def wait(self):
+                return 0
+
+        class Cluster:
+            proxy, child, load, writers = {'a': Proxy()}, {'a': Child()}, Load(), {'x': Writer()}
+
+            def label(self, node):
+                return node
+
+        self.sinces, self.cluster, self.said = [], Cluster(), []
+        run = HELD['tail_on_witness']
+        self.run_it = lambda: run(self.cluster, 'a', ['x'])
+        names = run.__globals__
+        self.addCleanup(names.update, {'say': names['say'], 'time': names['time']})
+        names['say'] = lambda kind, text='': self.said.append(kind)
+
+        class Quick:
+            time = staticmethod(time.time)
+            monotonic = staticmethod(lambda: time.monotonic() * 20)
+            sleep = staticmethod(lambda s: time.sleep(min(s, 0.01)))
+        names['time'] = Quick
+
+    def test_a_slow_witness_is_asked_again_before_the_kill(self):
+        self.assertEqual(self.run_it(), {'x': {'1', '2', '3'}})
+        self.assertEqual((self.killed, self.said), ([2], ['NOTE', 'PASS']))
+
+    def test_one_that_stays_slow_fails(self):
+        self.slow = 99
+        self.run_it()
+        self.assertEqual((self.killed, self.said[-1], self.said.count('NOTE')), ([5], 'FAIL', 4))
+
 if __name__ == '__main__':
     unittest.main()
