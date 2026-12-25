@@ -193,8 +193,9 @@ impl ShardView {
     }
 }
 
-/// One line of a [`Report`].
+/// One line of a [`Report`]. There can be more kinds in any version.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Line {
     /// No highest shard number was given: the inventory is unknown.
     NoNumber,

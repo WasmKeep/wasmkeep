@@ -21,6 +21,9 @@
 - **A timeout or a limit of 0 for a request out is the default in Rust, TypeScript and Python too:** 10 s
   and 16 MiB. A timeout of 0 failed every request, and a limit of 0 kept nothing of the body in Rust and
   TypeScript: ask for 1 byte where only the status counts.
+- **A `match` on `shard::Line` needs a last arm `_ => ...`** (Rust, sharded maps). It has the variant `NotCompared`
+  more, and it is `#[non_exhaustive]` from now on, so that the next one breaks nothing. In TypeScript, the union has
+  the kind `not-compared` more.
 
 - **A write that may have happened is not `refused` any more.** When a node is lost under a call, the host
   answers with `x-wasmkeep-outcome: unknown`: the request may have run. The clients of key-value stores,
@@ -65,7 +68,7 @@
   you call it again. In the Rust and the TypeScript shards, since 0.12.0.
 - **A `repair` that ends says which ranges it did not compare:** a line `not-compared N RANGE M` in its report, for a
   shard whose class is written in TypeScript or built with an SDK before 0.19. An empty list looked like "nothing is
-  newer". `Line` has that variant more, in the Rust and the TypeScript SDK.
+  newer". In the Rust and the TypeScript SDK.
 - **`Admin::repair` raises the keeper's counters also when `check` is clean.** It left them out if there was nothing
   else to do. A keeper of an SDK before 0.19, or in TypeScript, that had been put back could then give the number of
   a change or of a shard a second time. A Rust keeper of 0.19 is not concerned: it asks for a repair after every
