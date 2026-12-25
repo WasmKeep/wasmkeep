@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **Breaking:** go through the table of the [upgrade page](docs/deploy/upgrading-to-0.19.md) first. `actor restore` needs every node on 0.19 and the actor then waits 31 seconds, names that start with `WASMKEEP_HOST_` are refused, and a single server's data directory no longer joins a cluster by itself.
+- What a restore, a delete, a rollback or a file write answers holds, also when a node or an answer of the bucket is lost at the wrong moment. SQL limits now stop a statement inside one row and one sort.
+- After a clean stop, a node of a cluster of three was ready in 4 seconds instead of 20. `wasmkeep serve --project` puts a project on one server without a bucket.
+- 0.19 is the last version that takes over apps from older ones: finalize each app at 0.19 before you install 0.20.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.18.7 (2026-12-25)
