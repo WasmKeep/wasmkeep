@@ -11,6 +11,9 @@
   `queryInt` end the event, also when there is no row. `wk_try_query_int` and `tryQueryInt` are new and
   return false for both; use them where a row can be missing. In Zig, `queryInt` gives `error.Sql`
   without a row, where it gave 0.
+- **An actor without a hook for WebSockets refuses the connection in TypeScript, Python, C and Zig,**
+  with close code 1008. Such a connection stayed open, and nothing ever answered on it. An actor
+  that only sends needs an open hook that accepts.
 
 ### Added
 

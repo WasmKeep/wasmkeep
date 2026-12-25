@@ -514,7 +514,9 @@ class Actor:
         """The alarm fired. Raising retries it with backoff."""
 
     def websocket_open(self, conn: int, path: str) -> Optional[bool]:
-        """A client connected. Return False (or raise) to refuse it."""
+        """A client connected. Return False (or raise) to refuse it.
+        Without it, connections are accepted when `websocket_message` is
+        overridden, and refused otherwise."""
         return True
 
     def websocket_message(self, conn: int, data: Union[str, bytes]) -> None:
@@ -552,6 +554,11 @@ class Actor:
                 guarded(instance().alarm)
 
             def on_websocket_open(self, conn: int, path: str) -> None:
+                if (
+                    cls.websocket_open is Actor.websocket_open
+                    and cls.websocket_message is Actor.websocket_message
+                ):
+                    raise Err("this actor takes no WebSockets")
                 if guarded(instance().websocket_open, conn, path) is False:
                     raise Err("refused")
 

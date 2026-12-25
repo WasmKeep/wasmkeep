@@ -52,7 +52,7 @@ of 0.57 MB, measured with huge pages on).
 
 | | |
 | --- | --- |
-| Hooks | `init`, `fetch`, `alarm`, `wsOpen` (return false to refuse), `wsMessage`, `wsClose`; all optional. A returned error fails `init`/`alarm` (an alarm is retried) and makes `fetch` answer 500 |
+| Hooks | `init`, `fetch`, `alarm`, `wsOpen` (return false to refuse), `wsMessage`, `wsClose`; all optional. Without `wsOpen`, connections are accepted when `wsMessage` is declared. A returned error fails `init`/`alarm` (an alarm is retried) and makes `fetch` answer 500 |
 | `wk.exec(sql, .{params})`, `wk.execDurable` | Rows changed; `error.Sql` (then `wk.lastError()`, `wk.lastErrorKind()`) |
 | `wk.query(sql, .{params})` | `Rows`: `len()`, `int`, `real`, `text(row, col)`, `column("name")`, `deinit()` |
 | `wk.queryInt(sql, .{params})` | First column of the first row; `error.Sql` also without a row |

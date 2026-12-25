@@ -188,6 +188,16 @@ looked at on 2026-12-24.
 | Lua (via `wit-dylib`) | Cannot export interface functions yet (our world needs `incoming-handler`), and needs Wasm exceptions | Upstream `wit-dylib` progress, Wasm GC/exceptions in WasmKeep |
 | JavaScript via Javy | Produces core modules, not components | Use [TypeScript on QuickJS](#typescript-on-quickjs) instead |
 
+## The same in every language
+
+Each SDK gives the same answers, whatever the language: one script of requests, with one expected
+answer each, is asked of an actor in every language (`crates/wasmkeep-server/tests/languages.rs`).
+Among them:
+
+- An actor without a WebSocket hook refuses the connection. One with only a hook for messages accepts
+  it. (Rust cannot tell a hook left out from one that does nothing: there, accept it in
+  `on_websocket_open`.)
+
 ## Component sizes
 
 The same counter, as built by each example's `build.sh` (sizes on disk; see

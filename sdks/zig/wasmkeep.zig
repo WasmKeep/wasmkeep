@@ -494,6 +494,8 @@ fn isErrorUnion(comptime T: type) bool {
 /// - `pub fn fetch(req: *wk.Request) wk.Response` (or `!wk.Response`).
 /// - `pub fn alarm() void` (or `!void`): the alarm fired.
 /// - `pub fn wsOpen(conn: u64, path: []const u8) bool`: false refuses it.
+///   Without it, connections are accepted when `wsMessage` is declared, and
+///   refused otherwise.
 /// - `pub fn wsMessage(conn: u64, data: []const u8, binary: bool) void`.
 /// - `pub fn wsClose(conn: u64, code: u16, reason: []const u8) void`.
 pub fn actor(comptime T: type) void {

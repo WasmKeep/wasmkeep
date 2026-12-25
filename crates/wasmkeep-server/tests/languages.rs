@@ -510,12 +510,12 @@ fn prebuilt(lang: &str, relative: &str) -> Option<Vec<u8>> {
 const RUST: Sdk = Sdk {
     // No helper: a query gives its rows, or its error.
     lacks: &["int"],
-    drifts: &["zero", "no-websocket"],
+    drifts: &["zero"],
     ..Sdk::new("rust")
 };
 const TYPESCRIPT: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["bad-header", "first", "zero", "no-websocket"],
+    drifts: &["bad-header", "first", "zero"],
     ..Sdk::new("typescript")
 };
 const STARLINGMONKEY: Sdk = Sdk {
@@ -524,7 +524,7 @@ const STARLINGMONKEY: Sdk = Sdk {
 };
 const PYTHON: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["gone", "bad-header", "first", "zero", "why", "no-websocket"],
+    drifts: &["gone", "bad-header", "first", "zero", "why"],
     ..Sdk::new("python")
 };
 const GO: Sdk = Sdk::new("go");
@@ -533,11 +533,11 @@ const GO_STANDARD: Sdk = Sdk {
     ..GO
 };
 const C: Sdk = Sdk {
-    drifts: &["gone", "type", "bad-header", "why", "no-websocket"],
+    drifts: &["gone", "type", "bad-header", "why"],
     ..Sdk::new("c")
 };
 const ZIG: Sdk = Sdk {
-    drifts: &["gone", "fails", "type", "bad-header", "why", "no-websocket"],
+    drifts: &["gone", "fails", "type", "bad-header", "why"],
     ..Sdk::new("zig")
 };
 const D: Sdk = Sdk {

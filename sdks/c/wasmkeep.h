@@ -12,7 +12,7 @@
  *   }
  *
  * Define only the hooks you need; the others have defaults (fetch answers
- * 404, a WebSocket is accepted and ignored). Every hook runs one event at a
+ * 404, a WebSocket is refused). Every hook runs one event at a
  * time per actor: no locks needed.
  *
  * Build: compile wasmkeep.c, wasmkeep_kv.c, wasmkeep_wire.c,
@@ -318,7 +318,8 @@ void wk_http_response_free(wk_http_response *response);
 void wk_init(void);
 wk_response wk_fetch(wk_request *req);
 void wk_alarm(void);
-/* Return false to refuse the connection. */
+/* Return false to refuse the connection. Without it, connections are accepted
+ * when wk_ws_message is defined, and refused otherwise. */
 bool wk_ws_open(uint64_t conn, const char *path);
 void wk_ws_message(uint64_t conn, wk_bytes data, bool binary);
 void wk_ws_close(uint64_t conn, uint16_t code, const char *reason);

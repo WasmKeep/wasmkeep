@@ -69,7 +69,7 @@ same with 64 KiB and with 1 MiB.
 
 | | |
 | --- | --- |
-| Hooks | `wk_init`, `wk_fetch`, `wk_alarm`, `wk_ws_open` (return false to refuse), `wk_ws_message`, `wk_ws_close`; each has a default |
+| Hooks | `wk_init`, `wk_fetch`, `wk_alarm`, `wk_ws_open` (return false to refuse), `wk_ws_message`, `wk_ws_close`; each has a default. Without `wk_ws_open`, connections are accepted when `wk_ws_message` is defined |
 | Parameters | `wk_null()`, `wk_int(i)`, `wk_real(d)`, `wk_text(s)`, `wk_text_n(s, n)`, `wk_blob(p, n)`, passed after the SQL |
 | `wk_exec(sql, ...)`, `wk_exec_durable(sql, ...)` | Rows changed, or -1 (then `wk_error()`, `wk_error_kind()`) |
 | `wk_query(&rows, sql, ...)` | `rows.count`, `wk_get_int` / `wk_get_text` / `wk_get(&rows, row, col)`, `wk_column(&rows, "name")`, then `wk_rows_free` |

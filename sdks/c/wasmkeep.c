@@ -673,16 +673,9 @@ WK_WEAK wk_response wk_fetch(wk_request *req) {
   (void)req;
   return wk_reply_static(404, NULL, "no fetch handler\n", strlen("no fetch handler\n"));
 }
-WK_WEAK bool wk_ws_open(uint64_t conn, const char *path) {
-  (void)conn;
-  (void)path;
-  return true;
-}
-WK_WEAK void wk_ws_message(uint64_t conn, wk_bytes data, bool binary) {
-  (void)conn;
-  (void)data;
-  (void)binary;
-}
+/* NULL when the actor does not define them. */
+WK_WEAK bool wk_ws_open(uint64_t conn, const char *path);
+WK_WEAK void wk_ws_message(uint64_t conn, wk_bytes data, bool binary);
 WK_WEAK void wk_ws_close(uint64_t conn, uint16_t code, const char *reason) {
   (void)conn;
   (void)code;
@@ -703,10 +696,10 @@ bool exports_actor_on_alarm(actor_string_t *err) {
 
 bool exports_actor_on_websocket_open(uint64_t conn, actor_string_t *path, actor_string_t *err) {
   char *p = dup_n(path->ptr, path->len);
-  bool accepted = wk_ws_open(conn, p ? p : "");
+  bool accepted = wk_ws_open ? wk_ws_open(conn, p ? p : "") : wk_ws_message != NULL;
   free(p);
   actor_string_free(path);
-  if (!accepted) actor_string_dup(err, "refused");
+  if (!accepted) actor_string_dup(err, wk_ws_open ? "refused" : "this actor takes no WebSockets");
   return accepted;
 }
 
@@ -714,7 +707,7 @@ void exports_actor_on_websocket_message(uint64_t conn, actor_message_t *msg) {
   bool binary = msg->tag == WASMKEEP_ACTOR_WEBSOCKETS_MESSAGE_BINARY;
   wk_bytes data = binary ? (wk_bytes){(const char *)msg->val.binary.ptr, msg->val.binary.len}
                          : (wk_bytes){(const char *)msg->val.text.ptr, msg->val.text.len};
-  wk_ws_message(conn, data, binary);
+  if (wk_ws_message) wk_ws_message(conn, data, binary);
   actor_message_free(msg);
 }
 
