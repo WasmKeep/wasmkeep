@@ -457,7 +457,7 @@ impl Cluster {
         // Spend only authenticated, well-formed charged proofs, atomically.
         // None uses the forwarded-request 503 path; never fall back to an
         // unchecked exemption when this separate bounded record is full.
-        if charged && !self.seen_ingress.first_use(signed.mac, signed.ts, now_ms()) {
+        if charged && !self.seen_ingress.first_use(signed.mac, signed.ts, now_ms) {
             return None;
         }
         Some((

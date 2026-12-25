@@ -308,29 +308,29 @@ fn a_replay_whose_body_arrives_after_the_window_is_refused() {
     // replay must not take its place.
     let seen = SeenSignatures::default();
     let t = 1_000_000;
-    assert!(seen.first_use([1; 32], t, t));
+    assert!(seen.first_use([1; 32], t, || t));
     // Later traffic expires the original's record.
-    assert!(seen.first_use([2; 32], t + 61_000, t + 61_000));
+    assert!(seen.first_use([2; 32], t + 61_000, || t + 61_000));
     // The replay, signed at t, checked in time, body done at t + 61 s.
-    assert!(!seen.first_use([1; 32], t, t + 61_000));
+    assert!(!seen.first_use([1; 32], t, || t + 61_000));
     // Even at the very edge (expired 1 ms ago).
     let edge = SeenSignatures::default();
-    assert!(edge.first_use([1; 32], t, t));
-    assert!(!edge.first_use([1; 32], t, t + SIGNATURE_WINDOW_MS + 1));
+    assert!(edge.first_use([1; 32], t, || t));
+    assert!(!edge.first_use([1; 32], t, || t + SIGNATURE_WINDOW_MS + 1));
 }
 
 #[test]
 fn a_clock_stepping_back_does_not_revive_a_used_signature() {
     let seen = SeenSignatures::default();
     let t = 1_000_000;
-    assert!(seen.first_use([1; 32], t, t));
+    assert!(seen.first_use([1; 32], t, || t));
     // 70 s later the original's record is dropped...
-    assert!(seen.first_use([2; 32], t + 70_000, t + 70_000));
+    assert!(seen.first_use([2; 32], t + 70_000, || t + 70_000));
     // ...then the clock steps back 30 s: t is inside the window again
     // for verify, but the record is gone, so it must be refused.
-    assert!(!seen.first_use([1; 32], t, t + 40_000));
+    assert!(!seen.first_use([1; 32], t, || t + 40_000));
     // A fresh signature in the stepped-back time still passes.
-    assert!(seen.first_use([3; 32], t + 40_000, t + 40_000));
+    assert!(seen.first_use([3; 32], t + 40_000, || t + 40_000));
 }
 
 #[test]
@@ -345,7 +345,7 @@ fn a_steady_stream_of_calls_is_never_refused() {
             let mut mac = [0u8; 32];
             mac[..4].copy_from_slice(&n.to_le_bytes());
             n += 1;
-            assert!(seen.first_use(mac, ms, ms), "refused at {ms} ms");
+            assert!(seen.first_use(mac, ms, || ms), "refused at {ms} ms");
         }
     }
     assert!(seen.len() <= 5 * (SIGNATURE_WINDOW_MS as usize + 1));
@@ -379,10 +379,10 @@ fn identical_calls_in_one_millisecond_get_distinct_signatures() {
 #[test]
 fn a_full_record_tells_full_from_used() {
     let seen = SeenSignatures::with_cap("control", 2);
-    assert_eq!(seen.spend([1; 32], 1_000, 1_000), Spent::Fresh);
-    assert_eq!(seen.spend([2; 32], 1_000, 1_000), Spent::Fresh);
-    assert_eq!(seen.spend([3; 32], 1_000, 1_000), Spent::Full);
-    assert_eq!(seen.spend([1; 32], 1_000, 1_000), Spent::Used);
+    assert_eq!(seen.spend([1; 32], 1_000, || 1_000), Spent::Fresh);
+    assert_eq!(seen.spend([2; 32], 1_000, || 1_000), Spent::Fresh);
+    assert_eq!(seen.spend([3; 32], 1_000, || 1_000), Spent::Full);
+    assert_eq!(seen.spend([1; 32], 1_000, || 1_000), Spent::Used);
 }
 
 /// The start floor follows this node's clock set back: a node that
@@ -392,13 +392,29 @@ fn a_full_record_tells_full_from_used() {
 fn a_clock_set_back_after_the_start_lowers_the_start_floor() {
     let start = 10_000_000;
     let seen = SeenSignatures::default().started_now(0);
-    assert!(seen.used([1; 32], start - 5, start));
+    assert!(seen.used([1; 32], start - 5, || start));
     // The clock is set back an hour (no signature was spent meanwhile:
     // ahead by more than the window, every one was refused unchecked).
     let now = start - 3_600_000;
-    assert!(!seen.used([2; 32], now, now));
-    assert_eq!(seen.spend([2; 32], now, now), Spent::Fresh);
-    assert_eq!(seen.spend([3; 32], now - 5_000, now), Spent::BeforeStart);
+    assert!(!seen.used([2; 32], now, || now));
+    assert_eq!(seen.spend([2; 32], now, || now), Spent::Fresh);
+    assert_eq!(seen.spend([3; 32], now - 5_000, || now), Spent::BeforeStart);
+}
+
+/// A process that stands still between its two clocks takes no call signed
+/// before its start: the floor may only come out too high for it.
+#[test]
+fn a_pause_between_the_two_clocks_lowers_no_start_floor() {
+    let start = 10_000_000;
+    let began = std::time::Instant::now();
+    let seen = SeenSignatures::default().started_now(0);
+    let paused = || {
+        let now = start + u64::try_from(began.elapsed().as_millis()).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        now
+    };
+    assert!(seen.used([1; 32], start - 5, paused));
+    assert_eq!(seen.spend([1; 32], start - 5, paused), Spent::BeforeStart);
 }
 
 /// A sender whose clock is ahead (by up to the allowed skew) may have
@@ -408,8 +424,11 @@ fn a_clock_set_back_after_the_start_lowers_the_start_floor() {
 fn the_start_floor_covers_a_sender_whose_clock_is_ahead() {
     let start = 10_000_000;
     let seen = SeenSignatures::default().started_now(1_000);
-    assert_eq!(seen.spend([1; 32], start + 500, start), Spent::BeforeStart);
-    assert_eq!(seen.spend([2; 32], start + 1_000, start), Spent::Fresh);
+    assert_eq!(
+        seen.spend([1; 32], start + 500, || start),
+        Spent::BeforeStart
+    );
+    assert_eq!(seen.spend([2; 32], start + 1_000, || start), Spent::Fresh);
 }
 
 /// This node's clock stepping forward after its start moves the floor with
@@ -419,8 +438,11 @@ fn the_start_floor_follows_a_clock_stepping_forward() {
     let start = 10_000_000;
     let seen = SeenSignatures::default().started_now(0);
     let now = start + 10_000;
-    assert_eq!(seen.spend([1; 32], start + 5_000, now), Spent::BeforeStart);
-    assert_eq!(seen.spend([2; 32], now, now), Spent::Fresh);
+    assert_eq!(
+        seen.spend([1; 32], start + 5_000, || now),
+        Spent::BeforeStart
+    );
+    assert_eq!(seen.spend([2; 32], now, || now), Spent::Fresh);
 }
 
 /// The public record tells a cluster-port check that a signature may have
@@ -430,10 +452,10 @@ fn the_start_floor_follows_a_clock_stepping_forward() {
 fn the_public_record_holds_what_it_may_have_forgotten() {
     let seen = SeenSignatures::public();
     let t = 1_000_000;
-    assert_eq!(seen.spend([1; 32], t, t), Spent::Fresh);
+    assert_eq!(seen.spend([1; 32], t, || t), Spent::Fresh);
     assert!(seen.holds(&[1; 32], t));
     let later = t + 2 * SIGNATURE_WINDOW_MS;
-    assert_eq!(seen.spend([2; 32], later, later), Spent::Fresh);
+    assert_eq!(seen.spend([2; 32], later, || later), Spent::Fresh);
     assert_eq!(seen.len(), 1, "the first record was forgotten");
     assert!(
         seen.holds(&[1; 32], t),
@@ -455,10 +477,10 @@ fn a_full_public_record_drops_and_counts() {
     for i in 0..signing::MAX_SEEN_PUBLIC {
         let mut mac = [0u8; 32];
         mac[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        assert_eq!(seen.spend(mac, 1_000, 1_000), Spent::Fresh);
+        assert_eq!(seen.spend(mac, 1_000, || 1_000), Spent::Fresh);
     }
     let before = dropped();
-    assert_eq!(seen.spend([0xff; 32], 1_000, 1_000), Spent::Full);
+    assert_eq!(seen.spend([0xff; 32], 1_000, || 1_000), Spent::Full);
     assert!(dropped() > before);
     assert!(!seen.holds(&[0xff; 32], 1_000));
 }
@@ -466,14 +488,17 @@ fn a_full_public_record_drops_and_counts() {
 #[test]
 fn a_signature_is_accepted_once() {
     let seen = SeenSignatures::default();
-    assert!(seen.first_use([1; 32], 1_000, 1_000));
-    assert!(!seen.first_use([1; 32], 1_000, 1_500), "replayed");
-    assert!(seen.first_use([2; 32], 1_500, 1_500));
+    assert!(seen.first_use([1; 32], 1_000, || 1_000));
+    assert!(!seen.first_use([1; 32], 1_000, || 1_500), "replayed");
+    assert!(seen.first_use([2; 32], 1_500, || 1_500));
     // Remembered until its own timestamp leaves the window (when verify
     // would refuse it anyway), then forgotten.
     let end = 1_000 + SIGNATURE_WINDOW_MS;
-    assert!(!seen.first_use([1; 32], 1_000, end), "still in the window");
-    assert!(seen.first_use([3; 32], end + 1, end + 1));
+    assert!(
+        !seen.first_use([1; 32], 1_000, || end),
+        "still in the window"
+    );
+    assert!(seen.first_use([3; 32], end + 1, || end + 1));
     assert_eq!(seen.len(), 2, "mac 1 expired, 2 and 3 kept");
 }
 
