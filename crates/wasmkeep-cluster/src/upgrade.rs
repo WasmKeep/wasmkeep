@@ -1887,12 +1887,12 @@ async fn holds(
             n.id == id && Minor::of_node_version(&n.version).is_some_and(|v| v >= this)
         })
     };
-    let nodes: Vec<&str> = listed
+    let registered: Vec<&NodeInfo> = listed
         .nodes
         .iter()
         .filter(|n| serves(n, served) && !mine(n))
-        .map(|n| n.id.as_str())
         .collect();
+    let nodes: Vec<&str> = registered.iter().map(|n| n.id.as_str()).collect();
     let unread: Vec<&str> = (listed.unread.iter().map(|(key, _)| key.as_str()))
         .filter(|key| own_key.as_deref() != Some(*key))
         .collect();
@@ -1924,10 +1924,34 @@ async fn holds(
             too_old: None,
         });
     }
+    let on_oldest = |n: &&NodeInfo| Minor::of_node_version(&n.version).is_some_and(|v| v >= oldest);
+    let how = if registered.iter().any(on_oldest) {
+        format!(
+            "A node of {oldest} has served it: run `wasmkeep cluster upgrade finalize` with the \
+             `wasmkeep` of {through}, then install this one again"
+        )
+    } else if !registered.is_empty()
+        && oldest
+            .previous()
+            .is_some_and(|p| floor::in_force(found) < p)
+    {
+        // The version before this one refuses it too (`floor_from_below` there).
+        format!(
+            "{oldest} does not start it either beside those nodes. Go through each minor version \
+             in turn, up to {through}: start it on each, and run `wasmkeep cluster upgrade \
+             finalize` with that version's `wasmkeep`. Or, if those nodes are all released and \
+             will not come back, forget each, start it once on {through} and finalize. Then \
+             install this version again"
+        )
+    } else {
+        format!(
+            "Start it once on {through}, run `wasmkeep cluster upgrade finalize` with that \
+             version's `wasmkeep`, then install this one again"
+        )
+    };
     let why = format!(
         "this version takes over an app from {oldest} on, and this app's upgrade floor is {} \
-         and it has {what}. Start it once on {through}, run `wasmkeep cluster upgrade finalize` \
-         with that version's `wasmkeep`, then install this one again",
+         and it has {what}. {how}",
         found.map_or_else(|| "not set".to_owned(), |f| f.to_string())
     );
     Ok(Age {

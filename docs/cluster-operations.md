@@ -385,8 +385,10 @@ other apps, and tries that one again.
 dormant ones included, and exits with 1 while there is one (`too_old` in
 `--json`). For each:
 
-1. Start it once on 0.19 (0.19.1 or later). An app whose nodes last ran a version before 0.18 goes
-   through each minor version in turn.
+1. Start it once on 0.19 (0.19.1 or later). With a floor below 0.18 and nodes still registered, 0.19
+   refuses it too: go through each minor version in turn, and finalize at each. Or, if those nodes will
+   not come back, remove each released lease with `wasmkeep cluster forget ID`, then start it on 0.19; a
+   fenced lease cannot be removed.
 2. Run `wasmkeep cluster upgrade finalize` with that `wasmkeep`.
 3. Come back to this version.
 

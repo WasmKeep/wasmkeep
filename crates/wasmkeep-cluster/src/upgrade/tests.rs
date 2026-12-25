@@ -1115,10 +1115,16 @@ mod bucket {
                         panic!("{key} {by:?} {left:?}");
                     };
                     let at = left.map_or("not set".into(), |f| f.to_string());
+                    // 0.19 refuses a floor below 0.18 beside a registered node.
+                    let how = if key == "nodes/a" && left != Some(v(0, 18)) {
+                        "Go through each minor version in turn, up to 0.19"
+                    } else {
+                        "Start it once on 0.19"
+                    };
                     assert!(
                         why.contains(says)
                             && why.contains(&format!("upgrade floor is {at} "))
-                            && why.contains("Start it once on 0.19")
+                            && why.contains(how)
                             && why.contains("cluster upgrade finalize"),
                         "{why}"
                     );
@@ -1129,6 +1135,14 @@ mod bucket {
                 }
             }
         }
+        // Served by 0.19 and never finalized: finalize alone is left to do.
+        let b = bucket();
+        b.put_body("nodes/a", FENCED.replace("0.17.0", "0.19.1").into())
+            .await
+            .unwrap();
+        let old = too_old(&b, "acme", "shop", Some(v(0, 9))).await.unwrap();
+        let why = old.too_old.unwrap();
+        assert!(why.contains("A node of 0.19 has served it: run"), "{why}");
         // A deleted app: its tombstone answers.
         let b = bucket();
         b.put_body("apps/acme/shop/deleted", b"x".to_vec())
