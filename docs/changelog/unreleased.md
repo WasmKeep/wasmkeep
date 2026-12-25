@@ -384,3 +384,6 @@
 - **After a pause of the whole process, an actor's code could run on for a moment after the node's lease
   had run out,** and send an outgoing request beside the actor's new node. None of its writes was
   acknowledged.
+- **A node that was started while the one before it still ran could follow it too early,** if that one
+  renewed its lease and stopped between two looks, about 1.5 s apart, of the new one. It now waits in
+  full from the last change that it sees.
