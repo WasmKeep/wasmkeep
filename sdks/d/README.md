@@ -95,6 +95,8 @@ CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 | `reply(status, fmt, ...)`, `replyText(status, text, type)`, `withHeader(r, name, value)` | Responses (`Response`: `status`, `contentType`, `body`, `headers`) |
 | `env(name)` | The class's configuration value or secret, or `null` |
 | `self()` | This actor's `Address` (`tenant`, `class_`, `name`) |
+| `flush()` | Returns once everything committed so far is durable; false on failure (then `lastErrorKind()`) |
+| `deleteSelfDurable()` | Deletes this actor now, returning once the delete is durable; false on failure |
 | `deleteSelf()`, `nowMs()`, `eventAlloc(n)`, `eventCopy(s)` | |
 
 **Memory.** Everything the SDK returns (rows, text, bodies, the bodies of

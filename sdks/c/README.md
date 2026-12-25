@@ -87,7 +87,9 @@ same with 64 KiB and with 1 MiB.
 | `wk_fail(msg)` | Fails the current `init` or `alarm` event (an alarm is retried) |
 | `wk_env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](../../docs/reference/api.md#interface-env)), or `NULL`; kept for the instance's life |
 | `wk_self_address()` | This actor's `wk_address` (`tenant`, `class_name`, `name`; NUL-terminated, kept for the instance's life) |
-| `wk_delete_self()`, `wk_now_ms()` | |
+| `wk_flush()` | Returns once everything committed so far is durable; false on failure (then `wk_error_kind()`) |
+| `wk_delete_self()`, `wk_delete_self_durable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (false on failure) |
+| `wk_now_ms()` | |
 
 Text and blobs read back are `wk_bytes` (pointer and length, not
 NUL-terminated; print with `"%.*s", (int)b.len, b.ptr`), valid until the rows

@@ -9,7 +9,7 @@ use wasmkeep_sdk::headers::Headers;
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
 use wasmkeep_sdk::websockets::{self, SendError};
 use wasmkeep_sdk::{
-    Message, SqlErrorKind, Value, actors, alarms, calls, env, kv, now_ms, params, storage,
+    Message, SqlError, SqlErrorKind, Value, actors, alarms, calls, env, kv, now_ms, params, storage,
 };
 
 fn run(sql: &str) {
@@ -42,6 +42,8 @@ pub fn fill(conn: u64) {
     }
 }
 
+const KEEP: &str = "INSERT INTO t VALUES (hex(randomblob(8)), 'kept')";
+
 /// The script's table, made at its first question and not in `on-init`: the
 /// cluster's golden traces hold the pages this actor writes without it.
 fn table() {
@@ -69,6 +71,42 @@ fn values() -> String {
         blob.len(),
         blob[1]
     )
+}
+
+/// `ran`, or the error as `kind: message`.
+fn said<T>(result: Result<T, SqlError>) -> String {
+    let e = match result {
+        Ok(_) => return "ran".into(),
+        Err(e) => e,
+    };
+    let kind = match e.kind {
+        SqlErrorKind::NotAllowed => "not-allowed",
+        SqlErrorKind::Internal => "internal",
+        _ => "another",
+    };
+    format!("{kind}: {}", e.message)
+}
+
+/// A flush after a write, one inside a transaction, then a write that no
+/// flush covers.
+fn flush() -> String {
+    run(KEEP);
+    let flushed = said(storage::flush());
+    run("BEGIN");
+    let inside = said(storage::flush());
+    run("ROLLBACK");
+    run(KEEP);
+    format!("{flushed} | {inside}")
+}
+
+/// A durable delete inside a transaction, one outside, then a statement.
+fn delete_durable() -> String {
+    run("BEGIN");
+    let inside = said(storage::delete_self_durable());
+    run("ROLLBACK");
+    let deleted = said(storage::delete_self_durable());
+    let after = said(storage::query("SELECT 1", &[]));
+    format!("{inside} | {deleted} | {after}")
 }
 
 fn tx() -> String {
@@ -156,13 +194,15 @@ pub fn serve(request: &IncomingRequest, out: ResponseOutparam, route: &str, url:
         }
         "tx" => tx(),
         "keep" => {
-            run("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')");
+            run(KEEP);
             int("SELECT count(*) FROM t WHERE v = 'kept'").to_string()
         }
         "delete" => {
             storage::delete_self();
             "deleted".into()
         }
+        "flush" => flush(),
+        "delete-durable" => delete_durable(),
         "who" => {
             let a = actors::self_address();
             format!("{}/{}/{}", a.tenant, a.class, a.name)

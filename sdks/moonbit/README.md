@@ -86,6 +86,8 @@ official installer does this, some distribution packages do not.
 | `self_address()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `fetch_url(url, verb~, headers~, body~, timeout_ms~, limit~)` | An outbound HTTP request (`http://` or `https://`; 10 s timeout and 16 MiB kept unless given): a `Fetched` (`status`, `headers`, `body`, `header(name)`); a failure raises `Failure` with its description. A body cut short is a failure (`<url>: incomplete body: ...`) |
 | `KvClient::new(class, shards)`, `QueueClient::new(address)`, `WorkflowClient::new(class)` | The [key-value, queue](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#moonbit) and [workflow](https://github.com/WasmKeep/wasmkeep/blob/main/docs/workflows.md#moonbit) clients; they raise `ClientError` (`Conflict`, `KeyTooLong`, `Unknown`, `Finished`, `CallFailed`, `Refused`) |
+| `flush()` | Returns once everything committed so far is durable |
+| `delete_self_durable()` | Deletes this actor now, returning once the delete is durable |
 | `delete_self()`, `now_ms()` | |
 
 Body reads cache either the complete body or a failure; they never return

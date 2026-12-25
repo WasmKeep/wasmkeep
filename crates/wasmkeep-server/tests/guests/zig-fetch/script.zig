@@ -46,6 +46,40 @@ fn values() !Response {
     });
 }
 
+/// `ran`, or the last error as `kind: message`.
+fn saidOf(buf: []u8, ran: wk.Error!void) []const u8 {
+    ran catch return std.fmt.bufPrint(buf, "{s}: {s}", .{ wk.lastErrorKind(), wk.lastError() }) catch "too long";
+    return "ran";
+}
+
+fn keep() !void {
+    _ = try wk.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')", .{});
+}
+
+/// A flush after a write, one inside a transaction, then a write that no
+/// flush covers.
+fn flush() !Response {
+    var bufs: [2][256]u8 = undefined;
+    try keep();
+    const flushed = saidOf(&bufs[0], wk.flush());
+    _ = try wk.exec("BEGIN", .{});
+    const inside = saidOf(&bufs[1], wk.flush());
+    _ = try wk.exec("ROLLBACK", .{});
+    try keep();
+    return wk.reply(200, "{s} | {s}", .{ flushed, inside });
+}
+
+/// A durable delete inside a transaction, one outside, then a statement.
+fn deleteDurable() !Response {
+    var bufs: [3][256]u8 = undefined;
+    _ = try wk.exec("BEGIN", .{});
+    const inside = saidOf(&bufs[0], wk.deleteSelfDurable());
+    _ = try wk.exec("ROLLBACK", .{});
+    const deleted = saidOf(&bufs[1], wk.deleteSelfDurable());
+    const after = saidOf(&bufs[2], if (wk.exec("SELECT 1", .{})) |_| {} else |e| e);
+    return wk.reply(200, "{s} | {s} | {s}", .{ inside, deleted, after });
+}
+
 fn tx() !Response {
     const count = "SELECT count(*) FROM t WHERE k = 'tx'";
     _ = try wk.exec("BEGIN", .{});
@@ -125,20 +159,20 @@ fn zero(url: [*:0]const u8) Response {
 /// Answers `route` (the path after /sdk/); `url` is the query's.
 pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response {
     const Route = enum {
-        values, syntax, durable, tx, int, keep, delete, who, env, many, alarm, fired,
+        values, syntax, durable, tx, int, keep, delete, flush, @"delete-durable", who, env, many, alarm, fired,
         fails, ttl, @"many-calls", texts, gone, why, zero, first, twice, type, @"bad-header", echo,
     };
     var ok = wk.reply(200, "ok", .{});
     switch (std.meta.stringToEnum(Route, route) orelse return wk.reply(404, "no such route\n", .{})) {
         .values => return values(),
         .syntax => {
-            const said = if (wk.exec("NOT SQL", .{})) |_| "ran" else |_| wk.lastErrorKind();
-            return wk.reply(200, "{s}", .{said});
+            const failed = if (wk.exec("NOT SQL", .{})) |_| "ran" else |_| wk.lastErrorKind();
+            return wk.reply(200, "{s}", .{failed});
         },
         .durable => {
             const n = try wk.execDurable("INSERT INTO t VALUES ('durable', ?)", .{1});
-            const said = if (wk.execDurable("BEGIN", .{})) |_| "began" else |_| "refused";
-            return wk.reply(200, "{d} {s}", .{ n, said });
+            const began = if (wk.execDurable("BEGIN", .{})) |_| "began" else |_| "refused";
+            return wk.reply(200, "{d} {s}", .{ n, began });
         },
         .tx => return tx(),
         .int => {
@@ -148,13 +182,15 @@ pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response 
             return wk.reply(200, "{s} {s} {s}", .{ one, failed, intText(&bufs[2], "SELECT 1 WHERE 0") });
         },
         .keep => {
-            _ = try wk.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')", .{});
+            try keep();
             return wk.reply(200, "{d}", .{try wk.queryInt("SELECT count(*) FROM t WHERE v = 'kept'", .{})});
         },
         .delete => {
             wk.deleteSelf();
             return wk.reply(200, "deleted", .{});
         },
+        .flush => return flush(),
+        .@"delete-durable" => return deleteDurable(),
         .who => {
             const a = wk.selfAddress();
             return wk.reply(200, "{s}/{s}/{s}", .{ a.tenant, a.class, a.name });
@@ -184,11 +220,11 @@ pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response 
             }, &got);
             defer for (&got) |*r| r.deinit();
             var bufs: [3][16]u8 = undefined;
-            var said: [3][]const u8 = undefined;
-            for (&got, &bufs, &said) |*r, *buf, *s| {
+            var answers: [3][]const u8 = undefined;
+            for (&got, &bufs, &answers) |*r, *buf, *s| {
                 s.* = r.errorKind() orelse std.fmt.bufPrint(buf, "{d}", .{r.status()}) catch unreachable;
             }
-            return wk.reply(200, "{s} {s} {s}", .{ said[0], said[1], said[2] });
+            return wk.reply(200, "{s} {s} {s}", .{ answers[0], answers[1], answers[2] });
         },
         .ttl => return ttl(),
         .texts => return texts(),

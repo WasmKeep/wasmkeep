@@ -34,6 +34,40 @@ func kind(_ uint64, err error) string {
 	return "ran"
 }
 
+// said is "ran", or the error as "kind: message".
+func said(err error) string {
+	var failed *wasmkeep.SQLError
+	if errors.As(err, &failed) {
+		return failed.Kind + ": " + failed.Message
+	}
+	return "ran"
+}
+
+func keep() { run("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')") }
+
+// flush is a flush after a write, one inside a transaction, then a write
+// that no flush covers.
+func flush() string {
+	keep()
+	flushed := said(wasmkeep.Flush())
+	run("BEGIN")
+	inside := said(wasmkeep.Flush())
+	run("ROLLBACK")
+	keep()
+	return flushed + " | " + inside
+}
+
+// deleteDurable is a durable delete inside a transaction, one outside, then
+// a statement.
+func deleteDurable() string {
+	run("BEGIN")
+	inside := said(wasmkeep.DeleteSelfDurable())
+	run("ROLLBACK")
+	deleted := said(wasmkeep.DeleteSelfDurable())
+	_, err := wasmkeep.Query("SELECT 1")
+	return inside + " | " + deleted + " | " + said(err)
+}
+
 func why(err error) string {
 	var failed *wasmkeep.SendError
 	switch {
@@ -171,11 +205,15 @@ func script(req *wasmkeep.Request, route, url string) wasmkeep.Response {
 	case "int":
 		return ok(intText("SELECT 7") + " " + intText("NOT SQL") + " " + intText("SELECT 1 WHERE 0"))
 	case "keep":
-		run("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')")
+		keep()
 		return ok(count("SELECT count(*) FROM t WHERE v = 'kept'"))
 	case "delete":
 		wasmkeep.DeleteSelf()
 		return ok("deleted")
+	case "flush":
+		return ok(flush())
+	case "delete-durable":
+		return ok(deleteDurable())
 	case "who":
 		a := wasmkeep.Self()
 		return ok(a.Tenant + "/" + a.Class + "/" + a.Name)

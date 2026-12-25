@@ -60,6 +60,34 @@ func Query(sql string, params ...any) (*Rows, error) {
 // starts a fresh actor.
 func DeleteSelf() { wasmkeep_actor_storage.DeleteSelf() }
 
+// DeleteSelfDurable deletes this actor now, and returns only once the delete
+// is durable: recorded in the bucket when the node has one, the files removed
+// and fsynced when it does not. The next event to its address starts a fresh
+// actor. Later storage calls in the same event are refused with
+// "not-allowed". The error is an [*SQLError]: "not-allowed" inside a
+// transaction (nothing changed), "internal" when the delete is not known to
+// be durable (it may still land; calling it again is safe).
+func DeleteSelfDurable() error {
+	if r := wasmkeep_actor_storage.DeleteSelfDurable(); r.IsErr() {
+		return sqlError(r.Err())
+	}
+	return nil
+}
+
+// Flush returns once every write this actor committed before the call is
+// durable (in the bucket when the node has one, else fsynced locally),
+// without running a statement. The error is an [*SQLError]: "not-allowed"
+// inside a transaction (use ExecDurable("COMMIT")), "internal" when those
+// writes are not known to be durable: fail the request. A message starting
+// `not durable: still uploading` means that they stay committed here and
+// usually become durable soon after.
+func Flush() error {
+	if r := wasmkeep_actor_storage.Flush(); r.IsErr() {
+		return sqlError(r.Err())
+	}
+	return nil
+}
+
 // sqlErrorKinds is the host's sql-error-kind cases, in the WIT's order.
 var sqlErrorKinds = [...]string{"syntax", "constraint", "bind", "multiple-statements", "quota-exceeded", "not-allowed", "internal"}
 

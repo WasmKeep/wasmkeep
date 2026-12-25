@@ -42,6 +42,11 @@
 
 ### Added
 
+- **Python, Go, C, Zig, D and MoonBit have `flush` and a durable delete** (`storage.flush` and
+  `storage.delete_self_durable`, `Flush` and `DeleteSelfDurable`, `wk_flush` and
+  `wk_delete_self_durable`, ...), as Rust and TypeScript do. After either, what it covers survives the loss
+  of the node ([what saved means](../what-saved-means.md#flush-earlier-commits),
+  [#1067](https://github.com/WasmKeep/wasmkeep/issues/1067)).
 - **Python, Go, C and Zig call several actors at once** (`actors.call_many`, `wasmkeep.CallMany`,
   `wk_call_many`, `wk.callMany`; at most 16), as Rust and TypeScript do. Their listing of a sharded map
   asks 16 shards at once with it, instead of one after the other

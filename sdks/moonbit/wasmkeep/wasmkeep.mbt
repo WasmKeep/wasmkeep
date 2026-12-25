@@ -351,6 +351,33 @@ pub fn delete_self() -> Unit {
   @storage.delete_self()
 }
 
+///|
+/// Deletes this actor now, and returns only once the delete is durable:
+/// recorded in the bucket when the node has one, the files removed and
+/// fsynced when it does not. Later storage calls in the same event raise
+/// `not-allowed`. Raises `Failure("<kind>: <message>")`: `not-allowed` inside
+/// a transaction (nothing changed), `internal` when the delete is not known
+/// to be durable (it may still land; calling it again is safe).
+pub fn delete_self_durable() -> Unit raise {
+  if @storage.delete_self_durable() is Err(e) {
+    raise sql_failure(e)
+  }
+}
+
+///|
+/// Returns once every write this actor committed before the call is durable
+/// (in the bucket when the node has one, else fsynced locally), without
+/// running a statement. Raises `Failure("<kind>: <message>")`: `not-allowed`
+/// inside a transaction (use `exec_durable("COMMIT")`), `internal` when those
+/// writes are not known to be durable: fail the request. A message that
+/// starts `not durable: still uploading` means that they stay committed here
+/// and usually become durable soon after.
+pub fn flush() -> Unit raise {
+  if @storage.flush() is Err(e) {
+    raise sql_failure(e)
+  }
+}
+
 // ------------------------------------------------------------------ alarms
 
 ///|

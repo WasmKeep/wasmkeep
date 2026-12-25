@@ -58,6 +58,39 @@ static wk_response values(void) {
   return out;
 }
 
+/* `ran`, or the last error as `kind: message`. */
+static void said(char out[256], bool ran) {
+  if (ran) snprintf(out, 256, "ran");
+  else snprintf(out, 256, "%s: %s", wk_error_kind(), wk_error());
+}
+
+static void keep(void) { must(wk_exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')")); }
+
+/* A flush after a write, one inside a transaction, then a write that no
+ * flush covers. */
+static wk_response flush(void) {
+  char flushed[256], inside[256];
+  keep();
+  said(flushed, wk_flush());
+  must(wk_exec("BEGIN"));
+  said(inside, wk_flush());
+  must(wk_exec("ROLLBACK"));
+  keep();
+  return wk_reply(200, "%s | %s", flushed, inside);
+}
+
+/* A durable delete inside a transaction, one outside, then a statement. */
+static wk_response delete_durable(void) {
+  char inside[256], deleted[256], after[256];
+  wk_rows r;
+  must(wk_exec("BEGIN"));
+  said(inside, wk_delete_self_durable());
+  must(wk_exec("ROLLBACK"));
+  said(deleted, wk_delete_self_durable());
+  said(after, wk_query(&r, "SELECT 1"));
+  return wk_reply(200, "%s | %s | %s", inside, deleted, after);
+}
+
 static wk_response tx(void) {
   const char *count = "SELECT count(*) FROM t WHERE k = 'tx'";
   must(wk_exec("BEGIN"));
@@ -181,13 +214,15 @@ wk_response script(wk_request *req, const char *route, const char *url) {
     return wk_reply(200, "%s %s %s", one, failed, none);
   }
   if (is(route, "keep")) {
-    must(wk_exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')"));
+    keep();
     return wk_reply(200, "%lld", (long long)wk_query_int("SELECT count(*) FROM t WHERE v = 'kept'"));
   }
   if (is(route, "delete")) {
     wk_delete_self();
     return wk_reply(200, "deleted");
   }
+  if (is(route, "flush")) return flush();
+  if (is(route, "delete-durable")) return delete_durable();
   if (is(route, "who")) {
     wk_address a = wk_self_address();
     return wk_reply(200, "%s/%s/%s", a.tenant, a.class_name, a.name);

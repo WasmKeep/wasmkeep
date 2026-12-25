@@ -176,6 +176,20 @@ int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n) {
 
 void wk_delete_self(void) { wasmkeep_actor_storage_delete_self(); }
 
+bool wk_delete_self_durable(void) {
+  wasmkeep_actor_storage_sql_error_t err;
+  if (wasmkeep_actor_storage_delete_self_durable(&err)) return true;
+  sql_failed(&err);
+  return false;
+}
+
+bool wk_flush(void) {
+  wasmkeep_actor_storage_sql_error_t err;
+  if (wasmkeep_actor_storage_flush(&err)) return true;
+  sql_failed(&err);
+  return false;
+}
+
 static char *dup_str(const actor_string_t *s) {
   char *out = malloc(s->len + 1);
   if (!out) abort();
