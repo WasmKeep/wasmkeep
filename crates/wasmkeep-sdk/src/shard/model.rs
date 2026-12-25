@@ -307,6 +307,10 @@ pub(super) struct World {
     running: RefCell<Vec<String>>,
     /// How often the directory was put back.
     dir_restores: Cell<u64>,
+    /// The highest change that a shard had seen when the directory was put back last,
+    /// and what an operator has accepted since.
+    line: Cell<u64>,
+    accepted: RefCell<Vec<super::newer::Newer>>,
     /// Which of its lives by that name: one more each time it is deleted.
     dir_scope: Cell<u64>,
     now: Cell<u64>,
@@ -433,6 +437,24 @@ impl World {
             }
         });
     }
+    /// Whether shard `n`'s fenced change is from before the directory was put back, and
+    /// an operator has accepted since to leave exactly those rows behind.
+    fn seen_since(&self, conn: &Connection, n: &str, keys: &[String]) -> bool {
+        let q = "SELECT op FROM wasmkeep_shard_change WHERE role = 'source'";
+        let op = conn.query_row(q, [], |r| r.get::<_, Option<i64>>(0));
+        let old = op.is_ok_and(|op| op.is_none_or(|op| op as u64 <= self.line.get()));
+        let has = versions_of(conn);
+        let accepted = self.accepted.borrow();
+        old && keys.iter().all(|k| {
+            let on = |a: &super::newer::Newer| {
+                let here = |x: &super::newer::Key| {
+                    x.key == k.as_bytes() && has.get(&x.key).is_some_and(|v| *v as u64 == x.here)
+                };
+                shard(a.shard) == n && a.keys.iter().any(here)
+            };
+            accepted.iter().any(on)
+        })
+    }
     /// It starts to serve `point`s: does it hold every key there that the
     /// range had, as of the moment its rows are from?
     fn whole(&self, me: &str, before: &[Range], points: impl Fn(u64) -> bool) {
@@ -498,6 +520,10 @@ impl World {
             let map = self.dir.borrow().as_ref().map_or(0, |d| d.map.version);
             if !newer.is_empty() && map < MAPS.with(Cell::get) {
                 eprintln!("THE OPERATOR'S MAP: old rows by {me}, newer on {n}");
+                continue;
+            }
+            if !newer.is_empty() && self.seen_since(&other.conn, n, &newer) {
+                eprintln!("ACCEPTED: old rows by {me}, newer on {n}");
                 continue;
             }
             assert!(
@@ -604,6 +630,8 @@ impl World {
             dir: RefCell::new(None),
             running: RefCell::new(Vec::new()),
             dir_restores: Cell::new(0),
+            line: Cell::new(0),
+            accepted: RefCell::default(),
             dir_scope: Cell::new(0),
             now: Cell::new(1_000_000),
             f: RefCell::new(Faults {
@@ -974,6 +1002,9 @@ impl World {
     fn dir_back(&self, to: &Option<directory::State>) {
         self.dir.borrow_mut().clone_from(to);
         self.dir_restores.set(self.dir_restores.get() + 1);
+        let seen = |n: u64| change::meta(&mut self.ctx(&shard(n), true)).unwrap().0;
+        self.line.set((0..SHARDS).map(seen).max().unwrap_or(0));
+        self.accepted.borrow_mut().clear();
     }
     /// Somebody else changed the map, and that change is over: a commit of the
     /// version before is refused.

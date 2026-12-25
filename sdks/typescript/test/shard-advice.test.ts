@@ -202,6 +202,40 @@ test('a repair that ends says which ranges it did not compare', () => {
     assert.deepEqual(end.lines.map(lineText), ['aside 0 8000000000000000-max', 'not-compared 0 8000000000000000-max 1']);
     assert.deepEqual(run('0.19').lines.map(lineText), ['aside 0 8000000000000000-max']);
 });
+test('rows of a change that is forgotten once the keeper is confirmed are told before that', () => {
+    // The directory and shard 0 are from before the split; shard 1 is fenced in the
+    // merge back, a change that the keeper does not know. Sealed, the plan that follows
+    // is refused.
+    for (const step of ['closed', 'sealed']) {
+        const spec = `held 0.19 0-8000000000000000:closed:1:5:40,8000000000000000-max:closed:1:9:40;held 0.19 8000000000000000-max:closed:2:4:41 ${step}?:2:8000000000000000-max:0`;
+        const report = reportOf('1', spec, '0-max:0', KEEPER), applied: string[] = [];
+        const page = new Writer().u64(4).u64(0).u64(0).u64(41).u64(0).u64(0).finish();
+        const io: RepairIo<Checked> = {
+            report: () => report, wait: () => false, apply: s => { applied.push(stepText(s)); },
+            newer: (r, steps) => newerList(names, r, steps, () => page),
+        };
+        assert.throws(() => repairRun(names, io), e => {
+            assert(e instanceof NewerError, `${step}: ${e}`);
+            assert.deepEqual(e.list.map(n => [n.shard, n.named, n.lo, n.gone]), [[1n, 0n, 1n << 63n, 4n]]);
+            return true;
+        });
+        assert.deepEqual(applied, [], 'the keeper is not confirmed yet');
+    }
+});
+test('the last list of a repair is of what is there, not of a plan to come', () => {
+    // Not held any more: the plan is refused, and the report returned. The keeper is
+    // not confirmed, and the source's change goes on: its rows are on no list.
+    const spec = 'free 0.19 0-8000000000000000:serving:2:5:40;free 0.19 8000000000000000-max:closed:2:4:41 closed:2:8000000000000000-max:0';
+    const report = { ...reportOf('1', spec, '0-max:0', { ...KEEPER, unconfirmed: false }) };
+    const asked: number[] = [], last = { ...report, keeper: { ...report.keeper!, unconfirmed: true } };
+    const io: RepairIo<Checked> = {
+        report: () => last, wait: () => false, apply: () => assert(false, 'a step'),
+        newer: (_, steps) => { asked.push(steps.length); return []; }, plan: () => { throw new ShardError('refused', 'not held'); },
+    };
+    last.lines = last.lines.filter(l => l.kind === 'not-held' || l.kind === 'change');
+    assert.deepEqual(repairRun(names, io), last);
+    assert.deepEqual(asked, [0]);
+});
 test('a shard put back during a repair has it plan again', () => {
     let asked = 0, refused = 0;
     const first = reportOf(...OLDER, KEEPER), clean = reportOf(OLDER[0], OLDER[1], '0-8000000000000000:0,8000000000000000-max:1', { ...KEEPER, unconfirmed: false });

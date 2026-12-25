@@ -1808,6 +1808,20 @@ impl ActorService {
         }
     }
 
+    /// Resolves once this node may take actors as far as its app goes: at once, or, for a
+    /// node following its app, once it has looked for the app's tombstone (found or not).
+    /// Before that every first request for an actor is answered 503.
+    pub(crate) async fn app_looked_up(&self) {
+        while self
+            .inner
+            .cluster
+            .as_ref()
+            .is_some_and(|c| c.app_unchecked())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Why this node should not get traffic, if it should not (`/_wasmkeep/ready`):
     /// shutting down; in a cluster, the bucket unreachable or the cluster
     /// secret not loaded; or the data directory's disk nearly full (or not

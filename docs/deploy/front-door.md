@@ -131,7 +131,14 @@ node still holds the request. `option redispatch` with `retries` sends a
 request whose connection a node refused (it just died, and its health
 check has not failed yet) to another node, where it can be kept, instead
 of failing it; it applies to connections that could not be opened, so no
-request is sent twice. `option abortonclose` asks HAProxy to give up a
+request is sent twice. **Do not add `retry-on 503`**, or let another proxy send a
+request again on a 503: not every 503 comes before the app has seen the request. An app
+can answer 503 itself, and a node does with `x-wasmkeep-outcome: unknown` when a request
+ran and its answer was lost ([what a caller sees when a node
+dies](../cluster.md#when-a-node-dies-what-a-caller-sees)). HAProxy retries on the status
+alone, so a write could run twice. Where every `GET` of your app only reads, it is safe for those:
+`retry-on conn-failure 503` with `http-request disable-l7-retry unless METH_GET`. A
+starting node needs neither: it refuses connections. `option abortonclose` asks HAProxy to give up a
 request whose client closed its connection before an answer, and so to
 close its connection to the node: that is what lets a node drop a kept
 request nobody waits for. This example was not run against HAProxy with a

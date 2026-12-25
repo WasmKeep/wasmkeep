@@ -181,6 +181,12 @@ impl AppTable {
             .collect()
     }
 
+    /// The names of those that do not run now.
+    pub(crate) fn not_running(&self) -> Vec<String> {
+        let runs = self.runs().into_iter();
+        runs.filter(|r| !r.up).map(|r| r.name).collect()
+    }
+
     /// Every app running now.
     pub(crate) fn running(&self) -> Vec<App> {
         self.slots

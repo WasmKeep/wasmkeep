@@ -719,6 +719,31 @@ fn move_back() -> Result<(), String> {
     }
     Ok(())
 }
+/// What an operator does who has exported the shards: the repair of `users`, held, with
+/// the list that it stops with.
+fn accept(highest: &str) -> Result<(), String> {
+    let highest = highest.parse().map_err(err)?;
+    let admin = Admin::new("kv", "users");
+    match admin.repair(highest) {
+        Err(shard::Error::Newer(list, _)) => {
+            let report = admin.repair_accepting(highest, &list).map_err(err)?;
+            expect(report.clean(), true)
+        }
+        r => Err(format!("no list: {r:?}")),
+    }
+}
+/// `HIGHEST/SHARD/LO/ROWS/OF`: that range's rows aside are deleted, as advised.
+fn drop_aside(of: &str) -> Result<(), String> {
+    let f: Vec<&str> = of.split('/').collect();
+    let n = |i: usize| f[i].parse::<u64>().map_err(err);
+    let how = shard::AsideHow::Drop {
+        rows: n(3)?,
+        of: f[4].to_owned(),
+    };
+    let admin = Admin::new("kv", "users");
+    admin.clear_aside(n(0)?, n(1)?, n(2)?, how).map_err(err)?;
+    Ok(())
+}
 /// The hold lifted: every key reads its current value, from shard 1.
 fn after_repair() -> Result<(), String> {
     let c = Client::on_map("kv", "back");
@@ -1154,6 +1179,12 @@ impl http::Guest for Guest {
                 "held-repair" => held_repair(),
                 "after-repair" => after_repair(),
                 "move-back" => move_back(),
+                cmd if cmd.starts_with("accept/") => accept(&cmd[7..]),
+                cmd if cmd.starts_with("drop/") => drop_aside(&cmd[5..]),
+                cmd if cmd.starts_with("delete/") => Client::on_map("kv", "users")
+                    .delete(&cmd[7..])
+                    .map_err(err)
+                    .and_then(|was| expect(was, true)),
                 cmd if cmd.starts_with("kept/") => {
                     let (status, body) = match kept_during_copy(&cmd[5..]) {
                         Ok(body) => (200, body),

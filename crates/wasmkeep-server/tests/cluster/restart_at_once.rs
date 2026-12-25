@@ -146,16 +146,16 @@ async fn without_a_lock_on_its_directory_a_node_waits_as_before() {
 /// history hang while `hang_deletes` is (`hung` counts them), and which looks for what is
 /// read only `reads_after` ms after it was asked.
 #[derive(Debug)]
-struct Hangs {
+pub(super) struct Hangs {
     inner: Arc<dyn ObjectStore>,
     hang: std::sync::atomic::AtomicBool,
     hang_deletes: Arc<std::sync::atomic::AtomicBool>,
     hung: Arc<std::sync::atomic::AtomicU32>,
-    reads_after: std::sync::atomic::AtomicU64,
+    pub(super) reads_after: std::sync::atomic::AtomicU64,
 }
 
 impl Hangs {
-    fn over(store: &Arc<dyn ObjectStore>) -> Arc<Self> {
+    pub(super) fn over(store: &Arc<dyn ObjectStore>) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::clone(store),
             hang: false.into(),

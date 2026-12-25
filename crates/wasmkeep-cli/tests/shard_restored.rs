@@ -40,8 +40,11 @@ fn text(output: &Output) -> String {
     )
 }
 fn component(class: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/sharded-kv");
-    let root = root.join(class);
+    let example = format!("../../examples/sharded-kv/{class}");
+    built(&example, &format!("sharded_kv_{class}"))
+}
+fn built(dir: &str, name: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(&root)
@@ -49,10 +52,8 @@ fn component(class: &str) -> PathBuf {
         .args(["--target", "wasm32-wasip2"])
         .status()
         .unwrap();
-    assert!(status.success(), "building examples/sharded-kv/{class}");
-    root.join(format!(
-        "target/wasm32-wasip2/release/sharded_kv_{class}.wasm"
-    ))
+    assert!(status.success(), "building {dir}");
+    root.join(format!("target/wasm32-wasip2/release/{name}.wasm"))
 }
 
 /// A node that is a process.
@@ -99,6 +100,8 @@ struct Shop {
     live: std::sync::Arc<S3>,
     dir: tempfile::TempDir,
     kv: PathBuf,
+    /// A class `driver` besides: what an operator does that the example does not.
+    driver: Option<PathBuf>,
 }
 impl Shop {
     async fn deployed() -> Self {
@@ -110,6 +113,7 @@ impl Shop {
             live: S3::start("live", "us-east-1").await,
             dir: tempfile::tempdir().unwrap(),
             kv,
+            driver: None,
         };
         shop.deploy(false);
         shop
@@ -132,7 +136,8 @@ impl Shop {
         let mut args = vec!["deploy".to_owned(), "--app".into(), "acme/shop".into()];
         let kv = ("kv", self.kv.clone());
         let others = ["directory", "app"].map(|class| (class, component(class)));
-        for (class, wasm) in others.into_iter().chain([kv]) {
+        let driver = self.driver.clone().map(|wasm| ("driver", wasm));
+        for (class, wasm) in others.into_iter().chain([kv]).chain(driver) {
             args.push("--actor".into());
             args.push(format!("{class}={}", wasm.display()));
         }
@@ -404,4 +409,186 @@ async fn typescript_shards_are_repaired_as_before() {
         assert_eq!(&b.until("GET", &format!("kv/key-{n}"), "").await, value);
     }
     shop.seen("kv/users.0", ranges, upper, 10).await;
+}
+
+/// A row of a shard, by its key: its version and its value.
+type Rows = std::collections::BTreeMap<String, (i64, String)>;
+impl Shop {
+    /// `wasmkeep actor export` of a shard: the rows of the ranges that are (or are
+    /// not) aside, as anybody can read them in the exported file.
+    fn exported(&self, shard: &str, aside: bool) -> Rows {
+        let file = self.dir.path().join("exported.db");
+        let _ = std::fs::remove_file(&file);
+        let args = ["actor", "export", "acme/shop", shard, "--output"];
+        let args = [&args[..], &[file.to_str().unwrap()]].concat();
+        let output = wasmkeep(&self.live, &args);
+        assert!(output.status.success(), "{}", text(&output));
+        let db = rusqlite::Connection::open(&file).unwrap();
+        let mut rows = db
+            .prepare(
+                "SELECT key, version, value FROM wasmkeep_shard_kv k WHERE ?1 = EXISTS (
+                   SELECT 1 FROM wasmkeep_shard_ranges r WHERE r.state = 'aside'
+                   AND k.point >= r.lo AND (r.hi IS NULL OR k.point < r.hi))",
+            )
+            .unwrap();
+        let text = |r: &rusqlite::Row<'_>, i| {
+            let bytes: Vec<u8> = r.get(i).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        rows.query_map([aside], |r| Ok((text(r, 0), (r.get(1)?, text(r, 2)))))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+}
+
+/// The whole way back for rows that a repair left behind, as the notes of 0.19.2
+/// describe it: the shard that keeps them aside is exported, the rows are in the file
+/// beside those that it serves, and are written again through the map; then the range
+/// is cleared as `advice` says, and `check` is clean without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_left_aside_are_exported_and_written_again() {
+    const QUARTER: u64 = 1 << 62;
+    let mut shop = Shop::deployed().await;
+    let driver = built("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    shop.driver = Some(driver);
+    shop.deploy(false);
+    let mut a = shop.node("a");
+    let half = format!("{HALF:016X}");
+    a.until("POST", "admin/setup", "").await;
+    a.until("POST", &format!("admin/split?lo=0&at={HALF}"), "")
+        .await;
+    let grants = "SELECT 'ended: ' || count(*) FROM wasmkeep_shard_grants WHERE state = 'ended'";
+    shop.seen("kv/users", grants, "ended: 1", 60).await;
+    for n in 0..40 {
+        a.until("PUT", &format!("kv/key-{n}"), "old").await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Shard 1 receives the quarter below its own, and clients go on writing.
+    a.until("POST", &format!("admin/split?lo=0&at={QUARTER}"), "")
+        .await;
+    shop.seen("kv/users", grants, "ended: 2", 60).await;
+    a.until("POST", &format!("admin/merge?lo={QUARTER}&keep=right"), "")
+        .await;
+    shop.seen("kv/users", grants, "ended: 3", 60).await;
+    for n in 0..60 {
+        a.until("PUT", &format!("kv/key-{n}"), "new").await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    a.kill();
+    shop.deploy(true);
+    let b = shop.node("b");
+    shop.restore("kv/users.0", &before);
+    shop.restore("directory/shard:users", &before);
+
+    // The map gives the quarter to shard 0 again, whose rows there are the old ones.
+    let driver = |path: String| {
+        let admin = format!("Authorization: Bearer {TOKEN}\r\n");
+        support::request(
+            b.addr,
+            "GET",
+            &format!("/actor/driver/d/test/{path}"),
+            &admin,
+            "",
+        )
+    };
+    let begun = Instant::now();
+    loop {
+        let last = driver("accept/2".into());
+        if matches!(last, Some((200, _))) {
+            break;
+        }
+        assert!(begun.elapsed().as_secs() < 120, "{last:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    shop.deploy(false);
+    let quarter = "aside 1 4000000000000000-8000000000000000";
+    let ranges = "SELECT 'range: ' || hex(lo) || ' ' || hex(hi) || ' ' || state FROM wasmkeep_shard_ranges WHERE hi IS NOT NULL";
+    let aside = format!("range: 4000000000000000 {half} aside");
+    shop.seen("kv/users.1", ranges, &aside, 60).await;
+
+    let left = shop.exported("kv/users.1", true);
+    let own = shop.exported("kv/users.1", false);
+    assert!(left.len() > 4 && own.len() > 4, "{left:?} {own:?}");
+    assert!(left.keys().all(|k| !own.contains_key(k)));
+    assert!(left.values().all(|(_, value)| value == "new"));
+    // They are what no client reads: older ones, or none.
+    let point = |k: &str| k.trim_start_matches("key-").parse::<u32>().unwrap();
+    let (older, gone): (Vec<_>, Vec<_>) = left.keys().partition(|k| point(k) < 40);
+    assert!(older.len() > 1 && gone.len() > 1, "{left:?}");
+    for k in &older {
+        assert_eq!(b.until("GET", &format!("kv/{k}"), "").await, "old");
+    }
+    for k in &gone {
+        assert_eq!(b.ask("GET", &format!("kv/{k}"), "").unwrap().0, 404, "{k}");
+    }
+    // Since then the app wrote one of those keys, and deleted another.
+    let (mine, deleted) = (older[0].clone(), older[1].clone());
+    b.until("PUT", &format!("kv/{mine}"), "mine").await;
+    let gone = driver(format!("delete/{deleted}"));
+    assert!(matches!(gone, Some((200, _))), "{gone:?}");
+    let count = format!(
+        "SELECT 'rows: ' || count(*) FROM wasmkeep_shard_kv WHERE CAST(key AS TEXT) = '{deleted}'"
+    );
+    shop.seen("kv/users.0", &count, "rows: 0", 60).await;
+
+    let served = shop.exported("kv/users.0", false);
+    assert_eq!(served[&mine].1, "mine");
+    let mut again = 0;
+    for (key, (_, value)) in &left {
+        let differs = served.get(key).is_none_or(|(_, there)| there != value);
+        if differs && *key != mine && *key != deleted {
+            b.until("PUT", &format!("kv/{key}"), value).await;
+            again += 1;
+        }
+    }
+    assert_eq!(again, left.len() - 2, "all of them had older rows, or none");
+
+    // Cleared as the advice writes it out: held, and with its very words.
+    shop.deploy(true);
+    let begun = Instant::now();
+    let advice = loop {
+        let last = b.ask("POST", "admin/check?highest=2", "");
+        if let Some((200, text)) = &last
+            && text.contains(quarter)
+            && !text.contains("not-held")
+            && text.contains("rows: ")
+        {
+            break text.clone();
+        }
+        assert!(begun.elapsed().as_secs() < 90, "{last:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let call = advice.split("Admin::clear_aside(").nth(1).expect(&advice);
+    let call = call.split(".into()").next().unwrap();
+    let word = |c: char| !(c.is_ascii_hexdigit() || c == '.');
+    let parts: Vec<_> = call
+        .replace("AsideHow::Drop", "")
+        .replace("rows:", "")
+        .replace("of:", "")
+        .split(word)
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(parts.len(), 5, "{advice}");
+    let cleared = driver(format!("drop/{}", parts.join("/")));
+    assert!(matches!(cleared, Some((200, _))), "{cleared:?}: {advice}");
+    let check = b.until("POST", "admin/check?highest=2", "").await;
+    assert!(
+        !check.contains("aside") && check.contains("clean"),
+        "{check}"
+    );
+    shop.deploy(false);
+    for key in left.keys().filter(|k| **k != deleted) {
+        let want = if *key == mine { "mine" } else { "new" };
+        assert_eq!(
+            b.until("GET", &format!("kv/{key}"), "").await,
+            want,
+            "{key}"
+        );
+    }
+    let last = b.ask("GET", &format!("kv/{deleted}"), "").unwrap();
+    assert_eq!(last.0, 404, "deleted since, and not written again");
 }

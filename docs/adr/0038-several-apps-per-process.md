@@ -811,3 +811,21 @@ as it lands and keeps its own verdicts; a runtime that stops (section
 3) leaves the reads, which go on for the others. The rule, and why no
 runtime judges a body older than the newest the process has, are in
 [ADR 0020, amendment of 2026-12-18](0020-one-lease-per-node.md#amendment-of-2026-12-18-peer-bodies-read-once-per-process).
+
+## Amendment (2026-12-25): the public port waits for every app
+
+The ports of a process with several apps opened with the first app that had started (0.19.0), so that
+one app's compile did not hold up another. A balancer sends a refused connection to another
+node, but not a request that got a `503`, so each restart had a moment in which the hostnames of
+the later apps answered `503`.
+
+**The public port listens once each app has started, or failed its first try.** Started means that
+its first actors can be taken: for an app that is followed, after the node looked for its tombstone (ADR
+0028, section 5). After the first app has started the others get 10 s; then the port listens
+without them. An app whose runtime is started again later, or that is deployed later, answers `503` as
+before: the port is open for the others.
+
+**The cluster port still opens with the first.** Nodes that start together say hello to each other
+there before they are ready ([ADR 0011](0011-node-to-node-mtls.md), amendment of 2026-12-24), and
+peers route by leases, which an app writes only when it starts. The metrics page opens then too, so that an app
+that does not start can be seen.
