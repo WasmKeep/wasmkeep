@@ -204,7 +204,7 @@ pub(super) enum Taken {
 }
 
 /// How a move ended, for its caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MoveEnd {
     /// The target holds the actor.
     Moved,
@@ -214,20 +214,21 @@ pub(super) enum MoveEnd {
     /// closing, the release pending, the actor not held here any more, the
     /// job past its wait): tried again later; the target is not to blame.
     Busy,
-    /// Not done because the target refused the take or did not answer.
-    Refused,
+    /// Not done because the target refused the take or did not answer:
+    /// `asked`, the process of it that was sent the take ([`Cluster::take`]).
+    Refused { asked: Option<String> },
     /// Not done because the target found no such actor: deleted meanwhile
     /// (ADR 0057, failure cases). The target is not to blame.
     Gone,
     /// Not done because the target answered `503`, or refused this node's
     /// handshake, for the take's retries: alive, not ready. Backed off,
     /// not suspected.
-    Unavailable,
+    Unavailable { asked: Option<String> },
 }
 
 impl MoveEnd {
     /// Whether an operator's request is finished.
-    fn finished(self) -> bool {
+    fn finished(&self) -> bool {
         matches!(self, Self::Moved | Self::Elsewhere)
     }
 }
@@ -285,7 +286,19 @@ impl ActorState {
             Ok(None) => {}
             Err(e) => return Taken::Refused(format!("reading the alarm: {e}")),
         }
-        Taken::Held
+        self.still_held()
+    }
+
+    /// What a take answers after its reads: `held` only under a lease still
+    /// valid. One that lapsed while the alarm was read ended the hold with
+    /// it, and the sender, told `held`, would drop the actor's alarm and the
+    /// move's request for an actor nobody holds.
+    fn still_held(&self) -> Taken {
+        if self.cluster.is_none() || self.held.as_ref().is_some_and(Held::is_valid) {
+            Taken::Held
+        } else {
+            Taken::Refused("the lease ran out while the actor's alarm was read".into())
+        }
     }
 
     /// Arms the committed alarm for a path that may start no instance (the
@@ -722,8 +735,11 @@ async fn move_one(
         // to the target), release the record, close the sockets with 1012,
         // then ask the target to take it.
         if cluster.is_parked(&address) {
-            if cluster.can_take(&intent.target)
-                && cluster.move_stands(intent).await
+            // The target and this node looked at last: the read before it
+            // takes as long as the bucket does.
+            if cluster.move_stands(intent).await
+                && cluster.takes_actors()
+                && cluster.can_take(&intent.target)
                 && move_parked(inner, cluster, awaiting, &intent.target, &address)
                     .await
                     .0
@@ -796,24 +812,18 @@ pub(super) async fn move_parked(
     let _closing = inner.rebalance.mark_closing(address);
     let until_ms =
         now_ms().saturating_add(u64::try_from(MOVE_DEADLINE.as_millis()).unwrap_or(u64::MAX));
-    inner
-        .moves
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(
-            address.clone(),
-            drain::Move {
-                target: target.to_owned(),
-                until_ms,
-            },
-        );
-    let end_move = || {
-        inner
-            .moves
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(address);
+    let recorded = drain::Move {
+        target: target.to_owned(),
+        until_ms,
     };
+    // One move of a room at a time: another (an operator's beside a
+    // rebalance's, or to another target) found the same parked record. Its
+    // events go to that move's target, which takes the room, until it ends.
+    if !recorded.begin(&inner.moves, address) {
+        tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "move: another move of the parked actor is under way; tried again later");
+        return (MoveEnd::Busy, 0);
+    }
+    let end_move = || recorded.end(&inner.moves, address);
     let wait = || {
         end_move();
         let until =
@@ -847,17 +857,19 @@ pub(super) async fn move_parked(
         .close_owner(address, 1012, "actor moving; reconnect");
     crate::metrics::owner_closes("move", closed);
     let closed = u64::try_from(closed).unwrap_or(u64::MAX);
-    let answer = cluster.take(target, address).await;
+    let (answer, asked) = cluster.take(target, address).await;
     end_move();
-    (parked_end(cluster, target, address, answer), closed)
+    (parked_end(cluster, target, address, answer, asked), closed)
 }
 
-/// How a parked room's move to `target` ended, from the take's answer.
+/// How a parked room's move to `target` ended, from the take's answer and
+/// the process `asked`.
 pub(super) fn parked_end(
     cluster: &Cluster,
     target: &str,
     address: &ActorAddress,
     answer: TakeAnswer,
+    asked: Option<String>,
 ) -> MoveEnd {
     match answer {
         TakeAnswer::Held => {
@@ -873,9 +885,9 @@ pub(super) fn parked_end(
             MoveEnd::Elsewhere
         }
         TakeAnswer::HeldBy(_) => MoveEnd::Busy,
-        TakeAnswer::Unavailable(_) => MoveEnd::Unavailable,
+        TakeAnswer::Unavailable(_) => MoveEnd::Unavailable { asked },
         TakeAnswer::NoSuchActor => MoveEnd::Gone,
-        TakeAnswer::Failed(_) => MoveEnd::Refused,
+        TakeAnswer::Failed(_) => MoveEnd::Refused { asked },
     }
 }
 
@@ -1208,10 +1220,11 @@ async fn wait_for_closes_through_blinks(
 }
 
 /// Whether the move of `key` is still wanted: this node does not drain (its
-/// hand-over moves the actor then), and an operator's move still has a
+/// hand-over moves the actor then) nor stop (it releases the actor then, and
+/// may be gone before the target answered the take), and an operator's move still has a
 /// request to its target. A `rebalance/` key has none to withdraw.
 fn wanted(cluster: &Cluster, key: &str) -> bool {
-    !cluster.draining()
+    cluster.takes_actors()
         && (key.starts_with(REBALANCE) || cluster.moves().iter().any(|m| m.slot() == key))
 }
 
@@ -1358,7 +1371,7 @@ pub(super) async fn move_resident(
         }
         MoveOut::Busy | MoveOut::NotHeld | MoveOut::Kept => return (MoveEnd::Busy, closed),
     };
-    let answer = cluster.take(target, address).await;
+    let (answer, asked) = cluster.take(target, address).await;
     let done = match &answer {
         TakeAnswer::Held => true,
         TakeAnswer::HeldBy(holder) => holder.as_str() == target,
@@ -1388,7 +1401,7 @@ pub(super) async fn move_resident(
         }
         TakeAnswer::Unavailable(_) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target asked to retry, or refused the handshake, for the take's whole time; tried again later");
-            return (MoveEnd::Unavailable, closed);
+            return (MoveEnd::Unavailable { asked }, closed);
         }
         TakeAnswer::NoSuchActor => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "move: the target found no such actor (deleted meanwhile)");
@@ -1396,7 +1409,7 @@ pub(super) async fn move_resident(
         }
         TakeAnswer::Failed(_) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target did not take the actor; tried again later");
-            return (MoveEnd::Refused, closed);
+            return (MoveEnd::Refused { asked }, closed);
         }
     }
     inner
@@ -1428,3 +1441,6 @@ mod stay_tests;
 
 #[cfg(test)]
 mod withdrawn_tests;
+
+#[cfg(test)]
+mod lapse_tests;

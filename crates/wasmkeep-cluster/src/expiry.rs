@@ -187,6 +187,20 @@ impl Listed {
     }
 }
 
+/// How much later than it says a record was written, at most: a bucket lists the whole
+/// second in which it was.
+const LISTED_WITHIN_MS: u64 = 1_000;
+
+/// How long a record must look unwritten for its actor to have been idle for `limit_ms`
+/// surely: the clock that says so may be ahead of the bucket's by the skew that the
+/// cluster allows, and the listing leaves out the fraction of a second.
+#[must_use]
+pub fn surely_idle_ms(limit_ms: u64, max_skew_ms: u64) -> u64 {
+    limit_ms
+        .saturating_add(max_skew_ms)
+        .saturating_add(LISTED_WITHIN_MS)
+}
+
 /// The records of one listing an expiry pass acts on: last written more
 /// than `idle_ms` before `now_ms`, with a version, not among `alarmed`
 /// (names with an entry in the alarm index, encoded as record keys are),

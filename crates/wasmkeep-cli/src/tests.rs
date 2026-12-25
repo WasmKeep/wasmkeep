@@ -705,6 +705,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -2645,6 +2646,130 @@ impl object_store::ObjectStore for FailingGet {
         opts: object_store::CopyOptions,
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// A store that answers none of the next `left` writes of a delete request, which may
+/// have landed.
+#[derive(Debug)]
+struct NoAnswer {
+    inner: std::sync::Arc<dyn object_store::ObjectStore>,
+    left: std::sync::atomic::AtomicUsize,
+    lands: bool,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("store without answers")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for NoAnswer {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let request = path.as_ref().contains("/deletes/");
+        let left = |n: usize| n.checked_sub(1);
+        let order = std::sync::atomic::Ordering::SeqCst;
+        if request && self.left.try_update(order, order, left).is_ok() {
+            if self.lands {
+                self.inner.put_opts(path, payload, opts).await?;
+            }
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "no answer".into(),
+            });
+        }
+        self.inner.put_opts(path, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(path, opts).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+    fn delete_stream(
+        &self,
+        paths: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(paths)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// The write of a delete request got no answer: it is sent again, and is one request.
+/// If none is ever answered, the command says that it may stand, and how to ask.
+#[test]
+fn actor_delete_sends_a_request_without_an_answer_again() {
+    use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload, memory::InMemory};
+    for (left, lands) in [(1, true), (2, false), (100, false)] {
+        let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+        let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "shop");
+        let history = wasmkeep_server::history_folder(&root, "room", "x 1");
+        let segment = object_store::path::Path::from(format!("wk/{history}wal/1-1-0.ltx"));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(inner.put(&segment, PutPayload::from("x")))
+            .unwrap();
+        let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(NoAnswer {
+            inner: std::sync::Arc::clone(&inner),
+            left: left.into(),
+            lands,
+        });
+        let open = || Ok((std::sync::Arc::clone(&store), "wk".to_owned()));
+        let poll = std::time::Duration::from_millis(20);
+        let asked = super::actor_delete_on(&delete_args(&["--no-wait"]), open, poll);
+        let requests = keys_of(&inner)
+            .iter()
+            .filter(|k| k.contains("/deletes/"))
+            .count();
+        assert_eq!(
+            requests,
+            usize::from(left < 100),
+            "{left} unanswered, landed: {lands}"
+        );
+        if left == 100 {
+            let e = format!("{:#}", asked.unwrap_err());
+            assert!(e.contains("may have been filed"), "{e}");
+            assert!(e.contains("--resume "), "{e}");
+        } else {
+            asked.unwrap();
+        }
     }
 }
 

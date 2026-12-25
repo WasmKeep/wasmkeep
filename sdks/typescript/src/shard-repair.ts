@@ -232,15 +232,15 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         // The grant's target holding a copy of the grant's op (#835): the
         // source, put back to before it learnt the op, would find that copy
         // ahead of it once the hold is lifted, and the guard would empty
-        // it. The copy is set aside, its change ended, and the ask
-        // forgotten.
+        // it. The ask is forgotten, then the copy set aside, its change
+        // ended.
         const t = grant ? names.shardNumber(grant.target) : undefined;
         const tc = t !== undefined && t < BigInt(views.length) ? view(t).change : undefined;
         const copy = !!grant && !!tc && !tc.source && tc.op === grant.op && tc.step === 'incoming';
-        if (asking && copy)
-            steps.push({ kind: 'aside', shard: t!, lo: tc!.lo, hi: tc!.hi, op: grant!.op });
         if (asking && (!grant || activated || copy))
             steps.push({ kind: 'adopt', shard: n, op: 0n, how: 'forget', version: map.version });
+        if (asking && copy)
+            steps.push({ kind: 'aside', shard: t!, lo: tc!.lo, hi: tc!.hi, op: grant!.op });
     });
     // A shard whose change holds part of `span`: nothing is set aside there
     // until that change has ended.
@@ -332,7 +332,12 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 how = opened || (named && !ended && (knows || !holds)) ? 'commit' : serves ? forget
                     // So is one whose range the map gives to a third shard: it
                     // was put back since, and refuses the commit.
-                    : ungranted || behind || astray ? 'cancel' : undefined;
+                    : ungranted || behind || astray ? 'cancel'
+                    // Its target has ended the change and keeps rows aside: a
+                    // repair was cut off between the two. Left so, a shard before
+                    // 0.19 would commit once the hold is lifted, take "ended" for
+                    // opened, and delete the only rows that anybody serves.
+                    : ended && !knows ? (namedHere ? 'cancel' : 'forget-aside') : undefined;
                 break;
             case 'copying':
                 // Ungranted, or its target holding a copy (#835): a source
@@ -340,9 +345,21 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 // find that copy ahead of it once the hold is lifted, and the
                 // guard would empty it. Cancelled under the hold, the copy set
                 // aside first. One whose target holds nothing is left alone.
-                how = opened || serves ? forget : ungranted || copy ? 'cancel' : undefined;
+                // One whose target has ended the change copies to nobody: a
+                // repair was cut off between the two.
+                how = opened || serves ? forget : ungranted || copy || (ended && !knows) ? 'cancel' : undefined;
                 break;
         }
+        // A copy at the target: forgotten here, never cancelled (below).
+        const past = ['cancelling', 'cleaning', 'finishing'].includes(c.step), parted = how === 'cancel' && copy && !past;
+        // A range that serves again after a reopening is held until the bucket has
+        // it. A shard before 0.18.6 that forgets its change there never releases it,
+        // if its store is the app's own. So that one is cancelled, after its target's
+        // copy is aside: it still copies, so nothing is committed if a repair stops
+        // between the two.
+        const held = parted && forget === 'forget' && v.ranges.some(r => r.held && overlaps([r.lo, r.hi], s));
+        if (parted && !held)
+            how = forget;
         const serving = (o: ShardView, parts: Span[]): Span[] => o.ranges.filter(r => r.state === 'serving').flatMap(r => parts.map(p => meet([r.lo, r.hi], p)).filter((m): m is Span => !!m));
         // A closed range that serves again, beside another shard that serves
         // it: at most one may. Not here if the map names this shard for none of
@@ -387,18 +404,21 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
             return;
         for (const [x, m] of before)
             pushAside(steps, x, m[0], m[1]);
-        // A cancel drops the target's copy, which may hold rows newer than
-        // what the source serves (#830): a source put back, even inside its
-        // round, sent them from the history the restore took back, and no
-        // line of `check` tells that apart from a keeper put back. A copy it
-        // has not opened is set aside first, its change ended with it: kept,
-        // reported, the operator's (the source's drop then finds the op
-        // ended there and deletes nothing). One cancelling already sent its
-        // target nothing past what it holds.
-        if ((how === 'cancel' || how === 'forget-aside') && !['cancelling', 'cleaning', 'finishing'].includes(c.step) && t !== undefined && tc?.step === 'incoming')
+        // The source first, with `forget`: it asks the target nothing, so the copy
+        // stays, which may hold rows newer than what the source serves (#830; no
+        // line of `check` tells a source put back from a keeper put back). A cancel
+        // would drop it. Then the copy goes aside, its change ended with it: kept,
+        // reported, the operator's. The next round ends the grant that nobody is in.
+        // The target first, and a repair cut off between the two, a source of an SDK
+        // before 0.19 took "ended" for opened, and deleted its rows. One cancelling
+        // already sent its target nothing past what it holds.
+        const own: RepairStep[] = how ? [{ kind: 'adopt', shard: n, op, how, version: map.version }] : [];
+        if (!held)
+            steps.push(...own);
+        if (t !== undefined && copy && (parted || how === 'forget-aside' && !past))
             steps.push({ kind: 'aside', shard: t, lo: tc.lo, hi: tc.hi, op });
-        if (how)
-            steps.push({ kind: 'adopt', shard: n, op, how, version: map.version });
+        if (held)
+            steps.push(...own);
     });
     // Incoming ranges no change brings: opened when sealed and the map names
     // their shard for all of them (any other shard serving some of them is
@@ -663,8 +683,9 @@ export function serveRepair(env: Env, body: Uint8Array): Reply {
                     }
                     else
                         // Its range serves again, as before the change; the
-                        // next round sees what the other shards hold of it.
-                        db.exec("UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0 WHERE lo = ?1 AND state = 'closed'", [pt(c.lo)]);
+                        // next round sees what the other shards hold of it. One
+                        // that serves already can still be held.
+                        db.exec("UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0 WHERE lo = ?1 AND state IN ('closed', 'serving')", [pt(c.lo)]);
                     db.exec('DELETE FROM wasmkeep_shard_delta');
                     deleteChange(db);
                     if (op > 0n)

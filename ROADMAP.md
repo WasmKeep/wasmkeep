@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.18.5](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.5).
+published release is [0.18.6](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.6).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
@@ -17,7 +17,7 @@ a guarantee that every item will ship in the next version.
 **0.18 is the current line; 0.19 is being built.** 0.18.0 brought restores that
 check first and limits that hold, with no new storage format:
 [upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says what can stop a node or
-an app that worked on 0.17. Five patches followed, all worth having soon:
+an app that worked on 0.17. Six patches followed, all worth having soon:
 
 - **[0.18.1](docs/changelog/0.18.1.md):** a write with `RETURNING` that answered an
   error could be there all the same, and a group of writes under a `SAVEPOINT`
@@ -35,6 +35,11 @@ an app that worked on 0.17. Five patches followed, all worth having soon:
 - **[0.18.5](docs/changelog/0.18.5.md):** an actor of a `peer-held` class no longer
   answers `503` for good after the node that held it for over an hour is lost. No write
   was lost. If you use no such class, there is no hurry.
+- **[0.18.6](docs/changelog/0.18.6.md):** closes a group of faults that could lose data in
+  rare moments, such as a node that dies or an answer of the bucket that is lost at one
+  exact point: in deletes, files, alarms, idle limits, `actor restore`, backups beside a
+  restore, and repairs of sharded maps. Upgrade soon, and build an app that calls
+  `Admin::repair` again.
 
 What 0.18.0 itself changed:
 

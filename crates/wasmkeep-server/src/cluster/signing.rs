@@ -366,27 +366,37 @@ impl Seen {
     /// process up to that much past this start). A signature made earlier
     /// is refused: only a record that died with its process or runtime
     /// could tell whether it was used.
-    fn floor(&self, now: u64) -> u64 {
-        let Some((started, skew)) = self.started else {
+    fn floor(&self, now: u64, elapsed: Duration) -> u64 {
+        let Some((_, skew)) = self.started else {
             return 0;
         };
         // A millisecond more: the two clocks tick apart, and a call signed
         // in the very millisecond of the start must not be refused for it.
-        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         now.saturating_sub(elapsed.saturating_add(1))
             .saturating_add(skew)
     }
 
-    /// What spending `mac`, signed at `ts`, would find at `now`, recording
-    /// nothing.
-    fn judge(&self, mac: &[u8; 32], ts: u64, now: u64, cap: usize) -> Spent {
+    /// The time since the start, and the reading of the wall clock, in this
+    /// order: a process that stands still between the two then finds the
+    /// floor too high for this once, never too low.
+    fn read_clocks(&self, wall: impl FnOnce() -> u64) -> (Duration, u64) {
+        let elapsed = self
+            .started
+            .map_or(Duration::ZERO, |(started, _)| started.elapsed());
+        (elapsed, wall())
+    }
+
+    /// What spending `mac`, signed at `ts`, would find at `now`, `elapsed`
+    /// after the start, recording nothing.
+    fn judge(&self, mac: &[u8; 32], ts: u64, (elapsed, now): (Duration, u64), cap: usize) -> Spent {
         // verify() checked the window earlier (the body arrived since), and
         // against a clock that may have stepped back: check it again against
         // the horizon, past which records are gone.
         if ts.saturating_add(SIGNATURE_WINDOW_MS) < self.horizon.max(now) {
             return Spent::Used;
         }
-        if ts < self.floor(now) {
+        if ts < self.floor(now, elapsed) {
             return Spent::BeforeStart;
         }
         if self.macs.contains(mac) {
@@ -461,28 +471,28 @@ impl SeenSignatures {
 
     /// What spending `mac`, signed at `ts`, would find now, recording
     /// nothing: for an early check that must not use up the signature.
-    pub(super) fn peek(&self, mac: [u8; 32], ts: u64, now: u64) -> Spent {
-        self.seen
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .judge(&mac, ts, now, self.cap)
+    pub(super) fn peek(&self, mac: [u8; 32], ts: u64, wall: impl FnOnce() -> u64) -> Spent {
+        let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.judge(&mac, ts, seen.read_clocks(wall), self.cap)
     }
 
     /// Whether `mac`, signed at `ts`, is a replay or from before the start.
     #[cfg(test)]
-    pub(super) fn used(&self, mac: [u8; 32], ts: u64, now: u64) -> bool {
-        matches!(self.peek(mac, ts, now), Spent::Used | Spent::BeforeStart)
+    pub(super) fn used(&self, mac: [u8; 32], ts: u64, wall: impl FnOnce() -> u64) -> bool {
+        matches!(self.peek(mac, ts, wall), Spent::Used | Spent::BeforeStart)
     }
 
     /// Records `mac`, signed at `ts`; false if it was already used (or the
     /// record is full).
-    pub(super) fn first_use(&self, mac: [u8; 32], ts: u64, now: u64) -> bool {
-        self.spend(mac, ts, now) == Spent::Fresh
+    pub(super) fn first_use(&self, mac: [u8; 32], ts: u64, wall: impl FnOnce() -> u64) -> bool {
+        self.spend(mac, ts, wall) == Spent::Fresh
     }
 
-    /// Records `mac`, signed at `ts`, and says whether it was fresh.
-    pub(super) fn spend(&self, mac: [u8; 32], ts: u64, now: u64) -> Spent {
+    /// Records `mac`, signed at `ts`, and says whether it was fresh by the
+    /// clock that `wall` reads.
+    pub(super) fn spend(&self, mac: [u8; 32], ts: u64, wall: impl FnOnce() -> u64) -> Spent {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        let (elapsed, now) = seen.read_clocks(wall);
         seen.horizon = seen.horizon.max(now);
         let horizon = seen.horizon;
         while let Some(&(expiry, old)) = seen.by_expiry.first() {
@@ -492,7 +502,7 @@ impl SeenSignatures {
             seen.by_expiry.pop_first();
             seen.macs.remove(&old);
         }
-        let found = seen.judge(&mac, ts, now, self.cap);
+        let found = seen.judge(&mac, ts, (elapsed, now), self.cap);
         match found {
             Spent::Fresh => {
                 seen.macs.insert(mac);
@@ -823,7 +833,7 @@ impl Cluster {
                 // cluster port spends in: those only a node holding a
                 // pinned certificate can fill. Dropped (and counted) once
                 // this record is full.
-                self.seen_public.spend(signed.mac, signed.ts, now);
+                self.seen_public.spend(signed.mac, signed.ts, now_ms);
                 self.note_refused("signed call on the public port, treated as from outside (--cluster-plaintext refuse)");
                 HopCheck::Outside
             }
@@ -1101,7 +1111,7 @@ impl Cluster {
             self.note_refused("signature already spent on the public port");
             return Some(SignatureRefused::Used);
         }
-        match self.record(control).peek(signed.mac, signed.ts, now_ms()) {
+        match self.record(control).peek(signed.mac, signed.ts, now_ms) {
             signing::Spent::Fresh | signing::Spent::Full => None,
             signing::Spent::Used => {
                 self.note_refused("signature already used");
@@ -1119,13 +1129,12 @@ impl Cluster {
     /// refused without using up the real call's signature. `control`: a
     /// take or an alarm hand-off, recorded apart from other calls.
     pub(crate) fn first_use(&self, signed: &Signed, control: bool) -> Result<(), SignatureRefused> {
-        let now = now_ms();
         // Sent on the public port first: spent there, read only here.
         if self.seen_public.holds(&signed.mac, signed.ts) {
             self.note_refused("signature already spent on the public port");
             return Err(SignatureRefused::Used);
         }
-        match self.record(control).spend(signed.mac, signed.ts, now) {
+        match self.record(control).spend(signed.mac, signed.ts, now_ms) {
             signing::Spent::Fresh => Ok(()),
             signing::Spent::Used => {
                 self.note_refused("signature already used");

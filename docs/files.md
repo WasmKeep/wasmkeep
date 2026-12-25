@@ -169,13 +169,31 @@ receive the site's cookies.
 ## Writing over a file
 
 A write that the network delivers late never undoes a later one that was acknowledged:
-each says which version it replaces, and the bucket refuses it once that is gone. Three
-things are not covered, each only while a request that got no answer may still arrive
-(usually within 40 s, longer behind a proxy that holds requests): a file deleted meanwhile
-can come back, a file written again after
-a delete can go, and the late write is taken after all if the file is back to the very
-content it was to replace. A file over 16 MiB is written without the condition. **If a file
-must never change behind the app, write each version under a key of its own**
+each says which version it replaces, and the bucket refuses it once that is gone. And a
+server that lost its actor while it was writing gives the write up: it never writes over
+a file of the server that has the actor now.
+
+These cases are not covered. The first four only while a request that got no answer may
+still arrive, usually within 40 s, longer behind a proxy that holds requests:
+
+- a file deleted meanwhile can come back;
+- a file written again after a delete can go;
+- the late write is taken after all if the file is back to the very content it was to
+  replace;
+- a file over 16 MiB is written without the condition;
+- on a store that gives a file no `ETag`, no write has the condition. Every bucket that
+  passes the check a node makes at its start gives one.
+
+**In what order your own writes count:** a streamed write (`open_write`) becomes the file
+when it is finished, not when it is opened. One that is finished after a later `put` of
+the same key replaces it.
+
+**When you give a condition yourself,** `conflict` means that the bucket refused the
+write: the file is there already, or is another version. `unavailable` means that it is
+not known whether the write landed, also when the bucket first answered with an error
+and then refused it. Read the file before you write it again.
+
+**If a file must never change behind the app, write each version under a key of its own**
 (`report/<random>`), and keep the key in a row: then nothing is ever written twice.
 
 ## A row and its file

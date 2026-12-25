@@ -230,6 +230,11 @@ its key with `--secrets-key`, and the backup's with `--from-secrets-key` if it i
 another. What is staged is then encrypted too. An actor of an encrypted backup is
 refused for an app that is not encrypted: it would be in the clear there.
 
+With `--at` and `writes = "peer-held"`, a write from before that moment can still be on
+its witness only, for up to two seconds, or for longer if the owner is gone. The owner
+looks for one after it has flushed. If there is one, the restore is refused and nothing
+is replaced: ask again, and it is in what is restored (from 0.19).
+
 The replacement is a **new write**, at the owner's current generation and a
 new transaction id. It does not rewind or edit history. A batched owner flushes
 first. Earlier history stays subject to the ordinary retention window, so an
@@ -255,7 +260,7 @@ node's database limit. Requests expire after 50 minutes by the bucket's clock. A
 has been collected, restore requires history retention of at least 3003 seconds
 with the default clock skew; the default 3600 seconds clears this bound.
 Shorter retention refuses restoration when the reset is missing.
-Only the `.done` outcome acknowledges restoration; the request disappearing
+Only the outcome `done` acknowledges restoration; the request disappearing
 alone does not.
 
 ### While a restored actor waits

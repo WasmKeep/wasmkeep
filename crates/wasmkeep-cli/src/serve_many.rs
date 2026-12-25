@@ -34,6 +34,8 @@ struct Shared {
     store: Arc<dyn object_store::ObjectStore>,
     /// Every HTTP attempt of `store`'s client.
     attempts: Arc<wasmkeep_server::settle::Settle>,
+    /// The same bucket, by a client that repeats no request.
+    store_once: Arc<dyn object_store::ObjectStore>,
     prefix: String,
     bucket: String,
     /// Presigns downloads when the start proof passed, once per process
@@ -69,7 +71,12 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         wasmkeep_cli::prepare_data_root(dir)?;
     }
     let bucket = base.bucket.clone().context("--node-file needs --bucket")?;
-    let (store, prefix, attempts) = crate::open_bucket_watched(&bucket)?;
+    let wasmkeep_cli::WatchedBucket {
+        store,
+        once,
+        prefix,
+        attempts,
+    } = crate::open_bucket_watched(&bucket)?;
     let several = entries.len() > 1;
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: base.max_instances,
@@ -160,6 +167,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         process: supervisor.process(),
         store,
         attempts,
+        store_once: once,
         prefix,
         bucket: bucket.clone(),
         egress_limits: wasmkeep_server::egress::NodeLimits::shared_by(file.apps.len()),
@@ -437,7 +445,12 @@ async fn start_runtime(
     config.no_alarms = args.no_alarms;
     config.max_unsent_age = std::time::Duration::from_millis(args.max_unsent_age_ms);
     config.front_env = front_env;
-    let mut cluster = ClusterConfig::new(&node_id, &advertise, Arc::clone(&shared.store));
+    let mut cluster = ClusterConfig::new(
+        &node_id,
+        &advertise,
+        Arc::clone(&shared.store),
+        Arc::clone(&shared.store_once),
+    );
     cluster.prefix = shared.prefix.clone();
     cluster.first_read = first_read.await.ok().flatten();
     cluster.attempts = Some(Arc::clone(&shared.attempts));

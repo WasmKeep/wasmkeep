@@ -1426,7 +1426,9 @@ ends:
   in a row up to 160 s, for moves and cold sockets alike. Both concern
   the instance that failed: they end when the node's heartbeat shows
   another instance (amendment of 2026-12-05); a node that restarted is
-  asked again at once. A take answered
+  asked again at once. The instance that failed is the one the call was
+  sent to, read before it (amended 2026-12-24): a take that fails after
+  its 10 s says nothing of a process started meanwhile. A take answered
   `503` is not a failure (amendment of 2026-11-28): it is sent again for
   2 s, and one answered `503` throughout backs the target off the same way
   without suspecting it (counted `busy`). Nor is a take refused at the
@@ -1437,7 +1439,9 @@ ends:
   and is sent again, newly signed, under the `503` rule above. If the
   first try ends this way, the 2 s begin when the refusal arrives. A
   stall can otherwise spend the whole window in the first handshake
-  (#642). No later try restarts the window, and the 10 s deadline still
+  (#642). A first `503` begins them the same way (amended 2026-12-24):
+  a target that waited for the actor's queue, or for a restore, can send
+  it after more than 2 s. No later try restarts the window, and the 10 s deadline still
   runs from the first send. Refused throughout, the take is
   `unavailable` (counted `busy`, the target
   backed off for a heartbeat horizon, not suspected). The cold take of a

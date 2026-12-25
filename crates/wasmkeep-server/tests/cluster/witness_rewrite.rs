@@ -347,6 +347,9 @@ async fn snapshotted_once_its_segment_landed(version: &'static str) -> bool {
         write_on_a(&t, n).await;
     }
     assert_eq!(history_of(&t.shared, "x").await.0, [1], "not before");
+    // The last event ends after its answer: with the backlog gone by then, it would
+    // take the snapshot itself.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     t.flaky[0].hold_wal_puts.send_replace(false);
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_secs(3) {

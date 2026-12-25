@@ -224,6 +224,9 @@ impl Store for Fake {
         self.versions.borrow_mut().remove(key);
         Store::delete(&self.inner, key).await
     }
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+        wasmkeep_cluster::store::Store::delete(self, key).await
+    }
 }
 
 impl Target for Fake {
@@ -635,6 +638,9 @@ async fn a_cleanup_that_hangs_is_given_up() {
         }
         async fn delete(&self, _: &str) -> Result<(), BucketError> {
             std::future::pending().await
+        }
+        async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+            wasmkeep_cluster::store::Store::delete(self, key).await
         }
     }
     impl Target for Hangs {

@@ -1236,12 +1236,16 @@ impl Cluster {
             .collect()
     }
 
-    /// A chosen peer failed to take an event: skip it for a heartbeat
-    /// horizon, by which a dead node has left the peer list and a draining
-    /// one shows it on line 9 (ADR 0014). The event that failed got its
-    /// error; the next ones go to another peer, or are claimed here.
+    /// Tests: `peer` as it is now failed to take an event.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn suspect(&self, peer: &str) {
         self.suspect_for(peer, self.heartbeat_horizon_ms);
+    }
+
+    /// Tests: [`Self::suspect`], for `ms`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn suspect_for(&self, peer: &str, ms: u64) {
+        self.suspect_instance(peer, self.peer_instance(peer), ms);
     }
 
     /// Whether this node would send to `peer` now and does not suspect it.
@@ -1264,13 +1268,22 @@ impl Cluster {
     /// no alarms is left out of alarm hand-offs for a while (the process
     /// that said so: a restart without the setting is asked again), and
     /// stays a peer for everything else; any other failure suspects it.
-    pub(crate) fn alarm_refused(&self, peer: &str, why: &super::HandOffError) {
+    /// `asked` is the process asked ([`Self::peer_instance`] before the call).
+    pub(crate) fn alarm_refused(
+        &self,
+        peer: &str,
+        asked: Option<String>,
+        why: &super::HandOffError,
+    ) {
         if !matches!(why, super::HandOffError::NoAlarms(_)) {
-            self.suspect(peer);
+            self.suspect_asked(peer, asked);
+            return;
+        }
+        if self.replaced_since(peer, asked.as_deref()) {
             return;
         }
         let until = now_ms().saturating_add(Self::NO_ALARMS_FOR_MS);
-        let instance = self.peer_instance(peer);
+        let instance = asked.or_else(|| self.peer_instance(peer));
         self.no_alarm_peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1302,15 +1315,37 @@ impl Cluster {
         }
     }
 
-    /// [`Self::suspect`], for `ms`.
-    pub(crate) fn suspect_for(&self, peer: &str, ms: u64) {
+    /// A chosen peer failed to take an event: skip it for a heartbeat
+    /// horizon, by which a dead node has left the peer list and a draining
+    /// one shows it on line 9 (ADR 0014). The event that failed got its
+    /// error; the next ones go to another peer, or are claimed here.
+    ///
+    /// `asked` is the process asked ([`Self::peer_instance`] before the
+    /// call). Nothing if another one took its place since: a call can fail
+    /// long after its peer restarted, and a suspicion concerns the instance
+    /// that failed (ADR 0040, section 14).
+    pub(crate) fn suspect_asked(&self, peer: &str, asked: Option<String>) {
+        if self.replaced_since(peer, asked.as_deref()) {
+            return;
+        }
+        let instance = asked.or_else(|| self.peer_instance(peer));
+        self.suspect_instance(peer, instance, self.heartbeat_horizon_ms);
+    }
+
+    fn suspect_instance(&self, peer: &str, instance: Option<String>, ms: u64) {
         let until = now_ms().saturating_add(ms);
         tracing::info!(%peer, "chosen peer did not take an event; not choosing it for a while");
-        let instance = self.peer_instance(peer);
         self.suspects
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(peer.to_owned(), (until, instance));
+    }
+
+    /// Whether `peer`'s heartbeat names another process than `asked`. Not
+    /// if either is unknown: a peer out of the view may come back the same.
+    pub(crate) fn replaced_since(&self, peer: &str, asked: Option<&str>) -> bool {
+        let now = self.peer_instance(peer);
+        matches!((now.as_deref(), asked), (Some(now), Some(asked)) if now != asked)
     }
 
     /// Reads the nodes' heartbeats, by a listing of `nodes/` (`full`) or

@@ -53,6 +53,9 @@ before the upgrade, and nobody can say what came of it. The shards go on serving
 one that was put back too, and no split or merge runs. Hold the map, wait 31 s and run
 `Admin::repair` once ([how](backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
+**Build the app that calls `Admin::repair` again, too, also if the shards' class stays on an older SDK.** The
+repair's rules are in that app, not in the node: one of an SDK from 0.17.0 to 0.18.5 that stops half way can cost rows.
+
 **A map whose classes are written in TypeScript is not covered.** Its shards do not notice that they
 were put back, in 0.19 as before: after a restore two of them can serve one range. Hold the map, restore, check and
 repair, as [the procedure](backup-and-restore.md#a-sharded-key-value-store-hold-then-check) says,
@@ -140,8 +143,14 @@ not with a 0.18 command either.
   actor runs at once. A call it sent before the restore can still arrive.
 - **A request of a 0.18 command that waits is not taken back when the command ends.**
   Its `--wait` is only how long it looks. For an actor that a 0.19 node holds, the
-  request stays in the bucket for up to 50 minutes, and is carried out as soon as the
-  last node is upgraded. So ask for none in the 50 minutes before you finish.
+  request stays in the bucket for up to 50 minutes, and is refused as soon as the
+  last node is upgraded.
+- **Once every node runs 0.19, `actor restore` of a 0.18 command is refused,** and says
+  why. Upgrade the command with the nodes, on every machine that you run it from.
+- **`actor delete` of a 0.18 command goes on working,** but upgrade it too: about one in 6,000
+  of its requests is taken for one from long ago, and ends without deleting anything. Ask again.
+- **Before you go back to 0.18, let every restore end.** 0.18 does not read what 0.19
+  writes about a request, and would carry one out again that had ended.
 
 **Once every node runs 0.19, a restored actor waits about 31 seconds** before it runs
 again. Until then it answers `503`, with the seconds left in `Retry-After`, and the

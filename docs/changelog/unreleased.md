@@ -10,6 +10,9 @@
   during the upgrade, with a 0.18 command either
   ([what to change](../deploy/upgrading-to-0.19.md#actor-restore),
   [#992](https://github.com/WasmKeep/wasmkeep/pull/992)).
+- **`wasmkeep actor restore` of a 0.18 command is refused by nodes of 0.19,** with the
+  reason. Upgrade the command with the nodes, and let every restore end before you go
+  back to 0.18.
 - **Names that start with `WASMKEEP_HOST_` are the host's.** `deploy --config`,
   `--requires`, `--env`, `--front-env`, `[dev] env` and `secrets set` refuse one: a
   node with one in such a file does not start. A value that a running app has under
@@ -351,8 +354,38 @@
   slower than the writes for more than 10 s, no snapshot is made, and the next try is
   30 s later. Before 0.19, upgrade every node to 0.18.5: beside an older one nothing
   changes ([why](../deploy/upgrading-to-0.19.md#an-app-with-a-peer-held-class)).
-- **A backup made while a restore in place of the same app began could lack actors, and
-  `backup verify` found nothing.** It is refused now. It took a restore that began within
-  the few requests in which `backup create` looks at the app, and that ended while the
-  backup was still copying. If a backup of yours ran beside such a
-  restore, make a new one: the old one cannot be told by looking at it.
+- **Moving actors, and draining a node:**
+  - A node whose lease ran out while it took a moved actor said that it held it. The actor's alarm
+    could then wait up to a minute for the next sweep. It now asks the sender to try again.
+  - A drain that was withdrawn while an actor's writes were being flushed released that actor all the
+    same, and a node told to stop could still release one for a move.
+  - A move whose target first answered "retry" after more than two seconds was given up at once.
+  - Two moves of one hibernated actor with open WebSockets could undo each other's routing.
+  - A restarted node was avoided for a while because of a call that its previous process had failed.
+- **After a pause of the whole process, an actor's code could run on for a moment after the node's lease
+  had run out,** and send an outgoing request beside the actor's new node. None of its writes was
+  acknowledged.
+- **A node that was started while the one before it still ran could follow it too early,** if that one
+  renewed its lease and stopped between two looks, about 1.5 s apart, of the new one. It now waits in
+  full from the last change that it sees.
+- A node that stood still for a moment right after its start could accept a call between nodes that was
+  signed for the process before it.
+- **A node that lost its lease goes on with no upload of an actor's history.** It could
+  try one again for 20 s and a second more per megabyte. A whole-app restore waits 41 s
+  for such a node, so a large first snapshot could land on the restored history
+  ([the wait before a restore](../deploy/backup-and-restore.md#what-the-restore-waits-for)).
+- **A server that lost its actor in the middle of a file write no longer writes over the
+  file of the server that has it now.** It took a pause of the first one, or a write that
+  the bucket kept refusing, for longer than the actor's hold lasted.
+- **A file written with a condition is no longer reported as `conflict` when the write
+  itself may have made it.** The bucket had answered it with an error and refused the
+  repeat. It is `unavailable` now: read the file before you write it again
+  ([writing over a file](../files.md#writing-over-a-file)).
+- **What `wasmkeep actor restore` answers holds.** One that ended as "conflict" or "refused" cannot come
+  into effect afterwards, and one that ran is not told as either, also when nodes are lost on the way,
+  answers of the bucket get lost, or a second restore follows at once. One object for each request holds
+  what became of it, and only one node at a time can change it.
+- `wasmkeep actor restore --at` of an actor with `writes = "peer-held"` is refused if a write from before
+  that moment was not in the bucket yet: ask again. Before, that write was gone after the restore.
+- `wasmkeep deploy --recreate` removes the mark of a deleted app with one request. If the app was deleted
+  again at once, a repeated request could take the new mark away.

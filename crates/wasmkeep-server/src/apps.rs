@@ -340,7 +340,7 @@ pub struct AppRef {
     /// this build's [`wasmkeep_cluster::upgrade::CONNECTIONS_BUILT`], which
     /// only this crate's tests change.
     connections_built: bool,
-    /// What a collection sends its deletes through
+    /// What a collection and [`AppRef::recreate`] send their deletes through
     /// ([`AppRef::with_collector_store`]): `store` unless set.
     deletes: Arc<dyn ObjectStore>,
 }
@@ -749,7 +749,9 @@ impl AppRef {
             .put(&self.path(RECREATED), PutPayload::from(body.into_bytes()))
             .await
             .map_err(bucket)?;
-        match self.store.delete(&self.path(TOMBSTONE)).await {
+        // Sent once: a repeat of one that took effect would remove the tombstone of an
+        // `app delete` since. Without an answer, `--recreate` run again looks first.
+        match self.deletes.delete(&self.path(TOMBSTONE)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(bucket(e)),
         }

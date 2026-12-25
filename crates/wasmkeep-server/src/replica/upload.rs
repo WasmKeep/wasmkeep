@@ -196,7 +196,15 @@ impl UploadTarget {
     /// One request of `object`, to `location`: a create. **Every request of an
     /// actor's history is made here**, and none for an object that its app does
     /// not take ([`Sealing::sends`]).
-    fn create<'a>(
+    ///
+    /// Given up as soon as the hold's lease is not valid any more, and not sent at
+    /// all by a process that was paused until then ([`LeaseView::while_valid`]): the
+    /// client sends a request again by itself after an error, for minutes, and an
+    /// upload of `n` megabytes is tried for `20 + n` seconds. A restore of the whole
+    /// app waits 41 s after the lease's last write, then writes these keys again. Its
+    /// outcome is then unknown, as that of one without an answer: it may have
+    /// landed.
+    pub(super) fn create<'a>(
         &'a self,
         location: &'a StorePath,
         object: &HistoryObject,
@@ -210,7 +218,15 @@ impl UploadTarget {
             ..PutOptions::default()
         };
         let payload = PutPayload::from(object.bytes().clone());
-        Ok(self.store.put_opts(location, payload, opts))
+        let sent = self.store.put_opts(location, payload, opts);
+        Ok(async move {
+            let ended = || object_store::Error::Generic {
+                store: "bucket",
+                source: "the lease ran out before the answer".into(),
+            };
+            let answered = self.lease.while_valid(sent).await;
+            answered.unwrap_or_else(|| Err(ended()))
+        })
     }
 
     /// Another object is at `location`: that it exists, if it is one that the
@@ -250,12 +266,12 @@ impl UploadTarget {
         bound: std::time::Duration,
     ) -> Result<(), ReplicaError> {
         use tokio::time::timeout_at;
-        // As in `put_bounded_attempts`.
+        // As in `put_bounded_attempts`: the time first, then the lease.
+        let until = tokio::time::Instant::now() + bound;
         if !self.lease.is_valid() {
             return Err(ReplicaError::Late);
         }
         let location = StorePath::from(format!("{}{}", self.prefix, object.key()));
-        let until = tokio::time::Instant::now() + bound;
         let sent = self.create(&location, &object)?;
         let reason = match timeout_at(until, sent).await {
             // A snapshot at the head: a check, never an advance.
@@ -324,6 +340,9 @@ impl UploadTarget {
         resends: &mut u64,
     ) -> Result<(), ReplicaError> {
         use tokio::time::{Instant, timeout_at};
+        // Before the look at the lease: a process paused between the two would have
+        // the whole time again from when it wakes.
+        let began = Instant::now();
         // Nothing is sent by a hold that ended, the first time as at every
         // resend: a process frozen before this would land its upload
         // whenever it wakes (ADR 0030, section 5, counts on it). (A renewal
@@ -339,11 +358,8 @@ impl UploadTarget {
         let megabytes = started_mib(bytes.len());
         let per_size = std::time::Duration::from_secs(1).saturating_mul(megabytes);
         let first = self.upload_idle.saturating_add(per_size);
-        let deadline = Instant::now()
-            + self
-                .upload_idle
-                .saturating_mul(UPLOAD_BUDGET_IDLES)
-                .saturating_add(per_size);
+        let budget = self.upload_idle.saturating_mul(UPLOAD_BUDGET_IDLES);
+        let deadline = began + budget.saturating_add(per_size);
         let deadline = cap.map_or(deadline, |cap| deadline.min(cap));
         let mut last: String;
         // Attempts given up unanswered; a refusal with nothing there does
@@ -471,8 +487,8 @@ pub(crate) fn position_of(head: SegmentId, checksum: DbChecksum) -> Position {
 
 /// A failure no resend changes: the bucket refused the request itself (on
 /// an upload, `NotFound` is the bucket missing, and a precondition cannot
-/// fail a create). An attempt in flight, or a pause, still runs out
-/// before a lapse is seen: the bound is one attempt or one pause.
+/// fail a create). An attempt in flight ends with the lease; a pause runs out
+/// before a lapse is seen.
 pub(super) fn definite(e: &object_store::Error) -> bool {
     matches!(
         e,

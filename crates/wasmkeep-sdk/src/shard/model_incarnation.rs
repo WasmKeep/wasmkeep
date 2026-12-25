@@ -32,6 +32,26 @@ fn seeds_from(from: u64, n: u64) -> std::ops::Range<u64> {
     eprintln!("WASMKEEP_SHARD_FROM={from} WASMKEEP_SHARD_SEEDS={n}");
     from..from + n
 }
+/// Histories of the longer runs that failed once, each now always run.
+///
+/// - 7600030: a repair cut off, every shard put back to before the range moved.
+/// - 7600377: a repair cut off once it had ended a copy at its target, and before it
+///   told the source, which went on sending to a target that takes nothing.
+/// - 7900014: the keeper put back below a change that a repair had taken on, whose
+///   target kept rows aside: `advice` named a repair for ever, and none ended it.
+///   8600230: the same, and the keeper granted an older change that nobody was in.
+/// - 7600012, 7800023, 8600127, 7800139, 7800318: right, and more than these walks
+///   had met. The first shard put back to before it served; a call lost in such a
+///   shard's first alarm; a policy's change towards the third shard, put back; and a
+///   policy that filled the time in which the operator waited.
+const FAILED: [u64; 9] = [
+    7_600_030, 7_600_377, 7_900_014, 7_600_012, 7_800_023, 7_800_139, 8_600_230, 8_600_127,
+    7_800_318,
+];
+/// Those, but in a run that names its own seeds.
+fn failed() -> impl Iterator<Item = u64> {
+    FAILED.into_iter().filter(|_| !set("FROM"))
+}
 /// Names the history when any assertion in it fails: most do not know it.
 struct Seed(u64);
 impl Drop for Seed {
@@ -1047,6 +1067,17 @@ struct End {
     answers: Answers,
     /// What held repairs made of it, once lifted.
     repaired: String,
+    /// Where the advice led, if they left something to the operator.
+    advised: Option<String>,
+    /// How many repairs had an actor put back between two of their steps.
+    between: u64,
+    /// A repair stopped before its end. What it leaves stands still until the
+    /// next one.
+    half: bool,
+    /// A source was put back to before it ever served.
+    unborn: bool,
+    /// The third shard was put back on a map with a policy.
+    third: bool,
     trace: Vec<String>,
     /// The shard the map names serves the range, before any operator.
     served: bool,
@@ -1231,7 +1262,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     };
     let mut writes = 0;
     // In the longer runs, each in turn.
-    let usual = if num("TIMES", 1) > 1 {
+    let usual = if num("TIMES", 1) > 1 || FAILED.contains(&seed) {
         seed as usize % 4
     } else {
         0
@@ -1260,6 +1291,8 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     // What the source held just before each of its restores: a call from
     // before the first can land after the second.
     let mut held_then = Vec::<Held>::new();
+    let (mut between, mut half) = (0, false);
+    let (mut unborn, mut third_back) = (false, false);
     let steps = if cut {
         rng.below(40)
     } else {
@@ -1373,6 +1406,9 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 }
                 held_then.push(w.held_by(&source));
                 w.put_back(&source, &past[&source][to].clone());
+                unborn |= bucket_ranges(&past[&source][to])
+                    .iter()
+                    .all(|r| r.version == 0);
                 let scope = rng.chance(0.3);
                 w.actors[&source].borrow_mut().scope += u64::from(scope);
                 let mut what = format!("source put back to {to}, new scope {scope}");
@@ -1404,6 +1440,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 restored = true;
                 let to = drawn(&mut rng, &past[&third], None);
                 w.put_back(&third, &past[&third][to].clone());
+                third_back |= chaos >= 2;
                 format!("the third shard put back to {to}")
             }
             8 if m_left > 0 => {
@@ -1545,6 +1582,8 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 CUT.with(|c| c.set(0));
                 MEANWHILE.with_borrow_mut(|m| *m = None);
                 restored = did.borrow().iter().any(|d| d.ends_with("put back"));
+                between += u64::from(restored);
+                half |= r.is_err();
                 let r = r.map_or_else(
                     |e| e.to_string().chars().take(60).collect(),
                     |r| format!("clean {}", r.clean()),
@@ -1662,6 +1701,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
         [HALF, HALF + HALF / 4, u64::MAX].into_iter().all(serves)
     };
     let mut repaired = String::from("lost");
+    let mut advised = None;
     if cut {
         // What is still on its way arrives, or never does.
         w.faults(false);
@@ -1696,6 +1736,23 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 .lost
                 .push(format!("{} = {}: the repair", text(&key), text(&value)));
         }
+        // What is left to the operator has a way out, which the advice names.
+        if !repaired.starts_with("ok") && ledger.lost.is_empty() {
+            let mut operator = Operator {
+                w: &w,
+                held: true,
+                past: &past,
+                maps: &dirs,
+                times: &[],
+                forgot: false,
+                exports: BTreeMap::new(),
+            };
+            let end = operator.follow(&mut trace);
+            if end.starts_with("clean") {
+                operator.write_again(&ledger);
+            }
+            advised = Some(end);
+        }
     }
     // An actor that died took with it writes it had not made durable.
     let answers = if w.f.borrow().kills == 0 {
@@ -1709,6 +1766,11 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
         lost: ledger.lost,
         earlier: ledger.earlier,
         repaired,
+        advised,
+        between,
+        half,
+        unborn,
+        third: third_back,
         trace,
     }
 }
@@ -1810,7 +1872,17 @@ impl Operator<'_> {
             self.w.fire(&name);
         }
     }
+    /// More than a minute, which is the longest that a shard waits: what a policy
+    /// does every few milliseconds is not all that happens meanwhile.
+    fn a_while(&self) {
+        let until = self.w.now.get() + 70_000;
+        while self.w.next_alarm().is_some_and(|(at, _)| at <= until) {
+            self.alarms(1);
+        }
+        self.w.now.set(self.w.now.get().max(until));
+    }
     fn follow(&mut self, trace: &mut Vec<String>) -> String {
+        let mut before = String::new();
         let names = Names::new("kv", "m");
         let number = |text: &str, after: &str| -> Option<u64> {
             let rest = &text[text.find(after)? + after.len()..];
@@ -1926,7 +1998,12 @@ impl Operator<'_> {
             }
             if next.contains("lift the hold") || next.contains("in a moment") {
                 self.hold(false);
-                self.alarms(12);
+                if *text == before {
+                    self.a_while();
+                } else {
+                    self.alarms(12);
+                }
+                before.clone_from(text);
             }
         }
         "looped".into()
@@ -1968,7 +2045,7 @@ fn the_advice_followed_to_the_letter_ends() {
         (0, 0, 2),
     ];
     for restores in kinds {
-        for seed in seeds(60) {
+        for seed in seeds(60).chain(failed()) {
             let _named = Seed(seed);
             let story = &stories[(seed % stories.len() as u64) as usize];
             let e = wander(seed, story, restores, true);
@@ -2139,6 +2216,8 @@ fn chained(seed: u64, third: bool) -> Story {
 /// client wrote over ([`Ledger`]), and what does not end by itself ends in
 /// a repair, but for what is known:
 ///
+/// - with the first shard put back to before it ever served, on a map that has
+///   changed since, nobody serves: none of its rows are there to be served;
 /// - with the target put back, a range can be `lost`, or both copies aside;
 ///   `stale` too if it served the range before the change, and `blocked` if it
 ///   keeps rows of it aside from there.
@@ -2168,7 +2247,7 @@ fn restores_with_no_hold_cost_no_row_and_end() {
         (1, 1, 1),
         (2, 2, 2),
     ] {
-        for seed in all.clone() {
+        for seed in all.clone().chain(failed()) {
             let _named = Seed(seed);
             let story = &stories[(seed % stories.len() as u64) as usize];
             let e = explore(seed, story, restores);
@@ -2196,10 +2275,27 @@ fn restores_with_no_hold_cost_no_row_and_end() {
             // operator: never a loss, nor a map that does not end.
             let map_too = restores.2 > 0
                 && (e.repaired.starts_with("operator") || e.repaired.starts_with("Refused(\""));
-            let target = target || map_too;
+            // Or a shard or the keeper put back in the middle of a repair.
+            let left = ["operator", "Refused(\"lost", "Refused(\"stale"];
+            let between = e.between > 0 && left.iter().any(|l| e.repaired.starts_with(l));
+            let unborn = e.unborn && e.repaired == "operator {\"none\"}";
+            // With a policy the third shard takes part in changes too: put back,
+            // it is the target of one, or its source, as the two are above.
+            let third = e.third && left.iter().any(|l| e.repaired.starts_with(l));
+            let target = target || map_too || between || unborn || third;
+            if let Some(end) = &e.advised {
+                let ends = end.starts_with("clean") || end.starts_with("operator");
+                assert!(ends, "{end} {}", context());
+                if end.starts_with("clean") {
+                    let Answers {
+                        wrong, unserved, ..
+                    } = e.answers;
+                    assert_eq!((wrong, unserved), (0, 0), "{}", context());
+                }
+            }
             let ok = e.repaired.starts_with("ok");
             assert!(ok || target, "{} {}", e.repaired, context());
-            if restores == (0, 0, 0) {
+            if restores == (0, 0, 0) && e.between == 0 && !e.half {
                 assert_eq!(e.repaired, "ok, 0 repairs", "{}", context());
                 let none = Answers::default();
                 assert_eq!(e.answers, none, "{}", context());
@@ -2461,9 +2557,17 @@ fn a_repair_over_shards_of_an_older_sdk_ends_as_it_did() {
                 };
                 *ends.entry(how.into()).or_default() += 1;
                 let report = w.report(Some(SHARDS - 1));
+                // Beside a shard that the map gives the range: with none there is
+                // nothing to compare the rows with.
+                let map = report.map.as_ref().unwrap();
                 let aside = report.shards.iter().zip(0u64..).any(|(v, n)| {
                     let v = v.as_ref().unwrap();
-                    let rows = |r: &RangeView| r.state == State::Aside && r.rows != Some(0);
+                    let others = |r: &RangeView| {
+                        let mut of = map.entries.iter().filter(|e| e.target != shard(n));
+                        of.any(|e| e.hi.is_none_or(|h| r.lo < h) && r.hi.is_none_or(|h| e.lo < h))
+                    };
+                    let rows =
+                        |r: &RangeView| r.state == State::Aside && r.rows != Some(0) && others(r);
                     v.ranges.iter().any(rows) && n < 2
                 });
                 let advice = crate::shard::advice::advice(&Names::new("kv", "m"), &report);
@@ -2475,6 +2579,100 @@ fn a_repair_over_shards_of_an_older_sdk_ends_as_it_did() {
     }
     eprintln!("older shards: {ends:?}, {told} times not compared");
     assert!(told > 0 && ends.contains_key("clean"), "{ends:?}");
+}
+
+/// A repair is cut off after each of its steps, and the operator lifts the hold at
+/// once: no row goes that would have stayed without that repair. The source and the
+/// target are put back to any two moments of a change, on a map at any later one; the
+/// shards are of this SDK, or do not know of restores, as a class in TypeScript.
+/// Then the hold comes back, and a repair ends what is left.
+///
+/// Reversed, the source's change ending last, it loses rows of a sealed source of an
+/// SDK before 0.19; that code is not here, but in the TypeScript SDK's test.
+#[test]
+fn a_repair_cut_off_after_any_step_loses_no_row_once_the_hold_is_lifted() {
+    let stories = stories();
+    let (parts, part) = part_of(97);
+    let (mut n, mut cuts) = (0, 0);
+    let run = |w: &World| {
+        w.set_hold(None);
+        for _ in 0..600 {
+            if w.quiescent() {
+                break;
+            }
+            let Some((at, name)) = w.next_alarm() else {
+                break;
+            };
+            w.now.set(w.now.get().max(at) + 7);
+            w.fire(&name);
+        }
+    };
+    for (i, story) in stories.iter().enumerate() {
+        // One moment of each pair of steps that the two shards were at.
+        let mut seen = BTreeSet::new();
+        let of_it = story.frames.iter().skip(story.first);
+        let sides = [shard(story.source), shard(story.target)];
+        let f: Vec<_> = std::iter::once(&story.frames[0])
+            .chain(of_it)
+            .filter(|f| seen.insert(sides.each_ref().map(|s| step_in(&f.buckets[s]))))
+            .collect();
+        for l in 1..f.len() {
+            for a in 0..=l {
+                for b in 0..=l {
+                    n += 1;
+                    if n % parts != part {
+                        continue;
+                    }
+                    for old in [false, true] {
+                        let back = [(&*shard(story.source), f[a]), (&*shard(story.target), f[b])];
+                        let world = || {
+                            if !old {
+                                return super::repairs::restored(5, f[l], &back);
+                            }
+                            let w = super::repairs::left(5, f[l], &back);
+                            w.older.borrow_mut().extend((0..3).map(shard));
+                            w
+                        };
+                        // What goes if nobody repairs, or not before the hold is
+                        // lifted, is the restore's.
+                        let w = world();
+                        let before = w.rows();
+                        run(&w);
+                        let without = super::repairs::gone(&w, &before);
+                        let _ = super::repairs::repair_once(&w);
+                        run(&w);
+                        let late = super::repairs::gone(&w, &before);
+                        for cut in 2.. {
+                            let w = world();
+                            CUT.with(|c| c.set(cut));
+                            let end = super::repairs::repair_once(&w);
+                            CUT.with(|c| c.set(0));
+                            run(&w);
+                            let context = format!(
+                                "story {i}, map at {l}, source {a}, target {b}, old {old}, \
+                                 cut after {cut}"
+                            );
+                            let lost = super::repairs::gone(&w, &before);
+                            let lost: Vec<_> = lost.difference(&without).collect();
+                            assert!(lost.is_empty(), "{context}: {lost:?}");
+                            w.never_two(&context);
+                            if !matches!(&end, Err(Error::Call(e)) if e.contains("cut off")) {
+                                break;
+                            }
+                            cuts += 1;
+                            let _ = super::repairs::repair_once(&w);
+                            run(&w);
+                            let lost = super::repairs::gone(&w, &before);
+                            let lost: Vec<_> = lost.difference(&late).collect();
+                            assert!(lost.is_empty(), "{context}, and repaired: {lost:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{} of {n} cases, {cuts} cuts", n / parts);
+    assert!(cuts > 0);
 }
 
 // ---- the operator's way out ----

@@ -270,7 +270,7 @@ fn a_panicked_event_is_not_taken_as_not_run() {
 
 fn empty_node(dir: &std::path::Path) -> ActorService {
     let mut config = ActorConfig::new(dir);
-    config.cluster = Some(ClusterConfig::new(
+    config.cluster = Some(ClusterConfig::over_one_client(
         "a",
         "http://a",
         Arc::new(object_store::memory::InMemory::new()),

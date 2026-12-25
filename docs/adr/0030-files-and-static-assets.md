@@ -2113,6 +2113,36 @@ undo a write.
 - **Files over 16 MiB** are completed without a condition. Their window is smaller: an upload that
   was aborted or completed cannot be completed again.
 
+- **A store without ETags.** Nothing can be named, and the write goes without the condition. The
+  check at a node's start needs them, so no cluster has such a store.
+
+### A former owner
+
+The loop above looks again and writes over what it finds, so by itself it closed nothing between two
+*nodes*: a node that was paused in it, its lease gone, found the next owner's file by its `etag` and
+wrote over it, after that one was acknowledged. The hold was looked at before the call and after it.
+
+Every request of a write now runs under the lease, as those of an actor's history do (`Gate::send`,
+`LeaseView::while_valid`), and the hold is asked **between the look at the file and the write over
+it**. That order is what makes it sound: another node writes only once it has the actor, which it gets
+after this one's lease ended or its hold was released. So if the hold is valid after the answer to
+the look, the version found there is not another owner's. At the end of the lease a write is given up
+as `unavailable`, a multipart upload is not completed, and neither is sent again. So is a DELETE,
+which has nothing else to protect the next owner's file: the client repeats it as it does a write.
+
+- **No generation in the object's metadata.** It would say whose version was found, which the order
+  above says already, and it could not refuse anything: the bucket compares `etag`s, not metadata, so
+  the node would still decide, on the same clock. Its one gain would be against a node whose clock runs
+  slow by more than the leases allow, which nothing else here survives either.
+- **The front** has no hold: two nodes may write one of its files at once, and the last one counts.
+
+**A repeat that is refused.** A write with the caller's own condition is one request, which the bucket
+client sends again by itself after an error for an answer (5xx, 408, 429). If the first one had landed,
+the repeat is refused, and the caller was told `conflict` for its own file. The client's attempts are
+now watched per request (`settle::Doubt`): refused after such an answer, the write is `unavailable`,
+which is what is known. It is not compared with what is there: the same bytes may be of an earlier
+event, for which `conflict` is right.
+
 ### Proposed, not for 0.19: a name for every write
 
 All three go away if no name is ever written twice. Sketch, for a format of its own:

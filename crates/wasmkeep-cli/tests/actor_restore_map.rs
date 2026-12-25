@@ -99,6 +99,20 @@ fn serve(live: &S3, dir: &Path, log: &Path) -> (Killed, std::net::SocketAddr) {
     panic!("no free port")
 }
 
+/// Whether one of `keys` says that a restore is done.
+async fn restored(live: &S3, keys: &[String]) -> bool {
+    use wasmkeep_cluster::restore_state::{SUFFIX, State};
+    for key in keys.iter().filter(|k| k.ends_with(SUFFIX)) {
+        let key = object_store::path::Path::parse(key).unwrap();
+        let state = live.store.get(&key).await.unwrap().bytes().await.unwrap();
+        if matches!(State::decode(&state), Some(State::Ended { outcome, .. }) if outcome == "done")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Each actor of a real map after a real split, put back to its first
 /// moment: refused while the map runs, with nothing written, whatever that
 /// moment knew of the map; asked for once the deployed configuration holds
@@ -349,7 +363,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     loop {
         let mut keys = live.keys().await;
         keys.retain(|k| k.starts_with("prod/state/acme/shop/restores/"));
-        if keys.iter().any(|k| k.ends_with(".done")) {
+        if restored(&live, &keys).await {
             break;
         }
         assert!(begun.elapsed() < Duration::from_secs(60), "{keys:?}");
@@ -633,7 +647,7 @@ async fn a_split_that_the_keeper_lost_sight_of_still_counts() {
     assert!(done, "{says}");
     let (_node, addr) = serve(&live, dir.path(), &log);
     let begun = std::time::Instant::now();
-    while !live.keys().await.iter().any(|k| k.ends_with(".done")) {
+    while !restored(&live, &live.keys().await).await {
         assert!(begun.elapsed() < Duration::from_secs(90), "not restored");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

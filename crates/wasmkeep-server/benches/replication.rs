@@ -90,7 +90,8 @@ fn serve(rt: &tokio::runtime::Runtime, clustered: bool, data: &std::path::Path) 
         let addr = listener.local_addr().unwrap();
         if clustered {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let mut cluster = ClusterConfig::new("bench", format!("http://{addr}"), store);
+            let mut cluster =
+                ClusterConfig::over_one_client("bench", format!("http://{addr}"), store);
             cluster.lease = LeaseConfig::default_safe();
             config.cluster = Some(cluster);
         }

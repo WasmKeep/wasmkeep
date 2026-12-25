@@ -313,6 +313,48 @@ impl Replica {
         self.batched.stopped(reason);
     }
 
+    /// Whether the history has another write of at most `ms` right after `last`, where
+    /// a restore to the moment `ms` stopped: it came to the bucket since. A history
+    /// that does not tell is an error that is not the bucket's.
+    pub(crate) async fn missed(&self, last: SegmentId, ms: i64) -> Result<bool, ReplicaError> {
+        if last == self.head {
+            return Ok(false);
+        }
+        let listed =
+            restore::list_listed(&self.store, &self.prefix, Some(self.upload_idle)).await?;
+        let listing = Listing::from_keys(listed.iter().map(|(key, _)| key.as_str()));
+        let chain = history::ancestry(&listing, self.head);
+        let next = chain.iter().position(|id| *id == last);
+        let next = next.and_then(|at| chain.get(at + 1)).copied();
+        let object = next.and_then(|next| {
+            let mut segments = listed.iter();
+            segments.find(|(key, _)| {
+                Listing::from_keys([key.as_str()])
+                    .segments
+                    .iter()
+                    .any(|s| s.id == next)
+            })
+        });
+        let Some((key, meta)) = object else {
+            return Err(ReplicaError::Local(
+                "the history no longer tells what the actor wrote after the moment asked for; \
+                 ask for the restore again"
+                    .into(),
+            ));
+        };
+        let read = restore::get_expected(&self.store, &meta.location, meta.size).await?;
+        let name = self.sealing.name_of(&self.address, key);
+        let most = self.max_db_bytes.saturating_mul(2);
+        let ltx = self
+            .sealing
+            .open_stored(|| name.clone(), &meta.location, read, most)
+            .await?;
+        let header = ltx.get(..wasmkeep_storage::ltx::HEADER_SIZE);
+        let header = header.and_then(|bytes| wasmkeep_storage::ltx::Header::decode(bytes).ok());
+        let header = header.ok_or_else(|| ReplicaError::Local(format!("{key} does not read")))?;
+        Ok(header.timestamp_ms <= ms)
+    }
+
     /// Resolve a delete's ordering from the immutable reset, never a node clock.
     /// A collected reset predates every live request when retention covers
     /// the request TTL plus the caller's clock/precision margin.

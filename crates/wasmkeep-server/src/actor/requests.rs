@@ -401,6 +401,7 @@ impl ActorService {
                         let copy = (sent && !elsewhere && !kept && has_no_body(&req))
                             .then(|| parts_of(&req));
                         let sent_ms = now_ms();
+                        let asked = elsewhere.then(|| cluster.peer_instance(&node)).flatten();
                         let response = if !sent && !elsewhere {
                             crate::cluster::owner_changing(Some(&node))
                         } else {
@@ -430,7 +431,7 @@ impl ActorService {
                             if elsewhere && sent && super::routing::peer_failed(&response) {
                                 // Down, unreachable, or draining itself: not
                                 // chosen again for a while (ADR 0014).
-                                cluster.suspect(&node);
+                                cluster.suspect_asked(&node, asked);
                             } else if !elsewhere {
                                 self.inner.forget_owner(&address);
                             }
@@ -709,13 +710,14 @@ impl ActorService {
             // here again or at the peer.
             (parts, _) = back.into_parts();
             let hop = Request::from_parts(parts.clone(), http_body_util::Full::new(body.clone()));
+            let asked = elsewhere.then(|| cluster.peer_instance(&node)).flatten();
             let response = cluster.forward(&node, hop).await;
             if elsewhere {
                 if super::routing::not_run_by_peer(&response) {
                     // Not a peer that saw another owner: the ordinary path
                     // goes to that owner.
                     if super::routing::peer_failed(&response) {
-                        cluster.suspect(&node);
+                        cluster.suspect_asked(&node, asked);
                     }
                     // Sent apart and not run there: run it here, once.
                     if apart {
@@ -724,7 +726,7 @@ impl ActorService {
                         continue;
                     }
                 } else if super::routing::peer_failed(&response) {
-                    cluster.suspect(&node);
+                    cluster.suspect_asked(&node, asked);
                 }
             } else if !resent && super::routing::owned_elsewhere(&response) {
                 // Not run there: once more, by the record.

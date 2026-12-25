@@ -15,6 +15,7 @@ use object_store::{
 };
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
+use super::host::Gate;
 use super::keys::{DEFAULT_CONTENT_TYPE, check_key};
 use super::streams::{Source, Spooled};
 use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
@@ -218,22 +219,37 @@ impl Bucket {
         key: &str,
         body: Bytes,
         write: &Write,
+        gate: &Gate,
     ) -> Result<BlobInfo, BlobError> {
         let path = self.path(ns, key)?;
         let size = body.len() as u64;
         let mode = match &write.condition {
             Condition::Any => {
-                let r = self.replace(&path, PutPayload::from(body), write).await?;
+                let r = self
+                    .replace(&path, PutPayload::from(body), write, gate)
+                    .await?;
                 return Ok(written(key, size, write, r));
             }
             Condition::Absent => PutMode::Create,
             Condition::Etag(e) => if_match(e.clone()),
         };
-        match self
-            .store
-            .put_opts(&path, PutPayload::from(body), options(write, mode))
-            .await
-        {
+        // The client may send it again after an error for an answer. Refused then, it may
+        // be for what the first one wrote.
+        let doubt = crate::settle::Doubt::default();
+        let mut options = options(write, mode);
+        options.extensions.insert(doubt.clone());
+        let refused = || {
+            if doubt.raised() {
+                unavailable(
+                    "the bucket answered this write with an error, then refused it when it was \
+                     sent again: it may have landed. Read the file",
+                )
+            } else {
+                BlobError::Conflict
+            }
+        };
+        let sent = self.store.put_opts(&path, PutPayload::from(body), options);
+        match gate.send(sent).await? {
             Ok(r) => {
                 self.remember(&path, r.e_tag.as_deref());
                 Ok(written(key, size, write, r))
@@ -241,12 +257,12 @@ impl Bucket {
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
-            ) => Err(BlobError::Conflict),
+            ) => Err(refused()),
             // `If-Match` on a key with no file.
             Err(object_store::Error::NotFound { .. })
                 if matches!(write.condition, Condition::Etag(_)) =>
             {
-                Err(BlobError::Conflict)
+                Err(refused())
             }
             Err(e) => Err(bucket_error(e)),
         }
@@ -260,11 +276,17 @@ impl Bucket {
     /// then, over what it finds. The bucket honours both conditions: the store is the
     /// cluster's, which a node proves at its start before it writes anything
     /// ([`crate::cluster::Cluster::check_bucket`]).
+    ///
+    /// `gate` is asked after each look at what is there and before the write over it
+    /// ([`Gate::send`]): with the actor still held then, nobody else has written the
+    /// version that was found. Without that, a server that was paused between the two
+    /// would find the next owner's file, and write over it by its own name.
     async fn replace(
         &self,
         path: &Path,
         body: PutPayload,
         write: &Write,
+        gate: &Gate,
     ) -> Result<object_store::PutResult, BlobError> {
         use object_store::Error as E;
         // What the file is taken to be: a guess first, then as the bucket says.
@@ -278,10 +300,9 @@ impl Bucket {
         loop {
             let sent = self
                 .store
-                .put_opts(path, body.clone(), options(write, mode))
-                .await;
+                .put_opts(path, body.clone(), options(write, mode));
             tries += 1;
-            match sent {
+            match gate.send(sent).await? {
                 Ok(r) => {
                     self.remember(path, r.e_tag.as_deref());
                     return Ok(r);
@@ -361,6 +382,7 @@ impl Bucket {
         key: &str,
         spooled: Spooled,
         write: &Write,
+        gate: &Gate,
     ) -> Result<BlobInfo, BlobError> {
         if spooled.size <= MAX_BUFFERED {
             let path = spooled.path.clone();
@@ -369,7 +391,7 @@ impl Bucket {
                 .map_err(unavailable)?
                 .map_err(unavailable)?;
             drop(spooled);
-            return self.put(ns, key, Bytes::from(body), write).await;
+            return self.put(ns, key, Bytes::from(body), write, gate).await;
         }
         if !matches!(write.condition, Condition::Any) {
             return Err(BlobError::TooLarge);
@@ -379,11 +401,8 @@ impl Bucket {
             attributes: attributes(write),
             ..PutMultipartOptions::default()
         };
-        let mut upload = self
-            .store
-            .put_multipart_opts(&path, options)
-            .await
-            .map_err(bucket_error)?;
+        let begun = self.store.put_multipart_opts(&path, options);
+        let mut upload = gate.send(begun).await?.map_err(bucket_error)?;
         // One part at a time, in order: a part is read from the spool file
         // only once the one before it was acknowledged.
         let sent = async {
@@ -405,12 +424,10 @@ impl Bucket {
                 .map_err(unavailable)?;
                 file = Some(f);
                 left -= chunk.len() as u64;
-                upload
-                    .put_part(PutPayload::from(chunk))
-                    .await
-                    .map_err(bucket_error)?;
+                let part = upload.put_part(PutPayload::from(chunk));
+                gate.send(part).await?.map_err(bucket_error)?;
             }
-            upload.complete().await.map_err(bucket_error)
+            gate.send(upload.complete()).await?.map_err(bucket_error)
         }
         .await;
         let r = match sent {
@@ -424,10 +441,17 @@ impl Bucket {
         Ok(written(key, spooled.size, write, r))
     }
 
-    pub(super) async fn delete(&self, ns: &Namespace, key: &str) -> Result<(), BlobError> {
+    /// Deletes the file `key`, under `gate` ([`Gate::send`]): a DELETE takes no condition
+    /// that would refuse one that comes after the next owner's file.
+    pub(super) async fn delete(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        gate: &Gate,
+    ) -> Result<(), BlobError> {
         let path = self.path(ns, key)?;
         self.remember(&path, None);
-        match self.store.delete(&path).await {
+        match gate.send(self.store.delete(&path)).await? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(bucket_error(e)),
         }

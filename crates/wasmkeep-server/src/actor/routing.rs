@@ -712,12 +712,13 @@ impl ServiceInner {
                             return Err(CallError::Failed("no cluster".into()));
                         };
                         let copy = apart.then(|| copy_request(&sent));
+                        let asked = cluster.peer_instance(&peer);
                         match cluster.call(&peer, &target, &waiting, sent).await {
                             Ok(response) if not_run_by_peer(&response) => {
                                 // Not a peer that saw another owner: the
                                 // ordinary path below goes to that owner.
                                 if peer_failed(&response) {
-                                    cluster.suspect(&peer);
+                                    cluster.suspect_asked(&peer, asked);
                                 }
                                 if let Some(copy) = copy {
                                     (apart, req) = (false, copy);
@@ -727,12 +728,12 @@ impl ServiceInner {
                             }
                             Ok(response) => {
                                 if peer_failed(&response) {
-                                    cluster.suspect(&peer);
+                                    cluster.suspect_asked(&peer, asked);
                                 }
                                 collect_hop_response(response, budget, head).await
                             }
                             Err(e) => {
-                                cluster.suspect(&peer);
+                                cluster.suspect_asked(&peer, asked);
                                 Err(CallError::Failed(e))
                             }
                         }

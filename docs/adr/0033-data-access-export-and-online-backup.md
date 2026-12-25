@@ -972,6 +972,54 @@ Another node judges for itself. So a request that ended `<id>.refused` and
 whose key was left can gain `<id>.absent` or `<id>.conflict` beside it: each of
 them, and any such pair, means that nothing was restored.
 
+**Amendment (2026-12-24, for 0.19): one object says what became of a request.** The
+bounds above say when a word is sent, not when it lands, and nothing kept back the
+*replacement* of a node that is gone: it could land after `<id>.conflict` or
+`<id>.refused` had been said, on a history that nobody had written to since, and become
+the actor's state. So the outcomes' keys go, and `<id>.state` takes their place, one
+object, every write of it conditional on what its writer has read:
+
+- **claimed**, with the generation and the node: written, and acknowledged, before the
+  replacement is sent. No claim that is known to be there, no replacement;
+- **ended**, with the outcome and its text. `done` replaces the claim; a node that finds
+  the restore's marker in the database, and has fenced, also creates it where nothing is.
+  Any other word is created where nothing is, or replaces what the node has read.
+
+A word that was sent before a claim and lands after it is refused by the bucket. A node
+that finds a claim says that nothing was restored only once **its own generation** has a
+segment after what it read (step 5's fence): a replacement that lands later is of a lower
+generation, on no chain. For a class with a witness the node waits until the **bucket**
+has that segment. (A hold whose replacement gets no answer is given up, also on the
+same node, and the next one has a new generation.) A request whose key is gone, with a
+claim beside it, ends the same way, as "refused". Without a claim there
+is no fence, so that a refusal leaves the head alone, but for one that comes after the
+node had fenced for the replacement (sockets that did not close). A conflict names the
+head as it is after that, to ask again with.
+
+Three rules more keep the words true:
+
+- **A restore is said to be done before another one replaces its marker**, which is the
+  only trace of it. If that cannot be written, the other one waits.
+- **A request is as old as its id says**, if that is older than the bucket's time of it.
+  An id begins with the milliseconds at which it was made. A command that stalled in the
+  middle of its write for longer than a request may live files one that may have been
+  carried out before, and whose state is gone. A machine whose clock is that far behind
+  can ask for no restore; the refusal says so.
+- **For `--at`, the history is looked at again after the sockets were closed**, for a
+  write of before that moment.
+
+**A request of a command before 0.19 is not carried out.** That command reads
+`<id>.done` and its siblings, which are no longer written: it would say that nothing is
+known, and an operator who asks again would restore twice. The node writes
+`<id>.refused`, which that command does read, with the reason, and deletes the request.
+Nothing else is written there, but for the outcome of one that a node of 0.18 had
+carried out.
+
+The command believes an outcome, and waits on a claim. A request that is gone with only a
+claim beside it is reported as not known. The object is deleted as old as a request may
+be. A node of 0.18 passes over it, and none may run while a restore is asked for: the
+command asks for the word `restore-state` of every node, stopped ones included.
+
 Two requests that no later pass can carry out are refused at once, not tried
 until they expire: one whose staged database is not there (the request landed
 after its command had looked for it, found none and deleted the database), and
@@ -1143,7 +1191,7 @@ like `operator_delete`, never the staged database's: a restore to a
 point before a delete brings back rows whose files were swept, and they
 stay gone (that record, section 5, amendment of 2026-11-17).
 
-**The command's answers**: `.done` prints "Restored to txid N of
+**The command's answers** (by the outcome's word; its key until 0.18): `.done` prints "Restored to txid N of
 generation G, now txid M" and removes the outcome; `.conflict` prints
 the head found, non-zero; `.refused` prints why, non-zero; `.absent`
 and `.superseded` say so, non-zero; no outcome
@@ -1539,3 +1587,26 @@ place), so the marker of before says the truth. A resumed restore keeps its fenc
 of a restore (whole, resumed, aborted, two in a row), of a new life, and of one after
 the other, against two looks with the listing between them. Each other order of the
 four reads that was tried fails it.
+
+## Amendment of 2026-12-24: uploads end with the lease
+
+The quiet wait of a whole-app restore (section 6) counts on a node's requests landing
+within 40 s of its last lease write. An actor's segments and snapshots did not keep
+to it: their hold was looked at before each attempt and after the answer, not
+between, and an attempt goes on for `20 + n` seconds for *n* megabytes, with the
+client's own repeats in it. One that landed after the restore's copy could become the
+head of a restored actor, or bring back one that the restore had removed.
+
+Every request that creates an object of an actor's history now runs under the lease
+it was decided under, as the collection's deletes do (`UploadTarget::create`,
+`LeaseView::while_valid`): the validity is asked again each time the request goes on.
+At the lease's end it is given up, its outcome unknown, which is what an upload
+without an answer says already: the hold stops, and nothing is acknowledged. The time
+an upload has begins before the look at the lease, so a pause between them does not
+start it anew.
+
+**The bound that holds then:** a node acts for at most `ttl - safety` (9 s with the
+defaults) after its last lease write, so what it sent has at least 31 s to land. That
+is for what has already left the process, in the machine's network stack or in a
+proxy; nothing here can call it back. Nodes of 0.18 are as they were: a snapshot of
+more than about 10 MB can still be sent after the wait.

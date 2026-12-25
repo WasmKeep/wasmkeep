@@ -74,12 +74,32 @@ pub(super) enum HandOver {
 }
 
 /// A move of one actor under way (ADR 0017).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Move {
     /// The node it moves to.
     pub(super) target: String,
     /// When the move gives up if it has not ended (ms since the epoch).
     pub(super) until_ms: u64,
+}
+
+impl Move {
+    /// Records this move of `address`, unless another one is under way.
+    pub(super) fn begin(&self, moves: &Moves, address: &ActorAddress) -> bool {
+        let mut moves = moves.lock().unwrap_or_else(|p| p.into_inner());
+        if moves.get(address).is_some_and(|m| now_ms() < m.until_ms) {
+            return false;
+        }
+        moves.insert(address.clone(), self.clone());
+        true
+    }
+
+    /// Forgets this move of `address`, and no other.
+    pub(super) fn end(&self, moves: &Moves, address: &ActorAddress) {
+        let mut moves = moves.lock().unwrap_or_else(|p| p.into_inner());
+        if moves.get(address) == Some(self) {
+            moves.remove(address);
+        }
+    }
 }
 
 /// Moves under way on a node, by actor.
@@ -171,6 +191,12 @@ impl ActorState {
             None => return HandOver::Busy,
         }
         let alarm = self.committed_alarm().await;
+        // Looked at again, last thing before the release, which cannot be
+        // undone: the flush can have taken its 20 s, and a drain withdrawn
+        // meanwhile, or a peer gone, would leave the actor to nobody.
+        if !cluster.draining() || cluster.chosen_peer(&self.address).is_none() {
+            return HandOver::Kept;
+        }
         // Every event before this job finished with its upload (a batched
         // hold's flushed above): nothing is left to replicate. Close the
         // instance and the database before giving the lease up.
@@ -827,6 +853,7 @@ async fn hand_off(
         inner.alarms.set_if_earlier(address.clone(), at);
         return false;
     };
+    let asked = cluster.peer_instance(&peer);
     match cluster.hand_off_alarm(&peer, address, at).await {
         Ok(()) => {
             inner.alarms.clear_if(address.clone(), at);
@@ -834,7 +861,7 @@ async fn hand_off(
         }
         Err(e) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, error = %e, "alarm hand-off failed; kept here");
-            cluster.alarm_refused(&peer, &e);
+            cluster.alarm_refused(&peer, asked, &e);
             inner.alarms.set_if_earlier(address.clone(), at);
             false
         }

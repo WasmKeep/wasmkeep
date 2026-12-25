@@ -1015,16 +1015,16 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         if let (Some(node_id), Some(advertise), Some(bucket)) =
             (&args.node_id, &args.advertise, &args.bucket)
         {
-            let (store, prefix, attempts) = crate::open_bucket_watched(bucket)?;
+            let opened = crate::open_bucket_watched(bucket)?;
             // Waited for here too, for classes given on the command line.
             rt.block_on(wasmkeep_server::data_lock::hold_soon(
                 &args.data_dir,
                 &config.tenant,
                 &config.app,
             ))?;
-            let mut cluster = ClusterConfig::new(node_id, advertise, store);
-            cluster.prefix = prefix;
-            cluster.attempts = Some(attempts);
+            let mut cluster = ClusterConfig::new(node_id, advertise, opened.store, opened.once);
+            cluster.prefix = opened.prefix;
+            cluster.attempts = Some(opened.attempts);
             if let Some(read) = first_read {
                 cluster.first_read = rt.block_on(read).ok().flatten();
             }

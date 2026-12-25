@@ -61,6 +61,8 @@ pub(super) enum Deleted {
     NoSuchActor,
     /// The submitted incarnation no longer exists.
     Superseded,
+    /// Older than a request may live: nothing deleted by this job.
+    Expired,
     /// Another node holds the actor: it acts.
     HeldBy(String),
     /// A socket is open or closing: tried again on a later pass.
@@ -72,14 +74,15 @@ pub(super) enum Deleted {
 
 /// Whether the marker an actor's database holds (`<ms> <id>`, or `<ms>`
 /// alone) says request `id`, written at `at_ms`, is already carried out:
-/// by itself, or by a request written after it.
+/// by itself, whatever its time (a key written again has a later one), or by a
+/// request after it, in the order of their time, then of their id.
 fn carried_out(marker: Option<&str>, at_ms: u64, id: &str) -> bool {
     let Some(marker) = marker else {
         return false;
     };
     let (ms, done_id) = marker.split_once(' ').unwrap_or((marker, ""));
     match ms.parse::<u64>() {
-        Ok(ms) => ms > at_ms || (ms == at_ms && done_id == id),
+        Ok(ms) => done_id == id || (ms, done_id) > (at_ms, id),
         Err(_) => false,
     }
 }
@@ -173,6 +176,11 @@ impl ActorState {
             }
             return Deleted::Done;
         }
+        let ttl = wasmkeep_cluster::control::DELETE_TTL_MS;
+        let asked = wasmkeep_cluster::control::asked_at_ms(&id, at_ms);
+        if !wasmkeep_cluster::control::still_lives(asked, now_ms(), ttl) {
+            return Deleted::Expired;
+        }
         // Not known to be pending: nothing is deleted on a doubt.
         if let Err(e) = ended {
             return Deleted::Refused(format!("listing the request: {e}"));
@@ -188,7 +196,11 @@ impl ActorState {
             Err(e) => return Deleted::Refused(e),
         };
         use wasmkeep_cluster::actor_restore::replay;
-        let later_restore = replay(marker.as_deref(), None, at_ms, &id) == Some("superseded");
+        // By the time alone: the ids of deletes and of restores have no order.
+        let restored_ms = marker
+            .as_deref()
+            .and_then(|m| m.split(' ').next()?.parse().ok());
+        let later_restore = restored_ms.is_some_and(|ms: u64| ms > at_ms);
         let replaced = if !later_restore
             && replaced
                 .as_deref()
@@ -427,6 +439,12 @@ async fn delete_one(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, intent: &
                 .await;
             inner.mailboxes.hibernate(&address);
         }
+        Deleted::Expired => {
+            cluster
+                .end_delete_request(intent, Some(DeleteOutcome::Expired))
+                .await;
+            inner.mailboxes.hibernate(&address);
+        }
         Deleted::Superseded => {
             cluster
                 .end_delete_request(intent, Some(DeleteOutcome::Superseded))
@@ -453,10 +471,13 @@ mod tests {
         assert!(!carried_out(None, 5, "a"));
         assert!(carried_out(Some("5 a"), 5, "a"));
         assert!(carried_out(Some("6 b"), 5, "a"));
-        // The same millisecond (a bucket with second precision): only the
-        // same request.
-        assert!(!carried_out(Some("5 b"), 5, "a"));
-        assert!(!carried_out(Some("4 a"), 5, "a"));
+        // The same millisecond (a bucket with second precision): in the order of
+        // their ids, so that neither runs again after the other.
+        assert!(carried_out(Some("5 b"), 5, "a"));
+        assert!(!carried_out(Some("5 a"), 5, "b"));
+        // Written again since: the same request.
+        assert!(carried_out(Some("4 a"), 5, "a"));
+        assert!(!carried_out(Some("4 b"), 5, "a"));
         assert!(!carried_out(Some("junk"), 5, "a"));
         assert!(carried_out(Some("6"), 5, "a"));
     }

@@ -101,7 +101,7 @@ async fn node_limited(
     } else {
         format!("http://{addr}")
     };
-    let mut cluster = ClusterConfig::new(id, plain, Arc::clone(store));
+    let mut cluster = ClusterConfig::over_one_client(id, plain, Arc::clone(store));
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.alarm_sweep = Duration::from_millis(200);

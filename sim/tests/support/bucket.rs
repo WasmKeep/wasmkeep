@@ -259,6 +259,33 @@ fn note_lease_write(key: &str, now: &[u8]) {
     });
 }
 
+/// One write under a watched key: the body it replaced, its own, and when it landed.
+#[derive(Debug, Clone)]
+#[allow(dead_code, reason = "not every simulation watches a key")]
+pub(crate) struct Replaced {
+    pub(crate) was: Option<Vec<u8>>,
+    pub(crate) now: Vec<u8>,
+    pub(crate) at: madsim::time::Instant,
+}
+
+thread_local! {
+    /// The key [`watch_key`] named, and every write under it since.
+    static WATCHED: std::cell::RefCell<(String, Vec<Replaced>)> =
+        const { std::cell::RefCell::new((String::new(), Vec::new())) };
+}
+
+/// Keeps every write under `key` from now on, and forgets those kept before.
+#[allow(dead_code, reason = "not every simulation watches a key")]
+pub(crate) fn watch_key(key: &str) {
+    WATCHED.with(|w| *w.borrow_mut() = (key.to_owned(), Vec::new()));
+}
+
+/// The writes under the watched key, in the order they landed.
+#[allow(dead_code, reason = "not every simulation watches a key")]
+pub(crate) fn writes_watched() -> Vec<Replaced> {
+    WATCHED.with(|w| w.borrow().1.clone())
+}
+
 /// Notes a delete of `key` for the ends written under it.
 fn note_delete(key: &str) {
     ENDS.with(|e| {
@@ -326,6 +353,9 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
     let (tag, cmd, key, version) = (h[0].parse::<u64>().unwrap(), &h[1], &h[2], &h[3]);
     let mut store = store.lock().unwrap();
     let current = store.get(key.as_str()).map(|(_, v)| v.to_string());
+    let was = WATCHED
+        .with(|w| w.borrow().0 == *key)
+        .then(|| store.get(key.as_str()).map(|(b, _)| b.clone()));
     // What a write writes, for [`note_lease_write`].
     let written = matches!(cmd.as_str(), "PUT" | "CREATE" | "REPLACE").then(|| body.clone());
     let bump = || next.fetch_add(1, Ordering::Relaxed) + 1;
@@ -395,6 +425,10 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
         && let Some(now) = &written
     {
         note_lease_write(key, now);
+        if let Some(was) = was {
+            let (now, at) = (now.clone(), madsim::time::Instant::now());
+            WATCHED.with(|w| w.borrow_mut().1.push(Replaced { was, now, at }));
+        }
     }
     (tag, reply)
 }

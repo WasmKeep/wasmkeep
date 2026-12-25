@@ -61,6 +61,7 @@ pub(super) enum FloorRead {
 #[derive(Debug, Clone)]
 pub struct FirstRead {
     found: Option<(Vec<u8>, Version)>,
+    /// When its answer was there.
     at: tokio::time::Instant,
 }
 
@@ -73,8 +74,10 @@ pub async fn first_lease_read(
     node: String,
 ) -> Option<Arc<FirstRead>> {
     let keys = ObjectStoreBucket::new(crate::counted_store::counted(store), prefix);
-    let at = tokio::time::Instant::now();
     let found = keys.get(&format!("{NODES_PREFIX}{node}")).await.ok()?;
+    // From the answer, not from the question: the bucket may have looked at any moment in
+    // between, and found a lease that was renewed right then.
+    let at = tokio::time::Instant::now();
     Some(Arc::new(FirstRead { found, at }))
 }
 
@@ -845,7 +848,15 @@ impl Cluster {
         // Whether this start met a removal: a mark under its id, or the
         // released lease it watched gone. It then watches the absent key
         // longer before it creates its lease ([`Cluster::after_removal_wait`]).
-        let mut met_removal = false;
+        // Also a mark that only the first read saw, before this check, and
+        // that is gone by now.
+        let mut met_removal = self
+            .first_read
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|early| early.found.as_ref())
+            .is_some_and(|(body, _)| wasmkeep_cluster::node_lease::forgotten(body).is_some());
         loop {
             match self.forgotten_gone().await {
                 Err(verdict) => return (verdict, None, None),
@@ -961,23 +972,15 @@ impl Cluster {
         // When a process whose last live write was at `written_at` lapsed
         // for sure, as a moment on this node's clock: `written_at + ttl +
         // grace` (now, if that passed).
-        let lapsed_at = |written_at: u64| {
-            tokio::time::Instant::now()
-                + Duration::from_millis(
-                    written_at
-                        .saturating_add(ttl_grace)
-                        .saturating_sub(now_ms()),
-                )
-        };
-        // A moment on this node's clock, as an instant (now, if passed).
-        let at_ms = |ms: u64| {
-            tokio::time::Instant::now() + Duration::from_millis(ms.saturating_sub(now_ms()))
-        };
+        let lapsed_at =
+            |written_at: u64| no_sooner_than(written_at.saturating_add(ttl_grace), now_ms);
+        let at_ms = |ms: u64| no_sooner_than(ms, now_ms);
         let window = wasmkeep_cluster::node_lease::fence_window_ms(&self.lease_config);
         let own = self.membership.instance();
-        // The wait counts from the first read, also one made before this check was ready
-        // to run: a process that writes the lease since shows at the next read, as one
-        // that writes it between two reads here.
+        // The wait counts from the answer to the first read, also of one made before this
+        // check was ready to run: a process that writes the lease since shows at the next
+        // read, as one that writes it between two reads here, and what it wrote then has a
+        // wait of its own.
         let early = self
             .first_read
             .lock()
@@ -1101,15 +1104,26 @@ impl Cluster {
                     });
                 if let Some(o) = ended {
                     // It lapsed once its kept `written_at` is ttl plus grace
-                    // old: the check goes on then, without the rest of its
-                    // wait (ADR 0020, section 1). Any later change is
-                    // another writer.
+                    // old: the check goes on then (ADR 0020, section 1),
+                    // and no sooner. The wait that began with the first read
+                    // is over: that process may have renewed its lease since,
+                    // unseen, up to its end. Ttl plus grace from now at most,
+                    // whatever its clock said. Any later change is another
+                    // writer.
                     // At once if it says that its stop was complete.
                     let at_once = now
                         .as_ref()
                         .and_then(|(body, _)| self.follows_at_once_from(body));
-                    deadline =
-                        deadline.min(at_once.map_or_else(|| lapsed_at(o.written_at_ms), at_ms));
+                    let own_wait = at_once
+                        .map_or_else(|| lapsed_at(o.written_at_ms), at_ms)
+                        .min(tokio::time::Instant::now() + self.alarm_overdue);
+                    // An operator's fence ends nothing more than the absence
+                    // did, whose wait goes on.
+                    deadline = if o.instance.is_none() {
+                        deadline.max(own_wait)
+                    } else {
+                        own_wait
+                    };
                     // An operator's fence over no object: the first write
                     // lands no earlier than its `written_at` plus twice the
                     // skew, as for one read first.
@@ -1189,6 +1203,14 @@ impl Cluster {
     }
 }
 
+/// The moment `ms` of the wall clock that `wall` reads, as an instant to wait for (now, if
+/// it passed). The wall clock first: a process that stands still between the two then
+/// waits longer, and never goes on too early.
+fn no_sooner_than(ms: u64, wall: impl FnOnce() -> u64) -> tokio::time::Instant {
+    let left = Duration::from_millis(ms.saturating_sub(wall()));
+    tokio::time::Instant::now() + left
+}
+
 /// The verdict that stops a start whose check read `found`, if it is a
 /// fence naming this process's own instance (`own`): a first lease write
 /// of this process landed without an answer and was fenced (a peer's
@@ -1216,6 +1238,19 @@ fn own_end(node: &str, own: Option<&str>, found: &Option<(Vec<u8>, Version)>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that stands still between its two clocks waits longer for it, never less.
+    #[test]
+    fn a_pause_between_the_two_clocks_shortens_no_wait() {
+        let pause = Duration::from_millis(80);
+        let before = tokio::time::Instant::now();
+        let until = no_sooner_than(5_100, || {
+            let now = 5_000;
+            std::thread::sleep(pause);
+            now
+        });
+        assert!(until - before >= Duration::from_millis(100) + pause);
+    }
 
     /// A fence naming this process's instance stops the start, with the
     /// fenced verdict; one naming another instance, a live or released

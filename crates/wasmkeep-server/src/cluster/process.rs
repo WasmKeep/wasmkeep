@@ -945,7 +945,8 @@ mod tests {
     use crate::cluster::Cluster;
 
     fn config(id: &str, store: &Arc<dyn ObjectStore>, process: &Arc<NodeProcess>) -> ClusterConfig {
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), Arc::clone(store));
+        let mut config =
+            ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(store));
         config.process = Some(Arc::clone(process));
         config
     }
@@ -1018,7 +1019,7 @@ mod tests {
         assert!(e.contains("does not share"), "{e}");
         // A cluster made without a process has one of its own.
         let solo = Cluster::new(
-            &ClusterConfig::new("solo", "http://solo", Arc::clone(&store)),
+            &ClusterConfig::over_one_client("solo", "http://solo", Arc::clone(&store)),
             &StateRoot::new("", "acme", "solo"),
         )
         .unwrap();

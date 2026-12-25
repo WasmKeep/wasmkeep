@@ -1498,14 +1498,14 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
         # The grant's target holding a copy of the grant's op (#835): the
         # source, put back to before it learnt the op, would find that copy
         # ahead of it once the hold is lifted, and the guard would empty it.
-        # The copy is set aside, its change ended, and the ask forgotten.
+        # The ask is forgotten, then the copy set aside, its change ended.
         gv = shard_view(grant.target) if grant is not None else None
         gc = gv.change if gv else None
         copied = bool(gc and not gc.source and gc.op == grant.op and gc.step == "incoming")
-        if asking and copied:
-            steps.append(Step("aside", shard=names.shard_number(grant.target), lo=gc.lo, hi=gc.hi, op=grant.op))
         if asking and (grant is None or activated or copied):
             steps.append(Step("adopt", shard=n, op=0, how="forget", version=m.version))
+        if asking and copied:
+            steps.append(Step("aside", shard=names.shard_number(grant.target), lo=gc.lo, hi=gc.hi, op=grant.op))
 
     def moving(n: int, s) -> bool:
         c = views[n].change
@@ -1563,28 +1563,44 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
                 how = forget
             elif ungranted or behind:
                 how = "cancel"
+            elif ended and not knows:
+                # Its target has ended the change and keeps rows aside: a
+                # repair was cut off between the two. Left so, a shard before
+                # 0.19 would commit once the hold is lifted, take "ended" for
+                # opened, and delete the only rows that anybody serves.
+                how = "cancel" if named_here else "forget-aside"
         elif c.step == "copying":
             # Ungranted, or its target holding a copy (#835): a source put
             # back inside its copy, the keeper still granting, would find
             # that copy ahead of it once the hold is lifted, and the guard
             # would empty it. Cancelled under the hold, the copy set aside
-            # first. One whose target holds nothing is left alone.
+            # first. One whose target holds nothing is left alone. One whose
+            # target has ended the change copies to nobody: a repair was cut
+            # off between the two.
             if opened or serves:
                 how = forget
-            elif ungranted or copied:
+            elif ungranted or copied or (ended and not knows):
                 how = "cancel"
-        # A cancel drops the target's copy, which may hold rows newer than
-        # what the source serves (#830): a source put back, even inside its
-        # round, sent them from the history the restore took back, and no
-        # line of check tells that apart from a keeper put back. A copy it
-        # has not opened is set aside first, its change ended with it: kept,
-        # reported, the operator's (the source's drop then finds the op ended
-        # there and deletes nothing). One cancelling already sent its target
-        # nothing past what it holds.
-        if how == "cancel" and c.step != "cancelling" and tc is not None and tc.step == "incoming":
-            steps.append(Step("aside", shard=names.shard_number(c.peer), lo=tc.lo, hi=tc.hi, op=op))
-        if how:
-            steps.append(Step("adopt", shard=n, op=op, how=how, version=m.version))
+        # The source first, with forget: it asks the target nothing, so the copy
+        # stays, which may hold rows newer than what the source serves (#830; no
+        # line of check tells a source put back from a keeper put back). A cancel
+        # would drop it. Then the copy goes aside, its change ended with it: kept,
+        # reported, the operator's. The next round ends the grant that nobody is in.
+        # The target first, and a repair cut off between the two, a source of an SDK
+        # before 0.19 took "ended" for opened, and deleted its rows. One cancelling
+        # already sent its target nothing past what it holds.
+        parted = how == "cancel" and copied and c.step != "cancelling"
+        # A range that serves again after a reopening is held until the bucket has
+        # it. A shard before 0.18.6 that forgets its change there never releases it,
+        # if its store is the app's own. So that one is cancelled, after its target's
+        # copy is aside: it still copies, so nothing is committed if a repair stops
+        # between the two.
+        held = parted and named_here and any(r.held and _overlaps((r.lo, r.hi), s) for r in v.ranges)
+        if parted and not held:
+            how = forget
+        own = [Step("adopt", shard=n, op=op, how=how, version=m.version)] if how else []
+        copy = [Step("aside", shard=names.shard_number(c.peer), lo=tc.lo, hi=tc.hi, op=op)] if parted else []
+        steps += copy + own if held else own + copy
     # Incoming ranges no change brings: opened when sealed and the map names
     # their shard for all of them (any other shard serving some of them set
     # aside first); otherwise kept aside.

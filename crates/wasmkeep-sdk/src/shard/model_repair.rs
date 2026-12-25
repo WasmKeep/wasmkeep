@@ -42,7 +42,7 @@ impl World {
     }
     /// Every row any shard's database holds, whatever its ranges say: its
     /// key, value and version.
-    fn rows(&self) -> BTreeSet<(Vec<u8>, Vec<u8>, u64)> {
+    pub(super) fn rows(&self) -> BTreeSet<(Vec<u8>, Vec<u8>, u64)> {
         let mut out = BTreeSet::new();
         for n in 0..SHARDS {
             let rows = self
@@ -251,7 +251,8 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
         match repair::run(&names, io, &accepted) {
             Err(Error::Newer(list, _)) => accepted.extend(list),
             Ok(r) => {
-                if r.clean() && io.w.lives.get() {
+                // An SDK before 0.19 cannot compare: the advice says so instead.
+                if r.clean() && io.w.lives.get() && io.w.older.borrow().is_empty() {
                     let before = r.keeper.as_ref().map(|k| k.accepted.clone());
                     accepted.extend(before.unwrap_or_default());
                     io.w.left_behind(&accepted);
@@ -461,18 +462,25 @@ fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Er
     no_write_lost(w, &before, &format!("by the repair after {:?}", io.steps));
     Ok((report, io.steps))
 }
+/// The rows of `before` that no shard has now, nor serves at a higher version.
+pub(super) fn gone(
+    w: &World,
+    before: &BTreeSet<(Vec<u8>, Vec<u8>, u64)>,
+) -> BTreeSet<(Vec<u8>, Vec<u8>, u64)> {
+    let (after, served) = (w.rows(), w.served());
+    let lost = before
+        .difference(&after)
+        .filter(|(key, _, version)| served.get(key).is_none_or(|v| v <= version))
+        .filter(|(key, _, version)| w.deletes.borrow().get(key).is_none_or(|v| v < version));
+    lost.cloned().collect()
+}
 /// The row rule both sweeps share: a row held in `before` and gone now may
 /// go only if a `serving` range holds its key at a version strictly higher
 /// than its own, or if a client had deleted that very row, or a later one of
 /// its key: a restore brought it back, and nothing of it is owed. Any other
 /// is a write lost (#830, #835).
 fn no_write_lost(w: &World, before: &BTreeSet<(Vec<u8>, Vec<u8>, u64)>, context: &str) {
-    let (after, served) = (w.rows(), w.served());
-    let gone: Vec<_> = before
-        .difference(&after)
-        .filter(|(key, _, version)| served.get(key).is_none_or(|v| v <= version))
-        .filter(|(key, _, version)| w.deletes.borrow().get(key).is_none_or(|v| v < version))
-        .collect();
+    let gone = gone(w, before);
     assert!(
         gone.is_empty(),
         "rows deleted {context}, none served after at a higher version: a write lost: {gone:?}"
@@ -1003,10 +1011,10 @@ fn a_source_behind_a_target_of_a_later_round_is_cancelled_not_committed() {
     let aside = steps.iter().position(|s| s.starts_with("aside 1 "));
     let cancel = steps
         .iter()
-        .position(|s| s.starts_with("adopt 0 ") && s.ends_with(" cancel"));
+        .position(|s| s.starts_with("adopt 0 ") && s.contains(" forget"));
     assert!(
-        aside.is_some() && aside < cancel,
-        "the target's copy set aside, then the change cancelled: {steps:?}"
+        cancel.is_some() && cancel < aside,
+        "the change forgotten, then the target's copy set aside: {steps:?}"
     );
     assert!(
         !steps.iter().any(|s| s.contains(" committed ")),
@@ -1043,6 +1051,37 @@ fn left_inside_its_copy(f: &[Frame]) -> World {
         f.last().unwrap(),
         &[(&shard(0), source), (&shard(1), target)],
     )
+}
+/// The hold arrives as a reopened range waits for the bucket, and a repair ends that
+/// change: it leaves no range held. Nothing would release one afterwards in a shard
+/// with a store of its own, whose alarm is only what [`node::on_alarm_with`] asks for.
+#[test]
+fn a_repair_leaves_no_range_held_after_a_reopening() {
+    let (f, c) = frames_reopened(81);
+    let mut met = 0;
+    for frame in &f {
+        let w = left(81, frame, &[]);
+        let reopened = |c: &ChangeRow| c.step == Step::Copying && c.round >= 2;
+        let copy = |c: &ChangeRow| c.step == Step::Incoming;
+        if !w.change_row(&shard(0)).is_some_and(|c| reopened(&c))
+            || !w.change_row(&shard(1)).is_some_and(|c| copy(&c))
+        {
+            continue;
+        }
+        met += 1;
+        w.ctx(&shard(0), true)
+            .exec(
+                "UPDATE wasmkeep_shard_ranges SET held = 1 WHERE lo = ?1",
+                &[node::pt(HALF)],
+            )
+            .unwrap();
+        let (report, steps) = repair_held(&w, &c);
+        assert!(report.clean(), "{:?} after {steps:?}", report.lines);
+        let ranges = node::ranges_in(&mut w.ctx(&shard(0), true)).unwrap().0;
+        assert!(!ranges.iter().any(|r| r.held), "{ranges:?} after {steps:?}");
+        lifted(&w, &c, "reopened, and repaired");
+    }
+    assert!(met > 0);
 }
 /// #835: after #830's directed case both copies are aside, and the map
 /// names the target. `clear_aside` refuses to reopen the target's copy,
@@ -1128,10 +1167,10 @@ fn a_cancelled_changes_target_copy_is_set_aside_not_dropped() {
     let aside = steps.iter().position(|s| s.starts_with("aside 1 "));
     let cancel = steps
         .iter()
-        .position(|s| s.starts_with("adopt 0 ") && s.ends_with(" cancel"));
+        .position(|s| s.starts_with("adopt 0 ") && s.contains(" forget"));
     assert!(
-        aside.is_some() && aside < cancel,
-        "the target's copy set aside before the cancel: {steps:?}"
+        cancel.is_some() && cancel < aside,
+        "the change forgotten, then the target's copy set aside: {steps:?}"
     );
     let r1 = node::ranges_in(&mut w.ctx(&shard(1), true)).unwrap().0;
     assert!(r1.iter().any(|r| r.state == State::Aside), "{r1:?}");

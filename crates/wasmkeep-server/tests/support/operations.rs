@@ -683,7 +683,8 @@ async fn node(
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = settings.idle;
     config.batched.insert(BATCHED.to_owned());
-    let mut cluster = ClusterConfig::new(id, format!("http://{addr}"), Arc::new(watched));
+    let mut cluster =
+        ClusterConfig::over_one_client(id, format!("http://{addr}"), Arc::new(watched));
     cluster.lease = settings.lease;
     cluster.heartbeat = settings.heartbeat;
     cluster.placement = settings.placement;
@@ -1047,6 +1048,7 @@ pub(crate) async fn restored(bed: &Bed, name: &str) -> Observed {
         checksum: all.post_apply.value(),
         if_head: None,
         hold: None,
+        moment: None,
     };
     let id = control::new_request_id();
     let key = control::checked_restore_key(&root, STRICT, name, &id).unwrap();

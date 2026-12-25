@@ -323,7 +323,9 @@ to 60 s (`--wait SECS`, at most 3000, below the request's expiry;
 `--no-wait` returns at once). `.done` within the wait: it prints
 "Deleted" and retains the outcome. `.absent`: "no such actor", non-zero.
 `.superseded`: the actor was replaced after submission, non-zero; its data
-is left intact. `--resume ID` reads the original operation without filing
+is left intact. `.expired` (from 0.19): a node came to it once it was older than a
+request may live, and did not carry it out; whether another node had is not known,
+non-zero. `--resume ID` reads the original operation without filing
 a request.
 The request gone with no outcome (expired, by a node's clock, or not an
 actor address): "dropped", non-zero, nothing known to be deleted. Still
@@ -369,7 +371,10 @@ restores it. The minimum is one hour; seconds, minutes, hours and days.
 - **Finding idle actors cheaply.** An actor writes its ownership record
   when it is acquired and when it hibernates (the release). A record that
   names nobody and was last modified more than `expire-after-idle` ago is
-  an actor idle that long, plus the idle timeout. So one LIST of
+  an actor idle that long, plus the idle timeout. (Amended on 2026-12-24: the
+  largest clock skew that the leases allow and one second are added to the limit. A
+  collector's clock may be ahead of the bucket's, and a listing leaves out the fraction
+  of a second; an actor could go up to that much early.) So one LIST of
   `owners/<class>/` gives every candidate with its last-modified time,
   without reading a body, and one LIST of `alarms/` gives the actors
   with an alarm to leave alone.

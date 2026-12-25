@@ -344,7 +344,7 @@ async fn a_restore_adds_one_to_the_count_of_what_it_replaces() {
         let now = incarnation(a.addr, "x").await;
         assert_eq!(now, format!("{}.{i}", scope(&first)));
     }
-    // A request of a node before 0.18 is carried out, and counted, too.
+    // One of a command before 0.19 is not carried out, and told so where it looks.
     let body = String::from_utf8(stage.1.encode()).unwrap();
     let v1 = body.replacen("wasmkeep-restore 3\n", "wasmkeep-restore 1\n", 1);
     assert_ne!(v1, body);
@@ -364,8 +364,15 @@ async fn a_restore_adds_one_to_the_count_of_what_it_replaces() {
         .await
         .unwrap();
     announce_intent(&store).await;
-    actor_restore_outcome(&store, &key, "done").await;
-    assert_eq!(count(&incarnation(a.addr, "x").await), 5);
+    eventually("the request goes", async || {
+        store.head(&Key::from(key.clone())).await.is_err()
+    })
+    .await;
+    let told = store.get(&Key::from(format!("{key}.refused"))).await;
+    let told = told.unwrap().bytes().await.unwrap();
+    assert!(String::from_utf8_lossy(&told).contains("older command"));
+    assert_eq!(super::restore::restore_ended(&store, &key).await, None);
+    assert_eq!(count(&incarnation(a.addr, "x").await), 4);
 }
 
 /// A node lost in the middle of a restore, before its reset landed or
@@ -391,15 +398,14 @@ async fn a_failover_in_the_middle_of_a_restore_counts_it_once() {
             let id = "00000000000000cc";
             let mut written = None;
             if landed {
-                *flaky.fail_puts_of.lock().unwrap() = Some(
+                *flaky.fail_done_of.lock().unwrap() = Some(
                     wasmkeep_cluster::control::checked_restore_key(
                         &StateRoot::new("", "default", "default"),
                         "t",
                         "x",
                         id,
                     )
-                    .unwrap()
-                        + ".done",
+                    .unwrap(),
                 );
             } else {
                 flaky.fail_wal.store(100, Ordering::SeqCst);
@@ -417,8 +423,7 @@ async fn a_failover_in_the_middle_of_a_restore_counts_it_once() {
             })
             .await;
             drop(a);
-            let done = Key::from(format!("{key}.done"));
-            assert!(store.head(&done).await.is_err());
+            assert!(!super::restore::ended_as(&store, &key, "done").await);
             let b = node_t("b", dirs.1.path(), &store).await;
             actor_restore_outcome(&store, &key, "done").await;
             let after = incarnation(b.addr, "x").await;
@@ -731,18 +736,15 @@ async fn a_restore_waits_until_every_node_announces_the_word() {
         .unwrap();
     let key = actor_restore_submit(&store, "x", "00000000000000dd", &stage).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    for suffix in ["done", "refused", "conflict"] {
-        let outcome = Key::from(format!("{key}.{suffix}"));
-        assert!(store.head(&outcome).await.is_err(), "{suffix}");
-    }
+    let ended = async || super::restore::restore_ended(&store, &key).await;
+    assert_eq!(ended().await, None);
     assert_eq!(count(&incarnation(a.addr, "x").await), 0);
     // On 0.18: it would run a call from before the restore (ADR 0058,
     // section 1.2).
     let half = beat("default/default", now_ms(), " incarnations");
     store.put(&old, half.into()).await.unwrap();
     tokio::time::sleep(settle + Duration::from_secs(1)).await;
-    let done = Key::from(format!("{key}.done"));
-    assert!(store.head(&done).await.is_err(), "restored beside a 0.18");
+    assert_eq!(ended().await, None, "restored beside a 0.18");
     // Upgraded, after a while on a version that has neither word.
     let none = beat("default/default", now_ms(), "");
     store.put(&old, none.into()).await.unwrap();
@@ -750,18 +752,19 @@ async fn a_restore_waits_until_every_node_announces_the_word() {
     store
         .put(
             &old,
-            beat("default/default", now_ms(), " incarnations restore-wait").into(),
+            beat(
+                "default/default",
+                now_ms(),
+                " incarnations restore-wait restore-state",
+            )
+            .into(),
         )
         .await
         .unwrap();
     // Not at once: another node may still hold its older heartbeat, and a
     // call it sent by it may still be on its way.
     let upgraded = std::time::Instant::now();
-    eventually("the restore's outcome", async || {
-        let done = Key::from(format!("{key}.done"));
-        store.head(&done).await.is_ok()
-    })
-    .await;
+    eventually("the restore's outcome", async || ended().await.is_some()).await;
     assert!(upgraded.elapsed() >= settle);
     actor_restore_outcome(&store, &key, "done").await;
     assert_eq!(count(&incarnation(a.addr, "x").await), 1);

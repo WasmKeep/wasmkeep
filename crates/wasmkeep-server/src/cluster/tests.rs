@@ -122,6 +122,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -308,29 +309,29 @@ fn a_replay_whose_body_arrives_after_the_window_is_refused() {
     // replay must not take its place.
     let seen = SeenSignatures::default();
     let t = 1_000_000;
-    assert!(seen.first_use([1; 32], t, t));
+    assert!(seen.first_use([1; 32], t, || t));
     // Later traffic expires the original's record.
-    assert!(seen.first_use([2; 32], t + 61_000, t + 61_000));
+    assert!(seen.first_use([2; 32], t + 61_000, || t + 61_000));
     // The replay, signed at t, checked in time, body done at t + 61 s.
-    assert!(!seen.first_use([1; 32], t, t + 61_000));
+    assert!(!seen.first_use([1; 32], t, || t + 61_000));
     // Even at the very edge (expired 1 ms ago).
     let edge = SeenSignatures::default();
-    assert!(edge.first_use([1; 32], t, t));
-    assert!(!edge.first_use([1; 32], t, t + SIGNATURE_WINDOW_MS + 1));
+    assert!(edge.first_use([1; 32], t, || t));
+    assert!(!edge.first_use([1; 32], t, || t + SIGNATURE_WINDOW_MS + 1));
 }
 
 #[test]
 fn a_clock_stepping_back_does_not_revive_a_used_signature() {
     let seen = SeenSignatures::default();
     let t = 1_000_000;
-    assert!(seen.first_use([1; 32], t, t));
+    assert!(seen.first_use([1; 32], t, || t));
     // 70 s later the original's record is dropped...
-    assert!(seen.first_use([2; 32], t + 70_000, t + 70_000));
+    assert!(seen.first_use([2; 32], t + 70_000, || t + 70_000));
     // ...then the clock steps back 30 s: t is inside the window again
     // for verify, but the record is gone, so it must be refused.
-    assert!(!seen.first_use([1; 32], t, t + 40_000));
+    assert!(!seen.first_use([1; 32], t, || t + 40_000));
     // A fresh signature in the stepped-back time still passes.
-    assert!(seen.first_use([3; 32], t + 40_000, t + 40_000));
+    assert!(seen.first_use([3; 32], t + 40_000, || t + 40_000));
 }
 
 #[test]
@@ -345,7 +346,7 @@ fn a_steady_stream_of_calls_is_never_refused() {
             let mut mac = [0u8; 32];
             mac[..4].copy_from_slice(&n.to_le_bytes());
             n += 1;
-            assert!(seen.first_use(mac, ms, ms), "refused at {ms} ms");
+            assert!(seen.first_use(mac, ms, || ms), "refused at {ms} ms");
         }
     }
     assert!(seen.len() <= 5 * (SIGNATURE_WINDOW_MS as usize + 1));
@@ -379,10 +380,10 @@ fn identical_calls_in_one_millisecond_get_distinct_signatures() {
 #[test]
 fn a_full_record_tells_full_from_used() {
     let seen = SeenSignatures::with_cap("control", 2);
-    assert_eq!(seen.spend([1; 32], 1_000, 1_000), Spent::Fresh);
-    assert_eq!(seen.spend([2; 32], 1_000, 1_000), Spent::Fresh);
-    assert_eq!(seen.spend([3; 32], 1_000, 1_000), Spent::Full);
-    assert_eq!(seen.spend([1; 32], 1_000, 1_000), Spent::Used);
+    assert_eq!(seen.spend([1; 32], 1_000, || 1_000), Spent::Fresh);
+    assert_eq!(seen.spend([2; 32], 1_000, || 1_000), Spent::Fresh);
+    assert_eq!(seen.spend([3; 32], 1_000, || 1_000), Spent::Full);
+    assert_eq!(seen.spend([1; 32], 1_000, || 1_000), Spent::Used);
 }
 
 /// The start floor follows this node's clock set back: a node that
@@ -392,13 +393,29 @@ fn a_full_record_tells_full_from_used() {
 fn a_clock_set_back_after_the_start_lowers_the_start_floor() {
     let start = 10_000_000;
     let seen = SeenSignatures::default().started_now(0);
-    assert!(seen.used([1; 32], start - 5, start));
+    assert!(seen.used([1; 32], start - 5, || start));
     // The clock is set back an hour (no signature was spent meanwhile:
     // ahead by more than the window, every one was refused unchecked).
     let now = start - 3_600_000;
-    assert!(!seen.used([2; 32], now, now));
-    assert_eq!(seen.spend([2; 32], now, now), Spent::Fresh);
-    assert_eq!(seen.spend([3; 32], now - 5_000, now), Spent::BeforeStart);
+    assert!(!seen.used([2; 32], now, || now));
+    assert_eq!(seen.spend([2; 32], now, || now), Spent::Fresh);
+    assert_eq!(seen.spend([3; 32], now - 5_000, || now), Spent::BeforeStart);
+}
+
+/// A process that stands still between its two clocks takes no call signed
+/// before its start: the floor may only come out too high for it.
+#[test]
+fn a_pause_between_the_two_clocks_lowers_no_start_floor() {
+    let start = 10_000_000;
+    let began = std::time::Instant::now();
+    let seen = SeenSignatures::default().started_now(0);
+    let paused = || {
+        let now = start + u64::try_from(began.elapsed().as_millis()).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        now
+    };
+    assert!(seen.used([1; 32], start - 5, paused));
+    assert_eq!(seen.spend([1; 32], start - 5, paused), Spent::BeforeStart);
 }
 
 /// A sender whose clock is ahead (by up to the allowed skew) may have
@@ -408,8 +425,11 @@ fn a_clock_set_back_after_the_start_lowers_the_start_floor() {
 fn the_start_floor_covers_a_sender_whose_clock_is_ahead() {
     let start = 10_000_000;
     let seen = SeenSignatures::default().started_now(1_000);
-    assert_eq!(seen.spend([1; 32], start + 500, start), Spent::BeforeStart);
-    assert_eq!(seen.spend([2; 32], start + 1_000, start), Spent::Fresh);
+    assert_eq!(
+        seen.spend([1; 32], start + 500, || start),
+        Spent::BeforeStart
+    );
+    assert_eq!(seen.spend([2; 32], start + 1_000, || start), Spent::Fresh);
 }
 
 /// This node's clock stepping forward after its start moves the floor with
@@ -419,8 +439,11 @@ fn the_start_floor_follows_a_clock_stepping_forward() {
     let start = 10_000_000;
     let seen = SeenSignatures::default().started_now(0);
     let now = start + 10_000;
-    assert_eq!(seen.spend([1; 32], start + 5_000, now), Spent::BeforeStart);
-    assert_eq!(seen.spend([2; 32], now, now), Spent::Fresh);
+    assert_eq!(
+        seen.spend([1; 32], start + 5_000, || now),
+        Spent::BeforeStart
+    );
+    assert_eq!(seen.spend([2; 32], now, || now), Spent::Fresh);
 }
 
 /// The public record tells a cluster-port check that a signature may have
@@ -430,10 +453,10 @@ fn the_start_floor_follows_a_clock_stepping_forward() {
 fn the_public_record_holds_what_it_may_have_forgotten() {
     let seen = SeenSignatures::public();
     let t = 1_000_000;
-    assert_eq!(seen.spend([1; 32], t, t), Spent::Fresh);
+    assert_eq!(seen.spend([1; 32], t, || t), Spent::Fresh);
     assert!(seen.holds(&[1; 32], t));
     let later = t + 2 * SIGNATURE_WINDOW_MS;
-    assert_eq!(seen.spend([2; 32], later, later), Spent::Fresh);
+    assert_eq!(seen.spend([2; 32], later, || later), Spent::Fresh);
     assert_eq!(seen.len(), 1, "the first record was forgotten");
     assert!(
         seen.holds(&[1; 32], t),
@@ -455,10 +478,10 @@ fn a_full_public_record_drops_and_counts() {
     for i in 0..signing::MAX_SEEN_PUBLIC {
         let mut mac = [0u8; 32];
         mac[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        assert_eq!(seen.spend(mac, 1_000, 1_000), Spent::Fresh);
+        assert_eq!(seen.spend(mac, 1_000, || 1_000), Spent::Fresh);
     }
     let before = dropped();
-    assert_eq!(seen.spend([0xff; 32], 1_000, 1_000), Spent::Full);
+    assert_eq!(seen.spend([0xff; 32], 1_000, || 1_000), Spent::Full);
     assert!(dropped() > before);
     assert!(!seen.holds(&[0xff; 32], 1_000));
 }
@@ -466,14 +489,17 @@ fn a_full_public_record_drops_and_counts() {
 #[test]
 fn a_signature_is_accepted_once() {
     let seen = SeenSignatures::default();
-    assert!(seen.first_use([1; 32], 1_000, 1_000));
-    assert!(!seen.first_use([1; 32], 1_000, 1_500), "replayed");
-    assert!(seen.first_use([2; 32], 1_500, 1_500));
+    assert!(seen.first_use([1; 32], 1_000, || 1_000));
+    assert!(!seen.first_use([1; 32], 1_000, || 1_500), "replayed");
+    assert!(seen.first_use([2; 32], 1_500, || 1_500));
     // Remembered until its own timestamp leaves the window (when verify
     // would refuse it anyway), then forgotten.
     let end = 1_000 + SIGNATURE_WINDOW_MS;
-    assert!(!seen.first_use([1; 32], 1_000, end), "still in the window");
-    assert!(seen.first_use([3; 32], end + 1, end + 1));
+    assert!(
+        !seen.first_use([1; 32], 1_000, || end),
+        "still in the window"
+    );
+    assert!(seen.first_use([3; 32], end + 1, || end + 1));
     assert_eq!(seen.len(), 2, "mac 1 expired, 2 and 3 kept");
 }
 
@@ -487,7 +513,7 @@ fn only_a_full_strength_secret_is_accepted() {
 
 /// Node `id` on `store`, with 100 ms heartbeats.
 fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
-    let mut config = ClusterConfig::new(
+    let mut config = ClusterConfig::over_one_client(
         id,
         format!("http://{id}-{}", random_hex(4).unwrap()),
         Arc::clone(store),
@@ -509,7 +535,7 @@ fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
 /// refusing correctly, not what such a test checks. Here that takes about
 /// 3.7 s; the price is the start check's wait of ttl plus grace (4.2 s).
 fn stall_tolerant_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
-    let mut config = ClusterConfig::new(
+    let mut config = ClusterConfig::over_one_client(
         id,
         format!("http://{id}-{}", random_hex(4).unwrap()),
         Arc::clone(store),
@@ -676,10 +702,33 @@ async fn a_new_node_id_waits_ttl_plus_grace_too() {
     assert!(text.starts_with("wasmkeep-node 3\nlive "), "{text}");
 }
 
+/// Whoever sees the lease of a replaced node end finds why: what is given up then is
+/// counted as `lost_lease`, not as a lapse.
+#[tokio::test]
+async fn a_replaced_lease_says_so_before_it_ends() {
+    for _ in 0..20 {
+        let a = node("a");
+        a.validity.set_until(Some(now_ms() + 60_000));
+        let seen = Arc::clone(&a);
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let looking = Arc::clone(&started);
+        let look = std::thread::spawn(move || {
+            looking.wait();
+            while seen.node_lease_valid() {
+                std::hint::spin_loop();
+            }
+            seen.identity_taken()
+        });
+        started.wait();
+        a.node_lease_lost(wasmkeep_cluster::node_lease::LostCause::Fenced);
+        assert!(look.join().unwrap(), "the lease ended without a reason");
+    }
+}
+
 fn node(id: &str) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     Cluster::new(
-        &ClusterConfig::new(id, format!("http://{id}"), store),
+        &ClusterConfig::over_one_client(id, format!("http://{id}"), store),
         &StateRoot::new("", "t", "default"),
     )
     .unwrap()
@@ -688,7 +737,7 @@ fn node(id: &str) -> Arc<Cluster> {
 #[tokio::test]
 async fn the_sweep_cursor_resumes_under_a_prefix_that_needs_escaping() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.prefix = "team~1".into(); // `~` is escaped in stored keys
     let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
@@ -719,7 +768,7 @@ async fn the_sweep_cursor_resumes_under_a_prefix_that_needs_escaping() {
 #[tokio::test]
 async fn an_actors_entries_at_one_time_are_listed_and_deleted_exactly() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.prefix = "team~1".into();
     let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -1294,7 +1343,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
 #[tokio::test]
 async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(600);
     // Short, so the start check (ttl plus grace) fits the deadline below.
     config.lease = LeaseConfig::new(1_800, 200, 200, 100).unwrap();
@@ -1420,7 +1469,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
 #[tokio::test]
 async fn connection_pools_are_dropped_when_an_address_changes_hands() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     // No listing but the ones this test makes.
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
@@ -1459,7 +1508,7 @@ async fn connection_pools_are_dropped_when_an_address_changes_hands() {
 #[tokio::test]
 async fn after_a_heartbeat_outage_the_identity_counts_as_published_anew() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1481,7 +1530,7 @@ async fn after_a_heartbeat_outage_the_identity_counts_as_published_anew() {
 #[tokio::test]
 async fn only_every_live_peers_answer_since_the_publication_counts() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1549,7 +1598,7 @@ async fn beside_b(address: &str, tls: bool) -> (Arc<dyn ObjectStore>, Arc<Cluste
         async move { store.put(&key, body.into()).await.unwrap() }
     };
     put(SECRET_KEY, secret).await;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1650,7 +1699,7 @@ async fn a_peer_without_a_cluster_listener_gets_one_hello() {
 #[tokio::test]
 async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     // Refusing plain HTTP needs a cluster listener.
@@ -1735,7 +1784,7 @@ async fn refuse_mode_honours_node_signatures_on_the_cluster_port_only() {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1828,7 +1877,7 @@ async fn refuse_node(secret: &str) -> Arc<Cluster> {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -1901,7 +1950,7 @@ async fn a_signature_made_before_this_node_started_is_refused() {
             )
             .await
             .unwrap();
-        let mut config = ClusterConfig::new("a", "http://a", store);
+        let mut config = ClusterConfig::over_one_client("a", "http://a", store);
         config.heartbeat = Duration::from_secs(3_600);
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
         let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -1987,7 +2036,7 @@ async fn only_a_nodes_signed_hello_asks_for_a_listing() {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -2104,7 +2153,7 @@ async fn a_hellos_body_is_refused_unread_or_read_briefly() {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -2188,7 +2237,7 @@ async fn a_hellos_body_is_refused_unread_or_read_briefly() {
 #[tokio::test]
 async fn each_refusal_reason_has_its_own_log_slot() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -2313,7 +2362,7 @@ fn a_forwarded_request_keeps_its_framing_but_not_its_connection_headers() {
 #[tokio::test]
 async fn a_bad_cluster_address_is_refused_at_start() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.cluster_tls = Some(ClusterTlsConfig::new("http://a.test:7443"));
     assert!(matches!(
         Cluster::new(&config, &StateRoot::new("", "t", "default")),
@@ -2683,7 +2732,7 @@ async fn a_forgotten_mark_never_removed_stops_the_start() {
 #[test]
 fn a_heartbeat_period_above_a_third_of_the_ttl_is_refused() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.heartbeat = Duration::from_millis(334);
     let err = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap_err();
@@ -3065,7 +3114,7 @@ async fn stop_during_the_first_lease_write(reply_ms: u64, after_landing: Duratio
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3121,7 +3170,7 @@ async fn a_stop_while_the_first_lease_write_gets_no_answer_makes_one_more_try() 
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3173,7 +3222,7 @@ async fn a_stop_after_a_failed_first_try_creates_and_releases_the_lease() {
         fail_first: std::sync::atomic::AtomicBool::new(true),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     // A long wait between tries, so the stop lands in it.
     config.heartbeat = Duration::from_millis(1_000);
     config.lease = LeaseConfig::new(10_000, 5_000, 2_000, 1_000).unwrap();
@@ -3220,7 +3269,7 @@ async fn a_stop_before_the_first_try_sends_nothing() {
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3256,7 +3305,7 @@ fn the_stop_limit_covers_two_first_tries_and_the_release() {
             .build()
             .unwrap();
         let _entered = rt.enter();
-        let mut config = ClusterConfig::new(
+        let mut config = ClusterConfig::over_one_client(
             "a",
             "http://a",
             Arc::new(object_store::memory::InMemory::new()),
@@ -3293,7 +3342,7 @@ async fn a_stop_waits_for_two_slow_first_tries_and_a_slow_release() {
         fail_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     // The default lease (an 8 s window, so a release retry's second does
     // not hide the first tries' time), with a short period so the start
     // check is quick.
@@ -3340,7 +3389,7 @@ async fn a_stop_waits_for_two_slow_first_tries_and_a_slow_release() {
 #[tokio::test]
 async fn a_stop_during_the_start_check_writes_no_lease() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3380,7 +3429,7 @@ async fn one_hung_lease_write_does_not_make_the_node_not_ready() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_millis(333);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3423,7 +3472,7 @@ async fn a_clean_stop_during_a_hung_lease_write_still_releases() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3469,7 +3518,7 @@ async fn a_clean_stop_retries_a_failed_released_write() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3516,7 +3565,7 @@ async fn a_released_write_that_landed_unanswered_is_not_retried_wrongly() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3621,7 +3670,7 @@ async fn nodes_that_renew_are_never_fenced() {
 #[tokio::test]
 async fn a_fenced_node_s_pins_are_not_trusted() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -3657,7 +3706,7 @@ async fn a_fenced_node_s_pins_are_not_trusted() {
 #[tokio::test]
 async fn no_fence_is_started_without_room_left_in_the_lease() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3718,7 +3767,7 @@ async fn a_hung_fence_does_not_hold_up_the_listing() {
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     // As in the room test: a 3 h ttl, so the node never passes its start
     // check (nothing runs in the background) and its validity is set here.
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -3762,7 +3811,7 @@ async fn a_hung_fence_does_not_hold_up_the_listing() {
 #[tokio::test]
 async fn a_lapse_after_a_node_was_found_due_cancels_its_fence() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -4145,7 +4194,7 @@ async fn many_parked_releases_land_quickly() {
 #[test]
 fn a_foreground_release_waits_at_most_a_second() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let config = ClusterConfig::new("a", "http://a", store);
+    let config = ClusterConfig::over_one_client("a", "http://a", store);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -4557,6 +4606,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -4665,7 +4715,7 @@ async fn an_acquisition_whose_epoch_moved_writes_nothing() {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -4698,7 +4748,7 @@ fn the_default_failover_wait_follows_the_lease_timing() {
         failover_wait_default(&LeaseConfig::default_safe(), DEFAULT_HEARTBEAT),
         Duration::from_millis(24_999)
     );
-    let config = ClusterConfig::new(
+    let config = ClusterConfig::over_one_client(
         "a",
         "http://a",
         Arc::new(object_store::memory::InMemory::new()),
@@ -4751,6 +4801,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -4770,7 +4821,7 @@ const STALE: Duration = Duration::from_millis(64_400);
 /// the test alone says what it knows. Its lease is set valid by hand.
 fn waiting_node(max: usize, wait: Duration) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("b", "http://b", store);
+    let mut config = ClusterConfig::over_one_client("b", "http://b", store);
     config.heartbeat = Duration::from_secs(20);
     config.lease = LeaseConfig::new(60_000, 5_000, 2_000, 1_000).unwrap();
     config.failover_wait = Some(wait);
@@ -7677,6 +7728,7 @@ fn node_info(id: &str) -> NodeInfo {
         can_load_moves: false,
         can_incarnations: false,
         can_restore_wait: false,
+        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -7859,7 +7911,7 @@ impl ObjectStore for SlowNodeReads {
 /// heartbeat reads time out after 1 s.
 fn quiet_tls_node(store: &Arc<SlowNodeReads>, skew_ms: u64) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, skew_ms).unwrap();
     config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
@@ -8132,7 +8184,7 @@ async fn a_runtime_restarted_in_place_is_not_its_own_predecessors_twin() {
     let process = super::process::NodeProcess::new();
     let runtime = || {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new("a", "http://a", shared);
+        let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
         config.heartbeat = Duration::from_millis(100);
         // A 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -8195,7 +8247,7 @@ async fn a_runtime_that_joins_late_does_not_trust_a_dead_fast_clock_peer_again()
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // Horizon 400 ms; a 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -8376,7 +8428,7 @@ async fn a_siblings_read_of_this_nodes_predecessor_is_not_a_twin() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         config.app = format!("t/{app}");
@@ -8499,7 +8551,7 @@ async fn only_the_replaced_writers_past_is_not_a_twin() {
 async fn a_stopped_runtime_does_not_judge_its_successor_a_twin() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let runtime = || {
-        let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+        let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
@@ -8545,7 +8597,7 @@ async fn a_stopped_runtime_does_not_judge_its_successor_a_twin() {
 /// no object): it writes and reads nothing in the background.
 fn quiet_node(store: &Arc<SlowNodeReads>) -> Arc<Cluster> {
     let shared: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", shared);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
     Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
@@ -8783,7 +8835,7 @@ async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
     let body = node_lease_body("a", "released", "beef", now_ms() - 3_600_000);
     let key = StorePath::from("nodes/a");
     store.put(&key, body.into_bytes().into()).await.unwrap();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(60);
     config.lease = LeaseConfig::new(180_000, 5_000, 2_000, 1_000).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -8798,6 +8850,134 @@ async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
     assert!(a.node_lease_valid());
 }
 
+/// One start of node a under a lease of 2.5 s (ttl plus grace), with the first read `early`
+/// made before: how long after `since` it had its own lease.
+async fn started_after(
+    store: &Arc<dyn ObjectStore>,
+    early: Option<Arc<super::identity::FirstRead>>,
+    since: tokio::time::Instant,
+) -> Duration {
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(store));
+    config.heartbeat = Duration::from_millis(600);
+    config.lease = LeaseConfig::new(2_000, 500, 200, 100).unwrap();
+    config.first_read = early;
+    config.data_dir_held = true;
+    config.after_removal_wait = Some(AFTER_A_REMOVAL);
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut identity = a.identity.subscribe();
+    let unique = identity.wait_for(|s| *s != super::identity::Identity::Checking);
+    let verdict = tokio::time::timeout(Duration::from_secs(20), unique)
+        .await
+        .expect("still waiting")
+        .unwrap()
+        .clone();
+    assert_eq!(verdict, super::identity::Identity::Unique);
+    since.elapsed()
+}
+
+const A_LAPSE: Duration = Duration::from_millis(2_500);
+const AFTER_A_REMOVAL: Duration = Duration::from_millis(4_000);
+
+/// The mark of a removal that only the first read saw: the key is watched for the longer
+/// wait all the same, since that removal's delete may be sent once more.
+#[tokio::test]
+async fn a_mark_that_only_the_first_read_saw_makes_the_wait_longer() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let key = StorePath::from("nodes/a");
+    let mark = wasmkeep_cluster::node_lease::encode_forgotten(now_ms());
+    store.put(&key, mark.into()).await.unwrap();
+    let early =
+        super::identity::first_lease_read(Arc::clone(&store), String::new(), "a".to_owned()).await;
+    assert!(early.is_some());
+    store.delete(&key).await.unwrap();
+    let took = started_after(&store, early, tokio::time::Instant::now()).await;
+    assert!(took >= AFTER_A_REMOVAL, "after {took:?}");
+}
+
+/// A first read that hangs, and then finds a lease renewed just now: the wait begins when
+/// the answer is there, not when the question was sent.
+#[tokio::test]
+async fn a_first_read_that_hangs_shortens_no_wait() {
+    let slow = Arc::new(SlowNodeReads::default());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&slow) as _;
+    let key = StorePath::from("nodes/a");
+    let live = |at| node_lease_body("a", "live", "beef", at).into_bytes();
+    store.put(&key, live(now_ms()).into()).await.unwrap();
+    slow.delay_ms
+        .store(2_700, std::sync::atomic::Ordering::SeqCst);
+    let read = tokio::spawn(super::identity::first_lease_read(
+        Arc::clone(&store),
+        String::new(),
+        "a".to_owned(),
+    ));
+    // Its process renews it once more before the bucket looks.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    store.put(&key, live(now_ms()).into()).await.unwrap();
+    let renewed = tokio::time::Instant::now();
+    let early = read.await.unwrap();
+    assert!(early.is_some());
+    slow.delay_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+    let took = started_after(&store, early, renewed).await;
+    assert!(took >= A_LAPSE, "over a live lease after {took:?}");
+}
+
+/// How long a start of node a waits over `end`, which the process before wrote `ended_ms`
+/// after the first read found it live, unseen: the check itself begins `compiled_ms` after
+/// that read.
+async fn over_an_end_after_the_first_read(
+    end: String,
+    (ended_ms, compiled_ms): (u64, u64),
+) -> Duration {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let key = StorePath::from("nodes/a");
+    let live = node_lease_body("a", "live", "beef", now_ms());
+    store.put(&key, live.into_bytes().into()).await.unwrap();
+    let early =
+        super::identity::first_lease_read(Arc::clone(&store), String::new(), "a".to_owned()).await;
+    let read = tokio::time::Instant::now();
+    assert!(early.is_some());
+    let ended = read + Duration::from_millis(ended_ms);
+    let write = async {
+        tokio::time::sleep_until(ended).await;
+        store.put(&key, end.into_bytes().into()).await.unwrap();
+    };
+    let start = async {
+        tokio::time::sleep_until(read + Duration::from_millis(compiled_ms)).await;
+        started_after(&store, early, ended).await
+    };
+    tokio::join!(write, start).1
+}
+
+/// A process that renewed its lease and ended after the first read is waited for as if its
+/// end had been read first: the wait that began earlier is over with what it watched.
+#[tokio::test]
+async fn an_end_that_came_after_the_first_read_has_a_wait_of_its_own() {
+    // While the components were compiled, and between two reads of the check.
+    for times in [(2_200, 3_000), (2_200, 0)] {
+        let at = now_ms() + times.0;
+        let ends = [
+            node_lease_body("a", "released", "beef", at),
+            node_lease_body("a", "fenced", "beef", at),
+            // A clock an hour ahead: the wait of a live one, from when it is seen.
+            node_lease_body("a", "released", "beef", at + 3_600_000),
+            node_lease_body("a", "released", "beef", at)
+                .replace("\ntake\n", "\ntake complete=beef\n"),
+        ];
+        assert!(wasmkeep_cluster::node_lease::is_stopped_complete(
+            ends[3].as_bytes()
+        ));
+        let [released, fenced, ahead, complete] =
+            ends.map(|end| over_an_end_after_the_first_read(end, times));
+        let (released, fenced, ahead, complete) = tokio::join!(released, fenced, ahead, complete);
+        let least = A_LAPSE - Duration::from_millis(50);
+        assert!(released >= least, "{times:?}: released {released:?}");
+        assert!(fenced >= least, "{times:?}: fenced {fenced:?}");
+        assert!(ahead >= least, "{times:?}: a clock ahead {ahead:?}");
+        assert!(ahead < A_LAPSE * 3, "{times:?}: a clock ahead {ahead:?}");
+        assert!(complete < least, "{times:?}: a complete stop {complete:?}");
+    }
+}
+
 /// The word of a complete stop is not earned while an attempt that the bucket client hid
 /// behind its own retry may still land, nor when what the stop waited for did not end.
 #[tokio::test(start_paused = true)]
@@ -8805,7 +8985,7 @@ async fn a_hidden_attempt_without_an_answer_costs_the_word() {
     use std::sync::atomic::Ordering::Acquire;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let attempts = crate::settle::Settle::new();
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     config.attempts = Some(Arc::clone(&attempts));
@@ -8824,6 +9004,20 @@ async fn a_hidden_attempt_without_an_answer_costs_the_word() {
     assert!(says(true).await);
 }
 
+/// Without a record of the attempts nobody can tell what the client's own retries hid: a
+/// server embedded in another program that gives none never says the word.
+#[tokio::test]
+async fn without_a_record_of_the_attempts_no_stop_is_complete() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let config = ClusterConfig::over_one_client("a", "http://a", store);
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.stop_writing(true, tokio::time::Instant::now()).await;
+    let says = a
+        .stopped_complete
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(!says);
+}
+
 /// A runtime that starts in a process that already read the nodes (a
 /// second app, or a runtime restarted in place) reads them by key in its
 /// first round, and leaves the listing to the listing task: a slow LIST
@@ -8835,7 +9029,7 @@ async fn a_runtime_joining_a_process_does_not_wait_for_a_slow_listing() {
     let process = super::process::NodeProcess::new();
     let shared = || Arc::clone(&store) as Arc<dyn ObjectStore>;
     // Shop, which never gets past its start check, read b already.
-    let mut config = ClusterConfig::new("shop-1", "http://shop-1", shared());
+    let mut config = ClusterConfig::over_one_client("shop-1", "http://shop-1", shared());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
     config.process = Some(Arc::clone(&process));
@@ -8848,7 +9042,7 @@ async fn a_runtime_joining_a_process_does_not_wait_for_a_slow_listing() {
         .list_nodes_delay_ms
         .store(3_000, std::sync::atomic::Ordering::SeqCst);
     // Blog joins with a short lease: its start check ends in about 1.2 s.
-    let mut config = ClusterConfig::new("blog-1", "http://blog-1", shared());
+    let mut config = ClusterConfig::over_one_client("blog-1", "http://blog-1", shared());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     config.process = Some(Arc::clone(&process));
@@ -8886,7 +9080,7 @@ async fn a_fence_another_app_read_reaches_this_apps_failover_wait() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // A 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -8936,7 +9130,7 @@ async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         config.process = Some(Arc::clone(&process));
@@ -9022,7 +9216,7 @@ async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
 async fn a_trust_ending_between_two_rounds_is_read_early_in_time() {
     let store = Arc::new(SlowNodeReads::default());
     let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", shared);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
     config.heartbeat = Duration::from_secs(1);
     // A 5 s lease: c, unchanged for 2.9 s, is not fenced meanwhile.
     config.lease = LeaseConfig::new(5_000, 200, 200, 100).unwrap();
@@ -9092,7 +9286,7 @@ async fn a_trust_ending_between_two_rounds_is_read_early_in_time() {
 /// past its first round.
 async fn joined_runtime(store: &Arc<SlowNodeReads>, every: Duration, ttl_ms: u64) -> Arc<Cluster> {
     let shared: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
-    let mut config = ClusterConfig::new("a", "http://a", shared);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", shared);
     config.heartbeat = every;
     config.lease = LeaseConfig::new(ttl_ms, 200, 200, 100).unwrap();
     let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -9255,7 +9449,7 @@ async fn a_read_of_one_runtime_reaches_the_others_and_an_older_one_none() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // A 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -9370,7 +9564,7 @@ async fn an_app_joining_while_a_peers_reads_fail_keeps_no_request_for_it() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         // Horizon 400 ms; a 3 h ttl, so nothing runs in the background.
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
@@ -9406,7 +9600,7 @@ async fn another_apps_older_read_misleads_no_kept_request() {
     let process = super::process::NodeProcess::new();
     let runtime = |id: &str, app: &str| {
         let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        let mut config = ClusterConfig::over_one_client(id, format!("http://{id}"), shared);
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
         config.process = Some(Arc::clone(&process));
@@ -9874,7 +10068,7 @@ async fn a_move_request_that_cannot_be_read_waits_and_is_said_once() {
 #[tokio::test]
 async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut old_config = ClusterConfig::new("old", "http://old", Arc::clone(&store));
+    let mut old_config = ClusterConfig::over_one_client("old", "http://old", Arc::clone(&store));
     old_config.version = Some("0.10.1".into());
     old_config.heartbeat = Duration::from_millis(100);
     old_config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
@@ -9885,7 +10079,7 @@ async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
         !older.sweeps_idle(),
         "a node advertising 0.10 must not elect itself"
     );
-    let mut config = ClusterConfig::new("b", "http://b", Arc::clone(&store));
+    let mut config = ClusterConfig::over_one_client("b", "http://b", Arc::clone(&store));
     config.version = Some("0.11.0".into());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
@@ -9920,7 +10114,7 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     use crate::actor::idle_sweep::tests::{SweepStore, fixture_with, released};
     let store: Arc<dyn ObjectStore> = Arc::new(SweepStore::aged());
     let config = |id: &str| {
-        let mut c = ClusterConfig::new(id, format!("http://{id}"), Arc::clone(&store));
+        let mut c = ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(&store));
         c.version = Some("0.11.0".into());
         c.heartbeat = Duration::from_millis(100);
         c

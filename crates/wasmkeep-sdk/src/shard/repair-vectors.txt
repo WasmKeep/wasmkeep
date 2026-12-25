@@ -58,9 +58,9 @@
 # (#830) a target's copy it has not opened may hold rows newer than what
 # the source serves (a source put back sent them from the history the
 # restore took back): set aside first, its change ended, never dropped
-1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:1|0-max:0|-/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
-1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|-/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
-1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:1|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 forget-aside;aside 1 8000000000000000-max end 6
 # ... a target holding nothing of it has nothing to set aside; nor does one
 # whose source was already cancelling (it sent nothing past what it holds)
 1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;-|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 cancel
@@ -69,19 +69,33 @@
 # source put back past a reopening): never taken on from its commit, whose
 # open the target refuses as not sealed and whose reset empties the copy;
 # cancelled, the copy set aside first, even with the keeper granting
-1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:closed:8000000000000000-max:1:r1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0:r2|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:closed:8000000000000000-max:1:r1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0:r2|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;adopt 0 6 forget-aside;aside 1 8000000000000000-max end 6
 # ... a target at the source's round is not ahead: on from its commit
 1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:closed:8000000000000000-max:1:r2;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0:r2|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;adopt 0 6 committed 1
 # (#835) a copy in progress, the keeper granting, its target holding a
 # copy: the source may be put back behind it, and the guard would empty
 # it once the hold is lifted; cancelled under the hold, the copy aside
-1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6
+# ... which serves again after a reopening, and is held until the bucket has it:
+# cancelled, the copy aside first, since a shard before 0.18.6 that forgets its
+# change there never releases the range
+1|0-8000000000000000:serving,8000000000000000-max:held/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
 # ... its target holding nothing of it: left alone
 1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;-|0-max:0|6:0/5|raise op=6 shard=2
+# ... its target having ended it, with rows aside or none: a repair was cut
+# off before it told the source, which would copy to nobody
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;@6 8000000000000000-max:aside|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;@6 -|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
+# ... the same past its fence: sealed, it would commit, and one before 0.19
+# would delete its rows on the word that the change has ended. Set aside where
+# the map gives it none of the range
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:closed:8000000000000000-max:1;@6 8000000000000000-max:aside|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;@6 8000000000000000-max:aside|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;@6 8000000000000000-max:aside|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;adopt 0 6 forget-aside
 # (#835) a source asking again for its grant, the keeper granting it to a
 # target that holds a copy of that op: the copy set aside, the ask
 # forgotten (the grant, with no source, is ended next round)
-1|0-max:serving/src:-:asked:8000000000000000-max:-;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-8000000000000000:0,8000000000000000-max:1|6:0:1/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 0 forget
+1|0-max:serving/src:-:asked:8000000000000000-max:-;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-8000000000000000:0,8000000000000000-max:1|6:0:1/5|raise op=6 shard=2;adopt 0 0 forget;aside 1 8000000000000000-max end 6
 1|0-8000000000000000:serving/src:6:finishing:8000000000000000-max:1;@6 8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 committed 1
 # a change still asking for its grant, which the keeper does not hold:
 # forgotten (adopt with op 0); what it overlaps waits for the next round

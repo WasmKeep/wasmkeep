@@ -119,6 +119,27 @@ pub struct Breaks {
     /// A start takes the word of a complete stop from any `released` body that has one,
     /// whichever instance the word names.
     pub word_of_any_instance: bool,
+    /// The start check counts its wait from when it asked for the lease, not from when it
+    /// had the answer.
+    pub wait_from_the_question: bool,
+    /// The end of the process first read, found by a later read, may shorten the wait that
+    /// began with the first read, and never begins one of its own.
+    pub end_only_shortens: bool,
+}
+
+/// A lease's payload as the server writes it, for the simulations of its words.
+pub const PAYLOAD: &[u8] = b"id\naddress\n0\napp\n\n\nserving\n\n\n";
+
+/// What holds up the start check's first read and the one after it (ms): the server makes
+/// the first while it compiles the app's components, and the second after that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Opening {
+    /// The bucket looks at the lease only so long after it was asked.
+    pub question_ms: u64,
+    /// Its answer arrives only so long after it looked.
+    pub answer_ms: u64,
+    /// Between that answer and the next read, at least.
+    pub compile_ms: u64,
 }
 
 /// How long the resolver waits for an unresolved acquire's unchanged record
@@ -457,11 +478,49 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         Self::try_start_in(setup, instance, clock, buckets, payload, env, None).await
     }
 
+    /// [`Self::try_start`] with the server's whole check ([`polled_check`]), its first reads
+    /// held up by `opening`.
+    pub async fn try_start_after(
+        opening: Opening,
+        setup: NodeSetup,
+        instance: &str,
+        clock: C,
+        buckets: NodeBuckets<B>,
+        payload: Vec<u8>,
+        env: &impl Env,
+    ) -> Option<(Self, LeaseTask<B, C>)> {
+        Self::start_node(
+            Some(opening),
+            setup,
+            instance,
+            clock,
+            buckets,
+            payload,
+            env,
+            None,
+        )
+        .await
+    }
+
     /// [`Self::try_start`] in a process whose one reader reads its peers
     /// (`process`, [`ProcessReads`]): once started, its lease task reads
     /// no peer itself, and its ownership records are judged against the
     /// process's newest reads.
     pub async fn try_start_in(
+        setup: NodeSetup,
+        instance: &str,
+        clock: C,
+        buckets: NodeBuckets<B>,
+        payload: Vec<u8>,
+        env: &impl Env,
+        process: Option<&Arc<ProcessReads<B, C>>>,
+    ) -> Option<(Self, LeaseTask<B, C>)> {
+        Self::start_node(None, setup, instance, clock, buckets, payload, env, process).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_node(
+        mut opening: Option<Opening>,
         setup: NodeSetup,
         instance: &str,
         clock: C,
@@ -478,17 +537,16 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         // The server's spacing between tries of the first write.
         let spacing = Renewals::new(&cfg, cfg.ttl_ms() / 3).spacing_ms;
         loop {
-            let expected = match start_check(
-                &buckets.peers,
-                &clock,
-                &key,
-                &cfg,
-                env,
-                &setup.breaks,
-                (!before).then_some(instance),
-            )
-            .await
-            {
+            let own = (!before).then_some(instance);
+            let (bucket, breaks) = (&buckets.peers, &setup.breaks);
+            let checked = if let Some(opening) = &mut opening {
+                // The first check's alone.
+                let opening = std::mem::take(opening);
+                polled_check(bucket, &clock, &key, &cfg, env, breaks, own, opening).await
+            } else {
+                start_check(bucket, &clock, &key, &cfg, env, breaks, own).await
+            };
+            let expected = match checked {
                 Checked::Write(expected) => expected,
                 // The server's start stops; a supervisor starts it again.
                 Checked::MarkStayed => {
@@ -1075,10 +1133,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         let complete = lock(&self.shared).complete.take();
         if let Some(instance) = complete {
             // The words are the payload's ninth line: a payload of the server's shape.
-            self.lease.set_payload(stopped_complete(
-                b"id\naddress\n0\napp\n\n\nserving\n\n\n",
-                &instance,
-            ));
+            self.lease.set_payload(stopped_complete(PAYLOAD, &instance));
         }
         let _ = self.lease.release().await;
         lock(&self.shared).stopped = true;
@@ -1344,6 +1399,10 @@ async fn wait_for_no_mark<B: Bucket>(
 /// The start check (see [`LeaseNode::try_start`]): the version to
 /// condition the first write on (`None` to create the object), a mark that
 /// stayed, or a read showing the process's own instance (`own`) ended.
+///
+/// Simpler than the server's, whose reads in between it leaves out, and it knows nothing of
+/// complete stops, which no simulation that uses it writes. What is about the wait itself
+/// uses [`polled_check`].
 async fn start_check<B: Bucket, C: Clock>(
     bucket: &B,
     clock: &C,
@@ -1379,23 +1438,7 @@ async fn start_check<B: Bucket, C: Clock>(
             met_removal = true;
             continue;
         }
-        // The lease of a complete stop: its successor waits for its date alone.
-        let at_once = first.as_ref().and_then(|(b, _)| {
-            if breaks.word_of_any_instance {
-                let o = NodeLeaseObject::decode(b)?;
-                let said = String::from_utf8_lossy(b).contains("complete=");
-                return (o.state == NodeState::Released && said)
-                    .then(|| o.written_at_ms.saturating_add(window));
-            }
-            wasmkeep_cluster::node_lease::follows_at_once_from_ms(b, cfg)
-        });
-        let wait = if let Some(from) = at_once {
-            if breaks.follow_whatever_the_date {
-                0
-            } else {
-                from.saturating_sub(clock.now_ms())
-            }
-        } else if met_removal && first.is_none() {
+        let wait = if met_removal && first.is_none() {
             wasmkeep_cluster::node_lease::after_removal_wait_ms(cfg, UNRESOLVED_WAIT_MS)
         } else {
             ttl_grace
@@ -1472,6 +1515,175 @@ async fn start_check<B: Bucket, C: Clock>(
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// [`start_check`] as the server's `check_identity_once` does it, run again until it says
+/// something ([`LeaseNode::try_start_after`]): reads every half renewal period, the wait on
+/// a clock that only goes forward (`Env::global_ms`), dates on the node's own.
+#[allow(clippy::too_many_arguments)]
+async fn polled_check<B: Bucket, C: Clock>(
+    bucket: &B,
+    clock: &C,
+    key: &str,
+    cfg: &LeaseConfig,
+    env: &impl Env,
+    breaks: &Breaks,
+    own: Option<&str>,
+    opening: Opening,
+) -> Checked {
+    let over_mark = breaks.start_over_mark;
+    let ttl_grace = cfg.ttl_ms() + cfg.grace_ms();
+    let window = wasmkeep_cluster::node_lease::fence_window_ms(cfg);
+    let period = cfg.ttl_ms() / 3;
+    // A moment on the node's clock, on the one the wait runs on (now, if passed).
+    let at_ms = |ms: u64| env.global_ms() + ms.saturating_sub(clock.now_ms());
+    // When a process that ended after its last live write at `written` lapsed for sure.
+    let lapsed_at = |written: u64| at_ms(written.saturating_add(ttl_grace));
+    // Over the lease of a complete stop, its successor waits for its date alone.
+    let follows_at_once = |body: &[u8]| {
+        let from = if breaks.word_of_any_instance {
+            let o = NodeLeaseObject::decode(body)?;
+            let said = String::from_utf8_lossy(body).contains("complete=");
+            (o.state == NodeState::Released && said)
+                .then(|| o.written_at_ms.saturating_add(window))?
+        } else {
+            wasmkeep_cluster::node_lease::follows_at_once_from_ms(body, cfg)?
+        };
+        Some(if breaks.follow_whatever_the_date {
+            env.global_ms()
+        } else {
+            at_ms(from)
+        })
+    };
+    let ended = |o: &NodeLeaseObject| matches!(o.state, NodeState::Released | NodeState::Fenced);
+    // The server's rule: a start that met a removal (a mark, or the
+    // released lease it watched gone) watches the absent key the client's
+    // request budget longer (here the simulated bucket's, the resolver's
+    // wait).
+    let mut met_removal = false;
+    let mut opening = Some(opening);
+    'again: loop {
+        let opening = opening.take().unwrap_or_default();
+        let asked = env.global_ms();
+        env.sleep_ms(opening.question_ms).await;
+        let mut last = match bucket.get(key).await {
+            Ok(first) => first,
+            Err(_) => {
+                env.sleep_ms(100).await;
+                continue;
+            }
+        };
+        env.sleep_ms(opening.answer_ms).await;
+        let began = if breaks.wait_from_the_question {
+            asked
+        } else {
+            env.global_ms()
+        };
+        env.sleep_ms(opening.compile_ms).await;
+        if own_ended(&Ok::<_, ()>(last.clone()), own) {
+            return Checked::OwnEnded;
+        }
+        if !over_mark && mark(&Ok::<_, ()>(last.clone())) {
+            if !wait_for_no_mark(bucket, key, cfg, env).await {
+                return Checked::MarkStayed;
+            }
+            met_removal = true;
+            continue;
+        }
+        let mut deadline = began + ttl_grace;
+        if met_removal && last.is_none() {
+            deadline = began
+                + wasmkeep_cluster::node_lease::after_removal_wait_ms(cfg, UNRESOLVED_WAIT_MS);
+        }
+        // The process the first read names, if live.
+        let mut first_instance = None;
+        if let Some((body, _)) = &last
+            && let Some(o) = NodeLeaseObject::decode(body)
+        {
+            if o.state == NodeState::Live {
+                first_instance = o.instance;
+            } else if wasmkeep_cluster::node_lease::created_fence(&o) {
+                deadline = deadline.max(at_ms(o.written_at_ms.saturating_add(window)));
+            } else {
+                deadline = follows_at_once(body).unwrap_or_else(|| lapsed_at(o.written_at_ms));
+            }
+        }
+        loop {
+            let left = deadline.saturating_sub(env.global_ms());
+            env.sleep_ms(left.min(period / 2)).await;
+            let now = loop {
+                match bucket.get(key).await {
+                    Ok(now) => break now,
+                    Err(_) => env.sleep_ms(100).await,
+                }
+            };
+            if own_ended(&Ok::<_, ()>(now.clone()), own) {
+                return Checked::OwnEnded;
+            }
+            if !over_mark && mark(&Ok::<_, ()>(now.clone())) {
+                if !wait_for_no_mark(bucket, key, cfg, env).await {
+                    return Checked::MarkStayed;
+                }
+                met_removal = true;
+                continue 'again;
+            }
+            // The released or fenced lease last read, gone: removed.
+            let was = last
+                .as_ref()
+                .and_then(|(body, _)| NodeLeaseObject::decode(body));
+            if now.is_none() && was.as_ref().is_some_and(ended) {
+                met_removal = true;
+                continue 'again;
+            }
+            if now.as_ref().map(|(body, _)| body) != last.as_ref().map(|(body, _)| body) {
+                // A fence or a release over the process first read, or an operator's fence
+                // over no object. Anything else is another process: the server's start
+                // stops, and its supervisor starts it again.
+                let Some((body, end)) = now
+                    .as_ref()
+                    .and_then(|(body, _)| Some((body, NodeLeaseObject::decode(body)?)))
+                    .filter(|(_, o)| {
+                        ended(o)
+                            && ((first_instance.is_some() && o.instance == first_instance)
+                                || (last.is_none() && o.instance.is_none()))
+                    })
+                else {
+                    continue 'again;
+                };
+                let own_wait =
+                    follows_at_once(body).unwrap_or_else(|| lapsed_at(end.written_at_ms));
+                if breaks.end_only_shortens {
+                    deadline = deadline.min(own_wait);
+                } else {
+                    let own_wait = own_wait.min(env.global_ms() + ttl_grace);
+                    deadline = if end.instance.is_none() {
+                        deadline.max(own_wait)
+                    } else {
+                        own_wait
+                    };
+                }
+                if end.instance.is_none() {
+                    deadline = deadline.max(at_ms(end.written_at_ms.saturating_add(window)));
+                }
+                first_instance = None;
+            }
+            last = now;
+            if env.global_ms() < deadline {
+                continue;
+            }
+            // Over a created fence, on the clock that dates the first write.
+            let from = last
+                .as_ref()
+                .and_then(|(body, _)| NodeLeaseObject::decode(body))
+                .filter(wasmkeep_cluster::node_lease::created_fence)
+                .map_or(0, |o| o.written_at_ms.saturating_add(window));
+            if clock.now_ms() < from {
+                deadline = at_ms(from);
+                continue;
+            }
+            return Checked::Write(last.map(|(_, version)| version));
         }
     }
 }

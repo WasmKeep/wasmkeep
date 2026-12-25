@@ -11,7 +11,7 @@ use super::*;
 /// A node of `t/default` with its secret loaded and its lease valid.
 async fn placing_node(id: &str) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let config = ClusterConfig::new(id, format!("http://{id}"), store);
+    let config = ClusterConfig::over_one_client(id, format!("http://{id}"), store);
     let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     c.load_secret().await;
     c.validity.set_until(Some(now_ms() + 600_000));
@@ -177,7 +177,7 @@ async fn stale_unannounced_backed_off_or_unsigned_keeps_it() {
 #[tokio::test(start_paused = true)]
 async fn off_draining_or_without_a_lease_nothing_is_placeable() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut config = ClusterConfig::new("a", "http://a", store);
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
     config.placement = false;
     let off = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     off.load_secret().await;

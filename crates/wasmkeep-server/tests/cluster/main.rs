@@ -933,6 +933,7 @@ async fn start_node_pooled(
     if !prefix.is_empty() {
         // A test of its own prefix, which names its keys whole.
         cluster.store = Arc::clone(store);
+        cluster.store_once = Arc::clone(store);
         cluster.prefix = prefix.to_owned();
     }
     // Short timings so takeover is quick; same machine, so no real skew.
@@ -1380,6 +1381,8 @@ struct HeldAlarmDelete {
 struct Flaky {
     /// History objects aged past retention in collection regressions.
     aged_history: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The object of this key is listed as last modified this long ago.
+    listed_aged: Arc<std::sync::Mutex<Option<(String, Duration)>>>,
     inner: Arc<dyn ObjectStore>,
     down: Arc<AtomicBool>,
     /// Heartbeats (`nodes/`) are written without the capability word
@@ -1390,6 +1393,8 @@ struct Flaky {
     frozen_node_load: std::sync::Mutex<Option<String>>,
     /// Fail this many segment (`/wal/`) uploads.
     fail_wal: Arc<std::sync::atomic::AtomicU32>,
+    /// Segments that may still land; every later one fails.
+    wal_left: Arc<std::sync::atomic::AtomicU32>,
     /// Delay segment uploads by this many ms (applied before writing).
     delay_wal_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Hold WAL uploads until the test releases them, without a timed sleep.
@@ -1399,6 +1404,12 @@ struct Flaky {
     /// without whoever sent them: each lands once `land_stranded` is set,
     /// also after the event that sent it was cut and its request dropped.
     strand_wal_puts: AtomicUsize,
+    /// But for this many before them.
+    strand_wal_after: AtomicUsize,
+    /// The next write of this key is stranded too, and lands as the store takes it.
+    strand_put_of: std::sync::Mutex<Option<String>>,
+    /// The word that the restore request of this key is done is refused.
+    fail_done_of: std::sync::Mutex<Option<String>>,
     land_stranded: tokio::sync::watch::Sender<bool>,
     /// The next this-many snapshot uploads likewise.
     strand_snapshot_puts: AtomicUsize,
@@ -1609,14 +1620,19 @@ impl Flaky {
             owner_lists_taken: Arc::default(),
             owner_lists_done: Arc::default(),
             aged_history: Arc::default(),
+            listed_aged: Arc::default(),
             inner,
             down,
             fail_wal: Arc::default(),
+            wal_left: Arc::new(u32::MAX.into()),
             delay_wal_ms: Arc::default(),
             hold_wal_puts: tokio::sync::watch::channel(false).0,
             held_wal_puts: Arc::default(),
             strand_wal_puts: AtomicUsize::new(0),
             strand_snapshot_puts: AtomicUsize::new(0),
+            strand_wal_after: AtomicUsize::new(0),
+            strand_put_of: std::sync::Mutex::default(),
+            fail_done_of: std::sync::Mutex::default(),
             land_stranded: tokio::sync::watch::channel(false).0,
             stranded_landed: Arc::default(),
             delay_alarm_puts_ms: Arc::default(),
@@ -1929,21 +1945,54 @@ impl ObjectStore for Flaky {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
         }
-        let strand = match location.as_ref() {
-            at if at.contains("/wal/") => Some(&self.strand_wal_puts),
-            at if at.contains("/snapshot/") => Some(&self.strand_snapshot_puts),
-            _ => None,
+        let one = |of: &std::sync::Mutex<Option<String>>, suffix: &str| {
+            let of = of.lock().unwrap();
+            let key = of.as_ref().map(|key| format!("{key}{suffix}"));
+            key.as_deref() == Some(location.as_ref())
         };
-        if strand.is_some_and(|left| {
-            left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-        }) {
+        if one(&self.fail_done_of, ".state")
+            && String::from_utf8_lossy(&bytes::Bytes::from(payload.clone())).contains("\ndone\n")
+        {
+            return Err(object_store::Error::Generic {
+                store: "flaky",
+                source: "write refused".into(),
+            });
+        }
+        if one(&self.strand_put_of, "") {
+            self.strand_put_of.lock().unwrap().take();
             let (inner, location) = (Arc::clone(&self.inner), location.clone());
             let mut land = self.land_stranded.subscribe();
             let landed = Arc::clone(&self.stranded_landed);
             tokio::spawn(async move {
                 let _ = land.wait_for(|land| *land).await;
-                inner.put_opts(&location, payload, opts).await.unwrap();
+                let _ = inner.put_opts(&location, payload, opts).await;
+                landed.fetch_add(1, Ordering::SeqCst);
+            });
+            return std::future::pending().await;
+        }
+        let spared = location.as_ref().contains("/wal/")
+            && self.strand_wal_puts.load(Ordering::SeqCst) > 0
+            && self
+                .strand_wal_after
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+        let strand = match location.as_ref() {
+            at if at.contains("/wal/") => Some(&self.strand_wal_puts),
+            at if at.contains("/snapshot/") => Some(&self.strand_snapshot_puts),
+            _ => None,
+        };
+        if !spared
+            && strand.is_some_and(|left| {
+                left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            })
+        {
+            let (inner, location) = (Arc::clone(&self.inner), location.clone());
+            let mut land = self.land_stranded.subscribe();
+            let landed = Arc::clone(&self.stranded_landed);
+            tokio::spawn(async move {
+                let _ = land.wait_for(|land| *land).await;
+                let _ = inner.put_opts(&location, payload, opts).await;
                 landed.fetch_add(1, Ordering::SeqCst);
             });
             return std::future::pending().await;
@@ -1957,6 +2006,16 @@ impl ObjectStore for Flaky {
             let delay = self.delay_wal_ms.load(Ordering::SeqCst);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let left = self.wal_left.load(Ordering::SeqCst);
+            if left == 0 {
+                return Err(object_store::Error::Generic {
+                    store: "flaky",
+                    source: "upload failed".into(),
+                });
+            }
+            if left < u32::MAX {
+                self.wal_left.store(left - 1, Ordering::SeqCst);
             }
             // Tests set this before the upload they target; no races.
             let failing = self.fail_wal.load(Ordering::SeqCst) > 0;
@@ -2198,13 +2257,9 @@ impl ObjectStore for Flaky {
                         && path.filename().is_some_and(|name| !name.contains('.'))
                     {
                         let mut announced = false;
-                        for suffix in ["done", "conflict", "refused", "absent", "superseded"] {
-                            let outcome =
-                                object_store::path::Path::from(format!("{path}.{suffix}"));
-                            announced |= object_store::ObjectStoreExt::head(&inner, &outcome)
-                                .await
-                                .is_ok();
-                        }
+                        announced |= restore::restore_ended(&inner, path.as_ref())
+                            .await
+                            .is_some();
                         if !announced {
                             unannounced.fetch_add(1, Ordering::SeqCst);
                         }
@@ -2335,6 +2390,7 @@ impl ObjectStore for Flaky {
         }
         let hidden = self.hide_delete_requests.load(Ordering::SeqCst);
         let aged = self.aged_history.clone();
+        let listed_aged = self.listed_aged.clone();
         self.inner
             .list(prefix)
             .filter(move |meta| {
@@ -2347,6 +2403,11 @@ impl ObjectStore for Flaky {
             })
             .map(move |meta| {
                 meta.map(|mut meta| {
+                    if let Some((key, age)) = &*listed_aged.lock().unwrap()
+                        && key == meta.location.as_ref()
+                    {
+                        meta.last_modified = (std::time::SystemTime::now() - *age).into();
+                    }
                     if aged.lock().unwrap().contains(meta.location.as_ref()) {
                         meta.last_modified =
                             (std::time::SystemTime::now() - Duration::from_secs(7200)).into();

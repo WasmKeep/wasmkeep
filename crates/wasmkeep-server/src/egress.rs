@@ -1580,10 +1580,10 @@ mod tests {
 
     /// A request by name to `localhost` (which resolves to 127.0.0.1,
     /// allowed here, where nothing listens on port 2) through `hooks`,
-    /// with a short connect deadline: its error.
-    async fn lookup_through(hooks: &mut EgressHooks) -> Option<Error> {
+    /// with this long to look up and connect: its error.
+    async fn lookup_through(hooks: &mut EgressHooks, within: Duration) -> Option<Error> {
         let options = RequestOptions {
-            connect_timeout: Some(Duration::from_millis(200)),
+            connect_timeout: Some(within),
             first_byte_timeout: None,
             between_bytes_timeout: None,
         };
@@ -1599,6 +1599,8 @@ mod tests {
     #[tokio::test]
     async fn lookups_are_bounded_per_store_and_per_app() {
         let limits = NodeLimits::shared_by(2);
+        // Those that must wait do so for as long as `held` is, however short this is.
+        let short = Duration::from_millis(200);
         let allow = || vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
         let first = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
         let second = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
@@ -1610,7 +1612,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            lookup_through(&mut stuck).await,
+            lookup_through(&mut stuck, short).await,
             Some(Error::ConnectionTimeout)
         ));
         drop(held);
@@ -1621,13 +1623,14 @@ mod tests {
             .unwrap();
         let mut sibling = EgressHooks::new(Arc::clone(&first));
         assert!(matches!(
-            lookup_through(&mut sibling).await,
+            lookup_through(&mut sibling, short).await,
             Some(Error::ConnectionTimeout)
         ));
-        // ...but another app's lookups go on.
+        // ...but another app's lookups go on, while the first one's are all held: a real
+        // one, on a thread of its own, which a busy machine may start late.
         let mut other = EgressHooks::new(Arc::clone(&second));
         assert!(!matches!(
-            lookup_through(&mut other).await,
+            lookup_through(&mut other, Duration::from_secs(60)).await,
             Some(Error::ConnectionTimeout)
         ));
         drop(held);

@@ -1932,6 +1932,12 @@ fn over<E: Env>(env: &mut E, row: &mut ChangeRow, opened: bool, now: u64) -> Res
     match row.step {
         // Told again that the target has dropped it.
         Step::Cancelling if !opened => cancelled(env, row, now),
+        // It takes no page of this change any more: a repair ended it there
+        // and was cut off before it told this source, or it was put back to
+        // after its end. Not sealed in this round, nothing is committed.
+        Step::Copying | Step::Closed if !opened && row.sealed != row.round => {
+            give_up(env, row, now, "the target ended it")
+        }
         // The target was put back twice, the second time to after it had
         // opened: it takes no round of this source any more. Fenced, this
         // one serves nothing. If the map, asked now, gives the range to

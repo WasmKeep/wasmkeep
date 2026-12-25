@@ -289,6 +289,44 @@ async fn a_request_carried_out_without_its_outcome_is_ended_with_one() {
     ended_within(&shared, &key, ".done", Duration::from_secs(30)).await;
 }
 
+/// A delete is carried out, and nobody can say so; the client that asked for it had no
+/// answer and writes the request again, which gives it a later time. It is the same
+/// request: the actor that was created since stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_whose_request_is_written_again_is_carried_out_once() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let down = Arc::new(AtomicBool::new(false));
+    let flaky = Arc::new(Flaky::new(Arc::clone(&shared), down));
+    let seen: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    settle().await;
+    write(a.addr, "again", 2).await;
+    let key = wasmkeep_cluster::control::checked_delete_key(
+        &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
+        "t",
+        "again",
+        &wasmkeep_cluster::control::new_request_id(),
+    )
+    .unwrap();
+    *flaky.fail_puts_of.lock().unwrap() = Some(format!("{key}.done"));
+    let key = object_store::path::Path::from(key);
+    shared.put(&key, Vec::new().into()).await.unwrap();
+    announce_intent(&shared).await;
+    wait_delete_recorded(&shared, "again").await;
+    // Its next life.
+    write(a.addr, "again", 1).await;
+    shared.put(&key, Vec::new().into()).await.unwrap();
+    announce_intent(&shared).await;
+    // Time for a pass that finds it, then for one that can say how it ended.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    *flaky.fail_puts_of.lock().unwrap() = None;
+    ended_within(&shared, &key, ".done", Duration::from_secs(30)).await;
+    assert_eq!(read(a.addr, "again").await, "1", "deleted again");
+}
+
 /// A request that has ended, still in the nodes' copies or left in the bucket:
 /// for an actor nobody holds, its outcome is found before the actor is taken,
 /// and nobody takes it.
@@ -400,6 +438,42 @@ async fn a_request_ended_as_absent_never_deletes_the_actor_created_since() {
     assert_eq!(read(b.addr, "late").await, "2", "acknowledged writes went");
     let done = object_store::path::Path::from(format!("{key}.done"));
     assert!(!exists(&store, &done).await, "ended absent, then done");
+}
+
+/// A node finds a request, and stalls until it is older than a request may live. How
+/// it ended may be swept by then, its key left behind, and the actor created again: it
+/// is not carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_older_than_it_may_live_deletes_nothing() {
+    use object_store::ObjectStoreExt as _;
+    let (store, [(flaky_a, _a), (flaky_b, b)], _dirs) = two_flaky_nodes().await;
+    flaky_a.hide_delete_requests.store(true, Ordering::SeqCst);
+    b.service.hold_deletes_for_tests(true);
+    let key = wasmkeep_cluster::control::checked_delete_key(
+        &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
+        "t",
+        "old",
+        &wasmkeep_cluster::control::new_request_id(),
+    )
+    .unwrap();
+    let ttl = Duration::from_millis(wasmkeep_cluster::control::DELETE_TTL_MS);
+    let (left, listed) = (Duration::from_secs(4), std::time::Instant::now());
+    *flaky_b.listed_aged.lock().unwrap() = Some((key.clone(), ttl - left));
+    let at = object_store::path::Path::from(key.clone());
+    store.put(&at, Vec::new().into()).await.unwrap();
+    announce_intent(&store).await;
+    eventually("b found the request pending", async || {
+        b.service.deletes_held_for_tests() > 0
+    })
+    .await;
+    assert!(listed.elapsed() < left, "too slow to tell");
+    write(b.addr, "old", 2).await;
+    tokio::time::sleep(left + Duration::from_secs(1)).await;
+    b.service.hold_deletes_for_tests(false);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(read(b.addr, "old").await, "2", "acknowledged writes went");
+    let expired = object_store::path::Path::from(format!("{key}.expired"));
+    assert!(exists(&store, &expired).await, "ended without a word");
 }
 
 /// Whether the request still stands cannot be read: nothing is deleted

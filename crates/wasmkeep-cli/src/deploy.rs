@@ -427,7 +427,8 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     refuse_front_scope(&args)?;
     let (tenant, name) = &app;
     let (store, prefix) = open_bucket(&args.bucket)?;
-    let app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name);
+    let app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
+        .with_collector_store(wasmkeep_cli::open_bucket_once(&args.bucket)?);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -615,7 +616,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     // done either way: a failure here only leaves them for next time.
     let retention = std::time::Duration::from_secs(args.version_retention_secs);
     // Its deletes through a client that never resends one (#577).
-    let collected = match wasmkeep_cli::open_collector_store(&args.bucket) {
+    let collected = match wasmkeep_cli::open_bucket_once(&args.bucket) {
         Ok(deletes) => rt.block_on(
             app_ref
                 .clone()

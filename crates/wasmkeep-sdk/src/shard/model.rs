@@ -906,8 +906,14 @@ impl World {
         if let Err(e) = r
             && !dead
         {
+            // A call that failed: a shard put back to before it knew of incarnations,
+            // while its keeper does not say whether it does. The host tries
+            // a failed alarm again.
+            let e = e.to_string();
             assert!(
-                e.to_string().contains("killed") || e.to_string().contains("still uploading"),
+                ["killed", "still uploading", "timed out", "callee died"]
+                    .iter()
+                    .any(|w| e.contains(w)),
                 "{name}'s alarm failed: {e}"
             );
             let now = self.now.get();

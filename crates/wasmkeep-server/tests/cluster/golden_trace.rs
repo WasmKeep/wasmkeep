@@ -51,6 +51,10 @@
 //! And the segment of the first `on-init` holds the actor's life id beside
 //! its version (ADR 0049, amendment of 2026-12-22, 0.18.0): two pages of it
 //! differ, no request does. The id, random, is masked.
+//! And a `delete-self` that wrote nothing sends no segment of its own before the reset
+//! (ADR 0009, 0.18.6): that segment only said that no alarm entry is named any more, which
+//! is true once the reset is in the bucket, not before. The later numbers are one lower.
+//! An event that did write sends its segment, then the reset, as before.
 //!
 //! A second, separate trace (`golden_trace_idle_pass.txt`) records the
 //! idle pass of ADR 0042, section 3: writes, a hibernation, and the pass a

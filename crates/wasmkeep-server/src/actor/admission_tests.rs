@@ -837,8 +837,11 @@ async fn activation_deadline(lease_lapse: bool) {
     let address = ActorAddress::new("default", "test", "timer").unwrap();
     let cluster = if lease_lapse {
         let store = Arc::new(object_store::memory::InMemory::new());
-        let mut config =
-            crate::cluster::ClusterConfig::new("activation", "http://activation", store);
+        let mut config = crate::cluster::ClusterConfig::over_one_client(
+            "activation",
+            "http://activation",
+            store,
+        );
         config.heartbeat = Duration::from_millis(20);
         config.lease = wasmkeep_cluster::lease::LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         let cluster =
@@ -1006,7 +1009,7 @@ async fn activation_deadline_drains_write_before_releasing_hold() {
         }),
     );
     let address = ActorAddress::new("default", "test", "write").unwrap();
-    let config = crate::cluster::ClusterConfig::new(
+    let config = crate::cluster::ClusterConfig::over_one_client(
         "activation-write",
         "http://activation-write",
         Arc::new(object_store::memory::InMemory::new()),

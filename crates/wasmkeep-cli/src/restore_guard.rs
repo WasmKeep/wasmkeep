@@ -1167,22 +1167,16 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
         }
         // A call sent before the hold may still arrive: before 0.18 a held
         // shard obeys it.
-        let taken = asked.app.deployed_at_ms().await.ok();
-        let now = now_ms();
-        let age = taken.map(|at| now.saturating_sub(at) / 1_000);
-        if let Some(age) = age.filter(|age| *age * 1_000 < margin_ms())
-            && !asked.accepted
-        {
+        let taken = asked.app.deployed_at_ms().await.map_err(|e| e.to_string());
+        let (age, long_enough) = held_since(taken, now_ms());
+        if !long_enough && !asked.accepted {
             bail!(
-                "{what}, which is held, by a configuration deployed {}. A call sent before \
-                 every node took it can still arrive. Wait until at least {} after the last \
+                "{what}, which is held, by a configuration deployed {age}. A call sent before \
+                 every node took it can still arrive. Wait until at least {margin} after the last \
                  node has taken it, then run this again. To restore without the wait, and lose \
-                 what that can lose: --accept-lost-writes. Nothing was changed.",
-                ago(age),
-                margin
+                 what that can lose: --accept-lost-writes. Nothing was changed."
             );
         }
-        let age = age.map_or_else(|| "at a time that could not be read".to_owned(), ago);
         println!(
             "{what}, which is held: {HOLD} names it in the configuration deployed {age}. A node's \
              own --env, or a secret of that name, wins over it, and this command sees neither. \
@@ -1240,6 +1234,38 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
             |busy| format!("with another moment. {busy}"),
         ),
     )
+}
+
+/// How long ago the configuration that holds a map was deployed, in words, and whether
+/// a call from before it can no longer arrive. A time that cannot be read is no reason
+/// to go on.
+fn held_since(taken: Result<i64, String>, now: i64) -> (String, bool) {
+    match taken {
+        Ok(at) => {
+            let age = now.saturating_sub(at) / 1_000;
+            (ago(age), age * 1_000 >= margin_ms())
+        }
+        Err(e) => (format!("at a time that could not be read ({e})"), false),
+    }
+}
+
+/// `actor`, of a held map, could not be read as it is now (`why`), so that a node will
+/// not find out whether a repair of the map ran before it carries the restore out.
+/// Refused unless both losses are accepted: the restore may be the way to mend it.
+pub(crate) fn unread_member(actor: &str, why: &str, accepted: bool) -> anyhow::Result<()> {
+    let what = format!(
+        "{actor} could not be read as it is now ({why}): if a repair of the map runs before this \
+         restore is done, nothing finds it out, and rows can be lost."
+    );
+    if !accepted {
+        bail!(
+            "{what} Run it again if the bucket did not answer. If its database is damaged and you \
+             accept that: --accept-lost-writes and --accept-old-rows, and run no repair until the \
+             restore is done. Nothing was changed."
+        );
+    }
+    eprintln!("warning: {what}");
+    Ok(())
 }
 
 /// Whether `actor` is part of a map could not be read. One whose name is that of a
@@ -2080,6 +2106,28 @@ mod tests {
                 assert_eq!(moment.needs_old_rows(&shard), !last);
             }
         }
+    }
+
+    /// What cannot be read is no reason to go on.
+    #[test]
+    fn a_hold_of_unknown_age_and_a_member_that_does_not_read_are_refused() {
+        let now = 1_000_000;
+        let since = |at| held_since(at, now);
+        assert_eq!(since(Ok(now - margin_ms())), ("31 s ago".into(), true));
+        assert!(!since(Ok(now - margin_ms() + 1)).1);
+        assert!(!since(Ok(now + 5_000)).1);
+        let (text, enough) = since(Err("no answer".into()));
+        assert!(!enough && text.contains("no answer"), "{text}");
+        let refused = unread_member("kv/users.0", "no answer", false).unwrap_err();
+        let refused = refused.to_string();
+        for says in [
+            "kv/users.0",
+            "no answer",
+            "--accept-lost-writes and --accept-old-rows",
+        ] {
+            assert!(refused.contains(says), "{refused}");
+        }
+        unread_member("kv/users.0", "no answer", true).unwrap();
     }
 
     /// The rules for a restore are followed by a shard or a keeper that has stored its

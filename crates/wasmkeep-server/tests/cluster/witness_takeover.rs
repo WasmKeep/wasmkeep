@@ -576,6 +576,74 @@ async fn an_owners_late_upload_beside_the_tails_is_the_same_segment() {
     assert_eq!(value(&page, "wasmkeep_witness_tails_started_total"), 1);
 }
 
+/// The owner had claimed a restore, and was lost with its replacement on the way. The
+/// taker refuses the request: only once the bucket has its fence, which its witness
+/// acknowledges long before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_waits_until_the_bucket_has_its_fence() {
+    use super::restore::{actor_restore_stage, actor_restore_submit, restore_ended};
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::restore_state::{self, State};
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    owned_by_a(&t).await;
+    // Moved, the actor is at the level on `b` before it has written anything there.
+    super::request_move(&t.shared, "x", "b").await;
+    let moved = std::time::Instant::now();
+    loop {
+        let r = poll_get(t.node("b").addr, PATH).await;
+        if r.status == 200 && r.node.as_deref() == Some("b") {
+            break;
+        }
+        assert!(moved.elapsed() < Duration::from_secs(30), "never moved");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let level = ["acknowledged on it from now", "actor=t/x", "generation=2"];
+    while logged(&level).is_empty() {
+        assert!(moved.elapsed() < Duration::from_secs(40), "no level at b");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = "00000000000000f4";
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "default");
+    let key = wasmkeep_cluster::control::checked_restore_key(&root, "t", "x", id).unwrap();
+    let claim = State::Claimed {
+        generation: 1,
+        node: "a".into(),
+    };
+    let at = StorePath::from(restore_state::key(&key));
+    t.shared.put(&at, claim.encode().into()).await.unwrap();
+    let mut stage = actor_restore_stage(&t.shared, "x").await;
+    stage.1.checksum ^= 1;
+    let takers = &t.flaky[1..];
+    for taker in takers {
+        taker.hold_wal_puts.send_replace(true);
+    }
+    actor_restore_submit(&t.shared, "x", id, &stage).await;
+    let held = || {
+        takers
+            .iter()
+            .any(|t| t.held_wal_puts.load(Ordering::SeqCst) > 0)
+    };
+    let started = std::time::Instant::now();
+    while !held() {
+        assert!(started.elapsed() < Duration::from_secs(40), "no fence sent");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(restore_ended(&t.shared, &key).await, None);
+    for taker in takers {
+        taker.hold_wal_puts.send_replace(false);
+    }
+    while restore_ended(&t.shared, &key).await.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(80), "never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (outcome, why) = restore_ended(&t.shared, &key).await.unwrap();
+    assert_eq!(outcome, "refused", "{why}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     if !over_tls() {

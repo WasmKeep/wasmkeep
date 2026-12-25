@@ -1847,6 +1847,10 @@ from A1 to A10, it is here.
 
 ## Amendment of 2026-12-19: a cancel never drops the target's copy
 
+*The order changed on 2026-12-24: the source forgets the change first, then the copy goes aside. A repair
+that was cut off between the two could cost rows
+([notes of ADR 0058](0058-notes.md#a-source-whose-target-has-ended-the-change)).*
+
 Issue [#830](https://github.com/WasmKeep/wasmkeep/issues/830). No WIT
 change, host call, format row, gate or wire change: the plan emits a
 step every shard already serves (`aside S lo-hi end N`), before the one

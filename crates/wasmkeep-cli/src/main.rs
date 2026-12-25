@@ -138,7 +138,7 @@ struct AssetsCollectArgs {
 
 fn assets_collect(args: AssetsCollectArgs) -> anyhow::Result<()> {
     let (store, prefix) = open_bucket(&args.bucket)?;
-    let deletes = wasmkeep_cli::open_collector_store(&args.bucket)?;
+    let deletes = wasmkeep_cli::open_bucket_once(&args.bucket)?;
     assets_collect_in(args, store, deletes, &prefix)
 }
 
@@ -1046,6 +1046,26 @@ pub(crate) const ANNOUNCE_RETRY: [std::time::Duration; 3] = [
     std::time::Duration::from_millis(900),
 ];
 
+/// Files a request ([`create_request`]), again if the bucket does not answer: whichever
+/// of the writes lands, it is one request, with the time of the first.
+///
+/// [`create_request`]: wasmkeep_cluster::object_store::ObjectStoreBucket::create_request
+async fn file_request(
+    keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+    key: &str,
+    body: &[u8],
+) -> Result<(), wasmkeep_cluster::lease::BucketError> {
+    for pause in [200, 500, 1_000] {
+        match keys.create_request(key, body.to_vec()).await {
+            Err(wasmkeep_cluster::lease::BucketError::Unavailable(_)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            }
+            answered => return answered,
+        }
+    }
+    keys.create_request(key, body.to_vec()).await
+}
+
 /// Rewrites `control/changed` with a new token, again after each pause of
 /// `retry` while the bucket answers with a conflict. The write has no
 /// condition, so a conflict only means that another writer's overwrite
@@ -1178,9 +1198,9 @@ pub(crate) fn open_bucket(
 /// [`open_bucket`], its client's attempts watched
 /// ([`wasmkeep_cli::open_bucket_watched`]).
 pub(crate) fn open_bucket_watched(url: &str) -> anyhow::Result<wasmkeep_cli::WatchedBucket> {
-    let (store, prefix, attempts) = wasmkeep_cli::open_bucket_watched(url)?;
-    refuse_locked(url, &store, &prefix)?;
-    Ok((store, prefix, attempts))
+    let bucket = wasmkeep_cli::open_bucket_watched(url)?;
+    refuse_locked(url, &bucket.store, &bucket.prefix)?;
+    Ok(bucket)
 }
 
 /// Runs `check` on a thread of its own (callers may hold a runtime of

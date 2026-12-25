@@ -457,7 +457,7 @@ impl Cluster {
         // Spend only authenticated, well-formed charged proofs, atomically.
         // None uses the forwarded-request 503 path; never fall back to an
         // unchecked exemption when this separate bounded record is full.
-        if charged && !self.seen_ingress.first_use(signed.mac, signed.ts, now_ms()) {
+        if charged && !self.seen_ingress.first_use(signed.mac, signed.ts, now_ms) {
             return None;
         }
         Some((
@@ -725,7 +725,7 @@ mod admission_tests {
     #[tokio::test]
     async fn fix4_charged_proof_is_single_use_even_with_another_body() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("owner", "http://owner", store);
+        let config = ClusterConfig::over_one_client("owner", "http://owner", store);
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         cluster.load_secret().await;
         let mut req = Request::post("/actor/c/a?q=1").body("first").unwrap();
@@ -749,7 +749,7 @@ mod admission_tests {
     #[tokio::test]
     async fn fix4_charged_proof_capacity_fails_closed_without_blocking_uncharged() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("owner", "http://owner", store);
+        let config = ClusterConfig::over_one_client("owner", "http://owner", store);
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         cluster.load_secret().await;
         for i in 0..=4096 {
@@ -784,7 +784,7 @@ mod admission_tests {
     #[tokio::test]
     async fn fix4_distinct_charged_sends_and_atomic_replay() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("owner", "http://owner", store);
+        let config = ClusterConfig::over_one_client("owner", "http://owner", store);
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         cluster.load_secret().await;
         let mut req = Request::get("/actor/c/a").body(()).unwrap();
@@ -827,7 +827,7 @@ mod admission_tests {
     #[tokio::test]
     async fn fix3_charged_identity_is_signed_and_tamper_evident() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("owner", "http://owner", store);
+        let config = ClusterConfig::over_one_client("owner", "http://owner", store);
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         cluster.load_secret().await;
         let mut req = Request::get("/actor/c/a").body(()).unwrap();
@@ -857,7 +857,7 @@ mod admission_tests {
     #[tokio::test]
     async fn fix2_cold_secret_forward_does_not_fetch_or_sign() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("owner", "http://owner", store.clone());
+        let config = ClusterConfig::over_one_client("owner", "http://owner", store.clone());
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         let mut req = Request::get("/actor/c/a").body(()).unwrap();
         req.extensions_mut()
@@ -874,7 +874,7 @@ mod admission_tests {
     #[tokio::test]
     async fn fix2_proof_binds_identity_owner_method_query_and_headers() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("owner", "http://owner", store);
+        let config = ClusterConfig::over_one_client("owner", "http://owner", store);
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         cluster.load_secret().await;
         let mut req = Request::get("/actor/c/a?q=1")
@@ -950,7 +950,7 @@ mod admission_tests {
     #[tokio::test]
     async fn review_receipts_do_not_fill_call_replay_store() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let config = ClusterConfig::new("owner", "http://owner", store);
+        let config = ClusterConfig::over_one_client("owner", "http://owner", store);
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
         cluster.load_secret().await;
         let mut req = Request::get("/actor/c/a").body(()).unwrap();
@@ -966,7 +966,7 @@ mod admission_tests {
     #[tokio::test]
     async fn fix2_identity_proofs_are_reusable_and_never_actor_credentials() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let mut config = ClusterConfig::new("owner", "http://owner", store);
+        let mut config = ClusterConfig::over_one_client("owner", "http://owner", store);
         config.heartbeat = Duration::from_secs(3600);
         config.lease = LeaseConfig::new(10_800_000, 5000, 2000, 1000).unwrap();
         let cluster = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();

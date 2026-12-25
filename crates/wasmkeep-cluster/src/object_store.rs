@@ -14,6 +14,8 @@ use crate::membership::Directory;
 #[derive(Debug, Clone)]
 pub struct ObjectStoreBucket {
     store: Arc<dyn ObjectStore>,
+    /// [`Self::with_once`].
+    once: Arc<dyn ObjectStore>,
     prefix: String,
     reads_at_once: usize,
 }
@@ -30,10 +32,20 @@ impl ObjectStoreBucket {
             prefix.push('/');
         }
         Self {
+            once: Arc::clone(&store),
             store,
             prefix,
             reads_at_once: READS_AT_ONCE,
         }
+    }
+
+    /// Sends [`delete_once`](crate::store::Store::delete_once) through `once`: the same
+    /// bucket, by a client that repeats no request. Without this, the one of
+    /// [`Self::new`], which must then be such a client, or one in memory.
+    #[must_use]
+    pub fn with_once(mut self, once: Arc<dyn ObjectStore>) -> Self {
+        self.once = once;
+        self
     }
 
     /// Override concurrent directory body reads for an operator view.
@@ -480,6 +492,31 @@ impl crate::store::Store for ObjectStoreBucket {
     async fn delete(&self, key: &str) -> Result<(), BucketError> {
         Keys::delete(self, key).await
     }
+
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+        match self.once.delete(&self.path(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(BucketError::Unavailable(e.to_string())),
+        }
+    }
+}
+
+impl ObjectStoreBucket {
+    /// Writes the request `key`, which nobody else writes, once: a client that had no
+    /// answer sends it again, and one written over would have a later time, by which a
+    /// node takes it for another request. One that is there with this body is this one.
+    ///
+    /// # Errors
+    ///
+    /// [`BucketError::Conflict`]: another body is there. [`BucketError::Unavailable`]:
+    /// it may have been written or not, and may still land.
+    pub async fn create_request(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+        match self.put_mode(key, body.clone(), PutMode::Create).await {
+            Ok(_) => Ok(()),
+            Err(BucketError::Conflict) if self.get_body(key).await? == Some(body) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl Keys for ObjectStoreBucket {
@@ -552,6 +589,24 @@ mod tests {
     fn clock(t: u64) -> (At, Arc<std::sync::atomic::AtomicU64>) {
         let cell = Arc::new(std::sync::atomic::AtomicU64::new(t));
         (At(Arc::clone(&cell)), cell)
+    }
+
+    /// A request sent twice is written once, and keeps its time.
+    #[tokio::test]
+    async fn a_request_is_written_once() {
+        let store = Arc::new(InMemory::new());
+        let bucket = ObjectStoreBucket::new(store, "p");
+        let time = async || bucket.list_keys("k").await.unwrap()[0].1;
+        for body in [b"".to_vec(), b"a request".to_vec()] {
+            let key = format!("k/{}", body.len());
+            bucket.create_request(&key, body.clone()).await.unwrap();
+            let first = time().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            bucket.create_request(&key, body).await.unwrap();
+            assert_eq!(time().await, first);
+            let other = bucket.create_request(&key, b"other".to_vec()).await;
+            assert_eq!(other, Err(BucketError::Conflict));
+        }
     }
 
     /// Keys a [`Store`](crate::store::Store) listing gives come back as

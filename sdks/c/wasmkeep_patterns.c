@@ -2387,20 +2387,20 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
     /* The grant's target holding a copy of the grant's op (#835): the
      * source, put back to before it learnt the op, would find that copy
      * ahead of it once the hold is lifted, and the guard would empty it.
-     * The copy is set aside, its change ended, and the ask forgotten. */
+     * The ask is forgotten, then the copy set aside, its change ended. */
     const wk_shard_view *gv = grant ? plan_view_of(&p, grant->target) : NULL;
     uint64_t gt;
     bool copied = gv && gv->has_change && !gv->change.source && gv->change.has_op && gv->change.op == grant->op &&
                   strcmp(gv->change.step, "incoming") == 0 && is_shard(p.names, grant->target, &gt);
-    if (asking && copied) {
-      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, gt);
-      x->span = gv->change.span;
-      x->op = grant->op;
-    }
     if (asking && (!grant || activated || copied)) {
       wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
       x->how = "forget";
       x->version = m->version;
+    }
+    if (asking && copied) {
+      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, gt);
+      x->span = gv->change.span;
+      x->op = grant->op;
     }
   }
   for (size_t i = 0; i < r->line_count; i++) {
@@ -2456,35 +2456,53 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
       else if (opened || (named && !ended && (knows || !holds))) how = "commit";
       else if (serves) how = forget;
       else if (ungranted || behind) how = "cancel";
+      /* Its target has ended the change and keeps rows aside: a repair was
+       * cut off between the two. Left so, a shard before 0.19 would commit
+       * once the hold is lifted, take "ended" for opened, and delete the only
+       * rows that anybody serves. */
+      else if (ended && !knows) how = strcmp(forget, "forget") == 0 ? "cancel" : "forget-aside";
     } else if (strcmp(step, "copying") == 0) {
       /* Ungranted, or its target holding a copy (#835): a source put back
        * inside its copy, the keeper still granting, would find that copy
        * ahead of it once the hold is lifted, and the guard would empty it.
        * Cancelled under the hold, the copy set aside first. One whose
-       * target holds nothing is left alone. */
+       * target holds nothing is left alone. One whose target has ended the
+       * change copies to nobody: a repair was cut off between the two. */
       if (opened || serves) how = forget;
-      else if (ungranted || copied) how = "cancel";
+      else if (ungranted || copied || (ended && !knows)) how = "cancel";
     }
-    /* A cancel drops the target's copy, which may hold rows newer than what
-     * the source serves (#830): a source put back, even inside its round,
-     * sent them from the history the restore took back, and no line of
-     * check tells that apart from a keeper put back. A copy it has not
-     * opened is set aside first, its change ended with it: kept, reported,
-     * the operator's (the source's drop then finds the op ended there and
-     * deletes nothing). One cancelling already sent its target nothing past
-     * what it holds. */
+    /* The source first, with `forget`: it asks the target nothing, so the copy
+     * stays, which may hold rows newer than what the source serves (#830; no
+     * line of `check` tells a source put back from a keeper put back). A cancel
+     * would drop it. Then the copy goes aside, its change ended with it: kept,
+     * reported, the operator's. The next round ends the grant that nobody is in.
+     * The target first, and a repair cut off between the two, a source of an SDK
+     * before 0.19 took "ended" for opened, and deleted its rows. One cancelling
+     * already sent its target nothing past what it holds. */
     uint64_t t;
-    if (how && strcmp(how, "cancel") == 0 && strcmp(step, "cancelling") != 0 && tc &&
-        strcmp(tc->step, "incoming") == 0 && is_shard(p.names, c->peer, &t)) {
-      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, t);
-      x->span = tc->span;
-      x->op = cop;
-    }
-    if (how) {
-      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
-      x->op = cop;
-      x->how = how;
-      x->version = m->version;
+    bool parted = how && strcmp(how, "cancel") == 0 && copied && strcmp(step, "cancelling") != 0 &&
+                  is_shard(p.names, c->peer, &t);
+    /* A range that serves again after a reopening is held until the bucket has
+     * it. A shard before 0.18.6 that forgets its change there never releases it,
+     * if its store is the app's own. So that one is cancelled, after its target's
+     * copy is aside: it still copies, so nothing is committed if a repair stops
+     * between the two. */
+    bool held = false;
+    for (size_t i = 0; parted && strcmp(forget, "forget") == 0 && i < v->range_count; i++)
+      if (v->ranges[i].held && overlaps(v->ranges[i].span, s)) held = true;
+    if (parted && !held) how = forget;
+    for (int turn = 0; turn < 2; turn++) {
+      if (how && (turn == 1) == held) {
+        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
+        x->op = cop;
+        x->how = how;
+        x->version = m->version;
+      }
+      if (parted && (turn == 0) == held) {
+        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, t);
+        x->span = tc->span;
+        x->op = cop;
+      }
     }
   }
   /* Incoming ranges no change brings: opened when sealed and the map names

@@ -448,3 +448,25 @@ fn etags_compare_without_quotes() {
     assert_eq!(etag("W/\"abc\""), "abc");
     assert_eq!(etag("abc"), "abc");
 }
+
+/// A collector whose clock is ahead by all that is allowed, and a record written at the
+/// end of the second that the listing shows.
+#[test]
+fn an_actor_used_within_its_limit_is_never_due() {
+    let (limit, skew) = (3_600_000, 1_000);
+    let written = 7_999;
+    let listed = Listed {
+        name: "a".into(),
+        modified_ms: written / 1_000 * 1_000,
+        version: "v".into(),
+        idle_since_ms: None,
+    };
+    let due_at = |now: u64| {
+        let ahead = now + skew;
+        let none = BTreeSet::new();
+        let limit = surely_idle_ms(limit, skew);
+        !due(vec![listed.clone()], &none, |_| false, ahead, limit).is_empty()
+    };
+    assert!(!due_at(written + limit));
+    assert!(due_at(written + limit + skew + 1_000));
+}

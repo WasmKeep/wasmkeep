@@ -384,7 +384,7 @@ mod tests {
     ];
 
     async fn node(store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
-        let mut config = ClusterConfig::new("a", "http://a-held", Arc::clone(store));
+        let mut config = ClusterConfig::over_one_client("a", "http://a-held", Arc::clone(store));
         config.heartbeat = Duration::from_millis(100);
         config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         let node = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();

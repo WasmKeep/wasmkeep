@@ -64,6 +64,27 @@ pub const DELETE_TTL_MS: u64 = 60 * 60 * 1000;
 /// Shorter than default history retention, including clock and precision margins.
 pub const RESTORE_TTL_MS: u64 = 50 * 60 * 1000;
 
+/// When request `id` was made: by the bucket's clock, or by the milliseconds that the
+/// id begins with ([`new_ordered_request_id`]) if they are earlier. A command that
+/// stalled in the middle of its write files a request that is old already, and that
+/// another write of it may have had carried out. An id of before that form is random,
+/// and is taken for one only if it begins with a time since they exist.
+pub fn asked_at_ms(id: &str, written_at_ms: u64) -> u64 {
+    /// 2026-12-01.
+    const SINCE_MS: u64 = 1_796_083_200_000;
+    let made = id.get(..11).filter(|_| id.len() == 16);
+    let made = made.and_then(|ms| u64::from_str_radix(ms, 16).ok());
+    made.filter(|ms| (SINCE_MS..written_at_ms).contains(ms))
+        .unwrap_or(written_at_ms)
+}
+
+/// Whether a request written at `written_at_ms` may still be carried out at `now_ms`,
+/// `ttl_ms` being how long one of its kind lives. Asked with the actor held: what
+/// became of an older one may have been swept, and it looks as if nobody had ended it.
+pub fn still_lives(written_at_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
+    now_ms.saturating_sub(written_at_ms) <= ttl_ms
+}
+
 /// Keys and their last-modified time, and deletes: what intents need.
 #[allow(async_fn_in_trait)]
 pub trait Keys {
@@ -202,16 +223,20 @@ pub enum DeleteOutcome {
     Absent,
     /// The target was replaced since this request was submitted.
     Superseded,
+    /// Older than a request may live when a node came to it: not carried out by that
+    /// node, and nothing says any more whether another had.
+    Expired,
 }
 
 impl DeleteOutcome {
-    const ALL: [Self; 3] = [Self::Done, Self::Absent, Self::Superseded];
+    const ALL: [Self; 4] = [Self::Done, Self::Absent, Self::Superseded, Self::Expired];
 
     fn suffix(self) -> &'static str {
         match self {
             Self::Done => ".done",
             Self::Absent => ".absent",
             Self::Superseded => ".superseded",
+            Self::Expired => ".expired",
         }
     }
 
@@ -249,7 +274,8 @@ pub async fn delete_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, 
     Ok(outcome || !present)
 }
 
-/// The outcomes of an actor restore request, each a key beside it:
+/// The outcomes of an actor restore request: what its state says
+/// ([`crate::restore_state`]). Before 0.19 each was a key beside it,
 /// `<id>.<outcome>`.
 pub const RESTORE_OUTCOMES: [&str; 5] = ["done", "conflict", "refused", "absent", "superseded"];
 
@@ -295,6 +321,17 @@ pub fn new_request_id() -> String {
     }
     h.write_u32(std::process::id());
     format!("{:016x}", h.finish())
+}
+
+/// A fresh id for a request that is told from another of the same actor by its time,
+/// then by its id: 16 hex digits, 11 of this clock's milliseconds and 5 at random. Two
+/// asked for one after the other within a second of the bucket's clock stay in that
+/// order.
+pub fn new_ordered_request_id() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let ms = now.map_or(0, |t| t.as_millis() & 0xfff_ffff_ffff);
+    let random = new_request_id();
+    format!("{ms:011x}{}", &random[11..])
 }
 
 fn request_id(id: &str) -> bool {
@@ -725,6 +762,9 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
             .then_some(key.as_str())
         })
         .collect();
+    // Whether the request that `key` says something of, `<request>.<outcome>`, is there.
+    let all: BTreeSet<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
+    let pending = |key: &str| key.rsplit_once('.').is_some_and(|(r, _)| all.contains(r));
     for (key, modified) in listed {
         if let Some(node) = key.strip_prefix(DRAIN) {
             if validate_node_id(node).is_ok() {
@@ -750,10 +790,12 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
             }
             // Staged files and outcomes left by interrupted operators expire too.
             if let Some((base, suffix)) = rest.rsplit_once('.')
-                && (suffix == "ltx" || RESTORE_OUTCOMES.contains(&suffix))
+                && (["ltx", "state"].contains(&suffix) || RESTORE_OUTCOMES.contains(&suffix))
                 && parse_restore(base, *modified).is_some()
             {
-                if now_ms.saturating_sub(*modified) > RESTORE_TTL_MS {
+                // What became of a request goes after it, never before.
+                let outcome = suffix != "ltx" && pending(key);
+                if now_ms.saturating_sub(*modified) > RESTORE_TTL_MS && !outcome {
                     expired.push(key.clone());
                 }
                 continue;
@@ -769,7 +811,7 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
             // An outcome nobody read: the command that waited for it has
             // gone. Deleted once as old as a request may be.
             if parse_outcome(rest) {
-                if now_ms.saturating_sub(*modified) > DELETE_TTL_MS {
+                if now_ms.saturating_sub(*modified) > DELETE_TTL_MS && !pending(key) {
                     expired.push(key.clone());
                 }
                 continue;
@@ -992,6 +1034,10 @@ mod tests {
             let (_, expired) = parse(&[(done.clone(), 1_000)], 1_001 + DELETE_TTL_MS);
             assert_eq!(expired, [done]);
         }
+        let first = new_ordered_request_id();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let then = new_ordered_request_id();
+        assert!(request_id(&first) && first.len() == 16 && first < then);
         let (a, b) = (new_request_id(), new_request_id());
         assert!(request_id(&a) && a.len() == 16 && a != b, "{a} {b}");
     }
@@ -1460,6 +1506,45 @@ mod restore_regression {
         let (live, expired) = parse(&listed, 1001 + RESTORE_TTL_MS);
         assert!(live.restores.is_empty());
         assert!(expired.contains(&restore.to_owned()));
+    }
+
+    #[test]
+    fn a_request_is_as_old_as_its_id_says() {
+        let (made, late) = (1_798_000_000_123, 1_798_000_000_123 + RESTORE_TTL_MS + 1);
+        let id = format!("{made:011x}abcde");
+        assert_eq!(asked_at_ms(&id, late), made);
+        // The clock of the machine that asked is ahead of the bucket's.
+        assert_eq!(asked_at_ms(&id, made - 5_000), made - 5_000);
+        // Not of that form: 2004, a time to come, another length.
+        for id in ["0ff00000000abcde", "ffffffffffffffff", "0123", &id[..15]] {
+            assert_eq!(asked_at_ms(id, late), late, "{id}");
+        }
+        let now = new_ordered_request_id();
+        assert!(asked_at_ms(&now, u64::MAX) < u64::MAX, "{now}");
+    }
+
+    /// What became of a request stays as long as its key does: without it a request
+    /// left behind would look as if nobody had ended it.
+    #[test]
+    fn an_outcome_is_not_swept_before_its_request() {
+        let restore = "state/acme/shop/restores/cart/78/0123456789abcdef";
+        let delete = "state/acme/shop/deletes/cart/78/0123456789abcdef";
+        for (request, outcomes) in [
+            (restore, &["state", "refused"][..]),
+            (delete, &["done", "absent"][..]),
+        ] {
+            for outcome in outcomes {
+                let (request, outcome) = (request.to_owned(), format!("{request}.{outcome}"));
+                let old = |keys: &[&String]| -> Vec<_> {
+                    keys.iter().map(|key| ((*key).clone(), 1)).collect()
+                };
+                let late = DELETE_TTL_MS + 2;
+                let (_, expired) = parse(&old(&[&request, &outcome]), late);
+                assert!(expired.contains(&request) && !expired.contains(&outcome));
+                let (_, expired) = parse(&old(&[&outcome]), late);
+                assert_eq!(expired, [outcome]);
+            }
+        }
     }
 
     #[test]

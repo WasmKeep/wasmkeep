@@ -147,6 +147,11 @@ async fn answering(status: &'static str) -> (String, Captured) {
 /// every request after. A status may be followed by header lines, an empty
 /// line and a body.
 async fn answering_in_turn(statuses: Vec<&'static str>) -> (String, Captured) {
+    answering_after(statuses, Duration::ZERO).await
+}
+
+/// [`answering_in_turn`], the first answer `late` after its request.
+async fn answering_after(statuses: Vec<&'static str>, late: Duration) -> (String, Captured) {
     let statuses = Arc::new(statuses);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -188,11 +193,15 @@ async fn answering_in_turn(statuses: Vec<&'static str>) -> (String, Captured) {
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
-                let status = {
+                let turn = {
                     let mut all = into.0.lock().unwrap();
                     all.push(buf);
-                    statuses[(all.len() - 1).min(statuses.len() - 1)]
+                    all.len() - 1
                 };
+                if turn == 0 && !late.is_zero() {
+                    tokio::time::sleep(late).await;
+                }
+                let status = statuses[turn.min(statuses.len() - 1)];
                 let (head, body) = status.split_once("\r\n\r\n").unwrap_or((status, ""));
                 let length = body.len();
                 let answer = format!("HTTP/1.1 {head}\r\ncontent-length: {length}\r\n\r\n{body}");
@@ -213,7 +222,7 @@ async fn sender(base: &str) -> Arc<Cluster> {
         )
         .await
         .unwrap();
-    let mut config = ClusterConfig::new("me", "http://me", store);
+    let mut config = ClusterConfig::over_one_client("me", "http://me", store);
     config.heartbeat = Duration::from_secs(3_600);
     config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
     let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
@@ -569,7 +578,7 @@ async fn a_take_answered_503_is_sent_again_within_its_time() {
     ])
     .await;
     let me = sender(&base).await;
-    assert_eq!(me.take("owner", &target).await, TakeAnswer::Held);
+    assert_eq!(me.take("owner", &target).await.0, TakeAnswer::Held);
     let sent = captured.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 3, "sent until answered");
     let macs: std::collections::HashSet<String> = sent
@@ -593,16 +602,64 @@ async fn a_take_answered_503_is_sent_again_within_its_time() {
     let (base, _) =
         answering_in_turn(vec!["503 Service Unavailable", "500 Internal Server Error"]).await;
     let me = sender(&base).await;
-    let answer = me.take("owner", &target).await;
+    let answer = me.take("owner", &target).await.0;
     assert!(matches!(answer, TakeAnswer::Unavailable(_)), "{answer:?}");
 
     let (base, captured) = answering("500 Internal Server Error").await;
     let me = sender(&base).await;
     assert!(matches!(
-        me.take("owner", &target).await,
+        me.take("owner", &target).await.0,
         TakeAnswer::Failed(_)
     ));
     assert_eq!(captured.0.lock().unwrap().len(), 1, "not sent again");
+}
+
+/// A node whose first `503` comes after the retry window's length (it waited
+/// for the actor's queue, or for a restore) is still sent the take again: the
+/// window begins with that answer, within the take's time.
+#[tokio::test]
+async fn a_take_answered_503_late_is_still_sent_again() {
+    let target = ActorAddress::new("t", "room", "late").unwrap();
+    let window = Duration::from_millis(400);
+    let late = window * 2;
+    let (base, captured) = answering_after(
+        vec!["503 Service Unavailable", "200 OK\r\n\r\nheld\n"],
+        late,
+    )
+    .await;
+    let me = sender(&base).await;
+    let answer = me.take_within("owner", &target, window).await;
+    assert_eq!(answer, TakeAnswer::Held);
+    assert_eq!(captured.0.lock().unwrap().len(), 2);
+}
+
+/// A take that fails after its target restarted: the process it is blamed on
+/// is the one that was asked, not the one whose heartbeat was read since,
+/// which stays a peer like any other.
+#[tokio::test]
+async fn a_failed_take_names_the_process_that_was_asked() {
+    let target = ActorAddress::new("t", "room", "restarted").unwrap();
+    let (base, captured) = answering_after(
+        vec!["500 Internal Server Error"],
+        Duration::from_millis(500),
+    )
+    .await;
+    let me = sender(&base).await;
+    me.set_peer_instance_for_tests("owner", "first");
+    let restarts = async {
+        while captured.0.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        me.set_peer_instance_for_tests("owner", "second");
+    };
+    let ((answer, asked), ()) = tokio::join!(me.take("owner", &target), restarts);
+    assert!(matches!(answer, TakeAnswer::Failed(_)), "{answer:?}");
+    assert_eq!(asked.as_deref(), Some("first"));
+    me.suspect_asked("owner", asked);
+    assert!(!me.suspects.lock().unwrap().contains_key("owner"));
+    // The process there now, asked in vain itself, is suspected.
+    me.suspect_asked("owner", Some("second".into()));
+    assert!(me.suspects.lock().unwrap().contains_key("owner"));
 }
 
 /// A take is held, and an alarm armed, only on the node's own word (issue
@@ -616,7 +673,7 @@ async fn an_answer_that_is_not_the_nodes_own_confirms_nothing() {
         let (base, _) = answering(answer).await;
         let me = sender(&base).await;
         (
-            me.take("owner", &target).await,
+            me.take("owner", &target).await.0,
             me.hand_off_alarm("owner", &target, 1).await,
         )
     };
@@ -918,7 +975,7 @@ async fn a_traced_call_and_forward_add_one_header_and_sign_as_before() {
         let marker = if kind == "take" { TAKE } else { ALARM_HANDOFF };
         crate::traces::scope(context, async {
             if kind == "take" {
-                assert_eq!(me.take("owner", &target).await, TakeAnswer::Held);
+                assert_eq!(me.take("owner", &target).await.0, TakeAnswer::Held);
             } else {
                 me.hand_off_alarm("owner", &target, 1_700_000_000_000)
                     .await
@@ -939,7 +996,7 @@ async fn a_traced_call_and_forward_add_one_header_and_sign_as_before() {
         let (base, captured) = answering(answer).await;
         let me = sender(&base).await;
         if kind == "take" {
-            assert_eq!(me.take("owner", &target).await, TakeAnswer::Held);
+            assert_eq!(me.take("owner", &target).await.0, TakeAnswer::Held);
         } else {
             me.hand_off_alarm("owner", &target, 1_700_000_000_000)
                 .await

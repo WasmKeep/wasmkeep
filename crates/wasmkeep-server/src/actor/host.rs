@@ -39,6 +39,12 @@ pub(super) async fn limit<F: std::future::Future>(
     f: F,
 ) -> Result<F::Output, Cut> {
     let expiry = held.map(|h| h.lease().expiry());
+    let lease = held.map(|h| h.lease().view());
+    let may_act = move || {
+        lease
+            .as_ref()
+            .is_none_or(crate::cluster::LeaseView::is_valid)
+    };
     let batched = held.filter(|h| h.writes() == crate::apps::Writes::Batched);
     let flag = match batched {
         Some(h) => match h.replica() {
@@ -62,11 +68,12 @@ pub(super) async fn limit<F: std::future::Future>(
     };
     let f = async move {
         tokio::select! {
-            r = f => Ok(r),
+            biased;
             () = stopping => {
                 cut("stop");
                 Err(Cut::Stop)
             }
+            r = f => Ok(r),
         }
     };
     let lease_gone = async move {
@@ -75,11 +82,18 @@ pub(super) async fn limit<F: std::future::Future>(
             None => std::future::pending().await,
         }
     };
-    limit_with_failure(wall, lease_gone, flag, f).await?
+    limit_with_failure(wall, may_act, lease_gone, flag, f).await?
 }
 
+/// What ends the guest is looked at before the guest, each time the event is
+/// polled: woken together (after a pause of the process, say), a guest polled
+/// first would go on beside the actor's next owner, with an outgoing request
+/// for instance. `may_act` is asked besides `lease_gone`: on another thread the
+/// guest can be polled before the runtime has fired the timer of the lease's
+/// end. All of them end the event, so none can keep the guest from running.
 async fn limit_with_failure<F: std::future::Future>(
     wall: Duration,
+    may_act: impl Fn() -> bool,
     lease_gone: impl std::future::Future<Output = ()>,
     flag: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
     f: F,
@@ -98,19 +112,35 @@ async fn limit_with_failure<F: std::future::Future>(
     let cut = |reason: &str| {
         crate::metrics::inc(&crate::metrics::METRICS.cuts.get(&[("reason", reason)]));
     };
+    let mut f = std::pin::pin!(f);
+    let guest = std::future::poll_fn(|cx| {
+        if may_act() {
+            f.as_mut().poll(cx).map(Some)
+        } else {
+            std::task::Poll::Ready(None)
+        }
+    });
     tokio::select! {
+        biased;
         () = replica_stopped => {
             cut("replica");
             Err(Cut::Replica)
         }
-        r = tokio::time::timeout(wall, f) => r.map_err(|_| {
-            cut("wall");
-            Cut::Wall(wall)
-        }),
         () = lease_gone => {
             cut("lease");
             Err(Cut::Lease)
         }
+        r = tokio::time::timeout(wall, guest) => match r {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => {
+                cut("lease");
+                Err(Cut::Lease)
+            }
+            Err(_) => {
+                cut("wall");
+                Err(Cut::Wall(wall))
+            }
+        },
     }
 }
 
@@ -1625,6 +1655,7 @@ mod batched_failure_tests {
         assert!(matches!(
             limit_with_failure(
                 Duration::from_secs(1),
+                || true,
                 std::future::pending(),
                 Some(flag),
                 event
@@ -1651,6 +1682,7 @@ mod batched_failure_tests {
             assert_eq!(
                 limit_with_failure(
                     Duration::from_secs(1),
+                    || true,
                     std::future::pending(),
                     Some(flag),
                     event
@@ -1659,6 +1691,41 @@ mod batched_failure_tests {
                 .unwrap(),
                 42
             );
+        }
+    }
+
+    /// An event whose guest and whose lease's end wake together: the guest
+    /// is not run again, whichever of the two the runtime saw first, the
+    /// lease's timer not fired yet (`timer` false) included.
+    #[tokio::test]
+    async fn a_guest_does_not_run_on_once_its_lease_ran_out() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for timer in [true, false] {
+            for _ in 0..64 {
+                let (gone, ran_on) = (AtomicBool::new(false), AtomicBool::new(false));
+                let (end, ended) = tokio::sync::oneshot::channel::<()>();
+                let (gone, ran_on) = (&gone, &ran_on);
+                let event = async move {
+                    // The guest waits; the lease ends; both are woken.
+                    gone.store(true, Ordering::SeqCst);
+                    if timer {
+                        let _ = end.send(());
+                    } else {
+                        std::mem::forget(end);
+                    }
+                    tokio::task::yield_now().await;
+                    ran_on.store(true, Ordering::SeqCst);
+                };
+                let lease_gone = async move {
+                    let _ = ended.await;
+                };
+                let may_act = || timer || !gone.load(Ordering::SeqCst);
+                let cut =
+                    limit_with_failure(Duration::from_secs(1), may_act, lease_gone, None, event)
+                        .await;
+                assert!(matches!(cut, Err(Cut::Lease)), "timer {timer}: {cut:?}");
+                assert!(!ran_on.load(Ordering::SeqCst), "the guest ran on");
+            }
         }
     }
 }

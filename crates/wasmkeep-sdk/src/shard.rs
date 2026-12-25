@@ -1218,7 +1218,8 @@ pub(crate) fn aside_decision(
             // of its own last restore, until the change has opened. What the
             // rows here have beyond that is in the operator's export, as for
             // any range dropped. Nothing else blocks then, but that this
-            // source still serves the range while it copies.
+            // source still serves the range while it copies, or that the keeper does
+            // not know a change which a repair has taken on.
             let brings = |v: &restore::ShardView, a: u64, b: Option<u64>| {
                 v.change.as_ref().is_some_and(|c| {
                     c.source
@@ -1233,12 +1234,24 @@ pub(crate) fn aside_decision(
                 views.any(|v| brings(v, a, b))
             };
             let kept_out = |l: &Line| matches!(l, Line::Blocked { shard: s, .. } if *s == shard);
+            let taken_on = |v: &restore::ShardView| {
+                v.change.as_ref().is_some_and(|c| c.kind == "move") && brings(v, lo, hi)
+            };
             let its_source = |l: &Line| match l {
                 Line::Unnamed { shard, lo, hi, .. } => {
                     let view = report.shards.get(*shard as usize);
                     let view = view.and_then(Option::as_ref);
                     view.is_some_and(|v| brings(v, *lo, *hi))
                 }
+                // Taken on by a repair for a keeper that does not know it: it
+                // goes on without a grant once the rows have gone, and until
+                // then no repair can end it.
+                Line::Ungranted { shard, .. } => {
+                    let view = report.shards.get(*shard as usize);
+                    view.and_then(Option::as_ref).is_some_and(taken_on)
+                }
+                // It ends a grant that nobody is in only after that.
+                Line::Grant { .. } => report.shards.iter().flatten().any(taken_on),
                 _ => false,
             };
             let mut blocks = report.lines.iter().filter(|l| l.blocks());

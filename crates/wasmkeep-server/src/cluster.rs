@@ -20,10 +20,11 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use wasmkeep_cluster::alarm_index::{self, Entry};
 use wasmkeep_cluster::control::{self, Control};
-use wasmkeep_cluster::lease::{Clock, LeaseConfig};
+use wasmkeep_cluster::lease::{Clock, LeaseConfig, Version};
 use wasmkeep_cluster::membership::{DrainState, InvalidNodeId, Membership, NODES_PREFIX, NodeInfo};
 use wasmkeep_cluster::node_lease::Owners;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
+use wasmkeep_cluster::restore_state::{self, State as RestoreState};
 use wasmkeep_cluster::state_root::{Family, RelativeKey, StateRoot};
 use wasmkeep_runtime::ActorAddress;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
@@ -178,6 +179,10 @@ pub struct ClusterConfig {
     pub advertise: String,
     /// The shared bucket (S3, R2, MinIO, ...).
     pub store: Arc<dyn ObjectStore>,
+    /// The same bucket, by a client that repeats no request: for a DELETE of a key
+    /// that is written again. A repeat of one that took effect deletes what was written
+    /// there since.
+    pub store_once: Arc<dyn ObjectStore>,
     /// Key prefix in the bucket, so several clusters can share one.
     pub prefix: String,
     /// Lease timing.
@@ -261,7 +266,8 @@ pub struct ClusterConfig {
     pub data_dir_held: bool,
     /// Every HTTP attempt of [`Self::store`]'s client, if it is watched
     /// ([`crate::settle::observe`]): one without an answer may still land even when the
-    /// client sent it again and that succeeded, and then a stop is not complete.
+    /// client sent it again and that succeeded, and then a stop is not complete. `None`:
+    /// nobody can tell, so no stop says that it was, and the next start waits.
     pub attempts: Option<Arc<crate::settle::Settle>>,
     /// The first read of this node id's lease, made before the app's components were
     /// compiled ([`identity::first_lease_read`]): the start check counts its wait from there.
@@ -417,16 +423,28 @@ impl ClusterTlsConfig {
 }
 
 impl ClusterConfig {
+    /// [`Self::new`] with `store` for [`Self::store_once`] too: only for a client that
+    /// repeats no request, such as one in memory.
+    pub fn over_one_client(
+        node_id: impl Into<String>,
+        advertise: impl Into<String>,
+        store: Arc<dyn ObjectStore>,
+    ) -> Self {
+        Self::new(node_id, advertise, Arc::clone(&store), store)
+    }
+
     /// Hand-off defaults (lease ttl 10 s, grace 5 s; heartbeat 3 s).
     pub fn new(
         node_id: impl Into<String>,
         advertise: impl Into<String>,
         store: Arc<dyn ObjectStore>,
+        store_once: Arc<dyn ObjectStore>,
     ) -> Self {
         Self {
             node_id: node_id.into(),
             advertise: advertise.into(),
             store,
+            store_once,
             prefix: String::new(),
             lease: LeaseConfig::default_safe(),
             heartbeat: DEFAULT_HEARTBEAT,
@@ -1238,7 +1256,10 @@ impl Cluster {
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
         let (known, questions) = hello::Known::new();
-        let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone());
+        let store_once =
+            crate::counted_store::counted_with(Arc::clone(&config.store_once), Arc::clone(&writes));
+        let bucket =
+            ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone()).with_once(store_once);
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
             return Err(crate::Error::LeaseTiming(format!(
@@ -1736,7 +1757,7 @@ impl Cluster {
             && self
                 .attempts
                 .as_ref()
-                .is_none_or(|attempts| attempts.answered_within(may_land));
+                .is_some_and(|attempts| attempts.answered_within(may_land));
         self.stopped_complete
             .store(ended && finished, std::sync::atomic::Ordering::Release);
         if !(ended && finished) {
@@ -2675,21 +2696,31 @@ impl Cluster {
     /// Asks `peer` to take `address` now (ADR 0017): acquire, restore and
     /// arm its alarm. A signed node call (the signature covers the marker),
     /// sent only to nodes that advertise `take` on heartbeat line 11.
-    pub(crate) async fn take(&self, peer: &str, address: &ActorAddress) -> TakeAnswer {
-        self.take_within(peer, address, TAKE_RETRY_FOR).await
+    ///
+    /// Also returns the process that was asked, as `peer`'s heartbeat named
+    /// it when the take was first sent: what a failure is blamed on
+    /// ([`Self::suspect_asked`]), not one that took its place since.
+    pub(crate) async fn take(
+        &self,
+        peer: &str,
+        address: &ActorAddress,
+    ) -> (TakeAnswer, Option<String>) {
+        let asked = self.peer_instance(peer);
+        let answer = self.take_within(peer, address, TAKE_RETRY_FOR).await;
+        (answer, asked)
     }
 
     /// [`Self::take`], retrying for `retry_for`: a `503` is a node alive
     /// that cannot take the actor at this moment (a restore or an
     /// acquisition under way, a signature made before it started), so the
     /// take is signed and sent again after [`TAKE_RETRY_PAUSE`] while
-    /// `retry_for` lasts, then answered [`TakeAnswer::Unavailable`]. A take
-    /// the node refused at the TLS handshake (it does not see this node's
-    /// heartbeat live yet, as just after either restarted), or that a new
-    /// connection gave back unsent, gets its retry window from the first
-    /// refusal if that was the first try: the node never
-    /// read it, so it is not ready, not failed (ADR 0040, section 14,
-    /// amendment of 2026-12-15). Every try ends within the take's
+    /// `retry_for` lasts, then answered [`TakeAnswer::Unavailable`]. So is a
+    /// take the node refused at the TLS handshake (it does not see this
+    /// node's heartbeat live yet, as just after either restarted), or that a
+    /// new connection gave back unsent: the node never read it, so it is not
+    /// ready, not failed (ADR 0040, section 14, amendment of 2026-12-15).
+    /// `retry_for` runs from the first such answer, however late it came.
+    /// Every try ends within the take's
     /// [`TAKE_TIMEOUT`] from the first; one sent after such a refusal that
     /// is not answered in time is `Unavailable` too, so a node that asked
     /// for a retry or refused the handshake is never suspected for it. A
@@ -2706,7 +2737,7 @@ impl Cluster {
         let started = tokio::time::Instant::now();
         let deadline = started + TAKE_TIMEOUT;
         let retry_for = retry_for.min(TAKE_TIMEOUT);
-        let mut retries_end = started + retry_for;
+        let mut retries_end = deadline;
         let mut tries = 0u32;
         let mut last = String::new();
         loop {
@@ -2714,16 +2745,15 @@ impl Cluster {
             match self.take_once(peer, address, left).await {
                 Err(reason) => {
                     let now = tokio::time::Instant::now();
+                    // The first answer can come later than the whole retry
+                    // window: a stall in the handshake (#642), or a node that
+                    // waited for the actor's queue or a restore before its
+                    // `503`. The window begins with it, the deadline unmoved.
+                    if tries == 0 {
+                        retries_end = (now + retry_for).min(deadline);
+                    }
                     let why = match reason {
-                        TakeRetry::HandshakeRefused => {
-                            // A stall can consume the whole retry window before
-                            // the first handshake answers (#642). Allow time for
-                            // a heartbeat refresh, without moving the deadline.
-                            if tries == 0 {
-                                retries_end = (now + retry_for).min(deadline);
-                            }
-                            CallFailure::HandshakeRefused.message(peer)
-                        }
+                        TakeRetry::HandshakeRefused => CallFailure::HandshakeRefused.message(peer),
                         TakeRetry::ServiceUnavailable => format!("node {peer} answered 503"),
                     };
                     tries += 1;
@@ -2871,6 +2901,15 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_owned(), peer);
         self.transport.live_for_tests(id, &self.serves);
+    }
+
+    /// Tests: `id`'s heartbeat names `instance` from now on.
+    #[cfg(test)]
+    pub(crate) fn set_peer_instance_for_tests(&self, id: &str, instance: &str) {
+        let mut peers = self.peers.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(peer) = peers.get_mut(id) {
+            peer.instance = Some(instance.to_owned());
+        }
     }
 
     /// Tests: this node asked to drain, or no longer ([`Self::draining`]).
@@ -3109,26 +3148,60 @@ impl Cluster {
             .collect()
     }
 
-    /// Writes the outcome `suffix` of a restore request beside it: whether the
-    /// bucket has it. Called with the actor held, in the lease of `epoch`, and
-    /// sent only while that lease is valid, within one heartbeat read attempt:
-    /// a refusal that landed once another node holds the actor would be read
-    /// of a restore that node carried out.
-    pub(crate) async fn restore_outcome(
+    /// What became of a restore request so far, within one heartbeat read attempt.
+    /// `Err`: not known.
+    pub(crate) async fn restore_state(
+        &self,
+        intent: &control::RestoreIntent,
+    ) -> Result<Option<(RestoreState, Version)>, ()> {
+        let key = intent.key();
+        let read = restore_state::read(&self.control_keys, &key);
+        match tokio::time::timeout(self.heartbeat_read_attempt, read).await {
+            Ok(Ok(state)) => Ok(state),
+            Ok(Err(_)) | Err(_) => Err(()),
+        }
+    }
+
+    /// Writes the outcome of a request of a command before 0.19 where that command
+    /// looks for it, `<id>.<outcome>`: whether the bucket has it. Sent as
+    /// [`Self::write_restore_state`] is.
+    pub(crate) async fn write_earlier_outcome(
         &self,
         epoch: u64,
         intent: &control::RestoreIntent,
-        suffix: &str,
-        body: &str,
+        outcome: &str,
+        said: &str,
     ) -> bool {
         use control::Keys as _;
-        let key = format!("{}.{suffix}", intent.key());
-        let keys = self.bounded_control();
-        let written = keys.put_body(&key, body.as_bytes().to_vec());
+        let (keys, key) = (
+            self.bounded_control(),
+            format!("{}.{outcome}", intent.key()),
+        );
+        let written = keys.put_body(&key, said.as_bytes().to_vec());
         matches!(
             self.validity.while_valid(epoch, written).await,
             Some(Ok(()))
         )
+    }
+
+    /// Writes what became of a restore request in the place of the version that was
+    /// read: the new one, if the bucket is known to have it. Called with the actor
+    /// held, in the lease of `epoch`, and sent only while that lease is valid, within
+    /// one heartbeat read attempt.
+    pub(crate) async fn write_restore_state(
+        &self,
+        epoch: u64,
+        intent: &control::RestoreIntent,
+        read: Option<&Version>,
+        state: &RestoreState,
+    ) -> Option<Version> {
+        let key = intent.key();
+        let written = restore_state::write(&self.control_keys, &key, read, state);
+        let written = tokio::time::timeout(self.heartbeat_read_attempt, written);
+        match self.validity.while_valid(epoch, written).await {
+            Some(Ok(Ok(version))) => Some(version),
+            _ => None,
+        }
     }
 
     /// Whether the restore request at `key` (an intent's key) has ended

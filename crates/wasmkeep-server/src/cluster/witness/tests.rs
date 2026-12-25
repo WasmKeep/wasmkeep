@@ -1130,7 +1130,8 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
     for prefix in ["", "p", "p/"] {
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
-        let mut config = super::super::ClusterConfig::new("n1", "http://n1", Arc::clone(&store));
+        let mut config =
+            super::super::ClusterConfig::over_one_client("n1", "http://n1", Arc::clone(&store));
         config.prefix = prefix.into();
         let c = Cluster::new(
             &config,
@@ -1218,7 +1219,8 @@ async fn a_sweep_does_not_count_what_the_app_takes_no_more() {
     keys.advance(&secrets, line(Use::Unused), sealed)
         .await
         .unwrap();
-    let mut config = super::super::ClusterConfig::new("n1", "http://n1", Arc::clone(&store));
+    let mut config =
+        super::super::ClusterConfig::over_one_client("n1", "http://n1", Arc::clone(&store));
     config.sealing = crate::cluster::sealing::SealingConfig {
         secrets: secrets.to_vec(),
         on: true,
@@ -1304,7 +1306,8 @@ async fn a_tenure_whose_segments_were_collected_is_swept_by_its_record() {
     for prefix in ["", "p", "p/"] {
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
-        let mut config = super::super::ClusterConfig::new("n1", "http://n1", Arc::clone(&store));
+        let mut config =
+            super::super::ClusterConfig::over_one_client("n1", "http://n1", Arc::clone(&store));
         config.prefix = prefix.into();
         let c = Cluster::new(
             &config,
@@ -1836,7 +1839,7 @@ impl Rig {
     /// of the reclaim.
     fn over(prefix: &str, dir: tempfile::TempDir) -> Self {
         let bucket = Listed::new();
-        let mut config = super::super::ClusterConfig::new(
+        let mut config = super::super::ClusterConfig::over_one_client(
             "n1",
             "http://n1",
             Arc::clone(&bucket) as Arc<dyn object_store::ObjectStore>,
@@ -2286,7 +2289,7 @@ async fn an_absent_record_is_no_removal_without_its_ground() {
                 let (dir, bucket) = (rig._dir, rig.bucket);
                 drop((rig.w, rig.c));
                 let mut again = Rig::over("", dir);
-                let mut config = super::super::ClusterConfig::new(
+                let mut config = super::super::ClusterConfig::over_one_client(
                     "n1",
                     "http://n1",
                     Arc::clone(&bucket) as Arc<dyn object_store::ObjectStore>,

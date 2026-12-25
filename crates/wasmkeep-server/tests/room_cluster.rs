@@ -110,7 +110,7 @@ async fn node_opts(
             if batched {
                 config.batched.insert("pusher".into());
             }
-            let mut cluster = ClusterConfig::new(id, format!("http://{addr}"), store);
+            let mut cluster = ClusterConfig::over_one_client(id, format!("http://{addr}"), store);
             cluster.lease = LeaseConfig::new(2000, 400, 200, 100).unwrap();
             cluster.heartbeat = Duration::from_millis(200);
             cluster.alarm_sweep = Duration::from_millis(200);

@@ -552,7 +552,7 @@ fn nothing_else_writes_to_the_bucket() {
         }
     }
     assert!(read > 10, "{read}");
-    let one = "Ok(self.store.put_opts(location, payload, opts))";
+    let one = "let sent = self.store.put_opts(location, payload, opts);";
     assert_eq!(found, [("replica/upload.rs".to_owned(), one.to_owned())]);
 }
 

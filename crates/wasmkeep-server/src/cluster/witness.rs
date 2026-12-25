@@ -834,7 +834,7 @@ impl Witness {
             // the original answer; no state transition runs a second time.
             if let Some((_, reply)) = cached
                 && !cluster.seen_public.holds(&signed.mac, signed.ts)
-                && cluster.seen.peek(signed.mac, signed.ts, now) == super::signing::Spent::Used
+                && cluster.seen.peek(signed.mac, signed.ts, now_ms) == super::signing::Spent::Used
             {
                 answered(answer_of(&Ok(reply.clone())));
                 return Ok(reply.clone());
