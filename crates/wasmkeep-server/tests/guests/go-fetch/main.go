@@ -48,6 +48,9 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	if route, ok := strings.CutPrefix(path, "/sdk/"); ok {
 		return script(req, route, strings.TrimPrefix(query, "url="))
 	}
+	if r, ok := files(req, path, query); ok {
+		return r
+	}
 	if req.Method == "GET" && path == "/fetch-all" {
 		return fetchAll(query)
 	}

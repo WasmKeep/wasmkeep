@@ -66,19 +66,31 @@ def _componentize_py_available():
     _componentize_py_available() and shutil.which("wasm-tools"), "needs componentize-py and wasm-tools"
 )
 class Built(unittest.TestCase):
-    def test_a_component_imports_no_files(self):
-        # The SDK has no files yet (ADR 0030): it builds for the world
-        # without them, so its components link on a node of any release.
+    def _imports(self, app, directory):
         with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "counter.wasm")
-            done = _python("-m", "wasmkeep", "build", "app", "-p", _COUNTER, "-o", out)
+            out = os.path.join(tmp, "out.wasm")
+            done = _python("-m", "wasmkeep", "build", app, "-p", directory, "-o", out)
             self.assertEqual(done.returncode, 0, done.stderr)
             wit = subprocess.run(
                 ["wasm-tools", "component", "wit", out], capture_output=True, text=True, check=True
             ).stdout
         imports = [line.strip() for line in wit.splitlines() if line.strip().startswith("import ")]
         self.assertIn("import wasmkeep:actor/storage@0.2.0;", imports)
-        self.assertNotIn("import wasmkeep:actor/blobs@0.2.0;", imports)
+        return imports
+
+    def test_a_component_without_files_imports_none(self):
+        # So it links on a node of any release (ADR 0030).
+        self.assertNotIn("import wasmkeep:actor/blobs@0.2.0;", self._imports("app", _COUNTER))
+
+    def test_a_component_with_files_in_a_module_of_its_own_imports_them(self):
+        with tempfile.TemporaryDirectory() as app:
+            with open(os.path.join(app, "main_app.py"), "w") as f:
+                f.write("import kept\nfrom wasmkeep import Actor\n\nWitWorld, IncomingHandler = Actor.exports()\n")
+            with open(os.path.join(app, "kept.py"), "w") as f:
+                f.write("def late():\n    from wasmkeep import blobs\n\n    return blobs.head('k')\n")
+            imports = self._imports("main_app", app)
+        self.assertIn("import wasmkeep:actor/blobs@0.2.0;", imports)
+        self.assertFalse([i for i in imports if "wasmkeep:connect" in i])
 
 
 if __name__ == "__main__":

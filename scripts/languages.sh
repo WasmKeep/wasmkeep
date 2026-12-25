@@ -159,6 +159,8 @@ echo '-- crates/wasmkeep-server/tests/guests/go-patterns'
 crates/wasmkeep-server/tests/guests/go-patterns/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/ts-fetch'
 (cd crates/wasmkeep-server/tests/guests/ts-fetch && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm run --silent build:starlingmonkey)
+echo '-- crates/wasmkeep-server/tests/guests/files-ts'
+(cd crates/wasmkeep-server/tests/guests/files-ts && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm run --silent build:starlingmonkey)
 echo '-- bench/channels-room'
 (cd bench/channels-room && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build)
 # Standard Go: componentize-go ($COMPONENTIZE_GO, or on PATH) and Go 1.27.1+
@@ -217,8 +219,8 @@ python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmke
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
   --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test big_room "${threads[@]}"
-echo '-- what each language was told is saved, on two nodes'
-WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "test(/^saved_langs/) and ($tests)" "${threads[@]}"
+echo '-- what each language was told is saved, on two nodes, and its files'
+WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "(test(/^saved_langs/) | test(/sdk_keeps_files/)) and ($tests)" "${threads[@]}"
 echo '-- the TypeScript aggregation tree against the default CPU budget'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
 echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes'

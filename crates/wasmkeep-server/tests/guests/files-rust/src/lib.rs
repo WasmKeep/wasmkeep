@@ -9,7 +9,7 @@
 //! - `GET /all?prefix=P&page=N`: every key under P, one a line, through
 //!   the paged iterator, N a page
 //! - `GET /page?prefix=P&limit=N[&after=A]`: one page, then `next=KEY|-`
-//! - `GET /link/KEY`, `GET /upload-link/KEY`: a download or upload link
+//! - `GET /link/KEY[?inline]`, `GET /upload-link/KEY`: a download or upload link
 //! - Rust only: `POST /stream/KEY?n=N` writes N bytes (`i % 251`) through
 //!   `open_write` (with `&leave=1`, returns `left` with the write still
 //!   open); `GET /stream/KEY[?start=S&len=L]` reads through
@@ -20,7 +20,7 @@
 //!   open, `put` `init-done`, then clear the alarm (`clear`) or move it an
 //!   hour out; `GET /alarm`: `none` or `set`
 //!
-//! A missing file answers 404 `none`; an error `err:KIND` with 400, 403,
+//! A missing file answers 404 `none`; an error `err:KIND[: TEXT]` with 400, 403,
 //! 409, 413 or 503.
 
 use std::io::{Read as _, Write as _};
@@ -71,15 +71,15 @@ fn query(q: &str, key: &str) -> Option<String> {
 }
 
 fn error(e: &BlobError) -> (u16, String) {
-    let (status, kind) = match e {
-        BlobError::InvalidKey(_) => (400, "invalid-key"),
-        BlobError::NotAllowed(_) => (403, "not-allowed"),
-        BlobError::Conflict => (409, "conflict"),
-        BlobError::TooLarge => (413, "too-large"),
-        BlobError::QuotaExceeded => (507, "quota-exceeded"),
-        BlobError::Unavailable(_) => (503, "unavailable"),
+    let (status, text) = match e {
+        BlobError::InvalidKey(m) => (400, format!("invalid-key: {m}")),
+        BlobError::NotAllowed(m) => (403, format!("not-allowed: {m}")),
+        BlobError::Conflict => (409, "conflict".to_owned()),
+        BlobError::TooLarge => (413, "too-large".to_owned()),
+        BlobError::QuotaExceeded => (507, "quota-exceeded".to_owned()),
+        BlobError::Unavailable(m) => (503, format!("unavailable: {m}")),
     };
-    (status, format!("err:{kind}"))
+    (status, format!("err:{text}"))
 }
 
 fn route(
@@ -184,7 +184,11 @@ fn route(
         }));
     }
     if let Some(key) = path.strip_prefix("/link/") {
-        return text(blobs::link_download(key, &DownloadOptions::default()));
+        let options = DownloadOptions {
+            inline: q == "inline",
+            ..DownloadOptions::default()
+        };
+        return text(blobs::link_download(key, &options));
     }
     if let Some(key) = path.strip_prefix("/upload-link/") {
         return text(blobs::link_upload(key, 10, "image/png", None).map(|l| l.url));

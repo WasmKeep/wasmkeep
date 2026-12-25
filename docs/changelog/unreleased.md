@@ -42,6 +42,11 @@
 
 ### Added
 
+- **Python, Go, C and Zig keep files** (`wasmkeep.blobs`, the package `sdks/go/blobs`, `wk_blobs_*`,
+  `wk.blobs`): put, get, head, list, delete and links, with the conditions, kinds and texts of the other
+  SDKs ([files](../files.md), [#1069](https://github.com/WasmKeep/wasmkeep/issues/1069)). A whole file at a
+  time, up to 16 MiB. A component that uses none imports nothing new; `python -m wasmkeep build` reads the
+  app's imports to know.
 - **Python, Go, C, Zig, D and MoonBit have `flush` and a durable delete** (`storage.flush` and
   `storage.delete_self_durable`, `Flush` and `DeleteSelfDurable`, `wk_flush` and
   `wk_delete_self_durable`, ...), as Rust and TypeScript do. After either, what it covers survives the loss

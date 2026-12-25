@@ -558,12 +558,12 @@ fn files_rust_wasm() -> &'static [u8] {
     WASM.get_or_init(|| guests::build_guest("tests/guests/files-rust", "files_rust"))
 }
 
-/// A TypeScript guest built beforehand (`npm run build` and `npm run
-/// build:starlingmonkey` in tests/guests/files-ts); with
+/// A guest of another language, built beforehand (its build.sh, or `npm run
+/// build` and `npm run build:starlingmonkey` in tests/guests/files-ts); with
 /// `WASMKEEP_REQUIRE_LANGS=1` a missing one fails instead of being skipped.
-fn files_ts_wasm(file: &str) -> Option<Vec<u8>> {
+fn files_wasm(file: &str) -> Option<Vec<u8>> {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/guests/files-ts")
+        .join("tests/guests")
         .join(file);
     match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
@@ -575,11 +575,15 @@ fn files_ts_wasm(file: &str) -> Option<Vec<u8>> {
     }
 }
 
+const INVALID_KEY: &str = "err:invalid-key: an empty segment";
+const NOT_ALLOWED: &str = "err:not-allowed: application/octet-stream is not shown inline: only images, audio, video and plain text";
+
 /// What an SDK's files calls do against the host, the same in each SDK:
 /// conditions, types, a paged listing over several pages, deletes, key
-/// refusals and links.
+/// refusals and links, each refusal with one text.
 async fn sdk_contract(wasm: &[u8]) -> (Node, tempfile::TempDir) {
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = faulty.clone();
     let d = tempfile::tempdir().unwrap();
     let node = class_node(Some(("a", &store)), d.path(), "files", wasm).await;
     let f = |p: &str| format!("/actor/files/alice{p}");
@@ -675,7 +679,7 @@ async fn sdk_contract(wasm: &[u8]) -> (Node, tempfile::TempDir) {
     let r = call(node.addr, "GET", &f("/info/docs/a"), "", b"").await;
     assert_eq!((r.status, r.body.as_str()), (404, "none"));
     let r = call(node.addr, "PUT", &f("/files/a//b"), "", b"x").await;
-    assert_eq!((r.status, r.body.as_str()), (400, "err:invalid-key"));
+    assert_eq!((r.status, r.body.as_str()), (400, INVALID_KEY));
     // Links: a download of a file there, and an upload of a new one.
     for link in ["/link/photos/1.txt", "/upload-link/u/1"] {
         let r = call(node.addr, "GET", &f(link), "", b"").await;
@@ -683,7 +687,35 @@ async fn sdk_contract(wasm: &[u8]) -> (Node, tempfile::TempDir) {
         link_path(&node, r.body.trim());
     }
     let r = call(node.addr, "GET", &f("/link/a//b"), "", b"").await;
-    assert_eq!((r.status, r.body.as_str()), (400, "err:invalid-key"));
+    assert_eq!((r.status, r.body.as_str()), (400, INVALID_KEY));
+    let r = call(node.addr, "GET", &f("/link/photos/1.txt?inline"), "", b"").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = call(node.addr, "GET", &f("/link/photos/2.txt?inline"), "", b"").await;
+    assert_eq!((r.status, r.body.as_str()), (403, NOT_ALLOWED));
+    // A bucket that answers with an error: not known to have happened, and
+    // so not `conflict`, with a condition or without one.
+    faulty.fail_files.store(true, Ordering::SeqCst);
+    for condition in ["", "If-None-Match: *\r\n", "If-Match: \"no\"\r\n"] {
+        let r = call(node.addr, "PUT", &f("/files/new"), condition, b"x").await;
+        assert_eq!(r.status, 503, "{condition}{}", r.body);
+        assert!(r.body.starts_with("err:unavailable: "), "{}", r.body);
+    }
+    faulty.fail_files.store(false, Ordering::SeqCst);
+    let r = call(
+        node.addr,
+        "PUT",
+        &f("/files/new"),
+        "If-None-Match: *\r\n",
+        b"",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = call(node.addr, "GET", &f("/files/new"), "", b"").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (200, ""),
+        "an empty file is a file"
+    );
     (node, d)
 }
 
@@ -842,16 +874,44 @@ async fn init_that_postpones_the_alarm_ends_its_open_write() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_typescript_sdk_keeps_files_on_quickjs() {
-    if let Some(wasm) = files_ts_wasm("files.wasm") {
+    sdk_contract_of("files-ts/files.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_typescript_sdk_keeps_files_on_starlingmonkey() {
+    sdk_contract_of("files-ts/files-starlingmonkey.wasm").await;
+}
+
+/// [`sdk_contract`] of a guest of another language, if it is built.
+async fn sdk_contract_of(file: &str) {
+    if let Some(wasm) = files_wasm(file) {
         sdk_contract(&wasm).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_typescript_sdk_keeps_files_on_starlingmonkey() {
-    if let Some(wasm) = files_ts_wasm("files-starlingmonkey.wasm") {
-        sdk_contract(&wasm).await;
-    }
+async fn the_python_sdk_keeps_files() {
+    sdk_contract_of("py-fetch/py_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_go_sdk_keeps_files() {
+    sdk_contract_of("go-fetch/go_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_go_sdk_keeps_files_on_go_standard() {
+    sdk_contract_of("go-fetch/go_fetch-std.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_c_sdk_keeps_files() {
+    sdk_contract_of("c-fetch/c_fetch.wasm").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_zig_sdk_keeps_files() {
+    sdk_contract_of("zig-fetch/zig_fetch.wasm").await;
 }
 
 /// The path of a node link made for `node`, checked to start with its
@@ -1295,7 +1355,7 @@ async fn an_operator_delete_ends_the_actors_files() {
 
 /// A bucket that refuses, on demand, writes of the actors' history (a
 /// reset or segment that fails), rewrites of sweep records after their
-/// first write, writes of node leases, and reads of the app's record format.
+/// first write, writes of node leases, writes of files, and reads of the app's record format.
 /// It counts those reads, and the sweep's passes (each lists the sweep records once).
 #[derive(Debug, Default)]
 struct Faulty {
@@ -1303,6 +1363,7 @@ struct Faulty {
     fail_history: AtomicBool,
     fail_record_rewrites: AtomicBool,
     fail_leases: AtomicBool,
+    fail_files: AtomicBool,
     fail_setting: AtomicBool,
     setting_reads: std::sync::atomic::AtomicUsize,
     passes: std::sync::atomic::AtomicUsize,
@@ -1326,6 +1387,7 @@ impl ObjectStore for Faulty {
         let key = location.as_ref();
         let refuse = (self.fail_history.load(Ordering::SeqCst) && key.contains("/actors/"))
             || (self.fail_leases.load(Ordering::SeqCst) && key.starts_with("nodes/"))
+            || (self.fail_files.load(Ordering::SeqCst) && key.contains("/blobs/"))
             || (self.fail_record_rewrites.load(Ordering::SeqCst)
                 && key.contains("/blob-sweeps/")
                 && self.inner.head(location).await.is_ok());

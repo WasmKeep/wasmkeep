@@ -209,10 +209,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::head",
             "blobs.head",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "blobs.head",
+            "blobs.Head",
+            "wk_blobs_head",
+            "wk.blobs.head",
         ],
     ),
     (
@@ -220,10 +220,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::get",
             "blobs.get",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "blobs.get",
+            "blobs.Get",
+            "wk_blobs_get",
+            "wk.blobs.get",
         ],
     ),
     (
@@ -231,10 +231,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::put",
             "blobs.put",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "blobs.put",
+            "blobs.Put",
+            "wk_blobs_put",
+            "wk.blobs.put",
         ],
     ),
     (
@@ -242,10 +242,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::open_read",
             "gap:file-streams",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
         ],
     ),
     (
@@ -253,10 +253,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::open_write",
             "gap:file-streams",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
         ],
     ),
     (
@@ -264,10 +264,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::Writer (io::Write)",
             "gap:file-streams",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
         ],
     ),
     (
@@ -275,10 +275,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::Writer::finish",
             "gap:file-streams",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
+            "gap:file-streams",
         ],
     ),
     (
@@ -286,10 +286,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::delete",
             "blobs.delete",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "blobs.delete",
+            "blobs.Delete",
+            "wk_blobs_delete",
+            "wk.blobs.delete",
         ],
     ),
     (
@@ -297,10 +297,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::list, blobs::list_all",
             "blobs.list, blobs.listAll",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "blobs.list, blobs.list_all",
+            "blobs.List, blobs.ListAll",
+            "wk_blobs_list, wk_blobs_list_all",
+            "wk.blobs.list, wk.blobs.listAll",
         ],
     ),
     (
@@ -308,10 +308,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::link_download",
             "blobs.linkDownload",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "blobs.link_download",
+            "blobs.LinkDownload",
+            "wk_blobs_link_download",
+            "wk.blobs.linkDownload",
         ],
     ),
     (
@@ -319,10 +319,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "blobs::link_upload",
             "blobs.linkUpload",
-            "gap:files",
-            "gap:files",
-            "gap:files",
-            "gap:files",
+            "blobs.link_upload",
+            "blobs.LinkUpload",
+            "wk_blobs_link_upload",
+            "wk.blobs.linkUpload",
         ],
     ),
     // Exports: what an actor implements.
@@ -985,6 +985,9 @@ fn every_name_is_in_its_sdk() {
     for (i, (directory, extension)) in SOURCES.iter().enumerate() {
         let mut text = String::new();
         source(&repository().join(directory), extension, &mut text);
+        if *directory == "sdks/go/wasmkeep" {
+            source(&repository().join("sdks/go/blobs"), extension, &mut text);
+        }
         let words: BTreeSet<&str> = text.split(|c| !word(c)).collect();
         for (key, names) in SDK_NAMES {
             for name in names[i].split(", ").filter(|n| !n.starts_with("gap:")) {

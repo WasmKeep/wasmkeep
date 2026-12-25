@@ -39,9 +39,54 @@ const file = blobs.get("photos/1.jpg"); // undefined if there is none
 for (const info of blobs.listAll("photos/")) console.log(info.key, info.size);
 ```
 
-The TypeScript calls are buffered (a whole file, up to 16 MiB); streams
-are in the Rust SDK only for now. The other SDKs have no files yet. Both SDKs' examples above are the ones
-their contract tests run against the host.
+Python (`wasmkeep.blobs`, a module of its own):
+
+```python
+from wasmkeep import blobs
+
+blobs.put("photos/1.jpg", data, content_type="image/jpeg", if_absent=True)
+file = blobs.get("photos/1.jpg")  # None if there is none
+for info in blobs.list_all("photos/"):
+    print(info.key, info.size)
+```
+
+Go (the package `sdks/go/blobs`):
+
+```go
+info, err := blobs.Put("photos/1.jpg", body, blobs.PutOptions{ContentType: "image/jpeg", IfAbsent: true})
+if errors.Is(err, blobs.ErrConflict) { /* there is one already */ }
+file, err := blobs.Get("photos/1.jpg") // nil if there is none
+for info, err := range blobs.ListAll("photos/", 0) { /* pages of 1,000 */ }
+```
+
+C (`wasmkeep.h`):
+
+```c
+wk_blobs_put_options once = {.content_type = wk_str("image/jpeg"), .if_absent = true};
+if (!wk_blobs_put(wk_str("photos/1.jpg"), data, len, &once, NULL)) {
+  /* wk_error_kind() is "conflict" when there is one already */
+}
+wk_blobs_file file;
+if (wk_blobs_get(wk_str("photos/1.jpg"), &file) == 1) wk_blobs_file_free(&file);
+```
+
+Zig (`wk.blobs`):
+
+```zig
+var info = try wk.blobs.put("photos/1.jpg", bytes, .{ .content_type = "image/jpeg", .condition = .absent });
+defer info.deinit(); // error.Conflict if there is one already
+var file = try wk.blobs.get("photos/1.jpg") orelse return error.Missing;
+defer file.deinit();
+```
+
+Every SDK gives an error the same kind and the same text (`conflict`,
+`unavailable: ...`), and one contract test asks each of them the same
+questions. Outside Rust the calls are buffered (a whole file, up to 16 MiB):
+streams are in the Rust SDK only for now
+([#1073](https://github.com/WasmKeep/wasmkeep/issues/1073)). D and MoonBit
+have no files. A component that uses no files imports none, and links on a
+node of any release; in Python and TypeScript, importing the module is using
+it.
 
 A **key** is 1 to 512 bytes of `A-Z a-z 0-9 . _ ~ -` and `/`, in
 segments that are not empty, `.` or `..`. A write takes a content type

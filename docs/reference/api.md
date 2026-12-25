@@ -575,7 +575,7 @@ head: func(key: string) -> result<option<blob-info>, blob-error>;
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::head` | `blobs.head` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::head` | `blobs.head` | `blobs.head` | `blobs.Head` | `wk_blobs_head` | `wk.blobs.head` |
 
 ### `get`
 
@@ -587,7 +587,7 @@ The whole file, up to 16 MiB (else `too-large`; use `open-read`).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::get` | `blobs.get` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::get` | `blobs.get` | `blobs.get` | `blobs.Get` | `wk_blobs_get` | `wk.blobs.get` |
 
 ### `put`
 
@@ -599,7 +599,7 @@ Writes the whole file, up to 16 MiB. Returns once it is durable.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::put` | `blobs.put` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::put` | `blobs.put` | `blobs.put` | `blobs.Put` | `wk_blobs_put` | `wk.blobs.put` |
 
 ### `open-read`
 
@@ -614,7 +614,7 @@ when the event ends.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::open_read` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::open_read` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
 
 ### `open-write`
 
@@ -628,7 +628,7 @@ abandoned when the event ends.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::open_write` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::open_write` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
 
 ### `upload.body`
 
@@ -640,7 +640,7 @@ The stream to write the body to; only once.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::Writer (io::Write)` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::Writer (io::Write)` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
 
 ### `upload.finish`
 
@@ -653,7 +653,7 @@ Dropping an upload without `finish` abandons it.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::Writer::finish` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::Writer::finish` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
 
 ### `delete`
 
@@ -665,7 +665,7 @@ Removes the file if it exists. Durable when it returns.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::delete` | `blobs.delete` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::delete` | `blobs.delete` | `blobs.delete` | `blobs.Delete` | `wk_blobs_delete` | `wk.blobs.delete` |
 
 ### `list`
 
@@ -681,7 +681,7 @@ key.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::list, blobs::list_all` | `blobs.list, blobs.listAll` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::list, blobs::list_all` | `blobs.list, blobs.listAll` | `blobs.list, blobs.list_all` | `blobs.List, blobs.ListAll` | `wk_blobs_list, wk_blobs_list_all` | `wk.blobs.list, wk.blobs.listAll` |
 
 ### `link-download`
 
@@ -693,7 +693,7 @@ A link a browser downloads the file from, without this code.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::link_download` | `blobs.linkDownload` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::link_download` | `blobs.linkDownload` | `blobs.link_download` | `blobs.LinkDownload` | `wk_blobs_link_download` | `wk.blobs.linkDownload` |
 
 ### `link-upload`
 
@@ -705,7 +705,7 @@ A link a browser uploads one new file to, without this code.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::link_upload` | `blobs.linkUpload` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
+| `blobs::link_upload` | `blobs.linkUpload` | `blobs.link_upload` | `blobs.LinkUpload` | `wk_blobs_link_upload` | `wk.blobs.linkUpload` |
 
 ## Interface `types`
 

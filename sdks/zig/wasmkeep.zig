@@ -539,6 +539,9 @@ pub fn fetchAll(requests: []const FetchRequest, out: []Fetched) void {
 /// kv.zig.
 pub const kv = @import("kv.zig");
 
+/// Files (ADR 0030).
+pub const blobs = @import("blobs.zig");
+
 /// Queues with at-least-once delivery (ADR 0015): `wk.queue.Client` and
 /// `wk.queue.handleDelivery`. See queue.zig.
 pub const queue = @import("queue.zig");

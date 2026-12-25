@@ -385,6 +385,135 @@ void wk_ws_close(uint64_t conn, uint16_t code, const char *reason);
 
 /* Key-value and queue clients (ADR 0015): wasmkeep_kv.c. */
 #include "wasmkeep_kv.h"
+
+/* -------------------------------------------------------------- files */
+
+/* Files (ADR 0030): kept in the app's part of the bucket, or on the node's
+ * disk without one, in the actor's own namespace. No call names another's.
+ *
+ *     wk_blobs_put_options once = {.content_type = wk_str("image/jpeg"), .if_absent = true};
+ *     if (!wk_blobs_put(wk_str("photos/1.jpg"), data, len, &once, NULL)) {
+ *       // wk_error_kind() is "conflict" when there is one already
+ *     }
+ *     wk_blobs_file file;
+ *     if (wk_blobs_get(wk_str("photos/1.jpg"), &file) == 1) {
+ *       // file.info, file.body
+ *       wk_blobs_file_free(&file);
+ *     }
+ *
+ * A key is 1 to 512 bytes of [A-Za-z0-9._~-] and /, in segments that are not
+ * empty, . or .. . The calls are buffered (a whole file, up to 16 MiB);
+ * streams are not in this SDK yet. A component that calls none of these
+ * imports no wasmkeep:actor/blobs.
+ *
+ * On failure wk_error_kind() is one of invalid-key, too-large,
+ * quota-exceeded, conflict (a write's condition did not hold), not-allowed
+ * (refused as asked) and unavailable (the bucket or disk failed or did not
+ * answer in time, and it is not known whether a write landed: read the file
+ * before writing again). */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A file's information. The bytes are not NUL-terminated and live until what
+ * they came from is freed. */
+typedef struct wk_blobs_info {
+  wk_bytes key;
+  uint64_t size;
+  wk_bytes content_type; /* as given when written, or application/octet-stream */
+  wk_bytes etag;         /* opaque: compare, never parse */
+  uint64_t modified_ms;  /* since the epoch, by the bucket's clock */
+  void *raw_;            /* private */
+} wk_blobs_info;
+void wk_blobs_info_free(wk_blobs_info *info);
+
+/* The file's information: 1 found, 0 no such file, -1 failed. */
+int wk_blobs_head(wk_bytes key, wk_blobs_info *out);
+
+/* A whole file. Free with wk_blobs_file_free (not its info apart). */
+typedef struct wk_blobs_file {
+  wk_blobs_info info;
+  wk_bytes body;
+  void *raw_; /* private */
+} wk_blobs_file;
+void wk_blobs_file_free(wk_blobs_file *file);
+
+/* The whole file, up to 16 MiB (too-large past it): 1 found, 0 no such file,
+ * -1 failed. */
+int wk_blobs_get(wk_bytes key, wk_blobs_file *out);
+
+/* What a write stores and when. Zero what you do not set. */
+typedef struct wk_blobs_put_options {
+  wk_bytes content_type; /* type/subtype; by default application/octet-stream */
+  bool if_absent;        /* only if no file has this key (else conflict) */
+  wk_bytes if_match;     /* only if the file's ETag is this one (else conflict) */
+} wk_blobs_put_options;
+
+/* Writes the whole file, up to 16 MiB; returns once it is durable. `options`
+ * and `out` may be NULL; free out with wk_blobs_info_free. */
+bool wk_blobs_put(wk_bytes key, const void *body, size_t len, const wk_blobs_put_options *options,
+                  wk_blobs_info *out);
+
+/* Removes the file if it exists; durable when it returns. */
+bool wk_blobs_delete(wk_bytes key);
+
+/* One page of files, in key order. Free with wk_blobs_listing_free. */
+typedef struct wk_blobs_listing {
+  const wk_blobs_info *entries;
+  size_t count;
+  wk_bytes next; /* the `after` of the next page; empty at the end */
+  void *raw_;    /* private */
+} wk_blobs_listing;
+void wk_blobs_listing_free(wk_blobs_listing *listing);
+
+/* The files whose key starts with `prefix` (as a string: up finds uploads/a),
+ * after the key `after` (empty: from the start), at most `limit` of them (1 to
+ * 1,000; 0: 1,000). */
+bool wk_blobs_list(wk_bytes prefix, wk_bytes after, uint32_t limit, wk_blobs_listing *out);
+
+/* Gives `each` every file whose key starts with `prefix`, page after page of
+ * `page_size` (0: 1,000), until it returns false. A page may be short, or
+ * empty, with more after it: this follows `next`, not the page's length. */
+bool wk_blobs_list_all(wk_bytes prefix, uint32_t page_size, bool (*each)(const wk_blobs_info *info, void *context),
+                       void *context);
+
+/* What a browser must send: `method` to `url`, with exactly these headers
+ * and a body of exactly the size given. Free with wk_blobs_link_free. */
+typedef struct wk_blobs_link_header {
+  wk_bytes name;
+  wk_bytes value;
+} wk_blobs_link_header;
+typedef struct wk_blobs_link {
+  wk_bytes url;
+  wk_bytes method;
+  const wk_blobs_link_header *headers;
+  size_t header_count;
+  uint64_t expires_at_ms; /* 0 for a download */
+  void *raw_;             /* private */
+} wk_blobs_link;
+void wk_blobs_link_free(wk_blobs_link *link);
+
+typedef struct wk_blobs_download_options {
+  uint32_t expires_in_secs; /* 0: 300; at most 3,600 */
+  bool show_inline;         /* shown by the browser: images, audio, video and plain text (else not-allowed) */
+  wk_bytes filename;        /* the download's; by default the key's last segment */
+} wk_blobs_download_options;
+
+/* A link a browser downloads the file from, without this code (a GET).
+ * `options` may be NULL. */
+bool wk_blobs_link_download(wk_bytes key, const wk_blobs_download_options *options, wk_blobs_link *out);
+
+/* A link a browser uploads one new file to, without this code: exactly
+ * `size` bytes of `content_type`, within `expires_in_secs` (0: 900; at most
+ * 3,600). */
+bool wk_blobs_link_upload(wk_bytes key, uint64_t size, wk_bytes content_type, uint32_t expires_in_secs,
+                          wk_blobs_link *out);
+
+#ifdef __cplusplus
+}
+#endif
+
 /* The workflow client (ADR 0019): wasmkeep_workflow.c. */
 #include "wasmkeep_workflow.h"
 /* The scaling patterns' callers (ADR 0040, 0047, 0049): wasmkeep_patterns.c,

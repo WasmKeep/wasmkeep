@@ -1034,6 +1034,7 @@ jobs:
           crates/wasmkeep-server/tests/guests/go-patterns/build.sh
           crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
           (cd crates/wasmkeep-server/tests/guests/ts-fetch && npm ci && npm run build && npm run build:starlingmonkey)
+          (cd crates/wasmkeep-server/tests/guests/files-ts && npm ci && npm run build && npm run build:starlingmonkey)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
           for ex in examples/d-*/; do "$ex/build.sh"; done
@@ -1091,8 +1092,8 @@ jobs:
         run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --locked
       # `flush` and the durable delete of each language: written on one node,
       # the node killed, read on the other.
-      - name: what each language was told is saved, on two nodes
-        run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/)'
+      - name: what each language was told is saved, on two nodes, and its files
+        run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/sdk_keeps_files/)'
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
       # runner's few cores push over.
