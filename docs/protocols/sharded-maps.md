@@ -282,8 +282,11 @@ answer.
 
 - **A key's version** is counted by its shard. A move keeps the version of each row, and raises the
   target's counter to at least the source's. So a compare-and-set still succeeds after a move if
-  nobody has written the key since, and fails if somebody has. Only [a restore](#known-limits) can
-  bring a version back.
+  nobody has written the key since, and fails if somebody has. **No version is given twice** (from 0.19.3), or a
+  compare-and-set would succeed over a value that its client never saw. So a shard that was put back, or whose
+  rows `clear_aside` reopens, takes its counter past the clock: its versions jump, to about 1,770,000,000,000,000. And
+  when `repair` compares two shards, the one that the map names goes on from the other's counter. Versions grow;
+  nothing says by how much. ([What is not covered](#known-limits).)
 - **A listing** asks each shard that the map names. It is accepted only if the answers cover the whole
   space once. It is not one moment across shards.
 - **No operation spans two keys.**
@@ -367,6 +370,7 @@ be long over. So:
 
 <!-- typescript: begin -->
 > **TypeScript.** A shard goes on as its rows say: it serves what it served, and drives the change that it was in.
+> Its versions go on from the moment of the restore too, and can come again.
 <!-- typescript: end -->
 
 Every shard and the keeper store the incarnation that they last ran as. They compare it with
@@ -574,7 +578,7 @@ The list leaves out:
   sending;
 - keys that have expired, and keys with the same content under another version;
 - **a key that has a higher version on the named shard, though its last write was at the other one.** Each
-  shard counts its own versions;
+  shard counts its own versions. (A shard that was put back gives higher ones than any before, from 0.19.3.)
 - a pair in which one shard runs an older SDK. `Admin::advice` names these ranges (`Not
   compared`), and so does `repair` if it stops for others. **A `repair` that does not stop says nothing
   of them.** Ask for the advice of its report too.
@@ -801,7 +805,8 @@ What these tests show, and what not:
 | The keeper is deleted and set up again | It trusts only shard 0's word | `a_new_keeper_over_a_map_that_lived_gives_no_old_number`, `a_keeper_that_dies_while_it_is_set_up_is_not_trusted` |
 | `repair` is cut off after any step, and the hold is lifted | No row lost | `a_repair_cut_off_after_any_step_loses_no_row_once_the_hold_is_lifted` |
 | The rows of the map's shard are older, by their version | Listed before anything is done | `the_list_says_which_keys` |
-| The last write has the lower version | Not in the list. It is kept, and `check` names its shard with `aside`. | `a_last_write_with_the_lower_version_is_told` |
+| The last write was at a shard that the map no longer names | It is kept, and `check` names its shard with `aside`. | `a_last_write_on_a_shard_that_was_put_back_is_told` |
+| A client holds a version from before a restore | Nobody gives it again to another value | `a_shard_that_was_put_back_gives_no_version_again`, `a_shard_that_is_named_again_gives_no_version_that_another_gave`, and every write of the model |
 | An operator follows the advice to the letter | It ends | `the_advice_followed_to_the_letter_ends` |
 | A whole app restored from a backup | Nothing is lost; the map waits for `repair` | `a_backup_restored_whole_loses_nothing_and_ends` |
 | Clients ask a shard that waits | It asks the keeper once a second at most | `a_shard_that_waits_asks_the_keeper_once_a_second_whatever_its_clients_do` |
@@ -833,7 +838,9 @@ hold that has not reached every node are not in it.
   is for.
 - **One batch of a source's cleaning** can fall between its target's answer and a restore of that
   target. Those rows are in the target's history.
-- **A row's version can come again after a restore,** on another value.
+- **A row's version can come again after a restore,** on another value, where a shard runs an SDK before 0.19.3, in
+  a class whose writes are `batched` (a crash loses the write and its version), or if the map comes back to a shard
+  for keys of which the other has none left.
 - **A clock** more than 31 s off could make the number of a change come again
   ([why](#what-the-keeper-checks)). The leases already need clocks within 1 s.
 - **`check` cannot know a shard that nobody names.** Give it the number from the bucket.

@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 pub(super) struct Frame {
     /// What clients had deleted by then: a key's highest version.
     pub(super) deletes: BTreeMap<Vec<u8>, u64>,
+    /// The versions that they had been told by then.
+    pub(super) given: Given,
     pub(super) buckets: BTreeMap<String, Snapshot>,
     /// The host's count of each one's restores, and its scope.
     pub(super) incarnations: BTreeMap<String, (u64, u64)>,
@@ -22,9 +24,34 @@ pub(super) struct Frame {
     pub(super) now: u64,
 }
 impl World {
+    /// The versions that clients were told, but for those of a write that has not
+    /// reached the bucket: a restore from it can lose the two together.
+    fn given_in_buckets(&self) -> Given {
+        let counted: BTreeMap<_, _> = self
+            .actors
+            .iter()
+            .map(|(n, a)| {
+                let q = "SELECT seq FROM wasmkeep_shard_kv_meta WHERE id = 1";
+                let bucket = restore(&a.borrow().bucket);
+                let seq = bucket.query_row(q, [], |r| r.get::<_, i64>(0));
+                (n.clone(), seq.unwrap_or(0) as u64)
+            })
+            .collect();
+        let there = |((key, version), t): (&(Vec<u8>, u64), &Told)| {
+            let by = t.lost_with.as_ref();
+            let there = by.is_none_or(|(who, _)| counted[who] >= *version);
+            let told = Told {
+                value: t.value.clone(),
+                lost_with: None,
+            };
+            there.then(|| ((key.clone(), *version), told))
+        };
+        self.given.borrow().iter().filter_map(there).collect()
+    }
     pub(super) fn frame(&self) -> Frame {
         Frame {
             deletes: self.deletes.borrow().clone(),
+            given: self.given_in_buckets(),
             buckets: self
                 .actors
                 .keys()
@@ -223,6 +250,7 @@ fn world_at(
         w.wakes(name);
     }
     *w.deletes.borrow_mut() = last.deletes.clone();
+    *w.given.borrow_mut() = last.given.clone();
     w
 }
 

@@ -1868,11 +1868,11 @@ fn the_directory_and_the_target_put_back_end_repaired() {
 }
 
 /// Versions are a number per shard: the source serves again after its target had
-/// opened, and takes the last write of a key under a lower number than the
-/// target's older one. Then the map and the target come back to after the
+/// opened, and takes the last write of a key. It was put back, so it gives a higher
+/// number than the target ever has. Then the map and the target come back to after the
 /// opening. What is said of that write?
 #[test]
-fn a_last_write_with_the_lower_version_is_told() {
+fn a_last_write_on_a_shard_that_was_put_back_is_told() {
     WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
     let (film, source, target) = unheard(false);
     let now = film.frames.last().unwrap();
@@ -1893,7 +1893,7 @@ fn a_last_write_with_the_lower_version_is_told() {
     let theirs = value_at(&w, &target, &key);
     assert_eq!(put, 200);
     let number = |v: &Option<(u64, Vec<u8>)>| v.as_ref().unwrap().0;
-    assert!(number(&mine) < number(&theirs), "{mine:?} {theirs:?}");
+    assert!(number(&mine) > number(&theirs), "{mine:?} {theirs:?}");
     let said = w.report(Some(SHARDS - 1));
     let end = repair_and_lift(&w);
     let after = w.report(Some(SHARDS - 1));
@@ -2967,6 +2967,87 @@ fn a_target_that_only_lacks_rows_gets_them() {
         }
     }
     assert!(half > 2);
+}
+/// A client reads a key's version, and writes with it later. Meanwhile the shard that
+/// serves the key is put back to before that version was given: that very version is
+/// never given again, to another value.
+#[test]
+fn a_shard_that_was_put_back_gives_no_version_again() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let last = film.frames.last().unwrap();
+    let w = restored_with(small(), 7, last, &[]);
+    let copy = last.buckets["kv/m.1"].clone();
+    let seen = (0..6).map(|_| writes(&w, "kv/m.1", &film.keys[1], "seen"));
+    let seen = seen.max().unwrap();
+    w.put_back("kv/m.1", &copy);
+    runs_all(&w, 60);
+    given_once(&w, "kv/m.1", &film.keys[1], seen);
+}
+/// No shard is put back, only the map: the source of a split has a key still, and its
+/// target has served it since, with the same value in the end. Nothing differs, so
+/// nothing is shown. The source serves it again, and has given fewer versions.
+#[test]
+fn a_shard_that_is_named_again_gives_no_version_that_another_gave() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let key = &film.keys[1];
+    let mut met = [0, 0];
+    for now in &film.frames {
+        let live = restored_with(small(), 7, now, &[]);
+        let there = live.held_by("kv/m.0").get(key).cloned();
+        let (Some((_, value)), Some(State::Serving)) = (there, state_of(&live, "kv/m.1", HALF))
+        else {
+            continue;
+        };
+        // The target has every key still, or clients have deleted them all.
+        for empty in [false, true] {
+            let w = restored_with(small(), 7, now, &[]);
+            for n in 0..6 {
+                writes(&w, "kv/m.1", key, &format!("other {n}"));
+            }
+            let value = String::from_utf8(value.clone()).unwrap();
+            let seen = writes(&w, "kv/m.1", key, &value);
+            if empty {
+                for key in w.held_by("kv/m.1").into_keys() {
+                    let (expect, durable) = (crate::kv::Expect::Any, true);
+                    let gone = w.client("kv/m.1", &key, KeyOp::Delete { expect, durable });
+                    assert_eq!(gone.unwrap().0, 200);
+                }
+            }
+            w.dir_back(&film.frames[0].dir);
+            let _ = super::repairs::repair_once(&w);
+            w.set_hold(None);
+            runs_all(&w, 60);
+            let serves = serves_point(&w, "kv/m.0", HALF);
+            if serves && state_of(&w, "kv/m.0", 0) == Some(State::Serving) {
+                met[usize::from(empty)] += 1;
+                given_once(&w, "kv/m.0", key, seen);
+            }
+        }
+    }
+    assert!(met[0] > 0 && met[1] > 0, "{met:?}");
+}
+fn writes(w: &World, who: &str, key: &[u8], value: &str) -> u64 {
+    let (value, options) = (value.as_bytes().to_vec(), crate::kv::PutOptions::default());
+    let (status, body) = w.client(who, key, KeyOp::Put { value, options }).unwrap();
+    assert_eq!(status, 200);
+    Reader::new(&body).u64().unwrap()
+}
+/// 40 writes, each with a later version than `seen`; and a write by who has seen that one
+/// is refused.
+fn given_once(w: &World, who: &str, key: &[u8], seen: u64) {
+    for n in 0..40 {
+        let version = writes(w, who, key, &format!("later {n}"));
+        assert!(version > seen, "{version} given again after {seen}");
+    }
+    let options = crate::kv::PutOptions {
+        expect: crate::kv::Expect::Version(seen),
+        ..Default::default()
+    };
+    let value = b"from what was seen".to_vec();
+    let end = w.client(who, key, KeyOp::Put { value, options });
+    assert!(end.is_err_and(|e| e.contains("conflict")));
 }
 /// The directory alone is put back to before a split, and both shards have the same rows
 /// yet: no row differs. The repair would take the range from the shard that serves it by

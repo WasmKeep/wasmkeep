@@ -121,6 +121,10 @@ fn bad() -> Error {
 /// `have`: for each `key version content`, what this shard has: 0 the same, 1 the
 /// same number and other contents, 2 a lower number, 3 a higher one, 4 nothing; and
 /// the number.
+///
+/// After them the highest number that the caller has given, of any key (0.19.3). This
+/// shard gives none of those from now on: it serves these keys, and a client can hold
+/// one of the caller's, also of a row that is the same here, or is gone.
 pub(crate) fn have<E: Env, S: Store>(
     env: &mut E,
     store: &S,
@@ -143,6 +147,12 @@ pub(crate) fn have<E: Env, S: Store>(
             _ => 1,
         })
         .u64(there.unwrap_or(0));
+    }
+    if let Some(version) = r.u64() {
+        store.count_from(env, version)?;
+        if !super::node::flush(env)? {
+            return Ok((503, b"not durable: still uploading\n".to_vec()));
+        }
     }
     Ok((200, w.finish()))
 }
@@ -178,6 +188,9 @@ pub(crate) fn beside<E: Env, S: Store>(
     let version = |r: &Row| store.version(r).unwrap_or(0);
     for r in &rows {
         ask.bytes(&r.key).u64(version(r)).bytes(&store.content(r));
+    }
+    if let Some(given) = store.counted(env)? {
+        ask.u64(given);
     }
     let Ok((200, said)) = env.call(&named, "have", ask.finish()) else {
         return Ok((503, format!("{named} did not answer\n").into_bytes()));
@@ -281,7 +294,13 @@ fn pairs(names: &Names, report: &Report, steps: Option<&[RepairStep]>) -> Vec<Pa
             };
             let serves =
                 |r: &super::restore::RangeView| steps.is_none() && r.state == State::Serving;
-            for r in v.ranges.iter().filter(|r| r.rows != Some(0) || serves(r)) {
+            // Without a row it is on no list, but has given versions there: `have` hears of
+            // them.
+            for r in v
+                .ranges
+                .iter()
+                .filter(|r| r.rows != Some(0) || steps.is_none())
+            {
                 let Some(part) = meet((r.lo, r.hi), (e.lo, e.hi)) else {
                     continue;
                 };
