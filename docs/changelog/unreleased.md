@@ -54,3 +54,7 @@
 - **`Admin::cancel` of a split or a merge answers only once the bucket has it.** It could say `cancelling` while
   the upload was still on its way. If the shard's node died then, the change went on. It is an error now, and
   you call it again. In the Rust and the TypeScript shards, since 0.12.0.
+- **`Admin::repair` raises the keeper's counters also when `check` is clean.** It left them out if there was nothing
+  else to do. A keeper of an SDK before 0.19, or in TypeScript, that had been put back could then give the number of
+  a change or of a shard a second time. A Rust keeper of 0.19 is not concerned: it asks for a repair after every
+  restore. In every SDK that has `repair`.

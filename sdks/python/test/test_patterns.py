@@ -620,9 +620,9 @@ class Shard(unittest.TestCase):
         self.assertEqual(applied, ["raise op=6 shard=2", "adopt 0 6 forget", "aside 1 8000000000000000-max end 6"])
         self.assertEqual(left, [])
         self.assertIsNone(last.shards[1].change)
-        # Raise only: returned, nothing applied.
+        # Raise only: applied once, and the report returned.
         _, applied, _ = run([raise_only])
-        self.assertEqual(applied, [])
+        self.assertEqual(applied, ["raise op=1 shard=2"])
         # A refused plan: returned, nothing applied.
         last, applied, _ = run([refused])
         self.assertEqual(applied, [])

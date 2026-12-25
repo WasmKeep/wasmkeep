@@ -610,6 +610,17 @@ func repairRun(names Names, io repairIo) (Report, error) {
 				acts = acts || s.Kind != Raise
 			}
 			if err == nil && !acts {
+				// Nothing else to do, but for the keeper's counters: one of an SDK before
+				// 0.19, or in TypeScript, does not notice that it was put back, and would give
+				// a number a second time. The counters alone, which change nothing if they
+				// are high enough.
+				for _, s := range steps {
+					if last == "" {
+						if err := io.apply(s); err != nil {
+							return Report{}, err
+						}
+					}
+				}
 				return report, nil
 			}
 		}

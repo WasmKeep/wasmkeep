@@ -1865,9 +1865,9 @@ static void test_repair_loop_on_a_clean_report(void) {
   CHECK_STR(f->applied, "raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6", "acting");
   CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && out.line_count == f->parts[1].r.line_count);
   wk_shard_report_free(&out);
-  /* Raise only: returned, nothing applied. */
+  /* Raise only: applied once, and the report returned. */
   CHECK(repair_loop(f, &raise, 1, &out, &err));
-  CHECK_STR(f->applied, "", "raise only");
+  CHECK_STR(f->applied, "raise op=1 shard=2", "raise only");
   CHECK(out.shards == f->parts[0].ptrs);
   wk_shard_report_free(&out);
   /* A refused plan: returned, nothing applied. */
@@ -1915,7 +1915,7 @@ static void test_repair_loop_on_a_clean_report(void) {
   io = (wk_shard_repair_io){fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
   CHECK(wk_shard_repair_run(&M, &io, &out, &err));
   CHECK(f->waits == 1 && f->given == 2 && out.shards == f->parts[1].ptrs);
-  CHECK_STR(f->applied, "", "moving");
+  CHECK_STR(f->applied, "raise op=1 shard=2", "moving");
   wk_shard_report_free(&out);
   /* ... and its time out: not built, the report freed, *out empty. */
   memset(f, 0, sizeof *f);
