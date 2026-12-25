@@ -227,7 +227,7 @@ async fn a_name_that_an_unreadable_object_has_is_relied_on_by_nobody() {
         assert!(matches!(taken, Err(ReplicaError::Bucket(_))), "{taken:?}");
         let pass = r
             .collector()
-            .collect_idle(Duration::ZERO, COLLECT_BATCH, &|| false)
+            .collect_idle(Duration::ZERO, COLLECT_BATCH, &|| false, &|| false)
             .await;
         assert_eq!(pass.unwrap(), IdleCollected::NoSnapshot);
         assert_eq!(objects(&store.inner, &r).await, before);
@@ -245,7 +245,7 @@ async fn a_name_that_an_unreadable_object_has_is_relied_on_by_nobody() {
         );
         let pass = r
             .collector()
-            .collect_idle(Duration::ZERO, COLLECT_BATCH, &|| false)
+            .collect_idle(Duration::ZERO, COLLECT_BATCH, &|| false, &|| false)
             .await;
         assert!(matches!(pass.unwrap(), IdleCollected::Collected { .. }));
     }

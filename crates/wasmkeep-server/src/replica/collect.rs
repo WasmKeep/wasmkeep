@@ -1,6 +1,7 @@
 //! Collecting the history a snapshot makes unneeded.
 
 use super::*;
+use crate::settle::harmless_if_late;
 use wasmkeep_cluster::replication::split_erased;
 
 /// Deletes per batch in a collection pass; the lease is checked before each,
@@ -69,8 +70,9 @@ impl Collector {
         };
         let mut deleted = 0;
         for (keys, window) in [(at_once, std::time::Duration::ZERO), (gone, retention)] {
-            let done = self.delete_older(&listed, keys, window, COLLECT_BATCH, &|| false);
-            deleted += done.await?.deleted;
+            let never = || false;
+            let done = self.delete_older(&listed, keys, window, COLLECT_BATCH, &never, &never);
+            deleted += harmless_if_late(done).await?.deleted;
         }
         Ok(deleted)
     }
@@ -101,14 +103,16 @@ impl Collector {
     /// lease checked before each, and `stop` too: the pass stops deleting
     /// once it says so (its deadline, an event waiting behind it, a drain),
     /// and what is left is counted in `left`, for the caller to continue in
-    /// a later pass. Deletes go `batch` objects at a time
-    /// ([`COLLECT_BATCH`], except in tests). A lease already invalid is
+    /// a later pass. `let_go` is asked while a batch has no answer: the pass then goes
+    /// on without one, whose deletes may still come to pass. Deletes go `batch` objects
+    /// at a time ([`COLLECT_BATCH`], except in tests). A lease already invalid is
     /// [`ReplicaError::Late`], nothing listed.
     pub(crate) async fn collect_idle(
         &self,
         retention: std::time::Duration,
         batch: usize,
         stop: &(dyn Fn() -> bool + Send + Sync),
+        let_go: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<IdleCollected, ReplicaError> {
         if !self.lease.is_valid() {
             return Err(ReplicaError::Late);
@@ -129,9 +133,8 @@ impl Collector {
                 return Ok(IdleCollected::NoSnapshot);
             }
         }
-        let d = self
-            .delete_older(&listed, gone, retention, batch, stop)
-            .await?;
+        let deletes = self.delete_older(&listed, gone, retention, batch, stop, let_go);
+        let d = harmless_if_late(deletes).await?;
         Ok(IdleCollected::Collected {
             snapshot,
             deleted: d.deleted,
@@ -152,7 +155,12 @@ impl Collector {
 
     /// Deletes the listed objects `gone` names that are older than
     /// `retention`, in batches of `batch`, while the lease is valid and
-    /// `stop` says nothing.
+    /// neither `stop`, before a batch, nor `let_go`, during one, says so.
+    ///
+    /// Called within [`harmless_if_late`], for the whole of it: nobody writes one of
+    /// these keys again, and nobody needs one, whoever owns the actor next, since each is
+    /// below a snapshot that every later hold starts from or above (`collectable`). It
+    /// sends nothing else.
     async fn delete_older(
         &self,
         listed: &[(String, object_store::ObjectMeta)],
@@ -160,6 +168,7 @@ impl Collector {
         retention: std::time::Duration,
         batch: usize,
         stop: &(dyn Fn() -> bool + Send + Sync),
+        let_go: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Deleted, ReplicaError> {
         use futures_util::StreamExt;
         let gone: std::collections::HashSet<String> = gone.into_iter().collect();
@@ -196,7 +205,15 @@ impl Collector {
                 // The client sends a batch again after an error, for minutes:
                 // never past the lease, when a restore of the whole app may
                 // write these keys again.
-                let Some(result) = self.lease.while_valid(results.next()).await else {
+                let result = tokio::select! {
+                    biased;
+                    result = self.lease.while_valid(results.next()) => result,
+                    () = once(let_go) => {
+                        stopped = true;
+                        None
+                    }
+                };
+                let Some(result) = result else {
                     break 'batches;
                 };
                 let Some(r) = result else {
@@ -219,6 +236,13 @@ impl Collector {
             left: doomed.len().saturating_sub(deleted),
             stopped,
         })
+    }
+}
+
+/// Ends once `says` does, asked ten times a second.
+async fn once(says: &(dyn Fn() -> bool + Send + Sync)) {
+    while !says() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
