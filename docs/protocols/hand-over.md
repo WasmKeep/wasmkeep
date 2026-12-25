@@ -161,9 +161,20 @@ late, on another branch.
 
 An `empty` or `unknown` head needs no proof.
 
-**A local copy of the database** is used only if it is at the head of the chain,
-with the right checksum and nothing pending. If its checksum contradicts the
-record, it is set aside and the history is downloaded.
+**A local copy of the database** saves the download. It is used only if all of this is
+true:
+
+- The small file beside it says that it is at the head of the chain, nothing is pending
+  in its log, and its content has the checksum that this file names. A copy that was
+  changed outside WasmKeep fails here.
+- If the head of the chain is the recorded head itself, the copy's checksum is also the
+  one in the record. If it is another, the copy is set aside and the history is
+  downloaded: the copy proves nothing against the bucket.
+- If the recorded head is on the chain but below its end, the copy cannot prove it. The
+  history is replayed.
+
+When the head is proven by one of the ways 2 to 4, or needs no proof, there is no checksum
+of the record to compare. The first condition is then enough.
 
 **What this rests on:** a key of one generation names one content, and one actor is
 never given the same generation twice. A bucket that replaces an object under an

@@ -129,10 +129,18 @@ answer. A failed sync stops the store until the node starts again: it never answ
      hold's lock.
 4. The queue is uploaded in order, one segment at a time.
 5. When a segment is in the bucket, the owner tells the witness, which drops it.
-   Nobody waits for this. When the hold ends, it tells the last landing once more.
+   Nobody waits for this. It goes on after the level ended, also for a segment that the
+   witness never answered: it may hold it all the same, its answer late or lost, and it
+   would keep it for good. When the hold ends, the owner tells the last landing once
+   more, for the messages that were lost. What a witness is not told counts against
+   what it may hold.
 
 The hold's acknowledged head moves at the acknowledgement: here, at the witness's
 answer.
+
+Why the hold is checked after the answer: the lease may have run out while the call was
+under way, and another node may have sealed the tenure since. An answer that comes then
+is no acknowledgement. The event fails.
 
 If step 3 does not hold, the write waits: until the backlog is small enough again, or
 until its own segment is in the bucket. Only the event's own time limit ends this
@@ -152,7 +160,9 @@ since each append must follow the one before.
 and 8 MiB or 8,192 segments for one tenure. Beyond that it answers "no room".
 
 **What waits for an empty backlog:** `storage.flush`, `delete-self-durable`, a reset,
-and the snapshot of an actor at rest. A move, a drain, a sleep and a clean stop flush
+and the snapshot of an actor at rest. A `storage.flush` first sends what its event has
+committed, and then waits. So it means the same as in any class: the bucket has every
+write that was committed before the call. A move, a drain, a sleep and a clean stop flush
 first.
 
 **A snapshot under steady writes** does not wait for an empty backlog. After 64
@@ -244,6 +254,18 @@ of the record. Code and tests name them 1 to 7:
 7. **A pointer is written in version 3 or not at all.** If the node cannot confirm that
    version 3 may be written, it refuses the acquisition, and keeps the release waiting.
 
+**Who else reads the pointer.** A record with a witness or a tail is never proof that
+the bucket has every acknowledged write:
+
+- An idle limit, and the removal of ended actors, leave such an actor alone.
+- `wasmkeep cluster verify` lists it as waiting if its holder is gone, and does not
+  hold it against the history.
+- `wasmkeep actor export --require-owner-match` refuses it.
+- `wasmkeep cluster forget`, and the automatic removal of old leases, keep the node
+  that it names.
+- A whole-app `backup restore` in place drops the pointer on purpose, with the writes
+  behind it, and prints a warning for each such actor.
+
 ### Resolving a tail
 
 1. List the actor's history. If its head is of a later generation than the tail, the
@@ -254,9 +276,11 @@ of the record. Code and tests name them 1 to 7:
    again, three times at most.
 3. Check that the segments it returns are one chain on the listed history. Upload them
    in order, under the keys that their owner would have used.
-   A late segment of an earlier generation may stand at the end of the listed chain.
-   Then the store returns the whole tenure, and it is uploaded only if a restore with it
-   ends at its last segment.
+   A late segment of an earlier generation may stand at the end of the listed chain,
+   where the tenure did not begin. As long as the store knows of no landing of this
+   tenure, it then returns the whole tenure from its beginning. It is uploaded only if
+   a restore with it ends at its last segment. Once the store knows of a landing, such a
+   head only means that the listing is behind.
 4. Tell the store that they landed.
 5. Restore from a new listing, which must show the last segment uploaded. When the
    restore is verified, the tail is resolved.
@@ -310,25 +334,59 @@ a takeover with an old listing that it is behind.
 message that was lost. An hour after the last call about them the node asks the bucket, 16
 tenures every 10 minutes:
 
-1. It reads the actor's ownership record. The tenure is over if the record is of a later
+1. **By the record.** The tenure is over if the actor's ownership record is of a later
    generation, or of this one and names nobody, and carries no pointer to this generation
-   or an earlier one. Then the bytes go.
-2. Otherwise it reads the history. The bytes go up to the last segment held, if the
-   bucket has that very segment and lists every earlier one.
-3. If the actor has no record at all, it was removed. The bytes go only if the app's
-   generation floor is at that generation or above, the bucket is the one that the store
-   was filled from, this node's lease is valid, and the record was absent twice, an hour
-   apart.
+   or an earlier one. Then the bytes go. A record loses such a pointer in three ways
+   only: the backlog landed, a takeover resolved the tail, or an operator accepted the
+   loss. In the last case the bucket may never have had these bytes. Five seconds after
+   its start a node logs which of its tenures were given up while it was away (of the
+   first 100, and as long as the record still shows it): until the sweep comes, an hour
+   after the start, a person can still save them.
+2. **By the history,** if the record does not say so. The bytes go up to the last
+   segment held, if the bucket has that very segment, byte for byte, and lists every
+   earlier one. A snapshot or a later generation is not enough: it can also stand there
+   after an accepted loss, or come from a restored archive.
+3. **By the absence of a record,** the most dangerous of the three. See below.
 
-Anything unclear keeps the bytes: an unreadable record, a listing cut short, no answer.
-They are dropped 64 segments at a time, so that other calls need not wait.
+Anything unclear keeps the bytes: an unreadable record, a removal's mark, a listing cut
+short, no answer. They are dropped 64 segments at a time, so that other calls need not
+wait. If a call about the tenure comes in between, the sweep stops there.
+
+<a id="an-actor-without-a-record"></a>
+#### An actor without a record
+
+These bytes may be the only copy of acknowledged writes, and there is no record left that
+could name them. An actor whose record was removed has none. But neither has an actor
+that is looked for in the wrong bucket, or in one that was put back. So the bytes go only
+if **all** of this holds:
+
+| What must hold | Why |
+| --- | --- |
+| The app's generation floor is at the tenure's generation or above | A removal raises the floor before it takes the record away. A lower floor says that no removal did this. |
+| The node has a marker on its disk for this very bucket, prefix and app, with the id of `reclaim-root` in the bucket | A store on a disk outlives its bucket. In another bucket every record is absent. |
+| The floor was never seen lower than before under this marker | It tells a bucket that was put back to an earlier state |
+| The tenure began after the time in the marker | Only such bytes are known to be of this bucket. A new marker is dated after every tenure that is there already, so what is older than the marker always stays. |
+| The app is not deleted, not being restored, and still in the life that this node serves | In a restore, records are absent for a while |
+| The app's upgrade floor allows the removal of records | Below it, no record is ever removed |
+| This node's lease is valid, before these reads and after them | A node that was fenced decides nothing |
+| The record was absent at two judgements, an hour apart at least | One wrong answer deletes nothing |
+
+If one does not hold, or cannot be read, the bytes stay, and are looked at again an hour
+later.
+
+An actor whose store name is [a digest](#on-the-witnesss-disk) must first be found: the
+node lists the records of its class. If it is found, it is judged as any other. If not,
+two whole listings a day apart stand for the two judgements, and every other line of the
+table must hold too. A listing in which a key could not be read does not count.
 
 **An app that was deleted.** A node that sees the deletion removes what its store holds
 of the app. A node that was away finds out at its next start: the app was created again
 since. It removes the old bytes before it answers any call, as the new app's generations
 begin again.
 
-A restore of the whole app removes nothing from a store.
+A restore of the whole app removes nothing from a store. But it drops the pointers, so
+no takeover asks for these bytes any more. The sweep lets them go later, by the rules
+above.
 
 ## Failure cases
 
@@ -400,6 +458,12 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 - **A bucket slower than the writes** for longer than 10 s gives no snapshot. A takeover
   then replays more.
 - **`actor restore` waits** while the actor waits for a witness. Accept the loss first.
+- **A witness's disk put back from an older copy** has the same store id and fewer
+  bytes, and nothing tells it from the right one. A takeover then loses the newest writes
+  without a word. Remove `witness/` from the data directory before you start such a node
+  ([why](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **A bucket cloned with other tools** has the same `reclaim-root`. A node that is
+  pointed at the clone sees another bucket only if the clone's floor is lower.
 - **A bucket put back by hand to an earlier state** may name a tail whose bytes were
   swept since. The takeover waits until the loss is accepted.
 - **Bytes of an app that the node no longer serves** are not swept

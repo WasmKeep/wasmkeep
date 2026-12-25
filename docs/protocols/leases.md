@@ -56,7 +56,13 @@ Say a node wrote its lease last at time `t`, by its own clock.
   clock.
 
 Both clocks are within the skew, so the first moment always comes before the
-second. Every write of a lease or of a record is conditional: it succeeds only
+second.
+
+`t` is read before the write is sent, never when its answer comes. The other nodes
+count from the date in the object. A node that counted from the answer would go on
+longer than they expect, by as long as the write took.
+
+Every write of a lease or of a record is conditional: it succeeds only
 if the object is still the one that the writer read. A write that arrives late
 fails, and extends nothing. The bucket must enforce conditional writes. Each
 node tests this at start.
@@ -281,11 +287,13 @@ object meanwhile, so nobody freed the actors. The node acquires them again, at
 new generations. A short outage of the bucket so restarts no node.
 
 **A release just after the lease ran out.** The node notices a lapse when a lease
-write ends. That may be up to 2 s after the lease ran out. An actor that is used
-in that time gives up its hold and sends its release at once. If it lands,
-another node takes the actor without a fence, 8 to 10 s after the last lease
-write. This is safe: the node stopped acting before it sent the release, and the
-other node reads the record after it landed.
+write ends. That may be up to 2.5 s after the lease ran out: a write that fails
+quickly just before, the next one 0.5 s after it, and that one hangs for its 2 s.
+An actor that is used in that time gives up its hold and sends its release at once:
+8 to 10.5 s after the date of the last acknowledged lease write. Once the release
+lands, another node takes the actor without a fence. This is safe: the node stopped
+acting before it sent the release, and the other node reads the record after it
+landed.
 
 **Two processes with one node id.** The second one's write fails its condition,
 and it stops. The rounds also read this node's own lease, and stop it if they
@@ -311,6 +319,14 @@ A node fences another one only if all of this holds:
    renews first and judges later.
 3. The other's `written_at` is more than ttl plus grace old.
 4. One new read shows the same instance and the same date.
+
+Why rule 1: the fence is one read and one write, and both together end within one
+attempt. So the whole fence is sent while the node's own lease is valid. A node that
+cannot renew its own lease judges nobody.
+
+Why rule 2: a date alone rests on two clocks. Six seconds are three times the 2 s
+between two renewals. A node that still renews shows a new date in that time,
+whatever its clock says.
 
 The fence is conditional on that last read. If the other node wrote in between,
 the fence fails: that node is alive. A node fences 8 others at once at most, on a
@@ -343,7 +359,9 @@ unreadable object, or the mark of a removal.
 ## When a record is free
 
 A record that names nobody is free. One that names a process is judged by a read
-of that node's lease, made after the read of the record:
+of that node's lease, made after the read of the record. The order matters. A lease
+that was read first may still show the process before. If the record then names the
+process that replaced it, the old lease would free a record that is held.
 
 | The lease says | The record is |
 | --- | --- |
@@ -390,11 +408,18 @@ release did not land. That too adds one to the generation.
 Not known: the request is answered `503`, and a background task goes on reading
 the record.
 
-- The write landed, and the actor has no hold here: the task releases it.
-- The record changed in another way, or the actor has a hold here: nothing is left
-  to do.
+- The write landed, and the record is nobody's here: the task releases it.
+- The record changed in another way: nothing is left to do.
+- The actor has a hold here: the task leaves the record alone. So it does for a hold
+  at that same generation that waits for an actor asleep with open WebSockets, and for
+  one that ended but whose release has not landed.
 - The record is unchanged: the write may still land. The task waits for it for
   30 s, as long as a request given up may take.
+
+Why the third case: a second acquisition can write the very same bytes as the first,
+so the record may be that hold's. The task's release would carry
+[the head](hand-over.md) that the first write recorded, not the one with which the
+hold ended.
 
 **The lock.** There is one lock for each actor on each node. It covers an
 acquisition, from its read to its end, and the background task above. Without
@@ -438,6 +463,7 @@ a record.
 | One instance, different dates | The later date is newer |
 | One instance, one date | `released` or `fenced` is newer than `live` |
 | Two instances | The later date is newer. The same date: no order. |
+| Two fences that name nobody | The later date is newer |
 | A fence that names nobody, and a body that names an instance | The body is newer only if it is dated at least twice the skew after the fence |
 
 **A read made to judge a record** that returns an older body is made again, three
@@ -446,9 +472,14 @@ request is answered `503`.
 
 **An instance that was replaced never comes back.** It counts as replaced once a
 body of another instance has taken its place, and that instance was then read
-writing `live` again: with a later date than both, and a date that is current on
-this node's clock. From then on every body of the old instance is old, whatever
-its date. The same holds for a fence without an instance.
+writing `live` again: with a later date than both, and a date that is current. From
+then on every body of the old instance is old, whatever its date. The same holds for
+a fence without an instance, up to its date.
+
+Current means: dated no more than twice the skew ahead of this node's clock, and no
+more than ttl plus grace behind it. Without the second bound, two old bodies of a dead
+process, served in order by a replica that lags, would mark the running instance as
+replaced for good.
 
 **The newest body is not kept for ever.** A clock that ran ahead could otherwise
 block a node's actors. The body held is given up when all of this is true:
@@ -460,12 +491,19 @@ block a node's actors. The body held is given up when all of this is true:
 
 Its place is taken by the newest of the older bodies that any read returned
 meanwhile, not by the one read last. Two kinds are passed over: bodies of a
-replaced instance, and bodies dated more than twice the skew ahead of this node's
-clock. The time is measured on a clock that nobody sets.
+replaced instance, and bodies that name an instance and are dated more than twice the
+skew ahead of this node's clock. (An operator's fence names nobody and is dated ahead
+on purpose, so it may be taken.) If none can be taken, the body just read takes the
+place. The time is measured on a clock that nobody sets.
+
+A body of a replaced instance, or one held back as dated ahead, neither starts nor
+extends this time. Otherwise a replica could serve a replaced body for the whole time,
+and then an earlier end of the running instance. That end would be believed at its
+first read, and free the records of a running process.
 
 After such a change two more rules hold. A fence that names nobody counts as old
 if it is dated before the body held. And a body of the instance that was given up
-does not come back while it is dated ahead of this clock.
+does not come back while it is dated more than twice the skew ahead of this clock.
 
 A lease that is gone stays in the table, so its older bodies stay old.
 
@@ -587,7 +625,8 @@ start a new id leaves old ones behind. The live nodes remove them.
 - **Only if no ownership record names the node,** as owner or as
   [witness](witnesses.md), in
   any app of the prefix: the lease is what frees such a record. An unreadable
-  record may name any node, and keeps every lease.
+  record may name any node, and keeps every lease. So does a tombstone that the move
+  of the layout left among the records.
 - **Only if the app's floor is 0.9 or later,** and no older node of the app is
   live.
 
@@ -596,6 +635,12 @@ The removal has two steps, since a bucket's DELETE takes no condition:
 1. Replace the lease by the mark. The write is conditional on the version that
    was read before the records. If a node started meanwhile, it fails.
 2. Delete the mark. No delete is sent more than 10 s after the removal began.
+
+**Why this may delete a lease, and a person may not.** The danger of a delete by hand
+is a request of the old process that lands afterwards. A request that was given up can
+land for 30 s. After 24 hours nothing of that process can land any more. A lease that
+is still `live` is fenced first: a process that stood still for a day then fails its
+next lease write, and stops.
 
 A mark older than 16 s was left by a removal that did not finish. The remover
 reads it again and deletes it.
@@ -753,6 +798,8 @@ The second group only makes an actor or a node wait:
   has passed. The other nodes log it, and `cluster status` shows it.
 - A node that asks for an actor less often than once a ttl never gives up a body
   dated ahead.
+- An instance that a reader gave up, and that really runs on a clock more than twice
+  the skew ahead, does not come back on that reader until its clock is right.
 - After a clock stepped back, a node's own end may look older than a body read
   before. Its actors are free on that reader only after ttl plus grace of reads.
 - An app with no live node, or whose floor is below 0.9, removes no lease. Use
