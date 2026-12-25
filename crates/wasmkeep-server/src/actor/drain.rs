@@ -827,6 +827,7 @@ async fn hand_off(
         inner.alarms.set_if_earlier(address.clone(), at);
         return false;
     };
+    let asked = cluster.peer_instance(&peer);
     match cluster.hand_off_alarm(&peer, address, at).await {
         Ok(()) => {
             inner.alarms.clear_if(address.clone(), at);
@@ -834,7 +835,7 @@ async fn hand_off(
         }
         Err(e) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, error = %e, "alarm hand-off failed; kept here");
-            cluster.alarm_refused(&peer, &e);
+            cluster.alarm_refused(&peer, asked, &e);
             inner.alarms.set_if_earlier(address.clone(), at);
             false
         }

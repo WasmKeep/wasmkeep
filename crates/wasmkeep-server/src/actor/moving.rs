@@ -204,7 +204,7 @@ pub(super) enum Taken {
 }
 
 /// How a move ended, for its caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MoveEnd {
     /// The target holds the actor.
     Moved,
@@ -214,20 +214,21 @@ pub(super) enum MoveEnd {
     /// closing, the release pending, the actor not held here any more, the
     /// job past its wait): tried again later; the target is not to blame.
     Busy,
-    /// Not done because the target refused the take or did not answer.
-    Refused,
+    /// Not done because the target refused the take or did not answer:
+    /// `asked`, the process of it that was sent the take ([`Cluster::take`]).
+    Refused { asked: Option<String> },
     /// Not done because the target found no such actor: deleted meanwhile
     /// (ADR 0057, failure cases). The target is not to blame.
     Gone,
     /// Not done because the target answered `503`, or refused this node's
     /// handshake, for the take's retries: alive, not ready. Backed off,
     /// not suspected.
-    Unavailable,
+    Unavailable { asked: Option<String> },
 }
 
 impl MoveEnd {
     /// Whether an operator's request is finished.
-    fn finished(self) -> bool {
+    fn finished(&self) -> bool {
         matches!(self, Self::Moved | Self::Elsewhere)
     }
 }
@@ -859,17 +860,19 @@ pub(super) async fn move_parked(
         .close_owner(address, 1012, "actor moving; reconnect");
     crate::metrics::owner_closes("move", closed);
     let closed = u64::try_from(closed).unwrap_or(u64::MAX);
-    let answer = cluster.take(target, address).await;
+    let (answer, asked) = cluster.take(target, address).await;
     end_move();
-    (parked_end(cluster, target, address, answer), closed)
+    (parked_end(cluster, target, address, answer, asked), closed)
 }
 
-/// How a parked room's move to `target` ended, from the take's answer.
+/// How a parked room's move to `target` ended, from the take's answer and
+/// the process `asked`.
 pub(super) fn parked_end(
     cluster: &Cluster,
     target: &str,
     address: &ActorAddress,
     answer: TakeAnswer,
+    asked: Option<String>,
 ) -> MoveEnd {
     match answer {
         TakeAnswer::Held => {
@@ -885,9 +888,9 @@ pub(super) fn parked_end(
             MoveEnd::Elsewhere
         }
         TakeAnswer::HeldBy(_) => MoveEnd::Busy,
-        TakeAnswer::Unavailable(_) => MoveEnd::Unavailable,
+        TakeAnswer::Unavailable(_) => MoveEnd::Unavailable { asked },
         TakeAnswer::NoSuchActor => MoveEnd::Gone,
-        TakeAnswer::Failed(_) => MoveEnd::Refused,
+        TakeAnswer::Failed(_) => MoveEnd::Refused { asked },
     }
 }
 
@@ -1370,7 +1373,7 @@ pub(super) async fn move_resident(
         }
         MoveOut::Busy | MoveOut::NotHeld | MoveOut::Kept => return (MoveEnd::Busy, closed),
     };
-    let answer = cluster.take(target, address).await;
+    let (answer, asked) = cluster.take(target, address).await;
     let done = match &answer {
         TakeAnswer::Held => true,
         TakeAnswer::HeldBy(holder) => holder.as_str() == target,
@@ -1400,7 +1403,7 @@ pub(super) async fn move_resident(
         }
         TakeAnswer::Unavailable(_) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target asked to retry, or refused the handshake, for the take's whole time; tried again later");
-            return (MoveEnd::Unavailable, closed);
+            return (MoveEnd::Unavailable { asked }, closed);
         }
         TakeAnswer::NoSuchActor => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "move: the target found no such actor (deleted meanwhile)");
@@ -1408,7 +1411,7 @@ pub(super) async fn move_resident(
         }
         TakeAnswer::Failed(_) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target did not take the actor; tried again later");
-            return (MoveEnd::Refused, closed);
+            return (MoveEnd::Refused { asked }, closed);
         }
     }
     inner

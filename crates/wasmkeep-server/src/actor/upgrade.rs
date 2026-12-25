@@ -212,8 +212,8 @@ impl ActorService {
             .cold_take(address, async move {
                 let address = &taken;
                 let app = &inner.app_labels;
-                let horizon = Duration::from_millis(cluster.heartbeat_horizon());
-                match cluster.take(&home, address).await {
+                let (answer, asked) = cluster.take(&home, address).await;
+                match answer {
                     crate::cluster::TakeAnswer::Held => {
                         crate::metrics::placement_spread(app, "home");
                         inner.rebalance.target_took(&home);
@@ -228,15 +228,14 @@ impl ActorService {
                         crate::metrics::placement_spread(app, "home_failed");
                         match answer {
                             crate::cluster::TakeAnswer::Failed(_) => {
-                                inner.rebalance.target_failed(&home, instance, horizon);
-                                cluster.suspect(&home);
+                                inner.rebalance.blame(&cluster, &home, asked, true);
                             }
                             // Alive, asking for a retry or refusing this
                             // node's handshake for the take's retries: the
                             // next cold edges do not wait on it, but it is
                             // not suspected.
                             crate::cluster::TakeAnswer::Unavailable(_) => {
-                                inner.rebalance.target_failed(&home, instance, horizon);
+                                inner.rebalance.blame(&cluster, &home, asked, false);
                             }
                             _ => {}
                         }
@@ -563,6 +562,7 @@ impl ActorService {
                                 "socket capacity exhausted; retry\n",
                             );
                         };
+                        let asked = cluster.peer_instance(&peer);
                         let response = cluster
                             .forward_upgrade(&peer, req, opener, permit, self.inner.close_wait)
                             .await;
@@ -570,7 +570,7 @@ impl ActorService {
                         // alive (its actor's error, an owner it saw
                         // elsewhere) suspects nobody.
                         if sent && super::routing::peer_failed(&response) {
-                            cluster.suspect(&peer);
+                            cluster.suspect_asked(&peer, asked);
                         }
                         return relayed(response);
                     }

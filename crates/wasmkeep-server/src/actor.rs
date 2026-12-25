@@ -1076,9 +1076,10 @@ impl ActorService {
         ) else {
             return "no cluster".to_owned();
         };
+        let asked = cluster.peer_instance(peer);
         let answer = cluster.take_within(peer, &address, retry_for).await;
         let said = format!("{answer:?}");
-        let end = moving::parked_end(cluster, peer, &address, answer);
+        let end = moving::parked_end(cluster, peer, &address, answer, asked);
         rebalancing::judge_target(&self.inner, cluster, peer, end);
         said
     }

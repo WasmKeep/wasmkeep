@@ -87,6 +87,7 @@ impl ActorState {
                     );
                     return;
                 };
+                let asked = cluster.peer_instance(&peer);
                 match cluster.hand_off_alarm(&peer, &self.address, hint).await {
                     Ok(()) => {
                         tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %peer, hint, "alarm handed off");
@@ -95,7 +96,7 @@ impl ActorState {
                         // Refused or failed alike: skip this peer for a
                         // while (the rendezvous choice would pick it again).
                         tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %peer, error = %e, "alarm hand-off failed; retrying");
-                        cluster.alarm_refused(&peer, &e);
+                        cluster.alarm_refused(&peer, asked, &e);
                         self.alarms.set_if_earlier(
                             self.address.clone(),
                             now_ms().saturating_add(HANDOFF_RETRY_MS),

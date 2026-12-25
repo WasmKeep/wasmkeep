@@ -674,6 +674,30 @@ impl State {
         targets.insert(target.to_owned(), (Backoff::after(before, first), instance));
     }
 
+    /// A move or a cold take asked `asked`, a process of `target`
+    /// ([`Cluster::take`]), in vain: that process is left out as a target
+    /// ([`Self::target_failed`]) and, if it `failed` rather than asked for a
+    /// retry, suspected. Nothing if `target`'s heartbeat names another one
+    /// now: a take can end long after the node restarted, and the new
+    /// process failed nothing (ADR 0040, section 14).
+    pub(super) fn blame(
+        &self,
+        cluster: &Cluster,
+        target: &str,
+        asked: Option<String>,
+        failed: bool,
+    ) {
+        if cluster.replaced_since(target, asked.as_deref()) {
+            return;
+        }
+        let instance = asked.clone().or_else(|| cluster.peer_instance(target));
+        let horizon = Duration::from_millis(cluster.heartbeat_horizon());
+        self.target_failed(target, instance, horizon);
+        if failed {
+            cluster.suspect_asked(target, asked);
+        }
+    }
+
     /// `target` took an actor: its failures are forgotten.
     pub(super) fn target_took(&self, target: &str) {
         lock(&self.targets).remove(target);
@@ -1220,12 +1244,12 @@ async fn run_move<O: AsRef<State>>(
         MoveEnd::Moved | MoveEnd::Elsewhere => {
             pass.backoff.remove(&address);
         }
-        MoveEnd::Busy | MoveEnd::Unavailable | MoveEnd::Gone => {
+        MoveEnd::Busy | MoveEnd::Unavailable { .. } | MoveEnd::Gone => {
             let before = pass.backoff.get(&address).copied();
             pass.backoff
                 .insert(address, Backoff::after(before, BACKOFF_MIN));
         }
-        MoveEnd::Refused => {}
+        MoveEnd::Refused { .. } => {}
     }
     end
 }
@@ -1328,7 +1352,7 @@ async fn move_by_load(
 ) -> (MoveEnd, u64) {
     if !cluster.holds_here(address) {
         // Counted, as every start ends with an outcome.
-        crate::metrics::load_move(&inner.app_labels, outcome(MoveEnd::Busy), 0);
+        crate::metrics::load_move(&inner.app_labels, outcome(&MoveEnd::Busy), 0);
         return (MoveEnd::Busy, 0);
     }
     // `rebalance/` keeps the attempt wanted without an operator's request.
@@ -1338,17 +1362,17 @@ async fn move_by_load(
     let _entry = super::moving::ActiveEntry::insert(active, key.clone(), token);
     let (end, closed) =
         super::moving::move_resident(inner, cluster, active, target, key, address, token).await;
-    crate::metrics::load_move(&inner.app_labels, outcome(end), closed);
+    crate::metrics::load_move(&inner.app_labels, outcome(&end), closed);
     (end, closed)
 }
 
 /// `outcome` of the moves' metrics.
-fn outcome(end: MoveEnd) -> &'static str {
+fn outcome(end: &MoveEnd) -> &'static str {
     match end {
         MoveEnd::Moved => "moved",
         MoveEnd::Elsewhere => "taken_elsewhere",
-        MoveEnd::Busy | MoveEnd::Unavailable => "busy",
-        MoveEnd::Refused | MoveEnd::Gone => "failed",
+        MoveEnd::Busy | MoveEnd::Unavailable { .. } => "busy",
+        MoveEnd::Refused { .. } | MoveEnd::Gone => "failed",
     }
 }
 
@@ -1364,20 +1388,10 @@ pub(super) fn judge_target(
     target: &str,
     end: MoveEnd,
 ) {
-    let horizon = Duration::from_millis(cluster.heartbeat_horizon());
     match end {
         MoveEnd::Moved => inner.rebalance.target_took(target),
-        MoveEnd::Refused => {
-            inner
-                .rebalance
-                .target_failed(target, cluster.peer_instance(target), horizon);
-            cluster.suspect(target);
-        }
-        MoveEnd::Unavailable => {
-            inner
-                .rebalance
-                .target_failed(target, cluster.peer_instance(target), horizon);
-        }
+        MoveEnd::Refused { asked } => inner.rebalance.blame(cluster, target, asked, true),
+        MoveEnd::Unavailable { asked } => inner.rebalance.blame(cluster, target, asked, false),
         // A deleted actor's take refused says nothing of the target.
         MoveEnd::Elsewhere | MoveEnd::Busy | MoveEnd::Gone => {}
     }
@@ -1464,7 +1478,7 @@ async fn move_home(
         let _entry = super::moving::ActiveEntry::insert(active, key.clone(), token);
         super::moving::move_resident(inner, cluster, active, target, key, address, token).await
     };
-    crate::metrics::rebalance_move(&inner.app_labels, outcome(end), closed);
+    crate::metrics::rebalance_move(&inner.app_labels, outcome(&end), closed);
     (end, closed)
 }
 

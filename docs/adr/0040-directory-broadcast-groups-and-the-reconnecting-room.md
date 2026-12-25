@@ -1426,7 +1426,9 @@ ends:
   in a row up to 160 s, for moves and cold sockets alike. Both concern
   the instance that failed: they end when the node's heartbeat shows
   another instance (amendment of 2026-12-05); a node that restarted is
-  asked again at once. A take answered
+  asked again at once. The instance that failed is the one the call was
+  sent to, read before it (amended 2026-12-24): a take that fails after
+  its 10 s says nothing of a process started meanwhile. A take answered
   `503` is not a failure (amendment of 2026-11-28): it is sent again for
   2 s, and one answered `503` throughout backs the target off the same way
   without suspecting it (counted `busy`). Nor is a take refused at the

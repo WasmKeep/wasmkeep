@@ -2675,8 +2675,18 @@ impl Cluster {
     /// Asks `peer` to take `address` now (ADR 0017): acquire, restore and
     /// arm its alarm. A signed node call (the signature covers the marker),
     /// sent only to nodes that advertise `take` on heartbeat line 11.
-    pub(crate) async fn take(&self, peer: &str, address: &ActorAddress) -> TakeAnswer {
-        self.take_within(peer, address, TAKE_RETRY_FOR).await
+    ///
+    /// Also returns the process that was asked, as `peer`'s heartbeat named
+    /// it when the take was first sent: what a failure is blamed on
+    /// ([`Self::suspect_asked`]), not one that took its place since.
+    pub(crate) async fn take(
+        &self,
+        peer: &str,
+        address: &ActorAddress,
+    ) -> (TakeAnswer, Option<String>) {
+        let asked = self.peer_instance(peer);
+        let answer = self.take_within(peer, address, TAKE_RETRY_FOR).await;
+        (answer, asked)
     }
 
     /// [`Self::take`], retrying for `retry_for`: a `503` is a node alive
@@ -2870,6 +2880,15 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_owned(), peer);
         self.transport.live_for_tests(id, &self.serves);
+    }
+
+    /// Tests: `id`'s heartbeat names `instance` from now on.
+    #[cfg(test)]
+    pub(crate) fn set_peer_instance_for_tests(&self, id: &str, instance: &str) {
+        let mut peers = self.peers.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(peer) = peers.get_mut(id) {
+            peer.instance = Some(instance.to_owned());
+        }
     }
 
     /// Tests: this node asked to drain, or no longer ([`Self::draining`]).

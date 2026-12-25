@@ -46,3 +46,28 @@ fn a_take_whose_lease_ran_out_while_it_read_the_alarm_is_refused() {
         }
     });
 }
+
+/// A take fails after its target restarted: the new process is neither
+/// backed off as a target nor suspected (ADR 0040, section 14). The one that
+/// failed is, for as long as the target's heartbeat names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_target_is_not_blamed_for_its_predecessors_failure() {
+    let f = fixture().await;
+    f.cluster.add_take_peer_for_tests("b");
+    let state = super::super::rebalancing::State::default();
+    let doubts = |instance: &str| {
+        (
+            state.target_backed_off("b", Some(instance)),
+            !f.cluster.can_take("b"),
+        )
+    };
+    f.cluster.set_peer_instance_for_tests("b", "second");
+    for failed in [false, true] {
+        state.blame(&f.cluster, "b", Some("first".into()), failed);
+        assert_eq!(doubts("second"), (false, false), "failed: {failed}");
+    }
+    state.blame(&f.cluster, "b", Some("second".into()), false);
+    assert_eq!(doubts("second"), (true, false));
+    state.blame(&f.cluster, "b", Some("second".into()), true);
+    assert_eq!(doubts("second"), (true, true));
+}

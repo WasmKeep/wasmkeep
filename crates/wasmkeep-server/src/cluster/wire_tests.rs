@@ -578,7 +578,7 @@ async fn a_take_answered_503_is_sent_again_within_its_time() {
     ])
     .await;
     let me = sender(&base).await;
-    assert_eq!(me.take("owner", &target).await, TakeAnswer::Held);
+    assert_eq!(me.take("owner", &target).await.0, TakeAnswer::Held);
     let sent = captured.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 3, "sent until answered");
     let macs: std::collections::HashSet<String> = sent
@@ -602,13 +602,13 @@ async fn a_take_answered_503_is_sent_again_within_its_time() {
     let (base, _) =
         answering_in_turn(vec!["503 Service Unavailable", "500 Internal Server Error"]).await;
     let me = sender(&base).await;
-    let answer = me.take("owner", &target).await;
+    let answer = me.take("owner", &target).await.0;
     assert!(matches!(answer, TakeAnswer::Unavailable(_)), "{answer:?}");
 
     let (base, captured) = answering("500 Internal Server Error").await;
     let me = sender(&base).await;
     assert!(matches!(
-        me.take("owner", &target).await,
+        me.take("owner", &target).await.0,
         TakeAnswer::Failed(_)
     ));
     assert_eq!(captured.0.lock().unwrap().len(), 1, "not sent again");
@@ -633,6 +633,35 @@ async fn a_take_answered_503_late_is_still_sent_again() {
     assert_eq!(captured.0.lock().unwrap().len(), 2);
 }
 
+/// A take that fails after its target restarted: the process it is blamed on
+/// is the one that was asked, not the one whose heartbeat was read since,
+/// which stays a peer like any other.
+#[tokio::test]
+async fn a_failed_take_names_the_process_that_was_asked() {
+    let target = ActorAddress::new("t", "room", "restarted").unwrap();
+    let (base, captured) = answering_after(
+        vec!["500 Internal Server Error"],
+        Duration::from_millis(500),
+    )
+    .await;
+    let me = sender(&base).await;
+    me.set_peer_instance_for_tests("owner", "first");
+    let restarts = async {
+        while captured.0.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        me.set_peer_instance_for_tests("owner", "second");
+    };
+    let ((answer, asked), ()) = tokio::join!(me.take("owner", &target), restarts);
+    assert!(matches!(answer, TakeAnswer::Failed(_)), "{answer:?}");
+    assert_eq!(asked.as_deref(), Some("first"));
+    me.suspect_asked("owner", asked);
+    assert!(!me.suspects.lock().unwrap().contains_key("owner"));
+    // The process there now, asked in vain itself, is suspected.
+    me.suspect_asked("owner", Some("second".into()));
+    assert!(me.suspects.lock().unwrap().contains_key("owner"));
+}
+
 /// A take is held, and an alarm armed, only on the node's own word (issue
 /// #484, item 2). An answer an actor gave is not one, whatever its status,
 /// its body and its other headers: the host marks it. Nor is a `200` that
@@ -644,7 +673,7 @@ async fn an_answer_that_is_not_the_nodes_own_confirms_nothing() {
         let (base, _) = answering(answer).await;
         let me = sender(&base).await;
         (
-            me.take("owner", &target).await,
+            me.take("owner", &target).await.0,
             me.hand_off_alarm("owner", &target, 1).await,
         )
     };
@@ -946,7 +975,7 @@ async fn a_traced_call_and_forward_add_one_header_and_sign_as_before() {
         let marker = if kind == "take" { TAKE } else { ALARM_HANDOFF };
         crate::traces::scope(context, async {
             if kind == "take" {
-                assert_eq!(me.take("owner", &target).await, TakeAnswer::Held);
+                assert_eq!(me.take("owner", &target).await.0, TakeAnswer::Held);
             } else {
                 me.hand_off_alarm("owner", &target, 1_700_000_000_000)
                     .await
@@ -967,7 +996,7 @@ async fn a_traced_call_and_forward_add_one_header_and_sign_as_before() {
         let (base, captured) = answering(answer).await;
         let me = sender(&base).await;
         if kind == "take" {
-            assert_eq!(me.take("owner", &target).await, TakeAnswer::Held);
+            assert_eq!(me.take("owner", &target).await.0, TakeAnswer::Held);
         } else {
             me.hand_off_alarm("owner", &target, 1_700_000_000_000)
                 .await
