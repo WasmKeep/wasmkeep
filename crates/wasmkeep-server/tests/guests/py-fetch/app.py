@@ -20,6 +20,7 @@ import mysqls
 import natss
 import pgs
 import rediss
+import rooms
 import script
 from wasmkeep import Actor, Response, http, storage
 
@@ -62,7 +63,7 @@ class Fetch(Actor):
         path, _, query = req.path.partition("?")
         if path.startswith("/sdk/"):
             return script.serve(req, path[len("/sdk/") :], query.removeprefix("url="))
-        for route, connector in (("/pg/", pgs), ("/mysql/", mysqls), ("/redis/", rediss), ("/nats/", natss)):
+        for route, connector in (("/pg/", pgs), ("/mysql/", mysqls), ("/redis/", rediss), ("/nats/", natss), ("/room/", rooms)):
             if path.startswith(route):
                 return connector.answer(path[len(route) :], query)
         filed = files.serve(req, path, query)

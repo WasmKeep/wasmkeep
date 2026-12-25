@@ -159,6 +159,9 @@ try views.add("10.0.0.7", &.{.{ .series = "total", .amount = 1 }});
 
 The guide is [Key-value and queues](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#zig).
 
+`wk.room.Client` publishes into a [big room](https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
+and reads its history: `publish`, `history`, `historyJson`.
+
 ## Workflows
 
 `wk.workflow` ([`workflow.zig`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/zig/workflow.zig)) wraps the C SDK's client

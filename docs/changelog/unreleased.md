@@ -51,6 +51,10 @@
 
 ### Added
 
+- **Python, Go, C and Zig are clients of a big room,** as Rust and TypeScript are: publish into it, read its
+  history, and get the page a browser reads (`wasmkeep.room`, `sdks/go/room`, `wk_room_*`, `wk.room`). The
+  room's classes and the front stay Rust or TypeScript
+  ([big rooms](../designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
 - **Python, Go, C and Zig reach PostgreSQL, MySQL, Redis and NATS** through a connection of the app, as
   Rust and TypeScript do, with the same values, error kinds and texts: `wasmkeep.pg` (and
   `wasmkeep.pg_transactions`), `wasmkeep.mysql`, `wasmkeep.redis`, `wasmkeep.nats`; the packages

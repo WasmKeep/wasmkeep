@@ -240,6 +240,9 @@ Among them:
 - PostgreSQL, MySQL, Redis and NATS ([connections](connections.md)) give the same values, and each error
   the same kind, text and answer to "may it have run?" and "is it safe to run again?". Not in D and
   MoonBit.
+- The client of a [big room](designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
+  publishes and reads the history with the same bytes and errors. Not in D and MoonBit; the front that
+  lets browsers join is Rust or TypeScript.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.

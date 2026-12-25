@@ -185,7 +185,9 @@ the sharded map ([ADR 0049](../../docs/adr/0049-sharding-on-the-directory.md)),
 whose node classes stay Rust or TypeScript: `wk_directory` (a map's
 lookup), `wk_aggregate` (adds, reads, setup, list, stats), `wk_kv_map` (the
 key-value calls on a sharded map) and `wk_shard_admin` (setup, split,
-merge, boundary moves, status, check, repair and the keeper's policy). The
+merge, boundary moves, status, check, repair and the keeper's policy); and
+`wk_room` (`wk_room_publish`, `wk_room_history`, `wk_room_history_json`), the
+client of a [big room](../../docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream). The
 wire, routes, retries and errors are the Go SDK's; results that hold
 memory have a `_free` function.
 
@@ -201,7 +203,7 @@ if (!wk_kv_map_put(&users, wk_str("user:42"), wk_str("Ada"), &version, &err))
 The guide is [Key-value and queues](../../docs/kv-and-queues.md#c). Its
 `test/run.sh` runs the shared vector files
 ([`conformance/patterns`](../../conformance/patterns/README.md)) the
-callers use: `directory/point`, `aggregate/{client,shape,wire,batch}`
+callers use: `directory/point`, `broadcast/unicode`, `aggregate/{client,shape,wire,batch}`
 and `shard/{check,client,repair,report,shape,wire}`. It does not read the
 other files (the nodes' apply, flush, send, page, step and policy
 decisions), so the policy bounds, the report formatter's buffers, routing

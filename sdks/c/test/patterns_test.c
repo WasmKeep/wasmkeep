@@ -2634,7 +2634,87 @@ static void test_mapped_list_failure_and_version(void) {
   fake_reset(NULL, NULL);
 }
 
+/* --------------------------------------------------------------- room */
+
+typedef struct room_case {
+  size_t len[6];
+  uint8_t *v[6];
+  bool no_poke;
+} room_case;
+
+static void put_raw(wk_writer *w, const void *p, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    if (w->len == w->cap) wk_write_u64(w, 0), w->len -= 8;
+    w->ptr[w->len++] = ((const uint8_t *)p)[i];
+  }
+}
+
+static void room_answer(int index, const call_seen *c, reply *r) {
+  (void)index;
+  room_case *k = fake.ctx;
+  if (strstr(c->path, "/wasmkeep-room/v1/publish")) put_raw(&r->body, k->v[1], k->len[1]);
+  else if (strstr(c->path, "/wasmkeep-room/v1/history-json")) put_raw(&r->body, k->v[5], k->len[5]);
+  else if (strstr(c->path, "/wasmkeep-room/v1/history")) put_raw(&r->body, k->v[3], k->len[3]);
+  else if (k->no_poke) r->fail = true, r->fail_kind = "timeout";
+}
+
+/* The room's bytes, shared with every SDK: a publish and its answer, a history
+ * request and its answer, the browser's page and its answer. */
+static void test_room(void) {
+  lines l = vectors("broadcast/unicode-vectors.txt");
+  room_case k = {{0}, {0}, false};
+  CHECK(l.count == 6);
+  for (size_t i = 0; i < 6; i++) k.v[i] = unhex(l.at[i], &k.len[i]);
+#define SENT(i, vector) \
+  (fake.calls[i].body.len == k.len[vector] && memcmp(fake.calls[i].body.ptr, k.v[vector], k.len[vector]) == 0)
+  wk_room room = wk_room_client("room/lobby");
+  wk_room_publish_message m[] = {
+      {.body = wk_str("plain"), .id = wk_str("x"), .has_id = true},
+      {.body = wk_str("\xef\xbb\xbf" "body"), .id = wk_str("\xef\xbb\xbf" "x"), .has_id = true},
+  };
+  wk_room_position at[2], start = {1, 0};
+  wk_room_error err;
+  fake_reset(room_answer, &k);
+  CHECK(wk_room_publish(&room, m, 2, at, &err) && at[1].e == 1 && at[1].n == 2);
+  CHECK(fake.count == 2 && SENT(0, 0));
+  CHECK_STR(fake.calls[1].address, "pusher/lobby", "the pusher");
+  CHECK_STR(fake.calls[1].path, "/wasmkeep-pusher/v1/poke", "the poke");
+  wk_room_history_page h;
+  CHECK(wk_room_history(&room, &start, 2000, -1, &h, &err) && SENT(2, 2));
+  CHECK(h.head.n == 2 && !h.has_lost && !h.has_reset && !h.more && h.count == 2);
+  CHECK_STR(h.messages[1].id.ptr, "\xef\xbb\xbf" "x", "an id");
+  CHECK_STR(h.messages[1].body.ptr, "\xef\xbb\xbf" "body", "a body");
+  wk_room_history_free(&h);
+  wk_call_response page;
+  CHECK(wk_room_history_json(&room, &start, 256, &page, &err) && SENT(3, 4));
+  CHECK(page.body.len == k.len[5] && memcmp(page.body.ptr, k.v[5], k.len[5]) == 0);
+  wk_call_response_free(&page);
+  /* A poke is tried three times, and never fails the publish. */
+  k.no_poke = true;
+  fake_reset(room_answer, &k);
+  room.pusher = "push/me";
+  CHECK(wk_room_publish(&room, m, 2, at, &err) && fake.count == 4);
+  CHECK_STR(fake.calls[3].address, "push/me", "another pusher");
+  /* What it cannot read, and a refusal. */
+  k.len[1] = 16;
+  CHECK(!wk_room_publish(&room, m, 2, at, &err) && err.status == 0 && err.called);
+  CHECK_STR(err.message, "invalid room protocol", "a short answer");
+  for (size_t n = 0; n < k.len[3]; n += 7) {
+    size_t whole = k.len[3];
+    k.len[3] = n;
+    CHECK(!wk_room_history(&room, &start, 2000, -1, &h, &err));
+    k.len[3] = whole;
+  }
+  fake_reset(conflict_answer, NULL);
+  CHECK(!wk_room_history(&room, NULL, 0, -1, &h, &err) && err.status == 409);
+  CHECK_STR(err.message, "room answered 409", "a refusal");
+  fake_reset(NULL, NULL);
+  for (size_t i = 0; i < 6; i++) free(k.v[i]);
+  lines_free(&l);
+}
+
 int main(void) {
+  test_room();
   test_mapped_list_failure_and_version();
   test_client_error_vectors();
   test_point_vectors();

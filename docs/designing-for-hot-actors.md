@@ -296,6 +296,9 @@ TypeScript exposes `directory`, `broadcast` and the browser-only
 `@wasmkeep/sdk/room-client`. See the runnable
 [TypeScript room](../examples/ts-big-room/README.md) and
 [ADR 0040](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md).
+An actor in Python, Go, C or Zig publishes into the room and reads its history
+through `wasmkeep.room`, `sdks/go/room`, `wk_room` and `wk.room`; the room's
+classes, and the front that admits browsers, are Rust or TypeScript.
 
 Deploy an internal directory, room, pusher, edge and relay class. The front
 admits clients, looks up their edge through the directory and hands off the

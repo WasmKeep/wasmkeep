@@ -9,7 +9,7 @@ import unittest
 import host_stub  # noqa: F401 - before wasmkeep
 from host_stub import Response, fail
 
-from wasmkeep import aggregate, directory, kv, shard
+from wasmkeep import aggregate, directory, kv, room, shard
 from wasmkeep.wire import Reader, Writer
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "crates", "wasmkeep-sdk", "src")
@@ -900,6 +900,45 @@ class MappedKv(unittest.TestCase):
         self.assertEqual(kv.MapClient("kv", "users", io=fio.io()).list("k", limit=10), [b"k0", b"k1"])
         self.assertEqual(host_stub.batches, [2, 2])  # both shards at once, twice
         self.assertEqual((len(calls), len(fio.slept)), (4, 1))
+
+
+
+# ---------------------------------------------------------------------- room
+
+
+class Room(unittest.TestCase):
+    def test_the_rooms_bytes(self):
+        v = [bytes.fromhex(line) for line in vectors("broadcast/unicode-vectors.txt")]
+        answers = {"publish": v[1], "history": v[3], "history-json": v[5], "poke": b""}
+        calls = host(lambda a, r, n: Response(200, answers[r.path.rsplit("/", 1)[1]]))
+        c, start = room.Client("room/lobby"), room.Position(1, 0)
+        sent = [room.Publish("plain", "x"), room.Publish("\ufeffbody", "\ufeffx")]
+        at = [room.Position(1, 1), room.Position(1, 2)]
+        self.assertEqual(c.publish(sent), at)
+        kept = [room.Message(p, 0, m.id, m.body) for p, m in zip(at, sent)]
+        self.assertEqual(c.history(start), room.History(at[1], None, None, False, kept))
+        self.assertEqual(c.history_json(start), v[5])
+        self.assertEqual([x[4] for x in calls], [v[0], Writer().u64(1).finish(), v[2], v[4]])
+        self.assertEqual([x[0] for x in calls[:2]], ["room/lobby", "pusher/lobby"])
+
+    def test_a_poke_is_tried_three_times_and_never_fails_the_publish(self):
+        body = Writer().u64(1).u64(1).u64(5).u64(1).finish()
+        calls = host(lambda a, r, n: Response(200, body) if a == "room/a" else respond(fail("timeout", None)))
+        self.assertEqual(room.Client("room/a", "push/me").publish(["hello"]), [room.Position(1, 5)])
+        self.assertEqual([x[0] for x in calls], ["room/a"] + ["push/me"] * 3)
+
+    def test_errors(self):
+        c = room.Client("room/a")
+        for answer, status, text in (
+            (Response(400, b"invalid publish"), 400, "room answered 400"),
+            (Response(200, b"\0" * 9), None, "invalid room protocol"),
+        ):
+            host(lambda a, r, n: answer)
+            with self.assertRaises(room.RoomError) as cm:
+                c.history()
+            self.assertEqual((cm.exception.status, str(cm.exception)), (status, text))
+        host(lambda a, r, n: respond(fail("timeout", None)))
+        self.assertRaisesRegex(room.CallFailed, "^call to room/a timed out$", c.publish, ["a"])
 
 
 if __name__ == "__main__":

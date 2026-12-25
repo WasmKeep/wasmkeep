@@ -60,6 +60,9 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	if question, ok := strings.CutPrefix(path, "/nats/"); ok {
 		return wasmkeep.Text(200, natsAnswer(question, query))
 	}
+	if question, ok := strings.CutPrefix(path, "/room/"); ok {
+		return wasmkeep.Text(200, roomAnswer(question, query))
+	}
 	if r, ok := files(req, path, query); ok {
 		return r
 	}
