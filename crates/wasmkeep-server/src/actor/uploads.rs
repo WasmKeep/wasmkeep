@@ -601,6 +601,22 @@ async fn hold_at_event_end(
     }
 }
 
+/// Nothing is left to capture or on its way: that the database is then the
+/// acknowledged head's, as [`crate::replica::Replica::ship_captured`] asks of
+/// a strict one. A batched capture is handed over on the database's worker,
+/// so a cut cannot lose one; this is the same check before the same answer.
+async fn nothing_lost(slot: &SharedReplica, db: &mut DbAt<'_>) -> Result<(), String> {
+    match db.run(|db| db.captured_checksum()).await? {
+        Some(Some(at)) => slot
+            .lock()
+            .await
+            .nothing_lost(Some(at))
+            .map_err(|e| e.to_string()),
+        // No database open, or none capturing yet: nothing ran on it.
+        _ => Ok(()),
+    }
+}
+
 /// Flushes every commit made before the call (ADR 0034, section 4): marks
 /// a boundary there, then applies, captures and waits, the flushing event
 /// doing the completions itself, until the acknowledged head covers it or
@@ -614,8 +630,9 @@ pub(super) async fn flush_through(
     deadline: tokio::time::Instant,
 ) -> Result<(), FlushError> {
     let marked = mark(slot, db).await.map_err(FlushError::Stopped)?;
-    let Some(target) = slot.lock().await.flush_target(marked) else {
-        return Ok(());
+    let target = slot.lock().await.flush_target(marked);
+    let Some(target) = target else {
+        return nothing_lost(slot, db).await.map_err(FlushError::Stopped);
     };
     loop {
         let started = pump(slot, db, completion, Some(deadline))
@@ -674,6 +691,9 @@ async fn to_barrier(
             match db.run(|db| db.has_pending_boundaries()).await {
                 Ok(Some(true)) => continue,
                 Ok(_) => {
+                    if nothing_lost(slot, db).await.is_err() {
+                        return Some(Barrier::GaveUp(Dropped::Failure));
+                    }
                     // A periodic snapshot still uploading ends first (one
                     // short attempt), where the caller ends the hold,
                     // switches modes or resets (ADR 0034, section 7).

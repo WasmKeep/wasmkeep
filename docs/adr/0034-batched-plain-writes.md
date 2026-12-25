@@ -33,6 +33,10 @@
   1). Its smaller points are in the sections they concern, and the plan
   is its slice plan. Line numbers cited here are those of `main` at
   `947f92c`.
+- Amended 2026-12-25: "nothing pending" is answered `ok` only while the
+  captured database is the head's: a strict capture whose event was cut
+  before its result was in hand was lost, and a later `flush` answered `ok`
+  over it; see "Amendment of 2026-12-25" at the end.
 - Date: 2026-11-15
 - Milestone: [Now](../../ROADMAP.md#now), `0.5.0`: opt-in batched
   plain writes, with strict behavior the default.
@@ -457,7 +461,8 @@ flush: func() -> result<_, sql-error>;
 - **In a strict class**: it ships this event's writes so far if there are
   any (every earlier event was acknowledged before this one started),
   or returns `ok` at once.
-- **Nothing pending**: `ok` at once.
+- **Nothing pending**: `ok` at once, with no request, once the captured
+  database was found to be the head's (amended 2026-12-25).
 - **During a drain or a move**: the hand-over job runs after queued
   events (ADR 0014), so a flush inside an event completes before it. A
   hold that lapses meanwhile makes the upload `Late`: `internal`, and
@@ -1479,3 +1484,36 @@ per mode ([strict](../../bench/results/2026-11-16-57b76c2-soak-ovh-bhs-3vps-2h-s
 evidence for section 3's bound (the segment in flight plus the uncaptured
 commits, `2r + e` with a healthy bucket), not a proof of it; durable p50 and p99 78.8 ms and 999 ms strict, 76.8 ms and 920 ms
 batched. The docs state section 3's bound.
+
+## Amendment of 2026-12-25: nothing to capture is not yet nothing to ship
+
+Section 2 says that a capture is never cut half-way, and for a batched
+hold it is not: the capture, its encoding and the hand-off to the uploader
+are one step on the database's worker. A strict hold's capture was not such
+a step. The worker captured, which moves the capture's position on, and the
+event took the result to upload it. An event cut in between (its wall, its
+lease, a clean stop) left a commit that was captured and in no upload. The
+next capture found nothing, and nothing was taken for all is durable: later
+events read the commit, a `flush` that wrote nothing itself answered `ok`,
+and a failover lost it. Every version since 0.1.0 has it; before 0.5.0 only
+an `exec-durable` that changed nothing could promise such a commit.
+
+A capture that finds nothing is now answered `ok` only if the database's
+checksum at the captured position is the head's. Any other stops
+replication: the actor is given up and restored from the bucket. The lost
+commit goes with it, openly: its event ended without an answer that calls it
+durable, and no later event ran on it. The check is made where a capture is
+shipped (`Replica::ship_captured`), so at a `flush`, at an `exec-durable`
+and at every event's end. It covers any way to lose a capture, not only this
+one, and costs a comparison of two numbers. A batched hold makes the same
+check where it finds nothing to flush, and at its barrier.
+
+Keeping the changes with the database until their upload ended was the other
+way. It would keep the commit of an event that was cut, which nothing
+promises, and needs every caller to say when it is done with them; one that
+forgot would be the same fault again.
+
+**Tests:** `tests/cluster/flush.rs`,
+`a_flush_cut_after_its_capture_never_makes_a_later_flush_lie`; the flush cut
+at every step on the real code in `actor/idle_state_tests.rs`; the same on
+the model, and without the comparison, in `sim/tests/madsim_batched.rs`.

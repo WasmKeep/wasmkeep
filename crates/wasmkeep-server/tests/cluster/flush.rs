@@ -178,3 +178,32 @@ async fn a_strict_event_runs_to_its_end_after_a_failed_durable_write() {
         r.body
     );
 }
+
+/// An event cut by its wall clock while its flush captures its write: the
+/// capture is made and its result reaches nobody. The write is then in the
+/// bucket, or gone openly with the actor's restore. It is never kept here,
+/// read by later events and told durable by a later flush, to be lost at a
+/// failover.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_cut_after_its_capture_never_makes_a_later_flush_lie() {
+    let p = pair(Duration::from_secs(1), Duration::from_secs(30)).await;
+    warmed(&p).await;
+    p.a.service
+        .hold_next_capture_for_tests(Duration::from_millis(1_500));
+    let r = send(p.a.addr, "POST", "/actor/t/x/flush?n=1", "").await;
+    assert_ne!(r.status, 200, "the event was not cut: {}", r.body);
+
+    // It writes nothing itself: what it reads, it says is durable.
+    let r = send_runnable(p.a.addr, "POST", "/actor/t/x/flush", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        r.body
+    );
+    let told = r.body.trim().strip_prefix("ok:").map(str::to_owned);
+    assert!(told.is_some(), "{}", r.body);
+    let r = b_answers(&p, "/actor/t/x/plain").await;
+    assert_eq!(r.node.as_deref(), Some("b"), "{}", r.body);
+    assert_eq!(Some(r.body.trim()), told.as_deref(), "lost at the failover");
+}
