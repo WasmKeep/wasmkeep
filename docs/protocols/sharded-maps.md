@@ -13,15 +13,26 @@ map) and [ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md) (resto
 The map is SDK code. It runs in the app's own actors. The host has one part in it: it
 tells an actor whether it was restored.
 
-**Two implementations.** Shards, keepers and directories can be written in Rust or in TypeScript.
-Both move ranges by the same steps. They differ in what they check before they serve or delete,
-and that matters after a restore. **This page describes the Rust classes, and says at each step
-what the TypeScript ones do instead.** Rust classes built with an SDK before 0.19 are to be treated
-as TypeScript ones.
+These rules hold for classes built with an SDK of 0.19 or later. A part of a map that was built with
+an older one is restored by [the older
+procedure](../deploy/backup-and-restore.md#with-classes-in-typescript-or-an-sdk-before-019).
 
-The shards and the keeper of a map are one class, so they are always written in one language. Two
-exceptions: the directory is a class of its own, and while a deploy reaches the nodes, one shard can
-run the old code and another the new.
+<!--
+How the parts about TypeScript are marked, so that they can go in one step: every block between
+"typescript: begin" and "typescript: end", and the last column of each table in which it is named
+"TypeScript". Nothing outside of these speaks of it. What a release will change is marked "0.19.1".
+-->
+
+<!-- typescript: begin -->
+> **TypeScript.** Shards, keepers and directories can also be written in TypeScript. They move ranges by the
+> same steps, but do not follow every rule of this page. Where they differ, a box like this one or a last
+> column says so, and [Classes in TypeScript](#classes-in-typescript) says what follows from it. Treat
+> Rust classes of an SDK before 0.19 in the same way.
+>
+> The shards and the keeper of a map are one class, so they are always in one language. The directory is a
+> class of its own. And while a deploy reaches the nodes, one shard can run the old code and another the
+> new: then only the checks that both sides know are made. Restore no part of a map meanwhile.
+<!-- typescript: end -->
 
 ## The actors
 
@@ -62,7 +73,7 @@ old map gets a refusal, never a wrong answer.
 A client tries again only after a shard's own refusal. It never repeats a call that failed in
 another way: that write may have been made, and nobody has said so.
 
-**The one rule for starting to serve (Rust):**
+**The one rule for starting to serve:**
 
 > A shard starts to serve a range, or serves it again, only if the keeper, asked in that
 > same event, says that the map names this shard for the whole of it, and that no change of
@@ -108,10 +119,11 @@ very transaction that makes it. The keeper has the note removed when the change 
 answer the keeper says: no change runs; this change runs; or not known. "Not known" counts as if one
 ran.
 
-**In TypeScript** no shard asks the keeper. A target opens, and a source serves again, by what their
-own rows say. Shard 0 serves everything from its first event. Without a restore that is enough: a
-target opens only when the source tells it to, after the commit. After one it is
-[not](#classes-in-typescript).
+<!-- typescript: begin -->
+> **TypeScript.** No shard asks the keeper. A target opens, and a source serves again, by what their own rows
+> say. Shard 0 serves everything from its first event. Without a restore that is enough: a target opens only
+> when the source tells it to, after the commit.
+<!-- typescript: end -->
 
 ## A change, step by step
 
@@ -126,35 +138,41 @@ The source drives it, from its alarm. Each step can be repeated.
 | 5. Seal | The source sends the last page, which may be empty. The target says that it has all. | The sealed copy, at the target, then the fact, at the source |
 | 6. `committed` | The keeper changes the directory's map. A move by `repair` has no such step: the map names the target already. | The map |
 | 7. `open` | The target serves | "Serving", at the target |
-| 8. `cleaning`, `finishing` | The source deletes the rows, 4,096 at a time, and the change ends | The end: at the source, the target, the keeper, in this order |
+| 8. `cleaning`, `finishing` | The source deletes the rows, 4,096 at a time. Then the change ends. | First `finishing`, at the source. Then the end: at the target, at the keeper, and last at the source |
 
 Steps 4 to 7 follow each other at once. While they run, nobody serves the range.
 
-**Where the two languages differ,** step by step:
+**The rules of each step:**
 
-| Step | Rust | TypeScript |
+| Step | The rule | TypeScript |
 | --- | --- | --- |
-| 1. `asked` | The same | The same |
+| 1. `asked` | The number of a request only rises | The same |
 | 2. Grant | Refused if the directory keeps no note of a change. The keeper stores the source's incarnation with the grant. | Neither |
-| 3. `copying` | A copy has a random name, and each page names the page before it. The target refuses a page that does not follow, one from an older incarnation of its source, and any page once it has begun to empty the copy. | The target compares the change, the round, the page's number and where it begins. The source starts the copy again if the target has a page or a round that it never sent. |
-| 4. No seal in time: the source serves again | It asks the keeper, notes "serving, but held", waits for the bucket, and asks once more. Only then it serves. | It notes the same, waits for the bucket, and serves. It asks nobody. |
-| 5. Seal | The same | The same |
-| 6. `committed` | The keeper reads the map: it must give the source the very entry that it asked for, and for a merge the same neighbour. The note goes into the map in the same transaction. A repeated `commit` is answered only if the map still holds the change. | The directory compares the map's version only. There is no note. A repeated `commit` gets the recorded answer. |
-| 7. `open` | `open` names the change, the range, the round and the last page. The target compares all of it with its copy, then asks the keeper, then serves. | `open` names the change and the round. The target compares these, and serves. |
-| 8. `cleaning` | Before each batch the source sends `open` again. It deletes **only** on `200`. | Before each batch the source sends `open` again. It deletes on `200`, **and on "that change has ended here"**. |
-| A cancel | The source serves again on the keeper's word. The target obeys a `drop` that left before the hold only if it is not held. | The source serves again at once. The target obeys. |
+| 3. `copying` | A copy has a random name, and each page names the page before it. The target refuses a page that does not follow, one from an older incarnation of its source, and any page once it has begun to empty the copy. The source notes the number of the last page that the target acknowledged to it. | The target compares the change, the round, the page's number and where it begins. The source *counts* the acknowledged pages, and not those that it learned of by asking. It starts the copy again if the target has a page or a round that it never sent. |
+| 4. The fence is given up: no seal in time, or a cancel | The source asks the keeper. It notes a new round, and what comes back to it as "serving, but held". It waits for the bucket, asks once more, and only then serves. What the map gives to others by now goes aside. | The same without the two questions |
+| 5. Seal | The seal is for one round. It counts only while the source is closed in that round. | The same |
+| 6. `committed` | The keeper reads the map: it must give the source the very entry that it asked for, and for a merge the same neighbour. The directory compares the version, and writes the note in the same transaction. The keeper then looks whether the map that comes back has the change. A repeated `commit` reads the map again. If the change is there no more, it is made again. | The directory compares the version. There is no note. The keeper looks at the map that comes back, as here. A repeated `commit` gets the recorded answer, and the map is not read. |
+| 7. `open` | `open` names the change, the range, the round and the last page. A target that is not open yet compares all of it with its copy, asks the keeper, and serves. One that is open compares, and asks nobody. | `open` names the change and the round. A target that is not open yet compares the round, and serves. One that is open compares only the source and the change. |
+| 8. `cleaning` | The source enters this step on `200` to `open`, and asks again before each batch. It deletes **only** on `200`. | It enters this step, and deletes, on `200` **and on "that change has ended here"** |
+| Emptying a copy (`drop`, `reset`) | The first deletion takes the seal away, in one transaction. Under the hold, the target obeys only a source that says that it is held too. | The seal goes with the last deletion. The target obeys. |
+
+Why the keeper looks at the map that comes back in step 6: the directory answers a number that it knows with
+the answer of that time. If the number was used before a restore, that is another change.
 
 **Why step 8 is so strict.** It can delete the only copy. "Ended" says only that the target knows
 this change no more. A change also ends by a cancel, or by a `repair` that set an incomplete copy
-aside. If the source, or the target, was restored, "ended" may speak of that. So a Rust source deletes nothing on
-it: it sets the rest of its rows aside, and the change ends. It does the same if the target opened
+aside. If the source or the target was restored, "ended" may speak of that. So the source deletes nothing
+on it: it sets the rest of its rows aside, and the change ends. It does the same if the target opened
 another copy, or if the map does not name the target. On any other answer it keeps its rows and asks
-again.
+again. (A source of an older SDK names less in its `open`. The target compares what is there.)
 
-A Rust target still answers a source that names less, and a TypeScript target ignores the rest of
-`open`. So while a deploy from one to the other reaches the nodes, only the checks that both sides
-know are made. Restore no part of a map then, or use
-[the older procedure](../deploy/backup-and-restore.md#with-classes-in-typescript-or-an-sdk-before-019).
+<!-- typescript: begin -->
+<!-- 0.19.1: the seal -->
+> **TypeScript, 0.19.0: a seal over a copy with rows missing.** A `drop` or a `reset` deletes 4,096 rows at a time,
+> and the target keeps its seal until the last batch. If the source stops in between, for example because it was
+> restored, a partly emptied copy stays marked as sealed. `repair` opens a sealed copy that the map names, and does not see that rows
+> are missing. So look at the target's rows before you trust a range that `repair` has opened there.
+<!-- typescript: end -->
 
 **What waits for the bucket.** Before one member tells another of a fact, or asks for something that
 rests on it, `storage.flush` must have said that the bucket has it. This is so in every class, also
@@ -173,15 +191,15 @@ then made again.
   between them would leave the target with the old value of a write that was acknowledged.
 - *The target applies each page once, in order.* The rows, the number, the id of the page and the seal
   are one transaction. The target's answer says how far the copy is. The source keeps its own note of
-  the last page that it tried, and compares.
+  the last page that it tried and of the last one acknowledged, and compares.
 - *A key leaves the list of changed keys only when the target names the page that carried it,* not on
   the page's number alone. Say a page with value A gets no answer. The key is written again, with B.
   The page arrives after all. The source builds the page again, now with B, under the same number,
   and the target skips it. By the number, the key would leave the list, and B would be lost.
 - *The source deletes only after the target answered its own `open`,* and asks again before each
   batch ([above](#a-change-step-by-step)).
-- *The source keeps the grant until its deletion is over and in the bucket.* If it ended earlier,
-  another change could bring rows back into a range that is still being deleted.
+- *The source keeps the grant until its deletion is over and in the bucket* (`finishing`). If it ended
+  earlier, another change could bring rows back into a range that is still being deleted.
 
 **A page** has at most 4,096 rows and 1 MiB, or one larger row alone.
 
@@ -197,24 +215,25 @@ Another node takes the actor, and the source's alarm goes on from the last durab
 
 | At | What can be lost | What happens then |
 | --- | --- | --- |
-| 1. `asked` | The answer to `start`, or the wish itself if the bucket did not have it yet | The caller does not know whether the change began. **Look at the status before you ask again.** `503 not durable` means the same: the change is noted, and may still run. |
+| 1. `asked` | The answer to `start`, or the wish itself if the bucket did not have it yet | The caller does not know whether the change began. **Look at the status of the source and of the keeper before you ask again,** not at `check`: it has no line for a change that is still asked for. `503 not durable` means the same: the change is noted, and may still run. If the crash came between the note and the alarm, the change waits until any request reaches the shard: that sets the alarm. |
 | 2. Grant | The keeper's answer | The source asks again with the same number, and gets the same answer. The copy and the list of changed keys begin in one transaction. |
-| 3. `copying` | A page, or its answer | The source asks the target how far it is, and goes on from there |
+| 3. `copying` | A page, or its answer | *The call failed:* the source asks the target how far it is, and goes on from there. *The source died:* it can go on from its own last note, and send a page with the same number and a new id. The target skips it if it has that number, and says which id it has. |
 | 4. `closed` | The fence, before the bucket had it | The range serves again. No last page had left, so this is safe. |
-| 5. Seal | The target's answer | The source asks, and finds the seal. If it had served again meanwhile, that seal is of an older round, and counts for nothing. |
+| 5. Seal | The target's answer | The source asks, and finds the seal. But if the 5 s are over first, it gives the round up before it asks. The seal is then of an older round, and counts for nothing. |
 | 6. `committed` | The keeper's or the directory's answer | The source stays closed and asks again. Only a clear "failed" undoes the change. Silence never does. |
 | 7. `open` | The target's answer, or the opening itself | The source stays closed, deletes nothing, and sends `open` again. A target that is open says so. |
-| 8. `cleaning` | A part of the deletion, or the answers to the end | Each further batch is asked for anew. The end is told again: to the target, then to the keeper. |
+| 8. `cleaning` | A part of the deletion | Each further batch is asked for anew |
+| 8. `finishing` | The answers to the end, or the source's own last note | The source tells the end again: to the target, then to the keeper. It may do so when the grant is free already, and another change runs. Both answer as before, and nothing else happens. |
 
 ### When something does not answer
 
 | Situation | What happens |
 | --- | --- |
-| No seal within 5 s of the fence | The source tries to serve the range again: as the table above says. This is a new **round**: a late seal of the old round counts for nothing. The 5 s say when it begins to try, not when it serves. |
+| No seal within 5 s of the fence | The source gives the fence up: [step 4](#a-change-step-by-step). This is a new **round**: a late seal of the old round counts for nothing. The 5 s say when it begins to try, not when it serves. |
 | After the seal | The source does not serve again by itself. The map may already name the target. |
-| The directory refuses the commit | The change is undone. In Rust, the source asks the map, then serves again. |
+| The directory refuses the commit | The change is undone, as by a cancel |
 | Writes come faster than the copy | `status` says `stalled` after 5 minutes. After an hour the source gives up. |
-| `cancel` | Accepted until the source has seen the seal. `200 cancelling` says that the cancel began. It does not wait for the bucket: if the source's node dies just then, the change may go on. Look at the status. |
+| `cancel` | Accepted until the source has seen the seal. A range that was closed serves again as in step 4. Then the target drops its copy, and the grant ends. `200 cancelling` says that the cancel began. It does not wait for the bucket: if the source's node dies just then, the change may go on. Look at the status. |
 
 These times are settings of the class (`close_budget_ms`, `stall_after_ms`,
 `give_up_after_ms`).
@@ -225,12 +244,11 @@ unavailable for as long. It is never served twice.
 
 ### What the keeper checks
 
-What a Rust keeper does. A keeper in TypeScript does only what the last column says.
-
 | Rule | Why | TypeScript |
 | --- | --- | --- |
 | **A grant** is refused if the directory keeps no note | Without the note, a restored shard could serve during a change | Granted |
-| **A commit** needs the map, read in that event, to give the source the very entry that it asked for, and for a merge the same neighbour. If the change is in the map already, it is simply answered. | After a restore the map's version can come again, with other entries | The version alone |
+| **A commit** needs the map, read in that event, to give the source the very entry that it asked for, and for a merge the same neighbour. If the change is in the map already, it is simply answered. | After a restore the map's version can come again, with other entries | The version, and the map that comes back |
+| **A repeated call** gets the first answer again: `begin` by its number and arguments, `commit` if the map still has the change, `end` always | An answer can be lost | The same, but `commit` from the record |
 | **A grant that ends without a commit,** because its source was put back or a `repair` ends it, is first *shut out* at the directory. The directory says whether the change was made. If not, it raises the map's version. | A `commit` of that change can still be on its way. It then meets a conflict. | The grant ends at once |
 | **An answer waits for the bucket** | What it rests on could be lost otherwise | The same |
 
@@ -239,7 +257,17 @@ shard or the keeper knows, and past the clock in milliseconds. A source sets the
 past the clock too. This matters if every actor that knew a number was put back: a later restore of
 one of them could then take a new change for its old one. The clock prevents it, as long as the
 clocks differ by less than the 31 s of a restore, and the map begins fewer than one change per
-millisecond on average. (A TypeScript keeper does not go past the clock.)
+millisecond on average.
+
+<!-- typescript: begin -->
+<!-- 0.19.1: the counters of a restored keeper -->
+> **TypeScript, 0.19.0: a number can come again.** A keeper that was restored has forgotten the changes and the shards
+> since that moment. `repair` raises its numbers, but **only if it has something else to do as well:** on a
+> clean report with nothing to do it returns at once, in both languages of `Admin`. Say a split and a merge
+> back are over, and the keeper is restored to before the split. The ranges agree, so `check` is clean. The
+> next split takes the same change number, and the same number for the new shard: a retired one, that has
+> seen this change end and refuses the copy. The numbers are not set past the clock either.
+<!-- typescript: end -->
 
 ## Reading and writing through a map
 
@@ -262,8 +290,12 @@ answer.
 
 ## A map that splits by itself
 
-Off by default, and only in a keeper written in Rust. With `Admin::auto(policy)` the keeper reads the size of every shard, and asks
-for one split or one merge as an operator would.
+Off by default. With `Admin::auto(policy)` the keeper reads the size of every shard, and asks for one split
+or one merge as an operator would.
+
+<!-- typescript: begin -->
+> **TypeScript.** A keeper in TypeScript runs no policy.
+<!-- typescript: end -->
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -333,8 +365,9 @@ be long over. So:
 
 > **A restored shard has its rows, and no right to act on them.**
 
-**This is so in Rust only.** A TypeScript shard goes on as its rows say: it serves what it served, and
-drives the change that it was in ([below](#classes-in-typescript)).
+<!-- typescript: begin -->
+> **TypeScript.** A shard goes on as its rows say: it serves what it served, and drives the change that it was in.
+<!-- typescript: end -->
 
 Every shard and the keeper store the incarnation that they last ran as. They compare it with
 the host's in every event, before anything else. If it is the same, that is all. If the host says
@@ -380,9 +413,9 @@ Else it waits. **It deletes nothing, and does not guess which copy is newer,** s
   now.
 
 **The restore sets an alarm.** A restored actor that nobody calls would not run, and the change
-would wait for it for ever. So the restore sets the actor's alarm to the moment of the restore,
-if it is a shard or a keeper and has no earlier alarm. The host knows them by their tables. A class of your own around
-the shard's handlers must set its own alarm again at each run.
+would wait for it for ever. So the restore sets the actor's alarm to the moment of the restore, if
+it is a shard or a keeper and has no earlier alarm. The host knows them by their tables. A class of
+your own around the shard's handlers must set its own alarm again at each run.
 
 **No new call may wait for its own caller.** An actor runs one event at a time. Two members that call
 each other and wait stand still for 30 s, and nobody refuses them. So a shard that was put back tells
@@ -391,7 +424,7 @@ the keeper, and never its partner. Three such pairs exist all the same
 
 ## A keeper or a directory that was put back
 
-A Rust keeper then is **not confirmed**. It answers `503` to `begin`, `commit`, `end`, and to every
+The keeper then is **not confirmed**. It answers `503` to `begin`, `commit`, `end`, and to every
 question about the map or a change. So no change begins, none is committed, and none ends. No shard
 starts to serve. What needs none of these answers goes on: shards that were not restored serve, a copy
 that runs sends its pages, and a source whose target is open deletes. **It is no hold.** Only `repair`
@@ -406,13 +439,15 @@ It is not confirmed if:
 - the map's version is below one that it has seen;
 - it was set up over a map that has already lived.
 
-**A directory that does not know the question** (in TypeScript, or older) is another case. A keeper
+**A directory that does not know the question,** since an older SDK built it, is another case. A keeper
 that was confirmed goes on answering, by the map's entries and version. But it begins no change there,
 and `repair` cannot confirm it there. `check` says `old-directory`. A restore of such a directory shows
 only if its version went back.
 
-**A keeper in TypeScript** has none of this. It never knows that it, or its directory, was put back. It
-answers, and counts on from the numbers that it has, until a `repair` raises them.
+<!-- typescript: begin -->
+> **TypeScript.** A directory in TypeScript is such a directory. A keeper in TypeScript has none of this: it never
+> knows that it, or its directory, was put back. It answers, and counts on from the numbers that it has.
+<!-- typescript: end -->
 
 **A map that has lived** has another version than 1, more than one entry, or a shard 0 that says
 so. The keeper does not ask shard 0, since shard 0 may be asking the keeper. So `setup` has two
@@ -430,7 +465,7 @@ or `*`. Set it by a deploy, never in one node's own file: a node without it woul
 | A shard's own next step of a change | Not taken, and looked at again every 10 s. Except a move that `repair` started or took over. |
 | The deletion of expired rows | Not done |
 | `status`, `inspect`, the steps of `repair`, `clear_aside` | Served |
-| The calls of a change that another shard makes | Served. A Rust shard refuses a `reset` or a `drop` that does not say that its source is held too. A TypeScript shard obeys it. |
+| The calls of a change that another shard makes | Served. But a `reset` or a `drop` must say that its source is held too. |
 | The keeper | Is never held. A policy stops. |
 
 **The hold does not take back a call that has left.** Wait 31 s after it reached every node, before you
@@ -442,10 +477,12 @@ that serve nothing any more.
 
 When it says clean, **this holds:** the keeper, the map and all these shards answered. Every range is
 served by the shard that the map names and by no other, or is in a change that a line names. No change
-and no grant is left over that no line names.
+that has a grant, and no grant, is left over that no line names, with one exception.
 
 **This does not follow from it:**
 
+- *That no change is about to begin.* A source that still asks for its grant has no line. Nor has the
+  keeper's grant for it, if only the answer was lost. Ask `status` of the source and of the keeper.
 - *That it saw every shard.* A number that is too low shows only if the map, or its note, names a
   higher shard. If both were restored to before that shard existed, nothing says so, and it can have
   the only current rows.
@@ -454,7 +491,6 @@ and no grant is left over that no line names.
 - *That nothing is left to do.* A clean report can have rows aside (`aside`), shards that wait for the
   map's word (`waits`), a change that goes on after the hold (`change`), shards that are not held
   (`not-held`) and a directory of the older kind (`old-directory`). Read the lines.
-- With TypeScript shards: *that no shard was put back.*
 
 It says nothing of rows that only a history or an export has.
 
@@ -464,12 +500,12 @@ shard above the highest number, or if a range is `lost` or `stale`.
 
 *While the keeper is not confirmed,* it does this first:
 
-1. Every shard that serves what the map gives to another sets that range aside, and leaves the change
-   that it is in there.
-2. It reads everything again. Then it confirms the keeper, in one transaction: the numbers are raised,
-   and the keeper stores the map's version and the directory's incarnation. The keeper refuses if the
-   map, the directory or the keeper itself is not the one that was read. An old note of a change that no shard is in
-   goes.
+1. Every shard that serves what the map gives to another sets that range aside, and leaves the
+   change that it is in there.
+2. It reads everything again. Then it confirms the keeper, in one transaction: the numbers are
+   raised, and the keeper stores the map's version and the directory's incarnation. The keeper
+   refuses if the map, the directory or the keeper itself is not the one that was read. An old note
+   of a change that no shard is in goes.
 3. The restored shards come back by themselves, since the keeper answers now.
 
 **Not the other way round.** As soon as the keeper is confirmed, a restored shard may serve what the
@@ -481,21 +517,34 @@ to the right one, by the steps of a change, if that one has nothing there. If it
 range goes aside. A move can be `blocked` by rows aside: `repair` then returns the report, and the
 operator has to clear them.
 
-*In TypeScript* the keeper only raises its numbers, and the shards obey each step without asking the
-keeper.
+**A change that `repair` ends is ended at the source first.** The source forgets it, without a word
+to the target. Then the target's copy goes aside, and at last the grant ends. If `repair` is cut off
+in between, nothing commits, opens or deletes, and `check` is not clean. The other way round, an
+older source would be left beside a target that says "ended", take that for "opened", and delete the
+only rows that anybody serves. (One case is the other way round: a source whose range serves again,
+but is still held. It only copies, so nothing is committed.)
+
+**`repair` can return a report that is not clean,** when its next plan would be the same as the last. What is
+left is the operator's. **Keep the hold until `check` is clean.**
+
+<!-- typescript: begin -->
+> **TypeScript.** The keeper only raises its numbers ([not always](#what-the-keeper-checks)), and is never "not
+> confirmed". The shards obey each step, compare no incarnation, and do not ask the keeper. A clean report
+> does not say that no shard was put back.
+<!-- typescript: end -->
 
 **The list of rows that the map leaves behind.** Before the steps of each round, and once more
 before it returns, `repair` compares: for each range, the shard that the map names, with every other
-that has rows there. It counts the keys that the named shard lacks, has under a lower version, or has
-under the same version with another value or another expiry. If there are any, it stops (`Error::Newer`), shows the counts
-and at most 100 keys for each range, and goes on only when it is called again with that list
-(`repair_accepting`). The last comparison is made however the rounds end, also if the hold was lifted
-meanwhile: only then can a client have written.
+that has rows there. It counts the keys that the named shard lacks, has under a lower version, or
+has under the same version with another value or another expiry. If there are any, it stops
+(`Error::Newer`), shows the counts and at most 100 keys for each range, and goes on only when it is
+called again with that list (`repair_accepting`). The last comparison is made however the rounds
+end, also if the hold was lifted meanwhile: only then can a client have written.
 
 > **What you accept is a range, not the keys that you saw.** The list is compared by the two shards,
 > the incarnation of each, and the range. Neither keys nor counts nor values are. The keeper keeps
-> it, and `repair` does not stop again for this pair, or for a part of this range, until one of the two
-> is put back. So export and compare first, every key and not only those shown.
+> it (the last 200), and `repair` does not stop again for this pair, or for a part of this range, until one
+> of the two is put back. So export and compare first, every key and not only those shown.
 
 The list leaves out:
 
@@ -504,7 +553,7 @@ The list leaves out:
 - keys that have expired, and keys with the same content under another version;
 - **a key that has a higher version on the named shard, though its last write was at the other one.** Each
   shard counts its own versions;
-- a pair in which one shard runs TypeScript or an older SDK. `Admin::advice` names these ranges (`Not
+- a pair in which one shard runs an older SDK. `Admin::advice` names these ranges (`Not
   compared`), and so does `repair` if it stops for others. **A `repair` that does not stop says nothing
   of them.** Ask for the advice of its report too.
 
@@ -513,20 +562,35 @@ So an empty list, or one that you accepted, does not say which write came last. 
 
 **Each step is for one incarnation.** A step at a shard carries the one that was read, if that shard
 said one. A shard that was put back since refuses it, and `repair` plans again. `abandon`, at the
-keeper, names the change instead. A TypeScript shard compares nothing.
+keeper, names the change instead.
 
-**`clear_aside`** works on a held map, on one range of one shard (Rust shards only: a
-TypeScript shard does not know the call, and keeps the rows).
+**`clear_aside`** works on a held map, on one range of one shard. Do not leave rows aside for long:
+a later change that would bring the range back, an automatic merge too, stops there.
 
 | | `Drop`: the rows are deleted | `Reopen`: they are served again |
 | --- | --- | --- |
 | Allowed if | The shard that the map names serves all of the range, and `check` is clean. Or the rows are what blocks a change whose source has the range whole. Or the copy was never opened, and another shard serves all of the range. | No other shard serves any of it. The map names this shard, or every other copy was never opened. |
-| Compared with what you saw | The shard's incarnation, and the number of rows: not more than you say | |
+| Compared with what you saw | The shard's incarnation, and the number of rows: not more than you say | **Nothing** |
 | Asked again at the shard | Before each batch of 4,096: is each shard that serves the range still the incarnation that was read? | The keeper. If the map names another: every shard, whether it serves any of it. |
 | A copy that was never opened | | May lack rows. It is reopened only if no other shard has a range over it, in any state. |
 
 Why `Drop` asks before each batch: a shard that serves the range could be put back meanwhile, to a
 moment when it lacks just the rows that are deleted here.
+
+**What this does not protect against:**
+
+- *A `Reopen` that arrives late.* It names no incarnation. If the shard was restored meanwhile, and has rows
+  aside in the same bounds, those are served, if the checks of that moment pass.
+- *A restore of a source that serves nothing.* `Drop` asks again only the shards that serve the range. If the
+  rows blocked a change, the source that has the range whole is fenced, and is not asked.
+
+So while you clear a range, restore nothing, and wait 31 s before you do.
+
+<!-- typescript: begin -->
+> **TypeScript.** A shard does not know the call, and keeps the rows aside. As the shard that *serves* the range
+> it says no incarnation, so `Drop` cannot see that it was restored. The list of rows leaves out every pair
+> with such a shard.
+<!-- typescript: end -->
 
 **An older map over healthy shards.** If only the directory was put back, `repair` would keep the older
 map and take good ranges out of service. If the reports show that a shard had its range from a later
@@ -543,17 +607,17 @@ before you clear anything, and before you lift the hold.
 Another actor may be restored after it said something. So everything that one keeps of another is
 compared by something that a restore does not bring back, or it is not kept.
 
-| Who keeps what | Compared by (Rust) | In TypeScript |
+| Who keeps what | Compared by | TypeScript |
 | --- | --- | --- |
 | Any: who it is itself | The host's incarnation | Not compared |
 | A shard: whom the map names | Not kept. Asked in the event. | Not asked |
-| A source: how far its target is | The target's answer, against the source's own note of its last page | The same |
-| A source: that its target has the copy, before it deletes | `200` to an `open` that names the copy: change, range, round, last page | Change and round; or "ended" |
+| A source: how far its target is | The target's answer, against the number of the last page acknowledged to it. Fewer: the copy starts again. | The same against a *count* of the acknowledged pages, which can be too low. Then a target put back by one page goes unseen. |
+| A source: that its target has the copy, before it deletes | `200` to an `open` that names the copy: change, range, round, last page | `200` to an `open` for the change, or "ended" |
 | A target: its source | The incarnation, with each call of the change. One older than the last heard, in the same scope, is refused. | The source's name |
 | A shard: the changes it has seen and ended | Their numbers | The same |
 | The keeper: the directory | The incarnation, and the version | Not compared |
 | The keeper: the source of its grant | The incarnation, stored with the grant | The source's name |
-| The keeper: the map that a change was asked for | The version **and** the entries | The version |
+| The keeper: the map that a change was asked for | The version **and** the entries | The version, then the map that comes back |
 | `repair`: every shard, the keeper, the directory | The incarnation, in the steps that change them | Not compared |
 | The operator: the list of rows that was accepted | The incarnations of both shards, and the range | Not kept |
 | A client: its copy of the map | Only a hint. The shard decides. | The same |
@@ -566,7 +630,7 @@ These rules guard a deletion, and stay for that reason:
 - a target refuses an older incarnation of its source;
 - a `reset` names the copy that it empties, a page names the page before it, `open` names the last page;
 - a target that begins to empty a copy takes its seal away in the same transaction, so that a copy
-  with rows missing is never opened;
+  with rows missing is never opened, by its source or by `repair`;
 - "ended" proves nothing to a source that cleans.
 
 **A copy's name is no protection against a restore of the target.** The name is in the database, and
@@ -588,8 +652,8 @@ most, as if there were no answer, and is made again.
 
 ### Calls that arrive late
 
-For Rust. The fields that name a copy may be missing, from a caller of an older SDK or in TypeScript.
-Such a call is served, and compared by what it has.
+The fields that name a copy may be missing, from a caller of an older SDK. Such a call is served, and
+compared by what it has.
 
 | The late call | Why it does no harm |
 | --- | --- |
@@ -603,7 +667,9 @@ Such a call is served, and compared by what it has.
 | `open` | It names the last page of the copy |
 | `drop` | It names **only the change**. It deletes a copy that was not opened, from the very source that sends the `drop`, and never what is open or aside. Under the hold it must say that its source is held too. |
 | Any of these four, from before a restore of the source | Refused, once the target has heard the source's later incarnation. Before that, only the wait of 31 s protects. |
-| `raise`, a step of `repair`, `aside` | Only under the hold, and only for the incarnations that were read |
+| `raise`, a step of `repair`, a `Drop` | Only under the hold, and only for the incarnations that were read |
+| `abandon` | Only under the hold. It names a change, whose number does not come again. |
+| A `Reopen` | Only under the hold. It names no incarnation: [see there](#holding-checking-repairing). |
 
 ## The bytes
 
@@ -618,6 +684,33 @@ ignores what follows the fields that it knows.** Another meaning needs a `v2`.
   sent `x-wasmkeep-shard-hint: 1` and the shard knows it.
 - An answer about a key that was served has the header `wasmkeep-shard-version`: the version of the range
   that served it.
+
+**The calls between the members,** all under that path. An operator's calls are in
+[Key-value and queues](../kv-and-queues.md#a-store-on-a-map-preview).
+
+| From, to | Call | What it asks |
+| --- | --- | --- |
+| Source, keeper | `begin` | A grant, for a numbered request |
+| Source, keeper | `commit` | The change of the map |
+| Source or target, keeper | `end` | The end of the grant. From a target only if its source was put back. |
+| Shard, keeper | `named` | Whom the map names for a range, and whether a change runs |
+| Target, keeper | `fate` | What became of a change: ended, granted, committed, or committed and its source put back |
+| Source, target | `page`, `progress` | Take this page; how far are you? |
+| Source, target | `open`, `done` | Serve this copy, or say that you do; the change is over |
+| Source, target | `reset`, `drop` | Empty the copy, to begin again or for good. 4,096 rows for each call. |
+| `repair`, shard; that shard, the named shard | `beside`; `have` | Compare your rows with that shard; what do you have of these keys? The content is sent, not a digest: no SDK carries a strong one. |
+| A shard that clears a range, every other | `inspect` | Which ranges, and which incarnation? |
+
+The keeper calls the directory under `wasmkeep-directory/v1/`: `create`, `split`, `merge` and
+`entries`. And four calls about [the note](#who-may-serve): `named` (the map, its note and the
+incarnation), `note` and `settle` (write it, take it out), and `fence` (shut a change out). Only the
+map's owner may make these four.
+
+<!-- typescript: begin -->
+> **TypeScript.** Unknown there, and answered with `404`: at a shard `beside`, `have`, `aside` and `middle`; at a
+> keeper `named`, `fate`, `accept`, `auto` and `policy`; at a directory `named`, `note`, `settle` and
+> `fence`.
+<!-- typescript: end -->
 
 The vector files hold examples that every SDK must read and write alike. They do not cover every
 message. They are in `crates/wasmkeep-sdk/src/shard/`:
@@ -643,7 +736,7 @@ message. They are in `crates/wasmkeep-sdk/src/shard/`:
 
 ## Failure cases
 
-The model runs the real handlers of shards and keeper, in Rust, over simulated storage, calls and
+The model runs the real handlers of shards and keeper over simulated storage, calls and
 time. It is in `crates/wasmkeep-sdk/src/shard/model*.rs`. "Node" marks a test on real nodes.
 
 What these tests show, and what not:
@@ -725,34 +818,48 @@ hold that has not reached every node are not in it.
 - **The policy sees size only,** not load. An automatic split takes a map out of the `Shape(n)` route.
 - **A range moved outside `setup`** costs a front that uses `Shape(n)` three calls, for good.
 
+<!-- typescript: begin -->
 ### Classes in TypeScript
 
 A shard, a keeper or a directory written in TypeScript does not compare incarnations. As long as
-nothing is restored, its changes are as safe as in Rust. After a restore:
+nothing is restored, its changes keep every row, as in Rust. After a restore:
 
-- **Two shards may serve the same keys,** and nothing notices: the restored one goes on serving what its
-  rows say.
-- **A source may delete the only copy.** It takes "that change has ended here" for "my target has the
-  rows" ([step 8](#a-change-step-by-step)). While `check` says `lost`, keep the hold.
-- **A target may open an old copy,** since it asks nobody.
-- **The numbers of the keeper may come again,** until a `repair` raises them.
+- **Two shards may serve the same keys,** and nothing notices: the restored one goes on serving what
+  its rows say.
+- **A source may delete the only copy.** It takes "that change has ended here" for "my target has
+  the rows" ([step 8](#a-change-step-by-step)). While `check` says `lost`, keep the hold.
+- **A target may open an old copy,** since it asks nobody. <!-- 0.19.1 -->`repair` may open one with
+  rows missing, if a deletion of it was cut off ([0.19.0](#a-change-step-by-step)).
+- **A changed key may be missing in the copy.** If the target is put back by one page in the middle
+  of a change, the source may not see it ([step 3](#a-change-step-by-step)).
+- **The numbers of the keeper may come again.** <!-- 0.19.1 -->A clean `repair` does not prevent it
+  ([0.19.0](#what-the-keeper-checks)).
 - `repair` compares no keys with such a shard, and nobody can clear what it has aside.
 
 What protects such a map is the older procedure. All of it, in this order:
 
 1. Hold the map, and wait 31 s.
-2. Restore **one** actor, to a quiet moment after the last change that moved its rows.
-3. Wait until it answers. Run `check`, then `repair`, **even if `check` is clean.**
-4. Only then the next actor, after another 31 s.
-5. Lift the hold when `check` is clean.
+2. Choose a moment at least 31 s from any begin or end of a change, and **after** the last change
+   that moved this shard's rows. Restore **one** actor to it.
+3. Wait until it answers. Run `check`, then `repair`, **even if `check` is clean,** until `repair`
+   has nothing left to do **and `check` is clean again.**
+4. **Restore no other actor before that.** `repair` can end with a report that is not clean. If it
+   stays so, keep the hold. The only restore that is allowed then is of the same actor, to another
+   such moment. Why: with two parts put back before `check` is clean, an old copy on one can hide that
+   another has the only new one. `repair` then deletes the new one, and `check` is clean.
+5. Wait another 31 s before any next restore, that of the same actor too.
+6. Lift the hold only when `check` is clean, and run `check` once more after that.
 
-The details, and why one at a time, are in
+The details are in
 [Back up and restore](../deploy/backup-and-restore.md#with-classes-in-typescript-or-an-sdk-before-019).
 `wasmkeep actor restore` asks for `--accept-old-rows` there.
 
 `Admin` in TypeScript makes the same calls as in Rust, and its `check`, `repair` and advice follow this
 page. Over Rust classes that is all of it. It cannot add the checks that TypeScript actors do not
-make. A keeper written in TypeScript runs no policy.
+make.
+<!-- typescript: end -->
+
+### SDKs without these classes
 
 The SDKs for Go, Python, C and Zig have `check` and `repair` at most, and refuse to repair where a
 keeper is not confirmed.
