@@ -14,9 +14,11 @@
 // answers 16 MiB, for a caller that leaves after the head. GET /throw
 // throws an object with a secret field, which no answer may show.
 //
-// /sdk/... is the behaviour script of every SDK (script.ts).
+// /sdk/... is the behaviour script of every SDK (script.ts), and /pg/... its
+// PostgreSQL questions (pg.ts).
 
 import { defineActor, http, storage } from "@wasmkeep/sdk";
+import { answer } from "./pg";
 import { fill, script } from "./script";
 
 /** The query's values of `name`, decoded. */
@@ -53,6 +55,7 @@ export default defineActor({
   fetch(req) {
     const [path, query] = req.path.split("?");
     if (path.startsWith("/sdk/")) return script(req, path.slice(5), (query ?? "").slice("url=".length));
+    if (path.startsWith("/pg/")) return answer(path.slice(4), query ?? "");
     if (req.method !== "GET") return { status: 404, body: "GET only\n" };
     if (path === "/count") return String(++count);
     if (path === "/large") return new Uint8Array(16 * 1024 * 1024);

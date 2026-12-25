@@ -539,6 +539,9 @@ pub fn fetchAll(requests: []const FetchRequest, out: []Fetched) void {
 /// kv.zig.
 pub const kv = @import("kv.zig");
 
+/// PostgreSQL (ADR 0032); add the C SDK's `wasmkeep_connect.c` to the build.
+pub const pg = @import("pg.zig");
+
 /// Files (ADR 0030).
 pub const blobs = @import("blobs.zig");
 

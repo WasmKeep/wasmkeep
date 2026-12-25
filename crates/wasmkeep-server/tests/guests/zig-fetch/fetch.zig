@@ -14,6 +14,7 @@
 const std = @import("std");
 const wk = @import("wasmkeep");
 const files = @import("files.zig");
+const pg = @import("pg.zig");
 const script = @import("script.zig");
 
 pub const init = script.init;
@@ -106,6 +107,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     const q = std.mem.indexOfScalar(u8, req.path, '?');
     const path = if (q) |i| req.path[0..i] else req.path;
     const query = if (q) |i| req.path[i + 1 ..] else "";
+    if (std.mem.startsWith(u8, path, "/pg/")) return pg.answer(path[4..], query);
     if (files.serve(req, path, query)) |r| return r;
     if (!std.mem.eql(u8, req.method, "GET")) return wk.reply(404, "GET /fetch?url=...\n", .{});
     if (std.mem.eql(u8, path, "/fetch")) {

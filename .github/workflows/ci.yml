@@ -872,6 +872,19 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
+    services:
+      # For the connectors' clients (tests/connect_langs.rs).
+      postgres:
+        image: postgres:18.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: langs-test
+          POSTGRES_DB: langs_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d langs_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       WASMKEEP_REQUIRE_LANGS: "1"
     steps:
@@ -1094,6 +1107,12 @@ jobs:
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
         run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/sdk_keeps_files/)'
+      # The PostgreSQL client of each language against the service above, and
+      # the example in Rust and TypeScript.
+      - name: PostgreSQL from every language
+        env:
+          WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:langs-test@localhost:5432/langs_test
+        run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --locked
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
       # runner's few cores push over.

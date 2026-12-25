@@ -53,6 +53,7 @@ CC=${CC:-$WASI_SDK/bin/clang}; SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
 "$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug \
   -Wl,--stack-first -Wl,-z,stack-size=1048576 -Igen -Isdks/c \
   app.c sdks/c/wasmkeep.c sdks/c/wasmkeep_kv.c sdks/c/wasmkeep_wire.c sdks/c/wasmkeep_workflow.c sdks/c/wasmkeep_patterns.c \
+  sdks/c/wasmkeep_connect.c \
   gen/actor.c gen/actor_component_type.o -o actor.wasm
 wasmkeep serve --actor hits=actor.wasm
 ```
@@ -88,6 +89,7 @@ same with 64 KiB and with 1 MiB.
 | `wk_env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](../../docs/reference/api.md#interface-env)), or `NULL`; kept for the instance's life |
 | `wk_self_address()` | This actor's `wk_address` (`tenant`, `class_name`, `name`; NUL-terminated, kept for the instance's life) |
 | `wk_blobs_put`, `wk_blobs_get`, `wk_blobs_head`, `wk_blobs_delete`, `wk_blobs_list`, `wk_blobs_list_all`, `wk_blobs_link_download`, `wk_blobs_link_upload` | [Files](../../docs/files.md); on failure `wk_error_kind()` is `conflict`, `unavailable`, ... |
+| `wk_pg_query`, `wk_pg_exec`, `wk_pg_batch`, `wk_pg_begin` (`wk_pg_tx_query`, `wk_pg_tx_exec`, `wk_pg_commit`, `wk_pg_rollback`, `wk_pg_close`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app ([`wasmkeep_connect.h`](wasmkeep_connect.h)); on failure `wk_pg_last_error()` has the SQLSTATE and says if a retry is safe |
 | `wk_flush()` | Returns once everything committed so far is durable; false on failure (then `wk_error_kind()`) |
 | `wk_delete_self()`, `wk_delete_self_durable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (false on failure) |
 | `wk_now_ms()` | |

@@ -66,6 +66,17 @@ def _componentize_py_available():
     _componentize_py_available() and shutil.which("wasm-tools"), "needs componentize-py and wasm-tools"
 )
 class Built(unittest.TestCase):
+    def _imports_of(self, uses):
+        """What an app imports whose module `kept` runs this statement late."""
+        with tempfile.TemporaryDirectory() as app:
+            with open(os.path.join(app, "main_app.py"), "w") as f:
+                f.write("import kept\nfrom wasmkeep import Actor\n\nWitWorld, IncomingHandler = Actor.exports()\n")
+            with open(os.path.join(app, "kept.py"), "w") as f:
+                f.write(f"def late():\n    {uses}\n")
+            found = self._imports("main_app", app)
+        ours = ("import wasmkeep:actor/blobs", "import wasmkeep:connect/")
+        return sorted(i.split("/")[1].split("@")[0] for i in found if i.startswith(ours))
+
     def _imports(self, app, directory):
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "out.wasm")
@@ -78,19 +89,14 @@ class Built(unittest.TestCase):
         self.assertIn("import wasmkeep:actor/storage@0.2.0;", imports)
         return imports
 
-    def test_a_component_without_files_imports_none(self):
-        # So it links on a node of any release (ADR 0030).
-        self.assertNotIn("import wasmkeep:actor/blobs@0.2.0;", self._imports("app", _COUNTER))
-
-    def test_a_component_with_files_in_a_module_of_its_own_imports_them(self):
-        with tempfile.TemporaryDirectory() as app:
-            with open(os.path.join(app, "main_app.py"), "w") as f:
-                f.write("import kept\nfrom wasmkeep import Actor\n\nWitWorld, IncomingHandler = Actor.exports()\n")
-            with open(os.path.join(app, "kept.py"), "w") as f:
-                f.write("def late():\n    from wasmkeep import blobs\n\n    return blobs.head('k')\n")
-            imports = self._imports("main_app", app)
-        self.assertIn("import wasmkeep:actor/blobs@0.2.0;", imports)
-        self.assertFalse([i for i in imports if "wasmkeep:connect" in i])
+    def test_a_component_imports_the_files_and_connectors_it_uses_and_no_more(self):
+        # So one that uses none links on a node of any release (ADR 0030).
+        self.assertEqual(self._imports_of("pass"), [])
+        self.assertEqual(self._imports_of("from wasmkeep import blobs"), ["blobs"])
+        self.assertEqual(self._imports_of("import wasmkeep.pg"), ["postgres", "types"])
+        self.assertEqual(
+            self._imports_of("from wasmkeep import pg_transactions"), ["postgres", "postgres-transactions", "types"]
+        )
 
 
 if __name__ == "__main__":

@@ -880,7 +880,7 @@ One statement that returns rows, on a pooled connection.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::query` | `pg.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::query` | `pg.query` | `pg.query` | `pg.Query` | `wk_pg_query` | `wk.pg.query` |
 
 ### `exec`
 
@@ -892,7 +892,7 @@ One statement that returns no rows; returns the rows changed.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::exec` | `pg.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::exec` | `pg.exec` | `pg.exec` | `pg.Exec` | `wk_pg_exec` | `wk.pg.exec` |
 
 ### `batch`
 
@@ -905,7 +905,7 @@ between them: all kept, or none. One outcome per statement.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::batch` | `pg.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::batch` | `pg.batch` | `pg.batch` | `pg.Batch` | `wk_pg_batch` | `wk.pg.batch` |
 
 ## Interface `connect/postgres-transactions`
 
@@ -948,7 +948,7 @@ One statement that returns rows, inside the transaction.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::query` | `Transaction.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::Transaction::query` | `Transaction.query` | `Transaction.query` | `pg.Transaction.Query` | `wk_pg_tx_query` | `wk.pg.Transaction.query` |
 
 ### `transaction.exec`
 
@@ -961,7 +961,7 @@ returns the rows changed.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::exec` | `Transaction.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::Transaction::exec` | `Transaction.exec` | `Transaction.exec` | `pg.Transaction.Exec` | `wk_pg_tx_exec` | `wk.pg.Transaction.exec` |
 
 ### `transaction.commit`
 
@@ -975,7 +975,7 @@ error aborted) means nothing was kept.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::commit` | `Transaction.commit` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::Transaction::commit` | `Transaction.commit` | `Transaction.commit` | `pg.Transaction.Commit` | `wk_pg_commit` | `wk.pg.Transaction.commit` |
 
 ### `transaction.rollback`
 
@@ -987,7 +987,7 @@ Rolls back, and returns the connection to the pool.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::rollback` | `Transaction.rollback` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::Transaction::rollback` | `Transaction.rollback` | `Transaction.rollback` | `pg.Transaction.Rollback` | `wk_pg_rollback` | `wk.pg.Transaction.rollback` |
 
 ### `begin`
 
@@ -1000,7 +1000,7 @@ the wait for a connection and the `BEGIN`.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::begin` | `pg.begin` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `pg::begin` | `pg.begin` | `pg_transactions.begin` | `pg.Begin` | `wk_pg_begin` | `wk.pg.begin` |
 
 ## Interface `connect/redis`
 

@@ -19,7 +19,12 @@
 //!   kept in a global, past the event), `kept SQL` (`exec` on the kept
 //!   one), `sleep MS`, `trap`; answers one line per step
 //!
+//! - `GET /pg/QUESTION?TABLE`: what every SDK's client must answer alike
+//!   ([`langs`])
+//!
 //! Every error answers `error: ` and its `Debug` form.
+
+mod langs;
 
 use wasmkeep_sdk::Actor;
 use wasmkeep_sdk::front::bindings::wasmkeep::connect::postgres::{
@@ -251,7 +256,10 @@ impl http::Guest for PgActor {
                 let plain = query_param(&full, "p").unwrap_or_else(|| "main".into());
                 script(&body, &binding, &plain, options)
             }
-            _ => "unknown route".to_owned(),
+            _ => match path.strip_prefix("/pg/") {
+                Some(question) => langs::answer(question, full.split_once('?').map_or("", |q| q.1)),
+                None => "unknown route".to_owned(),
+            },
         };
         http::respond(out, 200, "text/plain", format!("{answer}\n").as_bytes());
     }

@@ -84,6 +84,8 @@ const char *wk_error(void);
  * (wk_http_fetch): fetch. WebSocket messages: unknown-connection,
  * backpressure. */
 const char *wk_error_kind(void);
+/* (For this SDK's other files.) Sets both. `kind` must be a literal. */
+void wk_set_error_(const char *kind, const char *message);
 
 /* Runs a statement that returns no rows. Returns the rows changed, or -1
  * (see wk_error). */
@@ -514,6 +516,9 @@ bool wk_blobs_link_upload(wk_bytes key, uint64_t size, wk_bytes content_type, ui
 }
 #endif
 
+/* External databases (ADR 0032): wasmkeep_connect.c, in the build only of an app
+ * that uses one. */
+#include "wasmkeep_connect.h"
 /* The workflow client (ADR 0019): wasmkeep_workflow.c. */
 #include "wasmkeep_workflow.h"
 /* The scaling patterns' callers (ADR 0040, 0047, 0049): wasmkeep_patterns.c,

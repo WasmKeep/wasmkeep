@@ -15,7 +15,7 @@ mkdir -p gen
 wit-bindgen c "$WIT" --world actor --out-dir gen >/dev/null
 $ZIG translate-c -target wasm32-wasi -lc -I gen -I "$SDK/c" "$SDK/c/wasmkeep.h" > gen/wasmkeep_c.zig
 $ZIG build-exe -target wasm32-wasi -fno-entry -mexec-model=reactor -rdynamic -O ReleaseSmall --stack 1048576 \
-  -lc -I gen -I "$SDK/c" "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" "$SDK/c/wasmkeep_patterns.c" gen/actor.c gen/actor_component_type.o \
+  -lc -I gen -I "$SDK/c" "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" "$SDK/c/wasmkeep_patterns.c" "$SDK/c/wasmkeep_connect.c" gen/actor.c gen/actor_component_type.o \
   --dep wasmkeep -Mroot=fetch.zig \
   --dep wasmkeep_c -Mwasmkeep="$SDK/zig/wasmkeep.zig" \
   -Mwasmkeep_c=gen/wasmkeep_c.zig \

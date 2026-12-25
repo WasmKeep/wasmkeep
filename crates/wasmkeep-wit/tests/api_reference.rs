@@ -29,10 +29,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::query",
             "pg.query",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "pg.query",
+            "pg.Query",
+            "wk_pg_query",
+            "wk.pg.query",
         ],
     ),
     (
@@ -40,10 +40,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::exec",
             "pg.exec",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "pg.exec",
+            "pg.Exec",
+            "wk_pg_exec",
+            "wk.pg.exec",
         ],
     ),
     (
@@ -51,10 +51,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::batch",
             "pg.batch",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "pg.batch",
+            "pg.Batch",
+            "wk_pg_batch",
+            "wk.pg.batch",
         ],
     ),
     (
@@ -96,10 +96,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::begin",
             "pg.begin",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "pg_transactions.begin",
+            "pg.Begin",
+            "wk_pg_begin",
+            "wk.pg.begin",
         ],
     ),
     (
@@ -107,10 +107,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::Transaction::query",
             "Transaction.query",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "Transaction.query",
+            "pg.Transaction.Query",
+            "wk_pg_tx_query",
+            "wk.pg.Transaction.query",
         ],
     ),
     (
@@ -118,10 +118,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::Transaction::exec",
             "Transaction.exec",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "Transaction.exec",
+            "pg.Transaction.Exec",
+            "wk_pg_tx_exec",
+            "wk.pg.Transaction.exec",
         ],
     ),
     (
@@ -129,10 +129,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::Transaction::commit",
             "Transaction.commit",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "Transaction.commit",
+            "pg.Transaction.Commit",
+            "wk_pg_commit",
+            "wk.pg.Transaction.commit",
         ],
     ),
     (
@@ -140,10 +140,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::Transaction::rollback",
             "Transaction.rollback",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "Transaction.rollback",
+            "pg.Transaction.Rollback",
+            "wk_pg_rollback",
+            "wk.pg.Transaction.rollback",
         ],
     ),
     // MySQL (`@wasmkeep/sdk/mysql`) and NATS (`@wasmkeep/sdk/nats`).
@@ -986,7 +986,13 @@ fn every_name_is_in_its_sdk() {
         let mut text = String::new();
         source(&repository().join(directory), extension, &mut text);
         if *directory == "sdks/go/wasmkeep" {
-            source(&repository().join("sdks/go/blobs"), extension, &mut text);
+            for package in ["blobs", "pg"] {
+                source(
+                    &repository().join("sdks/go").join(package),
+                    extension,
+                    &mut text,
+                );
+            }
         }
         let words: BTreeSet<&str> = text.split(|c| !word(c)).collect();
         for (key, names) in SDK_NAMES {

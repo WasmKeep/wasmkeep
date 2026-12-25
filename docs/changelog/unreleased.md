@@ -51,6 +51,12 @@
 
 ### Added
 
+- **Python, Go, C and Zig reach PostgreSQL** through a connection of the app, as Rust and TypeScript do:
+  `wasmkeep.pg` and `wasmkeep.pg_transactions`, the package `sdks/go/pg`, `wk_pg_*`, `wk.pg`. Statements,
+  batches and transactions across calls, with the same values, error kinds and texts
+  ([PostgreSQL](../connect-postgres.md#call-it),
+  [#1070](https://github.com/WasmKeep/wasmkeep/issues/1070)). In C and Zig, add `wasmkeep_connect.c` to the
+  build.
 - **Python, Go, C and Zig keep files** (`wasmkeep.blobs`, the package `sdks/go/blobs`, `wk_blobs_*`,
   `wk.blobs`): put, get, head, list, delete and links, with the conditions, kinds and texts of the other
   SDKs ([files](../files.md), [#1069](https://github.com/WasmKeep/wasmkeep/issues/1069)). A whole file at a

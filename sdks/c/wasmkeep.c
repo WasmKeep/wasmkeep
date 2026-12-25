@@ -25,6 +25,8 @@ static void set_error(const char *kind, const uint8_t *msg, size_t len) {
 
 static void fail_with(const char *kind, const char *msg) { set_error(kind, (const uint8_t *)msg, strlen(msg)); }
 
+void wk_set_error_(const char *kind, const char *message) { fail_with(kind, message); }
+
 const char *wk_error(void) { return error_message; }
 const char *wk_error_kind(void) { return error_kind; }
 

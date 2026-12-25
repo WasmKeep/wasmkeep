@@ -12,7 +12,7 @@
  *
  * /sdk/... is the behaviour script of every SDK (script.c), and /files/...,
  * /info/..., /all, /page, /link/... and /upload-link/... are the files routes
- * of every SDK (files.c). */
+ * of every SDK (files.c); /pg/... its PostgreSQL questions (pg.c). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +108,7 @@ static void line(text *t, wk_http_response *r) {
 
 wk_response script(wk_request *req, const char *route, const char *url);
 bool files(wk_request *req, const char *query, wk_response *out);
+wk_response pg(const char *question, const char *table);
 
 wk_response wk_fetch(wk_request *req) {
   const char *q = strchr(req->path, '?');
@@ -117,6 +118,12 @@ wk_response wk_fetch(wk_request *req) {
     char *route = decode(req->path + 5, path_len - 5);
     wk_response r = script(req, route, strncmp(query, "url=", 4) == 0 ? query + 4 : "");
     free(route);
+    return r;
+  }
+  if (strncmp(req->path, "/pg/", 4) == 0) {
+    char *question = decode(req->path + 4, path_len - 4);
+    wk_response r = pg(question, query);
+    free(question);
     return r;
   }
   wk_response filed;
