@@ -8,7 +8,7 @@
  * chosen by what a repair would do now, and a call is named only if it would be
  * accepted now (`asideDecision`). */
 import { Names, ShardError, type Granted } from './shard-state';
-import { lineText, older, reportClean, span, type Line, type RangeView, type ShardView } from './shard-restore';
+import { lineText, noMap, older, reportClean, span, type Line, type RangeView, type ShardView } from './shard-restore';
 import { acts, incomplete, repairPlan, type Checked } from './shard-repair';
 import { asideDecision, type AsideHow } from './shard-aside';
 import { notCompared } from './shard-newer';
@@ -173,6 +173,8 @@ class Advisor {
         const missing = incomplete(this.report);
         if (missing)
             return `check is not complete (${lineText(missing)}). Next: run it again with every shard answering, the keeper and the directory too, and the highest number that wasmkeep actor list --map ${this.names.map} gives.`;
+        if (noMap(this.report.keeper))
+            return `${this.names.keeper()} does not know this map: it was put back to before the map was set up, or was deleted since. Next: ${held ? '' : `${this.hold()} then `}Admin::setup(1), which makes it again and leaves the map as it is, then Admin::repair(${this.highest}).`;
         const back = this.restore(held);
         if (back !== undefined)
             return back;

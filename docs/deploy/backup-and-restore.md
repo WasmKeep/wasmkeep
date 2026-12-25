@@ -904,7 +904,8 @@ depends on the classes that the map's shards and directory are built with:**
 | Rust, SDK of 0.19 or later | [the steps below](#with-the-rust-classes-of-019): a part that was put back knows it, and serves nothing until the map names it |
 | TypeScript, or Rust before 0.19 | [the older procedure](#with-classes-in-typescript-or-an-sdk-before-019): nothing but your care protects the rows |
 
-The app that calls `Admin` needs an SDK of 0.19 too, Rust or TypeScript. The calls below are Rust's; in
+**The app that calls `Admin` needs an SDK of 0.19 too,** Rust or TypeScript. An older one does not read all that the
+keeper says: its `check` can be clean although a part was put back, and its `repair` then confirms nothing. The calls below are Rust's; in
 TypeScript they are `admin.check(7n)`, `admin.advice(report)`, `admin.repair(7n)`. The Go, Python, C and
 Zig SDKs have no `advice`, and their `repair` does not confirm a keeper of 0.19 that was put back: from 0.19
 their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two. They have no
@@ -959,6 +960,7 @@ or the TypeScript `Admin` for that map.
 | --- | --- | --- |
 | a shard, to after its last split or merge | clean | step 6 |
 | the keeper, or the directory to after the last split or merge | `unconfirmed` | `repair`, then clean |
+| the keeper, to before the map was set up | `unconfirmed` | `Admin::setup(1)`, which makes it again and leaves the map as it is, then `repair` |
 | the directory, to before a split or a merge | `unconfirmed`, `unnamed N RANGE` | **put it forward again.** The advice gives the command and the moment. Nothing is wrong with the shards, and a `repair` now takes their ranges out of service |
 | a shard, to before it was given a range | `none RANGE` or `lost ...`, and mostly `aside` | the shard's older rows are no use. The advice names the shard and the moment to put it back to |
 | a shard that was in a split or a merge then | `waits N RANGE`, `change ...`, `blocked ...` | the change ends by itself after the lift, or once the rows aside are cleared |
@@ -1276,7 +1278,8 @@ stops it only once *every* node runs 0.18.3: until then an older one can go on d
   keeper was deleted, and maybe nothing else.
 - `check` tells little. It says `no-map` without the directory, and `unnamed` for a
   shard that began again in a map that was split. **It says `clean` when the only shard
-  of a map was deleted, when the keeper was, or once `setup` has made a new map.**
+  of a map was deleted, when the keeper was, or once `setup` has made a new map.** With the Rust
+  classes of 0.19, and an app of 0.19, it says `unconfirmed` for a keeper that was deleted.
 
 **Only the keeper is gone, and every key is there:** no row is lost, and none is at
 risk. Lift the limit and go on. `setup` makes the keeper again and leaves the map as it

@@ -5562,6 +5562,109 @@ async fn a_release_is_counted_only_while_the_lease_is_not_valid() {
     assert_eq!(a.invalid_releases.total(), before + 1);
 }
 
+/// Once a release of `x` that was not to be written has ended: that it waits, and that the
+/// record still names a.
+async fn not_released(a: &Cluster, gate: &Arc<HangOneLeaseWrite>, x: &ActorAddress, how: &str) {
+    let key = a.location(&a.owner_key(x));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let body = gate.inner.get(&key).await.unwrap().bytes().await.unwrap();
+        let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body).unwrap();
+        assert!(record.holder.is_some(), "{how}: released after the loss");
+        if a.pending.has_entries() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{how}: no release");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A stop does not wait for it.
+    let began = std::time::Instant::now();
+    assert!(!a.releases_done(Duration::from_secs(60)).await);
+    assert!(began.elapsed() < Duration::from_secs(30));
+}
+
+/// The verdict of a node whose lease object was deleted, for what is to happen between it
+/// and the end of the holds.
+fn lease_deleted() -> super::identity::Identity {
+    super::identity::Stopped::Deleted.identity("gone")
+}
+
+/// A lost lease releases nothing (ADR 0020, section 1), also a hold out of its cell whose
+/// release was not sent yet. (Here and below nothing else runs between two awaits.)
+#[tokio::test]
+async fn a_release_in_hand_is_not_sent_once_the_lease_was_replaced() {
+    let gate = quiet_gate();
+    let (a, x, hold) = held_with_lease_writes_hanging(&gate).await;
+    drop(hold);
+    a.node_lease_lost(wasmkeep_cluster::node_lease::LostCause::Deleted);
+    not_released(&a, &gate, &x, "in hand").await;
+}
+
+/// Nor that of an event cut by the end of the validity, before the loss emptied its cell.
+#[tokio::test]
+async fn an_event_cut_by_the_loss_of_the_lease_releases_nothing() {
+    let gate = quiet_gate();
+    let (a, x, hold) = held_with_lease_writes_hanging(&gate).await;
+    a.identity.send_replace(lease_deleted());
+    a.validity.invalidate();
+    drop(hold);
+    a.pending.end_all(false);
+    not_released(&a, &gate, &x, "cut").await;
+}
+
+/// Nor one of a stop that begins once the reason is there, the lease still valid.
+#[tokio::test]
+async fn a_stop_between_the_reason_and_the_end_of_the_holds_releases_nothing() {
+    let gate = quiet_gate();
+    let (a, x, hold) = held_with_lease_writes_hanging(&gate).await;
+    a.identity.send_replace(lease_deleted());
+    assert!(a.node_lease_valid());
+    assert_eq!(hold.release().await, LeaseReturn::Pending);
+    not_released(&a, &gate, &x, "a stop in between").await;
+}
+
+/// Nor the second try of a release that somebody waits for.
+#[tokio::test]
+async fn a_release_is_not_tried_again_once_the_lease_was_replaced() {
+    let gate = quiet_gate();
+    let (a, x, hold) = held_with_lease_writes_hanging(&gate).await;
+    use std::sync::atomic::Ordering::SeqCst;
+    gate.refuse_owner_releases.store(true, SeqCst);
+    let sent = gate.owner_writes.load(SeqCst);
+    let releasing = tokio::spawn(hold.release());
+    while gate.owner_writes.load(SeqCst) == sent {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    a.node_lease_lost(wasmkeep_cluster::node_lease::LostCause::Deleted);
+    gate.refuse_owner_releases.store(false, SeqCst);
+    assert_eq!(releasing.await.unwrap(), LeaseReturn::Pending);
+    not_released(&a, &gate, &x, "between two tries").await;
+}
+
+/// A hand-over or a move that asks once the loss ended its hold is not told that the actor
+/// is free.
+#[tokio::test]
+async fn a_release_asked_after_the_loss_does_not_say_released() {
+    let gate = quiet_gate();
+    let (a, x, hold) = held_with_lease_writes_hanging(&gate).await;
+    a.node_lease_lost(wasmkeep_cluster::node_lease::LostCause::Deleted);
+    assert_eq!(hold.release().await, LeaseReturn::Pending);
+    assert!(!released_soon(&a, &gate, &x).await);
+}
+
+/// The background's pass sends none either.
+#[tokio::test]
+async fn the_pending_releases_are_not_sent_once_the_lease_was_replaced() {
+    let gate = quiet_gate();
+    let (a, x, hold) = held_with_lease_writes_hanging(&gate).await;
+    a.pending.end_all(true);
+    drop(hold);
+    a.identity.send_replace(lease_deleted());
+    assert!(a.node_lease_valid());
+    a.retry_pending().await;
+    not_released(&a, &gate, &x, "pending").await;
+}
+
 /// The warning for releases while the lease is not valid is logged once
 /// per lapse: for the first one since the lease was last valid, and the
 /// count of all of them once it is valid again.

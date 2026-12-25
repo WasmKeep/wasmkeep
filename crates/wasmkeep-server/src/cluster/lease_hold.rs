@@ -1348,11 +1348,18 @@ impl LeaseHold {
     /// (`Cluster::after_rewrite`), up to two for the witness gate's reads
     /// when the hold must keep a pointer ([`Cluster::witness_gate`]), then
     /// 1 s of tries ([`RELEASE_TRIES`], the last one ending about then).
+    ///
+    /// `Pending`, and nothing written, once this node's lease was replaced
+    /// (as [`Cluster::send_release`]), also if that ended the hold first.
     pub(crate) async fn release(self) -> LeaseReturn {
         // In flight from before it leaves the live set, as in `park`.
         let _in_flight = InFlight::start(&self.cluster.pending.in_flight);
         let Some(hold) = self.take() else {
-            return LeaseReturn::Superseded;
+            return if self.cluster.identity_taken() {
+                LeaseReturn::Pending
+            } else {
+                LeaseReturn::Superseded
+            };
         };
         let cluster = Arc::clone(&self.cluster);
         drop(self); // finds no hold: sends nothing
@@ -1360,6 +1367,10 @@ impl LeaseHold {
         cluster.gate_for_release(&hold).await;
         let deadline = tokio::time::Instant::now() + RELEASE_TRIES;
         loop {
+            if cluster.identity_taken() {
+                cluster.pending.push(PendingEntry::Release(hold));
+                return LeaseReturn::Pending;
+            }
             // The last try ends by the deadline too.
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let bound = cluster
@@ -2040,8 +2051,17 @@ impl Cluster {
     /// the holds (the lapse hook closing sockets runs in between), or for
     /// a hold registered after that (an acquisition asked before the
     /// lapse, its write landing after).
+    ///
+    /// Not sent once this node's lease was replaced by another writer: a
+    /// lost lease releases nothing (section 1), and the fence, or the next
+    /// process of this id, frees the record. Its reason is published before
+    /// anything ends by it, so whatever follows from the loss finds it here.
+    /// The release stays pending, for good: this process stops.
     async fn send_release(&self, hold: &Hold) -> Released {
         self.gate_for_release(hold).await;
+        if self.identity_taken() {
+            return Released::Pending;
+        }
         let invalid = !self.node_lease_valid();
         let answer = tokio::time::timeout(self.release_attempt(), self.owners.release_answer(hold))
             .await
@@ -2421,11 +2441,12 @@ impl Cluster {
     /// A node shutting down calls it after its actors stopped, so the
     /// releases reach the bucket before it writes `released` (which frees
     /// what an unresolved acquire may have left: those are not waited for,
-    /// [`Pending::releases_empty`]).
+    /// [`Pending::releases_empty`]). `false` at once if some are and this
+    /// node's lease was replaced: none is sent any more.
     pub(crate) async fn releases_done(&self, limit: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
         while !self.pending.releases_empty() {
-            if tokio::time::Instant::now() >= deadline {
+            if self.identity_taken() || tokio::time::Instant::now() >= deadline {
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2498,6 +2519,11 @@ impl Cluster {
                     // superseded one is read back first (#718).
                     PendingEntry::Release(hold) => {
                         self.after_rewrite(&hold).await;
+                        // As in `send_release`.
+                        if self.identity_taken() {
+                            self.pending.push(PendingEntry::Release(hold));
+                            return Tried::Refused;
+                        }
                         let answer = tokio::time::timeout(
                             self.lease_attempt,
                             self.owners.release_answer(&hold),
@@ -2546,6 +2572,11 @@ impl Cluster {
                     entry @ PendingEntry::Unresolved { .. } => {
                         let lock = self.pending.lock_of(entry.key());
                         let _locked = lock.lock().await;
+                        // As in `send_release`.
+                        if self.identity_taken() {
+                            self.pending.push(entry);
+                            return Tried::Refused;
+                        }
                         let (key, tried) = match &entry {
                             PendingEntry::Unresolved {
                                 key, generation, ..

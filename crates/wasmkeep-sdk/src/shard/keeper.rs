@@ -291,7 +291,7 @@ pub(crate) fn trusted<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<bool, 
     match load(env)?.map(|k| known(dir, &k.directory)) {
         None => super::life::confirmed(env, 0, None),
         Some(Err(_)) => Ok(false),
-        Some(Ok((map, life))) => {
+        Some(Ok((map, _, life))) => {
             super::life::confirmed(env, map.version, life.as_ref().map(|l| l.as_deref()))
         }
     }
@@ -302,10 +302,10 @@ pub(crate) fn trusted<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<bool, 
 fn known<D: Dir>(
     dir: &mut D,
     directory: &str,
-) -> Result<(Map, Option<Option<String>>), directory::Error> {
+) -> Result<(Map, Note, Option<Option<String>>), directory::Error> {
     match dir.named(directory) {
-        Err(directory::Error::NotFound) => Ok((dir.entries(directory)?, None)),
-        r => r.map(|(map, _, life)| (map, Some(life))),
+        Err(directory::Error::NotFound) => Ok((dir.entries(directory)?, Note::Older, None)),
+        r => r.map(|(map, note, life)| (map, note, Some(life))),
     }
 }
 /// A repair's calls are served only while the hold names the map.
@@ -1438,6 +1438,22 @@ impl KeeperStatus {
     pub(crate) fn old_directory(&self) -> bool {
         self.incarnation.is_some() && self.note == Note::Older
     }
+    /// Whether this keeper of 0.19 has no map: nobody has set it up, or it was put back
+    /// to before that, or deleted since.
+    pub(crate) fn no_map(&self) -> bool {
+        self.incarnation.is_some()
+            && self.directory.is_none()
+            && self.note == Note::Ended
+            && self.last_ended == 0
+            && self.changes.is_empty()
+    }
+    /// Whether this keeper asked its directory, and had no answer.
+    pub(crate) fn no_directory(&self) -> bool {
+        self.unconfirmed
+            && self.incarnation.is_some()
+            && self.directory.is_none()
+            && matches!(self.note, Note::Unknown { op: None, .. })
+    }
     /// As every SDK reads it (`wire-vectors.txt`).
     pub(crate) fn encode_v1(&self) -> Vec<u8> {
         let mut w = Writer::default();
@@ -1533,25 +1549,32 @@ impl Open {
 /// for `check`, and for the policy's own.
 pub(crate) fn status_with<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<KeeperStatus, Error> {
     let mut s = status_of(env)?;
-    if let Some(k) = load(env)?
-        && let Ok((map, life)) = known(dir, &k.directory)
-    {
+    s.incarnation = env.incarnation();
+    let Some(k) = load(env)? else {
+        // No map here ([`KeeperStatus::no_map`]). One that was put back to before
+        // it had one is not confirmed; a new one has nothing to confirm.
+        s.unconfirmed = !super::life::confirmed(env, 0, None)?;
+        s.note = Note::Ended;
+        return Ok(s);
+    };
+    s.accepted = accepted(env)?;
+    // As for every other question to this keeper ([`trusted`]): without the
+    // directory's word it is not confirmed. One that was put back answers nobody
+    // for a while, and may again by the time that `check` asks it for the map.
+    s.unconfirmed = true;
+    s.note = Note::Unknown {
+        op: None,
+        name: String::new(),
+    };
+    if let Ok((map, note, life)) = known(dir, &k.directory) {
         let says = life.as_ref().map(|l| l.as_deref());
         s.unconfirmed = !super::life::confirmed(env, map.version, says)?;
         s.directory = life.flatten();
-        s.incarnation = env.incarnation();
-        s.accepted = accepted(env)?;
-        s.note = match dir.named(&k.directory) {
+        s.note = match note {
             // One that a keeper of before ended: it could not take the note
             // out. The next question to this keeper does.
-            Ok((_, Note::Open(o), _)) if !s.unconfirmed && o.op <= k.last_ended => Note::Ended,
-            Ok((_, note, _)) => note,
-            Err(directory::Error::NotFound) => Note::Older,
-            // Asked again by the next `check`.
-            Err(_) => Note::Unknown {
-                op: None,
-                name: String::new(),
-            },
+            Note::Open(o) if !s.unconfirmed && o.op <= k.last_ended => Note::Ended,
+            note => note,
         };
     }
     Ok(s)

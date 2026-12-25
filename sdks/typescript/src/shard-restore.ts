@@ -358,6 +358,11 @@ export function older(names: Names, shards: (ShardView | undefined)[]): string |
     const before = by(false), since = by(true);
     return before && since ? `An SDK before 0.19 runs ${before}, one of 0.19 or later ${since}: while the map is held, the later ones delete nothing for the older ones, and a repair between them does not end. Finish the deployment of the class, so that every shard runs one version, then run repair again.` : undefined;
 }
+/** Whether this keeper of 0.19 has no map: nobody has set it up, or it was put
+ * back to before that, or deleted since. */
+export function noMap(k: KeeperStatus | undefined): boolean {
+    return k?.incarnation !== undefined && k.directory === undefined && k.note?.kind === 'ended' && k.lastEnded === 0n && k.changes.length === 0;
+}
 /** The analysis of `check` (ADR 0049, section 9): a pure function of what
  * it read. `shards[n]` is shard `n`'s view, `undefined` if it did not
  * answer; `highest` is the number the listing gave (`undefined`: no
@@ -366,11 +371,13 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
     const lines: Line[] = [];
     if (highest === undefined)
         lines.push({ kind: 'no-number' });
-    if (map === undefined)
+    // Or the keeper had no answer from it: whether it was put back is not known.
+    if (map === undefined || keeper?.unconfirmed && keeper.incarnation !== undefined && keeper.directory === undefined && keeper.note?.kind === 'unknown' && keeper.note.op === undefined)
         lines.push({ kind: 'no-map' });
     if (keeper === undefined)
         lines.push({ kind: 'no-keeper' });
-    if (keeper?.unconfirmed)
+    // Or a map without a keeper that knows it: a repair needs one.
+    if (keeper?.unconfirmed || map && noMap(keeper))
         lines.push({ kind: 'unconfirmed' });
     // The keeper begins no change then: a keeper before 0.19 says no incarnation.
     if (keeper?.incarnation !== undefined && keeper.note?.kind === 'older')

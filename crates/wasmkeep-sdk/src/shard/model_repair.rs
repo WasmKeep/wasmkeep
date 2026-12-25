@@ -1083,6 +1083,45 @@ fn a_repair_leaves_no_range_held_after_a_reopening() {
     }
     assert!(met > 0);
 }
+/// A directory that was put back, to an older map or forward again, waits a while and
+/// answers nobody. The keeper can ask it just before that ends, and `check` just
+/// after: `check` is not clean then, and `repair` does not end as if it had confirmed
+/// the map. In every order of the questions that a `status` asks.
+#[test]
+fn a_directory_that_does_not_answer_the_keeper_leaves_no_check_clean() {
+    let (f, _) = frames(83, false);
+    let (first, last) = (&f[0], f.last().unwrap());
+    let names = Names::new("kv", "m");
+    // The whole map before the split with the directory alone put back to that very
+    // map, then the directory forward: `check` finds nothing else to say.
+    for map in [first, last] {
+        let w = restored(83, map, &[("directory", map)]);
+        w.set_hold(Some("m"));
+        let lines = |r: &Report| r.lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(lines(&w.report(Some(SHARDS - 1))), ["unconfirmed"]);
+        for question in 1.. {
+            NO_ANSWER.with(|n| n.set(question));
+            let report = w.report(Some(SHARDS - 1));
+            if NO_ANSWER.with(|n| n.replace(0)) > 0 {
+                assert!(question > 1, "no question at all");
+                break;
+            }
+            assert!(!report.clean(), "question {question}: {:?}", lines(&report));
+            let advice = crate::shard::advice::advice(&names, &report);
+            assert!(!advice.iter().any(|a| a.starts_with("Clean")), "{advice:?}");
+            NO_ANSWER.with(|n| n.set(question));
+            let r = repair_once(&w);
+            NO_ANSWER.with(|n| n.set(0));
+            let confirmed = w.report(Some(SHARDS - 1)).clean();
+            assert!(confirmed || r.is_err(), "question {question}: {r:?}");
+            if confirmed {
+                break;
+            }
+        }
+        repair_once(&w).unwrap();
+        assert_eq!(lines(&w.report(Some(SHARDS - 1))), [""; 0]);
+    }
+}
 /// #835: after #830's directed case both copies are aside, and the map
 /// names the target. `clear_aside` refuses to reopen the target's copy,
 /// which was never opened (version 0) and lacks what was never sent to it,

@@ -253,6 +253,9 @@ thread_local! {
     static CALLS: RefCell<Option<Vec<(u64, LateCall)>>> = const { RefCell::new(None) };
     /// A repair is cut off after this many of its steps (0: not).
     static CUT: Cell<usize> = const { Cell::new(0) };
+    /// The directory does not answer that one of the owner's next questions,
+    /// counted from 1; 0: it answers all.
+    static NO_ANSWER: Cell<usize> = const { Cell::new(0) };
     static COMMITS: RefCell<Option<Vec<(String, Snapshot)>>> = const { RefCell::new(None) };
     static FILM: RefCell<Option<Vec<repairs::Frame>>> = const { RefCell::new(None) };
 }
@@ -1350,6 +1353,9 @@ impl Dir for MDir<'_> {
             return Err(directory::Error::NotFound);
         }
         self.tick()?;
+        if NO_ANSWER.with(|n| n.replace(n.get().saturating_sub(1)) == 1) {
+            return Err(directory::Error::Call("503 restored, waiting".into()));
+        }
         let d = self.w.dir.borrow();
         let s = d.as_ref().ok_or(directory::Error::NotFound)?;
         let life = Some(format!(
