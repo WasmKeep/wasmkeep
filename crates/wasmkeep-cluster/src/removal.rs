@@ -642,6 +642,7 @@ pub async fn remove<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
 /// delete that took effect would erase that one under its owner. One that got no
 /// answer, or a 5xx, may still land later, so nobody sends another before the mark is
 /// stale ([`stale_mark_ms`]).
+#[cfg_attr(madsim, allow(clippy::too_many_arguments))] // the fault
 async fn finish_after_mark<S: Store, F: std::future::Future<Output = ()>>(
     store: &S,
     keys: &Keys,
