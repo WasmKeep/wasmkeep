@@ -583,7 +583,7 @@ impl ActorService {
                 // nobody calls the actor (amendment of 2026-12-25).
                 tokio::spawn(owed::owed_loop(
                     Arc::downgrade(&service.inner),
-                    Arc::clone(&cluster),
+                    Arc::downgrade(&cluster),
                 ));
             }
             // Close sockets whose actor this node no longer owns.

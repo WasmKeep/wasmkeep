@@ -807,7 +807,8 @@ a backup of the whole machine has an older store under the same id, and nothing
 tells it from the right one: it would answer without the newest writes, and they
 would be gone without a word. Remove `witness/` from its data directory before
 you start such a node. It is then a new store, and the wait goes on until you
-decide.
+decide. From 0.19.1 there is no time to do it afterwards: the node takes such
+actors by itself within a minute of its start, where before only a call did.
 
 If that node is lost for good, together with the owner it witnessed,
 the writes acknowledged on it and not yet in the bucket are gone (at most
