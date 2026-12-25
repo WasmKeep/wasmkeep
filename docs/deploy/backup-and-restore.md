@@ -971,6 +971,10 @@ shards have rows that the map leaves behind: newer ones, or keys that a client h
 first: it says so if putting the directory forward loses nothing. Otherwise export the shards that it names
 (`wasmkeep actor export`), and go on with that very list: `Admin::repair_accepting(7, &list)`.
 
+**A `repair` that ends without a list has not always compared everything:** it cannot if a shard's class is written in
+TypeScript or built with an SDK before 0.19. Read `advice` of the report that it returns: it names each such range, `Not
+compared: ...`, and says what to do.
+
 **`aside N RANGE`** are rows that a shard keeps and does not serve. They do not make the report unclean, but keep out
 a later merge. Export them and compare: versions do not say which write came last. Then
 `Admin::clear_aside`, as the advice writes it out, deletes them. Once the hold is lifted, write again
