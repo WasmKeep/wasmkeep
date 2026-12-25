@@ -45,3 +45,6 @@
   ended for that. After a restore or a `repair` it can mean something else: the target's copy is aside, and rows can be
   missing in it. The source now keeps its rows, aside, and ends the change, as a Rust shard does. Since 0.16.0. We
   know of no way there without a restore. Build the shards' class again to have it.
+- **`Admin::cancel` of a split or a merge answers only once the bucket has it.** It could say `cancelling` while
+  the upload was still on its way. If the shard's node died then, the change went on. It is an error now, and
+  you call it again. In the Rust and the TypeScript shards, since 0.12.0.

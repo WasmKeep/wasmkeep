@@ -409,6 +409,30 @@ test('a target opens only the copy that the source names, and any of a source be
         w.close();
     }
 });
+test('a cancel is answered only once it is in the bucket', () => {
+    for (const step of ['asked', 'copying'] as const) {
+        const w = new World(107, 16);
+        try {
+            const source = w.start(split), row = () => loadChange(w.env(source))!;
+            for (let i = 0; i < 2000 && row().step !== step; i++)
+                w.step();
+            const ask = () => w.deliver('driver/main', source, 'cancel', new Writer().u64(0n).bytes(row().request).finish()).status;
+            w.uploading = true;
+            assert.equal(ask(), 503, step);
+            assert.equal(ask(), 503, 'a second one');
+            w.restart(source);
+            w.uploading = false;
+            assert.equal(ask(), 200, step);
+            w.restart(source);
+            assert(row().cancel || row().step === 'cancelling', step);
+            w.finish();
+            assert.equal(w.directory.map.entries.length, 1, step);
+        }
+        finally {
+            w.close();
+        }
+    }
+});
 test('a retried drop is answered only once the end is in the bucket', () => {
     const w = new World(100, 16);
     try {
