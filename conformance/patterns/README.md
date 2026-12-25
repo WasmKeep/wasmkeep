@@ -67,9 +67,11 @@ read it (as the hint is), or once those SDKs are no longer supported.
 | [`shard/report-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/report-vectors.txt) | what `check` read of a map's shards, keeper and directory after a restore, then its report (from 0.16) |
 | [`shard/repair-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/repair-vectors.txt) | the same, then `repair`'s plan (nodes only, from 0.16) |
 | [`directory/point-vectors.txt`](../../crates/wasmkeep-sdk/src/directory/point-vectors.txt) | a key and its point, which both patterns route by |
+| [`client-error-vectors.txt`](../../crates/wasmkeep-sdk/src/client-error-vectors.txt) | a client, an answer to it, the kind and the text of its error (the key-value, queue and workflow clients too, from 0.20) |
 
 A caller (a client of either pattern, in any language) needs the
 `wire-vectors.txt` and `client-vectors.txt` of its pattern, the shape
-vectors of its routes and the directory's point vectors. The node classes
+vectors of its routes, the directory's point vectors and the client
+errors. The node classes
 are Rust or TypeScript only ([languages](../../docs/languages.md)); the
 files marked "nodes only" are theirs.
