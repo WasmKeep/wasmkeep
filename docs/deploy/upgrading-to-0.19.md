@@ -1,13 +1,58 @@
 # Upgrading to 0.19
 
-This page covers the upgrade from 0.18 to 0.19.0, which is not released yet. The
-previous page is [upgrading to 0.18](upgrading-to-0.18.md).
+This page covers the upgrade from 0.18 to 0.19. The previous page is
+[upgrading to 0.18](upgrading-to-0.18.md).
 
-**Finalize every app at 0.18 first**
-([how](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize)): a 0.19 node
-does not start over an app whose floor is lower. Whether nodes may be upgraded one at
-a time is written here once the
-[mixed-version check](../releasing.md#the-mixed-version-check) has passed.
+**One node at a time, from 0.18.6.** From an older 0.18, go to 0.18.6 first: it closes faults that
+an upgrade can meet ([its notes](../changelog/0.18.6.md)). The
+[mixed-version check](../releasing.md#the-mixed-version-check) from 0.18.6 passed on 0.19.0 before
+its tag: three nodes under load, moved one at a time, one of them back to 0.18 and up again.
+Components need no rebuild, but for an app that calls `Admin::repair` of a sharded map.
+
+**Look at each line of this table before the first node:**
+
+| What | What changes | Are you concerned? |
+| --- | --- | --- |
+| [Names that start with `WASMKEEP_HOST_`](#names-that-start-with-wasmkeep_host_) | A node with one in an env file does not start | You use `--env` or `--front-env` files |
+| [`actor restore`](#actor-restore) | Refused until every node runs 0.19; then the actor waits 31 s | You restore single actors, by hand or in a script |
+| [Commands on other machines](#commands-of-018-after-you-finalize) | Some of 0.18 still run after the finalize, without the new checks | A backup job, a deploy job or an operator uses `wasmkeep` on another machine |
+| [Rollback](#a-rollback-ends-on-a-new-version-id) | The version id after it is a new one | A script reads it |
+| [`backup list` and `backup verify`](#what-backup-list-and-backup-verify-print) | They print more | A script reads their output |
+| [`cluster verify`](#cluster-verify-ends-with-1-for-an-actor-that-is-down) | Exit code 1 for an actor that is down | A job looks at its exit code, and a class is `peer-held` |
+| [Sharded maps](#an-app-with-a-sharded-map-in-rust) | The first deploy built with the 0.19 SDK has an order | An app has one (a preview) |
+
+## The order
+
+1. **Check the floor** with the 0.18.6 command: `wasmkeep cluster upgrade status --bucket
+   s3://BUCKET/PREFIX` must say `floor: 0.18` and `state: one version` for each app. If not,
+   [finalize at 0.18](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) first: a 0.19 node
+   does not start on an app whose floor is lower.
+2. **Go through the table above,** and change what it asks for while every node still runs 0.18.
+3. **Let every `actor restore` and `actor delete` end,** and ask for no new one until step 6.
+4. **Make a backup** ([back up and restore](backup-and-restore.md)).
+5. **Move one node at a time.** For each:
+
+   ```bash
+   wasmkeep cluster drain node-b --bucket s3://BUCKET/PREFIX
+   wasmkeep cluster status --bucket s3://BUCKET/PREFIX     # until node-b is `drained`
+   # stop node-b cleanly, install 0.19
+   wasmkeep cluster undrain node-b --bucket s3://BUCKET/PREFIX
+   # start node-b, and look at each of its apps before the next node
+   ```
+
+6. **Upgrade `wasmkeep` on every other machine** that runs it: backup jobs, deploys, operators.
+7. **Finalize** when every node runs 0.19 and you will not go back:
+
+   ```bash
+   wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX         # says what it would do
+   wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
+   ```
+
+**To go back before that,** the same way, one node at a time. First let every restore end, its wait of
+31 s included, and undo a deploy built with the Rust SDK of 0.19 that has a sharded map. After a crash of
+0.19 in the middle of a restore from the bucket, a node of 0.18 can refuse one actor on that disk
+(`beside the WAL of the copy set aside before; both kept` in its log). Stop the node, move the `-wal` file that
+the line names out of the data directory, and start it: the actor is read from the bucket.
 
 ## An idle limit on a sharded map
 
@@ -80,13 +125,13 @@ rolled back acme/shop: 22efbe932f640932 -> b12d4cbcc397044d (deploy 3), as versi
 - **Change a script that expects the old id after a rollback.** The version now
   current is the one after `as version`.
 - **A rollback takes as long as the copy.** The bucket makes it: no component is
-  downloaded or uploaded for it. A deploy that changes only configuration has
+  uploaded for it. A deploy that changes only configuration has
   always done the same.
 - **The same components no longer give the same id.** Each deploy that changes
   something gets a new one, also in an app deleted and created again. Deploying
   what is already current still changes nothing.
 - **A deploy run again after it stopped uploads its components again.** What the
-  first one left is removed by a later deploy.
+  first one left is removed by a later deploy, once it is old enough for the collection.
 
 This is so that a delete of an old version, however late the bucket applies it,
 never reaches the version your app runs
@@ -147,8 +192,9 @@ not with a 0.18 command either.
   last node is upgraded.
 - **Once every node runs 0.19, `actor restore` of a 0.18 command is refused,** and says
   why. Upgrade the command with the nodes, on every machine that you run it from.
-- **`actor delete` of a 0.18 command goes on working,** but upgrade it too: about one in 6,000
-  of its requests is taken for one from long ago, and ends without deleting anything. Ask again.
+- **`actor delete` of a 0.18 command goes on working,** but upgrade it too: it does not know that a
+  sharded map's keeper or directory must stay. Of one of 0.18.5 or older, about one request in 6,000 is
+  taken for one from long ago, and ends without deleting anything: ask again.
 - **Before you go back to 0.18, let every restore end.** 0.18 does not read what 0.19
   writes about a request, and would carry one out again that had ended.
 
@@ -179,11 +225,11 @@ its own [incarnation](../concepts.md#incarnations).
 
 ## An app with a `peer-held` class
 
-- **Upgrade its nodes to 0.18.5 before 0.19.** A node of 0.18.4 or older can refuse
+- **Upgrade its nodes to 0.18.5 or later before 0.19.** A node of 0.18.4 or older can refuse
   such an actor for good after the actor's own node was lost, and serves it again only
   once a newer node took it. Beside an older node, 0.19 makes this no more likely than
   that release does.
-- **If you go back, go back to 0.18.5, not to an older one.** Once no older node runs,
+- **If you go back, go back to 0.18.5 or later, not to an older one.** Once no older node runs,
   0.19 shortens the history of an actor that writes all the time, and more actors are
   then in the state that 0.18.4 refuses.
 
@@ -193,8 +239,18 @@ Nodes and commands of 0.18 read these versions as any other. While commands of
 both versions deploy, do not give 0.18 `--version-retention-secs 0`: a rollback by
 0.19 beside its collection is protected by that time in one rare case. A rollback or a
 deploy made with a 0.18 `wasmkeep` still works as in 0.18, without this
-protection. Once the app is finalized at 0.19, they are refused.
+protection.
 
 A node of 0.18 still writes over a [file](../files.md#writing-over-a-file) without saying which
 version it replaces: until the last one is upgraded, such a write of it that the network
 delivers late can put older content back, as before.
+
+## Commands of 0.18 after you finalize
+
+A node of 0.18 does not start on an app finalized at 0.19, and a 0.18 command that deploys a change or
+rolls back is refused. **These still run, without what 0.19 checks:** `actor delete`, `app delete --force`,
+`cluster drain`, `undrain`, `fence` and `forget`, a deploy that changes nothing, and `backup create`. So upgrade
+`wasmkeep` on each machine that has one. If a node starts at the very moment of the finalize, the command names it
+in its second list: stop it.
+
+`wasmkeep actor accept-loss` asks before it gives anything up, at a terminal. A script is not asked.
