@@ -373,3 +373,14 @@
 - The guide says what to do with a node that was put back from an older copy of its disk, if a class has
   `writes = "peer-held"`: remove `witness/` from its data directory before you start it
   ([an actor that waits for its witness](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **Moving actors, and draining a node:**
+  - A node whose lease ran out while it took a moved actor said that it held it. The actor's alarm
+    could then wait up to a minute for the next sweep. It now asks the sender to try again.
+  - A drain that was withdrawn while an actor's writes were being flushed released that actor all the
+    same, and a node told to stop could still release one for a move.
+  - A move whose target first answered "retry" after more than two seconds was given up at once.
+  - Two moves of one hibernated actor with open WebSockets could undo each other's routing.
+  - A restarted node was avoided for a while because of a call that its previous process had failed.
+- **After a pause of the whole process, an actor's code could run on for a moment after the node's lease
+  had run out,** and send an outgoing request beside the actor's new node. None of its writes was
+  acknowledged.
