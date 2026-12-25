@@ -7,77 +7,38 @@ internal tools and staging
 published release is [0.18.7](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.7).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
-the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
+the next release. The [upgrade guides](docs/deploy/upgrading-to-0.19.md)
 state compatibility requirements; [benchmarks](docs/benchmarks.md) hold
 measured results. This roadmap describes priorities, not release dates or
 a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.18 is the current line; 0.19 is being built.** 0.18.0 brought restores that
-check first and limits that hold, with no new storage format:
-[upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says what can stop a node or
-an app that worked on 0.17. Seven patches followed, all worth having soon:
+**0.19 is the current line.** Most of it makes what is there hold when nodes, answers of the bucket or the
+process itself are lost at the wrong moment.
+[Upgrading to 0.19](docs/deploy/upgrading-to-0.19.md) says what can stop a node or a script that worked on
+0.18, and [its notes](CHANGELOG.md) have every change:
 
-- **[0.18.1](docs/changelog/0.18.1.md):** a write with `RETURNING` that answered an
-  error could be there all the same, and a group of writes under a `SAVEPOINT`
-  could be kept in part.
-- **[0.18.2](docs/changelog/0.18.2.md):** `check` on a sharded map no longer says
-  clean while a shard serves old rows (the fix is in the SDKs: build your app
-  again), and the files of `wasmkeep feed` with `--secrets-key` are private.
-- **[0.18.3](docs/changelog/0.18.3.md):** an idle limit no longer deletes the parts
-  of a sharded map; if you set `expire-after-idle` on one, take it off first.
-  `actor restore --from` finds every actor of a backup.
-- **[0.18.4](docs/changelog/0.18.4.md):** an idle limit no longer deletes the parts of
-  an aggregation tree or of a large room, `actor delete` can no longer delete an actor
-  created after it answered, and the snapshot script of our guide for a single server
-  copies the databases: until now its copies held no data. Build C and D actors again.
-- **[0.18.5](docs/changelog/0.18.5.md):** an actor of a `peer-held` class no longer
-  answers `503` for good after the node that held it for over an hour is lost. No write
-  was lost. If you use no such class, there is no hurry.
-- **[0.18.6](docs/changelog/0.18.6.md):** closes a group of faults that could lose data in
-  rare moments, such as a node that dies or an answer of the bucket that is lost at one
-  exact point: in deletes, files, alarms, idle limits, `actor restore`, backups beside a
-  restore, and repairs of sharded maps. Upgrade soon, and build an app that calls
-  `Admin::repair` again.
-- **[0.18.7](docs/changelog/0.18.7.md):** `flush` no longer says that everything is durable
-  when the writes of an event that was cut never reached the bucket, and an alarm set in the
-  first moments after a node started fires on time. Upgrade soon if you run a cluster.
+- **Restores.** What `actor restore` answers holds, whatever is lost on the way, and an actor can tell that it
+  was restored. The restored actor waits about 31 s, until its calls to other actors from before are over.
+- **Sharded maps (preview).** With classes built with the Rust SDK of 0.19, a shard, the keeper or the directory can be put back: it
+  serves only what the map gives it now. Classes in TypeScript do not notice a restore.
+- **Limits.** The SQL limits stop the computation of a single row and a sort too.
+- **Restarts.** After a clean stop, a node of a cluster of three was ready in 4 s instead of 20
+  ([measured](docs/benchmarks.md#restarting-a-node-of-three)).
+- **One server without a bucket.** `wasmkeep serve --project PATH` is all it takes.
 
-What 0.18.0 itself changed:
+Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
+upgrade can meet.
 
-- **Backups.** A restore of many small objects is 10 to 30 times faster, measured at
-  200 ms a request. A restore in place reads the backup's files before it removes
-  anything, and aborting one no longer loses the app's files. `backup verify`
-  reads the files' content.
-- **Restoring one actor.** `actor restore` refuses an actor of a sharded map that is
-  not held, and an actor can tell that its caller was restored.
-- **What an app may do.** Outbound HTTP to the node's own addresses needs
-  `--allow-outbound`; SQL that runs past its limits stops sooner, and stops when its
-  event is cut.
-- **Operating.** A connection URL file that others can open is refused, a drain
-  ends however long an actor's queue is unless it stays full, and
-  `wasmkeep_app_up` shows an app that does not run.
+**The next release, 0.20, is meant to make things smaller:** no new feature, and what only versions before 0.19
+need goes. It will take over an app only once that is finalized at 0.19.
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,
 protocol or storage-format floor belongs in a minor release. The changelog
 and published tag are the release record.
-
-**Restoring a part of a sharded map can still lose acknowledged writes.** No
-0.18 fixes that: its shards behave as those of 0.17. Follow the
-[hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 [Current limits](docs/limitations.md) lists what else remains.
-
-**Already in the sources for 0.19**
-([every change](docs/changelog/unreleased.md),
-[upgrading to 0.19](docs/deploy/upgrading-to-0.19.md)):
-
-- SQL limits that stop the computation of a single row and a sort too
-  ([security](docs/security.md)).
-- A restored actor waits until calls from before its restore are over, about 31 s,
-  and `actor restore` refuses to put a shard back to before its last split or
-  merge.
 
 ## The way to 1.0
 
@@ -86,7 +47,7 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 | Step | What it tells you | What has to be true first |
 | --- | --- | --- |
 | **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published: **reached with 0.18.2** ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)) |
-| **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed; SQL limits hold inside one row and one sort; the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
+| **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed (0.19: with classes in Rust); SQL limits hold inside one row and one sort (0.19); the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
 **Also before 1.0,** decided on 2026-12-24, after the work under [Next](#next). It is
@@ -115,12 +76,12 @@ Tell us [what you miss](https://github.com/WasmKeep/wasmkeep/issues).
 
 In no fixed order, and with no date:
 
-- **The fixes for restoring a part of a sharded map**, in the Rust and
-  TypeScript SDKs. [#835](https://github.com/WasmKeep/wasmkeep/issues/835)
+- **Restoring a part of a sharded map whose classes are in TypeScript.** Those in Rust
+  notice a restore since 0.19. [#835](https://github.com/WasmKeep/wasmkeep/issues/835)
   lists every known case.
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
-  It comes after 0.19 and after a release that only makes things smaller. Backups,
+  It comes after 0.20. Backups,
   restores and checks of an encrypted app are in the sources, and so are its keys;
   the nodes' part is being built. No release encrypts anything yet, and 0.19 serves no
   encrypted app.

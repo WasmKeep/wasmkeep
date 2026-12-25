@@ -62,7 +62,7 @@ curl localhost:8080/actor/counter/bob             # 0, another actor
 same app and nothing to clone: change the code, restart it, run it on three
 nodes, kill the one that holds your data and see the data come back, then
 restore a backup somewhere else. Then put the app on
-[one server](docs/deploy/single-node.md): no account, and from 0.19 no bucket.
+[one server](docs/deploy/single-node.md): no account and no bucket.
 
 On macOS and Windows there is no binary yet:
 [what to do there](docs/deploy/toolchain.md#on-macos). Every file of a release
