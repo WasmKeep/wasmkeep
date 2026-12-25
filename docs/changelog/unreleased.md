@@ -51,3 +51,7 @@
 - `actor restore` of a shard, a keeper or a directory of a held map is refused when the
   time of the deploy that holds it cannot be read: it went on without the 30 s that a
   call from before the hold may take.
+- `actor restore` that ends as "refused" can no longer come into effect afterwards, when
+  the node that had begun it was lost. The actor's head can move by one transaction with
+  such an answer: an `--if-head` that you took before it then ends as a conflict, which
+  names the head to ask again with.

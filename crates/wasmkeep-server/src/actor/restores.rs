@@ -134,7 +134,27 @@ fn delete_order_unread(e: ReplicaError) -> Restored {
 }
 
 impl ActorState {
+    /// One pass of a restore request. Before a node says "refused", the history has a
+    /// segment of its hold: a node that is gone may have sent the replacement, and one
+    /// that lands later is on no chain then ([`Self::fence`]). "Conflict" needs none:
+    /// such a node had compared the head, and left it as it was until the replacement.
     async fn operator_restore(
+        &mut self,
+        intent: RestoreIntent,
+        admission: Arc<Admission>,
+        prepared: Option<Box<Prepared>>,
+    ) -> Restored {
+        let pass = self.restore_pass(intent, admission, prepared).await;
+        // The database that the fence is written in.
+        if matches!(pass, Restored::End("refused", _))
+            && (self.delete_marks().await.is_err() || !self.fence().await)
+        {
+            return Restored::Retry;
+        }
+        pass
+    }
+
+    async fn restore_pass(
         &mut self,
         intent: RestoreIntent,
         admission: Arc<Admission>,

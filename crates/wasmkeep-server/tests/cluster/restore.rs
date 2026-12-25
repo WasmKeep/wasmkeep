@@ -1189,6 +1189,73 @@ async fn actor_restore_whose_request_is_written_again_is_carried_out_once() {
     assert_eq!(read(a.addr, "once").await, "2", "carried out again");
 }
 
+/// The head of an actor of `t`, by its history.
+async fn head_of(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+) -> wasmkeep_cluster::replication::SegmentId {
+    let folder = format!("state/default/default/actors/t/{name}/");
+    let objects = wasmkeep_server::history::list_objects(store, &folder)
+        .await
+        .unwrap();
+    let listing =
+        wasmkeep_cluster::replication::Listing::from_keys(objects.keys().map(String::as_str));
+    wasmkeep_cluster::replication::plan_restore(&listing)
+        .unwrap()
+        .head()
+}
+
+/// `a` sends its reset, which stalls, and is gone. The next node ends the request
+/// as refused, and is gone too, with nothing written since. The reset lands then: it must
+/// not become the actor's state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_was_said_not_to_happen_does_not_land_later() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(30);
+    let node = async |id: &'static str, at: usize, store: &Arc<dyn ObjectStore>| {
+        node_with(id, dirs[at].path(), store, idle, "t", test_actor_wasm()).await
+    };
+    let first = node("first", 0, &store).await;
+    super::deletes::write(first.addr, "stalled", 1).await;
+    let stage = actor_restore_stage(&store, "stalled").await;
+    let r = send(first.addr, "POST", "/actor/t/stalled/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    drop(first);
+    // The first write of `a` is its fence.
+    flaky.strand_wal_after.store(1, Ordering::SeqCst);
+    flaky.strand_wal_puts.store(100, Ordering::SeqCst);
+    let id = "00000000000000b1";
+    let key = actor_restore_submit(&store, "stalled", id, &stage).await;
+    let a = node("a", 1, &seen).await;
+    super::removal::within("the reset is sent", Duration::from_secs(30), async || {
+        flaky.strand_wal_puts.load(Ordering::SeqCst) < 100
+    })
+    .await;
+    drop(a);
+    // Something that the next node refuses for.
+    let staged = Key::from(format!("{key}.ltx"));
+    let len = store.head(&staged).await.unwrap().size;
+    let other = vec![0; usize::try_from(len).unwrap()];
+    store.put(&staged, other.into()).await.unwrap();
+    let b = node("b", 2, &store).await;
+    let said = Key::from(format!("{key}.refused"));
+    super::removal::within("the request ends", Duration::from_secs(30), async || {
+        store.head(&said).await.is_ok()
+    })
+    .await;
+    drop(b);
+    flaky.land_stranded.send_replace(true);
+    eventually("it lands, or is refused", async || {
+        flaky.stranded_landed.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let c = node("c", 3, &store).await;
+    assert_eq!(read(c.addr, "stalled").await, "2", "refused, and restored");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn actor_restore_retries_on_a_new_owner_after_upload_failure_and_moves() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
