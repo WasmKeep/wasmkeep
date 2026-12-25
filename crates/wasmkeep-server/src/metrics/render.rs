@@ -182,6 +182,30 @@ pub(super) fn render_page(
             v.load(Ordering::Relaxed)
         );
     });
+    head(
+        &mut out,
+        "wasmkeep_witness_owed_total",
+        "counter",
+        "Tries to bring writes into the bucket that only this node's witness store held, their owner gone and nobody calling the actor, by outcome (home: the actor was taken over).",
+    );
+    m.witness_owed.each(|labels, v| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_witness_owed_total{{{labels}}} {}",
+            v.load(Ordering::Relaxed)
+        );
+    });
+    head(
+        &mut out,
+        "wasmkeep_witness_owed_oldest_seconds",
+        "gauge",
+        "How long the oldest writes that only this node's witness store holds, their owner gone, are owed to the bucket since a first try to bring them there failed; 0 without any.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_witness_owed_oldest_seconds {}",
+        super::witness_owed_oldest()
+    );
     counter(
         &mut out,
         "wasmkeep_witness_swept_bytes_total",

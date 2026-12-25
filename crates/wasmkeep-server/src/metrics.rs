@@ -496,6 +496,13 @@ pub(crate) struct Metrics {
     /// ([`WITNESS_SWEEP_OUTCOMES`]), and the bytes it dropped (ADR 0046).
     pub(crate) witness_sweeps: Family<AtomicU64>,
     pub(crate) witness_swept_bytes: AtomicU64,
+    /// Takeovers this node started for writes only its store held, by outcome
+    /// (`home`, `failed`; ADR 0046, amendment of 2026-12-25).
+    pub(crate) witness_owed: Family<AtomicU64>,
+    /// For each app that has some, since when writes are owed that no try
+    /// brought home.
+    pub(crate) witness_owed_since:
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Pages of ownership record keys its sweep listed for the names behind
     /// digests.
     pub(crate) witness_name_pages: AtomicU64,
@@ -1980,6 +1987,7 @@ impl Metrics {
         }
         one(&m.witness_tails, "outcome", &["covered", "uploaded"]);
         one(&m.witness_sweeps, "outcome", &WITNESS_SWEEP_OUTCOMES);
+        one(&m.witness_owed, "outcome", &["home", "failed"]);
         one(&m.forwards, "kind", &FORWARD_KINDS);
         one(&m.signatures_refused_full, "record", &SIGNATURE_RECORDS);
         one(&m.idle_snapshots, "outcome", &IDLE_SNAPSHOT_OUTCOMES);
@@ -2082,6 +2090,34 @@ pub(crate) fn witness_answered(call: WitnessCall, answer: WitnessAnswer) {
 /// A witness call this node made was answered after `elapsed`.
 pub(crate) fn witness_round_trip(call: WitnessCall, elapsed: Duration) {
     METRICS.witness_call_seconds[call as usize].observe(elapsed);
+}
+
+/// This node looked to bring writes home that only its witness store held:
+/// `outcome` `home` or `failed`.
+pub(crate) fn witness_owed(outcome: &'static str) {
+    inc(&METRICS.witness_owed.get(&[("outcome", outcome)]));
+}
+
+/// `app`'s oldest writes that no try brought home are owed for `age`; `None`:
+/// there are none.
+pub(crate) fn witness_owed_for(app: &str, age: Option<Duration>) {
+    let mut since = METRICS
+        .witness_owed_since
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match age.and_then(|age| std::time::Instant::now().checked_sub(age)) {
+        Some(at) => drop(since.insert(app.to_owned(), at)),
+        None => drop(since.remove(app)),
+    }
+}
+
+/// How long the oldest of them are owed, in whole seconds.
+pub(crate) fn witness_owed_oldest() -> u64 {
+    let since = METRICS
+        .witness_owed_since
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    since.values().min().map_or(0, |at| at.elapsed().as_secs())
 }
 
 /// A takeover sealed a tail's store and starts uploading what it returned.

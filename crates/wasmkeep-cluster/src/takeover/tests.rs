@@ -620,6 +620,32 @@ fn a_tenure_is_over_once_the_record_moved_on_and_points_at_none_of_it() {
     assert_eq!(over(&own, 6), Some(Over::Record));
 }
 
+/// What a store looks for to bring writes home: the record points at it for that
+/// tenure. Never for one that is over, nor after an accepted loss.
+#[test]
+fn a_store_is_owed_a_takeover_only_while_the_record_points_at_it() {
+    let store = StoreId([7; 16]);
+    let owed = |r: &OwnerRecord, generation| owed_to(r, "w", store, generation);
+    for holder in [None, Some(("a", "i"))] {
+        for witness in [false, true] {
+            for tail in [None, Some(4), Some(5)] {
+                let r = record(holder, witness, tail);
+                for generation in 3..=7 {
+                    let over = tenure_over(&r, generation);
+                    assert!(!(over && owed(&r, generation)), "{r:?} {generation}");
+                }
+                if let Some((_, _, of)) = pointer(&r) {
+                    assert!(owed(&r, of), "{r:?}");
+                    assert!(!owed_to(&r, "v", store, of));
+                    assert!(!owed_to(&r, "w", StoreId([8; 16]), of));
+                    let lost = loss_accepted(&r).unwrap();
+                    assert!((3..=8).all(|generation| !owed(&lost, generation)));
+                }
+            }
+        }
+    }
+}
+
 /// #622: an actor whose record is gone: over once the app's floor is at
 /// the tenure's generation or above.
 #[test]

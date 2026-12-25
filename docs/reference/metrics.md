@@ -204,6 +204,8 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store. |
 | `wasmkeep_witness_tails_started_total` | counter | none | Takeovers that sealed a tail's store and start uploading what it returned, each with a log line. |
 | `wasmkeep_witness_sweeps_total` | counter | `outcome` (`dropped`, `over`, `loss_accepted`, `removed`, `not_in_bucket`, `unnamed`, `failed`) | Tenures held on this node's witness store, quiet for an hour, that its sweep judged: dropped because the bucket returned its segments held (`dropped`), the actor's ownership record shows it over (`over`, or `loss_accepted` after an accepted loss) or was removed (`removed`); kept otherwise. |
+| `wasmkeep_witness_owed_total` | counter | `outcome` (`home`, `failed`) | Tries to bring writes into the bucket that only this node's witness store held, their owner gone and nobody calling the actor: the actor was taken over, or not this time. |
+| `wasmkeep_witness_owed_oldest_seconds` | gauge | none | How long the oldest such writes are owed since a first try to bring them home failed; 0 without any. |
 | `wasmkeep_witness_swept_bytes_total` | counter | none | Bytes the witness store's sweep dropped. |
 | `wasmkeep_witness_name_list_pages_total` | counter | none | List requests (1,000 keys each) of ownership records by the witness store's sweep, for the actors it holds by a digest of their name. |
 | `wasmkeep_witness_tenures` | gauge | app, `class`, `level` (`peer`, `strict`), `reason` on strict (`unnamed`, `tail`, `refused`, `ended`, `spent`) | Resident tenures of `peer-held` classes held here, at the level or strict. Strict classes are not counted. |

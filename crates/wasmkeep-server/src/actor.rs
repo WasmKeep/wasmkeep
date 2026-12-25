@@ -62,6 +62,7 @@ mod incarnation;
 mod load;
 mod memory;
 mod moving;
+mod owed;
 mod part_of;
 mod rebalancing;
 pub(crate) mod reclaim;

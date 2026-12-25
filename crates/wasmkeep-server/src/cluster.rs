@@ -324,6 +324,13 @@ pub struct ClusterConfig {
     /// (it drops only what the ownership record or the bucket shows): it
     /// keeps a live owner's bytes off the bucket's path.
     pub witness_sweep_age: Duration,
+    /// How long nobody may have called about a tenure that this node's
+    /// witness store holds writes of before the node looks whether its owner
+    /// is gone, and brings them into the bucket (ADR 0046, amendment of
+    /// 2026-12-25): 15 s. No flag sets it; tests shorten it. Nothing rests on
+    /// it: it leaves an owner that comes back, and a request for the actor,
+    /// the time to do it first.
+    pub witness_owed_after: Duration,
     /// Whether the collecting node runs the removal pass over the ended
     /// index (ADR 0054, section 5): always, but in tests of idle expiry's
     /// inline removal.
@@ -479,6 +486,7 @@ impl ClusterConfig {
             expiry_alarm_pages: wasmkeep_cluster::expiry::ALARM_PAGES_PER_PASS,
             ended_record_age: Duration::from_millis(wasmkeep_cluster::removal::DEFAULT_AGE_MS),
             witness_sweep_age: crate::cluster::witness::SWEEP_AGE,
+            witness_owed_after: Duration::from_secs(15),
             removal_pass: true,
             blob_sweep_every: Duration::from_millis(wasmkeep_cluster::blob_sweep::PASS_EVERY_MS),
             blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages::default(),
@@ -915,6 +923,8 @@ pub(crate) struct Cluster {
     ended_record_age: Duration,
     /// [`ClusterConfig::witness_sweep_age`].
     pub(crate) witness_sweep_age: Duration,
+    /// [`ClusterConfig::witness_owed_after`].
+    pub(crate) witness_owed_after: Duration,
     /// [`ClusterConfig::removal_pass`].
     pub(crate) removal_pass: bool,
     /// The removal of ended actors' records (ADR 0054).
@@ -1498,6 +1508,7 @@ impl Cluster {
             expiry_alarm_pages: config.expiry_alarm_pages.max(1),
             ended_record_age: config.ended_record_age,
             witness_sweep_age: config.witness_sweep_age,
+            witness_owed_after: config.witness_owed_after,
             removal_pass: config.removal_pass,
             removals: removing::Removals::default(),
             blob_sweep_every: config.blob_sweep_every,

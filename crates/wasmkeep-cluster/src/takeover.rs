@@ -640,6 +640,15 @@ pub fn tenure_over(record: &OwnerRecord, generation: u64) -> bool {
     ended && pointer(record).is_none_or(|(_, _, of)| of > generation)
 }
 
+/// Whether the next takeover of the actor of `record` asks the store `store` of
+/// `node` for the actor's tenure at `generation`: then what the store holds of it
+/// may be writes that the bucket lacks. Never of a tenure that is over
+/// ([`tenure_over`]) once its holder went.
+pub fn owed_to(record: &OwnerRecord, node: &str, store: StoreId, generation: u64) -> bool {
+    pointer(record)
+        .is_some_and(|(n, s, of)| n.as_str() == node && s.0 == store.0 && of == generation)
+}
+
 /// Why nothing asks a store for a tenure any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Over {

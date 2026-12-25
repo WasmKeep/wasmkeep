@@ -117,6 +117,27 @@ pub(crate) struct SweepRead {
     pub(crate) over: Option<Over>,
 }
 
+/// A tenure that holds bytes ([`Witness::holding`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Quiet {
+    /// The actor, as the store names it, without its app.
+    pub(crate) actor: String,
+    pub(crate) generation: u64,
+    /// Which tenure of that name ([`Held::serial`]).
+    pub(crate) serial: u64,
+    /// The last call, or the store's opening.
+    pub(crate) since: tokio::time::Instant,
+    /// What the actor's keys end in; `None` for one held by a digest whose
+    /// name is not found.
+    pub(crate) tail: Option<String>,
+}
+
+impl Quiet {
+    pub(crate) fn key(&self) -> (String, u64, u64) {
+        (self.actor.clone(), self.generation, self.serial)
+    }
+}
+
 /// What an absent record rests on this pass, read once, by the first tenure
 /// whose actor has none: [`removed_ground`].
 #[derive(Debug, Default)]
@@ -366,6 +387,8 @@ pub(crate) struct Witness {
     drain_waits: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// The names behind the digests its sweep judges.
     names: Mutex<Names>,
+    /// Held while [`Self::find_names`] lists: one listing goes on at a time.
+    finding: tokio::sync::Mutex<()>,
     /// The folder of the reclaim's marker of this bucket root
     /// ([`crate::actor::reclaim::MARKER`]), once the node serves.
     marker_dir: std::sync::OnceLock<PathBuf>,
@@ -516,6 +539,7 @@ impl Witness {
             node_draining: std::sync::atomic::AtomicBool::new(false),
             drain_waits: Mutex::new(None),
             names: Mutex::default(),
+            finding: tokio::sync::Mutex::default(),
             marker_dir: std::sync::OnceLock::new(),
             #[cfg(test)]
             between_steps: Mutex::new(StepHook::default()),
@@ -1107,6 +1131,7 @@ impl Witness {
     /// other. A digest that two such listings did not show has no record
     /// ([`Names::gone`]).
     async fn find_names(&self, cluster: &Cluster, age: Duration) {
+        let _finding = self.finding.lock().await;
         for _ in 0..SWEEP_NAME_PAGES {
             let wanted = self.names_wanted(age);
             let search = {
@@ -1280,6 +1305,38 @@ impl Witness {
                     .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= SWEEP_NAMES_AGAIN)
         });
         due
+    }
+
+    /// The tenures of this app that hold bytes, the longest quiet first (ADR
+    /// 0046, amendment of 2026-12-25). A call is the store's, whatever its
+    /// answer; a sweep's judgment counts as one. The names behind digests are
+    /// looked for once a tenure is quiet for `age`.
+    pub(crate) async fn holding(&self, cluster: &Cluster, age: Duration) -> Vec<Quiet> {
+        self.find_names(cluster, age).await;
+        let prefix = format!("{}/", self.app);
+        let mut quiet: Vec<Quiet> = {
+            let s = self.node.state();
+            let names = self.names();
+            s.store
+                .held()
+                .filter_map(|h| {
+                    let actor = h.actor.strip_prefix(&prefix)?.to_owned();
+                    let key = (h.actor.clone(), h.generation);
+                    let since = s.quiet.get(&key).copied().unwrap_or(self.node.opened);
+                    Some(Quiet {
+                        tail: super::witness_client::history_tail(&actor)
+                            .map(str::to_owned)
+                            .or_else(|| names.found.get(&h.actor).cloned()),
+                        actor,
+                        generation: h.generation,
+                        serial: h.serial(),
+                        since,
+                    })
+                })
+                .collect()
+        };
+        quiet.sort_by_key(|q| q.since);
+        quiet
     }
 
     /// [`Self::sweep_pass`], the bucket read by `read` (the tail of the
