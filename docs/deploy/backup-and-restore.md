@@ -908,7 +908,8 @@ depends on the classes that the map's shards and directory are built with:**
 keeper says: its `check` can be clean although a part was put back, and its `repair` then confirms nothing. The calls below are Rust's; in
 TypeScript they are `admin.check(7n)`, `admin.advice(report)`, `admin.repair(7n)`. The Go, Python, C and
 Zig SDKs have no `advice`, and their `repair` does not confirm a keeper of 0.19 that was put back: from 0.19
-their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two. They have no
+their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two. They do not compare rows either: their `repair`
+refuses before its first step if a shard has rows in a range that the map gives to another. They have no
 `clear_aside` either: where `check` says `blocked`, their `repair` can end nothing while the rows are there. Use the Rust
 or the TypeScript `Admin` for that map.
 

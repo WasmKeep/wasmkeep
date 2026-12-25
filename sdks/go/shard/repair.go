@@ -574,6 +574,67 @@ type repairIo struct {
 	plan   func(Names, Report) ([]Step, error)
 }
 
+// leftBehind finds the first of them. Rows of a shard in a range that the map gives another can be newer than what is
+// served. The Rust and the TypeScript SDK compare them, and stop with a list. This
+// one cannot, and would leave them aside without a word: it refuses instead
+// (repair-behind-vectors.txt).
+func leftBehind(names Names, report Report, steps []Step) (shard uint64, span Span, named uint64, found bool) {
+	view := func(n uint64) *ShardView {
+		if n < uint64(len(report.Shards)) {
+			return report.Shards[n]
+		}
+		return nil
+	}
+	if report.Map == nil {
+		return 0, Span{}, 0, false
+	}
+	for _, e := range report.Map.Entries {
+		to, ok := names.ShardNumber(e.Target)
+		if !ok || view(to) == nil {
+			continue
+		}
+		sender := view(to).Change
+		for i, v := range report.Shards {
+			n := uint64(i)
+			if v == nil || n == to {
+				continue
+			}
+			c := v.Change
+			stops, kept := false, false
+			for _, s := range steps {
+				if s.Shard != n || (s.Kind != SetAside && s.Kind != Adopt) {
+					continue
+				}
+				stops = stops || s.Kind == SetAside || s.How != "commit"
+				kept = kept || s.Kind == SetAside
+			}
+			// The map's shard sends them this very copy, and goes on with it.
+			if c != nil && !c.Source && c.Step == "incoming" && c.Op != nil && sender != nil && sender.Source &&
+				sender.Op != nil && *sender.Op == *c.Op && sender.Peer == names.Shard(n) && !kept {
+				continue
+			}
+			// On their way there, unless the plan stops them.
+			brings := c != nil && c.Source && c.Peer == e.Target && !stops &&
+				(c.Step == "closed" || c.Step == "sealed" || c.Step == "committed" || c.Step == "cleaning" ||
+					(c.Kind == "move" && c.Step == "copying"))
+			for _, r := range v.Ranges {
+				part, some := meet(r.Span, entrySpan(e))
+				if !some || (r.Rows != nil && *r.Rows == 0) || (brings && overlaps(c.Span, part)) {
+					continue
+				}
+				moved := false
+				for _, s := range steps {
+					moved = moved || (s.Kind == Move && s.Shard == n && overlaps(s.Span, part))
+				}
+				if !moved {
+					return n, part, to, true
+				}
+			}
+		}
+	}
+	return 0, Span{}, 0, false
+}
+
 // repairRun is the repair's loop (ADR 0049, section 9): check, the plan,
 // its steps (one move at a time, waited for), then check again, until the
 // report is clean with nothing to end (#835) or a plan repeats.
@@ -601,6 +662,11 @@ func repairRun(names Names, io repairIo) (Report, error) {
 		// refused plan (a shard not held) leaves it as it is; any other
 		// error is raised (#850).
 		steps, err := plan(names, report)
+		if err == nil {
+			if n, s, to, found := leftBehind(names, report, steps); found {
+				return Report{}, errorOf(Refused, "shard "+u(n)+" has rows in "+s.String()+", which the map gives to shard "+u(to)+", and this SDK's repair does not compare them: run the repair of the Rust or the TypeScript SDK")
+			}
+		}
 		if report.Clean() {
 			if errors.Is(err, ErrRefused) {
 				return report, nil

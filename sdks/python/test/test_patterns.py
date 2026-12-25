@@ -534,7 +534,10 @@ class Shard(unittest.TestCase):
                 for r in ranges.split(","):
                     sp, state = r.split(":")
                     lo, hi = span(sp)
-                    v.ranges.append(shard.RangeView(lo, hi, "serving" if state == "held" else state, held=state == "held"))
+                    # "*": it has rows; "?": not counted; else none.
+                    rows = {"*": 1, "?": None}.get(state[-1], 0)
+                    state = state.rstrip("*?")
+                    v.ranges.append(shard.RangeView(lo, hi, "serving" if state == "held" else state, held=state == "held", rows=rows))
             if change:
                 f = change.split(":")
                 lo, hi = span(f[3])
@@ -591,6 +594,30 @@ class Shard(unittest.TestCase):
                 got = "refused"
             self.assertEqual(got, f[4], line)
         self.assertGreater(seen, 20)
+
+    def test_repair_behind_vectors(self):
+        # A repair refuses before its first step what it cannot compare, clean
+        # or not.
+        seen = 0
+        for line in vectors("shard/repair-behind-vectors.txt"):
+            f = line.split("|")
+            seen += 1
+            report = self.report_of(f)
+            found = shard._left_behind(M, report, shard.repair_plan(M, report))
+            got = "goes on"
+            if found is not None:
+                n, (lo, hi), to = found
+                got = f"{n} {lo:x}-{'max' if hi is None else format(hi, 'x')} {to}"
+            self.assertEqual(got, f[4], line)
+            applied = []
+            if f[4] == "goes on":
+                shard._repair_run(M, lambda: report, applied.append, lambda: False)
+                continue
+            with self.assertRaises(shard.ShardError) as e:
+                shard._repair_run(M, lambda: report, applied.append, lambda: False)
+            self.assertEqual((e.exception.kind, applied), ("refused", []), line)
+            self.assertIn("does not compare them: run the repair of the Rust", str(e.exception))
+        self.assertEqual(seen, 11)
 
     def test_repair_loop_on_a_clean_report(self):
         # The repair's loop over a fake io: reports given in turn, steps
