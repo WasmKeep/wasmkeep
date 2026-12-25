@@ -74,12 +74,32 @@ pub(super) enum HandOver {
 }
 
 /// A move of one actor under way (ADR 0017).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Move {
     /// The node it moves to.
     pub(super) target: String,
     /// When the move gives up if it has not ended (ms since the epoch).
     pub(super) until_ms: u64,
+}
+
+impl Move {
+    /// Records this move of `address`, unless another one is under way.
+    pub(super) fn begin(&self, moves: &Moves, address: &ActorAddress) -> bool {
+        let mut moves = moves.lock().unwrap_or_else(|p| p.into_inner());
+        if moves.get(address).is_some_and(|m| now_ms() < m.until_ms) {
+            return false;
+        }
+        moves.insert(address.clone(), self.clone());
+        true
+    }
+
+    /// Forgets this move of `address`, and no other.
+    pub(super) fn end(&self, moves: &Moves, address: &ActorAddress) {
+        let mut moves = moves.lock().unwrap_or_else(|p| p.into_inner());
+        if moves.get(address) == Some(self) {
+            moves.remove(address);
+        }
+    }
 }
 
 /// Moves under way on a node, by actor.

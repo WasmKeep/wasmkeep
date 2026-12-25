@@ -47,6 +47,47 @@ fn a_take_whose_lease_ran_out_while_it_read_the_alarm_is_refused() {
     });
 }
 
+/// Two moves of one parked room, to different targets: the second finds the
+/// first under way and leaves it alone. The room's events still go to the
+/// first's target, which is about to take it, until that move ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_move_of_a_parked_actor_leaves_the_first_ones_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = crate::ActorConfig::new(dir.path());
+    config.cluster = Some(crate::ClusterConfig::new("a", "http://a-move", store));
+    let service = ActorService::new(crate::test_runtime(), config, vec![]).unwrap();
+    let inner = &service.inner;
+    let cluster = inner.cluster.clone().unwrap();
+    let address = ActorAddress::new("default", "room", "r1").unwrap();
+    let target = || {
+        let moves = inner.moves.lock().unwrap();
+        moves.get(&address).map(|m| m.target.clone())
+    };
+    // The first released the record, and waits for b to take the room.
+    let first = drain::Move {
+        target: "b".into(),
+        until_ms: now_ms() + 30_000,
+    };
+    assert!(first.begin(&inner.moves, &address));
+
+    let awaiting = Awaiting::default();
+    let (end, closed) = move_parked(inner, &cluster, &awaiting, "c", &address).await;
+    assert_eq!((end, closed), (MoveEnd::Busy, 0));
+    assert_eq!(target().as_deref(), Some("b"));
+
+    // Ended, it leaves the room to the next.
+    first.end(&inner.moves, &address);
+    assert_eq!(target(), None);
+    let next = drain::Move {
+        target: "c".into(),
+        until_ms: now_ms() + 30_000,
+    };
+    assert!(next.begin(&inner.moves, &address));
+    first.end(&inner.moves, &address);
+    assert_eq!(target().as_deref(), Some("c"), "another move's entry");
+}
+
 /// A take fails after its target restarted: the new process is neither
 /// backed off as a target nor suspected (ADR 0040, section 14). The one that
 /// failed is, for as long as the target's heartbeat names it.

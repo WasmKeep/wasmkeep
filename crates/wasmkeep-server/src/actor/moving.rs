@@ -809,24 +809,18 @@ pub(super) async fn move_parked(
     let _closing = inner.rebalance.mark_closing(address);
     let until_ms =
         now_ms().saturating_add(u64::try_from(MOVE_DEADLINE.as_millis()).unwrap_or(u64::MAX));
-    inner
-        .moves
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(
-            address.clone(),
-            drain::Move {
-                target: target.to_owned(),
-                until_ms,
-            },
-        );
-    let end_move = || {
-        inner
-            .moves
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(address);
+    let recorded = drain::Move {
+        target: target.to_owned(),
+        until_ms,
     };
+    // One move of a room at a time: another (an operator's beside a
+    // rebalance's, or to another target) found the same parked record. Its
+    // events go to that move's target, which takes the room, until it ends.
+    if !recorded.begin(&inner.moves, address) {
+        tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "move: another move of the parked actor is under way; tried again later");
+        return (MoveEnd::Busy, 0);
+    }
+    let end_move = || recorded.end(&inner.moves, address);
     let wait = || {
         end_move();
         let until =
