@@ -391,6 +391,8 @@ fn a_settings_file_is_checked_as_it_is_read() {
                 .output()
                 .unwrap();
             let log = String::from_utf8_lossy(&out.stderr);
+            // The folder has a random name.
+            let log = log.replace(&*dir.path().to_string_lossy(), "");
             assert!(!out.status.success(), "{log}");
             assert!(log.contains(error), "{args}: {log}");
             assert_eq!(log.matches("WARNING: ").count(), warnings, "{args}: {log}");
