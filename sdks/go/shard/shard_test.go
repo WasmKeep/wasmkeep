@@ -587,9 +587,9 @@ func TestRepairLoopOnACleanReport(t *testing.T) {
 	if err != nil || strings.Join(r.applied, ";") != want || len(r.reports) != 0 || len(last.Shards) != 2 || last.Shards[1].Change != nil {
 		t.Fatalf("acting: %v %q %d", err, r.applied, len(r.reports))
 	}
-	// Raise only: returned, nothing applied.
+	// Raise only: applied once, and the report returned.
 	r, _, err = loop([]string{cleanRaise}, nil)
-	if err != nil || len(r.applied) != 0 {
+	if err != nil || strings.Join(r.applied, ";") != "raise op=1 shard=2" {
 		t.Fatalf("raise only: %v %q", err, r.applied)
 	}
 	// A refused plan: returned, nothing applied.

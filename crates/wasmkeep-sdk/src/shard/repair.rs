@@ -1323,7 +1323,8 @@ fn busy(report: &Report, steps: &[RepairStep]) -> bool {
     let ended = |s: &RepairStep| matches!(s, RepairStep::Abandon { .. });
     granted && !steps.iter().any(ended)
 }
-/// Whether a repair would do more now than raise the keeper's counters.
+/// Whether a repair would do more now than raise the keeper's counters, which it
+/// does in any case.
 pub(crate) fn acts(report: &Report, steps: &[RepairStep]) -> bool {
     let busy = busy(report, steps);
     steps.iter().any(|s| match s {
@@ -1423,8 +1424,22 @@ fn rounds(
         let steps = if report.clean() {
             match io.plan(names, &report) {
                 Ok(s) if acts(&report, &s) => s,
-                // Nothing to do, or the hold was lifted under it, or never set.
-                Ok(_) | Err(Error::Refused(_)) => return Ok(report),
+                // Nothing else to do, but for the keeper's counters: one of an SDK before
+                // 0.19, or in TypeScript, does not notice that it was put back, and would give
+                // a number a second time. The counters alone, which change nothing if they
+                // are high enough.
+                Ok(s) => {
+                    told(names, io.newer(&report, &s)?, &report, accepted)?;
+                    for step in s.iter().filter(|_| last.is_none()) {
+                        if let RepairStep::Raise { op, shard, .. } = *step {
+                            let read = None;
+                            io.apply(&RepairStep::Raise { op, shard, read }, None)?;
+                        }
+                    }
+                    return Ok(report);
+                }
+                // The hold was lifted under it, or never set.
+                Err(Error::Refused(_)) => return Ok(report),
                 Err(e) => return Err(e),
             }
         } else {

@@ -66,3 +66,7 @@
 - **A `repair` that ends says which ranges it did not compare:** a line `not-compared N RANGE M` in its report, for a
   shard whose class is written in TypeScript or built with an SDK before 0.19. An empty list looked like "nothing is
   newer". `Line` has that variant more, in the Rust and the TypeScript SDK.
+- **`Admin::repair` raises the keeper's counters also when `check` is clean.** It left them out if there was nothing
+  else to do. A keeper of an SDK before 0.19, or in TypeScript, that had been put back could then give the number of
+  a change or of a shard a second time. A Rust keeper of 0.19 is not concerned: it asks for a repair after every
+  restore. In every SDK that has `repair`.

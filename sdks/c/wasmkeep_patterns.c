@@ -3168,10 +3168,16 @@ bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, 
       bool acts = false;
       for (size_t i = 0; i < count; i++) acts = acts || steps[i].kind != WK_SHARD_STEP_RAISE;
       if (!acts) {
+        /* Nothing else to do, but for the keeper's counters: one of an SDK before
+         * 0.19, or in TypeScript, does not notice that it was put back, and would give
+         * a number a second time. The counters alone, which change nothing if they
+         * are high enough. */
+        for (size_t i = 0; ok && !last && i < count; i++) ok = io->apply(io->ctx, &steps[i], err);
         free(steps);
-        *out = report;
         free(last);
-        return true;
+        if (ok) *out = report;
+        else wk_shard_report_free(&report);
+        return ok;
       }
     }
     /* The plan as text: the same plan twice means nothing more is done. */

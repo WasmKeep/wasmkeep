@@ -815,8 +815,17 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
                     return report;
                 throw e;
             }
-            if (!acts(report, steps))
+            if (!acts(report, steps)) {
+                // Nothing else to do, but for the keeper's counters: one of an SDK before
+                // 0.19, or in TypeScript, does not notice that it was put back, and would give
+                // a number a second time. The counters alone, which change nothing if they
+                // are high enough.
+                told(report, steps);
+                for (const s of steps)
+                    if (last === undefined && s.kind === 'raise')
+                        io.apply({ kind: 'raise', op: s.op, shard: s.shard });
                 return report;
+            }
         }
         else
             steps = plan(report);
