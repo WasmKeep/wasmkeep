@@ -610,6 +610,13 @@ change has opened, and once taken on it needs no grant. Of a change not taken on
   2026-12-25 `check` was clean then, and a `repair` ended without confirming anything. Now `check` says `no-map`
   and `unconfirmed`, and is not complete. A policy counts it as a reading that it missed. The keeper itself never took
   such a directory for confirmed: it asks at every call.
+- **A keeper that has no map says so.** Put back to before the map was set up, or deleted, it left `check` clean, and
+  `repair` had nothing to do. `check` says `unconfirmed` now, and the advice is `Admin::setup(1)`, which makes the
+  keeper again and leaves the map as it is, then `repair`. A map that nobody has set up reads as before.
+- **Left as it is:** a directory that takes nine seconds for each answer keeps `check` at `no-map` as long as that
+  lasts, since the time of the call ends first.
+- **Left as it is:** a policy whose keeper has no word from its directory at the start of an alarm looks again after
+  60 s and does not count that as a missed reading, so it does not stop by itself.
 - It also keeps the highest version that it has seen, for a directory that does not know the
   question. That record holds the version just committed, in the bucket before the commit is
   answered: a target opens only after that answer.

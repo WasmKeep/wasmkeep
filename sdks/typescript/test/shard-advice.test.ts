@@ -70,6 +70,15 @@ test('a keeper whose directory did not answer leaves no check clean', () => {
     assert.deepEqual(report.lines.map(l => l.kind), ['no-map', 'unconfirmed']);
     assert(advice(names, report).at(-1)!.startsWith('check is not complete (no-map)'));
 });
+test('a keeper that does not know the map is made again before a repair', () => {
+    const line = lines('wire-019').at(-1)!;
+    const keeper = decodeKeeperStatus(Uint8Array.from(line.split('|')[1].match(/../g)!, h => parseInt(h, 16)));
+    const report = reportOf('0', 'held 0.19 0-max:serving:1:5:40', '0-max:0', keeper);
+    assert.deepEqual(report.lines.map(l => l.kind), ['unconfirmed']);
+    assert(advice(names, report).at(-1)!.endsWith('Next: Admin::setup(1), which makes it again and leaves the map as it is, then Admin::repair(0).'));
+    // A new one, and no map yet: as before.
+    assert.deepEqual(analyze(names, 0n, [undefined], { ...keeper, unconfirmed: false }, undefined).map(l => l.kind), ['no-map', 'silent', 'unserved']);
+});
 test('shared older-map vectors: the way without a loss comes first', () => {
     let seen = 0;
     for (const [line, want] of withTexts('older-map')) {

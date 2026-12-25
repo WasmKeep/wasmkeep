@@ -2583,6 +2583,59 @@ fn a_setup_of_a_map_that_lives_asks_nobody() {
     assert_eq!(set_up(&w).1, once);
     assert!(has_keeper(&w) && unconfirmed(&w));
 }
+/// The keeper is put back to before the map was set up, or deleted, and nothing else
+/// is wrong: `check` is not clean, and what the advice says ends clean, with the map
+/// as it was. A map that nobody has set up reads as before.
+#[test]
+fn a_keeper_without_its_map_is_told_and_made_again() {
+    WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
+    let film = film(700, Second::Back);
+    let last = film.frames.last().unwrap();
+    let names = Names::new("kv", "m");
+    let lines = |r: &Report| r.lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+    for gone in [false, true] {
+        let w = restored_with(small(), 7, last, &[]);
+        let map = w.map();
+        let empty = World::new(small(), 1).bucket_of(KEEPER);
+        w.put_back(KEEPER, &empty);
+        if gone {
+            // Another life of that name, never put back.
+            let mut a = w.actors[KEEPER].borrow_mut();
+            a.scope += 1;
+            a.restores = 0;
+        }
+        w.set_hold(Some("m"));
+        let report = w.report(Some(SHARDS - 1));
+        assert_eq!(lines(&report), ["unconfirmed"], "deleted: {gone}");
+        let advice = crate::shard::advice::advice(&names, &report);
+        let next = "Next: Admin::setup(1), which makes it again and leaves the map as it is, \
+                    then Admin::repair(5).";
+        assert!(
+            advice.last().is_some_and(|a| a.ends_with(next)),
+            "{advice:?}"
+        );
+        assert!(crate::shard::model::repairs::repair_once(&w).is_err());
+        let made = crate::shard::set_up(&names, 1, |to, op, body| {
+            w.deliver(DRIVER, to, op, &body).map_err(Error::Call)
+        });
+        assert_eq!(made, Ok(map.entries.len() as u64));
+        let end = crate::shard::model::repairs::repair_once(&w);
+        assert!(end.as_ref().is_ok_and(Report::clean), "{end:?}");
+        assert_eq!(lines(&w.report(Some(SHARDS - 1))), [""; 0]);
+        assert_eq!(w.map(), map);
+    }
+    let w = not_set_up();
+    let status = w.deliver(
+        DRIVER,
+        KEEPER,
+        "status",
+        &crate::shard::keeper::STATUS_MORE.to_be_bytes(),
+    );
+    let keeper = crate::shard::keeper::KeeperStatus::decode(&status.unwrap().1).unwrap();
+    let new = crate::shard::restore::analyze(&names, Some(0), &[None], Some(&keeper), None);
+    let new: Vec<_> = new.iter().map(ToString::to_string).collect();
+    assert_eq!(new, ["no-map", "silent 0", "none 0-max"]);
+}
 /// A list that was accepted is not shown again, until one of its two shards is
 /// put back.
 #[test]

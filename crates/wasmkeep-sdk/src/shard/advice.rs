@@ -412,6 +412,20 @@ impl<'a> Advisor<'a> {
                 self.names.map(),
             ));
         }
+        if report.keeper.as_ref().is_some_and(KeeperStatus::no_map) {
+            let hold = if held {
+                String::new()
+            } else {
+                format!("{} then ", self.hold())
+            };
+            return Some(format!(
+                "{} does not know this map: it was put back to before the map was set up, or was \
+                 deleted since. Next: {hold}Admin::setup(1), which makes it again and leaves the \
+                 map as it is, then Admin::repair({}).",
+                self.names.keeper(),
+                self.highest,
+            ));
+        }
         if let Some(text) = self.restore(held) {
             return Some(text);
         }

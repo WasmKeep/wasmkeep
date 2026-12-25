@@ -445,7 +445,8 @@ pub fn analyze(
     if keeper.is_none() {
         lines.push(Line::NoKeeper);
     }
-    if keeper.is_some_and(|k| k.unconfirmed) {
+    // A map without a keeper that knows it: a repair needs one.
+    if keeper.is_some_and(|k| k.unconfirmed || k.no_map() && map.is_some()) {
         lines.push(Line::Unconfirmed);
     }
     if keeper.is_some_and(KeeperStatus::old_directory) {
