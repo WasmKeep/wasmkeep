@@ -243,8 +243,12 @@ async fn an_actor_restores_from_an_archive_of_another_account() {
         assert_eq!(decoded.size, ltx.len() as u64);
 
         // The node ends it; the resume reads that, and no archive.
-        let done = Key::parse(format!("{request}.done")).unwrap();
-        live.store.put(&done, "2:2".into()).await.unwrap();
+        let done = Key::parse(wasmkeep_cluster::restore_state::key(request)).unwrap();
+        let state = wasmkeep_cluster::restore_state::State::Ended {
+            outcome: "done".into(),
+            said: "2:2".into(),
+        };
+        live.store.put(&done, state.encode().into()).await.unwrap();
         let asked = archive.taken().len();
         let id = request.rsplit('/').next().unwrap();
         succeeded(&wasmkeep(
