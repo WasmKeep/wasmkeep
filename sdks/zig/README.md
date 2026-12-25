@@ -55,7 +55,7 @@ of 0.57 MB, measured with huge pages on).
 | Hooks | `init`, `fetch`, `alarm`, `wsOpen` (return false to refuse), `wsMessage`, `wsClose`; all optional. A returned error fails `init`/`alarm` (an alarm is retried) and makes `fetch` answer 500 |
 | `wk.exec(sql, .{params})`, `wk.execDurable` | Rows changed; `error.Sql` (then `wk.lastError()`, `wk.lastErrorKind()`) |
 | `wk.query(sql, .{params})` | `Rows`: `len()`, `int`, `real`, `text(row, col)`, `column("name")`, `deinit()` |
-| `wk.queryInt(sql, .{params})` | First column of the first row |
+| `wk.queryInt(sql, .{params})` | First column of the first row; `error.Sql` also without a row |
 | Parameters | integers, floats, bools, `null`, optionals, strings (`[]const u8`, bound as text), `wk.Blob{ .bytes = b }` |
 | `wk.setAlarm(ms)`, `wk.getAlarm()`, `wk.clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `wk.call(address, method, path, body)` | `CallResponse`: `status()`, `body()`, `deinit()`; `error.Call` |

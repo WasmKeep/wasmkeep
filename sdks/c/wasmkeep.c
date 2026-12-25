@@ -23,6 +23,8 @@ static void set_error(const char *kind, const uint8_t *msg, size_t len) {
   error_message[len] = 0;
 }
 
+static void fail_with(const char *kind, const char *msg) { set_error(kind, (const uint8_t *)msg, strlen(msg)); }
+
 const char *wk_error(void) { return error_message; }
 const char *wk_error_kind(void) { return error_kind; }
 
@@ -152,11 +154,23 @@ long wk_column(const wk_rows *rows, const char *name) {
   return -1;
 }
 
-int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n) {
+bool wk_try_query_int_v(int64_t *value, const char *sql, const wk_value *params, size_t n) {
   wk_rows rows;
-  if (!wk_query_v(&rows, sql, params, n)) return 0;
-  int64_t value = wk_get_int(&rows, 0, 0);
+  *value = 0;
+  if (!wk_query_v(&rows, sql, params, n)) return false;
+  bool found = rows.count > 0;
+  if (found) *value = wk_get_int(&rows, 0, 0);
+  else fail_with("internal", "query returned no rows");
   wk_rows_free(&rows);
+  return found;
+}
+
+int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n) {
+  int64_t value;
+  if (!wk_try_query_int_v(&value, sql, params, n)) {
+    fprintf(stderr, "wk_query_int: %s: %s\n", error_kind, error_message);
+    abort();
+  }
   return value;
 }
 

@@ -164,11 +164,12 @@ pub fn query(sql: [*:0]const u8, params: anytype) Error!Rows {
     return rows;
 }
 
-/// The first column of the first row as an integer (0 if there is no row).
+/// The first column of the first row as an integer; `error.Sql` if the
+/// query failed, and if it gave no row.
 pub fn queryInt(sql: [*:0]const u8, params: anytype) Error!i64 {
-    var rows = try query(sql, params);
-    defer rows.deinit();
-    return rows.int(0, 0);
+    const values = toValues(params);
+    var n: i64 = 0;
+    return if (c.wk_try_query_int_v(&n, sql, &values, values.len)) n else error.Sql;
 }
 
 /// Deletes this actor once the current event ends.

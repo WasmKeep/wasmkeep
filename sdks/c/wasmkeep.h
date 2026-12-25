@@ -121,8 +121,13 @@ static inline wk_bytes wk_get_text(const wk_rows *r, size_t row, size_t col) {
   return v.type == WK_TEXT || v.type == WK_BLOB ? v.as.bytes : empty;
 }
 
-/* The first column of the first row as an integer; 0 if there is none or on
- * failure. */
+/* The first column of the first row as an integer, into *value. Returns false
+ * (see wk_error) if the query failed, and if it gave no row (kind
+ * "internal"); *value is then 0. */
+bool wk_try_query_int_v(int64_t *value, const char *sql, const wk_value *params, size_t n);
+#define wk_try_query_int(value, sql, ...) wk_try_query_int_v((value), (sql), WK_PARAMS(__VA_ARGS__))
+/* The same, for a query that cannot fail or be without a row (a count):
+ * either ends the event as a trap does, with the reason in the log. */
 int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n);
 #define wk_query_int(sql, ...) wk_query_int_v((sql), WK_PARAMS(__VA_ARGS__))
 

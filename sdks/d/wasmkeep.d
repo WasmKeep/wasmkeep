@@ -327,11 +327,26 @@ private void freeRows() @trusted {
     rowsLen = 0;
 }
 
-/// The first column of the first row as an integer; 0 when the query
-/// failed or returned nothing (check `lastError` if that matters).
-long queryInt(Args...)(const(char)[] sql, Args args) @trusted {
+/// The first column of the first row as an integer, into value. False
+/// (then `lastError`) if the query failed, and if it gave no row (kind
+/// "internal").
+bool tryQueryInt(Args...)(out long value, const(char)[] sql, Args args) @trusted {
     auto rows = query(sql, args);
-    return rows.ok && rows.count ? rows.getInt(0, 0) : 0;
+    if (!rows.ok) return false;
+    if (!rows.count) {
+        setError("internal", "query returned no rows");
+        return false;
+    }
+    value = rows.getInt(0, 0);
+    return true;
+}
+
+/// The same, for a query that cannot fail or be without a row (a count):
+/// either traps, which ends the event.
+long queryInt(Args...)(const(char)[] sql, Args args) @trusted {
+    long value;
+    if (!tryQueryInt(value, sql, args)) assert(0, "queryInt: the query failed or gave no row");
+    return value;
 }
 
 /// Deletes this actor once the current event ends: its database is

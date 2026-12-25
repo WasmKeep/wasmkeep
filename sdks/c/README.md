@@ -73,7 +73,8 @@ same with 64 KiB and with 1 MiB.
 | Parameters | `wk_null()`, `wk_int(i)`, `wk_real(d)`, `wk_text(s)`, `wk_text_n(s, n)`, `wk_blob(p, n)`, passed after the SQL |
 | `wk_exec(sql, ...)`, `wk_exec_durable(sql, ...)` | Rows changed, or -1 (then `wk_error()`, `wk_error_kind()`) |
 | `wk_query(&rows, sql, ...)` | `rows.count`, `wk_get_int` / `wk_get_text` / `wk_get(&rows, row, col)`, `wk_column(&rows, "name")`, then `wk_rows_free` |
-| `wk_query_int(sql, ...)` | First column of the first row |
+| `wk_try_query_int(&n, sql, ...)` | First column of the first row; false if the query failed or gave no row |
+| `wk_query_int(sql, ...)` | The same as its result, for a query that always gives a row: a failure, or no row, ends the event |
 | `wk_alarm_set(ms)`, `wk_alarm_get(&ms)`, `wk_alarm_clear()` | The actor's single alarm, ms since the Unix epoch |
 | `wk_call(address, method, path, body, len, &resp)` | Calls another actor; `resp.status`, `resp.body`, then `wk_call_response_free` |
 | `wk_call_with_headers(address, method, path, headers, count, body, len, &resp)` | The same with request headers (`wk_header` name/value pairs) |

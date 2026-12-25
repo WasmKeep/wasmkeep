@@ -16,7 +16,9 @@ static int64_t must(int64_t changed) {
 }
 
 static void int_text(char *out, size_t cap, const char *sql) {
-  snprintf(out, cap, "%lld", (long long)wk_query_int(sql));
+  int64_t n;
+  if (wk_try_query_int(&n, sql)) snprintf(out, cap, "%lld", (long long)n);
+  else snprintf(out, cap, "error");
 }
 
 static const char *why(void) {

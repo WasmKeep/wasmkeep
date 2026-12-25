@@ -533,23 +533,15 @@ const GO_STANDARD: Sdk = Sdk {
     ..GO
 };
 const C: Sdk = Sdk {
-    drifts: &["int", "gone", "type", "bad-header", "why", "no-websocket"],
+    drifts: &["gone", "type", "bad-header", "why", "no-websocket"],
     ..Sdk::new("c")
 };
 const ZIG: Sdk = Sdk {
-    drifts: &[
-        "int",
-        "gone",
-        "fails",
-        "type",
-        "bad-header",
-        "why",
-        "no-websocket",
-    ],
+    drifts: &["gone", "fails", "type", "bad-header", "why", "no-websocket"],
     ..Sdk::new("zig")
 };
 const D: Sdk = Sdk {
-    drifts: &["int", "gone", "type", "why"],
+    drifts: &["gone", "type", "why"],
     ..Sdk::new("d")
 };
 const MOONBIT: Sdk = Sdk {

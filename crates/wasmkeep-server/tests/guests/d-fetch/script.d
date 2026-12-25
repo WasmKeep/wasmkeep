@@ -64,8 +64,10 @@ private Response tx() @trusted {
 }
 
 private Response ints() @trusted {
-    const one = queryInt("SELECT 7"), failed = queryInt("NOT SQL"), none = queryInt("SELECT 1 WHERE 0");
-    return reply(200, "%lld %lld %lld", one, failed, none);
+    long one, other;
+    must(tryQueryInt(one, "SELECT 7"));
+    const failed = tryQueryInt(other, "NOT SQL"), none = tryQueryInt(other, "SELECT 1 WHERE 0");
+    return reply(200, "%lld %s %s", one, failed ? "0".ptr : "error".ptr, none ? "0".ptr : "error".ptr);
 }
 
 private const(char)[] valueOf(ref const KvClient store, const(char)[] key) @trusted {
