@@ -279,7 +279,13 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
         keeper.is_some_and(|k| k.unconfirmed)
     };
     let (first, parts) = (unconfirmed(io.w), io.w.incarnations());
-    for _ in 0..6 {
+    // A part that is put back meanwhile makes another list, for what it is now.
+    let (mut left, mut now) = (6, io.w.incarnations());
+    while left > 0 {
+        left -= 1;
+        if now != io.w.incarnations() {
+            (left, now) = (6, io.w.incarnations());
+        }
         match in_calls(&names, io, &accepted) {
             Err(Error::Newer(list, _)) => {
                 // Once the keeper is confirmed, the shards serve what the map gives
