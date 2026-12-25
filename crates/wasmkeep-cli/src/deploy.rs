@@ -427,7 +427,8 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     refuse_front_scope(&args)?;
     let (tenant, name) = &app;
     let (store, prefix) = open_bucket(&args.bucket)?;
-    let app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name);
+    let app_ref = AppRef::new(std::sync::Arc::clone(&store), &prefix, tenant, name)
+        .with_collector_store(wasmkeep_cli::open_bucket_once(&args.bucket)?);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

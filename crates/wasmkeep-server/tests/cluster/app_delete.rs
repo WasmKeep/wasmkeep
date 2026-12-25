@@ -313,6 +313,19 @@ async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
     assert_state_keys_kept(&store).await;
 }
 
+/// `--recreate` removes the tombstone through the client that repeats no request: a
+/// repeat of one that took effect would remove the tombstone of a later `app delete`. Here
+/// that client opens another bucket, so the tombstone stays in this one.
+#[tokio::test]
+async fn recreate_removes_the_tombstone_with_one_request() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    delete(&store).await.unwrap();
+    let once = app_ref(&store).with_collector_store(Arc::new(InMemory::new()));
+    assert!(recreate_when_quiet(&once, Duration::from_millis(500)).await);
+    assert!(app_ref(&store).tombstone().await.unwrap().is_some());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recreate_is_refused_while_data_is_left() {
     use object_store::ObjectStoreExt as _;
