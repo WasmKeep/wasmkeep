@@ -307,48 +307,6 @@ async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
         .expect("the node did not stop within a few periods of the tombstone");
 }
 
-/// A delete by a CLI of 0.16, which writes no marker: below the floor
-/// 0.17 the node reads the tombstone every period, so it stops within a
-/// few periods, as before.
-#[tokio::test(flavor = "multi_thread")]
-async fn below_the_floor_a_tombstone_with_no_marker_is_seen_within_a_few_periods() {
-    use object_store::ObjectStoreExt as _;
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    // Deployed by a 0.16 `wasmkeep`: the app's floor is 0.16, whatever
-    // this build's version (the suites also run as the next release).
-    let v16 = wasmkeep_cluster::app_format::floor::Minor {
-        major: 0,
-        minor: 16,
-    };
-    super::app_delete::deploy_as(&store, Some(v16))
-        .await
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
-    settle().await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    store
-        .put(
-            &StorePath::from(format!("apps/{TENANT}/{APP}/deleted")),
-            b"wasmkeep-app-deleted 1\nby 0.16\nat 1\nid 0123456789abcdef0123456789abcdef\n"
-                .to_vec()
-                .into(),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(A_FEW_PERIODS, a.service.app_deleted())
-        .await
-        .expect("the node did not stop within a few periods of the tombstone");
-    // The marker there is the deploy's: the delete did not rewrite it.
-    assert!(
-        store
-            .head(&StorePath::from(format!("apps/{TENANT}/{APP}/changed")))
-            .await
-            .is_ok(),
-        "the deploy wrote the marker"
-    );
-}
-
 /// The marker's write failing fails the command, which says its object
 /// was written: a deploy, a rollback, a tombstone.
 #[tokio::test(flavor = "multi_thread")]

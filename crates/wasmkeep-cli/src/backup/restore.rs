@@ -14,36 +14,6 @@ fn now_ms() -> anyhow::Result<u64> {
     Ok(u64::try_from(super::now_ms()?)?)
 }
 
-// A registered app below 0.10 must be finalized and cleaned before the
-// restore replaces its state. A node-less app retains check_restore's
-// first-deploy floor rule, including a backup with no upgrade floor.
-async fn require_generation_floor(
-    app: &apps::AppRef,
-    target: &Store,
-    prefix: &str,
-    name: &str,
-) -> anyhow::Result<()> {
-    let readers = app.readers().await?;
-    let floor = readers
-        .floor()
-        .as_ref()
-        .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
-    if wasmkeep_cluster::app_format::floor::in_force(*floor)
-        < wasmkeep_cluster::generation_floor::SINCE
-    {
-        let keys =
-            wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), prefix);
-        let registered = wasmkeep_cluster::upgrade::list_nodes(&keys)
-            .await
-            .map_err(|why| anyhow::anyhow!("listing registered nodes: {why:?}"))?;
-        ensure!(
-            !registered.registered(name, ""),
-            "{name}: the target's upgrade floor is below 0.10 and it has registered nodes; finalize at 0.10 or later with `wasmkeep cluster upgrade finalize`, then run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 (this version has none: it was removed in 0.15), before restoring; nothing was written"
-        );
-    }
-    Ok(())
-}
-
 pub(super) async fn same_or_create(
     store: &Store,
     path: &str,
@@ -1305,9 +1275,6 @@ async fn execute_in(
     if let Some(endpoint) = archive_endpoint {
         binding["from_endpoint"] = json!(endpoint);
     }
-    // Refuse the retired marker-write path before any target mutation;
-    // then check the app's nodes before the manifest gates.
-    require_generation_floor(&gated, target, tp, &name).await?;
     nodes(args, target, tp).await?;
     wasi3_nodes(args, target, tp, &wasi3).await?;
     let floor_note = |check: &apps::RestoreCheck| -> Option<String> {
@@ -1318,7 +1285,12 @@ async fn execute_in(
             "these nodes run a version older than {floor} and cannot serve {name}: {}. Start it on {floor} or later",
             kept_out.join(", ")))
     };
-    let checked = gated.check_restore(archived_floor, &manifests).await?;
+    // Its undo backup is made and its journal holds the generations: what is under
+    // the state root is this restore's, whatever version began it.
+    let begun = |journal: &Value| journal["phase"] == "clear" || journal["phase"] == "copy";
+    let checked = gated
+        .check_restore(archived_floor, &manifests, begun(&journal))
+        .await?;
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }
@@ -1381,8 +1353,7 @@ async fn execute_in(
     let (lock_version, lock_nonce) = acquire_lock(target, &lock, &binding).await?;
     let result = async {
         nodes(args, target, tp).await?;
-        require_generation_floor(&gated, target, tp, &name).await?;
-        gated.check_restore(archived_floor, &manifests).await?;
+        gated.check_restore(archived_floor, &manifests, begun(&journal)).await?;
         ensure!(optional(target, &fence).await? == existing, "restore changed while acquiring lock; retry");
         if existing.is_none() {
             ensure!(args.in_place || list_bounded(target, &state).await?.is_empty(),
@@ -1579,18 +1550,14 @@ async fn execute_in(
         // a resume in clear or copy included: the nodes are listed again
         // after it, then the gate runs on the floor the target now has.
         // `--abort` leaves the floor.
-        let checked = gated.check_restore(archived_floor, &manifests).await?;
+        let checked = gated.check_restore(archived_floor, &manifests, begun(&journal)).await?;
         gated.settle_restored_floor(checked.raise).await?;
         if let Some(floor) = checked.raise {
             println!("Upgrade floor of {name} set to {floor}: no node of an older version starts for it.{}",
                 floor_note(&checked).map(|note| format!(" So {note}.")).unwrap_or_default());
-            ensure!(gated.check_restore(archived_floor, &manifests).await?.raise.is_none(),
+            ensure!(gated.check_restore(archived_floor, &manifests, begun(&journal)).await?.raise.is_none(),
                 "the upgrade floor of {name} changed while it was written; run the restore again");
         }
-        // No per-actor markers are written: every restore uses the app's
-        // generation floor, including a resumed restore begun by 0.11.
-        gated.readers().await?.gate(&wasmkeep_cluster::upgrade::GENERATION_FLOOR)
-            .map_err(|blocked| anyhow::anyhow!("{name}: {blocked}; run `wasmkeep cluster upgrade finalize`, then `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 (this version has none: it was removed in 0.15); nothing of the app's state was cleared or written"))?;
         // The data keys of a run that is encrypted: before the state it
         // replaces is removed, so that a bucket that refuses them has lost
         // nothing, and before its history. On every run, a resume included.

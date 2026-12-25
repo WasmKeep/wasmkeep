@@ -73,13 +73,14 @@ async fn a_run_of_an_encrypted_app_is_format_3_and_any_other_stays_as_it_was() {
             assert_eq!(has, known.iter().copied().collect());
         }
     };
+    no_floor(&app.f.source).await;
     let first = app.create(&[]).await.unwrap();
     let run = run_of(&app, &first).await;
     assert_eq!(run.complete["format"], 1);
     known(&run.apps[0], &[]);
     object(&disk_actor(&run.actors[0]).unwrap(), &[]);
 
-    set_floor(&app.f.source, NINE).await;
+    set_floor(&app.f.source, EIGHTEEN).await;
     // A first data key is drawn, and nothing is encrypted under it.
     let keys = StateKeys::new(app.f.source.clone(), "", "acme", "shop");
     keys.first(std::slice::from_ref(&app.key)).await.unwrap();

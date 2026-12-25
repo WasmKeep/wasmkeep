@@ -543,3 +543,117 @@ fn nodes_start_before_the_first_deploy_and_deploys_say_what_they_did() {
         "{out}"
     );
 }
+
+/// ADR 0043, section 5: an app below 0.19 with actors in the bucket is refused
+/// by a server without a cluster, before it touches a file of the app, and by a
+/// node file's process for that app alone: the app beside it serves.
+#[test]
+fn an_app_below_the_oldest_floor_is_refused_alone() {
+    use object_store::{ObjectStoreExt as _, path::Path as Key};
+    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
+        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let prefix = format!("old-app-{}-{now}", std::process::id());
+    let url = format!("s3://{bucket}/{prefix}");
+    let actor = format!("counter={}", counter_wasm().display());
+    for app in ["acme/shop", "acme/blog"] {
+        let (ok, _, err) = deploy_app(&url, app, &["--actor", &actor]);
+        assert!(ok, "{err}");
+    }
+    let store = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(&bucket)
+        .build()
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        for (key, body) in [
+            ("formats/acme/shop/floor", "wasmkeep-floor 1\n0.18\n"),
+            ("state/acme/shop/owners/counter/x", "x"),
+        ] {
+            let key = Key::from(format!("{prefix}/{key}"));
+            store.put(&key, body.into()).await.unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("alone");
+    let refused = serve(&url, &data, &[]).output().unwrap();
+    assert!(!refused.status.success());
+    let err = String::from_utf8(refused.stderr).unwrap();
+    assert!(err.contains("takes over an app from 0.19 on"), "{err}");
+    let local = wasmkeep_server::local_app_dir(&data, "acme", "shop");
+    assert!(!local.exists(), "{}", local.display());
+
+    let (public, cluster) = (support::picked_port(), support::picked_port());
+    let file = dir.path().join("wasmkeep-node.toml");
+    std::fs::write(
+        &file,
+        format!(
+            r#"
+[process]
+id = "edge"
+data-dir = "data"
+
+[listen]
+public = "{public}"
+public-advertise = "http://{public}"
+cluster = "{cluster}"
+cluster-advertise = "https://{cluster}"
+
+[[app]]
+name = "acme/shop"
+node-id = "shop-1"
+hostnames = ["shop.test"]
+no-secrets = true
+
+[[app]]
+name = "acme/blog"
+node-id = "blog-1"
+hostnames = ["blog.test"]
+no-secrets = true
+"#
+        ),
+    )
+    .unwrap();
+    let log = dir.path().join("log");
+    let out = std::fs::File::create(&log).unwrap();
+    let mut node = Killed(
+        Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["serve", "--bucket", &url, "--node-file"])
+            .arg(&file)
+            .arg("--cache-dir")
+            .arg(dir.path().join("cache"))
+            .stderr(out)
+            .spawn()
+            .unwrap(),
+    );
+    support::listening_on(&mut node.0, &log, Duration::from_secs(120));
+    let started = Instant::now();
+    let answer = |host: &str| {
+        let mut s = TcpStream::connect(public).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let req =
+            format!("GET /actor/counter/a/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        raw.split_whitespace().nth(1).unwrap().to_owned()
+    };
+    while answer("blog.test") != "200" {
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(90), "{log}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert!(said.contains("takes over an app from 0.19 on"), "{said}");
+    assert_ne!(answer("shop.test"), "200");
+    assert!(node.0.try_wait().unwrap().is_none(), "{said}");
+    rt.block_on(async {
+        let lease = Key::from(format!("{prefix}/nodes/shop-1"));
+        assert!(store.head(&lease).await.is_err(), "no lease written");
+    });
+}

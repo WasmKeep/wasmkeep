@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as Key;
+use wasmkeep_cluster::app_format::floor;
 use wasmkeep_cluster::generation_floor::{GenerationFloor, Markers};
 use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
@@ -236,6 +237,9 @@ async fn a_failed_upload_of_a_staged_database_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let live = S3::start("live", "us-east-1").await;
     seed(&live, &dir.path().join("seed")).await;
+    let floor = Key::from(format!("prod/{}", floor::relative_key("acme", "shop")));
+    let oldest = floor::encode(floor::OLDEST);
+    live.store.put(&floor, oldest.into()).await.unwrap();
     let before = live.keys().await;
     let requests = "prod/state/acme/shop/restores/";
     for (what, puts, upload) in [

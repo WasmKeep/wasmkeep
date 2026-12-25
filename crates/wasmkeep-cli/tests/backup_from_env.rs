@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as Key;
+use wasmkeep_cluster::app_format::floor;
 use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
@@ -45,7 +46,7 @@ fn succeeded(output: &Output) {
     );
 }
 
-/// An app of one actor under `prod` in `bucket`.
+/// An app of one actor under `prod` in `bucket`, finalized.
 async fn seed(bucket: &S3, dir: &Path) {
     let state = StateDir {
         dir: "actors".into(),
@@ -70,6 +71,10 @@ async fn seed(bucket: &S3, dir: &Path) {
         (
             "apps/acme/shop/v1/manifest".into(),
             b"wasmkeep-manifest 1\n".to_vec(),
+        ),
+        (
+            floor::relative_key("acme", "shop"),
+            floor::encode(floor::OLDEST),
         ),
     ] {
         let key = Key::parse(format!("prod/{key}")).unwrap();

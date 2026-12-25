@@ -65,7 +65,9 @@ fn batched() -> Changes {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_node_holds_back_the_finalize_and_a_gated_deploy() {
-    let this = upgrade::this_minor().unwrap();
+    // This build's version, or the first with an older one that it takes an
+    // app over from.
+    let this = upgrade::this_minor().unwrap().max(floor::OLDEST.next());
     let before = this.previous().unwrap();
     let previous = format!("{before}.0");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -79,7 +81,7 @@ async fn an_older_node_holds_back_the_finalize_and_a_gated_deploy() {
         .await
         .unwrap();
     let bucket = ObjectStoreBucket::new(Arc::clone(&store), "");
-    let app = AppRef::new(Arc::clone(&store), "", "default", "default");
+    let app = AppRef::new(Arc::clone(&store), "", "default", "default").as_version(this);
     let rt = deploy_runtime();
     let status = async || {
         upgrade::read_status(&bucket, "default", "default", now_ms(), horizon())
@@ -100,7 +102,18 @@ async fn an_older_node_holds_back_the_finalize_and_a_gated_deploy() {
     // the new node starts.
     lease_of(&store, "old", &previous, "live", "take front ends").await;
     let dir = tempfile::tempdir().unwrap();
-    let a = node("a", dir.path(), &store, Duration::from_secs(60)).await;
+    let a = node_configured(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_secs(60),
+        &["counter"],
+        counter_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| config.cluster.as_mut().unwrap().version = Some(format!("{this}.0")),
+    )
+    .await;
     a.service.node_id_checked().await.unwrap();
     assert_eq!(floor_record(&store).await, Some(floor::encode(before)));
     let seen = status().await;

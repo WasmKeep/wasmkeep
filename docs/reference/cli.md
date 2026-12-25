@@ -399,7 +399,7 @@ Usage: `wasmkeep cluster upgrade status [OPTIONS] --bucket <BUCKET>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables; read access is enough) |
-| `--app <APP>` |  | One app, TENANT/APP, instead of every app with registered nodes (and, for the markers, every app with state or a deploy) |
+| `--app <APP>` |  | One app, TENANT/APP, instead of every app with registered nodes (and, for those too old, every app with state or a deploy) |
 | `--json` |  | Print JSON instead of text, for scripts |
 
 #### `wasmkeep cluster upgrade finalize`

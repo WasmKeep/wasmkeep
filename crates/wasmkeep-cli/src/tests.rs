@@ -262,8 +262,8 @@ fn actor_move_refuses_an_unmigrated_tenant() {
 }
 
 /// The writer gate precedes both deleting an earlier move and writing its own,
-/// even with --force, for a higher or unreadable floor. A missing/current floor
-/// remains writable.
+/// even with --force, for a higher or unreadable floor, and for a missing one of an
+/// app with state. A current floor remains writable.
 #[test]
 fn actor_move_checks_the_app_floor_before_any_mutation() {
     use clap::Parser as _;
@@ -283,7 +283,8 @@ fn actor_move_checks_the_app_floor_before_any_mutation() {
         ),
         (Some(b"unreadable floor".to_vec()), true),
         (Some(floor::encode(this)), false),
-        (None, false),
+        (Some(floor::encode(floor::OLDEST)), false),
+        (None, true),
     ] {
         let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -322,7 +323,9 @@ fn actor_move_checks_the_app_floor_before_any_mutation() {
         if refused {
             let error = result.unwrap_err().to_string();
             assert!(
-                error.contains("older than the cluster") || error.contains("unreadable"),
+                error.contains("older than the cluster")
+                    || error.contains("unreadable")
+                    || error.contains("from 0.19 on"),
                 "{error}"
             );
             rt.block_on(async {
@@ -350,6 +353,7 @@ fn actor_move_replaces_the_actors_earlier_request() {
     use object_store::{ObjectStore, memory::InMemory};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let mv = |actor: &str, to: &str| {
         let super::Cli {
             command: super::Command::Actor(super::ActorCommand::Move(args)),
@@ -391,6 +395,8 @@ fn actor_move_replaces_the_actors_earlier_request() {
             .into_iter()
             .map(|m| m.location.to_string())
             .filter(|k| k.contains("/moves/"))
+            // Each with an id of its own.
+            .map(|k| k.rsplit_once('.').unwrap().0.to_owned())
             .collect()
     });
     listed.sort();
@@ -1359,6 +1365,16 @@ fn a_node_following_an_app_takes_its_rules_from_the_deploy() {
     assert_eq!(rules.of("monitor"), wasmkeep_server::Access::Existing);
 }
 
+/// The upgrade floor of `acme/shop` under `wk/`, at the oldest one this version
+/// takes over.
+fn finalized(rt: &tokio::runtime::Runtime, store: &std::sync::Arc<dyn object_store::ObjectStore>) {
+    use object_store::{ObjectStoreExt as _, path::Path};
+    use wasmkeep_cluster::app_format::floor;
+    let body = floor::encode(floor::OLDEST);
+    let at = Path::from("wk/formats/acme/shop/floor");
+    rt.block_on(store.put(&at, body.into())).unwrap();
+}
+
 /// `wasmkeep serve` with the cluster flags and `extra`.
 fn parse_serve(extra: &[&str]) -> Result<super::ServeArgs, String> {
     use clap::Parser as _;
@@ -2249,6 +2265,7 @@ fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail, Witness};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let witness = |node: &str| Witness {
         node: NodeName::new(node).unwrap(),
@@ -2376,6 +2393,7 @@ fn an_actor_that_waits_for_a_lost_witness_is_said_to() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let key = Path::from("wk/state/acme/shop/owners/c/a");
     let record = OwnerRecord {
         holder: None,
@@ -2589,6 +2607,7 @@ fn accept_loss_gives_up_only_what_it_showed() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &inner);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let record = OwnerRecord {
         holder: None,
@@ -2896,6 +2915,7 @@ fn accept_loss_reports_each_change_before_a_later_error() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &inner);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let record = OwnerRecord {
         holder: None,
@@ -2965,6 +2985,7 @@ fn accept_loss_stops_at_a_failing_output() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let record = OwnerRecord {
         holder: None,

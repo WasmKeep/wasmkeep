@@ -12,8 +12,8 @@ use wasmkeep_server::{ActorConfig, ActorService, App, ClusterConfig, HttpCompone
 
 use crate::node_file::NodeFile;
 use crate::{
-    ClusterPlaintext, DEPLOY_CHECK_EVERY, ServeArgs, check_layout, egress_policy, front_requests,
-    load_env, load_front_env, require_rooted, serve_app_rules, serve_writes, stop_signal,
+    ClusterPlaintext, DEPLOY_CHECK_EVERY, ServeArgs, egress_policy, front_requests, load_env,
+    load_front_env, require_rooted, serve_app_rules, serve_writes, stop_signal,
 };
 
 /// What the app runtimes of one process share.
@@ -179,13 +179,11 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         args.blob_link_base = crate::link_base(&args, &hostnames);
         let floors = (file.apps[i].min_resident, file.apps[i].max_resident);
         let (tenant, name) = args.app.clone().context("an [[app]] names its app")?;
-        // Before anything reads or writes the app's state (ADR 0022).
-        let migrated = check_layout(&bucket, &shared.store, &shared.prefix, &tenant)?;
         let (shared, args) = (Arc::clone(&shared), Arc::new(args));
         let build: wasmkeep_server::BuildRuntime = Arc::new(move || {
             let (shared, args) = (Arc::clone(&shared), Arc::clone(&args));
             Box::pin(async move {
-                start_runtime(&shared, &args, migrated, floors)
+                start_runtime(&shared, &args, floors)
                     .await
                     .map_err(|e| format!("{e:#}"))
             })
@@ -248,10 +246,13 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
 async fn start_runtime(
     shared: &Shared,
     args: &ServeArgs,
-    migrated: bool,
     (min_resident, max_resident): (Option<usize>, Option<usize>),
 ) -> anyhow::Result<wasmkeep_server::Runtime> {
     let (tenant, name) = args.app.clone().context("no app")?;
+    // Before anything reads or writes the app's state (ADR 0022): a tenant left
+    // in the layout before 0.4.0 stops this app alone.
+    let (store, prefix) = (&shared.store, &shared.prefix);
+    let migrated = crate::check_layout_async(&shared.bucket, store, prefix, &tenant).await?;
     let node_id = args.node_id.clone().context("no node id")?;
     let advertise = args.advertise.clone().context("no public-advertise")?;
     let egress = egress_policy(

@@ -43,10 +43,10 @@ async fn holder(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option
         .map(|(node, _)| node)
 }
 
-/// Gives app `tenant/app` the generation floor `markers none` (ADR 0045,
-/// as built in 0.11), as `wasmkeep cluster markers clean` leaves it: for a
-/// test that puts state under an app, or keeps it below the upgrade floor
-/// 0.10, before a node of this version acquires in it.
+/// Gives app `tenant/app` the generation floor `markers none` (ADR 0045) and,
+/// without one, the oldest upgrade floor (ADR 0043, section 5), as an app that
+/// ran and was finalized: for a test that puts state under an app, or a node,
+/// before a node of this version starts in it.
 pub(crate) async fn markers_cleaned(store: &Arc<dyn ObjectStore>, tenant: &str, app: &str) {
     use object_store::ObjectStoreExt as _;
     store
@@ -58,6 +58,15 @@ pub(crate) async fn markers_cleaned(store: &Arc<dyn ObjectStore>, tenant: &str, 
         )
         .await
         .unwrap();
+    finalized(store, tenant, app).await;
+}
+
+/// The upgrade floor alone.
+pub(crate) async fn finalized(store: &Arc<dyn ObjectStore>, tenant: &str, app: &str) {
+    use wasmkeep_cluster::app_format::floor;
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(store), "");
+    let key = floor::relative_key(tenant, app);
+    floor::raise(&bucket, &key, floor::OLDEST).await.unwrap();
 }
 
 /// The folder, relative to a node's data directory, of the databases of

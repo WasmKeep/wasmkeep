@@ -395,7 +395,7 @@ async fn tombstone_readers(
     let readers = super::Readers::read(Arc::clone(store), prefix, tenant, name).await?;
     // An unreadable floor is the writer's refusal, which `--force`
     // passes: a delete is how an app with a broken floor is removed.
-    let writer = upgrade::this_minor().and_then(|this| readers.writer(this));
+    let writer = upgrade::this_minor().and_then(|this| readers.remover(this));
     let ignoring = match upgrade::format(TOMBSTONE_HEADER).map(|f| readers.gate(f)) {
         Some(Err(Blocked::Nodes { nodes, .. })) => nodes,
         Some(Ok(()) | Err(_)) | None => Vec::new(),

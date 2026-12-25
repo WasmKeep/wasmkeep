@@ -480,8 +480,8 @@ pub struct Connection {
     /// `pool-total` (from 0.16, ADR 0055): the most connections the nodes
     /// of the app hold for the binding, all together, 1 to
     /// [`MAX_POOL_TOTAL`]; `pool` is then each node's ceiling. Written as
-    /// the line's last token, `pool-total=<n>`, only when set
-    /// (`upgrade::CONNECTION_TOTAL`).
+    /// the line's last token, `pool-total=<n>`, only when
+    /// set.
     pub pool_total: Option<u32>,
     /// `allow-connection` (from 0.16, #627): the only addresses the
     /// binding may connect to, checked as well as the node's policy,
@@ -489,8 +489,7 @@ pub struct Connection {
     /// name, a cluster's nodes). Empty: the node's policy alone. In name
     /// order, each once, at most [`MAX_ALLOW_CONNECTION`], each in its one
     /// spelling ([`AllowConnection::is_canonical`]). Written as
-    /// `allow-connection=<a>,<b>` before `pool-total`, only when set
-    /// (`upgrade::CONNECTION_ALLOW`).
+    /// `allow-connection=<a>,<b>` before `pool-total`, only when set.
     pub allow_connection: Vec<AllowConnection>,
 }
 
@@ -799,34 +798,6 @@ impl Connection {
             self.max_bytes,
             classes.join(",")
         )
-    }
-
-    /// Whether the line carries `pool-total` (0.16): a node before 0.16
-    /// refuses such a line, and with it the whole manifest
-    /// (`upgrade::CONNECTION_TOTAL`).
-    #[must_use]
-    pub fn has_total(&self) -> bool {
-        self.pool_total.is_some()
-    }
-
-    /// Whether the line carries `allow-connection` (0.16, #627): a node
-    /// before 0.16 refuses such a line, and with it the whole manifest
-    /// (`upgrade::CONNECTION_ALLOW`).
-    #[must_use]
-    pub fn has_allow_connection(&self) -> bool {
-        !self.allow_connection.is_empty()
-    }
-
-    /// Whether the line carries a key of 0.15 (`read-only`, `pooler`,
-    /// `transaction-timeout-ms`, `mode`): a
-    /// node before 0.15 refuses such a line, and with it the whole
-    /// manifest (`upgrade::CONNECTION_KEYS`).
-    #[must_use]
-    pub fn has_keys(&self) -> bool {
-        self.read_only
-            || self.pooler.is_some()
-            || self.transaction_timeout_ms.is_some()
-            || self.mode.is_some()
     }
 
     /// How long a transaction across calls on this binding lives from its

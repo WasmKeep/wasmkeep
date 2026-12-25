@@ -29,7 +29,7 @@ use wasmkeep_cluster::removal;
 use wasmkeep_cluster::replication::Listing;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::store::Store as _;
-use wasmkeep_cluster::upgrade::{self, Blocked};
+use wasmkeep_cluster::upgrade;
 
 /// `wasmkeep cluster records`.
 #[derive(Debug, Subcommand)]
@@ -136,18 +136,6 @@ pub async fn backfill(
     readers
         .writer(this)
         .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
-    match readers.gate(&upgrade::RECORDS_REMOVED) {
-        Ok(()) => {}
-        Err(Blocked::Floor { floor, .. }) => anyhow::bail!(
-            "{name}: its upgrade floor is {floor}, and ended actors' records are removed only \
-             once it is {}: nodes below it cannot read the ended index. Run `wasmkeep cluster \
-             upgrade finalize` once every node runs {} or later, then this command. Nothing \
-             was written",
-            removal::SINCE,
-            removal::SINCE
-        ),
-        Err(blocked) => anyhow::bail!("{name}: {blocked}. Nothing was written"),
-    }
     let bucket = ObjectStoreBucket::new(store, prefix.to_owned());
     let root = StateRoot::new("", tenant, app);
     let owners = format!("{}/", root.base(Family::Owners));
@@ -554,18 +542,19 @@ mod tests {
             )
             .await
         };
-        let e = run(true, None, 0, removal::SINCE).await.unwrap_err();
+        let this = wasmkeep_cluster::app_format::floor::OLDEST;
+        let e = run(true, None, 0, this).await.unwrap_err();
         assert!(format!("{e:#}").contains("upgrade floor is 0.14"), "{e:#}");
         put(
             &store,
             floor_key,
-            &wasmkeep_cluster::app_format::floor::encode(removal::SINCE),
+            &wasmkeep_cluster::app_format::floor::encode(this),
         )
         .await;
-        // A 0.14 `wasmkeep` may not write under the floor 0.15.
+        // A 0.14 `wasmkeep` may not write under the floor 0.19.
         assert!(run(true, None, 0, FOURTEEN).await.is_err());
         // Young records are left.
-        let young = run(true, None, 3_600_000, removal::SINCE).await.unwrap();
+        let young = run(true, None, 3_600_000, this).await.unwrap();
         assert!(
             young.out.contains("5 written within the age"),
             "{}",
@@ -573,12 +562,12 @@ mod tests {
         );
         assert!(keys(&store, "state/acme/shop/ended").await.is_empty());
 
-        let counted = run(false, None, 0, removal::SINCE).await.unwrap();
+        let counted = run(false, None, 0, this).await.unwrap();
         assert_eq!(counted.code, 2);
         assert!(counted.out.contains("2 ended-shaped"), "{}", counted.out);
         assert!(keys(&store, "state/acme/shop/ended").await.is_empty());
 
-        let done = run(true, None, 0, removal::SINCE).await.unwrap();
+        let done = run(true, None, 0, this).await.unwrap();
         assert_eq!(done.code, 0, "{}", done.out);
         assert!(done.out.contains("1 held"), "{}", done.out);
         assert!(done.out.contains("1 named by a hash, left"), "{}", done.out);
@@ -590,9 +579,7 @@ mod tests {
             ]
         );
         // Resumed after `deleted`: only the records after it.
-        let resumed = run(true, Some("c/deleted"), 0, removal::SINCE)
-            .await
-            .unwrap();
+        let resumed = run(true, Some("c/deleted"), 0, this).await.unwrap();
         assert!(
             resumed.out.contains("4 ownership records"),
             "{}",

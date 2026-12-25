@@ -46,39 +46,19 @@ fn the_generation_floor_is_absent_exact_or_refused() {
     }
 }
 
-/// From 0.15 no `wasmkeep` but 0.14's cleans markers: every refusal of
-/// an app whose markers are not cleaned names that cleanup and the
-/// release to run it with.
+/// From 0.15 no `wasmkeep` but 0.14's cleans markers: the refusal of an app
+/// whose markers are not cleaned names that cleanup and the release to run it
+/// with.
 #[test]
 fn a_refusal_names_the_cleanup_of_0_14() {
-    let app = |upgrade: Minor| AppMarkers {
-        app: "t/a".into(),
-        upgrade_floor: Ok(Some(upgrade)),
-        floor: Ok(Some(floor(3, Markers::Kept))),
-        has_state: Some(true),
-        deleted: false,
-        registered: false,
-    };
-    let cleaned = app(CLEANED_BY);
-    assert_eq!(cleaned.state(), "not cleaned");
-    let below = app(Minor { major: 0, minor: 9 });
-    for why in [
-        SeedError::MarkersKept { key: "k".into() }.to_string(),
-        cleaned.detail("s3://b"),
-        below.detail("s3://b"),
+    let why = SeedError::MarkersKept { key: "k".into() }.to_string();
+    for says in [
+        "wasmkeep cluster markers clean",
+        "with a `wasmkeep` of 0.14",
+        "removed in 0.15",
     ] {
-        assert!(
-            why.contains("wasmkeep cluster markers clean")
-                && why.contains("with a `wasmkeep` of 0.14")
-                && why.contains("removed in 0.15"),
-            "{why}"
-        );
+        assert!(why.contains(says), "{why}");
     }
-    assert!(
-        cleaned
-            .detail("s3://b")
-            .contains("--bucket s3://b --app t/a --yes")
-    );
 }
 
 #[test]

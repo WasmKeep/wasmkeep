@@ -292,6 +292,7 @@ impl App {
         ] {
             put(&store, path, body.into(), false).await.unwrap();
         }
+        set_floor(&store, NINETEEN).await;
         deploy_assets(&store).await;
         for name in ["a", "b", "c"] {
             put_file(
@@ -1131,6 +1132,12 @@ async fn a_copy_begun_by_0_17_6_is_finished() {
             if path.starts_with("state/acme/shop/") {
                 target.delete(&Key::from(path)).await.unwrap();
             }
+        }
+        // Under the floor that version left, or none.
+        if stop % 2 == 0 {
+            set_floor(&target, EIGHTEEN).await;
+        } else {
+            target.delete(&Key::from(FLOOR_KEY)).await.unwrap();
         }
         let alice = "state/acme/shop/actors/counter/alice/";
         let source = dynamic(&app.source);

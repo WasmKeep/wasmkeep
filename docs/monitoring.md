@@ -52,9 +52,9 @@ at the start of `serve`'s exit line, followed there by the details:
 | `this node's lease object holds something this version cannot read` | an unreadable object under this id |
 | `this node's lease is being removed by cluster forget` | the mark of a `wasmkeep cluster forget` under this id that the command did not remove |
 | `the bucket does not enforce conditional writes` | the bucket check at start failed |
-| `the app's upgrade floor is above this node's version, or unreadable` | the app's upgrade floor (`formats/<tenant>/<app>/floor`, written by a finalized upgrade) names a newer minor version than this binary, or cannot be read; the node does not start |
+| `the app's upgrade floor is not one that this node's version serves, or is unreadable` | the app's upgrade floor (`formats/<tenant>/<app>/floor`, written by a finalized upgrade) names a newer minor version than this binary, or cannot be read; or the app has actors in the bucket or registered nodes and was not finalized at 0.19; the node does not start |
 | `a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized` | a live node of the app more than one minor version away, or an upgrade floor more than one below this binary ([upgrading](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize)); the node does not start |
-| ``the app's generation floor does not say `markers none`: ...`` | an app of a bucket from before 0.10 that was never cleaned ([how](cluster-operations.md#before-the-upgrade-to-011)); the node does not start |
+| ``the app's generation floor does not say `markers none`: ...`` | an app of a bucket from before 0.10 that was never cleaned ([how](cluster-operations.md#removing-the-per-actor-lease-markers)); the node does not start |
 
 Point load balancers at `/_wasmkeep/ready`, and use `/_wasmkeep/health` for
 "restart it if it stops answering".

@@ -1926,7 +1926,7 @@ pub(crate) const NOT_READY_REASONS: [&str; 26] = [
     "this node's lease is being removed by cluster forget",
     "this node holds no lease",
     "the bucket does not enforce conditional writes",
-    "the app's upgrade floor is above this node's version, or unreadable",
+    "the app's upgrade floor is not one that this node's version serves, or is unreadable",
     "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
     "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",
     "cluster secret not loaded",

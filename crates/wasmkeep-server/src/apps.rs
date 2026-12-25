@@ -669,7 +669,7 @@ impl AppRef {
         // anything is removed (ADR 0043, section 3).
         let readers = self.readers().await?;
         self.this_minor()
-            .and_then(|this| readers.writer(this))
+            .and_then(|this| readers.remover(this))
             .map_err(|why| {
                 DeployError::Refused(format!("{}: {why}; the tombstone is kept", self.name()))
             })?;
@@ -713,6 +713,19 @@ impl AppRef {
                  finish removing it, then --recreate",
             ));
         }
+        // The old life's floor, or none, stays under `formats/`, and leases of
+        // its nodes may too: the new app is not to be taken for an old one that
+        // no node of this version starts on (ADR 0043, section 5). Stopped after
+        // this, a floor was raised and nothing else.
+        use wasmkeep_cluster::app_format::floor;
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        let floor = floor::relative_key(&self.tenant, &self.app);
+        floor::raise(&keys, &floor, floor::OLDEST)
+            .await
+            .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
         // The tombstone the wait was timed from is still the one there:
         // another `app delete` since would have to be waited out anew.
         match self.store.head(&self.path(TOMBSTONE)).await {
@@ -1250,22 +1263,6 @@ pub struct StorageImports {
     /// `wasmkeep:actor/blobs`, any function of it: a node announcing
     /// `blobs` (ADR 0030, section 11).
     pub blobs: bool,
-    /// Any interface of `wasmkeep:connect`: a node announcing `connect`,
-    /// on an app finalized at its version (ADR 0032, section 15).
-    pub connect: bool,
-    /// `wasmkeep:connect/redis`: a node announcing `connect-redis`, on an
-    /// app finalized at 0.14 (ADR 0032, section 4).
-    pub connect_redis: bool,
-    /// `wasmkeep:connect/mysql`: a node announcing `connect-mysql`, on an
-    /// app finalized at 0.15 (ADR 0032, section 4).
-    pub connect_mysql: bool,
-    /// `wasmkeep:connect/nats`: a node announcing `connect-nats`, on an
-    /// app finalized at 0.15 (ADR 0032, section 4).
-    pub connect_nats: bool,
-    /// `wasmkeep:connect/postgres-transactions`: a node announcing
-    /// `connect-postgres-transactions`, on an app finalized at 0.15 (ADR
-    /// 0032, section 6).
-    pub connect_postgres_transactions: bool,
     /// Any `wasi:*@0.3.*` import or export: a component built for WASI
     /// 0.3, linked only by a node announcing `wasi3` (ADR 0048, amendment
     /// of 2026-12-05, section 6).
@@ -1292,15 +1289,6 @@ impl StorageImports {
             };
             if name.starts_with("wasmkeep:actor/blobs@") {
                 found.blobs = true;
-                continue;
-            }
-            if name.starts_with("wasmkeep:connect/") {
-                found.connect = true;
-                found.connect_redis |= name.starts_with("wasmkeep:connect/redis@");
-                found.connect_mysql |= name.starts_with("wasmkeep:connect/mysql@");
-                found.connect_nats |= name.starts_with("wasmkeep:connect/nats@");
-                found.connect_postgres_transactions |=
-                    name.starts_with("wasmkeep:connect/postgres-transactions@");
                 continue;
             }
             if !name.starts_with("wasmkeep:actor/storage@") {

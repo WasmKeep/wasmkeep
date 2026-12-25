@@ -413,124 +413,41 @@ async fn status_shows_versions_the_floor_and_one_state() {
     assert_eq!(status_exit(&apps), 3);
 }
 
-/// The check before nodes of this version start (ADR 0045, section 6,
-/// as built): every app's markers, dormant apps included (state, or a
-/// deploy folder, and no registered node); the exit code is 1 while
-/// one would be refused, 0 once each is cleaned, empty or deleted,
-/// whatever version this `wasmkeep` reports. An app with nothing under
-/// its state and no upgrade floor is empty only with no registered
-/// node.
+/// The check before nodes of this version start: every app that they would
+/// refuse for its floor is named, dormant ones included; one that holds
+/// nothing, or is at 0.19, is not.
 #[tokio::test]
-async fn status_shows_each_apps_markers_and_fails_until_cleaned() {
+async fn status_names_every_app_too_old_for_this_version() {
     let b = bucket();
-    let ten = v(0, 10);
-    let eleven = v(0, 11);
     let raw = async |key: &str, body: &[u8]| b.put_body(key, body.to_vec()).await.unwrap();
-    let floor_at = |m: Minor| wasmkeep_cluster::app_format::floor::encode(m);
-    // A served app with a marker left.
-    put(&b, "acme/shop", "a", "0.10.1", "live").await;
-    raw("formats/acme/shop/floor", &floor_at(ten)).await;
-    raw("state/acme/shop/leases/c/a", b"wasmkeep-lease 2\n3\n").await;
-    // A dormant app, cleaned.
-    raw("formats/acme/blog/floor", &floor_at(ten)).await;
-    raw("state/acme/blog/owners/c/x", b"wasmkeep-owner 1\n- -\n4\n").await;
-    raw("state/acme/blog/generation-floor", &gf::EMPTY.encode()).await;
-    // Deployed, never served: nothing under its state.
-    raw("formats/acme/new/floor", &floor_at(ten)).await;
-    raw("apps/acme/new/current", b"0123456789abcdef 4\n").await;
-    // Deleted before the upgrade to 0.10 was finalized.
-    raw("formats/acme/gone/floor", &floor_at(v(0, 9))).await;
+    let floor_at = |minor| wasmkeep_cluster::app_format::floor::encode(v(0, minor));
+    // Served, not finalized at 0.19.
+    put(&b, "acme/shop", "a", "0.19.1", "live").await;
+    raw("formats/acme/shop/floor", &floor_at(18)).await;
+    // Dormant, never finalized; and one that was.
+    raw("state/acme/stale/owners/c/x", b"x").await;
+    raw("state/acme/blog/owners/c/x", b"x").await;
+    raw("formats/acme/blog/floor", &floor_at(19)).await;
+    // A deploy only, a deleted app, secrets before a first deploy.
+    raw("formats/acme/new/floor", &floor_at(17)).await;
+    raw("apps/acme/new/current", b"x").await;
     raw("apps/acme/gone/deleted", b"x").await;
-    // Secrets set before a first deploy: nothing under its state, no
-    // upgrade floor yet; a starting node creates both.
     raw("apps/acme/early/secrets/x", b"x").await;
-    // Dormant, with state, below the floor 0.10.
-    raw("state/acme/stale/owners/c/x", b"wasmkeep-owner 1\n- -\n2\n").await;
     let statuses = upgrade::read_statuses(&b, None, crate::status::now_ms(), horizon_ms())
         .await
         .unwrap();
     assert_eq!(statuses.len(), 1, "only acme/shop has a node");
-    let markers = read_markers(&b, None, &statuses).await.unwrap();
-    let states: Vec<(&str, &str)> = markers
-        .iter()
-        .map(|m| (m.app.as_str(), m.state()))
-        .collect();
-    assert_eq!(
-        states,
-        [
-            ("acme/blog", "cleaned"),
-            ("acme/early", "empty"),
-            ("acme/gone", "deleted"),
-            ("acme/new", "empty"),
-            ("acme/shop", "not cleaned"),
-            ("acme/stale", "not cleaned"),
-        ]
-    );
-    assert_eq!(markers_exit(&markers), 1, "whatever this wasmkeep reports");
-    let text = markers_text("s3://b", &markers, eleven);
+    let old = read_too_old(&b, None, &statuses).await.unwrap();
+    let names: Vec<&str> = old.iter().map(|(app, _)| app.as_str()).collect();
+    assert_eq!(names, ["acme/shop", "acme/stale"]);
+    let text = too_old_text(&old);
     assert!(
-        text.contains(
-            "per-actor markers may be left, and nodes of this version refuse the app: run `wasmkeep \
-             cluster markers clean --bucket s3://b --app acme/shop --yes` with a `wasmkeep` \
-             of 0.14"
-        ),
+        text.contains("acme/shop: ")
+            && text.contains("upgrade floor is 0.18 and it has registered nodes (a;")
+            && text.contains("upgrade floor is not set and it has actors in the bucket"),
         "{text}"
     );
-    assert!(
-        text.contains("the upgrade floor is 0.8: finish the upgrade to 0.10"),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "2 of 6 apps would be refused by a node of this version: clean them with a \
-             `wasmkeep` of 0.14"
-        ),
-        "{text}"
-    );
-    let json = markers_json("s3://b", &markers);
-    assert_eq!(json[0]["ready"], true);
-    assert_eq!(json[0]["generation_floor"], 0);
-    assert_eq!(json[4]["state"], "not cleaned");
     // One app named: only it.
-    let one = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
-    assert_eq!(one.len(), 1);
-    assert_eq!(markers_exit(&one), 0);
-    // Cleaned (as `cluster markers clean` of 0.14 leaves them): exit 0.
-    for app in ["shop", "stale"] {
-        raw(
-            &format!("state/acme/{app}/generation-floor"),
-            &gf::EMPTY.encode(),
-        )
-        .await;
-    }
-    let markers = read_markers(&b, None, &statuses).await.unwrap();
-    assert_eq!(markers_exit(&markers), 0);
-    assert!(!markers_text("s3://b", &markers, eleven).contains("would be refused"));
-    // Nothing under its state and no upgrade floor, but a registered
-    // node: its node creates neither, so it is not ready.
-    put(&b, "acme/early", "e", "0.10.1", "released").await;
-    let statuses = upgrade::read_statuses(
-        &b,
-        Some("acme/early"),
-        crate::status::now_ms(),
-        horizon_ms(),
-    )
-    .await
-    .unwrap();
-    let early = read_markers(&b, Some("acme/early"), &statuses)
-        .await
-        .unwrap();
-    assert_eq!(early[0].state(), "not cleaned");
-    assert!(
-        early[0]
-            .detail("s3://b")
-            .contains("finish the upgrade to 0.10"),
-        "{}",
-        early[0].detail("s3://b")
-    );
-    // An unreadable generation floor is never ready.
-    raw("state/acme/blog/generation-floor", b"junk").await;
-    let markers = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
-    assert_eq!(markers[0].state(), "unreadable");
-    assert_eq!(markers_exit(&markers), 1);
+    let one = read_too_old(&b, Some("acme/blog"), &[]).await.unwrap();
+    assert_eq!(too_old_text(&one), "");
 }

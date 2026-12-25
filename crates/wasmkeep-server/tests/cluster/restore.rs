@@ -2462,21 +2462,18 @@ async fn archive_command_late(
 }
 
 /// ADR 0043, section 3, "A restore": an app on manifest format 8 (a
-/// per-class `spread`), finalized at 0.9, restored into another bucket.
-/// A `wasmkeep` older than the app's floor is refused before it writes
-/// anything. The restore creates the app's upgrade floor before its state
-/// and deploy, beside a live node of 0.8 that serves another app there
-/// (the floor is the app's own), so a node of 0.8 started on the restored
-/// app stops at the floor, with no lease, and a node of 0.9 serves the
-/// state.
-/// The nodes and the `wasmkeep` stand for 0.9, whatever this build's
+/// per-class `spread`), finalized at 0.19, restored into another bucket. The
+/// restore creates the app's upgrade floor before its state and deploy, beside
+/// a live node of 0.18 that serves another app there (the floor is the app's
+/// own), so a node of 0.18 started on the restored app stops at the floor,
+/// with no lease, and a node of 0.20 serves the state, whatever this build's
 /// version.
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor() {
     use super::app_delete::app_node_following_as;
     use wasmkeep_cluster::app_format::floor::{self, Minor};
     use wasmkeep_server::apps::Changes;
-    const NINE: Minor = Minor { major: 0, minor: 9 };
+    const NINETEEN: Minor = floor::OLDEST;
     const FLOOR: &str = "formats/default/shop/floor";
     let keys_of = async |store: &Arc<dyn ObjectStore>| -> Vec<String> {
         use futures_util::TryStreamExt as _;
@@ -2494,10 +2491,10 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
         Err(_) => None,
     };
 
-    // The source: a new app, born finalized at 0.9 by its first deploy,
+    // The source: a new app, born finalized at 0.19 by its first deploy,
     // which carries `spread`.
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(NINE);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(NINETEEN);
     let done = app
         .deploy_changes(
             &deploy_runtime(),
@@ -2516,12 +2513,9 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
             .format_number(),
         8
     );
-    assert_eq!(floor_of(&store).await, Some(floor::encode(NINE)));
-    // Below 0.10 no node gives the app its generation floor: as `markers
-    // clean` leaves an app (ADR 0045, as built in 0.11).
-    markers_cleaned(&store, "default", "shop").await;
+    assert_eq!(floor_of(&store).await, Some(floor::encode(NINETEEN)));
     let source_dir = tempfile::tempdir().unwrap();
-    let (node, follow) = app_node_following_as("source", source_dir.path(), &store, Some("0.9.0"))
+    let (node, follow) = app_node_following_as("source", source_dir.path(), &store, Some("0.19.0"))
         .await
         .unwrap();
     node.service.node_id_checked().await.unwrap();
@@ -2586,45 +2580,34 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
         .map(drop)
     };
 
-    // A live node of 0.8 under the target prefix, serving another app.
+    // A live node of 0.18 under the target prefix, serving another app.
     let target: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    super::upgrade::lease_of(&target, "old", "0.8.1", "live", "take front restore").await;
-    // A `wasmkeep` older than the app's floor: refused, nothing written.
-    if wasmkeep_cluster::upgrade::this_minor().unwrap() < NINE {
-        let e = format!("{:#}", restore(&target, None).await.unwrap_err());
-        assert!(e.contains("older than the app in the backup"), "{e}");
-        assert_eq!(keys_of(&target).await, ["nodes/old"]);
-    }
+    super::upgrade::lease_of(&target, "old", "0.18.6", "live", "take front restore").await;
     // The floor is the app's own: the restore creates it beside that
     // node, which it names as one that cannot serve the app, then the app.
     let check = AppRef::new(Arc::clone(&target), "", "default", "shop")
-        .as_version(NINE)
-        .check_restore(Some(NINE), &[])
+        .as_version(NINETEEN)
+        .check_restore(Some(NINETEEN), &[], false)
         .await
         .unwrap();
-    assert_eq!(check.shut_out, ["old (default/default, 0.8.1)"]);
-    restore(&target, Some(wasmkeep_cluster::generation_floor::SINCE))
-        .await
-        .unwrap();
-    assert_eq!(
-        floor_of(&target).await,
-        Some(floor::encode(wasmkeep_cluster::generation_floor::SINCE))
-    );
+    assert_eq!(check.shut_out, ["old (default/default, 0.18.6)"]);
+    restore(&target, Some(NINETEEN)).await.unwrap();
+    assert_eq!(floor_of(&target).await, Some(floor::encode(NINETEEN)));
     let restored = AppRef::new(Arc::clone(&target), "", "default", "shop");
     assert_eq!(
         restored.current().await.unwrap().unwrap().version,
         done.current.version
     );
 
-    // A node of 0.8 started on the restored app stops at the floor,
+    // A node of 0.18 started on the restored app stops at the floor,
     // before any lease write: it never reads the manifest it could not.
     let old_dir = tempfile::tempdir().unwrap();
-    let (old, old_follow) = app_node_following_as("back", old_dir.path(), &target, Some("0.8.1"))
+    let (old, old_follow) = app_node_following_as("back", old_dir.path(), &target, Some("0.18.6"))
         .await
         .unwrap();
     let why = old.service.node_id_checked().await.unwrap_err();
     assert!(
-        why.contains("finalized at 0.10") && why.contains("older than the floor"),
+        why.contains("finalized at 0.19") && why.contains("older than the floor"),
         "{why}"
     );
     assert!(
@@ -2637,8 +2620,7 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
     old_follow.abort();
     drop(old);
 
-    // The restore into this node-less app writes a generation floor even
-    // though the backup came from 0.9. No marker cleanup is needed.
+    // The restore writes a generation floor, and no marker.
     assert!(
         keys_of(&target)
             .await
@@ -2646,7 +2628,7 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
             .all(|key| !key.starts_with("state/default/shop/leases/"))
     );
     let new_dir = tempfile::tempdir().unwrap();
-    let (new, new_follow) = app_node_following_as("new", new_dir.path(), &target, Some("0.10.0"))
+    let (new, new_follow) = app_node_following_as("new", new_dir.path(), &target, Some("0.20.0"))
         .await
         .unwrap();
     new.service.node_id_checked().await.unwrap();
@@ -2654,20 +2636,17 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
     new_follow.abort();
 }
 
-/// ADR 0045, exit criterion: a whole-app restore in place at the floor
-/// 0.10, then the actor deleted and recreated: every ownership record it
+/// ADR 0045, exit criterion: a whole-app restore in place,
+/// then the actor deleted and recreated: every ownership record it
 /// gets is above every generation its deleted history carried, the
-/// restore leaves the app's generation floor and no marker, and a node of
-/// 0.10 seeds from it.
+/// restore leaves the app's generation floor and no marker, and a node
+/// seeds from it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generations_above() {
+async fn a_restore_in_place_then_a_delete_and_recreate_keeps_generations_above() {
     use super::app_delete::app_node_following_as;
     use wasmkeep_cluster::app_format::floor::{self, Minor};
     use wasmkeep_cluster::generation_floor as gf;
-    const TEN: Minor = Minor {
-        major: 0,
-        minor: 10,
-    };
+    const NINETEEN: Minor = floor::OLDEST;
     let owner_generation = async |store: &Arc<dyn ObjectStore>| -> u64 {
         let body = store
             .get(&Key::from("state/default/shop/owners/t/saved"))
@@ -2685,20 +2664,20 @@ async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generation
         stop_listening(node).await;
     };
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    // Deployed by a `wasmkeep` of 0.10: a first deploy by this build would
-    // create the floor at its own version, above the 0.10 nodes below.
-    super::app_delete::deploy_as(&store, Some(TEN))
+    // Deployed by a `wasmkeep` of 0.19: a first deploy by this build would
+    // create the floor at its own version, above the 0.19 nodes below.
+    super::app_delete::deploy_as(&store, Some(NINETEEN))
         .await
         .unwrap();
     floor::raise(
         &wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&store), ""),
         "formats/default/shop/floor",
-        TEN,
+        NINETEEN,
     )
     .await
     .unwrap();
     let start = async |id: &str, dir: &Path| {
-        let (node, follow) = app_node_following_as(id, dir, &store, Some("0.10.0"))
+        let (node, follow) = app_node_following_as(id, dir, &store, Some("0.20.0"))
             .await
             .unwrap();
         node.service.node_id_checked().await.unwrap();
@@ -2725,7 +2704,7 @@ async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generation
             .head(&Key::from("state/default/shop/leases/t/saved"))
             .await
             .is_err(),
-        "no marker at the floor 0.10"
+        "no marker"
     );
     let archive: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let run = archive_command(
@@ -2768,7 +2747,7 @@ async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generation
     .await
     .unwrap();
 
-    // The restore in place, by a `wasmkeep` of 0.10.
+    // The restore in place, by a `wasmkeep` of 0.19.
     use clap::Parser;
     #[derive(Parser)]
     struct Cli {
@@ -2789,7 +2768,7 @@ async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generation
         &run,
     ]);
     wasmkeep_cli::backup::execute_with_stores(
-        &cli.command.as_version(TEN),
+        &cli.command.as_version(NINETEEN),
         &archive,
         "",
         &store,
@@ -2816,7 +2795,7 @@ async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generation
         "the restore clears the ownership records"
     );
 
-    // A node of 0.10 serves the restored state, above the floor.
+    // A node serves the restored state, above the floor.
     let (c, follow) = start("c", dc.path()).await;
     assert_eq!(read(c.addr, "saved").await, "1");
     let first = owner_generation(&store).await;

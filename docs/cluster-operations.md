@@ -368,26 +368,33 @@ wasmkeep cluster verify --bucket s3://my-bucket --app acme/shop              # l
 - It may run with nodes live, and be interrupted and run again at any
   point. Without `--yes` it prints the counts and exits with 2.
 
-### Before the upgrade to 0.11
+A node says so in its log at its start, is never ready and writes no live
+lease; it never cleans by itself. An app that holds nothing (new, or deployed
+and never served; a front's files do not count) is given `markers none` by its
+first acquisition.
 
-**A node refuses to start for an app whose generation floor does not say
-`markers none`**, or that holds state and has no generation floor: it is never
-ready, writes no live lease, and its log names the command to run. It never
-cleans at start. An app that holds nothing (new, or deployed and never served;
-a front's files do not count) is given `markers none` by its first acquisition.
+## Apps from before 0.19
 
-`wasmkeep cluster upgrade status` lists every app's markers, dormant apps included (every
-app with state or a deploy under the prefix, not only those with
-registered nodes): `cleaned`, `empty` (its first node gives it `markers
-none`), `deleted`, `not cleaned` (with the command to run, or the
-finalize to finish first when its upgrade floor is below 0.10) or
-`unreadable`. It exits with 1 while any app is `not cleaned` or
-`unreadable`; `--json` gives the list under `markers`. A node refused
-this way starts once the cleanup has run: start it again.
+**This version takes an app over from 0.19 on.** An app that has actors in the
+bucket or registered nodes, and whose upgrade floor is below 0.19 or was never
+set, is refused by a node, by a server without a cluster and by every command
+that writes to it. Nothing is written. A node file's process goes on with its
+other apps, and tries that one again.
 
-A whole-app restore from a backup below 0.10 into a new app (no upgrade
-floor record, no registered node) gives it this version's floor and the
-app's generation floor, so its nodes start on it.
+`wasmkeep cluster upgrade status` ends with every such app under the prefix,
+dormant ones included, and exits with 1 while there is one (`too_old` in
+`--json`). For each:
+
+1. Start it once on 0.19. An app whose nodes last ran a version before 0.18 goes
+   through each minor version in turn.
+2. Run `wasmkeep cluster upgrade finalize` with the `wasmkeep` of 0.19.
+3. Come back to this version.
+
+Not refused: an app that holds nothing but a deploy, whose floor the next deploy
+or the first node raises; `wasmkeep app delete`, and `deploy --recreate` after it;
+`cluster forget`; and `backup create`. A backup of any age restores into an
+app that holds nothing, which then ends on a floor of 0.19 or later. Over an app
+from before 0.19 a restore is refused: restore into another app or prefix.
 
 ## Fencing and forgetting a node
 

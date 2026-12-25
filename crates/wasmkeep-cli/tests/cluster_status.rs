@@ -75,6 +75,15 @@ async fn beat(store: &Arc<dyn ObjectStore>, prefix: &str, id: &str, age_ms: u64,
     lease.start(None).await.unwrap();
 }
 
+/// The upgrade floor of `acme/shop`, as a finalized app has it: without it, one
+/// with registered nodes is not written to.
+async fn finalized(store: &Arc<dyn ObjectStore>, prefix: &str) {
+    use wasmkeep_cluster::app_format::floor;
+    let key = Path::from(floor::key(&format!("{prefix}/"), "acme", "shop"));
+    let body = floor::encode(floor::OLDEST);
+    store.put(&key, PutPayload::from(body)).await.unwrap();
+}
+
 #[test]
 fn status_reads_nodes_and_deploys_from_the_bucket() {
     let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
@@ -269,6 +278,7 @@ fn drain_and_move_requests_reach_the_bucket() {
     // Live nodes: accepted (node-c serves and takes moved actors: no
     // warning; the warnings have unit tests in the binary).
     rt.block_on(async {
+        finalized(&store, &prefix).await;
         beat(&store, &prefix, "node-b", 0, false).await;
         beat(&store, &prefix, "node-c", 0, false).await;
     });
@@ -475,21 +485,17 @@ fn secrets_round_trip_through_the_bucket() {
         .unwrap();
     // The previous minor: inside this version's range (ADR 0043), so the
     // refusal is the secrets check's, not the version gate's.
-    let (major, minor) = {
-        let mut parts = env!("CARGO_PKG_VERSION").split('.');
-        let major: u64 = parts.next().unwrap().parse().unwrap();
-        let minor: u64 = parts.next().unwrap().parse().unwrap();
-        (major, minor)
-    };
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
     // Heartbeat format 3 (the only one read since ADR 0043) with an empty
     // `secrets` line: lease lines, then id, address, version, app, cluster
     // address, pins, drain state, `secrets`, capability words.
     let old_beat = format!(
-        "wasmkeep-node 3\nlive i-old\n{}\nold\nhttp://old:8080\n{major}.{}.0\nacme/shop\n\n\nserving\n\ntake\n",
+        "wasmkeep-node 3\nlive i-old\n{}\nold\nhttp://old:8080\n{}.0\nacme/shop\n\n\nserving\n\ntake\n",
         now_ms(),
-        minor.saturating_sub(1)
+        this.previous().unwrap()
     );
     let beat_key = Path::from(format!("{prefix}/nodes/old"));
+    beat_rt.block_on(finalized(&beat_store, &prefix));
     beat_rt
         .block_on(beat_store.put(&beat_key, PutPayload::from(old_beat)))
         .unwrap();

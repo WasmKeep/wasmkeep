@@ -2313,7 +2313,9 @@ impl Cluster {
             Identity::Taken(stopped, _) => return Some(stopped.words()),
             Identity::Refused(_) => return Some("the bucket does not enforce conditional writes"),
             Identity::BelowFloor(_) => {
-                return Some("the app's upgrade floor is above this node's version, or unreadable");
+                return Some(
+                    "the app's upgrade floor is not one that this node's version serves, or is unreadable",
+                );
             }
             Identity::MarkersLeft(_) => {
                 return Some(

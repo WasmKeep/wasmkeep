@@ -5,8 +5,7 @@
 //! every generation the removed one had; a stale mark is finished by the
 //! acquisition that meets it; and a collecting node that starts with many
 //! deleted actors in the ended index takes none of them for idle expiry.
-//! The nodes here report 0.15 on an app born at that floor, so the gate of
-//! `records-removed` is open.
+//! The nodes here report 0.20, whatever this build's version.
 
 use object_store::ObjectStoreExt as _;
 use wasmkeep_cluster::node_lease::OwnerObject;
@@ -18,7 +17,7 @@ use super::*;
 const PASS: Duration = Duration::from_millis(300);
 
 /// The version these nodes report: one that writes the removal's formats.
-const VERSION: &str = "0.15.0";
+const VERSION: &str = "0.20.0";
 
 /// A node of 0.15 serving the test actor as classes `t` (`existing`
 /// access) and `v` (`open`), ended records removed a second after their
@@ -455,7 +454,10 @@ async fn a_collecting_node_started_beside_10000_deleted_actors_acquires_none() {
             &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
                 "default", "default",
             )),
-            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+            wasmkeep_cluster::app_format::floor::encode(
+                wasmkeep_cluster::app_format::floor::OLDEST,
+            )
+            .into(),
         )
         .await
         .unwrap();
@@ -1623,21 +1625,6 @@ async fn back_on_the_first_root(on_second: impl AsyncFnOnce(&Path) -> Node) {
     );
 }
 
-/// [`back_on_the_first_root`], the second root an app below the upgrade
-/// floor of 0.15 (its nodes of 0.14), where the sweep reads nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_copy_written_on_a_root_below_0_15_is_kept_back_on_the_first() {
-    back_on_the_first_root(async |data: &Path| {
-        let second: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        removing("b", data, &second, |config| {
-            unplaced(config);
-            config.cluster.as_mut().unwrap().version = Some("0.14.0".to_owned());
-        })
-        .await
-    })
-    .await;
-}
-
 /// [`back_on_the_first_root`], the second root another prefix whose id
 /// object cannot be read, so no pass there ever confirms the root.
 #[tokio::test(flavor = "multi_thread")]
@@ -1675,7 +1662,10 @@ async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
             &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
                 "default", "default",
             )),
-            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+            wasmkeep_cluster::app_format::floor::encode(
+                wasmkeep_cluster::app_format::floor::OLDEST,
+            )
+            .into(),
         )
         .await
         .unwrap();
@@ -1798,7 +1788,10 @@ async fn a_round_leaves_a_never_uploaded_local_database_to_be_adopted() {
             &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
                 "default", "default",
             )),
-            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+            wasmkeep_cluster::app_format::floor::encode(
+                wasmkeep_cluster::app_format::floor::OLDEST,
+            )
+            .into(),
         )
         .await
         .unwrap();
@@ -1844,7 +1837,10 @@ async fn ended_actors_in(
             &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
                 "default", "default",
             )),
-            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+            wasmkeep_cluster::app_format::floor::encode(
+                wasmkeep_cluster::app_format::floor::OLDEST,
+            )
+            .into(),
         )
         .await
         .unwrap();
@@ -2383,71 +2379,4 @@ async fn a_collector_killed_mid_round_after_two_marks_breaks_no_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collector_killed_at_its_first_mark_delete_breaks_no_order() {
     a_collector_killed_in_a_round(KillAt::MarkDelete).await;
-}
-
-/// The app's upgrade floor record, written as 0.`minor`.
-async fn upgrade_floor_at(store: &Arc<dyn ObjectStore>, minor: u32) {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    store
-        .put(
-            &"formats/default/default/floor".into(),
-            floor::encode(Minor { major: 0, minor }).into(),
-        )
-        .await
-        .unwrap();
-}
-
-/// How many idle expiry visits kept an actor as deleted, in this process
-/// (nextest runs each test in a process of its own).
-async fn kept_deleted() -> u64 {
-    metrics_page()
-        .await
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("wasmkeep_expiry_kept_total{reason=\"deleted\"} ")
-                .map(|v| v.trim().parse().unwrap())
-        })
-        .unwrap_or(0)
-}
-
-/// #724, item 2: during a rolling upgrade (the app's upgrade floor at
-/// 0.14, so the gate of `records-removed` is closed), idle expiry visits
-/// a deleted actor and keeps it as deleted. Once the gate opens, a later
-/// visit removes it. Before, the visit with the gate closed remembered
-/// the version its release wrote, and every later visit skipped the
-/// actor until the collecting node restarted.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_deleted_actor_visited_while_the_gate_is_closed_is_removed_once_it_opens() {
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    upgrade_floor_at(&store, 14).await;
-    let data = tempfile::tempdir().unwrap();
-    let a = removing("a", data.path(), &store, |config| {
-        config
-            .expire_after_idle
-            .insert("v".into(), Duration::from_secs(1));
-    })
-    .await;
-    settle().await;
-    let r = send(a.addr, "POST", "/actor/v/gated/durable", "").await;
-    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
-    request_delete_of(&store, "v", "gated").await;
-    within(
-        "an expiry visit that keeps v/gated as deleted",
-        Duration::from_secs(30),
-        async || kept_deleted().await > 0,
-    )
-    .await;
-    // Nothing but expiry finds it: no entry for the removal pass.
-    let ended = format!("{}/", test_key(Family::Ended, "v/gated"));
-    for key in keys_under(&store, &ended).await {
-        store.delete(&key.as_str().into()).await.unwrap();
-    }
-    upgrade_floor_at(&store, 15).await;
-    // The gate as last read stands for a minute at most.
-    let history = format!("{}/", test_key(Family::History, "v/gated"));
-    within("v/gated removed", Duration::from_secs(90), async || {
-        owners_key(&store, "v", "gated").await.is_none()
-            && keys_under(&store, &history).await.is_empty()
-    })
-    .await;
 }

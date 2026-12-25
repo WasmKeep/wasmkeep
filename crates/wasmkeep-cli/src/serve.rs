@@ -815,6 +815,10 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             check_layout(bucket, &store, &prefix, tenant)?;
             let app_store = std::sync::Arc::clone(&store);
             let app_ref = AppRef::new(store, &prefix, tenant, name);
+            // A node of a cluster asks as it starts, before its first lease.
+            if args.node_id.is_none() {
+                rt.block_on(app_ref.check_age())?;
+            }
             // A deleted app is never served, and this node's files of it
             // go; after a `--recreate`, files from before the delete go
             // too (ADR 0028).

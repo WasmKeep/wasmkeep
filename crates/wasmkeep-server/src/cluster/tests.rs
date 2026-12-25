@@ -4469,14 +4469,10 @@ async fn old_format_heartbeat(store: &Arc<dyn ObjectStore>, at: u64) {
     // An unreadable peer counts as registered for the floor check too.
     // Finalize the app so this test reaches the skew observation window.
     use wasmkeep_cluster::app_format::floor;
-    let previous = wasmkeep_cluster::upgrade::this_minor()
-        .unwrap()
-        .previous()
-        .unwrap();
     store
         .put(
             &StorePath::from(floor::key("", "t", "default")),
-            floor::encode(previous).into(),
+            floor::encode(floor::OLDEST).into(),
         )
         .await
         .unwrap();
@@ -10271,28 +10267,17 @@ async fn a_move_request_that_cannot_be_read_waits_and_is_said_once() {
 }
 
 #[tokio::test]
-async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
+async fn idle_sweep_election_ignores_a_lower_id_peer_of_the_version_before() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut old_config = ClusterConfig::over_one_client("old", "http://old", Arc::clone(&store));
-    old_config.version = Some("0.10.1".into());
-    old_config.heartbeat = Duration::from_millis(100);
-    old_config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
-    let older = Cluster::new(&old_config, &StateRoot::new("", "t", "default")).unwrap();
-    older.identity().await.unwrap();
-    wait_lease_valid(&older).await;
-    assert!(
-        !older.sweeps_idle(),
-        "a node advertising 0.10 must not elect itself"
-    );
     let mut config = ClusterConfig::over_one_client("b", "http://b", Arc::clone(&store));
-    config.version = Some("0.11.0".into());
+    config.version = Some("0.20.0".into());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let b = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     b.identity().await.unwrap();
     wait_lease_valid(&b).await;
     let mut info = node_info("a");
-    info.version = "0.10.1".into();
+    info.version = "0.19.1".into();
     info.can_end = true;
     b.peers
         .write()
@@ -10300,7 +10285,7 @@ async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
         .insert("a".into(), Peer::of(&info, 10_000).unwrap());
     assert!(!b.collects_expiry(), "older peer leads expiry");
     assert!(b.sweeps_idle(), "older peer cannot suppress the sweep");
-    info.version = "0.11.0".into();
+    info.version = "0.20.0".into();
     b.peers
         .write()
         .unwrap()
@@ -10320,7 +10305,7 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     let store: Arc<dyn ObjectStore> = Arc::new(SweepStore::aged());
     let config = |id: &str| {
         let mut c = ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(&store));
-        c.version = Some("0.11.0".into());
+        c.version = Some("0.20.0".into());
         c.heartbeat = Duration::from_millis(100);
         c
     };
@@ -10338,7 +10323,7 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     // Membership is supplied explicitly; the real spawned sweep loops
     // still make the election and execute discovery at their due time.
     let mut info = node_info("a");
-    info.version = "0.11.0".into();
+    info.version = "0.20.0".into();
     info.can_end = true;
     b.peers
         .write()

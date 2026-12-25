@@ -1,32 +1,21 @@
 //! The per-class placement keys `apart-from` and `spread` (manifest format
-//! 8), the first format behind the upgrade floor (ADR 0043, section 2): a
-//! deploy that says one is refused until the app's upgrade is finalized,
-//! and while a live node is older or does not announce the word `apart`;
-//! once every node has it, it is accepted, and the nodes that follow the
-//! app keep the classes it names apart and spread, as they do the
-//! broadcast SDKs' `room`, `pusher` and `edge`. A deploy that says neither
-//! keeps the format a node of 0.8 reads.
-//!
-//! The nodes and the `wasmkeep` that deploys stand for 0.9, the version
-//! that introduced the format, whatever this build's version.
+//! 8, ADR 0043, section 2): a deploy that says one is refused while a live
+//! node does not announce the word `apart`; once every node has it, it is
+//! accepted, and the nodes that follow the app keep the classes it names
+//! apart and spread, as they do the broadcast SDKs' `room`, `pusher` and
+//! `edge`. A deploy that says neither keeps its earlier format.
 
 use object_store::ObjectStoreExt as _;
-use wasmkeep_cluster::app_format::floor::{self, Minor};
-use wasmkeep_cluster::object_store::ObjectStoreBucket;
-use wasmkeep_cluster::upgrade::{self, Finalize};
+use wasmkeep_cluster::app_format::floor;
 use wasmkeep_server::apps::{Changes, DeployError};
 
-use super::upgrade::{horizon, lease_of};
+use super::upgrade::lease_of;
 use super::*;
 
-const NINE: Minor = Minor { major: 0, minor: 9 };
-const EIGHT: Minor = Minor { major: 0, minor: 8 };
-/// What a node of 0.9 announces.
-const NEW: &str = "0.9.0";
-/// Every word a node of 0.8.1 announces that a manifest needs.
+/// Every other word that a manifest needs.
 const WORDS: &str = "take front handoff ends flush rate_limits assets blobs";
 
-/// A node of 0.9 serving whatever is deployed for `default/default`, as
+/// A node serving whatever is deployed for `default/default`, as
 /// `serve --app` starts: the version's classes, and what it asks of
 /// placement. It follows the app, and has an instance pool of 128, so
 /// placement's floor (a fifth of it) is far above the actors of these
@@ -57,7 +46,6 @@ async fn following(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> (Node
     cluster.lease = node_lease();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
-    cluster.version = Some(NEW.to_owned());
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);
@@ -166,19 +154,14 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
     store
         .put(
             &"formats/default/default/floor".into(),
-            floor::encode(EIGHT).into(),
+            floor::encode(floor::OLDEST).into(),
         )
         .await
         .unwrap();
-    // Below 0.10 no node gives the app its generation floor (ADR 0045, as
-    // built in 0.11): as `markers clean` leaves it.
-    markers_cleaned(&store, "default", "default").await;
-    let bucket = ObjectStoreBucket::new(Arc::clone(&store), "");
-    let app = AppRef::new(Arc::clone(&store), "", "default", "default").as_version(NINE);
+    let app = AppRef::new(Arc::clone(&store), "", "default", "default");
     let rt = deploy_runtime();
 
-    // Without the keys the version is written in the format a node of 0.8
-    // reads, whatever the floor.
+    // Without the keys the version is written in its earlier format.
     let first = app.deploy_changes(&rt, classes()).await.unwrap();
     let text = manifest_text(&store, &first.current.version).await;
     assert!(text.starts_with("wasmkeep-manifest 1\n"), "{text}");
@@ -202,34 +185,15 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
         Some("a")
     );
 
-    // The keys make manifest format 8. Refused while the upgrade is not
-    // finalized, every node on 0.9 or not.
+    // The keys make manifest format 8.
     let refused = async || {
         let e = app.deploy_changes(&rt, keys()).await.unwrap_err();
         let current = app.current().await.unwrap().unwrap();
         assert_eq!(current, first.current, "nothing deployed: {e}");
         e
     };
-    let e = refused().await.to_string();
-    assert!(
-        e.contains("wasmkeep-manifest 8 needs every node at 0.9")
-            && e.contains("upgrade floor is 0.8")
-            && e.contains("cluster upgrade finalize"),
-        "{e}"
-    );
-    assert_eq!(
-        upgrade::finalize_write(&bucket, "default", "default", NINE, now_ms(), horizon()).await,
-        Ok(Finalize::Raise(Some(EIGHT), NINE))
-    );
-
-    // Beside a live node of 0.8.1, one that started while the floor was
-    // written: refused, naming it and its version.
-    lease_of(&store, "old", "0.8.1", "live", WORDS).await;
-    let e = refused().await.to_string();
-    assert!(e.contains("old (0.8.1)"), "{e}");
-    // Beside a node of 0.9 that does not announce `apart`: refused,
-    // naming it.
-    lease_of(&store, "old", NEW, "live", WORDS).await;
+    // Beside a node that does not announce `apart`: refused, naming it.
+    lease_of(&store, "old", wasmkeep_server::VERSION, "live", WORDS).await;
     let e = refused().await;
     assert!(
         matches!(&e, DeployError::NodesWithoutApart { nodes, .. } if nodes == "old"),
@@ -251,7 +215,14 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
     assert!(text.starts_with("wasmkeep-manifest 4\n"), "{text}");
 
     // Every live node announces the word: accepted, in format 8.
-    lease_of(&store, "old", NEW, "live", &format!("{WORDS} apart")).await;
+    lease_of(
+        &store,
+        "old",
+        wasmkeep_server::VERSION,
+        "live",
+        &format!("{WORDS} apart"),
+    )
+    .await;
     let done = app.deploy_changes(&rt, keys()).await.unwrap();
     let text = manifest_text(&store, &done.current.version).await;
     assert!(text.starts_with("wasmkeep-manifest 8\n"), "{text}");
@@ -296,8 +267,8 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
 /// A fresh app is born finalized (ADR 0043, section 3), so its first
 /// deploy may carry the keys: it is checked on the floor it would create,
 /// creates it once accepted, and writes format 8. An app that only looks
-/// new, or one whose live neighbours under the prefix are older, gets no
-/// floor and is refused before anything of it is written.
+/// new is refused before anything of it is written; one whose live neighbours
+/// under the prefix are too old gets the oldest floor, which shuts them out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_apps_first_deploy_may_carry_the_keys() {
     let rt = deploy_runtime();
@@ -309,9 +280,8 @@ async fn a_fresh_apps_first_deploy_may_carry_the_keys() {
         Ok(got) => Some(got.bytes().await.unwrap().to_vec()),
         Err(_) => None,
     };
-    let app_of = |store: &Arc<dyn ObjectStore>| {
-        AppRef::new(Arc::clone(store), "", "default", "default").as_version(NINE)
-    };
+    let app_of =
+        |store: &Arc<dyn ObjectStore>| AppRef::new(Arc::clone(store), "", "default", "default");
     let deploy = async |store: &Arc<dyn ObjectStore>, accept: bool| {
         let both = Changes {
             classes: classes().classes,
@@ -329,41 +299,33 @@ async fn a_fresh_apps_first_deploy_may_carry_the_keys() {
     ));
     assert_eq!(floor_of(&fresh).await, None, "cancelled: nothing written");
     let done = deploy(&fresh, true).await.unwrap();
-    assert_eq!(floor_of(&fresh).await, Some(floor::encode(NINE)));
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    assert_eq!(floor_of(&fresh).await, Some(floor::encode(this)));
     let text = manifest_text(&fresh, &done.current.version).await;
     assert!(text.starts_with("wasmkeep-manifest 8\n"), "{text}");
 
-    // State without a floor: not fresh. Let through on the floor it would
-    // create, refused on the floor it has, and nothing of it is written.
+    // State without a floor: not fresh.
     let with_state = new_store();
     with_state
         .put(&"state/default/default/owners/c/x".into(), "x".into())
         .await
         .unwrap();
     let e = deploy(&with_state, true).await.unwrap_err().to_string();
-    assert!(
-        e.contains("the app is not new") && e.contains("deploy without those keys"),
-        "{e}"
-    );
+    assert!(e.contains("takes over an app from 0.19 on"), "{e}");
     assert_eq!(floor_of(&with_state).await, None);
     assert!(app_of(&with_state).current().await.unwrap().is_none());
 
-    // A live node of 0.8.1 of another app under the prefix: the new app's
-    // floor would not be above it, so the keys wait.
+    // A live node of 0.18 of another app under the prefix.
     let beside = new_store();
     let body = format!(
-        "wasmkeep-node 3\nlive beef\n{}\nn\nhttp://127.0.0.1:9\n0.8.1\ndefault/other\n\n\nserving\n\n{WORDS}\n",
+        "wasmkeep-node 3\nlive beef\n{}\nn\nhttp://127.0.0.1:9\n0.18.6\ndefault/other\n\n\nserving\n\n{WORDS}\n",
         now_ms() + 60_000
     );
     beside
         .put(&"nodes/n".into(), body.into_bytes().into())
         .await
         .unwrap();
-    let e = deploy(&beside, true).await.unwrap_err().to_string();
-    assert!(
-        e.contains("n (default/other, 0.8.1)") && e.contains("Upgrade those nodes to 0.9"),
-        "{e}"
-    );
-    assert_eq!(floor_of(&beside).await, None);
-    assert!(app_of(&beside).current().await.unwrap().is_none());
+    deploy(&beside, true).await.unwrap();
+    let oldest = floor::encode(floor::OLDEST);
+    assert_eq!(floor_of(&beside).await, Some(oldest));
 }
