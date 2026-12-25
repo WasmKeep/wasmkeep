@@ -80,6 +80,10 @@
 - [Usage ping](telemetry.md)
 - [Releasing](releasing.md)
 
+# How it works inside
+
+- [Node leases and ownership records](protocols/leases.md)
+
 # Changelog
 
 - [0.19.0](changelog/0.19.0.md)
