@@ -105,8 +105,7 @@ function fieldsOf(pairs: [string, string][]): Fields {
 
 /** Writes `response` to `out`. */
 export function respond(out: ResponseOutparam, response: ActorResponse): void {
-  // Bytes read from SQL on StarlingMonkey are Uint8Arrays of another realm
-  // (not `instanceof Uint8Array` here): any typed-array view is a body.
+  // Any typed-array view is a body.
   const r = typeof response === "string" || ArrayBuffer.isView(response) ? { body: response as string | Uint8Array } : response;
   const body = typeof r.body === "string" ? encoder.encode(r.body) : (r.body ?? new Uint8Array());
   const fields = fieldsOf(responsePairs(r.headers, "headerList" in r ? r.headerList : undefined));

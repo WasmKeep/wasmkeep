@@ -614,7 +614,7 @@ when the event ends.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::open_read` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
+| `blobs::open_read` | `blobs.openRead` | `blobs.open_read` | `blobs.OpenRead` | `wk_blobs_open_read` | `wk.blobs.openRead` |
 
 ### `open-write`
 
@@ -628,7 +628,7 @@ abandoned when the event ends.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::open_write` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
+| `blobs::open_write` | `blobs.openWrite` | `blobs.open_write` | `blobs.OpenWrite` | `wk_blobs_open_write` | `wk.blobs.openWrite` |
 
 ### `upload.body`
 
@@ -640,7 +640,7 @@ The stream to write the body to; only once.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::Writer (io::Write)` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
+| `blobs::Writer (io::Write)` | `blobs.Writer.write` | `blobs.Writer.write` | `blobs.Writer.Write` | `wk_blobs_write` | `wk.blobs.Writer.write` |
 
 ### `upload.finish`
 
@@ -653,7 +653,7 @@ Dropping an upload without `finish` abandons it.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::Writer::finish` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) |
+| `blobs::Writer::finish` | `blobs.Writer.finish` | `blobs.Writer.finish` | `blobs.Writer.Finish` | `wk_blobs_writer_finish` | `wk.blobs.Writer.finish` |
 
 ### `delete`
 
@@ -1347,6 +1347,143 @@ for the first reply under the timeout (`timeout` if none came).
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
 | `nats::request` | `nats.request` | `nats.request` | `nats.Request` | `wk_nats_request` | `wk.nats.request` |
+
+## The clients
+
+What the SDKs make of `actors.call`: the same call by the same name, as each language writes one. A type and a call cannot share a name in C, so a call that gives a `wk_queue_stats` is `wk_queue_get_stats`.
+
+### Key-value
+
+[The guide](../kv-and-queues.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `kv::Client::new` | `new kv.Client` | `kv.Client` | `kv.New` | `wk_kv_client` | `wk.kv.Client.init` |
+| `kv::Client::get` | `kv.Client.get` | `kv.Client.get` | `kv.Client.Get` | `wk_kv_get` | `wk.kv.Client.get` |
+| `kv::Client::get_fresh` | `kv.Client.getFresh` | `kv.Client.get_fresh` | `kv.Client.GetFresh` | `wk_kv_get_fresh` | `wk.kv.Client.getFresh` |
+| `kv::Client::put` | `kv.Client.put` | `kv.Client.put` | `kv.Client.Put` | `wk_kv_put` | `wk.kv.Client.put` |
+| `kv::Client::put_with` | `kv.Client.putWith` | `kv.Client.put_with` | `kv.Client.PutWith` | `wk_kv_put_with` | `wk.kv.Client.putWith` |
+| `kv::Client::compare_and_set` | `kv.Client.compareAndSet` | `kv.Client.compare_and_set` | `kv.Client.CompareAndSet` | `wk_kv_compare_and_set` | `wk.kv.Client.compareAndSet` |
+| `kv::Client::delete` | `kv.Client.delete` | `kv.Client.delete` | `kv.Client.Delete` | `wk_kv_delete` | `wk.kv.Client.delete` |
+| `kv::Client::delete_if` | `kv.Client.deleteIf` | `kv.Client.delete_if` | `kv.Client.DeleteIf` | `wk_kv_delete_if` | `wk.kv.Client.deleteIf` |
+| `kv::Client::list` | `kv.Client.list` | `kv.Client.list` | `kv.Client.List` | `wk_kv_list` | `wk.kv.Client.list` |
+| `kv::Client::with_read_cache` | `kv.Client.withReadCache` | `kv.Client.with_read_cache` | `kv.Client.WithReadCache` | `wk_kv_with_read_cache` | `wk.kv.Client.withReadCache` |
+
+### Key-value on a sharded map
+
+[The guide](../kv-and-queues.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `kv::MapClient::new` | `new kv.MapClient` | `kv.MapClient` | `kv.NewMap` | `wk_kv_map_client` | `wk.kv.MapClient.init` |
+| `kv::MapClient::get` | `kv.MapClient.get` | `kv.MapClient.get` | `kv.MapClient.Get` | `wk_kv_map_get` | `wk.kv.MapClient.get` |
+| `kv::MapClient::put` | `kv.MapClient.put` | `kv.MapClient.put` | `kv.MapClient.Put` | `wk_kv_map_put` | `wk.kv.MapClient.put` |
+| `kv::MapClient::put_with` | `kv.MapClient.putWith` | `kv.MapClient.put_with` | `kv.MapClient.PutWith` | `wk_kv_map_put_with` | `wk.kv.MapClient.putWith` |
+| `kv::MapClient::compare_and_set` | `kv.MapClient.compareAndSet` | `kv.MapClient.compare_and_set` | `kv.MapClient.CompareAndSet` | `wk_kv_map_compare_and_set` | `wk.kv.MapClient.compareAndSet` |
+| `kv::MapClient::delete` | `kv.MapClient.delete` | `kv.MapClient.delete` | `kv.MapClient.Delete` | `wk_kv_map_delete` | `wk.kv.MapClient.delete` |
+| `kv::MapClient::delete_if` | `kv.MapClient.deleteIf` | `kv.MapClient.delete_if` | `kv.MapClient.DeleteIf` | `wk_kv_map_delete_if` | `wk.kv.MapClient.deleteIf` |
+| `kv::MapClient::list` | `kv.MapClient.list` | `kv.MapClient.list` | `kv.MapClient.List` | `wk_kv_map_list` | `wk.kv.MapClient.list` |
+| `kv::MapClient::last_answered` | `kv.MapClient.lastAnswered` | `kv.MapClient.last_answered` | `kv.MapClient.LastAnswered` | `wk_kv_map (answered)` | `wk.kv.MapClient.answered` |
+
+### Queues
+
+[The guide](../kv-and-queues.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `queue::Client::new` | `new queue.Client` | `queue.Client` | `queue.New` | `wk_queue_client` | `wk.queue.Client.init` |
+| `queue::Client::send` | `queue.Client.send` | `queue.Client.send` | `queue.Client.Send` | `wk_queue_send` | `wk.queue.Client.send` |
+| `queue::Client::send_delayed` | `queue.Client.sendDelayed` | `queue.Client.send_delayed` | `queue.Client.SendDelayed` | `wk_queue_send_delayed` | `wk.queue.Client.sendDelayed` |
+| `queue::Client::send_batch` | `queue.Client.sendBatch` | `queue.Client.send_batch` | `queue.Client.SendBatch` | `wk_queue_send_batch` | `wk.queue.Client.sendBatch` |
+| `queue::Client::lease` | `queue.Client.lease` | `queue.Client.lease` | `queue.Client.Lease` | `wk_queue_lease` | `wk.queue.Client.lease` |
+| `queue::Client::ack` | `queue.Client.ack` | `queue.Client.ack` | `queue.Client.Ack` | `wk_queue_ack` | `wk.queue.Client.ack` |
+| `queue::Client::retry` | `queue.Client.retry` | `queue.Client.retry` | `queue.Client.Retry, queue.Client.RetryAfter` | `wk_queue_retry, wk_queue_retry_after` | `wk.queue.Client.retry` |
+| `queue::Client::settle` | `queue.Client.settle` | `queue.Client.settle` | `queue.Client.Settle` | `wk_queue_settle` | `wk.queue.Client.settle` |
+| `queue::Client::stats` | `queue.Client.stats` | `queue.Client.stats` | `queue.Client.Stats` | `wk_queue_get_stats` | `wk.queue.Client.stats` |
+| `queue::Client::dead_letters` | `queue.Client.deadLetters` | `queue.Client.dead_letters` | `queue.Client.DeadLetters` | `wk_queue_get_dead_letters` | `wk.queue.Client.deadLetters` |
+| `queue::is_delivery` | `queue.isDelivery` | `queue.is_delivery` | `queue.IsDelivery` | `wk_queue_is_delivery` | `wk.queue.isDelivery` |
+| `queue::handle_delivery` | `queue.handleDelivery` | `queue.handle_delivery` | `queue.HandleDelivery` | `wk_queue_handle_delivery` | `wk.queue.handleDelivery` |
+
+### Workflows
+
+[The guide](../workflows.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `workflow::Client::new` | `new workflow.Client` | `workflow.Client` | `workflow.New` | `wk_workflow_client` | `wk.workflow.Client.init` |
+| `workflow::Client::start` | `workflow.Client.start` | `workflow.Client.start` | `workflow.Client.Start` | `wk_workflow_start` | `wk.workflow.Client.start` |
+| `workflow::Client::status` | `workflow.Client.status` | `workflow.Client.status` | `workflow.Client.Status` | `wk_workflow_get_status` | `wk.workflow.Client.status` |
+| `workflow::Client::send_event` | `workflow.Client.sendEvent` | `workflow.Client.send_event` | `workflow.Client.SendEvent` | `wk_workflow_send_event` | `wk.workflow.Client.sendEvent` |
+| `workflow::Client::cancel` | `workflow.Client.cancel` | `workflow.Client.cancel` | `workflow.Client.Cancel` | `wk_workflow_cancel` | `wk.workflow.Client.cancel` |
+
+### Directories
+
+[The guide](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `directory::Client::new` | `new directory.Client` | `directory.Client` | `directory.New` | `wk_directory_client` | `wk.directory.Client.init` |
+| `directory::Client::lookup` | `directory.Client.lookup` | `directory.Client.lookup` | `directory.Client.Lookup` | `wk_directory_lookup` | `wk.directory.Client.lookup` |
+| `directory::Client::entries` | `directory.Client.entries` | `directory.Client.entries` | `directory.Client.Entries` | `wk_directory_entries` | `wk.directory.Client.entries` |
+| `directory::point` | `directory.point` | `directory.point` | `directory.Point` | `wk_directory_point` | `wk.directory.point` |
+
+### Counting trees
+
+[The guide](../kv-and-queues.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `aggregate::Client::new` | `new aggregate.Client` | `aggregate.Client` | `aggregate.New` | `wk_aggregate_client` | `wk.aggregate.Client.init` |
+| `aggregate::Client::add` | `aggregate.Client.add` | `aggregate.Client.add` | `aggregate.Client.Add` | `wk_aggregate_add` | `wk.aggregate.Client.add` |
+| `aggregate::Client::add_durable` | `aggregate.Client.addDurable` | `aggregate.Client.add_durable` | `aggregate.Client.AddDurable` | `wk_aggregate_add_durable` | `wk.aggregate.Client.addDurable` |
+| `aggregate::Client::read` | `aggregate.Client.read` | `aggregate.Client.read` | `aggregate.Client.Read` | `wk_aggregate_read` | `wk.aggregate.Client.read` |
+| `aggregate::Client::list` | `aggregate.Client.list` | `aggregate.Client.list` | `aggregate.Client.List` | `wk_aggregate_list` | `wk.aggregate.Client.list` |
+| `aggregate::Client::setup` | `aggregate.Client.setup` | `aggregate.Client.setup` | `aggregate.Client.Setup` | `wk_aggregate_setup` | `wk.aggregate.Client.setup` |
+| `aggregate::Client::stats` | `aggregate.Client.stats` | `aggregate.Client.stats` | `aggregate.Client.Stats` | `wk_aggregate_get_stats` | `wk.aggregate.Client.stats` |
+
+### Sharded maps: the admin
+
+[The guide](../kv-and-queues.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `shard::Admin::new` | `new shard.Admin` | `shard.Admin` | `shard.NewAdmin` | `wk_shard_admin_of` | `wk.shard.Admin.init` |
+| `shard::Admin::setup` | `shard.Admin.setup` | `shard.Admin.setup` | `shard.Admin.Setup` | `wk_shard_admin_setup` | `wk.shard.Admin.setup` |
+| `shard::Admin::split` | `shard.Admin.split` | `shard.Admin.split` | `shard.Admin.Split` | `wk_shard_admin_split` | `wk.shard.Admin.split` |
+| `shard::Admin::merge` | `shard.Admin.merge` | `shard.Admin.merge` | `shard.Admin.Merge` | `wk_shard_admin_merge` | `wk.shard.Admin.merge` |
+| `shard::Admin::move_boundary` | `shard.Admin.moveBoundary` | `shard.Admin.move_boundary` | `shard.Admin.MoveBoundary` | `wk_shard_admin_move_boundary` | `wk.shard.Admin.moveBoundary` |
+| `shard::Admin::cancel` | `shard.Admin.cancel` | `shard.Admin.cancel` | `shard.Admin.Cancel` | `wk_shard_admin_cancel` | `wk.shard.Admin.cancel` |
+| `shard::Admin::summary` | `shard.Admin.summary` | `shard.Admin.summary` | `shard.Admin.Summary` | `wk_shard_admin_summary` | `wk.shard.Admin.summary` |
+| `shard::Admin::source` | `shard.Admin.source` | `shard.Admin.source` | `shard.Admin.Source` | `wk_shard_admin_source` | `wk.shard.Admin.source` |
+| `shard::Admin::sizes` | `shard.Admin.sizes` | `shard.Admin.sizes` | `shard.Admin.Sizes` | `wk_shard_admin_sizes` | `wk.shard.Admin.sizes` |
+| `shard::Admin::status` | `shard.Admin.status` | `shard.Admin.status` | `shard.Admin.Status` | `wk_shard_admin_get_status` | `wk.shard.Admin.status` |
+| `shard::Admin::check` | `shard.Admin.check` | `shard.Admin.check` | `shard.Admin.Check` | `wk_shard_admin_check` | `wk.shard.Admin.check` |
+| `shard::Admin::repair` | `shard.Admin.repair` | `shard.Admin.repair` | `shard.Admin.Repair` | `wk_shard_admin_repair` | `wk.shard.Admin.repair` |
+| `shard::Admin::policy` | `shard.Admin.policy` | `shard.Admin.policy` | `shard.Admin.Policy` | `wk_shard_admin_policy` | `wk.shard.Admin.policy` |
+| `shard::Admin::auto` | `shard.Admin.auto` | `shard.Admin.auto` | `shard.Admin.Auto` | `wk_shard_admin_auto` | `wk.shard.Admin.auto` |
+| `shard::Admin::auto_off` | `shard.Admin.autoOff` | `shard.Admin.auto_off` | `shard.Admin.AutoOff` | `wk_shard_admin_auto_off` | `wk.shard.Admin.autoOff` |
+| `shard::Admin::advice` | `shard.Admin.advice` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) |
+| `shard::Admin::clear_aside` | `shard.Admin.clearAside` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) |
+
+### Big rooms
+
+[The guide](../designing-for-hot-actors.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `room::Client::new` | `new room.Client` | `room.Client` | `room.New` | `wk_room_client` | `wk.room.Client.init` |
+| `room::Client::publish` | `room.Client.publish` | `room.Client.publish` | `room.Client.Publish` | `wk_room_publish` | `wk.room.Client.publish` |
+| `room::Client::history` | `room.Client.history` | `room.Client.history` | `room.Client.History` | `wk_room_history` | `wk.room.Client.history` |
+| `room::Client::history_json` | `room.Client.historyJSON` | `room.Client.history_json` | `room.Client.HistoryJSON` | `wk_room_history_json` | `wk.room.Client.historyJson` |
+
+### Requests out
+
+[The guide](../languages.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `http::fetch` | `http.fetch` | `http.fetch` | `wasmkeep.Fetch` | `wk_http_fetch` | `wk.fetch` |
+| `http::fetch_all` | `http.fetchAll` | `http.fetch_all` | `wasmkeep.FetchAll` | `wk_http_fetch_all` | `wk.fetchAll` |
 
 ## Also available
 

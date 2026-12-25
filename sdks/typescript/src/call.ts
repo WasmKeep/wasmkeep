@@ -4,6 +4,7 @@
 
 import * as wkActors from "wasmkeep:actor/actors@0.2.0";
 import * as wkCalls from "wasmkeep:actor/calls@0.2.0";
+import { own } from "./bytes";
 import { lossy, outcomeUnknown } from "./wire";
 
 export interface Reply {
@@ -30,7 +31,7 @@ function known(address: string, r: ReturnType<typeof call>): ReturnType<typeof c
 export function getMany(addresses: string[], path: string): ReturnType<typeof call>[] {
   const request = { method: "GET", path, headers: [], body: new Uint8Array() };
   return wkCalls.callMany(addresses.map((a) => [a, request])).map((r, i) => {
-    if (r.tag === "ok") return known(addresses[i], { reply: { status: r.val.status, body: r.val.body, headers: r.val.headers } });
+    if (r.tag === "ok") return known(addresses[i], { reply: { status: r.val.status, body: own(r.val.body), headers: r.val.headers } });
     const error = failure(addresses[i], r.val);
     return { error: error ?? `call to ${addresses[i]} failed: ${r.val.tag}` };
   });
@@ -71,5 +72,5 @@ export function call(
     if (error === undefined) throw e;
     return { error };
   }
-  return { reply: { status: r.status, body: r.body, headers: r.headers } };
+  return { reply: { status: r.status, body: own(r.body), headers: r.headers } };
 }

@@ -2,6 +2,7 @@
 // alike (../../redis-actor/src/langs.rs is the Rust one;
 // crates/wasmkeep-server/tests/connect_langs.rs asks).
 import * as redis from "@wasmkeep/sdk/redis";
+import { bytes } from "./script";
 
 const SCRIPT = "return {1, redis.error_reply('ERR inner'), {'x', {}}, false}";
 const yes = (b: boolean) => (b ? "yes" : "no");
@@ -11,7 +12,7 @@ function said(v: redis.Value): string {
     case "nil":
       return "nil";
     case "bulk":
-      return `bulk ${[...v.val].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+      return `bulk ${[...bytes(v.val)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
     case "array":
       return `[${v.val.map(said).join(", ")}]`;
     default:

@@ -118,7 +118,7 @@ plain values.
 | `storage.query(sql, *params)` | Rows as dicts, by column name |
 | `storage.delete_self()` | Deletes this actor when the event ends |
 | `storage.delete_self_durable()` | Deletes this actor now; returns once the delete is durable (raises `SqlError`) |
-| `wasmkeep.blobs` (imported by name) | [Files](https://github.com/WasmKeep/wasmkeep/blob/v0.19.1/docs/files.md): `put` (`content_type=`, `if_absent=`, `if_match=`), `get`, `head`, `delete`, `list`, `list_all`, `link_download`, `link_upload`; they raise `BlobError` (`kind`, `detail`) |
+| `wasmkeep.blobs` (imported by name) | [Files](https://github.com/WasmKeep/wasmkeep/blob/v0.19.1/docs/files.md): `put` (`content_type=`, `if_absent=`, `if_match=`), `get`, `head`, `delete`, `list`, `list_all`, `open_read`, `open_write`, `link_download`, `link_upload`; they raise `BlobError` (`kind`, `detail`) |
 | `wasmkeep.pg`, `wasmkeep.pg_transactions` (imported by name) | [PostgreSQL](https://github.com/WasmKeep/wasmkeep/blob/v0.19.1/docs/connect-postgres.md) through a connection of the app: `query`, `exec`, `batch`; `begin` (a `Transaction`, also a `with` block). They raise `PgError` (`kind`, `sqlstate`, `unknown_outcome`, `safe_to_retry`) |
 | `wasmkeep.mysql` (imported by name) | [MySQL and MariaDB](https://github.com/WasmKeep/wasmkeep/blob/v0.19.1/docs/connect-mysql.md), the same way: `query`, `exec` (a `Changed`, with the `AUTO_INCREMENT` value), `batch`; `MysqlError` has `code` |
 | `wasmkeep.redis` (imported by name) | [Redis and Valkey](https://github.com/WasmKeep/wasmkeep/blob/v0.19.1/docs/connect-redis.md), the same way: `command`, `pipeline`, `atomic`, `text`; they raise `RedisError` |

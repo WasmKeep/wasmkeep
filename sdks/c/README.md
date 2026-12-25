@@ -88,7 +88,7 @@ same with 64 KiB and with 1 MiB.
 | `wk_fail(msg)` | Fails the current `init` or `alarm` event (an alarm is retried) |
 | `wk_env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](../../docs/reference/api.md#interface-env)), or `NULL`; kept for the instance's life |
 | `wk_self_address()` | This actor's `wk_address` (`tenant`, `class_name`, `name`; NUL-terminated, kept for the instance's life) |
-| `wk_blobs_put`, `wk_blobs_get`, `wk_blobs_head`, `wk_blobs_delete`, `wk_blobs_list`, `wk_blobs_list_all`, `wk_blobs_link_download`, `wk_blobs_link_upload` | [Files](../../docs/files.md); on failure `wk_error_kind()` is `conflict`, `unavailable`, ... |
+| `wk_blobs_put`, `wk_blobs_get`, `wk_blobs_head`, `wk_blobs_delete`, `wk_blobs_list`, `wk_blobs_list_all`, `wk_blobs_open_read`, `wk_blobs_open_write`, `wk_blobs_link_download`, `wk_blobs_link_upload` | [Files](../../docs/files.md); on failure `wk_error_kind()` is `conflict`, `unavailable`, ... |
 | `wk_pg_query`, `wk_pg_exec`, `wk_pg_batch`, `wk_pg_begin` (`wk_pg_tx_query`, `wk_pg_tx_exec`, `wk_pg_commit`, `wk_pg_rollback`, `wk_pg_close`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app ([`wasmkeep_connect.h`](wasmkeep_connect.h)); on failure `wk_pg_last_error()` has the SQLSTATE and says if a retry is safe |
 | `wk_mysql_query`, `wk_mysql_exec`, `wk_mysql_batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk_mysql_last_error()` |
 | `wk_redis_command`, `wk_redis_pipeline`, `wk_redis_atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `wk_redis_reply`, a tree of values |

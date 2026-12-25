@@ -40,6 +40,7 @@
  */
 
 import * as wk from "wasmkeep:connect/nats@0.1.0";
+import { own } from "./bytes";
 
 /** A message's body: text (sent as UTF-8) or bytes. */
 export type Payload = string | Uint8Array;
@@ -236,7 +237,7 @@ export function request(binding: string, subject: string, payload: Payload, opti
   const body = bytes(payload);
   const wire: wk.RequestOptions = timeout(options);
   const reply = host("request", () => wk.request(binding, subject, toHeaders(options.headers), body, wire));
-  return { headers: reply.headers.map((h) => [h.name, h.value]), payload: reply.payload };
+  return { headers: reply.headers.map((h) => [h.name, h.value]), payload: own(reply.payload) };
 }
 
 /** A reply's body as UTF-8 text. */

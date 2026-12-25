@@ -98,7 +98,7 @@ pub fn lastFailure() Failure {
 /// A parameter with its type spelled out, or a cell.
 pub const Value = c.wk_mysql_value;
 
-fn bytes(kind: c_int, s: []const u8) Value {
+fn typed(kind: c_int, s: []const u8) Value {
     return c.wk_mysql_bytes_(@intCast(kind), s.ptr, s.len);
 }
 
@@ -107,28 +107,28 @@ pub fn float32(v: f32) Value {
     return c.wk_mysql_float32(v);
 }
 /// Binary: a plain `[]const u8` binds as text.
-pub fn binary(v: []const u8) Value {
-    return bytes(c.WK_MYSQL_BYTES, v);
+pub fn bytes(v: []const u8) Value {
+    return typed(c.WK_MYSQL_BYTES, v);
 }
 /// `DECIMAL`, as exact decimal text (`-12.50`).
 pub fn decimal(v: []const u8) Value {
-    return bytes(c.WK_MYSQL_DECIMAL, v);
+    return typed(c.WK_MYSQL_DECIMAL, v);
 }
 /// `JSON`, as text.
 pub fn json(v: []const u8) Value {
-    return bytes(c.WK_MYSQL_JSON, v);
+    return typed(c.WK_MYSQL_JSON, v);
 }
 /// `DATE` (`2026-11-14`).
 pub fn date(v: []const u8) Value {
-    return bytes(c.WK_MYSQL_DATE, v);
+    return typed(c.WK_MYSQL_DATE, v);
 }
 /// `TIME`, a duration (`13:05:00.25`, `-838:59:59`).
 pub fn time(v: []const u8) Value {
-    return bytes(c.WK_MYSQL_TIME, v);
+    return typed(c.WK_MYSQL_TIME, v);
 }
 /// `DATETIME` or `TIMESTAMP`: ISO 8601 without a zone, read as UTC.
 pub fn datetime(v: []const u8) Value {
-    return bytes(c.WK_MYSQL_DATETIME, v);
+    return typed(c.WK_MYSQL_DATETIME, v);
 }
 
 /// A parameter: null, a bool (1 or 0), an integer (a signed one as a signed
@@ -145,10 +145,10 @@ fn toValue(v: anytype) Value {
         .float, .comptime_float => return if (T == f32) float32(v) else c.wk_mysql_float64(@floatCast(v)),
         .optional => return if (v) |x| toValue(x) else c.wk_mysql_null(),
         .pointer => |p| {
-            if (p.size == .slice and p.child == u8) return bytes(c.WK_MYSQL_TEXT, v);
+            if (p.size == .slice and p.child == u8) return typed(c.WK_MYSQL_TEXT, v);
             if (p.size == .one) {
                 const child = @typeInfo(p.child);
-                if (child == .array and child.array.child == u8) return bytes(c.WK_MYSQL_TEXT, v);
+                if (child == .array and child.array.child == u8) return typed(c.WK_MYSQL_TEXT, v);
             }
         },
         else => {},

@@ -91,6 +91,7 @@ export function frontExportsFor(definition: FrontDefinition) {
 
 /** HTTP publish and history helpers for internal rooms. */
 export * as broadcast from "./broadcast-client";
+export * as room from "./room";
 /** Aggregation-tree client (`new aggregate.Client("views", { route: { leaves: 8 } })`); see ./aggregate.ts. */
 export * as aggregate from "./aggregate-client";
 

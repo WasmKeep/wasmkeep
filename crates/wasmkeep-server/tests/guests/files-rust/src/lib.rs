@@ -14,6 +14,15 @@
 //!   `open_write` (with `&leave=1`, returns `left` with the write still
 //!   open); `GET /stream/KEY[?start=S&len=L]` reads through
 //!   `open_read`: `read=N sum=SUM`
+//! - `POST /parts/KEY?n=N&part=P` writes the same bytes in parts of P and
+//!   finishes: `ok N` (with `&then=abandon`, gives up instead: `abandoned`; with
+//!   `&then=leave`, keeps the writer for a later event: `left`)
+//! - `GET /parts/KEY?part=P[&start=S&len=L]` reads in parts of P: `SIZE READ good`
+//!   when each part began and ended as written (with `&then=leave`, reads one
+//!   part and keeps the reader: `left`)
+//! - `GET /left/read` and `GET /left/write`: what the kept one still does
+//! - `GET /many/KEY`: 17 reads at once, then one after they are closed: the
+//!   17th's error, and `1`
 //! - Rust only: `POST /init-open?n=N&then=clear|later&alarm=MS` sets an
 //!   alarm MS from now and arms the next `on-init` (the next version's) to
 //!   write N bytes to `init-open` through `open_write`, leave the write
@@ -193,6 +202,9 @@ fn route(
     if let Some(key) = path.strip_prefix("/upload-link/") {
         return text(blobs::link_upload(key, 10, "image/png", None).map(|l| l.url));
     }
+    if let Some(r) = parts(method, path, q, if_none) {
+        return r.map_or_else(|e| text(Err(e)), |(s, t)| (s, t.into_bytes()));
+    }
     if let Some(key) = path.strip_prefix("/stream/") {
         if method == "POST" {
             let n: usize = query(q, "n").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -247,6 +259,126 @@ fn route(
         };
     }
     (404, b"no route".to_vec())
+}
+
+thread_local! {
+    /// What an event left open, for a later one.
+    static READER: std::cell::RefCell<Option<blobs::Reader>> = const { std::cell::RefCell::new(None) };
+    static WRITER: std::cell::RefCell<Option<blobs::Writer>> = const { std::cell::RefCell::new(None) };
+}
+
+fn broken(e: &std::io::Error) -> BlobError {
+    BlobError::Unavailable(e.to_string())
+}
+
+/// Reads `r` to its end in parts of `part`: how much, and whether each part of
+/// it is the pattern's from `at`.
+fn read_parts(
+    r: &mut blobs::Reader,
+    part: usize,
+    mut at: usize,
+) -> Result<(usize, bool), BlobError> {
+    let mut buf = vec![0; part];
+    let (mut read, mut good) = (0, true);
+    loop {
+        let n = r.read(&mut buf).map_err(|e| broken(&e))?;
+        if n == 0 {
+            return Ok((read, good));
+        }
+        good &= usize::from(buf[0]) == at % 251 && usize::from(buf[n - 1]) == (at + n - 1) % 251;
+        read += n;
+        at += n;
+    }
+}
+
+/// The routes every SDK has of the streams; `None` for another.
+fn parts(
+    method: &str,
+    path: &str,
+    q: &str,
+    if_none: bool,
+) -> Option<Result<(u16, String), BlobError>> {
+    let num = |k: &str| query(q, k).and_then(|v| v.parse::<usize>().ok());
+    let then = query(q, "then").unwrap_or_default();
+    let part = num("part").unwrap_or(65_536);
+    let missing = || Ok((404, "none".to_owned()));
+    let ok = |s: String| Ok((200, s));
+    if path == "/left/read" {
+        let mut r = READER.take()?;
+        return Some(read_parts(&mut r, part, part).and_then(|(n, _)| ok(format!("read {n}"))));
+    }
+    if path == "/left/write" {
+        let mut w = WRITER.take()?;
+        let _ = w.write_all(b"more");
+        return Some(w.finish().and_then(|i| ok(format!("ok {}", i.size))));
+    }
+    if let Some(key) = path.strip_prefix("/many/") {
+        let mut open = Vec::new();
+        let refused = loop {
+            match blobs::open_read(key, None) {
+                Ok(Some((_, r))) => open.push(r),
+                Ok(None) => return Some(missing()),
+                Err(e) => break error(&e).1,
+            }
+        };
+        let many = open.len();
+        open.clear();
+        let again = blobs::open_read(key, None).map(|r| usize::from(r.is_some()));
+        return Some(again.and_then(|n| ok(format!("{many} {refused} {n}"))));
+    }
+    let key = path.strip_prefix("/parts/")?;
+    if method == "POST" {
+        let mut options = PutOptions::new();
+        if if_none {
+            options = options.if_absent();
+        }
+        let mut w = match blobs::open_write(key, &options) {
+            Ok(w) => w,
+            Err(e) => return Some(Err(e)),
+        };
+        let pattern: Vec<u8> = (0..=250).cycle().take(part + 251).collect();
+        let (n, mut at) = (num("n").unwrap_or(0), 0);
+        while at < n {
+            let from = at % 251;
+            let now = part.min(n - at);
+            // Why it failed, `finish` says.
+            if w.write_all(&pattern[from..from + now]).is_err() {
+                break;
+            }
+            at += now;
+        }
+        return Some(match then.as_str() {
+            "abandon" => ok("abandoned".into()),
+            "leave" => {
+                WRITER.set(Some(w));
+                ok("left".into())
+            }
+            _ => w.finish().and_then(|i| ok(format!("ok {}", i.size))),
+        });
+    }
+    let start = num("start").unwrap_or(0);
+    let range = (start > 0 || num("len").is_some()).then(|| {
+        (
+            start as u64,
+            num("len").map_or(u64::MAX - start as u64, |l| l as u64),
+        )
+    });
+    Some(match blobs::open_read(key, range) {
+        Err(e) => Err(e),
+        Ok(None) => missing(),
+        Ok(Some((_, mut r))) if then == "leave" => {
+            let one = r.read(&mut vec![0; part]).map_err(|e| broken(&e));
+            READER.set(Some(r));
+            one.and_then(|_| ok("left".into()))
+        }
+        Ok(Some((i, mut r))) => read_parts(&mut r, part, start).and_then(|(n, good)| {
+            ok(format!(
+                "{} {n} {}",
+                i.size,
+                if good { "good" } else { "bad" }
+            ))
+        }),
+    })
 }
 
 /// The bytes of `b` added up, eight at a time: cheap enough for the

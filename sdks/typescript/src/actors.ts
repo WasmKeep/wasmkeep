@@ -5,6 +5,7 @@
 import * as wkActors from "wasmkeep:actor/actors@0.2.0";
 import * as wkCalls from "wasmkeep:actor/calls@0.2.0";
 import * as wkEnv from "wasmkeep:actor/env@0.2.0";
+import { own } from "./bytes";
 import { CallError } from "./errors";
 
 export { CallError } from "./errors";
@@ -110,13 +111,14 @@ function lower(request: CallRequest): wkActors.Request {
 }
 
 function lift(r: wkActors.Response): CallResponse {
+  const body = own(r.body);
   return {
     status: r.status,
     headers: firstValues(r.headers),
     headerList: r.headers.map(([n, v]) => [n, v]),
     fields: new HeaderList(r.headers),
-    body: r.body,
-    text: () => decoder.decode(r.body),
+    body,
+    text: () => decoder.decode(body),
   };
 }
 

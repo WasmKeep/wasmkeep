@@ -62,8 +62,16 @@
   TypeScript, Go, Python, C or Zig names them in `wasmkeep.toml`
   ([how](../kv-and-queues.md#the-map-without-a-rust-toolchain)); `examples/ts-sharded-kv` and
   `examples/go-sharded-kv` are new.
+- **Files larger than one call takes, in every supported SDK:** read and write them in parts, as Rust did
+  (`openRead` and `openWrite`, `open_read` and `open_write`, `OpenRead` and `OpenWrite`,
+  `wk_blobs_open_read` and `wk_blobs_open_write`). A file is there once `finish` says so, or never
+  ([files](../files.md#larger-files-in-parts)).
+- **`wasmkeep new` writes Python and Go projects too:** `--lang python` and `--lang go`, a counter that
+  answers once its write is durable
+  ([what it writes](../tutorials/first-actor.md#starting-a-project-with-wasmkeep-new)).
 - **Python, Go, C and Zig are clients of a big room,** as Rust and TypeScript are: publish into it, read its
-  history, and get the page a browser reads (`wasmkeep.room`, `sdks/go/room`, `wk_room_*`, `wk.room`). The
+  history, and get the page a browser reads (`wasmkeep.room`, `sdks/go/room`, `wk_room_*`, `wk.room`; it is
+  `room` in Rust and TypeScript too now, beside `broadcast`). The
   room's classes and the front stay Rust or TypeScript
   ([big rooms](../designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
 - **Python, Go, C and Zig reach PostgreSQL, MySQL, Redis and NATS** through a connection of the app, as

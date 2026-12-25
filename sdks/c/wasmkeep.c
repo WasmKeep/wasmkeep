@@ -342,23 +342,38 @@ void wk_blobs_file_free(wk_blobs_file *file) {
   memset(file, 0, sizeof *file);
 }
 
+static bool write_options(const wk_blobs_put_options *options, wasmkeep_actor_blobs_write_options_t *how) {
+  memset(how, 0, sizeof *how);
+  if (!options) return true;
+  if (options->if_absent && options->if_match.len > 0) {
+    fail_with("not-allowed", "not-allowed: if-absent and if-match are exclusive");
+    return false;
+  }
+  how->content_type = optional_text(options->content_type);
+  if (options->if_absent) {
+    how->condition.tag = WASMKEEP_ACTOR_BLOBS_CONDITION_ABSENT;
+  } else if (options->if_match.len > 0) {
+    how->condition.tag = WASMKEEP_ACTOR_BLOBS_CONDITION_ETAG;
+    how->condition.val.etag = borrowed(options->if_match);
+  }
+  return true;
+}
+
+/* Takes the information of a file that was written. */
+static void written(wasmkeep_actor_blobs_blob_info_t *info, wk_blobs_info *out) {
+  if (out) {
+    *out = to_info(info);
+    out->raw_ = copied(info, sizeof *info);
+  } else {
+    wasmkeep_actor_blobs_blob_info_free(info);
+  }
+}
+
 bool wk_blobs_put(wk_bytes key, const void *body, size_t len, const wk_blobs_put_options *options,
                   wk_blobs_info *out) {
   if (out) memset(out, 0, sizeof *out);
-  wasmkeep_actor_blobs_write_options_t how = {0};
-  if (options) {
-    how.content_type = optional_text(options->content_type);
-    if (options->if_absent && options->if_match.len > 0) {
-      fail_with("not-allowed", "not-allowed: if-absent and if-match are exclusive");
-      return false;
-    }
-    if (options->if_absent) {
-      how.condition.tag = WASMKEEP_ACTOR_BLOBS_CONDITION_ABSENT;
-    } else if (options->if_match.len > 0) {
-      how.condition.tag = WASMKEEP_ACTOR_BLOBS_CONDITION_ETAG;
-      how.condition.val.etag = borrowed(options->if_match);
-    }
-  }
+  wasmkeep_actor_blobs_write_options_t how;
+  if (!write_options(options, &how)) return false;
   actor_string_t k = borrowed(key);
   actor_list_u8_t bytes = {(uint8_t *)body, len};
   wasmkeep_actor_blobs_blob_info_t info;
@@ -367,13 +382,195 @@ bool wk_blobs_put(wk_bytes key, const void *body, size_t len, const wk_blobs_put
     blobs_failed(&err);
     return false;
   }
-  if (out) {
-    *out = to_info(&info);
-    out->raw_ = copied(&info, sizeof info);
+  written(&info, out);
+  return true;
+}
+
+/* A stream's call failed: unavailable, with the host's words, or `closed` when
+ * the stream is closed. */
+static void blob_stream_failed(wasi_io_streams_stream_error_t *err, const char *closed) {
+  char said[sizeof error_message];
+  if (err->tag == WASI_IO_STREAMS_STREAM_ERROR_CLOSED) {
+    snprintf(said, sizeof said, "unavailable: %s", closed);
   } else {
-    wasmkeep_actor_blobs_blob_info_free(&info);
+    actor_string_t why;
+    wasi_io_error_method_error_to_debug_string(wasi_io_error_borrow_error(err->val.last_operation_failed), &why);
+    snprintf(said, sizeof said, "unavailable: %.*s", (int)why.len, (char *)why.ptr);
+    actor_string_free(&why);
+  }
+  release_stream_error(err);
+  fail_with("unavailable", said);
+}
+
+static const char ENDED[] = "the file ended early: a reader works only within the event that opened it";
+
+typedef struct reader_raw {
+  wasi_io_streams_own_input_stream_t stream;
+  bool open;
+} reader_raw;
+
+static void end_read(wk_blobs_reader *reader) {
+  reader_raw *raw = reader->raw_;
+  if (!raw || !raw->open) return;
+  wasi_io_streams_input_stream_drop_own(raw->stream);
+  raw->open = false;
+}
+
+int wk_blobs_open_read(wk_bytes key, uint64_t start, uint64_t length, wk_blobs_reader *out) {
+  memset(out, 0, sizeof *out);
+  actor_string_t k = borrowed(key);
+  actor_tuple2_u64_u64_t range = {start, length ? length : UINT64_MAX - start};
+  wasmkeep_actor_blobs_option_tuple2_blob_info_own_input_stream_t found;
+  wasmkeep_actor_blobs_blob_error_t err;
+  /* The whole file is asked for without a range: one request less. */
+  if (!wasmkeep_actor_blobs_open_read(&k, start || length ? &range : NULL, &found, &err)) {
+    blobs_failed(&err);
+    return -1;
+  }
+  if (!found.is_some) return 0;
+  out->info = to_info(&found.val.f0);
+  out->info.raw_ = copied(&found.val.f0, sizeof found.val.f0);
+  out->left = out->info.size - start < range.f1 ? out->info.size - start : range.f1;
+  reader_raw raw = {found.val.f1, true};
+  out->raw_ = copied(&raw, sizeof raw);
+  return 1;
+}
+
+int64_t wk_blobs_read(wk_blobs_reader *reader, void *buf, size_t max) {
+  reader_raw *raw = reader->raw_;
+  while (reader->left > 0 && max > 0) {
+    if (!raw || !raw->open) {
+      char said[sizeof error_message];
+      snprintf(said, sizeof said, "unavailable: %s", ENDED);
+      fail_with("unavailable", said);
+      return -1;
+    }
+    uint64_t want = max < 65536 ? max : 65536;
+    if (want > reader->left) want = reader->left;
+    actor_list_u8_t part;
+    wasi_io_streams_stream_error_t err;
+    if (!wasi_io_streams_method_input_stream_blocking_read(wasi_io_streams_borrow_input_stream(raw->stream), want, &part,
+                                                           &err)) {
+      blob_stream_failed(&err, ENDED);
+      end_read(reader);
+      return -1;
+    }
+    size_t n = part.len;
+    if (n) memcpy(buf, part.ptr, n);
+    actor_list_u8_free(&part);
+    reader->left -= n;
+    if (reader->left == 0) end_read(reader);
+    if (n) return (int64_t)n;
+  }
+  return 0;
+}
+
+void wk_blobs_reader_close(wk_blobs_reader *reader) {
+  end_read(reader);
+  free(reader->raw_);
+  wk_blobs_info_free(&reader->info);
+  memset(reader, 0, sizeof *reader);
+}
+
+/* A write that is over says why again: `kind` and `message`. */
+typedef struct writer_raw {
+  wasmkeep_actor_blobs_own_upload_t upload;
+  wasi_io_streams_own_output_stream_t stream;
+  bool open;
+  const char *kind;
+  char message[sizeof error_message];
+} writer_raw;
+
+bool wk_blobs_open_write(wk_bytes key, const wk_blobs_put_options *options, wk_blobs_writer *out) {
+  memset(out, 0, sizeof *out);
+  wasmkeep_actor_blobs_write_options_t how;
+  if (!write_options(options, &how)) return false;
+  actor_string_t k = borrowed(key);
+  writer_raw *raw = calloc(1, sizeof *raw);
+  if (!raw) abort();
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (!wasmkeep_actor_blobs_open_write(&k, &how, &raw->upload, &err)) {
+    blobs_failed(&err);
+    free(raw);
+    return false;
+  }
+  if (!wasmkeep_actor_blobs_method_upload_body(wasmkeep_actor_blobs_borrow_upload(raw->upload), &raw->stream, &err)) {
+    blobs_failed(&err);
+    wasmkeep_actor_blobs_upload_drop_own(raw->upload);
+    free(raw);
+    return false;
+  }
+  raw->open = true;
+  raw->kind = "not-allowed";
+  snprintf(raw->message, sizeof raw->message, "not-allowed: the upload is closed");
+  out->raw_ = raw;
+  return true;
+}
+
+/* The writer, when it takes more; else false with why not. */
+static bool writing(wk_blobs_writer *writer) {
+  writer_raw *raw = writer->raw_;
+  if (raw && raw->open) return true;
+  if (raw) fail_with(raw->kind, raw->message);
+  else fail_with("not-allowed", "not-allowed: the upload is closed");
+  return false;
+}
+
+static bool end_write(writer_raw *raw, wasmkeep_actor_blobs_blob_info_t *info) {
+  raw->open = false;
+  /* The stream is the upload's child: dropped first. */
+  wasi_io_streams_output_stream_drop_own(raw->stream);
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (wasmkeep_actor_blobs_static_upload_finish(raw->upload, info, &err)) return true;
+  blobs_failed(&err);
+  return false;
+}
+
+bool wk_blobs_write(wk_blobs_writer *writer, const void *part, size_t len) {
+  if (!writing(writer)) return false;
+  writer_raw *raw = writer->raw_;
+  const uint8_t *p = part;
+  while (len > 0) {
+    wasi_io_streams_borrow_output_stream_t stream = wasi_io_streams_borrow_output_stream(raw->stream);
+    wasi_io_streams_stream_error_t err;
+    uint64_t room;
+    bool ok = wasi_io_streams_method_output_stream_check_write(stream, &room, &err);
+    if (ok && room == 0) {
+      ok = wasi_io_streams_method_output_stream_blocking_flush(stream, &err);
+    } else if (ok) {
+      actor_list_u8_t now = {(uint8_t *)p, room < len ? (size_t)room : len};
+      ok = wasi_io_streams_method_output_stream_write(stream, &now, &err);
+      p += now.len;
+      len -= now.len;
+    }
+    if (ok) continue;
+    blob_stream_failed(&err, "the write is closed");
+    /* The host keeps a failed write from becoming the file, and says why. */
+    wasmkeep_actor_blobs_blob_info_t info;
+    if (end_write(raw, &info)) wasmkeep_actor_blobs_blob_info_free(&info);
+    raw->kind = error_kind;
+    memcpy(raw->message, error_message, sizeof raw->message);
+    return false;
   }
   return true;
+}
+
+bool wk_blobs_writer_finish(wk_blobs_writer *writer, wk_blobs_info *out) {
+  if (out) memset(out, 0, sizeof *out);
+  wasmkeep_actor_blobs_blob_info_t info;
+  if (!writing(writer) || !end_write(writer->raw_, &info)) return false;
+  written(&info, out);
+  return true;
+}
+
+void wk_blobs_writer_abandon(wk_blobs_writer *writer) {
+  writer_raw *raw = writer->raw_;
+  if (raw && raw->open) {
+    wasi_io_streams_output_stream_drop_own(raw->stream);
+    wasmkeep_actor_blobs_upload_drop_own(raw->upload);
+  }
+  free(raw);
+  writer->raw_ = NULL;
 }
 
 bool wk_blobs_delete(wk_bytes key) {

@@ -12,9 +12,9 @@ fn yes(b: bool) []const u8 {
 fn failed() wk.Response {
     const f = nats.lastFailure();
     var codes: [16]u8 = undefined;
-    const said = if (f.code > 0) std.fmt.bufPrint(&codes, "{d} {d}", .{ f.code, f.err_code }) catch unreachable else "- -";
+    const said = if (f.code() > 0) std.fmt.bufPrint(&codes, "{d} {d}", .{ f.code(), f.errCode() }) catch unreachable else "- -";
     return wk.reply(200, "{s} {s} {s} {s}: {s}", .{
-        wk.lastErrorKind(), said, yes(f.unknown_outcome), yes(f.safe_to_retry), wk.lastError(),
+        wk.lastErrorKind(), said, yes(f.unknownOutcome()), yes(f.safeToRetry()), wk.lastError(),
     });
 }
 

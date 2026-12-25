@@ -13,11 +13,10 @@
  *
  * A module of its own, never re-exported by `@wasmkeep/sdk` or
  * `@wasmkeep/sdk/front`: a component that does not import it imports no
- * `wasmkeep:actor/blobs`, and links on a node of any release. The calls
- * are buffered (a whole file, up to 16 MiB); streams are not in this SDK
- * yet (the host's `open-read` streams count against a cap of 16 open at
- * once, a partly read one until its handle is dropped). A key is 1 to 512 bytes of `[A-Za-z0-9._~-]` and `/`, in segments
- * that are not empty, `.` or `..`.
+ * `wasmkeep:actor/blobs`, and links on a node of any release. `get` and
+ * `put` take a whole file, up to 16 MiB; {@link openRead} and
+ * {@link openWrite} take a larger one in parts. A key is 1 to 512 bytes of
+ * `[A-Za-z0-9._~-]` and `/`, in segments that are not empty, `.` or `..`.
  *
  * Every call throws a {@link BlobError} when the host refuses or fails it.
  *
@@ -25,6 +24,8 @@
  */
 
 import * as wk from "wasmkeep:actor/blobs@0.2.0";
+import { own } from "./bytes";
+import { describeStreamError, dispose, streamErrorTag } from "./stream-error";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -140,12 +141,16 @@ export function head(key: string): BlobInfo | undefined {
 export function get(key: string): BlobFile | undefined {
   const found = some(host(() => wk.get(key)));
   if (found === undefined) return undefined;
-  const [i, body] = found;
-  return { info: info(i), body, text: () => decoder.decode(body) };
+  const body = own(found[1]);
+  return { info: info(found[0]), body, text: () => decoder.decode(body) };
 }
 
 /** Writes the whole file, up to 16 MiB; returns once it is durable. */
 export function put(key: string, body: string | Uint8Array, options: PutOptions = {}): BlobInfo {
+  return info(host(() => wk.put(key, bytes(body), writeOptions(options))));
+}
+
+function writeOptions(options: PutOptions): wk.WriteOptions {
   if (options.ifAbsent && options.ifMatch !== undefined) {
     throw new TypeError("put: ifAbsent and ifMatch are exclusive");
   }
@@ -155,7 +160,186 @@ export function put(key: string, body: string | Uint8Array, options: PutOptions 
       : options.ifAbsent
         ? { tag: "absent" }
         : { tag: "any" };
-  return info(host(() => wk.put(key, bytes(body), { contentType: options.contentType, condition })));
+  return { contentType: options.contentType, condition };
+}
+
+/** The part of a file {@link openRead} reads. */
+export interface ReadOptions {
+  /** The first byte, 0 by default; past the file's end is `not-allowed`. */
+  start?: number;
+  /** At most this many bytes; to the file's end by default. */
+  length?: number;
+}
+
+const U64_MAX = 2n ** 64n - 1n;
+/** What a read gives at most without a size, as the host hands it over. */
+const PART = 65_536;
+
+/** A file being read in parts, by {@link openRead}. */
+export class Reader {
+  #stream: wk.InputStream | undefined;
+  #left: number;
+
+  /** @internal */
+  constructor(
+    readonly info: BlobInfo,
+    stream: wk.InputStream,
+    left: number,
+  ) {
+    this.#stream = stream;
+    this.#left = left;
+  }
+
+  /** The next bytes, at least one and at most `max` (64 KiB by default; the
+   * host gives no more at once); `undefined` at the end. Throws a
+   * {@link BlobError} `unavailable` when the file breaks off before its end:
+   * what was read then is not the file. */
+  read(max = PART): Uint8Array | undefined {
+    if (!(Number.isInteger(max) && max > 0)) throw new RangeError(`read: ${max} is not a number of bytes`);
+    try {
+      while (this.#left > 0) {
+        if (this.#stream === undefined) throw new BlobError("unavailable", ENDED);
+        const part = own(this.#stream.blockingRead(BigInt(Math.min(max, this.#left))));
+        if (part.length === 0) continue; // nothing yet
+        this.#left -= part.length;
+        if (this.#left === 0) this.close();
+        return part;
+      }
+      return undefined;
+    } catch (e) {
+      const said = streamErrorTag(e) === "last-operation-failed" ? describeStreamError(e) : ENDED;
+      this.close();
+      throw e instanceof BlobError || streamErrorTag(e) === undefined ? e : new BlobError("unavailable", said);
+    }
+  }
+
+  /** Ends the read, before the file's end too. At most 16 are open at once:
+   * one counts until it is read to its end or closed. */
+  close(): void {
+    dispose(this.#stream);
+    this.#stream = undefined;
+  }
+
+  /** Every part to the end; a loop left before it closes the reader. */
+  *[Symbol.iterator](): Generator<Uint8Array, void, undefined> {
+    try {
+      for (let part = this.read(); part !== undefined; part = this.read()) yield part;
+    } finally {
+      this.close();
+    }
+  }
+}
+
+const ENDED = "the file ended early: a reader works only within the event that opened it";
+
+/** Opens a file of any size, or a part of it, to read in parts:
+ *
+ * ```ts
+ * const file = blobs.openRead("videos/1.mp4"); // undefined if there is none
+ * for (const part of file ?? []) hash.update(part);
+ * ```
+ *
+ * The reader works only within the event that opened it. At most 16 are open
+ * at once (`not-allowed` past it). */
+export function openRead(key: string, options: ReadOptions = {}): Reader | undefined {
+  const { start = 0, length } = options;
+  const range: [bigint, bigint] | undefined =
+    start === 0 && length === undefined
+      ? undefined
+      : [BigInt(start), length === undefined ? U64_MAX - BigInt(start) : BigInt(length)];
+  const found = some(host(() => wk.openRead(key, range)));
+  if (found === undefined) return undefined;
+  const file = info(found[0]);
+  return new Reader(file, found[1], Math.max(0, Math.min(file.size - start, length ?? Infinity)));
+}
+
+/** A file being written in parts, by {@link openWrite}. */
+export class Writer {
+  #upload: wk.Upload | undefined;
+  #stream: wk.OutputStream | undefined;
+  /** Why the write failed: every later call says it again. */
+  #failed = new BlobError("not-allowed", "the upload is closed");
+
+  /** @internal */
+  constructor(upload: wk.Upload) {
+    this.#stream = host(() => upload.body());
+    this.#upload = upload;
+  }
+
+  /** Adds `part` to the file (a string as UTF-8). Throws a {@link BlobError}:
+   * `too-large` past the node's limit for one file, `unavailable` when it has
+   * no room to keep the parts; the write is over then, and nothing is
+   * written. */
+  write(part: string | Uint8Array): void {
+    const all = bytes(part);
+    if (this.#stream === undefined) throw this.#failed;
+    try {
+      for (let at = 0; at < all.length; ) {
+        const room = Number(this.#stream.checkWrite());
+        if (room === 0) {
+          this.#stream.blockingFlush();
+          continue;
+        }
+        this.#stream.write(all.subarray(at, at + room));
+        at += room;
+      }
+    } catch (e) {
+      if (streamErrorTag(e) === undefined) {
+        this.abandon();
+        throw e;
+      }
+      const said = streamErrorTag(e) === "closed" ? "the write is closed" : describeStreamError(e);
+      // The host keeps a failed write from becoming the file, and says why.
+      try {
+        this.#end();
+        this.#failed = new BlobError("unavailable", said);
+      } catch (why) {
+        if (!(why instanceof BlobError)) throw why;
+        this.#failed = why;
+      }
+      throw this.#failed;
+    }
+  }
+
+  /** Makes what was written the file, with the condition; returns once it is
+   * durable. Until then nothing of it can be read. Throws a
+   * {@link BlobError}: `conflict` when the condition does not hold. */
+  finish(): BlobInfo {
+    if (this.#upload === undefined) throw this.#failed;
+    return info(this.#end());
+  }
+
+  #end(): wk.BlobInfo {
+    const upload = this.#upload!;
+    this.#upload = undefined;
+    // The stream is the upload's child: dropped first.
+    dispose(this.#stream);
+    this.#stream = undefined;
+    return host(() => wk.Upload.finish(upload));
+  }
+
+  /** Gives the write up: nothing is written. After `finish` it does nothing. A
+   * write neither finished nor given up is given up when its event ends. */
+  abandon(): void {
+    dispose(this.#stream);
+    dispose(this.#upload);
+    this.#stream = this.#upload = undefined;
+  }
+}
+
+/** Starts writing a file in parts, up to the node's limit for one file
+ * (`--max-blob-bytes`, 1 GiB by default; with a condition, 16 MiB):
+ *
+ * ```ts
+ * const file = blobs.openWrite("exports/1.csv", { contentType: "text/csv" });
+ * for (const row of rows) file.write(line(row));
+ * file.finish(); // now it is the file
+ * ```
+ *
+ * The writer works only within the event that opened it. At most 16 are open
+ * at once (`not-allowed` past it). */
+export function openWrite(key: string, options: PutOptions = {}): Writer {
+  return new Writer(host(() => wk.openWrite(key, writeOptions(options))));
 }
 
 /** Removes the file if it exists; durable when it returns. */

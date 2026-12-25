@@ -37,6 +37,7 @@ export function reset(): void {
   files.clear();
   pages.max = Infinity;
   pages.emptyPageOnce = false;
+  Object.assign(streams, { failAfter: Infinity, closeAfter: Infinity, open: 0, full: false });
 }
 
 export function head(key: string): BlobInfo | undefined {
@@ -101,4 +102,78 @@ export function linkDownload(_key: string, options: unknown): string {
 export function linkUpload(_key: string, options: unknown): never {
   seen.upload = options;
   throw new HostError({ tag: "not-allowed", val: "links are not available on this node yet" });
+}
+
+/** What the streams do next: how much one call takes or gives, and an error of
+ * the stream after this many bytes. */
+export const streams = { most: 5, failAfter: Infinity, closeAfter: Infinity, open: 0, full: false };
+
+function streamError(tag: "closed" | "last-operation-failed"): HostError {
+  if (tag === "closed") return new HostError({ tag });
+  const val = { toDebugString: () => "the disk went away", [Symbol.dispose]() {} };
+  return new HostError({ tag, val: val as unknown as string });
+}
+
+function checkStream(done: number): void {
+  if (done >= streams.failAfter) throw streamError("last-operation-failed");
+  if (done >= streams.closeAfter) throw streamError("closed");
+}
+
+export function openRead(key: string, range?: [bigint, bigint]) {
+  const found = get(key);
+  if (found === undefined) return undefined;
+  const [start, length] = (range ?? [0n, found[0].size]).map(Number);
+  const body = found[1].subarray(start, start + length);
+  let at = 0;
+  streams.open++;
+  const stream = {
+    blockingRead(len: bigint): Uint8Array {
+      checkStream(at);
+      if (at === body.length) throw streamError("closed");
+      const part = body.subarray(at, at + Math.min(Number(len), streams.most));
+      at += part.length;
+      return part;
+    },
+    [Symbol.dispose]: () => void streams.open--,
+  };
+  return [found[0], stream];
+}
+
+export class Upload {
+  parts: number[] = [];
+  constructor(
+    readonly key: string,
+    readonly options: { contentType?: string; condition: Condition },
+  ) {
+    streams.open++;
+  }
+  body() {
+    return {
+      checkWrite: () => {
+        checkStream(this.parts.length);
+        streams.full = !streams.full;
+        return BigInt(streams.full ? 0 : streams.most);
+      },
+      blockingFlush: () => {},
+      write: (b: Uint8Array) => {
+        if (b.length > streams.most) throw new Error("a trap: more than checkWrite allowed");
+        this.parts.push(...b);
+      },
+      [Symbol.dispose]() {},
+    };
+  }
+  static finish(u: Upload): BlobInfo {
+    streams.open--;
+    if (u.parts.length >= streams.failAfter) throw new HostError({ tag: "too-large" });
+    if (u.parts.length >= streams.closeAfter) throw new HostError({ tag: "not-allowed", val: "the upload is closed" });
+    return put(u.key, Uint8Array.from(u.parts), u.options);
+  }
+  [Symbol.dispose](): void {
+    streams.open--;
+  }
+}
+
+export function openWrite(key: string, options: { contentType?: string; condition: Condition }): Upload {
+  check(key);
+  return new Upload(key, options);
 }

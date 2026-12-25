@@ -43,6 +43,7 @@
  */
 
 import * as wk from "wasmkeep:connect/postgres@0.1.0";
+import { own } from "./bytes";
 
 /** A value as the host carries it (`{ tag: "numeric", val: "12.50" }`):
  * a parameter with its type spelled out, or a value of a row. */
@@ -244,6 +245,8 @@ export function fromValue(v: Value): PgValue {
       return null;
     case "other":
       return v.val[1];
+    case "bytea":
+      return own(v.val);
     default:
       return v.val;
   }

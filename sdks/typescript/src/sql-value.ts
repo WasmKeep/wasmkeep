@@ -4,6 +4,7 @@
 // load time, so it costs an actor bundle nothing it does not use.
 
 import type { Value } from "wasmkeep:actor/types@0.2.0";
+import { own } from "./bytes";
 
 /** A value bound to or read from SQL. Integers that do not fit a JS number
  * exactly are `bigint`; a boolean binds as 1 or 0. */
@@ -19,8 +20,7 @@ export function sqlValue(v: SqlValue | undefined): Value {
   if (typeof v === "bigint") return { tag: "integer", val: v };
   if (typeof v === "number") return Number.isSafeInteger(v) ? { tag: "integer", val: BigInt(v) } : { tag: "real", val: v };
   if (typeof v === "string") return { tag: "text", val: v };
-  // Any realm's bytes: on StarlingMonkey, blobs read from `storage` are
-  // Uint8Arrays of another realm, which `instanceof` does not recognize.
+  // Any view, of any realm.
   if (ArrayBuffer.isView(v)) return { tag: "blob", val: new Uint8Array(v.buffer, v.byteOffset, v.byteLength) };
   throw new TypeError(`not a SQL value: ${typeof v}`);
 }
@@ -34,9 +34,10 @@ export function fromSql(v: Value): SqlValue {
       return v.val >= BigInt(Number.MIN_SAFE_INTEGER) && v.val <= BigInt(Number.MAX_SAFE_INTEGER)
         ? Number(v.val)
         : v.val;
+    case "blob":
+      return own(v.val);
     case "real":
     case "text":
-    case "blob":
       return v.val;
   }
 }

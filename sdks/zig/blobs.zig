@@ -16,9 +16,9 @@
 //! ```
 //!
 //! A key is 1 to 512 bytes of `[A-Za-z0-9._~-]` and `/`, in segments that are
-//! not empty, `.` or `..`. The calls are buffered (a whole file, up to 16
-//! MiB); streams are not in this SDK yet. A component that calls none of
-//! these imports no `wasmkeep:actor/blobs`.
+//! not empty, `.` or `..`. `get` and `put` take a whole file, up to 16 MiB;
+//! `openRead` and `openWrite` take a larger one in parts. A component that calls
+//! none of these imports no `wasmkeep:actor/blobs`.
 const std = @import("std");
 const c = @import("wasmkeep_c");
 
@@ -109,6 +109,17 @@ pub const PutOptions = struct {
     /// by default.
     content_type: []const u8 = "",
     condition: Condition = .any,
+
+    fn raw(self: PutOptions) c.wk_blobs_put_options {
+        return .{
+            .content_type = toBytes(self.content_type),
+            .if_absent = self.condition == .absent,
+            .if_match = switch (self.condition) {
+                .etag => |e| toBytes(e),
+                else => .{ .ptr = null, .len = 0 },
+            },
+        };
+    }
 };
 
 /// The file's information, or null if there is none.
@@ -131,16 +142,110 @@ pub fn get(key: []const u8) Error!?File {
 /// Writes the whole file, up to 16 MiB; returns once it is durable.
 pub fn put(key: []const u8, body: []const u8, options: PutOptions) Error!Info {
     var raw: c.wk_blobs_info = undefined;
-    const how = c.wk_blobs_put_options{
-        .content_type = toBytes(options.content_type),
-        .if_absent = options.condition == .absent,
-        .if_match = switch (options.condition) {
-            .etag => |e| toBytes(e),
-            else => .{ .ptr = null, .len = 0 },
-        },
-    };
+    const how = options.raw();
     if (!c.wk_blobs_put(toBytes(key), body.ptr, body.len, &how, &raw)) return failed();
     return Info.of(raw);
+}
+
+/// The part of a file that `openRead` reads; without a field, all of it.
+pub const ReadOptions = struct {
+    /// The first byte; past the file's end is `error.NotAllowed`.
+    start: u64 = 0,
+    /// At most this many bytes; 0: to the file's end.
+    length: u64 = 0,
+};
+
+/// A file being read in parts, by `openRead`; call `close` when done.
+pub const Reader = struct {
+    raw: c.wk_blobs_reader,
+
+    /// The file's information, until `close`.
+    pub fn info(self: *const Reader) Info {
+        return Info.of(self.raw.info);
+    }
+
+    /// The next bytes into `buf`, at most 64 KiB at once: how many, 0 at the
+    /// end. `error.Unavailable` when the file breaks off before it: what was
+    /// read then is not the file.
+    pub fn read(self: *Reader, buf: []u8) Error!usize {
+        const n = c.wk_blobs_read(&self.raw, buf.ptr, buf.len);
+        return if (n < 0) failed() else @intCast(n);
+    }
+
+    /// Ends the read, before the file's end too. At most 16 are open at once:
+    /// one counts until it is read to its end or closed.
+    pub fn close(self: *Reader) void {
+        c.wk_blobs_reader_close(&self.raw);
+    }
+};
+
+/// Opens a file of any size to read in parts, or null if there is none:
+///
+/// ```zig
+/// var file = try wk.blobs.openRead("videos/1.mp4", .{}) orelse return error.Missing;
+/// defer file.close();
+/// while (true) {
+///     const n = try file.read(&buf);
+///     if (n == 0) break;
+///     hash.update(buf[0..n]);
+/// }
+/// ```
+///
+/// The reader works only within the event that opened it. At most 16 are open
+/// at once (`error.NotAllowed` past it).
+pub fn openRead(key: []const u8, options: ReadOptions) Error!?Reader {
+    var r: Reader = undefined;
+    const got = c.wk_blobs_open_read(toBytes(key), options.start, options.length, &r.raw);
+    if (got < 0) return failed();
+    return if (got == 0) null else r;
+}
+
+/// A file being written in parts, by `openWrite`; `defer` its `abandon`.
+pub const Writer = struct {
+    raw: c.wk_blobs_writer,
+
+    /// Adds a part. `error.TooLarge` past the node's limit for one file,
+    /// `error.Unavailable` when it has no room to keep the parts: the write is
+    /// over then, and nothing is written.
+    pub fn write(self: *Writer, part: []const u8) Error!void {
+        if (!c.wk_blobs_write(&self.raw, part.ptr, part.len)) return failed();
+    }
+
+    /// Makes what was written the file, with the condition; returns once it is
+    /// durable. Until then nothing of it can be read. `error.Conflict` when the
+    /// condition does not hold. `deinit` what it gives.
+    pub fn finish(self: *Writer) Error!Info {
+        var raw: c.wk_blobs_info = undefined;
+        if (!c.wk_blobs_writer_finish(&self.raw, &raw)) return failed();
+        return Info.of(raw);
+    }
+
+    /// Gives up a write that is not finished: nothing is written. Frees the
+    /// writer: call it last, always. A write neither finished nor given up is
+    /// given up when its event ends.
+    pub fn abandon(self: *Writer) void {
+        c.wk_blobs_writer_abandon(&self.raw);
+    }
+};
+
+/// Starts writing a file in parts, up to the node's limit for one file
+/// (`--max-blob-bytes`, 1 GiB by default; with a condition, 16 MiB):
+///
+/// ```zig
+/// var file = try wk.blobs.openWrite("exports/1.csv", .{ .content_type = "text/csv" });
+/// defer file.abandon();
+/// for (rows) |row| try file.write(row);
+/// var info = try file.finish(); // now it is the file
+/// defer info.deinit();
+/// ```
+///
+/// The writer works only within the event that opened it. At most 16 are open
+/// at once (`error.NotAllowed` past it).
+pub fn openWrite(key: []const u8, options: PutOptions) Error!Writer {
+    var w: Writer = undefined;
+    const how = options.raw();
+    if (!c.wk_blobs_open_write(toBytes(key), &how, &w.raw)) return failed();
+    return w;
 }
 
 /// Removes the file if it exists; durable when it returns.

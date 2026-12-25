@@ -96,6 +96,11 @@ pub mod problem;
 #[cfg(feature = "actor")]
 pub mod queue;
 pub mod redis;
+/// The client of a big room (ADR 0040), under the name every SDK has it by; the
+/// room's classes are in [`broadcast`].
+pub mod room {
+    pub use crate::broadcast::{Client, Epoch, History, Message, Position, Publish, pusher_of};
+}
 #[cfg(feature = "actor")]
 mod schema;
 pub mod shard;

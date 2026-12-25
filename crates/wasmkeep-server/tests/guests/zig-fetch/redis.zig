@@ -98,7 +98,7 @@ pub fn answer(question: []const u8, key: []const u8) wk.Response {
     len = 0;
     asked(question, key) catch {
         const f = redis.lastFailure();
-        say("{s} {s} {s}: {s}", .{ wk.lastErrorKind(), yes(f.unknown_outcome), yes(f.safe_to_retry), wk.lastError() });
+        say("{s} {s} {s}: {s}", .{ wk.lastErrorKind(), yes(f.unknownOutcome()), yes(f.safeToRetry()), wk.lastError() });
     };
     return wk.replyBytes(200, null, buf[0..len]);
 }

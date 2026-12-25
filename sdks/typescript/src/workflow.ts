@@ -133,9 +133,7 @@ function asNumber(v: unknown): number | null {
   return typeof v === "number" ? v : typeof v === "bigint" ? Number(v) : null;
 }
 
-/** A blob read back from SQL as bytes. On StarlingMonkey it is a
- * Uint8Array of another realm, not `instanceof Uint8Array` here, so any
- * typed-array view (or array of numbers) is taken. */
+/** A blob read back from SQL as bytes: any view, or an array of numbers. */
 function asBytes(v: unknown): Uint8Array | null {
   if (v instanceof Uint8Array) return v;
   if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);

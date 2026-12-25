@@ -578,6 +578,73 @@ fn files_wasm(file: &str) -> Option<Vec<u8>> {
 const INVALID_KEY: &str = "err:invalid-key: an empty segment";
 const NOT_ALLOWED: &str = "err:not-allowed: application/octet-stream is not shown inline: only images, audio, video and plain text";
 
+/// The largest file of [`sdk_contract`]'s node.
+const SMALL_LIMIT: u64 = 17 * 1024 * 1024;
+
+/// What an SDK's streams do against the host, the same in each SDK: a file
+/// larger than one call takes, written and read in parts; a range; what is not
+/// finished, and the limits; and what is still open when its event ends.
+async fn parts_contract(node: &Node) {
+    let big = 16 * 1024 * 1024 + 7;
+    let ended = "err:unavailable: the file ended early: a reader works only within the event that opened it";
+    let write = |n: u64, part: u64| format!("/parts/big?n={n}&part={part}");
+    for (method, path, condition, status, want) in [
+        ("GET", "/parts/big".to_owned(), "", 404, "none".to_owned()),
+        ("POST", write(300_000, 7_000) + "&then=abandon", "", 200, "abandoned".into()),
+        ("GET", "/info/big".into(), "", 404, "none".into()),
+        ("POST", write(SMALL_LIMIT + 1, 65_536), "", 413, "err:too-large".into()),
+        ("GET", "/info/big".into(), "", 404, "none".into()),
+        ("POST", write(big, 1_000_000), "", 200, format!("ok {big}")),
+        ("GET", "/files/big".into(), "", 413, "err:too-large".into()),
+        ("GET", "/parts/big?part=65536".into(), "", 200, format!("{big} {big} good")),
+        (
+            "GET",
+            "/parts/big?part=5000&start=100&len=70000".into(),
+            "",
+            200,
+            format!("{big} 70000 good"),
+        ),
+        (
+            "GET",
+            format!("/parts/big?part=5000&start={}", big - 10),
+            "",
+            200,
+            format!("{big} 10 good"),
+        ),
+        (
+            "GET",
+            format!("/parts/big?start={}", big + 1),
+            "",
+            403,
+            format!("err:not-allowed: the range starts at {}, past the end of a file of {big} bytes", big + 1),
+        ),
+        ("POST", write(10, 10), "If-None-Match: *\r\n", 409, "err:conflict".into()),
+        ("GET", "/info/big".into(), "", 200, format!("{big} application/octet-stream")),
+        (
+            "GET",
+            "/many/big".into(),
+            "",
+            200,
+            "16 err:not-allowed: at most 16 read streams open at once: read one to its end or drop it first 1".into(),
+        ),
+        // Open when its event ends: closed, and never taken for the end of the
+        // file, or for the file.
+        ("GET", "/parts/big?part=1000&then=leave".into(), "", 200, "left".into()),
+        ("GET", "/left/read".into(), "", 503, ended.into()),
+        ("POST", write(300_000, 7_000) + "&then=leave", "", 200, "left".into()),
+        ("GET", "/left/write".into(), "", 403, "err:not-allowed: the upload is closed".into()),
+        ("GET", "/info/big".into(), "", 200, format!("{big} application/octet-stream")),
+        // An empty file is a file.
+        ("POST", "/parts/none?n=0".into(), "", 200, "ok 0".into()),
+        ("GET", "/parts/none".into(), "", 200, "0 0 good".into()),
+        ("GET", "/parts/a//b".into(), "", 400, INVALID_KEY.into()),
+        ("POST", "/parts/a//b?n=1".into(), "", 400, INVALID_KEY.into()),
+    ] {
+        let r = call(node.addr, method, &format!("/actor/files/parts{path}"), condition, b"").await;
+        assert_eq!((r.status, r.body), (status, want), "{method} {path}");
+    }
+}
+
 /// What an SDK's files calls do against the host, the same in each SDK:
 /// conditions, types, a paged listing over several pages, deletes, key
 /// refusals and links, each refusal with one text.
@@ -585,7 +652,9 @@ async fn sdk_contract(wasm: &[u8]) -> (Node, tempfile::TempDir) {
     let faulty = Arc::new(Faulty::default());
     let store: Arc<dyn ObjectStore> = faulty.clone();
     let d = tempfile::tempdir().unwrap();
-    let node = class_node(Some(("a", &store)), d.path(), "files", wasm).await;
+    // Less than the default, for a file past it.
+    let small = |c: &mut ActorConfig| c.max_blob_bytes = SMALL_LIMIT;
+    let node = class_node_with(Some(("a", &store)), d.path(), "files", wasm, small).await;
     let f = |p: &str| format!("/actor/files/alice{p}");
     let r = call(
         node.addr,
@@ -716,6 +785,7 @@ async fn sdk_contract(wasm: &[u8]) -> (Node, tempfile::TempDir) {
         (200, ""),
         "an empty file is a file"
     );
+    parts_contract(&node).await;
     (node, d)
 }
 

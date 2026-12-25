@@ -36,6 +36,7 @@
  */
 
 import * as wk from "wasmkeep:connect/mysql@0.1.0";
+import { own } from "./bytes";
 
 /** A value as the host carries it (`{ tag: "decimal", val: "12.50" }`):
  * a parameter with its type spelled out, or a value of a row. */
@@ -248,7 +249,8 @@ export function toValue(v: Param): Value {
 
 /** A value of a row as a {@link MysqlValue}. Exported for the tests. */
 export function fromValue(v: Value): MysqlValue {
-  return v.tag === "null" ? null : v.val;
+  if (v.tag === "null") return null;
+  return v.tag === "bytes" ? own(v.val) : v.val;
 }
 
 function rowsOf(r: wk.Rows): Rows {
