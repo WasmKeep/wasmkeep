@@ -16,6 +16,8 @@ Components need no rebuild, but for an app that calls `Admin::repair` of a shard
 | [Names that start with `WASMKEEP_HOST_`](#names-that-start-with-wasmkeep_host_) | A node with one in an env file does not start | You use `--env` or `--front-env` files |
 | [`actor restore`](#actor-restore) | Refused until every node runs 0.19; then the actor waits 31 s | You restore single actors, by hand or in a script |
 | [Commands on other machines](#commands-of-018-after-you-finalize) | Some of 0.18 still run after the finalize, without the new checks | A backup job, a deploy job or an operator uses `wasmkeep` on another machine |
+| [A server without a cluster that gets a bucket](#a-server-without-a-cluster-that-gets-a-bucket) | `--node-id` over a data directory that never had one is refused | You mean to add a bucket or a second node to a single server |
+| [`actor delete`](#commands-of-018-after-you-finalize) | Refuses a part that others are found by, and an actor that it cannot read | A script deletes actors |
 | [Rollback](#a-rollback-ends-on-a-new-version-id) | The version id after it is a new one | A script reads it |
 | [`backup list` and `backup verify`](#what-backup-list-and-backup-verify-print) | They print more | A script reads their output |
 | [`cluster verify`](#cluster-verify-ends-with-1-for-an-actor-that-is-down) | Exit code 1 for an actor that is down | A job looks at its exit code, and a class is `peer-held` |
@@ -276,3 +278,7 @@ rolls back is refused. **These still run, without what 0.19 checks:** `actor del
 in its second list: stop it.
 
 `wasmkeep actor accept-loss` asks before it gives anything up, at a terminal. A script is not asked.
+
+`wasmkeep actor delete` of 0.19 refuses the keeper or the directory of a sharded map while an actor that it names is
+still there, and an actor that it cannot read. `--accept-orphans` deletes it all the same
+([deleting one actor](../cluster-operations.md#deleting-one-actor)).
