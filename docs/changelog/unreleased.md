@@ -55,3 +55,17 @@
   the node that had begun it was lost. The actor's head can move by one transaction with
   such an answer: an `--if-head` that you took before it then ends as a conflict, which
   names the head to ask again with.
+- A node that stalled for longer than an `actor delete` or `actor restore` request may
+  live no longer carries it out on what was written since.
+
+Two things about `wasmkeep actor restore` are not fixed in 0.18:
+
+- **"Refused" can be read of a restore that happens all the same,** if the node that
+  refused it was lost before its word reached the bucket, and another node carried the
+  request out. After "refused", look at the actor before you go on.
+- **`--at` of an actor with `writes = "peer-held"` can miss a write from before that
+  moment** that only its witness had yet: it is gone after the restore. Choose a moment
+  that is some seconds old. If the actor's node was lost, ask the actor once first, so
+  that its new node fetches those writes.
+
+0.19 closes both.

@@ -408,6 +408,43 @@ async fn a_request_ended_as_absent_never_deletes_the_actor_created_since() {
     assert!(!exists(&store, &done).await, "ended absent, then done");
 }
 
+/// A node finds a request, and stalls until it is older than a request may live. How
+/// it ended may be swept by then, its key left behind, and the actor created again: it
+/// is not carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_older_than_it_may_live_deletes_nothing() {
+    use object_store::ObjectStoreExt as _;
+    let (store, [(flaky_a, _a), (flaky_b, b)], _dirs) = two_flaky_nodes().await;
+    flaky_a.hide_delete_requests.store(true, Ordering::SeqCst);
+    let (release, released) = oneshot::channel();
+    *flaky_b.lease_get_release.lock().unwrap() = Some(released);
+    let next = flaky_b.lease_gets.load(Ordering::SeqCst) + 1;
+    flaky_b.hold_lease_get_at.store(next, Ordering::SeqCst);
+    let key = wasmkeep_cluster::control::checked_delete_key(
+        &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
+        "t",
+        "old",
+        &wasmkeep_cluster::control::new_request_id(),
+    )
+    .unwrap();
+    let ttl = Duration::from_millis(wasmkeep_cluster::control::DELETE_TTL_MS);
+    let (left, listed) = (Duration::from_secs(4), std::time::Instant::now());
+    *flaky_b.listed_aged.lock().unwrap() = Some((key.clone(), ttl - left));
+    let at = object_store::path::Path::from(key);
+    store.put(&at, Vec::new().into()).await.unwrap();
+    announce_intent(&store).await;
+    eventually("b found the request pending", async || {
+        flaky_b.lease_held.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(listed.elapsed() < left, "too slow to tell");
+    write(b.addr, "old", 2).await;
+    tokio::time::sleep(left + Duration::from_secs(1)).await;
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(read(b.addr, "old").await, "2", "acknowledged writes went");
+}
+
 /// Whether the request still stands cannot be read: nothing is deleted
 /// meanwhile, and the request is carried out once it can.
 #[tokio::test(flavor = "multi_thread")]

@@ -373,7 +373,10 @@ pub(super) fn actor_delete_on(
         eprintln!("warning: {warning}");
     }
     let root = wasmkeep_cluster::state_root::StateRoot::new("", tenant.as_str(), app.as_str());
-    let id = args.resume.clone().unwrap_or_else(control::new_ordered_request_id);
+    let id = args
+        .resume
+        .clone()
+        .unwrap_or_else(control::new_ordered_request_id);
     let key = control::checked_delete_key(&root, &class, &name, &id)?;
     let (store, prefix) = open()?;
     // One runtime for every request: see `refuse_deleted_async`.

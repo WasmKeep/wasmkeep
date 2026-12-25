@@ -133,6 +133,17 @@ fn delete_order_unread(e: ReplicaError) -> Restored {
     }
 }
 
+/// Why a request that a node had stalled on is not carried out.
+const TOO_OLD: &str = "the request is older than it may live, so that nothing says any more \
+     whether it was carried out; ask for the restore again if it is still needed";
+
+/// Whether `intent` is older than a request may live. Asked with the actor held: how
+/// it ended may have been swept, and it looks as if nobody had ended it.
+fn too_old(intent: &RestoreIntent) -> bool {
+    use wasmkeep_cluster::control::{RESTORE_TTL_MS, still_lives};
+    !still_lives(intent.written_at_ms, now_ms(), RESTORE_TTL_MS)
+}
+
 impl ActorState {
     /// One pass of a restore request. Before a node says "refused", the history has a
     /// segment of its hold: a node that is gone may have sent the replacement, and one
@@ -265,6 +276,9 @@ impl ActorState {
             }
             let head = slot.lock().await.head();
             return Restored::End(outcome, format!("{}:{}", head.generation, head.txid));
+        }
+        if too_old(&intent) {
+            return Restored::End("refused", TOO_OLD.into());
         }
         if let Some(prepared) = prepared {
             return self.finish_restore(intent, prepared, admission).await;
@@ -570,6 +584,12 @@ impl ActorState {
                 let _ = cluster.delete_alarm_entry(&self.address, entry).await;
             }
             return Restored::Retry;
+        }
+        if too_old(&intent) {
+            if let Some(entry) = &fresh_entry {
+                let _ = cluster.delete_alarm_entry(&self.address, entry).await;
+            }
+            return Restored::End("refused", TOO_OLD.into());
         }
         self.end_capture_at_barrier().await;
         let mut replica = slot.lock().await;

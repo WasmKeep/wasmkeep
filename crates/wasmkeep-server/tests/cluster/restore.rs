@@ -1256,6 +1256,47 @@ async fn a_restore_that_was_said_not_to_happen_does_not_land_later() {
     assert_eq!(read(c.addr, "stalled").await, "2", "refused, and restored");
 }
 
+/// A node stalls while it asks who holds the actor, until the request is older than one
+/// may live: how it ended may be swept by then. Nothing is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_request_older_than_it_may_live_restores_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(300);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "aged", 1).await;
+    let stage = actor_restore_stage(&store, "aged").await;
+    let r = send(a.addr, "POST", "/actor/t/aged/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let id = "00000000000000c1";
+    let root = StateRoot::new("", "default", "default");
+    let key = wasmkeep_cluster::control::checked_restore_key(&root, "t", "aged", id).unwrap();
+    let ttl = Duration::from_millis(wasmkeep_cluster::control::RESTORE_TTL_MS);
+    let left = Duration::from_secs(5);
+    *flaky.listed_aged.lock().unwrap() = Some((key.clone(), ttl - left));
+    eventually("let go", async || {
+        matches!(owner_record(&store, "aged").await, Some((None, _)))
+    })
+    .await;
+    let (release, released) = oneshot::channel();
+    *flaky.lease_get_release.lock().unwrap() = Some(released);
+    let next = flaky.lease_gets.load(Ordering::SeqCst) + 1;
+    flaky.hold_lease_get_at.store(next, Ordering::SeqCst);
+    actor_restore_submit(&store, "aged", id, &stage).await;
+    eventually("a asks who holds the actor", async || {
+        flaky.lease_held.load(Ordering::SeqCst)
+    })
+    .await;
+    tokio::time::sleep(left + Duration::from_secs(1)).await;
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let done = Key::from(format!("{key}.done"));
+    assert!(store.head(&done).await.is_err());
+    assert_eq!(read(a.addr, "aged").await, "2", "restored");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn actor_restore_retries_on_a_new_owner_after_upload_failure_and_moves() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

@@ -66,6 +66,13 @@ pub const DELETE_TTL_MS: u64 = 60 * 60 * 1000;
 /// Shorter than default history retention, including clock and precision margins.
 pub const RESTORE_TTL_MS: u64 = 50 * 60 * 1000;
 
+/// Whether a request written at `written_at_ms` may still be carried out at `now_ms`,
+/// `ttl_ms` being how long one of its kind lives. Asked with the actor held: what
+/// became of an older one may have been swept, and it looks as if nobody had ended it.
+pub fn still_lives(written_at_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
+    now_ms.saturating_sub(written_at_ms) <= ttl_ms
+}
+
 /// Keys and their last-modified time, and deletes: what intents need.
 #[allow(async_fn_in_trait)]
 pub trait Keys {
@@ -689,6 +696,9 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
             .then_some(key.as_str())
         })
         .collect();
+    // Whether the request that `key` says something of, `<request>.<outcome>`, is there.
+    let all: BTreeSet<&str> = listed.iter().map(|(key, _)| key.as_str()).collect();
+    let pending = |key: &str| key.rsplit_once('.').is_some_and(|(r, _)| all.contains(r));
     for (key, modified) in listed {
         if let Some(node) = key.strip_prefix(DRAIN) {
             if validate_node_id(node).is_ok() {
@@ -720,7 +730,9 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
                 )
                 && parse_restore(base, *modified).is_some()
             {
-                if now_ms.saturating_sub(*modified) > RESTORE_TTL_MS {
+                // What became of a request goes after it, never before.
+                let outcome = suffix != "ltx" && pending(key);
+                if now_ms.saturating_sub(*modified) > RESTORE_TTL_MS && !outcome {
                     expired.push(key.clone());
                 }
                 continue;
@@ -736,7 +748,7 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
             // An outcome nobody read: the command that waited for it has
             // gone. Deleted once as old as a request may be.
             if parse_outcome(rest) {
-                if now_ms.saturating_sub(*modified) > DELETE_TTL_MS {
+                if now_ms.saturating_sub(*modified) > DELETE_TTL_MS && !pending(key) {
                     expired.push(key.clone());
                 }
                 continue;
@@ -1409,6 +1421,30 @@ mod restore_regression {
         let (live, expired) = parse(&listed, 1001 + RESTORE_TTL_MS);
         assert!(live.restores.is_empty());
         assert!(expired.contains(&restore.to_owned()));
+    }
+
+    /// What became of a request stays as long as its key does: without it a request
+    /// left behind would look as if nobody had ended it.
+    #[test]
+    fn an_outcome_is_not_swept_before_its_request() {
+        let restore = "state/acme/shop/restores/cart/78/0123456789abcdef";
+        let delete = "state/acme/shop/deletes/cart/78/0123456789abcdef";
+        for (request, outcomes) in [
+            (restore, &["done", "refused"][..]),
+            (delete, &["done", "absent"][..]),
+        ] {
+            for outcome in outcomes {
+                let (request, outcome) = (request.to_owned(), format!("{request}.{outcome}"));
+                let old = |keys: &[&String]| -> Vec<_> {
+                    keys.iter().map(|key| ((*key).clone(), 1)).collect()
+                };
+                let late = DELETE_TTL_MS + 2;
+                let (_, expired) = parse(&old(&[&request, &outcome]), late);
+                assert!(expired.contains(&request) && !expired.contains(&outcome));
+                let (_, expired) = parse(&old(&[&outcome]), late);
+                assert_eq!(expired, [outcome]);
+            }
+        }
     }
 
     #[test]
