@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.19.1 (2026-12-25)
+
 - Upgrade soon if a class has `writes = "peer-held"`: after a stop of all nodes with a slow bucket, acknowledged writes could stay on one node's disk until somebody called the actor. The node now brings them into the bucket by itself.
 - A clean stop is no longer held up, or counted as incomplete, by a clean-up delete that a slow bucket does not answer. So the quick restart of 0.19 works more often.
 - `wasmkeep cluster forget` waits until a stopped node is 41 seconds old, so that nothing late from it can disturb a restore of the whole app right after.
 - Sharded maps (preview): if a class is written in TypeScript, build and deploy it with this version before you restore a part of a map. Until then, the restore could cost rows.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.19.1.md)
 
 ## 0.19.0 (2026-12-25)
 
@@ -168,17 +172,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.15.1.md)
 
-## 0.15.0 (2026-12-13)
-
-- **Breaking:** `wasmkeep cluster markers clean` is gone. Before you upgrade, run it with 0.14 for every app that is not clean.
-- **Breaking:** with `existing` access, the name of a deleted actor is unknown again after a day by default.
-- Apps can connect to MySQL, MariaDB, NATS and Redis clusters, and use PostgreSQL transactions across calls.
-- The records of deleted actors no longer stay in the bucket for good. For those deleted before, run `wasmkeep cluster records backfill`.
-
-[Full notes](docs/changelog/0.15.0.md)
-
 ## Older versions
 
+- [0.15.0](docs/changelog/0.15.0.md) (2026-12-13, breaking): `wasmkeep cluster markers clean` is gone. Before you upgrade, run it with 0.14 for every app that is not clean. Apps can connect to MySQL, MariaDB, NATS and Redis clusters, and use PostgreSQL transactions across calls.
 - [0.14.1](docs/changelog/0.14.1.md) (2026-12-11): Restoring an app, or deploying a deleted one again, no longer conflicts with the removal of its old versions, once every `wasmkeep` command you use is 0.14.1 or later.
 - [0.14.0](docs/changelog/0.14.0.md) (2026-12-11, breaking): The Go SDK needs Go 1.27.1 or newer, and TinyGo 0.43 or newer. Apps can connect to Redis and Valkey.
 - [0.13.1](docs/changelog/0.13.1.md) (2026-12-10, breaking): Read an HTTP response in the event that sent the request, and pass at most 32 MiB to one SQL call. Deleting an actor erases its data once more after 30 seconds, in case a late upload brought it back.
