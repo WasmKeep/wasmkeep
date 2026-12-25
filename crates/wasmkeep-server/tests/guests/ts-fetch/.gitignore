@@ -5,3 +5,4 @@ ts_fetch-starlingmonkey.wasm
 stub_edge.wasm
 mapped_kv.wasm
 stub_edge-starlingmonkey.wasm
+directory.wasm
