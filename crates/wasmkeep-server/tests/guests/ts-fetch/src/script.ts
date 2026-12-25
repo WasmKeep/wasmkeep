@@ -169,7 +169,7 @@ export function script(req: ActorRequest, route: string, url: string): ActorResp
     case "delete-durable":
       return deleteDurable();
     case "who": {
-      const a = actors.self();
+      const a = actors.selfAddress();
       return `${a.tenant}/${a.class}/${a.name}`;
     }
     case "env":

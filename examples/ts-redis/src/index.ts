@@ -115,7 +115,7 @@ const KEY = /^[A-Za-z0-9_-]{1,128}$/;
 
 export default defineActor({
   fetch(req): ActorResponse {
-    const page = actors.self().name;
+    const page = actors.selfAddress().name;
     switch (`${req.method} ${req.path}`) {
       case "POST /visits": {
         const key = (req.headers["idempotency-key"] ?? "").trim();

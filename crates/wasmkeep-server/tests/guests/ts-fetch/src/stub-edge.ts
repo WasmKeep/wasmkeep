@@ -11,7 +11,7 @@ export default defineActor({
     if (!req.path.startsWith("/wasmkeep-edge/v1/")) return { status: 404 };
     if (!req.path.endsWith("/push")) return '{"sockets":0}';
     const p = JSON.parse(req.text()) as { e: number; head: number };
-    const name = actors.self().name;
+    const name = actors.selfAddress().name;
     const at = /\.l\d+$/.test(name)
       ? Math.max(0, p.head - 300)
       : Number(/(\d+)$/.exec(name)?.[1] ?? "0") * 7;

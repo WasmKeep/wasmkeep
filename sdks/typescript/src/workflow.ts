@@ -518,7 +518,7 @@ function runOnce(config: Settings, workflow: Workflow): void {
   }
   storage.exec("UPDATE wasmkeep_wf SET unfinished_runs = unfinished_runs + 1 WHERE id = 1");
   alarms.set(t + delay(config, instance.unfinishedRuns + 1));
-  const run = new Run(actors.self().name, instance.runId, config, t, recorded());
+  const run = new Run(actors.selfAddress().name, instance.runId, config, t, recorded());
   let output: Uint8Array | undefined;
   let stop: Stop | undefined;
   try {

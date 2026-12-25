@@ -98,7 +98,7 @@
   asks 16 shards at once with it, instead of one after the other
   ([#1068](https://github.com/WasmKeep/wasmkeep/issues/1068)).
 - The client of a sharded map says under which version of the map a request was answered in Go, C and Zig
-  too (`Answered.Version`, `answered_version`, `answeredVersion`). In Go, make it with
+  too (`LastAnswered().Version`, `wk_kv_map_last_answered`, `lastAnswered`). In Go, make it with
   `kv.NewMap(class, map, wasmkeep.Actors)`: `kv.NewMapped` still works, asks one shard after the other and
   knows no version, and is deprecated.
 
@@ -107,6 +107,19 @@
 
 ### Changed
 
+- **One name for one call in every SDK.** The old names still work, are marked deprecated, and go in 0.21:
+
+  | Language | Was | Is |
+  | --- | --- | --- |
+  | TypeScript | `actors.self()` | `actors.selfAddress()` |
+  | Go | `wasmkeep.Self()` | `wasmkeep.SelfAddress()` |
+  | TypeScript, MySQL | `mysql.exec(...).changed` | `mysql.exec(...).rows`; a `batch` keeps `changed`, where `rows` are a query's |
+  | C, sharded maps | the field `answered` of a `wk_kv_map` | `wk_kv_map_last_answered(&map)`: the shard, and the map's version |
+  | Zig, sharded maps | `MapClient.answered()` | `MapClient.lastAnswered()`: the shard, and the map's version |
+  | Zig, sharded maps | `MapClient.withDirectoryClass()` | `MapClient.directoryClass()` |
+
+  Every call of every client is in [one table](../reference/api.md#the-clients), which says why a name differs
+  where one still does.
 - **The server side of a sharded map is deprecated in TypeScript, and goes in 0.21:** `kv.defineMapped`,
   `kv.mapped`, `directory.define`, `directory.init`, `directory.handle` and the functions of `shard` for a
   shard class. Deploy `sharded-kv.wasm` and `directory.wasm` as classes of the same names, both in one

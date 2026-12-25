@@ -62,13 +62,18 @@ func Env(name string) (string, bool) {
 
 // ---------------------------------------------------------------- actors
 
-// Self is this actor's own address: requests arrive with
+// SelfAddress is this actor's own address: requests arrive with
 // `/actor/<class>/<name>` removed, and alarms carry nothing, so this is
 // how an actor learns who it is.
-func Self() Address {
+func SelfAddress() Address {
 	a := actors.SelfAddress()
 	return Address{Tenant: a.Tenant, Class: a.Class, Name: a.Name}
 }
+
+// Self is SelfAddress.
+//
+// Deprecated: it is [SelfAddress], as in every SDK; this name goes in 0.21.
+func Self() Address { return SelfAddress() }
 
 // Call sends req to the actor at address (`class/name`, same tenant) and
 // waits for its response; other events to this actor wait meanwhile. The

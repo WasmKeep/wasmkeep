@@ -67,7 +67,7 @@ TypeScript ([`@wasmkeep/sdk/mysql`](../sdks/typescript/README.md#mysql)):
 import * as mysql from "@wasmkeep/sdk/mysql";
 
 const rows = mysql.query("main", "SELECT id, total FROM orders WHERE customer = ?", [customer]);
-const { changed, lastInsertId } = mysql.exec("main",
+const { rows: placed, lastInsertId } = mysql.exec("main",
   "INSERT IGNORE INTO orders (idempotency_key, customer, item) VALUES (?, ?, ?)", [key, customer, item]);
 ```
 

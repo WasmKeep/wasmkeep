@@ -139,7 +139,7 @@ function list(customer: string): ActorResponse {
 
 export default defineActor({
   fetch(req): ActorResponse {
-    const customer = actors.self().name;
+    const customer = actors.selfAddress().name;
     const body = req.text(4096);
     if (body === undefined) return { status: 413, body: "the body is limited to 4 KiB\n" };
     switch (`${req.method} ${req.path}`) {

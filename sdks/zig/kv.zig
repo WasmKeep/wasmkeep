@@ -237,6 +237,13 @@ pub const Client = struct {
     }
 };
 
+/// Which shard answered a map client's last key request (`class/name`, until its
+/// next request), and under which map version: null from a shard before 0.16.1.
+pub const Answered = struct {
+    shard: []const u8,
+    version: ?u64,
+};
+
 /// The key-value API on a sharded map (ADR 0049): keys spread over the
 /// shards of a map that `wk.shard.Admin` splits and merges while the app
 /// writes. A shard's refusal (moved, closed) was not run, so the client
@@ -255,9 +262,13 @@ pub const MapClient = struct {
     }
 
     /// The directory class (every participant must agree), borrowed.
-    pub fn withDirectoryClass(self: *MapClient, class: [*:0]const u8) void {
+    pub fn directoryClass(self: *MapClient, class: [*:0]const u8) void {
         self.raw.names.directory_class = class;
     }
+
+    /// Deprecated: it is `directoryClass`, as in every SDK; this name goes in
+    /// 0.21.
+    pub const withDirectoryClass = directoryClass;
 
     /// Guess the shard setup(n) gave the key, with no call.
     pub fn routeShape(self: *MapClient, n: u64) void {
@@ -286,15 +297,19 @@ pub const MapClient = struct {
         self.raw.retry_for_ms = ms;
     }
 
-    /// The shard that answered the last key request ("" if none did).
-    pub fn answered(self: *const MapClient) []const u8 {
-        return std.mem.sliceTo(&self.raw.answered, 0);
+    /// Which shard answered the last key request (`get`, a write or a delete),
+    /// and under which map version; null if no shard's answer came. A conflict
+    /// is an answer.
+    pub fn lastAnswered(self: *const MapClient) ?Answered {
+        const a = c.wk_kv_map_last_answered(&self.raw);
+        if (a.shard == null) return null;
+        return .{ .shard = std.mem.span(a.shard), .version = if (a.has_version) a.version else null };
     }
 
-    /// The map version of the range it answered from; null from a shard
-    /// before 0.16.1.
-    pub fn answeredVersion(self: *const MapClient) ?u64 {
-        return if (self.raw.has_answered_version) self.raw.answered_version else null;
+    /// Deprecated: it is `lastAnswered`, as in every SDK, which has the map's
+    /// version too; this name goes in 0.21.
+    pub fn answered(self: *const MapClient) []const u8 {
+        return if (self.lastAnswered()) |a| a.shard else "";
     }
 
     pub fn deinit(self: *MapClient) void {

@@ -31,7 +31,7 @@ function say(text: string): void {
 
 // "* someone joined #lobby (2 online)": the room is this actor's name.
 const announce = (what: string) =>
-  sockets.broadcast(`* someone ${what} #${actors.self().name} (${sockets.connections().length} online)`);
+  sockets.broadcast(`* someone ${what} #${actors.selfAddress().name} (${sockets.connections().length} online)`);
 
 export default defineActor({
   init() {

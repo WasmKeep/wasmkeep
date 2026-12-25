@@ -73,7 +73,7 @@ after `npm ci` in `sdks/typescript`).
 | `storage.flush()` | returns once every write committed so far is durable (throws `SqlError`) |
 | `alarms.set(at)`, `alarms.get()`, `alarms.clear()` | the actor's alarm (ms since epoch or a `Date`) |
 | `env.get(name)` | the class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.19.1/docs/reference/api.md#interface-env)), or `undefined` |
-| `actors.self()` | this actor's address: `{ tenant, class, name }` |
+| `actors.selfAddress()` | this actor's address: `{ tenant, class, name }` |
 | `actors.call("class/name", { method, path, headers, body })` | call another actor, wherever it runs |
 | `actors.callMany([["class/name", request], ...])` | up to 16 calls at once: one entry per call, in input order, a response or the `CallError` it failed with (returned, not thrown) ([ADR 0025](https://github.com/WasmKeep/wasmkeep/blob/v0.19.1/docs/adr/0025-calling-several-actors-at-once.md)) |
 | `actorClient()`, `defineOperation`, `codec` | typed operation contracts and a typed client over `actors.call` and `actors.callMany`, with run-time checks and a structured error envelope (`problem(status, code, message)`) ([below](#typed-actor-clients)) |

@@ -4,7 +4,7 @@ import { actors, broadcast, storage } from '@wasmkeep/sdk';
 // are read once the pusher runs, so the directory comes from its own name.
 const pusher = broadcast.definePusher({
   scaling: {
-    get directory() { return `directory/bg:${actors.self().name}`; },
+    get directory() { return `directory/bg:${actors.selfAddress().name}`; },
     edgeClass: 'edge',
     relayClass: 'relay',
     capacity: 150,

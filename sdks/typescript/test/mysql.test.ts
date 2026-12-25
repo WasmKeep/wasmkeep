@@ -61,9 +61,9 @@ test("rows read back as plain values, objects by column name", () => {
 test("exec answers the rows matched and the id generated", () => {
   reset();
   next.changed = { rows: 1n, lastInsertId: 41n };
-  assert.deepEqual(mysql.exec("main", "INSERT INTO t VALUES (?)", [1]), { changed: 1, lastInsertId: 41n });
+  assert.deepEqual(mysql.exec("main", "INSERT INTO t VALUES (?)", [1]), { rows: 1, changed: 1, lastInsertId: 41n });
   next.changed = { rows: 0n };
-  assert.deepEqual(mysql.exec("main", "INSERT IGNORE INTO t VALUES (?)", [1]), { changed: 0 });
+  assert.deepEqual(mysql.exec("main", "INSERT IGNORE INTO t VALUES (?)", [1]), { rows: 0, changed: 0 });
 });
 
 test("a batch answers one outcome per statement", () => {

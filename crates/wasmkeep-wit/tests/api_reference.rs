@@ -261,7 +261,7 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
     (
         "blobs.upload.body",
         [
-            "blobs::Writer (io::Write)",
+            "blobs::Writer::write (io::Write)",
             "blobs.Writer.write",
             "blobs.Writer.write",
             "blobs.Writer.Write",
@@ -495,9 +495,9 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         "actors.self-address",
         [
             "actors::self_address",
-            "actors.self()",
+            "actors.selfAddress",
             "actors.self_address",
-            "wasmkeep.Self",
+            "wasmkeep.SelfAddress",
             "wk_self_address",
             "wk.selfAddress",
         ],
@@ -586,7 +586,8 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["kv::MapClient::delete", "kv.MapClient.delete", "kv.MapClient.delete", "kv.MapClient.Delete", "wk_kv_map_delete", "wk.kv.MapClient.delete"],
         ["kv::MapClient::delete_if", "kv.MapClient.deleteIf", "kv.MapClient.delete_if", "kv.MapClient.DeleteIf", "wk_kv_map_delete_if", "wk.kv.MapClient.deleteIf"],
         ["kv::MapClient::list", "kv.MapClient.list", "kv.MapClient.list", "kv.MapClient.List", "wk_kv_map_list", "wk.kv.MapClient.list"],
-        ["kv::MapClient::last_answered", "kv.MapClient.lastAnswered", "kv.MapClient.last_answered", "kv.MapClient.LastAnswered", "wk_kv_map (answered)", "wk.kv.MapClient.answered"],
+        ["kv::MapClient::last_answered", "kv.MapClient.lastAnswered", "kv.MapClient.last_answered", "kv.MapClient.LastAnswered", "wk_kv_map_last_answered", "wk.kv.MapClient.lastAnswered"],
+        ["kv::MapClient::directory_class", "kv.MapClient.directoryClass", "kv.MapClient (directory_class=)", "kv.MapClient.DirectoryClass", "wk_kv_map (names.directory_class)", "wk.kv.MapClient.directoryClass"],
     ]),
     ("Queues", "kv-and-queues.md", &[
         ["queue::Client::new", "new queue.Client", "queue.Client", "queue.New", "wk_queue_client", "wk.queue.Client.init"],
@@ -656,6 +657,25 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
 ];
 
 const LANGUAGES: [&str; 6] = ["Rust", "TypeScript", "Python", "Go", "C", "Zig"];
+
+/// The calls an SDK names otherwise than Rust does, but for how its language
+/// writes a name: Rust's name, the SDK, and why. `every_name_is_the_same_word`
+/// lets no other through, and the page gives the reasons.
+#[rustfmt::skip]
+const OTHERWISE: &[(&str, &str, &str)] = &[
+    ("Actor::on_websocket_open", "Go", "a field of `wasmkeep.Actor`, whose only connections are WebSockets"),
+    ("Actor::on_websocket_open", "C", "`ws` for WebSocket, as short as C names are"),
+    ("Actor::on_websocket_open", "Zig", "`ws` for WebSocket, as in the C SDK it is made of"),
+    ("Actor::on_websocket_message", "Go", "a field of `wasmkeep.Actor`, whose only connections are WebSockets"),
+    ("Actor::on_websocket_message", "C", "`ws` for WebSocket, as short as C names are"),
+    ("Actor::on_websocket_message", "Zig", "`ws` for WebSocket, as in the C SDK it is made of"),
+    ("Actor::on_websocket_close", "Go", "a field of `wasmkeep.Actor`, whose only connections are WebSockets"),
+    ("Actor::on_websocket_close", "C", "`ws` for WebSocket, as short as C names are"),
+    ("Actor::on_websocket_close", "Zig", "`ws` for WebSocket, as in the C SDK it is made of"),
+    ("env::get", "Go", "one flat namespace, where `get` alone says nothing: the call is the variable"),
+    ("env::get", "C", "one flat namespace, where `get` alone says nothing: the call is the variable"),
+    ("env::get", "Zig", "one flat namespace, where `get` alone says nothing: the call is the variable"),
+];
 
 /// Where each SDK's code is, for the names above.
 const SOURCES: [(&str, &str); 6] = [
@@ -827,6 +847,14 @@ fn clients(out: &mut String) {
         writeln!(out, "### {title}\n\n[The guide](../{page}).\n").unwrap();
         names_table(out, rows);
     }
+    out.push_str(
+        "### Names that differ\n\nEvery other name on this page is the same word in every SDK, \
+         and CI holds it to that.\n\n| Rust | In | Why |\n| --- | --- | --- |\n",
+    );
+    for (rust, language, why) in OTHERWISE {
+        writeln!(out, "| `{rust}` | {language} | {why} |").unwrap();
+    }
+    out.push('\n');
 }
 
 fn names_table(out: &mut String, rows: &[[&str; 6]]) {
@@ -1137,6 +1165,48 @@ fn every_name_is_in_its_sdk() {
         }
     }
     assert!(missing.is_empty(), "not in the SDK: {missing:#?}");
+}
+
+/// The letters and digits of a name, without case: `put_with`, `putWith` and
+/// `PutWith` are one word.
+fn word_of(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// One call has one name: each SDK's has the words of Rust's in it, written as
+/// the language writes one (`set_alarm`, `alarms.set`), or [`OTHERWISE`] says why
+/// not.
+#[test]
+fn every_name_is_the_same_word() {
+    let rows = SDK_NAMES
+        .iter()
+        .map(|(_, names)| names)
+        .chain(CLIENTS.iter().flat_map(|(_, _, rows)| rows.iter()));
+    let mut otherwise = BTreeSet::new();
+    for names in rows {
+        let rust = names[0].split([',', ' ']).next().unwrap();
+        // A value is made as each language makes one.
+        let Some(word) = rust.rsplit("::").next().filter(|w| *w != "new") else {
+            continue;
+        };
+        for (language, name) in LANGUAGES.iter().zip(names).skip(1) {
+            let said = word_of(name);
+            let mut words = word.split('_').filter(|w| *w != "on");
+            if !name.starts_with("gap:") && !words.all(|w| said.contains(&word_of(w))) {
+                otherwise.insert((rust, *language));
+            }
+        }
+    }
+    let said: BTreeSet<_> = OTHERWISE.iter().map(|(rust, l, _)| (*rust, *l)).collect();
+    let missing: Vec<_> = otherwise.difference(&said).collect();
+    let stale: Vec<_> = said.difference(&otherwise).collect();
+    assert!(
+        missing.is_empty() && stale.is_empty(),
+        "another name than Rust's, without a reason: {missing:#?}; a reason for nothing: {stale:#?}"
+    );
 }
 
 /// A function an SDK lacks has an open issue, or is not planned: no
