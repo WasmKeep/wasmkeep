@@ -155,6 +155,9 @@
   add it to a script that relies on that, or that deletes many ordinary actors, since
   the command now reads each one first, and refuses one that it cannot read
   ([deleting one actor](../cluster-operations.md#deleting-one-actor)).
+- **It also refuses an actor that it cannot read,** instead of a warning. A script that deletes actors
+  of an app encrypted in the bucket without `--secrets-key`, or with credentials that may not read, needs
+  `--accept-orphans`.
 - Every option of `wasmkeep --help` says what it does. About 30 of them, in `backup`,
   `feed`, `actor` and `deploy`, said nothing.
 - `wasmkeep new --lang rust` pins the SDK to its exact version (`=`). In a project you
@@ -389,3 +392,8 @@
   that moment was not in the bucket yet: ask again. Before, that write was gone after the restore.
 - `wasmkeep deploy --recreate` removes the mark of a deleted app with one request. If the app was deleted
   again at once, a repeated request could take the new mark away.
+- **A deploy whose list of required names, classes and rules is over 1 MiB is refused.** It was
+  published, no node could load it, and no deploy or rollback after it worked.
+- **A rollback can no longer end without its static files.** It took a collection that removed the old
+  version's manifest while the rollback ran, and another one right after it. The rollback is refused
+  then, and nothing changes.
