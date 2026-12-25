@@ -2,7 +2,7 @@
 use super::*;
 use wasmkeep_cluster::{
     actor_restore::{Request as RestoreRequest, replay},
-    control::RestoreIntent,
+    control::{RequestIs, RestoreIntent},
     replication::SegmentId,
 };
 use wasmkeep_storage::wal::{Changes, Restorer};
@@ -73,8 +73,11 @@ impl ActorState {
 
 enum Restored {
     End(&'static str, String),
-    /// It had ended before this job: an outcome is beside it, or its key is gone.
+    /// It had ended before this job: an outcome is beside it.
     Ended,
+    /// Its key is gone, with no outcome: taken back by its command, perhaps after a node
+    /// had begun it.
+    Gone,
     Retry,
     Busy(Box<Prepared>),
 }
@@ -154,17 +157,19 @@ async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Resto
     if too_old(intent) {
         return Some(Restored::End("refused", TOO_OLD.into()));
     }
-    match cluster.restore_request_ended(&intent.key()).await {
-        Ok(false) => None,
-        Ok(true) => Some(Restored::Ended),
+    match cluster.restore_request_is(&intent.key()).await {
+        Ok(RequestIs::Pending) => None,
+        Ok(RequestIs::Ended) => Some(Restored::Ended),
+        Ok(RequestIs::Gone) => Some(Restored::Gone),
         Err(_) => Some(Restored::Retry),
     }
 }
 
 impl ActorState {
-    /// One pass of a restore request. Before a node says "refused", the history has a
-    /// segment of its hold: a node that is gone may have sent the replacement, and one
-    /// that lands later is on no chain then ([`Self::fence`]). "Conflict" needs none
+    /// One pass of a restore request. Before a node says "refused", or drops a request
+    /// that was taken back, the history has a segment of its hold: a node that is gone
+    /// may have sent the replacement, and one that lands later is on no chain then
+    /// ([`Self::fence`]). "Conflict" needs none
     /// (ADR 0033, amendment of 2026-12-24 for 0.18.6).
     async fn operator_restore(
         &mut self,
@@ -174,7 +179,7 @@ impl ActorState {
     ) -> Restored {
         let pass = self.restore_pass(intent, admission, prepared).await;
         // The database that the fence is written in.
-        if matches!(pass, Restored::End("refused", _))
+        if matches!(pass, Restored::End("refused", _) | Restored::Gone)
             && (self.delete_marks().await.is_err() || !self.fence().await)
         {
             return Restored::Retry;
@@ -802,7 +807,7 @@ async fn restore_one(
                 cluster.end_restore_request(&intent, suffix, body).await;
                 return false;
             }
-            Ok(Restored::Ended) => {
+            Ok(Restored::Ended | Restored::Gone) => {
                 cluster.drop_restore_request(&intent).await;
                 return false;
             }

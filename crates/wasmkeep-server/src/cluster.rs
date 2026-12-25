@@ -2853,10 +2853,10 @@ impl Cluster {
     }
 
     /// Whether the restore request at `key` (an intent's key) has ended
-    /// ([`control::restore_request_ended`]), within one heartbeat read
+    /// ([`control::restore_request_is`]), within one heartbeat read
     /// attempt: it is asked with the actor held.
-    pub(crate) async fn restore_request_ended(&self, key: &str) -> Result<bool, String> {
-        control::restore_request_ended(&self.bounded_control(), key)
+    pub(crate) async fn restore_request_is(&self, key: &str) -> Result<control::RequestIs, String> {
+        control::restore_request_is(&self.bounded_control(), key)
             .await
             .map_err(|e| e.to_string())
     }

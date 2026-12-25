@@ -1468,7 +1468,9 @@ that had begun the restore, with its replacement still on the way. Three rules, 
 
 - **A request that has ended is not carried out.** With the actor held, a node lists the
   request's folder before it prepares the restore, and again right before the
-  replacement. With an outcome beside it, or without its key, the request is dropped.
+  replacement. With an outcome beside it the request is dropped. Without its key and
+  without an outcome too, but the history gets a segment of this hold first: the command
+  took the request back, perhaps after a node had begun it.
   So is one older than a request may live. Neither for one that the marker in the
   actor's database answers.
 - **Before "refused", the history has a segment of the hold that says it.** A replacement
@@ -1483,8 +1485,11 @@ that had begun the restore, with its replacement still on the way. Three rules, 
     generation; or
   - of a later generation, by the fence of the node that says it or by a node after it:
     the replacement is on no chain.
-- **The gap:** a "refused" that was sent, and lands after another node has taken the actor
-  and carried the request out, is still read by the command. 0.19 closes it.
+- **The gaps:** a "refused" or an "absent" that was sent, and lands after another node has
+  taken the actor and carried the request out, is still read by the command, until
+  that node writes "done", which the command reads first. And a request that was taken
+  back before the next node had listed it is looked at by nobody: a replacement on its
+  way lands if nothing is written before it.
 
 ## Amendment of 2026-12-24: the order in which a backup reads the app's markers
 

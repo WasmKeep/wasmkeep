@@ -56,15 +56,25 @@
   such an answer: an `--if-head` that you took before it then ends as a conflict, which
   names the head to ask again with.
 - An `actor restore` that ended is no longer carried out by the next node, when the one
-  that said "refused" or "conflict" stopped before it could delete the request.
+  that said "refused" or "conflict" stopped before it could delete the request. Nor does
+  one come into effect later that the command had taken back after an error, once a node
+  has looked at it.
+- `actor delete` and `actor restore` send their request again if the bucket does not
+  answer. They print the operation ID before they send it. If no answer comes at all, the
+  error says that the request may have been filed, and how to ask with `--resume`.
+
+**These fixes hold once every node of the app, and the command, run 0.18.6.** During the
+upgrade a node of an older version can still carry a request out twice. Ask for no
+`actor delete` or `actor restore` until it is done.
 - A node that stalled for longer than an `actor delete` or `actor restore` request may
   live no longer carries it out on what was written since.
 
 Two things about `wasmkeep actor restore` are not fixed in 0.18:
 
-- **"Refused" can be read of a restore that happens all the same,** if the node that
-  refused it lost the actor before its word reached the bucket, and another node carried
-  the request out. After "refused", look at the actor before you go on.
+- **"Refused", or "absent", can be read of a restore that happens all the same,** if the
+  node that said it lost the actor before its word reached the bucket, and another node
+  carried the request out. After either, wait a minute and run the command again with
+  `--resume <operation ID>`: it says "done" if the restore happened.
 - **`--at` of an actor with `writes = "peer-held"` can miss a write from before that
   moment** that only its witness had yet: it is gone after the restore. Choose a moment
   that is some seconds old. If the actor's node was lost, ask the actor once first, so

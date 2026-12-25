@@ -263,12 +263,13 @@ pub const RESTORE_OUTCOMES: [&str; 5] = ["done", "conflict", "refused", "absent"
 
 /// Whether the actor restore request at `key` has ended, by one listing of
 /// its folder: an outcome is written beside it, or its key is gone (ended,
-/// expired, or taken back by its command).
+/// expired, or taken back by its command): then, [`RequestIs::Gone`], nothing says that
+/// nobody had begun it.
 ///
 /// # Errors
 ///
 /// The listing's.
-pub async fn restore_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, BucketError> {
+pub async fn restore_request_is<K: Keys>(keys: &K, key: &str) -> Result<RequestIs, BucketError> {
     let folder = format!("{}/", key.rsplit_once('/').map_or("", |(f, _)| f));
     let listed = keys.list_keys(&folder).await?;
     let present = listed.iter().any(|(k, _)| k == key);
@@ -277,7 +278,22 @@ pub async fn restore_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool,
             .and_then(|rest| rest.strip_prefix('.'))
             .is_some_and(|suffix| RESTORE_OUTCOMES.contains(&suffix))
     });
-    Ok(outcome || !present)
+    Ok(match (outcome, present) {
+        (true, _) => RequestIs::Ended,
+        (false, true) => RequestIs::Pending,
+        (false, false) => RequestIs::Gone,
+    })
+}
+
+/// What [`restore_request_is`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestIs {
+    /// Its key, and no outcome.
+    Pending,
+    /// An outcome.
+    Ended,
+    /// Neither its key nor an outcome.
+    Gone,
 }
 
 /// `<tenant>/<app>/deletes/<class>/<name hex>/<id>.<outcome>`, after
