@@ -192,6 +192,7 @@ looked at on 2026-12-24.
 
 Each SDK gives the same answers, whatever the language: one script of requests, with one expected
 answer each, is asked of an actor in every language (`crates/wasmkeep-server/tests/languages.rs`).
+
 Among them:
 
 - An actor without a WebSocket hook refuses the connection. One with only a hook for messages accepts
@@ -209,6 +210,9 @@ Among them:
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
+
+What an SDK does not have yet, although another one does, is listed with its issue in
+[`sdks/gaps.txt`](../sdks/gaps.txt), or CI fails.
 
 ## Component sizes
 

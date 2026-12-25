@@ -145,7 +145,11 @@ repository rules, not elapsed time:
   changes only documentation, benchmark result files, the two release
   workflows or the CodeQL workflow and its configuration (the list is in
   `scripts/ci-changes.sh`) runs script tests, the docs site and publication
-  checks; code jobs are skipped. CLA verification is separate.
+  checks; code jobs are skipped. A pull request that touches an SDK, a
+  shared vector file or the WIT also runs the native unit tests of the
+  Python, Go, Zig and TypeScript SDKs (`SDK unit tests`). An SDK that does
+  not read a vector file, or lacks a function of the WIT, fails unless
+  `sdks/gaps.txt` names an issue. CLA verification is separate.
 - **In the merge queue**: required checks validate the proposed merge into
   current `main`. Classification includes earlier entries in the same queue
   group, so a docs-only PR behind code can inherit code checks. Enqueue after

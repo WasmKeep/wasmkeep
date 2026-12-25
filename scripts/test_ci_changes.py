@@ -54,7 +54,8 @@ class Fixture(unittest.TestCase):
         self.git('commit', '-q', '--allow-empty', '-m', message)
 
     def answers(self, *args, cwd=None):
-        """Both answers: (code, advisories), as the two lines printed."""
+        """The first two answers, (code, advisories), of the three lines
+        printed; the third is in self.sdks."""
         # A pull request into main, unless the case names another base.
         if args == ('pull_request',):
             args += ('main',)
@@ -62,8 +63,10 @@ class Fixture(unittest.TestCase):
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.split('\n')
-        self.assertEqual(len(lines), 3, result.stdout)
-        self.assertEqual(lines[2], '')
+        self.assertEqual(len(lines), 4, result.stdout)
+        self.assertEqual(lines[3], '')
+        self.assertIn(lines[2], ('sdks=run', 'sdks=skip'))
+        self.sdks = lines[2] == 'sdks=run'
         self.assertIn(lines[0], ('code=true', 'code=false'))
         self.assertIn(lines[1], ('advisories=run', 'advisories=skip'))
         return lines[0] == 'code=true', lines[1] == 'advisories=run'
@@ -286,6 +289,41 @@ class MergeQueue(Fixture):
         self.git('switch', '-q', '--detach', head)
         self.assertEqual(self.answers('merge_group', 'main', other), (True, True))
         self.assertEqual(self.answers('merge_group', 'main', head), (True, True))  # empty diff
+
+
+class Sdks(Fixture):
+    """The third answer: whether the SDKs' unit tests run on a pull request."""
+
+    def runs(self, *paths, event='pull_request'):
+        self.merged(self.writes(*paths), event)
+        return self.sdks
+
+    def test_an_sdk_a_vector_file_or_the_wit_runs_them(self):
+        for path in ('sdks/go/kv/kv.go', 'sdks/typescript/src/index.ts', 'sdks/gaps.txt', 'sdks/new/README.md',
+                     'crates/wasmkeep-sdk/src/client-error-vectors.txt',
+                     'crates/wasmkeep-sdk/src/shard/wire-vectors.txt', 'crates/wasmkeep-wit/wit/actor.wit',
+                     'scripts/requirements/languages.txt', '.github/workflows/ci.yml', 'scripts/ci-changes.sh'):
+            with self.subTest(path=path):
+                self.assertTrue(self.runs(path))
+                self.assertTrue(self.runs('docs/overview.md', path))
+
+    def test_anything_else_does_not(self):
+        self.assertFalse(self.runs('crates/wasmkeep-server/src/lib.rs'))
+        self.assertFalse(self.runs('crates/wasmkeep-sdk/src/kv.rs'))
+        self.assertFalse(self.runs('docs/overview.md'))
+        self.assertFalse(self.runs('sdks/go/README.md'))  # known to the base
+
+    def test_a_deleted_or_moved_sdk_file_runs_them(self):
+        self.write('sdks/go/a.go')
+        self.commit('a')
+        self.merged(lambda: self.git('mv', 'sdks/go/a.go', 'docs/a.md'))
+        self.assertTrue(self.sdks)
+
+    def test_any_doubt_runs_them(self):
+        self.assertTrue(self.runs('docs/overview.md', event='push'))
+        self.merged()  # an empty diff
+        self.assertTrue(self.sdks)
+        self.assertTrue(self.runs('sdks/go/caf\u00e9.go'))
 
 
 class Advisories(Fixture):

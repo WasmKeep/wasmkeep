@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Says whether a CI run must run the code jobs: prints "code=true" or
-# "code=false", then "advisories=run" or "advisories=skip"
-# (.github/workflows/ci.yml, job "changes").
+# "code=false", then "advisories=run" or "advisories=skip", then "sdks=run" or
+# "sdks=skip" (.github/workflows/ci.yml, job "changes").
 #
 #   scripts/ci-changes.sh <event> <base branch> [<base commit>]
 #                                                   in the checkout CI made
@@ -30,10 +30,16 @@
 # hold no Cargo.lock and no deny.toml, at any depth: the cargo-deny job then
 # leaves out its advisories check, which reads the advisory database and
 # the lockfiles alone. Anything else, a doubt included, answers run.
+#
+# sdks=skip only for the same kind of pull request or entry, whose changed
+# paths hold no SDK (sdks/, but for a README the base has), no shared vector
+# file, no WIT and none of what the job "SDK unit tests" is made of: it then
+# does not run. The Rust SDK's own tests are in the test shards.
 set -uo pipefail
 
 code=true
 advisories=run
+sdks=run
 classify() {
   local from
   case "${1:-}" in
@@ -67,6 +73,7 @@ classify() {
   [ -n "$files" ] || { echo 'no changed path: everything runs' >&2; return; }
   code=false
   advisories=skip
+  sdks=skip
   while IFS= read -r f; do
     # Loose on purpose: a quoted path that holds either name runs them too.
     case "$f" in
@@ -88,8 +95,13 @@ classify() {
     esac
     echo "code: $f" >&2
     code=true
+    case "$f" in
+      *sdks/*|*vectors*|*crates/wasmkeep-wit/wit/*|*scripts/requirements/*|.github/workflows/ci.yml|scripts/ci-changes.sh)
+        echo "sdks: $f" >&2; sdks=run ;;
+    esac
   done <<<"$files"
 }
 classify "$@"
 echo "code=$code"
 echo "advisories=$advisories"
+echo "sdks=$sdks"
