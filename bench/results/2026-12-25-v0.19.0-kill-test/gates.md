@@ -234,6 +234,18 @@ The second run, decided on after the first and written down before it starts:
 
 The two cells of old tenures had begun with line 6 as it was, and are judged by it.
 
+## Old tenures as shipped, a second time
+
+The first run was **void**: all its gates passed, but at the kill of c only 5 strict, 4
+batched and no `peer-held` actors had been there for longer than the retention, since that
+node had lost its lease while the bucket was in trouble. The gates allow one more run.
+
+- The same list, load and rules, on the final binary, alone, after the second run of Starts
+  and the measurement of the deletes. It has the driver of the second run of Starts, so line
+  6 is judged as there, and no flush that is to be cut begins around its one clean stop.
+- If leases run out again because the bucket is in trouble, the times are noted and the
+  cell goes on. It is judged by its rules at the end, and is not run a third time.
+
 ## Before the servers
 
 Each kind of cell was tried on one workstation, short, with a bucket behind a delay of
