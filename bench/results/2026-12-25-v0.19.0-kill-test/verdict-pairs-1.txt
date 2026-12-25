@@ -1,0 +1,34 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,back,ab,PASS,2,0,0,0,0,0
+1,gone,bc,PASS,3,3,15,2610,401,15
+2,late,ca,PASS,4,4,78,3421,1403,49
+3,gone,ba,PASS,3,3,69,1261,1240,52
+4,late,cb,PASS,4,4,148,15665,1919,80
+5,back,ac,PASS,4,0,0,0,0,0
+6,late,ab,PASS,3,3,49,4285,1161,39
+7,back,bc,PASS,2,0,0,0,0,0
+8,gone,ca,PASS,3,3,108,4523,1558,60
+9,back,ba,PASS,7,0,0,0,0,0
+10,gone,cb,PASS,5,4,81,16233,1161,68
+11,late,ac,PASS,4,4,57,4956,1201,46
+12,gone,ab,PASS,2,2,46,3482,999,40
+13,late,bc,PASS,4,4,109,4810,1640,79
+14,back,ca,PASS,3,0,0,0,0,0
+15,late,ba,VOID: no actor that lost both was being written to,0,0,0,0,0,0
+16,back,cb,PASS,4,0,0,0,0,0
+17,gone,ac,PASS,3,1,9,5372,321,9
+18,back,ab,PASS,6,0,0,0,0,0
+19,gone,bc,FAIL,3,2,27,748,720,27
+  gate 6: bucket at the end, ledgerh/r19-9: 3 acknowledged and missing: ['w19-more-9-17', 'w19-more-9-18', 'w19-more-9-19']
+20,late,ca,PASS,3,3,26,404,359,26
+21,gone,ba,PASS,4,4,116,2434,1319,80
+22,late,cb,PASS,6,6,122,15120,1521,94
+23,back,ac,PASS,3,0,0,0,0,0
+24,late,ab,PASS,6,6,135,6287,1601,99
+25,back,bc,PASS,4,0,0,0,0,0
+26,gone,ca,PASS,6,6,129,7126,1604,97
+27,back,ba,PASS,5,0,0,0,0,0
+28,gone,cb,PASS,4,4,68,2395,1399,51
+29,late,ac,PASS,5,5,139,2117,1725,80
+totals: both 115, lost 1531, actors_that_lost 71, numbers_given_twice 1091, waited_with_one 0, acknowledged 167050
+RESULT FAIL: 1 rounds, 0 problems at the end

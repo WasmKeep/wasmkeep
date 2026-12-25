@@ -2,7 +2,7 @@
 """Kills an actor's node and its witness together, round after round
 (bench/results/2026-12-24-v0.18.3-two-nodes-lost/gates.md).
 
-    pairs.py --out DIR --node a=IP --node b=IP --node c=IP --http PORT --ctl PORT
+    pairs.py --out DIR --node a=IP --node b=IP --node c=IP --http PORT --ctl PORT --metrics PORT
              --binary BINARY --bucket s3://BUCKET/PREFIX --rounds back,gone,late,...
 
 The three nodes run under node.py (with --data), with the two apps of the kill
@@ -23,6 +23,7 @@ import asyncio
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -289,8 +290,9 @@ class Round:
             for node in self.pair:
                 out["steps"].append([time.time(), await self.control(node, "wipe")])
         if self.ending in ("gone", "late"):
-            for node in self.pair:
-                await self.operator("actor", "accept-loss", "--app", "kill/held", "--node", f"held-{node}")
+            # By name: `--node` would give up what a stopped round left on that node too.
+            for actor in sorted(both_lost(out)):
+                await self.operator("actor", "accept-loss", "--app", "kill/held", actor)
             out["accepted"] = time.time()
             self.step("loss accepted")
             await self.from_node("after the loss was accepted", self.third)
@@ -314,6 +316,7 @@ class Round:
         await asyncio.gather(*(more(i, c, n) for i, (c, n) in enumerate(self.actors)))
         for node in "abc":
             await self.from_node(f"end, node {node}", node)
+        await self.landed()
         for node in "abc":
             await self.control(node, "stop")
         self.step("all stopped")
@@ -321,6 +324,30 @@ class Round:
         for node in "abc":
             await self.control(node, "start")
         self.step("done")
+
+    async def landed(self):
+        """Until every node says that the bucket has what its actors acknowledged: a
+        clean stop gives its uploads some seconds and leaves the rest on the witness,
+        and the last reading is of the bucket alone. How long it took is noted."""
+        begun = time.monotonic()
+        while True:
+            owed = {}
+            for node, ip in self.nodes.items():
+                async with asyncio.timeout(10):
+                    reader, writer = await asyncio.open_connection(ip, int(self.args.metrics))
+                    writer.write("\r\n".join([" ".join(["GET", "/" + "metrics", "HTTP/1.0"]), "Host: localhost", "", ""]).encode())
+                    text = (await reader.read()).decode()
+                    writer.close()
+                found = re.findall(r"^wasmkeep_witness_backlog_bytes(?:\{[^}]*\})? (\d+)", text, re.M)
+                if not found:
+                    raise RuntimeError(f"node {node} does not say what it owes the bucket")
+                owed[node] = max(map(int, found))
+            if not any(owed.values()):
+                break
+            if time.monotonic() - begun > 120:
+                raise RuntimeError(f"the bucket still lacks writes after 120 s: {owed}")
+            await asyncio.sleep(0.25)
+        self.step(f"the bucket has everything after {time.monotonic() - begun:.1f} s")
 
     async def take_away(self):
         """The checker's proof: an actor that lost one node only goes back."""
@@ -373,6 +400,7 @@ async def main():
     parser.add_argument("--node", action="append", required=True)
     parser.add_argument("--http", required=True)
     parser.add_argument("--ctl", required=True)
+    parser.add_argument("--metrics", required=True)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--rounds", required=True)

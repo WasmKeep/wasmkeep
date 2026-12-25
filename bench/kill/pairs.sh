@@ -18,7 +18,7 @@ t=(); for x in "$KILL_A" "$KILL_B" "$KILL_C"; do t+=(--target "$x:$KILL_HTTP"); 
 say "start: rounds $first and on: $rounds"
 "$KILL_BIN" --version >> run.log; sha256sum "$KILL_BIN" >> run.log
 python3 -I "$here/pairs.py" --out "$PWD" --node "a=$KILL_A" --node "b=$KILL_B" --node "c=$KILL_C" --http "$KILL_HTTP" --ctl "$KILL_CTL" \
-  --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --first "$first" --rounds "$rounds" >> pairs.log 2>&1
+  --metrics "$KILL_METRICS" --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --first "$first" --rounds "$rounds" >> pairs.log 2>&1
 code=$?
 [ $code = 0 ] || { say "pairs.py ended with $code"; echo "pairs.py ended with $code: $(tail -1 pairs.log)" > stopped; }
 . "$here/end.sh"

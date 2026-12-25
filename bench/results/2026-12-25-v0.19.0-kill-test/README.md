@@ -1,10 +1,14 @@
 # Kill test of 0.19.0
 
-**No acknowledged durable write was lost or doubled** in any cell that has ended, on
-2026-12-25: three nodes on three servers and a real bucket, by
-[gates](gates.md) committed before each cell began. Not every cell passed: one run of
-Starts failed its gate on how long a start waits, and one run of old tenures is void.
-Every run is listed.
+Three nodes on three servers and a real bucket, on 2026-12-25, by [gates](gates.md)
+committed before each cell began.
+
+**0.19.0 lost no acknowledged durable write by itself and doubled none**, in any cell that
+has ended. Writes were lost only where the loss was accepted with `wasmkeep actor
+accept-loss`, after a node and its witness had died together. Not every cell passed: one
+run of Starts failed its gate on how long a start waits, one run of old tenures is void,
+and in one round of a node and its witness our own tool gave up three writes that it should
+not have. Every run is listed.
 
 | Cell | Commit | SIGKILLs | Durable writes acknowledged | Lost | Verdict |
 | --- | --- | --- | --- | --- | --- |
@@ -12,8 +16,9 @@ Every run is listed.
 | Starts, 44 min | `276dacb2` | 5 | 317,322 | 0 | **FAIL**, and void ([verdict](verdict-starts-1.txt)) |
 | Old tenures, short history, 1 h 55 | `276dacb2` | 6 | 917,058 | 0 | **PASS** ([verdict](verdict-short.txt)) |
 | Old tenures, as shipped, 3 h | `276dacb2` | 3 | 1,424,173 | 0 | **VOID** ([verdict](verdict-shipped-1.txt)) |
-| A node and its witness, 30 rounds | `276dacb2` | 60 | running | | |
+| A node and its witness, 30 rounds | `276dacb2` | 60 | 167,050 | within the contract, but for 3 that our tool gave up | **FAIL** ([verdict](verdict-pairs-1.txt)) |
 | Starts, a second time | `d9c63129` | 5 | to come | | |
+| A node and its witness, a second time | the published 0.19.0 | 60 | to come | | |
 | Old tenures, as shipped, a second time | the published 0.19.0 | 3 | to come | | |
 
 ## What ran
@@ -23,8 +28,7 @@ name the SHA-256. 0.19.0 is released from `d9c63129` and what only changes
 documentation and the version. **The release's own binary is another build of the same
 source:** it is built by CI for `x86_64-unknown-linux-gnu` against glibc 2.28
 (`scripts/build-portable.sh`), and these natively on one workstation, so that they need
-glibc 2.39. Only the last cell, the second run of old tenures as shipped, runs the
-published file.
+glibc 2.39. Only the last two cells run the published file.
 
 Why three builds: the first cell had begun when an upgrade test found a fault in what a
 node says about being ready ([#1058](https://github.com/WasmKeep/wasmkeep/pull/1058)); and
@@ -88,6 +92,26 @@ that node for longer than the history is kept, or the kill shows nothing about o
 tenures. At the kills of a and b, and at the clean stop, there were 11 to 32. At the kill of c there were 5 strict, 4
 batched and no `peer-held` ones: node c had lost its lease twice while the bucket was in trouble, and its
 actors had gone to the others.
+
+## The rounds of a node and its witness that failed
+
+28 of 30 rounds passed, one was void, and one failed: three writes acknowledged after the
+recovery were not in the bucket once all nodes had been stopped cleanly.
+
+They were not lost then. The bucket took 0.7 to 1 s for each write, the owner's stop ended with three
+uploads left, and its witness still held them. `cluster verify` named the actor, said that
+no node serves it before that witness has given what it holds, and ended with exit code 1.
+Then the next round ran `wasmkeep actor accept-loss --node` for its own actors. That
+command takes every actor that waits for the node, so it gave this one up as well, and
+said so in its output. The tool names its actors now.
+
+Two things to know from it. **A clean stop does not always empty the witness**: with a slow
+bucket, keep the data directories of all nodes until `cluster verify` ends with 0. And
+**`accept-loss --node` can take more than you expect**: run `cluster verify` first and read
+which actors wait.
+
+In the 19 valid rounds in which the loss was accepted, writes were lost every time, as the
+contract allows: the newest ones of an actor, 1.9 s of them at most.
 
 ## Not covered
 

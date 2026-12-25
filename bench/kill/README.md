@@ -26,6 +26,8 @@ run on 0.18.2, are in
   about starts: `tenures.py` makes the load, the deaths, the clean stops and the
   starts, and `tenures_check.py` judges. `pairs.sh` runs the rounds of `pairs.py` as
   a cell.
+- `leftover.py` looks at what a clean stop leaves on a witness when the bucket is slow,
+  and `deletes.py` at how long the bucket takes to delete. Neither has gates.
 - `end.sh` is the end that every cell has: every actor read from the bucket and
   through each node, one more write through each, and `cluster verify --deep`.
 - `getprobe` (small GETs through the node's own bucket client), `sample.py` (its CPU

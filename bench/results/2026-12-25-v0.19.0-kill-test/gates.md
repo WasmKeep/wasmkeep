@@ -234,6 +234,28 @@ The second run, decided on after the first and written down before it starts:
 
 The two cells of old tenures had begun with line 6 as it was, and are judged by it.
 
+## A node and its witness, a second time
+
+The first 30 rounds **failed**: in one of them three acknowledged writes were missing from
+the bucket at the end, and stay listed so. The product had kept them. The gate asks for
+every write in the bucket once all nodes have stopped cleanly, and the bucket was slow: the
+stop ended after its 12 s with three uploads left, which the witness still held, and
+`cluster verify` said so. Two minutes later the next round's `accept-loss --node` gave them
+up, as it takes every actor that waits for that node. One round was void too, so that only
+9 of the last kind were valid.
+
+The 30 rounds run again, by the same gates, on the published 0.19.0, with two corrections
+to `pairs.py`:
+
+- A loss is accepted for the actors of the round that lost both nodes, by name, and no
+  longer for a node.
+- The nodes are stopped at the end of a round once each of them says that it owes the
+  bucket nothing (`wasmkeep_witness_backlog_bytes`), within 120 s. How long that took is
+  written down.
+
+What a clean stop leaves on a witness, and what becomes of it when nobody calls the actor,
+is looked at apart (`leftover.py`), reported and not judged.
+
 ## Old tenures as shipped, a second time
 
 The first run was **void**: all its gates passed, but at the kill of c only 5 strict, 4
