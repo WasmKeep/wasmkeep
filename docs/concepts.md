@@ -369,7 +369,7 @@ actor of the same tenant and waits for the answer.
 - A call that would come back to an actor already waiting in the chain (A
   calls B calls A) is refused with `reentrant` instead of deadlocking.
 - **Several at once**: `calls.call-many([(address, request), ...])` (Rust
-  `calls::call_many`, TypeScript `actors.callMany`) starts up to 16 calls
+  `calls::call_many`, TypeScript `actors.callMany`, and in the other SDKs) starts up to 16 calls
   together and returns one result per call, in input order, once all have
   answered or the batch's one deadline passed (an actor's call deadline, a
   front's call deadline): a front gathering four actors pays about one

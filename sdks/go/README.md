@@ -136,6 +136,7 @@ line at the release's version; it fails while the line still names
 | `Query(sql, params...)` | `*Rows`: `Columns`, `Values` (`nil`, `int64`, `float64`, `string`, `[]byte`), `Len()`, `Get`, `Int`, `Float`, `String`, `Bytes`, `IsNull`, `Column(name)` |
 | `QueryInt(sql, params...)` | First column of the first row |
 | `SetAlarm(ms)`, `GetAlarm()`, `ClearAlarm()` | The actor's single alarm, ms since the Unix epoch |
+| `CallMany([]ActorCall)` | Several calls at once, at most 16: a `CallResult` (`Response`, `Err`) for each, in order |
 | `Call(address, CallRequest{...})` | Calls another actor (`class/name`); a `Response`, or a `*call.Error` when there was no answer |
 | `Caller` | The `call.Caller` the `kv`, `queue`, `workflow`, `directory` and `shard` clients take |
 | `HeaderCaller` | The `call.HeaderCaller` the `aggregate` client takes: `Caller` with the answer's headers |
@@ -221,7 +222,7 @@ and their tests read the shared vectors in
 | --- | --- |
 | `directory` | `directory.Point(key)`; `directory.New(address, caller)`: `Lookup`, `Entries`; `Map.Lookup` |
 | `aggregate` | `aggregate.New(tree, headerCaller)`: `Add`, `AddDurable`, `Read`, `List`, `Setup`, `Stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
-| `kv` | `kv.NewMapped(class, map, caller)`: `Get`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`; `Route`, `RetryFor`. A shard's refusal is followed (the hint once, then the map) for `RetryFor`, then `kv.ErrClosed`; a failed call is never resent |
+| `kv` | `kv.NewMap(class, map, wasmkeep.Actors)`: `Get`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`; `Route`, `RetryFor`. A shard's refusal is followed (the hint once, then the map) for `RetryFor`, then `kv.ErrClosed`; a failed call is never resent |
 | `shard` | `shard.NewAdmin(class, map, caller)`: `Setup`, `Split`, `Merge`, `MoveBoundary`, `Summary`, `Source`, `Sizes`, `Status`, `Cancel`, `Check`, `Repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
 
 See [examples/go-page-views](../../examples/go-page-views).

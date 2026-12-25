@@ -343,7 +343,7 @@ const SMALL: [(&str, &str); 7] = [
 ];
 
 /// Those of the SDKs with the clients.
-const FULL: [(&str, &str); 9] = [
+const FULL: [(&str, &str); 10] = [
     // Rolled back, an exec_durable inside refused, committed by exec_durable.
     ("tx", "0 not-allowed 1"),
     // An integer, a query that fails, one without a row.
@@ -355,6 +355,8 @@ const FULL: [(&str, &str); 9] = [
         "conflict: the key changed | key longer than 1024 bytes | \
          invalid address nowhere/shard-0: no such actor class",
     ),
+    // Three calls at once: an answer, no such class, and itself.
+    ("many-calls", "200 invalid-address reentrant"),
     // Why a message to a closed connection was not sent.
     ("gone", "gone"),
     // A deleted actor starts again, without its alarm: before `alarm`.
@@ -586,10 +588,13 @@ const C: Sdk = Sdk {
 };
 const ZIG: Sdk = Sdk::new("zig");
 const D: Sdk = Sdk {
-    lacks: &["fails-log"],
+    lacks: &["fails-log", "many-calls"],
     ..Sdk::new("d")
 };
-const MOONBIT: Sdk = Sdk::new("moonbit");
+const MOONBIT: Sdk = Sdk {
+    lacks: &["many-calls"],
+    ..Sdk::new("moonbit")
+};
 
 /// The behaviour script, for the guest at this path, if it is built.
 async fn behaviour_of(sdk: &Sdk, guest: &str) {

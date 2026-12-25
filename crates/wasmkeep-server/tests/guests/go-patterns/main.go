@@ -49,7 +49,7 @@ import (
 )
 
 var (
-	users = kv.NewMapped("kv", "users", wasmkeep.Caller).Route(shard.Shape(2))
+	users = kv.NewMap("kv", "users", wasmkeep.Actors).Route(shard.Shape(2))
 	admin = shard.NewAdmin("kv", "users", wasmkeep.Caller)
 	views = aggregate.New("views", wasmkeep.HeaderCaller).Route(aggregate.Directory())
 )

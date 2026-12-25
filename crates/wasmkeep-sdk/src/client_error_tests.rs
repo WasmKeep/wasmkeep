@@ -2,7 +2,7 @@
 //! error's kind and text, the same in every SDK.
 
 use crate::actors::{CallError, Response};
-use crate::{aggregate, directory, kv, queue, wire, workflow};
+use crate::{aggregate, directory, kv, queue, shard, wire, workflow};
 
 /// The answer of a vector to a call to `address`, as `wire::call` gives it.
 fn answer(address: &str, a: &str) -> Result<Response, String> {
@@ -118,6 +118,22 @@ fn every_error_has_its_kind_and_its_text() {
                     aggregate::Error::Invalid(_) => "invalid",
                     aggregate::Error::Storage(_) => "storage",
                     aggregate::Error::Call(_) => "call",
+                };
+                (kind, e.to_string())
+            }
+            "shard" => {
+                let e = match known("kv/m", a) {
+                    Err(e) => shard::Error::Call(e),
+                    Ok(r) => shard::answer_error(r.status, &r.body),
+                };
+                let kind = match e {
+                    shard::Error::Invalid(_) => "invalid",
+                    shard::Error::Forbidden => "forbidden",
+                    shard::Error::Conflict => "conflict",
+                    shard::Error::Busy(_) => "busy",
+                    shard::Error::Refused(_) => "refused",
+                    shard::Error::Call(_) => "call",
+                    _ => "another",
                 };
                 (kind, e.to_string())
             }

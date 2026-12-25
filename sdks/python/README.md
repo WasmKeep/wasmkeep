@@ -121,6 +121,7 @@ plain values.
 | `env.get(name, default=None)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/reference/api.md#interface-env)), or `default` |
 | `actors.self_address()` | This actor's `ActorAddress` (`tenant`, `class_name`, `name`) |
 | `actors.call("class/name", method=, path=, headers=, body=)` | Calls another actor; returns a `CallResponse` (`status`, `headers`, `body`, `text()`, `json()`) |
+| `actors.call_many([(address, {...}), ...])` | Several calls at once, at most 16, each with the other arguments of `call`: a `CallResponse` or a `CallError` for each, in order |
 | `sockets.send(conn, data)`, `try_send(conn, data)` (`"ok"`, `"gone"` or `"backpressure"`), `broadcast(data, except_conn=)`, `close(conn, code, reason)`, `connections()` | The actor's WebSockets (str is text, bytes binary) |
 | `http.fetch(url, method=, headers=, body=, timeout_ms=, limit=)`, `http.fetch_all(requests)` | Outbound HTTP, one request or several at once ([below](#outbound-http)) |
 | `Response(body, status, headers)`, `json(value, status)` | Full responses; a handler may also return str, bytes, a dict or a list |

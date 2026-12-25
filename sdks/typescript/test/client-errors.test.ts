@@ -10,6 +10,7 @@ import * as queue from "../src/queue";
 import { Client as Workflow, type WorkflowError } from "../src/workflow";
 import { Client as Aggregate } from "../src/aggregate-client";
 import type { AggregateError } from "../src/aggregate-state";
+import { Admin } from "../src/shard-client";
 import { Client as Directory } from "../src/directory-client";
 import { DirectoryError } from "../src/directory-state";
 
@@ -35,6 +36,7 @@ const clients: Record<string, (kind: string, a: string) => unknown> = {
   queue: () => new queue.Client("queue/jobs").send("m"),
   workflow: () => new Workflow("orders").status("o1"),
   aggregate: () => new Aggregate("t").read(["s"]),
+  shard: () => new Admin("kv", "m").summary(),
   directory: () => new Directory("directory/d").entries(),
 };
 

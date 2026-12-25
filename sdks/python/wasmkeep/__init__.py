@@ -27,7 +27,7 @@ that must survive in `storage`, not on `self`.
 
 import json as _json
 import sys as _sys
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .headers import Headers, HeadersInit, first_values, pairs_of, response_pairs
 
@@ -40,6 +40,7 @@ try:
     from wit_world import exports as _exports
     from wit_world.imports import actors as _actors
     from wit_world.imports import alarms as _alarms
+    from wit_world.imports import calls as _calls
     from wit_world.imports import env as _env
     from wit_world.imports import storage as _storage
     from wit_world.imports import websockets as _ws
@@ -78,7 +79,7 @@ except ModuleNotFoundError as _missing:
     class Err(Exception):  # type: ignore[no-redef]
         """Never raised out here: only the host fails a call."""
 
-    Ok = _exports = _actors = _alarms = _env = _storage = _ws = _Outside()
+    Ok = _exports = _actors = _alarms = _calls = _env = _storage = _ws = _Outside()
     StreamError_Closed = Fields = IncomingBody = Method_Other = OutgoingBody = _Outside()
     OutgoingResponse = ResponseOutparam = _Outside()
     Value_Blob = Value_Integer = Value_Null = Value_Real = Value_Text = _Outside()
@@ -261,6 +262,22 @@ class ActorAddress:
         return f"ActorAddress({self.tenant!r}, {self.class_name!r}, {self.name!r})"
 
 
+def _call_request(
+    method: str = "GET", path: str = "/", headers: Optional[HeadersInit] = None, body: Union[str, bytes] = b""
+):
+    return _actors.Request(method, path, pairs_of(headers), body.encode() if isinstance(body, str) else body)
+
+
+def _call_response(r) -> CallResponse:
+    return CallResponse(r.status, first_values(r.headers), bytes(r.body), list(r.headers))
+
+
+def _call_error(e) -> CallError:
+    kind = _kebab(type(e).__name__)
+    detail = getattr(e, "value", None) or ""
+    return CallError(kind, detail or kind, detail)
+
+
 class _Actors:
     def self_address(self) -> ActorAddress:
         """This actor's own address (requests arrive with
@@ -281,16 +298,29 @@ class _Actors:
         response. Other events to this actor wait meanwhile. `headers` is a
         dict (a list value sends one header per value), a list of pairs or a
         `Headers`; repeats and order are sent as given."""
-        if isinstance(body, str):
-            body = body.encode()
-        request = _actors.Request(method, path, pairs_of(headers), body)
         try:
-            r = _actors.call(address, request)
+            r = _actors.call(address, _call_request(method, path, headers, body))
         except Err as e:
-            kind = _kebab(type(e.value).__name__)
-            detail = getattr(e.value, "value", None) or ""
-            raise CallError(kind, detail or kind, detail) from None
-        return CallResponse(r.status, first_values(r.headers), bytes(r.body), list(r.headers))
+            raise _call_error(e.value) from None
+        return _call_response(r)
+
+    def call_many(self, calls: Sequence[Tuple[str, Mapping[str, Any]]]) -> List[Union[CallResponse, CallError]]:
+        """Calls several actors at once: every call starts together, and this
+        returns once all have answered or the event's deadline for calls
+        passed, one entry per call in order: its response, or the `CallError`
+        it failed with (returned, not raised). Each call is an address and the
+        other arguments of `call`:
+
+            cart, profile = actors.call_many([
+                ("cart/alice", {"path": "/"}),
+                ("profile/alice", {}),
+            ])
+
+        At most 16 calls: of a longer batch none starts, and every entry is an
+        error. The bodies together, and the answers together, hold at most
+        16 MB; no order between the calls is promised."""
+        results = _calls.call_many([(address, _call_request(**request)) for address, request in calls])
+        return [_call_response(r.value) if isinstance(r, Ok) else _call_error(r.value) for r in results]
 
 
 actors = _Actors()

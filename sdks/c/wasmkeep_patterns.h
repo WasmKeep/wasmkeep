@@ -237,6 +237,9 @@ bool wk_aggregate_get_stats(const wk_aggregate *a, wk_aggregate_stats *out, wk_a
 /* The request header with which a caller asks a shard to name, in a `409
  * moved`, the shard the range went to. */
 #define WK_SHARD_HINT_HEADER "x-wasmkeep-shard-hint"
+/* The header of an answer about a key: the map version of the range that
+ * served it. */
+#define WK_SHARD_VERSION_HEADER "wasmkeep-shard-version"
 /* The most entries a map has. */
 #define WK_SHARD_MAX_SHAPE WK_DIRECTORY_MAX_ENTRIES
 /* How long a key request waits out refusals by default. */
@@ -381,6 +384,11 @@ typedef struct wk_kv_map {
   /* The shard that answered the last key request (get, a write, a
    * delete), "" if no shard's answer came (a conflict is an answer). */
   char answered[WK_SHARD_ADDRESS_LEN];
+  /* The map version of the range that it answered from; not set for a shard
+   * before 0.16.1. For a log that checks that no two shards answered one key
+   * under one version. */
+  bool has_answered_version;
+  uint64_t answered_version;
 } wk_kv_map;
 
 /* The map `map` of the shard class `class_name`, the directory class
@@ -406,7 +414,7 @@ bool wk_kv_map_compare_and_set(wk_kv_map *m, wk_bytes key, const uint64_t *expec
 bool wk_kv_map_delete(wk_kv_map *m, wk_bytes key, bool *removed, wk_kv_error *err);
 bool wk_kv_map_delete_if(wk_kv_map *m, wk_bytes key, uint64_t version, bool *removed, wk_kv_error *err);
 /* Up to `limit` keys starting with prefix, in byte order, after *after
- * (NULL: from the start). Asks every shard the map names, and is accepted
+ * (NULL: from the start). Asks every shard the map names, 16 at once, and is accepted
  * only when their served ranges cover the map exactly once: while a range
  * moves it waits and asks again, up to the retry time, then WK_KV_CLOSED.
  * Not a snapshot across shards. Free *out with wk_kv_keys_free. */

@@ -141,6 +141,21 @@ static wk_response zero(const char *url) {
   return out;
 }
 
+static wk_response many_calls(void) {
+  static const char *const to[3] = {"counter/other", "nowhere/x", "counter/a"};
+  wk_call_entry calls[3] = {0};
+  wk_call_result got[3];
+  char said[3][32];
+  for (int i = 0; i < 3; i++) calls[i].address = to[i], calls[i].path = "/sdk/twice";
+  wk_call_many(calls, 3, got);
+  for (int i = 0; i < 3; i++) {
+    if (got[i].ok) snprintf(said[i], sizeof said[i], "%u", got[i].response.status);
+    else snprintf(said[i], sizeof said[i], "%s", got[i].error_kind);
+    wk_call_result_free(&got[i]);
+  }
+  return wk_reply(200, "%s %s %s", said[0], said[1], said[2]);
+}
+
 static wk_response many(void) {
   static char kilobyte[1000];
   int64_t sum = 0;
@@ -186,6 +201,7 @@ wk_response script(wk_request *req, const char *route, const char *url) {
   if (is(route, "fired"))
     return wk_reply(200, "%lld", (long long)wk_query_int("SELECT count(*) FROM t WHERE k = 'fired'"));
   if (is(route, "fails")) must(wk_exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)"));
+  if (is(route, "many-calls")) return many_calls();
   if (is(route, "ttl")) return ttl();
   if (is(route, "texts")) return texts();
   if (is(route, "gone")) return wk_reply(200, "%s", wk_send(999999, "x") ? "sent" : why());

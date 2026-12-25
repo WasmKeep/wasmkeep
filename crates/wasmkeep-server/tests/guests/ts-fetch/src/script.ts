@@ -1,7 +1,7 @@
 // The behaviour script's routes (/sdk/...): what every SDK must answer
 // alike. crates/wasmkeep-server/tests/languages.rs holds the answers; the
 // guests of the other languages have the same routes.
-import { SqlError, actors, alarms, env, http, kv, sockets, storage, type ActorRequest, type ActorResponse } from "@wasmkeep/sdk";
+import { CallError, SqlError, actors, alarms, env, http, kv, sockets, storage, type ActorRequest, type ActorResponse } from "@wasmkeep/sdk";
 
 /** Sends to a client that does not read, until a send fails: /sdk/why says
  * why it did. */
@@ -140,6 +140,10 @@ export function script(req: ActorRequest, route: string, url: string): ActorResp
     case "fails":
       storage.exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)");
       return "ran";
+    case "many-calls": {
+      const calls = ["counter/other", "nowhere/x", "counter/a"].map((a) => [a, { path: "/sdk/twice" }] as const);
+      return actors.callMany(calls).map((r) => (r instanceof CallError ? r.kind : r.status)).join(" ");
+    }
     case "ttl":
       return ttl();
     case "texts":

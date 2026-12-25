@@ -78,6 +78,7 @@ same with 64 KiB and with 1 MiB.
 | `wk_alarm_set(ms)`, `wk_alarm_get(&ms)`, `wk_alarm_clear()` | The actor's single alarm, ms since the Unix epoch |
 | `wk_call(address, method, path, body, len, &resp)` | Calls another actor; `resp.status`, `resp.body`, then `wk_call_response_free` |
 | `wk_call_with_headers(address, method, path, headers, count, body, len, &resp)` | The same with request headers (`wk_header` name/value pairs) |
+| `wk_call_many(calls, count, results)` | Several calls at once, at most 16 (`wk_call_entry`, `wk_call_result`): each as the same call alone; then `wk_call_result_free` |
 | `wk_http_fetch(&req, &resp)`, `wk_http_fetch_all(reqs, count, resps)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); then `wk_http_response_free` |
 | `wk_send`, `wk_send_n`, `wk_send_binary`, `wk_broadcast`, `wk_broadcast_n`, `wk_close`, `wk_connections` | WebSockets; a send that returns false has its reason in `wk_error_kind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
 | `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`) |

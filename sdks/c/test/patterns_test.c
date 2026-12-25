@@ -170,6 +170,9 @@ static void fake_reset(void (*answer)(int, const call_seen *, reply *), void *ct
   fake.ctx = ctx;
 }
 
+/* The most calls of one batch. */
+static size_t many_most;
+
 static const char *error_message = "", *error_kind = "";
 const char *wk_error(void) { return error_message; }
 const char *wk_error_kind(void) { return error_kind; }
@@ -212,6 +215,26 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
   out->body.len = raw->body.len;
   out->raw_ = raw;
   return true;
+}
+
+/* Each entry through the fake, one after the other. */
+void wk_call_many(const wk_call_entry *calls, size_t count, wk_call_result *out) {
+  many_most = count > many_most ? count : many_most;
+  memset(out, 0, count * sizeof *out);
+  for (size_t i = 0; i < count; i++) {
+    const wk_call_entry *c = &calls[i];
+    out[i].ok = wk_call_with_headers(c->address, c->method ? c->method : "GET", c->path ? c->path : "/", c->headers,
+                                     c->header_count, c->body, c->body_len, &out[i].response);
+    if (out[i].ok) continue;
+    out[i].error_kind = error_kind;
+    out[i].error = strdup(error_message);
+  }
+}
+
+void wk_call_result_free(wk_call_result *r) {
+  wk_call_response_free(&r->response);
+  free((char *)r->error);
+  memset(r, 0, sizeof *r);
 }
 
 void wk_call_response_free(wk_call_response *r) {
@@ -1215,7 +1238,9 @@ static void test_shard_client_admin_and_hint(void) {
       wk_shard_error e;
       wk_shard_answer_error((uint16_t)dec(f[1]), wk_str(f[2]), &e);
       CHECK_STR(wk_shard_kind_name(e.kind), f[3], v.at[i]);
-      CHECK_STR(e.message, f[2], v.at[i]);
+      char want[600];
+      snprintf(want, sizeof want, "answered %s: %s", f[1], f[2]);
+      CHECK_STR(e.message, e.kind == WK_SHARD_CALL ? want : f[2], v.at[i]);
     } else if (strcmp(f[0], "hint") == 0) {
       hints++;
       CHECK_LINE(wk_shard_follows_hint(&USERS, f[1], wk_str(f[2])) == (strcmp(f[3], "follow") == 0), v.at[i]);
@@ -2423,7 +2448,7 @@ static void test_mapped_list_bounded(void) {
     snprintf(want, sizeof want, "k00%zu", i);
     CHECK(keys.keys[i].len == 6 && memcmp(keys.keys[i].ptr, want, 4) == 0);
   }
-  CHECK(fake.count == LIST_SHARDS && lst.most <= 5);
+  CHECK(fake.count == LIST_SHARDS && lst.most <= 5 && many_most == LIST_SHARDS);
   wk_kv_keys_free(&keys);
   /* A shard that answers more than the limit, or a key no store holds, is no answer. */
   for (int mode = 1; mode <= 3; mode++) {
@@ -2492,6 +2517,7 @@ static void test_client_error_vectors(void) {
     wk_workflow_error we;
     wk_aggregate_error ae;
     wk_directory_error de;
+    wk_shard_error se;
     bool ok = true;
     if (strcmp(f[0], "kv") == 0) {
       wk_kv kv = wk_kv_client("kv", 1);
@@ -2533,6 +2559,12 @@ static void test_client_error_vectors(void) {
       ok = wk_aggregate_read(&t, series, 1, &total, &ae);
       snprintf(kind, sizeof kind, "%s", agg_kind(ok, &ae));
       text = ae.message;
+    } else if (strcmp(f[0], "shard") == 0) {
+      wk_shard_admin a = wk_shard_admin_of("kv", "m");
+      wk_shard_admin_status s;
+      ok = wk_shard_admin_summary(&a, &s, &se);
+      snprintf(kind, sizeof kind, "%s", wk_shard_kind_name(se.kind));
+      text = se.message;
     } else {
       wk_directory d = wk_directory_client("directory/d");
       wk_directory_map m;
@@ -2550,7 +2582,51 @@ static void test_client_error_vectors(void) {
   fake_reset(NULL, NULL);
 }
 
+/* A listing asks at most 16 shards at once, and says which one failed. */
+static void failed_list_answer(int index, const call_seen *c, reply *r) {
+  (void)c;
+  r->fail = index == 0;
+  r->fail_kind = "timeout";
+  r->fail_message = "timeout";
+}
+
+/* The range's version, from the answer's header. */
+static void version_answer(int index, const call_seen *c, reply *r) {
+  (void)index, (void)c;
+  wk_write_u64(&r->body, 3);
+  r->headers[r->header_count++] = (wk_header){"WasmKeep-Shard-Version", said_answer};
+}
+
+static void test_mapped_list_failure_and_version(void) {
+  fake_io fio;
+  memset(&fio, 0, sizeof fio);
+  two_shards(&fio.m);
+  wk_shard_io io = io_of(&fio);
+  wk_kv_map c = wk_kv_map_client("kv", "users");
+  c.io = &io;
+  wk_kv_keys keys;
+  wk_kv_error err;
+  fake_reset(failed_list_answer, NULL);
+  CHECK(!wk_kv_map_list(&c, wk_str(""), NULL, 5, &keys, &err) && err.kind == WK_KV_CALL);
+  CHECK_STR(err.message, "listing a shard: call to kv/users.0 timed out", "a failed listing");
+  static const struct {
+    const char *header;
+    bool has;
+    uint64_t version;
+  } cases[] = {{"7", true, 7}, {"18446744073709551615", true, UINT64_MAX}, {"18446744073709551616", false, 0},
+               {"x", false, 0}, {"", false, 0}};
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+    said_answer = cases[i].header;
+    fake_reset(version_answer, NULL);
+    CHECK(wk_kv_map_put(&c, wk_str("a"), wk_str("v"), NULL, &err));
+    CHECK(c.has_answered_version == cases[i].has && c.answered_version == cases[i].version);
+  }
+  wk_kv_map_free(&c);
+  fake_reset(NULL, NULL);
+}
+
 int main(void) {
+  test_mapped_list_failure_and_version();
   test_client_error_vectors();
   test_point_vectors();
   test_directory_map();

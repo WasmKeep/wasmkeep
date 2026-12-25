@@ -9,9 +9,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use wit_parser::{
     Docs, Function, Interface, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey,
@@ -19,64 +19,120 @@ use wit_parser::{
 
 /// Each WIT function's name in every SDK: Rust, TypeScript, Python, Go, C, Zig.
 /// A new function in the WIT fails `every_function_has_sdk_names` until it is
-/// listed here (and implemented in the SDKs). An empty name: that SDK does
-/// not have it yet.
+/// listed here (and implemented in the SDKs). `gap:NAME`: that SDK does not
+/// have it, for the reason of that gap in `sdks/gaps.txt`.
 const SDK_NAMES: &[(&str, [&str; 6])] = &[
     // Connectors (ADR 0032): Rust and TypeScript first (`@wasmkeep/sdk/pg`,
     // `@wasmkeep/sdk/redis`).
     (
         "connect/postgres.query",
-        ["pg::query", "pg.query", "", "", "", ""],
+        [
+            "pg::query",
+            "pg.query",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/postgres.exec",
-        ["pg::exec", "pg.exec", "", "", "", ""],
+        [
+            "pg::exec",
+            "pg.exec",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/postgres.batch",
-        ["pg::batch", "pg.batch", "", "", "", ""],
+        [
+            "pg::batch",
+            "pg.batch",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/redis.command",
-        ["redis::command", "redis.command", "", "", "", ""],
+        [
+            "redis::command",
+            "redis.command",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/redis.pipeline",
-        ["redis::pipeline", "redis.pipeline", "", "", "", ""],
+        [
+            "redis::pipeline",
+            "redis.pipeline",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/redis.atomic",
-        ["redis::atomic", "redis.atomic", "", "", "", ""],
+        [
+            "redis::atomic",
+            "redis.atomic",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     // PostgreSQL transactions across calls (ADR 0032, section 6).
     (
         "connect/postgres-transactions.begin",
-        ["pg::begin", "pg.begin", "", "", "", ""],
+        [
+            "pg::begin",
+            "pg.begin",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/postgres-transactions.transaction.query",
         [
             "pg::Transaction::query",
             "Transaction.query",
-            "",
-            "",
-            "",
-            "",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
         ],
     ),
     (
         "connect/postgres-transactions.transaction.exec",
-        ["pg::Transaction::exec", "Transaction.exec", "", "", "", ""],
+        [
+            "pg::Transaction::exec",
+            "Transaction.exec",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/postgres-transactions.transaction.commit",
         [
             "pg::Transaction::commit",
             "Transaction.commit",
-            "",
-            "",
-            "",
-            "",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
         ],
     ),
     (
@@ -84,73 +140,190 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "pg::Transaction::rollback",
             "Transaction.rollback",
-            "",
-            "",
-            "",
-            "",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
         ],
     ),
     // MySQL (`@wasmkeep/sdk/mysql`) and NATS (`@wasmkeep/sdk/nats`).
     (
         "connect/mysql.query",
-        ["mysql::query", "mysql.query", "", "", "", ""],
+        [
+            "mysql::query",
+            "mysql.query",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/mysql.exec",
-        ["mysql::exec", "mysql.exec", "", "", "", ""],
+        [
+            "mysql::exec",
+            "mysql.exec",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/mysql.batch",
-        ["mysql::batch", "mysql.batch", "", "", "", ""],
+        [
+            "mysql::batch",
+            "mysql.batch",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/nats.publish",
-        ["nats::publish", "nats.publish", "", "", "", ""],
+        [
+            "nats::publish",
+            "nats.publish",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     (
         "connect/nats.request",
-        ["nats::request", "nats.request", "", "", "", ""],
+        [
+            "nats::request",
+            "nats.request",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+            "gap:connectors",
+        ],
     ),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
-    // streams; "" is "not yet".
-    ("blobs.head", ["blobs::head", "blobs.head", "", "", "", ""]),
-    ("blobs.get", ["blobs::get", "blobs.get", "", "", "", ""]),
-    ("blobs.put", ["blobs::put", "blobs.put", "", "", "", ""]),
-    ("blobs.open-read", ["blobs::open_read", "", "", "", "", ""]),
+    // streams.
+    (
+        "blobs.head",
+        [
+            "blobs::head",
+            "blobs.head",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
+    ),
+    (
+        "blobs.get",
+        [
+            "blobs::get",
+            "blobs.get",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
+    ),
+    (
+        "blobs.put",
+        [
+            "blobs::put",
+            "blobs.put",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
+    ),
+    (
+        "blobs.open-read",
+        [
+            "blobs::open_read",
+            "gap:file-streams",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
+    ),
     (
         "blobs.open-write",
-        ["blobs::open_write", "", "", "", "", ""],
+        [
+            "blobs::open_write",
+            "gap:file-streams",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
     ),
     (
         "blobs.upload.body",
-        ["blobs::Writer (io::Write)", "", "", "", "", ""],
+        [
+            "blobs::Writer (io::Write)",
+            "gap:file-streams",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
     ),
     (
         "blobs.upload.finish",
-        ["blobs::Writer::finish", "", "", "", "", ""],
+        [
+            "blobs::Writer::finish",
+            "gap:file-streams",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
     ),
     (
         "blobs.delete",
-        ["blobs::delete", "blobs.delete", "", "", "", ""],
+        [
+            "blobs::delete",
+            "blobs.delete",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
     ),
     (
         "blobs.list",
         [
             "blobs::list, blobs::list_all",
             "blobs.list, blobs.listAll",
-            "",
-            "",
-            "",
-            "",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
         ],
     ),
     (
         "blobs.link-download",
-        ["blobs::link_download", "blobs.linkDownload", "", "", "", ""],
+        [
+            "blobs::link_download",
+            "blobs.linkDownload",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
     ),
     (
         "blobs.link-upload",
-        ["blobs::link_upload", "blobs.linkUpload", "", "", "", ""],
+        [
+            "blobs::link_upload",
+            "blobs.linkUpload",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+            "gap:files",
+        ],
     ),
     // Exports: what an actor implements.
     (
@@ -258,15 +431,22 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "storage::delete_self_durable",
             "storage.deleteSelfDurable",
-            "",
-            "",
-            "",
-            "",
+            "gap:flush",
+            "gap:flush",
+            "gap:flush",
+            "gap:flush",
         ],
     ),
     (
         "storage.flush",
-        ["storage::flush", "storage.flush", "", "", "", ""],
+        [
+            "storage::flush",
+            "storage.flush",
+            "gap:flush",
+            "gap:flush",
+            "gap:flush",
+            "gap:flush",
+        ],
     ),
     (
         "alarms.set-alarm",
@@ -323,10 +503,17 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
             "wk.selfAddress",
         ],
     ),
-    // Adopted SDK by SDK (ADR 0025): "" is "not yet".
+    // Adopted SDK by SDK (ADR 0025).
     (
         "calls.call-many",
-        ["calls::call_many", "actors.callMany", "", "", "", ""],
+        [
+            "calls::call_many",
+            "actors.callMany",
+            "actors.call_many",
+            "wasmkeep.CallMany",
+            "wk_call_many",
+            "wk.callMany",
+        ],
     ),
     (
         "env.get",
@@ -376,8 +563,22 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
 
 const LANGUAGES: [&str; 6] = ["Rust", "TypeScript", "Python", "Go", "C", "Zig"];
 
+/// Where each SDK's code is, for the names above.
+const SOURCES: [(&str, &str); 6] = [
+    ("crates/wasmkeep-sdk/src", "rs"),
+    ("sdks/typescript/src", "ts"),
+    ("sdks/python/wasmkeep", "py"),
+    ("sdks/go/wasmkeep", "go"),
+    ("sdks/c", "h"),
+    ("sdks/zig", "zig"),
+];
+
+fn repository() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 fn page_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/api.md")
+    repository().join("docs/reference/api.md")
 }
 
 fn load() -> (Resolve, wit_parser::PackageId) {
@@ -487,6 +688,31 @@ fn inline(d: &Docs) -> String {
         .join(" ")
 }
 
+/// The gaps of `sdks/gaps.txt`: each name and its reason, `#N` (an issue) or
+/// `not-planned`.
+fn gaps() -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(repository().join("sdks/gaps.txt")).unwrap();
+    let words = text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>());
+    words
+        .filter(|w| w.first() == Some(&"gap"))
+        .map(|w| (w[1].to_owned(), w[2].to_owned()))
+        .collect()
+}
+
+/// What the table says of a function an SDK lacks.
+fn gap_cell(name: &str) -> String {
+    let gaps = gaps();
+    let reason = gaps
+        .get(name)
+        .unwrap_or_else(|| panic!("sdks/gaps.txt has no gap {name}"));
+    match reason.strip_prefix('#').map(str::parse::<u32>) {
+        Some(Ok(n)) => format!("[not yet](https://github.com/WasmKeep/wasmkeep/issues/{n})"),
+        _ => "not planned".into(),
+    }
+}
+
 fn sdk_table(out: &mut String, key: &str) {
     let names = SDK_NAMES
         .iter()
@@ -498,8 +724,8 @@ fn sdk_table(out: &mut String, key: &str) {
     out.push_str(&" --- |".repeat(LANGUAGES.len()));
     out.push_str("\n|");
     for name in names {
-        if name.is_empty() {
-            out.push_str(" not yet |");
+        if let Some(gap) = name.strip_prefix("gap:") {
+            write!(out, " {} |", gap_cell(gap)).unwrap();
         } else {
             write!(out, " `{name}` |").unwrap();
         }
@@ -731,6 +957,60 @@ fn every_function_has_sdk_names() {
         missing.is_empty() && stale.is_empty(),
         "SDK_NAMES out of date: missing {missing:?}, no longer in the WIT {stale:?}"
     );
+}
+
+/// The text of every file of an SDK's own code.
+fn source(directory: &Path, extension: &str, out: &mut String) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            source(&path, extension, out);
+        } else if path.extension().is_some_and(|e| e == extension) {
+            out.push_str(&std::fs::read_to_string(&path).unwrap());
+        }
+    }
+}
+
+/// A name the reference gives is one the SDK has: its last word is in the
+/// SDK's code. (Rust's come from the WIT, whose bindings are generated.)
+#[test]
+fn every_name_is_in_its_sdk() {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let generated = function_keys().into_iter().map(|k| {
+        let name = k.rsplit('.').next().unwrap();
+        name.replace('-', "_")
+    });
+    let generated: BTreeSet<String> = generated.collect();
+    let mut missing = Vec::new();
+    for (i, (directory, extension)) in SOURCES.iter().enumerate() {
+        let mut text = String::new();
+        source(&repository().join(directory), extension, &mut text);
+        let words: BTreeSet<&str> = text.split(|c| !word(c)).collect();
+        for (key, names) in SDK_NAMES {
+            for name in names[i].split(", ").filter(|n| !n.starts_with("gap:")) {
+                let last = name.split(" (").next().unwrap().trim_end_matches("()");
+                let last = last.rsplit(|c| !word(c)).next().unwrap();
+                if !words.contains(last) && !(i == 0 && generated.contains(last)) {
+                    missing.push(format!("{}: {name} ({key})", LANGUAGES[i]));
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "not in the SDK: {missing:#?}");
+}
+
+/// A function an SDK lacks has an open issue, or is not planned: no
+/// "not yet" without an end (`scripts/check-vectors.py` holds the same of
+/// the vector files).
+#[test]
+fn every_gap_has_an_issue() {
+    for (name, reason) in gaps() {
+        let issue = reason.strip_prefix('#').and_then(|n| n.parse().ok());
+        assert!(
+            reason == "not-planned" || issue.is_some_and(|n: u32| n > 0),
+            "sdks/gaps.txt: gap {name} needs an open issue"
+        );
+    }
 }
 
 #[test]

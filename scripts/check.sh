@@ -77,6 +77,9 @@ done
 # would be released under another number than the binary's.
 step 'one version'
 python3 -I scripts/check-versions.py
+# Every SDK behaves the same: each reads the shared vectors, or an issue says why not.
+step 'shared vectors'
+python3 -I scripts/check-vectors.py
 # The toolchain image pins the tools CI builds the examples with.
 step 'toolchain image pins'
 python3 -I scripts/check-toolchain.py
@@ -153,6 +156,8 @@ for path in "${changed[@]}"; do
     sdks/zig/*) sdk_zig=true ;;
     sdks/d/*) sdk_d=true ;;
     sdks/moonbit/*) sdk_moonbit=true ;;
+    # Read by the tests of each.
+    crates/wasmkeep-sdk/src/*vectors.txt) sdk_ts=true; sdk_py=true; sdk_go=true; sdk_c=true ;;
     # The fake host the D and MoonBit body tests run under.
     sdks/test/*) sdk_d=true; sdk_moonbit=true ;;
   esac

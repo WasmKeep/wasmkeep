@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import shard
 from .directory import point
-from ._call import CallFailed, call, call_known
+from ._call import CallFailed, call, call_known, get_many
 from .wire import (
     MAX_KEY_LEN,
     READ_CACHE_BYTES,
@@ -510,11 +510,11 @@ class MapClient:
                 ranges: List[Tuple[int, Optional[int]]] = []
                 pages = []
                 complete = True
-                for t in targets:
-                    try:
-                        status, body = call(t, "GET", path, {}, b"")
-                    except CallFailed as e:
-                        raise KvError("call", f"listing a shard: {e}") from None
+                try:
+                    answers = list(get_many(targets, path))
+                except CallFailed as e:
+                    raise KvError("call", f"listing a shard: {e}") from None
+                for status, body in answers:
                     if shard.parse_refusal(status, body) is not None:
                         complete = False
                         continue

@@ -35,14 +35,16 @@ static char *format(const char *fmt, ...) {
 
 /* Why the last call to `address` failed, worded as the Rust SDK's
  * wire::call: the call failing, not the callee's answer. */
-void wk_call_failure(char *out, size_t size, const char *address) {
-  const char *kind = wk_error_kind();
-  if (strcmp(kind, "invalid-address") == 0) snprintf(out, size, "invalid address %s: %s", address, wk_error());
+static void failure_text(char *out, size_t size, const char *address, const char *kind, const char *detail) {
+  if (strcmp(kind, "invalid-address") == 0) snprintf(out, size, "invalid address %s: %s", address, detail);
   else if (strcmp(kind, "reentrant") == 0)
     snprintf(out, size, "call to %s would re-enter an actor already in this call chain", address);
   else if (strcmp(kind, "too-large") == 0) snprintf(out, size, "call to %s: body too large", address);
   else if (strcmp(kind, "timeout") == 0) snprintf(out, size, "call to %s timed out", address);
-  else snprintf(out, size, "call to %s failed: %s", address, wk_error());
+  else snprintf(out, size, "call to %s failed: %s", address, detail);
+}
+void wk_call_failure(char *out, size_t size, const char *address) {
+  failure_text(out, size, address, wk_error_kind(), wk_error());
 }
 
 /* An answer's body for an error's text: trimmed, at most 400 bytes. */
@@ -64,17 +66,28 @@ bool wk_outcome_unknown(const wk_call_response *r) {
   return false;
 }
 
+static bool answer_known(const char *address, const wk_call_response *r, char *failure, size_t size) {
+  if (r->status == 200 || !wk_outcome_unknown(r)) return true;
+  wk_bytes said = trimmed(r->body);
+  snprintf(failure, size, "call to %s answered %u of unknown outcome: %.*s", address, (unsigned)r->status,
+           (int)said.len, said.ptr);
+  return false;
+}
+
 bool wk_call_known(const char *address, const char *method, const char *path, const wk_header *headers, size_t count,
                    const void *body, size_t len, wk_call_response *out, char *failure, size_t size) {
   if (!wk_call_with_headers(address, method, path, headers, count, body, len, out)) {
     wk_call_failure(failure, size, address);
     return false;
   }
-  if (out->status == 200 || !wk_outcome_unknown(out)) return true;
-  wk_bytes said = trimmed(out->body);
-  snprintf(failure, size, "call to %s answered %u of unknown outcome: %.*s", address, (unsigned)out->status,
-           (int)said.len, said.ptr);
+  if (answer_known(address, out, failure, size)) return true;
   wk_call_response_free(out);
+  return false;
+}
+
+bool wk_call_result_known(const char *address, const wk_call_result *result, char *failure, size_t size) {
+  if (result->ok) return answer_known(address, &result->response, failure, size);
+  failure_text(failure, size, address, result->error_kind ? result->error_kind : "", result->error ? result->error : "");
   return false;
 }
 

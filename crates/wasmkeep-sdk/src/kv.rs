@@ -711,8 +711,11 @@ impl MapClient {
                         )
                     })
                     .collect();
-                for r in crate::calls::call_many(&calls) {
-                    let r = r.map_err(|e| Error::Call(format!("listing a shard: {e:?}")))?;
+                for (target, r) in chunk.iter().zip(crate::calls::call_many(&calls)) {
+                    let r = r.map_err(|e| wire::call_failed(target, e));
+                    let r = r
+                        .and_then(|r| wire::known(target, r))
+                        .map_err(|e| Error::Call(format!("listing a shard: {e}")))?;
                     if parse_refusal(r.status, &r.body).is_some() {
                         complete = false;
                         continue;

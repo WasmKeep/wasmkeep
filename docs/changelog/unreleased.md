@@ -37,9 +37,19 @@
 - **An error has one text in every SDK.** Those of an aggregation tree and a directory are sentences in
   Rust, where they were its debug form (`Forbidden` is `forbidden` now), a range that stayed closed says
   `closed: the key's range is moving; try again` everywhere, and TypeScript's directory errors start with
-  `directory STATUS:`. An alert that matches one of the old texts needs the new one.
+  `directory STATUS:`. The errors of a sharded map's admin calls are sentences in Rust too, and one that
+  failed for another reason than a refusal says `answered STATUS: ...` in every SDK. An alert that matches one of the old texts needs the new one.
 
 ### Added
+
+- **Python, Go, C and Zig call several actors at once** (`actors.call_many`, `wasmkeep.CallMany`,
+  `wk_call_many`, `wk.callMany`; at most 16), as Rust and TypeScript do. Their listing of a sharded map
+  asks 16 shards at once with it, instead of one after the other
+  ([#1068](https://github.com/WasmKeep/wasmkeep/issues/1068)).
+- The client of a sharded map says under which version of the map a request was answered in Go, C and Zig
+  too (`Answered.Version`, `answered_version`, `answeredVersion`). In Go, make it with
+  `kv.NewMap(class, map, wasmkeep.Actors)`: `kv.NewMapped` still works, asks one shard after the other and
+  knows no version, and is deprecated.
 
 - Python (`sockets.try_send`), C, Zig, D (the last error's kind) and MoonBit (`try_send`) say why a
   WebSocket message was not queued: the connection is gone, or its client reads too slowly.

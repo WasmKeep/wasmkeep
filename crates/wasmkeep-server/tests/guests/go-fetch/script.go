@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/wasmkeep/wasmkeep/sdks/go/call"
 	"github.com/wasmkeep/wasmkeep/sdks/go/kv"
 	"github.com/wasmkeep/wasmkeep/sdks/go/wasmkeep"
 )
@@ -83,6 +84,23 @@ func intText(sql string) string {
 		return "error"
 	}
 	return strconv.FormatInt(n, 10)
+}
+
+func manyCalls() string {
+	var calls []wasmkeep.ActorCall
+	for _, a := range []string{"counter/other", "nowhere/x", "counter/a"} {
+		calls = append(calls, wasmkeep.ActorCall{Address: a, CallRequest: wasmkeep.CallRequest{Path: "/sdk/twice"}})
+	}
+	var said []string
+	for _, r := range wasmkeep.CallMany(calls) {
+		var failed *call.Error
+		if errors.As(r.Err, &failed) {
+			said = append(said, failed.Kind)
+		} else {
+			said = append(said, strconv.Itoa(int(r.Response.Status)))
+		}
+	}
+	return strings.Join(said, " ")
 }
 
 func ttl() string {
@@ -176,6 +194,8 @@ func script(req *wasmkeep.Request, route, url string) wasmkeep.Response {
 		return ok(count("SELECT count(*) FROM t WHERE k = 'fired'"))
 	case "fails":
 		run("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)")
+	case "many-calls":
+		return ok(manyCalls())
 	case "ttl":
 		return ok(ttl())
 	case "texts":

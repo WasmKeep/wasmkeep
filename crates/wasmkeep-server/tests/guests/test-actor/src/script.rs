@@ -4,11 +4,12 @@
 
 use std::time::Duration;
 
+use wasmkeep_sdk::actors::CallError;
 use wasmkeep_sdk::headers::Headers;
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
 use wasmkeep_sdk::websockets::{self, SendError};
 use wasmkeep_sdk::{
-    Message, SqlErrorKind, Value, actors, alarms, env, kv, now_ms, params, storage,
+    Message, SqlErrorKind, Value, actors, alarms, calls, env, kv, now_ms, params, storage,
 };
 
 fn run(sql: &str) {
@@ -184,6 +185,22 @@ pub fn serve(request: &IncomingRequest, out: ResponseOutparam, route: &str, url:
         "fails" => {
             run("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)");
             "ran".into()
+        }
+        "many-calls" => {
+            let get = || actors::Request {
+                method: "GET".into(),
+                path: "/sdk/twice".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            let calls = ["counter/other", "nowhere/x", "counter/a"].map(|a| (a.to_owned(), get()));
+            let said = calls::call_many(&calls).into_iter().map(|r| match r {
+                Ok(r) => r.status.to_string(),
+                Err(CallError::InvalidAddress(_)) => "invalid-address".into(),
+                Err(CallError::Reentrant) => "reentrant".into(),
+                Err(e) => format!("{e:?}"),
+            });
+            said.collect::<Vec<_>>().join(" ")
         }
         "ttl" => ttl(),
         "texts" => texts(),

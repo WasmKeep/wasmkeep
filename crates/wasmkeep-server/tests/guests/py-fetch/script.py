@@ -4,7 +4,7 @@ guests of the other languages have the same routes."""
 
 import time
 
-from wasmkeep import Response, SqlError, actors, alarms, env, http, kv, sockets, storage
+from wasmkeep import CallError, Response, SqlError, actors, alarms, env, http, kv, sockets, storage
 
 
 def fill(conn):
@@ -96,6 +96,11 @@ def fails(req, url):
     storage.exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)")
 
 
+def many_calls(req, url):
+    calls = [(a, {"path": "/sdk/twice"}) for a in ("counter/other", "nowhere/x", "counter/a")]
+    return " ".join(r.kind if isinstance(r, CallError) else str(r.status) for r in actors.call_many(calls))
+
+
 def ttl(req, url):
     store = kv.Client("kv", 1)
     store.put_with("at-once", "v", ttl_ms=0)
@@ -173,6 +178,7 @@ ROUTES = {
     "alarm": alarm,
     "fired": fired,
     "fails": fails,
+    "many-calls": many_calls,
     "ttl": ttl,
     "texts": texts,
     "gone": gone,

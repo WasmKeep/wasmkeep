@@ -4,7 +4,7 @@
 // move a boundary, report its status and check it after a restore.
 //
 // The shard, keeper and directory classes are Rust or TypeScript
-// ([languages]); the key-value API on a map is [kv.NewMapped], which routes
+// ([languages]); the key-value API on a map is [kv.NewMap], which routes
 // with this package. Both speak the `wasmkeep-shard/v1/` wire through the
 // app's [call.Caller].
 //
@@ -12,7 +12,7 @@
 //	count, err := admin.Setup(4)
 //
 // [languages]: https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md
-// [kv.NewMapped]: https://pkg.go.dev/github.com/wasmkeep/wasmkeep/sdks/go/kv#NewMapped
+// [kv.NewMap]: https://pkg.go.dev/github.com/wasmkeep/wasmkeep/sdks/go/kv#NewMap
 package shard
 
 import (
@@ -34,6 +34,9 @@ const (
 	// shard never writes the hint (a caller of an SDK before 0.16 reads any
 	// byte after the version as a malformed refusal).
 	HintHeader = "x-wasmkeep-shard-hint"
+	// VersionHeader is the header of an answer about a key: the map version
+	// of the range that served it.
+	VersionHeader = "wasmkeep-shard-version"
 	// MaxShape is the most entries a map has.
 	MaxShape = directory.MaxEntries
 	// RetryForMs is how long a key request waits out refusals by default
@@ -132,7 +135,7 @@ func AnswerError(status uint16, body []byte) error {
 		}
 		return errorOf(Refused, text)
 	}
-	return errorOf(Call, text)
+	return errorOf(Call, "answered "+strconv.Itoa(int(status))+": "+text)
 }
 
 // ---------------------------------------------------------------- names

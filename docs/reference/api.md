@@ -200,7 +200,7 @@ by its next event, and calling this again is safe.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `storage::delete_self_durable` | `storage.deleteSelfDurable` | not yet | not yet | not yet | not yet |
+| `storage::delete_self_durable` | `storage.deleteSelfDurable` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) |
 
 ### `flush`
 
@@ -223,7 +223,7 @@ bucket, which is how such a class asks for the bucket by name.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `storage::flush` | `storage.flush` | not yet | not yet | not yet | not yet |
+| `storage::flush` | `storage.flush` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) |
 
 ## Interface `alarms`
 
@@ -388,7 +388,7 @@ in `timeout`.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `calls::call_many` | `actors.callMany` | not yet | not yet | not yet | not yet |
+| `calls::call_many` | `actors.callMany` | `actors.call_many` | `wasmkeep.CallMany` | `wk_call_many` | `wk.callMany` |
 
 ## Interface `websockets`
 
@@ -575,7 +575,7 @@ head: func(key: string) -> result<option<blob-info>, blob-error>;
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::head` | `blobs.head` | not yet | not yet | not yet | not yet |
+| `blobs::head` | `blobs.head` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `get`
 
@@ -587,7 +587,7 @@ The whole file, up to 16 MiB (else `too-large`; use `open-read`).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::get` | `blobs.get` | not yet | not yet | not yet | not yet |
+| `blobs::get` | `blobs.get` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `put`
 
@@ -599,7 +599,7 @@ Writes the whole file, up to 16 MiB. Returns once it is durable.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::put` | `blobs.put` | not yet | not yet | not yet | not yet |
+| `blobs::put` | `blobs.put` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `open-read`
 
@@ -614,7 +614,7 @@ when the event ends.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::open_read` | not yet | not yet | not yet | not yet | not yet |
+| `blobs::open_read` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `open-write`
 
@@ -628,7 +628,7 @@ abandoned when the event ends.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::open_write` | not yet | not yet | not yet | not yet | not yet |
+| `blobs::open_write` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `upload.body`
 
@@ -640,7 +640,7 @@ The stream to write the body to; only once.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::Writer (io::Write)` | not yet | not yet | not yet | not yet | not yet |
+| `blobs::Writer (io::Write)` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `upload.finish`
 
@@ -653,7 +653,7 @@ Dropping an upload without `finish` abandons it.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::Writer::finish` | not yet | not yet | not yet | not yet | not yet |
+| `blobs::Writer::finish` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1073) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `delete`
 
@@ -665,7 +665,7 @@ Removes the file if it exists. Durable when it returns.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::delete` | `blobs.delete` | not yet | not yet | not yet | not yet |
+| `blobs::delete` | `blobs.delete` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `list`
 
@@ -681,7 +681,7 @@ key.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::list, blobs::list_all` | `blobs.list, blobs.listAll` | not yet | not yet | not yet | not yet |
+| `blobs::list, blobs::list_all` | `blobs.list, blobs.listAll` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `link-download`
 
@@ -693,7 +693,7 @@ A link a browser downloads the file from, without this code.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::link_download` | `blobs.linkDownload` | not yet | not yet | not yet | not yet |
+| `blobs::link_download` | `blobs.linkDownload` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ### `link-upload`
 
@@ -705,7 +705,7 @@ A link a browser uploads one new file to, without this code.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::link_upload` | `blobs.linkUpload` | not yet | not yet | not yet | not yet |
+| `blobs::link_upload` | `blobs.linkUpload` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1069) |
 
 ## Interface `types`
 
@@ -880,7 +880,7 @@ One statement that returns rows, on a pooled connection.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::query` | `pg.query` | not yet | not yet | not yet | not yet |
+| `pg::query` | `pg.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `exec`
 
@@ -892,7 +892,7 @@ One statement that returns no rows; returns the rows changed.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::exec` | `pg.exec` | not yet | not yet | not yet | not yet |
+| `pg::exec` | `pg.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `batch`
 
@@ -905,7 +905,7 @@ between them: all kept, or none. One outcome per statement.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::batch` | `pg.batch` | not yet | not yet | not yet | not yet |
+| `pg::batch` | `pg.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ## Interface `connect/postgres-transactions`
 
@@ -948,7 +948,7 @@ One statement that returns rows, inside the transaction.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::query` | `Transaction.query` | not yet | not yet | not yet | not yet |
+| `pg::Transaction::query` | `Transaction.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `transaction.exec`
 
@@ -961,7 +961,7 @@ returns the rows changed.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::exec` | `Transaction.exec` | not yet | not yet | not yet | not yet |
+| `pg::Transaction::exec` | `Transaction.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `transaction.commit`
 
@@ -975,7 +975,7 @@ error aborted) means nothing was kept.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::commit` | `Transaction.commit` | not yet | not yet | not yet | not yet |
+| `pg::Transaction::commit` | `Transaction.commit` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `transaction.rollback`
 
@@ -987,7 +987,7 @@ Rolls back, and returns the connection to the pool.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::Transaction::rollback` | `Transaction.rollback` | not yet | not yet | not yet | not yet |
+| `pg::Transaction::rollback` | `Transaction.rollback` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `begin`
 
@@ -1000,7 +1000,7 @@ the wait for a connection and the `BEGIN`.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `pg::begin` | `pg.begin` | not yet | not yet | not yet | not yet |
+| `pg::begin` | `pg.begin` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ## Interface `connect/redis`
 
@@ -1082,7 +1082,7 @@ One command: `["SET", "k", "v", "NX"]`.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::command` | `redis.command` | not yet | not yet | not yet | not yet |
+| `redis::command` | `redis.command` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `pipeline`
 
@@ -1097,7 +1097,7 @@ call before anything is sent.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::pipeline` | `redis.pipeline` | not yet | not yet | not yet | not yet |
+| `redis::pipeline` | `redis.pipeline` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `atomic`
 
@@ -1117,7 +1117,7 @@ the whole block ran or none of it did, never a part.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::atomic` | `redis.atomic` | not yet | not yet | not yet | not yet |
+| `redis::atomic` | `redis.atomic` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ## Interface `connect/mysql`
 
@@ -1227,7 +1227,7 @@ One statement that returns rows, on a pooled connection.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::query` | `mysql.query` | not yet | not yet | not yet | not yet |
+| `mysql::query` | `mysql.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `exec`
 
@@ -1239,7 +1239,7 @@ One statement that returns no rows.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::exec` | `mysql.exec` | not yet | not yet | not yet | not yet |
+| `mysql::exec` | `mysql.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `batch`
 
@@ -1252,7 +1252,7 @@ between them: all kept, or none. One outcome per statement.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::batch` | `mysql.batch` | not yet | not yet | not yet | not yet |
+| `mysql::batch` | `mysql.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ## Interface `connect/nats`
 
@@ -1333,7 +1333,7 @@ payload is `too-large`, and not sent.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `nats::publish` | `nats.publish` | not yet | not yet | not yet | not yet |
+| `nats::publish` | `nats.publish` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ### `request`
 
@@ -1346,7 +1346,7 @@ for the first reply under the timeout (`timeout` if none came).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `nats::request` | `nats.request` | not yet | not yet | not yet | not yet |
+| `nats::request` | `nats.request` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
 
 ## Also available
 
