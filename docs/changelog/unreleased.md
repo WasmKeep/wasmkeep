@@ -21,6 +21,9 @@
 - **A timeout or a limit of 0 for a request out is the default in Rust, TypeScript and Python too:** 10 s
   and 16 MiB. A timeout of 0 failed every request, and a limit of 0 kept nothing of the body in Rust and
   TypeScript: ask for 1 byte where only the status counts.
+- **`Admin::cancel` of a sharded map takes the number of the change,** the one that `split` or `merge` answered or
+  that `status` says, in every SDK. Asked again after an error, it could cancel another change that had begun
+  meanwhile. It answers `false` if that change is not in progress.
 - **A `match` on `shard::Line` needs a last arm `_ => ...`** (Rust, sharded maps). It has the variant `NotCompared`
   more, and it is `#[non_exhaustive]` from now on, so that the next one breaks nothing. In TypeScript, the union has
   the kind `not-compared` more.
@@ -52,11 +55,14 @@
 - One response header that is not valid is left out alone, and logged, in every SDK. In C and Zig all
   headers were lost with it, and in TypeScript and Python the request ended with a `500` after its
   writes.
+**The first three are about sharded maps with classes in TypeScript.** They hold only when every shard of the map runs a
+class built with this version: build and deploy it, and only then restore a part of the map.
+
 - **A shard written in TypeScript no longer deletes rows because its change "has ended".** During a split or
   a merge, the source deletes its rows once the target serves them. It also took the answer that the change had
   ended for that. After a restore or a `repair` it can mean something else: the target's copy is aside, and rows can be
   missing in it. The source now keeps its rows, aside, and ends the change, as a Rust shard does. Since 0.16.0. We
-  know of no way there without a restore. Build the shards' class again to have it.
+  know of no way there without a restore.
 - **A shard written in TypeScript takes no copy for whole once it has begun to delete it.** The copy kept its seal
   until the last batch. A `repair` that came between two batches could open it with rows missing. It now loses the seal
   with the first batch, takes no page, and is copied again, as in Rust. Since 0.16.0.

@@ -10,7 +10,7 @@
  *
  * Administration (open here: put the app's own access check in front of it
  * before exposing it): POST /admin/setup?n=N, /admin/split?lo=L&at=A,
- * /admin/merge?lo=L&keep=left|right, /admin/move?lo=L&at=A, /admin/cancel;
+ * /admin/merge?lo=L&keep=left|right, /admin/move?lo=L&at=A, /admin/cancel?op=N;
  * GET /admin/status (`idle <shards>` or `busy <op>`, then `<shard> <rows>`
  * per shard); POST /admin/check?highest=H and /admin/repair?highest=H (the
  * report's lines, then `clean` (200) or `not clean` (409)).
@@ -154,7 +154,9 @@ static wk_response admin_route(const char *op, const char *query) {
     if (wk_shard_admin_move_boundary(&admin, lo, at, &err)) return wk_reply(200, "ok\n");
   } else if (strcmp(op, "cancel") == 0) {
     bool cancelled;
-    if (wk_shard_admin_cancel(&admin, &cancelled, &err)) return wk_reply(200, "%s\n", cancelled ? "true" : "false");
+    uint64_t change = 0;
+    param(query, "op", &change);
+    if (wk_shard_admin_cancel(&admin, change, &cancelled, &err)) return wk_reply(200, "%s\n", cancelled ? "true" : "false");
   } else if (strcmp(op, "status") == 0) {
     wk_shard_admin_status s;
     if (wk_shard_admin_get_status(&admin, &s, &err)) {

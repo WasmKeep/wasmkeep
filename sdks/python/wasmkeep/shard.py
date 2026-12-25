@@ -1293,11 +1293,13 @@ class Admin:
             if self.io.now_ms() >= deadline:
                 raise ShardError("not-built", "the boundary is still moving; run move_boundary again")
 
-    def cancel(self) -> bool:
-        """Asks the source of the change in progress to cancel it; False if
-        none is in progress."""
+    def cancel(self, op: int) -> bool:
+        """Asks the source of the change `op` (what `split` or `merge`
+        answered, or `status` says) to cancel it; False if it is not in
+        progress. After an error it is not known whether the change is
+        cancelled: call it again."""
         g = self._keeper_status().current
-        if g is None:
+        if g is None or g.op != op:
             return False
         self._call(g.source, "cancel", Writer().u64(g.op).bytes(b"").finish())
         return True

@@ -469,7 +469,10 @@ export class Admin {
                 throw new ShardError('not-built', 'the boundary is still moving; run moveBoundary again');
         }
     }
-    cancel(): boolean { const g = this.keeperStatus().current; if (!g)
+    /** Asks the source of the change `op` (what `split` or `merge` answered, or
+     * `status` says) to cancel it; false if it is not in progress. After an
+     * error it is not known whether the change is cancelled: call it again. */
+    cancel(op: bigint): boolean { const g = this.keeperStatus().current; if (g?.op !== op)
         return false; this.call(g.source, 'cancel', new Writer().u64(g.op).bytes(new Uint8Array()).finish()); return true; }
     split(lo: bigint, at: bigint): bigint {
         const e = this.entries().entries.find(e => e.lo === lo);

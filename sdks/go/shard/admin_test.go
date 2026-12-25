@@ -38,6 +38,8 @@ func fakeAdmin(t *testing.T) (*Admin, *[]string) {
 			return 404, []byte("not a shard path\n"), nil
 		case op == "status":
 			return 200, status, nil
+		case address == "kv/m.0" && op == "cancel":
+			return 200, []byte("cancelling"), nil
 		}
 		t.Fatalf("unexpected call %s %s", address, op)
 		return 0, nil, nil
@@ -54,6 +56,18 @@ func fakeAdmin(t *testing.T) (*Admin, *[]string) {
 		return m, nil
 	}
 	return a.WithIo(io), &calls
+}
+
+// Asked again after an error, a cancel is for that change and no other.
+func TestCancelIsForTheChangeThatItNames(t *testing.T) {
+	a, calls := fakeAdmin(t)
+	if done, err := a.Cancel(6); done || err != nil || !slices.Equal(*calls, []string{"kv/m status"}) {
+		t.Fatalf("another change: %v %v %q", done, err, *calls)
+	}
+	*calls = nil
+	if done, err := a.Cancel(7); !done || err != nil || !slices.Equal(*calls, []string{"kv/m status", "kv/m.0 cancel"}) {
+		t.Fatalf("that change: %v %v %q", done, err, *calls)
+	}
 }
 
 func TestSummaryAsksNoShardAndStatusIsSummarySourceAndSizes(t *testing.T) {

@@ -90,7 +90,7 @@ fn adminRoute(op: []const u8, query: []const u8) wk.Response {
         admin.moveBoundary(lo, at) catch return adminFailed();
         return wk.reply(200, "ok\n", .{});
     } else if (std.mem.eql(u8, op, "cancel")) {
-        const any = admin.cancel() catch return adminFailed();
+        const any = admin.cancel(param(query, "op") orelse 0) catch return adminFailed();
         return wk.reply(200, "{}\n", .{any});
     } else if (std.mem.eql(u8, op, "status")) {
         var s = admin.status() catch return adminFailed();

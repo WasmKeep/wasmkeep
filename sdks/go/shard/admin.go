@@ -236,11 +236,12 @@ func isShardError(err error) bool {
 	return ok
 }
 
-// Cancel asks the source of the change in progress to cancel it; false if
-// none is in progress.
-func (a *Admin) Cancel() (bool, error) {
+// Cancel asks the source of the change op (what Split or Merge answered, or
+// Status says) to cancel it; false if it is not in progress. After an error it
+// is not known whether the change is cancelled: call it again.
+func (a *Admin) Cancel(op uint64) (bool, error) {
 	k, err := a.keeperStatus()
-	if err != nil || k.Current == nil {
+	if err != nil || k.Current == nil || k.Current.Op != op {
 		return false, err
 	}
 	_, err = a.do(k.Current.Source, "cancel", new(wire.Writer).U64(k.Current.Op).Bytes(nil).Finish())

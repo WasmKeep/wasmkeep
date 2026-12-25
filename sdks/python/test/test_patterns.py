@@ -293,6 +293,8 @@ class Shard(unittest.TestCase):
                 return Response(404, b"not a shard path\n")
             if op == "status":
                 return Response(200, Writer().u64(0).u64(0).finish())
+            if (address, op) == ("kv/users.0", "cancel"):
+                return Response(200, b"cancelling")
             raise AssertionError((address, op))
 
         calls = host(answer)
@@ -317,6 +319,12 @@ class Shard(unittest.TestCase):
         self.assertEqual(st.shards, sizes)
         self.assertIsNotNone(st.source)
         self.assertEqual([c[0] for c in calls], ["kv/users", "kv/users.0", "kv/users.0", "kv/users.1"])
+        # A cancel is for the change that it names, and no other.
+        del calls[:]
+        self.assertFalse(admin.cancel(6))
+        self.assertEqual([c[0] for c in calls], ["kv/users"])
+        self.assertTrue(admin.cancel(7))
+        self.assertEqual([c[0] for c in calls], ["kv/users", "kv/users", "kv/users.0"])
 
     def test_a_policy_that_could_flap_is_refused_and_the_status_decodes(self):
         self.assertIsNone(shard.Policy().check())

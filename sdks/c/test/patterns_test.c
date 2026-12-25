@@ -2073,6 +2073,7 @@ static void admin_answer(int index, const call_seen *c, reply *r) {
   else if (strcmp(c->address, "kv/m.0") == 0 && strcmp(op, "inspect") == 0) from = &view_body;
   else if (strcmp(c->address, "kv/m.1") == 0 && strcmp(op, "inspect") == 0) r->status = 404, text_body(r, "not a shard path\n");
   else if (strcmp(op, "status") == 0) from = &status_body;
+  else if (strcmp(c->address, "kv/m.0") == 0 && strcmp(op, "cancel") == 0) text_body(r, "cancelling");
   else r->status = 500;
   if (from)
     for (size_t i = 0; i < from->len; i++) {
@@ -2128,6 +2129,13 @@ static void test_admin_summary_and_status(void) {
   CHECK(wk_shard_admin_source(&a, &st, &err) && st.has_source && fake.count == 2 &&
         strcmp(fake.calls[1].address, "kv/m.0") == 0);
   wk_shard_admin_status_free(&st);
+  /* A cancel is for the change that it names, and no other. */
+  bool cancelled = true;
+  fake_reset(admin_answer, NULL);
+  CHECK(wk_shard_admin_cancel(&a, 6, &cancelled, &err) && !cancelled && fake.count == 1);
+  fake_reset(admin_answer, NULL);
+  CHECK(wk_shard_admin_cancel(&a, 7, &cancelled, &err) && cancelled && fake.count == 2 &&
+        strcmp(fake.calls[1].address, "kv/m.0") == 0);
   fake_reset(admin_answer, NULL);
   CHECK(wk_shard_admin_sizes(&a, &st, &err) && st.shard_count == 2 && st.shards[0].rows == 3 && fake.count == 2);
   wk_shard_admin_status_free(&st);

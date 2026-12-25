@@ -2788,15 +2788,15 @@ bool wk_shard_admin_get_status(const wk_shard_admin *a, wk_shard_admin_status *o
   return true;
 }
 
-bool wk_shard_admin_cancel(const wk_shard_admin *a, bool *cancelled, wk_shard_error *err) {
+bool wk_shard_admin_cancel(const wk_shard_admin *a, uint64_t op, bool *cancelled, wk_shard_error *err) {
   if (cancelled) *cancelled = false;
   if (!wk_shard_names_valid(&a->names)) return shard_invalid(err);
   wk_shard_keeper_status k;
   if (!keeper_status(a, &k, err)) return false;
   bool ok = true;
-  if (k.has_current) {
+  if (k.has_current && k.current.op == op) {
     wk_writer w = {0};
-    wk_write_u64(&w, k.current.op);
+    wk_write_u64(&w, op);
     wk_write_bytes(&w, "", 0);
     ok = admin_send(k.current.source, "cancel", &w, err);
     free(w.ptr);

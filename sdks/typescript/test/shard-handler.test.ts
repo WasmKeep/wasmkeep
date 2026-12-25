@@ -82,7 +82,14 @@ test('mapped client and admin through HTTP wire: setup, routes, split/merge, CAS
         assert.deepEqual(sizes.map(z => z.shard), summary.map.entries.map(e => e.target));
         assert(sizes.every(z => z.rows !== undefined) && sizes.reduce((n, z) => n + z.rows!, 0n) >= 20n);
         assert.deepEqual(admin.status().shards, sizes);
-        assert.equal(admin.cancel(), false);
+        // A cancel is for the change that it names, and no other.
+        const change = admin.split(0n, HALF >> 2n);
+        assert.equal(admin.cancel(change - 1n), false);
+        assert.equal(admin.status().keeper.current!.op, change);
+        assert.equal(admin.cancel(change), true);
+        w.finish();
+        assert.equal(admin.cancel(change), false);
+        assert.equal(admin.entries().entries.length, 4);
         const all = stale.list('w', undefined, 100);
         assert.deepEqual(stale.list('w', all[4], 3), all.slice(5, 8));
     }

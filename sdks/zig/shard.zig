@@ -191,10 +191,12 @@ pub const Admin = struct {
         if (!c.wk_shard_admin_move_boundary(&self.raw, lo, at, &last)) return failed();
     }
 
-    /// Cancels the change in progress; false if none is.
-    pub fn cancel(self: *const Admin) Error!bool {
+    /// Cancels the change `op` (what `split` or `merge` answered, or `status`
+    /// says); false if it is not in progress. After an error it is not known
+    /// whether it is cancelled: call it again.
+    pub fn cancel(self: *const Admin, op: u64) Error!bool {
         var cancelled = false;
-        if (!c.wk_shard_admin_cancel(&self.raw, &cancelled, &last)) return failed();
+        if (!c.wk_shard_admin_cancel(&self.raw, op, &cancelled, &last)) return failed();
         return cancelled;
     }
 
