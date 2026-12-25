@@ -725,6 +725,52 @@ async fn a_replaced_lease_says_so_before_it_ends() {
     }
 }
 
+/// What a waker finds at the moment it is woken: whether the node's lease was still valid.
+struct AtWake {
+    cluster: Arc<Cluster>,
+    valid: std::sync::Mutex<Vec<bool>>,
+}
+
+impl std::task::Wake for AtWake {
+    fn wake(self: Arc<Self>) {
+        self.valid
+            .lock()
+            .unwrap()
+            .push(self.cluster.node_lease_valid());
+    }
+}
+
+/// Whoever waits for this node to lose its id, to stop it, is told once its holds are
+/// dropped: a stop that began before would release them one by one, though a lost lease
+/// releases nothing (ADR 0020, section 1). By a lease write that failed, and by a listing.
+#[tokio::test]
+async fn the_stop_of_a_replaced_lease_begins_once_its_holds_are_dropped() {
+    let by_write = |a: &Cluster| {
+        a.node_lease_lost(wasmkeep_cluster::node_lease::LostCause::Deleted);
+    };
+    let by_listing = |a: &Cluster| {
+        a.heartbeat_reached_bucket(now_ms());
+        let twin = node_lease_body("a", "live", "beef", now_ms());
+        a.check_twin(&[NodeInfo::decode(twin.as_bytes()).unwrap()]);
+    };
+    let ways: [&dyn Fn(&Cluster); 2] = [&by_write, &by_listing];
+    for (way, lose) in ways.into_iter().enumerate() {
+        let a = node("a");
+        a.validity.set_until(Some(now_ms() + 60_000));
+        let woken = Arc::new(AtWake {
+            cluster: Arc::clone(&a),
+            valid: std::sync::Mutex::default(),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut lost = Box::pin(a.identity_lost());
+        assert!(lost.as_mut().poll(&mut context).is_pending());
+        lose(&a);
+        assert_eq!(*woken.valid.lock().unwrap(), [false], "way {way}");
+        assert!(lost.as_mut().poll(&mut context).is_ready());
+    }
+}
+
 fn node(id: &str) -> Arc<Cluster> {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     Cluster::new(

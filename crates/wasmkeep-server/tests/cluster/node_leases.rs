@@ -300,6 +300,11 @@ async fn a_fence_over_a_deleted_heartbeat_frees_its_actors() {
         .await
         .expect("a never noticed");
     stop_listening(a).await;
+    // It released nothing: only the fence frees x.
+    assert_eq!(
+        owner_record(&store, "x").await.unwrap().0.as_deref(),
+        Some("a")
+    );
 
     let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&store), "");
     let fenced_at = std::time::Instant::now();
