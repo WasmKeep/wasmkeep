@@ -8850,6 +8850,35 @@ async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
     assert!(a.node_lease_valid());
 }
 
+/// A node is not ready while it refuses the calls that its peers sign now, whoever its view
+/// shows: a peer may join, or call, before the view has it. The skew is an hour here.
+#[tokio::test]
+async fn a_node_is_not_ready_before_its_floor_has_passed() {
+    let words = "calls that other nodes sign now are still refused after the start";
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let hour = 3_600_000;
+    let left = node_lease_body("a", "released", "beef", now_ms() - 48 * hour);
+    let key = StorePath::from("nodes/a");
+    store.put(&key, left.into_bytes().into()).await.unwrap();
+    let mut config = ClusterConfig::over_one_client("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_millis(hour);
+    config.lease = LeaseConfig::new(3 * hour, 2 * hour, 2_000, hour).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.load_secret().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let why = a.not_ready().expect("ready an hour early");
+        if why == words {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{why}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Alone by a whole listing: all the same.
+    assert!(a.refresh_view(true).await);
+    assert_eq!(a.not_ready(), Some(words));
+}
+
 /// One start of node a under a lease of 2.5 s (ttl plus grace), with the first read `early`
 /// made before: how long after `since` it had its own lease.
 async fn started_after(

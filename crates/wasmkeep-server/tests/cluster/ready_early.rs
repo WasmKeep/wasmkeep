@@ -412,3 +412,62 @@ async fn beside_a_peer_that_does_not_answer_a_node_waits_as_before() {
         );
     }
 }
+
+/// A node that starts at once, over the lease of a stop long ago, beside a live peer: from
+/// the moment it says that it is ready it takes that peer's calls. It refuses those dated
+/// before its start plus the clock skew allowed (3 s here, so that the start itself is much
+/// shorter), since the process before it may have run them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_says_it_is_ready_takes_its_peers_calls() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let start = async |id: &str, dir: &Path| {
+        let left = format!(
+            "wasmkeep-node 3\nreleased beef\n{}\n{id}\nhttp://{id}\n0.0.0\nt/\n\n\nserving\n\n\n",
+            now() - 3_600_000
+        );
+        let key = object_store::path::Path::from(format!("nodes/{id}"));
+        store.put(&key, left.into_bytes().into()).await.unwrap();
+        let node = node_configured(
+            id,
+            dir,
+            &store,
+            Duration::from_secs(60),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(5),
+            "",
+            |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.heartbeat = PERIOD;
+                cluster.lease = LeaseConfig::new(9_000, 5_000, 2_000, 3_000).unwrap();
+            },
+        )
+        .await;
+        node.service.node_id_checked().await.unwrap();
+        node
+    };
+    let b = start("b", dirs[1].path()).await;
+    ready_after(&b, now()).await;
+    let r = send_runnable(b.addr, "GET", "/actor/t/caller/fired", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // b takes a's hello from here on: over TLS, a's own calls depend on that.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let a = start("a", dirs[0].path()).await;
+    ready_after(&a, now()).await;
+    let r = send(a.addr, "POST", "/actor/t/on-a/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"));
+    // Whatever else b may still say of a node it has just met, not this.
+    let call = "/actor/t/caller/call?to=t/on-a&path=%2Fdurable";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = send(b.addr, "POST", call, "").await;
+        assert!(!r.body.contains("before this node started"), "{}", r.body);
+        if r.status == 200 && r.body.trim().ends_with('2') {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{}", r.body);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

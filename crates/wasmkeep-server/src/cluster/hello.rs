@@ -246,6 +246,14 @@ impl Cluster {
         true
     }
 
+    /// Whether a call that a peer signs now may be refused for being signed before this
+    /// process, or this runtime of it, started ([`signing::Seen::floor`]): for the clock
+    /// skew allowed after that, whoever is there to call. A peer whose clock is behind this
+    /// one's is refused for that much longer.
+    pub(super) fn refuses_new_calls(&self) -> bool {
+        !(self.seen.takes_new() && self.seen_control.takes_new())
+    }
+
     /// Whether another node of this app that is not live now wrote its lease within
     /// a day: stopped, fenced or gone quiet.
     fn had_others_lately(&self) -> bool {

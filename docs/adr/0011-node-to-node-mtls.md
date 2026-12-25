@@ -492,7 +492,25 @@ Readiness is asked by whoever sends traffic: a load balancer, a rolling restart.
 - **The witness** (ADR 0046) and **the alarm sweep** (ADR 0009) ask the view and the
   leases, never readiness.
 - **A cluster without TLS has no such wait at all.** Whatever else depended on it
-  would already fail there, and the cross-node suite runs both ways.
+  would already fail there, and the cross-node suite runs both ways. (One thing did, and the
+  start check's 15 s hid it there: the next item.)
+- **The floor for signatures** (added on 2026-12-25). A node refuses every call signed
+  before its runtime began plus the clock skew allowed (1 s): only the process before it could
+  tell whether such a call was used. The 4.5 s covered that second, and a start that waits for
+  nothing over a fast bucket does not, with TLS or without. The refusal stays as it is, and
+  **the node is not ready before that second is over** (and two milliseconds, since dates are
+  whole milliseconds), for each runtime of a process, also one started again in place. A node
+  that is alone waits too: its view cannot rule out a peer that joins, or one whose lease is
+  gone and whose process still calls. So the reason ends once and never comes back.
+
+  The wait is in the readiness and not before the lease, because clients come to a node that says it
+  is ready, and its actors are called from then on. What peers send by themselves earlier does no
+  harm: a placed event that is refused runs at its sender, a take is sent again for 2 s, an alarm
+  stays where it was, a witness call counts as no answer, and a forwarded client request is not
+  signed in this way. **What is left:** an `actors.call`, or a WebSocket handed over by a front, to
+  an actor that this node took before it was ready, or from a peer whose clock is behind this
+  one's by more than has passed since: the caller gets a 503, though the call did not run and
+  could be signed again. The same holds in every version before this one.
 
 Everything else readiness asks stays: the start check, the cluster secret, a valid
 lease, the app's own checks, the disk.

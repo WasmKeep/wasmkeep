@@ -377,6 +377,13 @@ impl Seen {
             .saturating_add(skew)
     }
 
+    /// Whether the floor is behind what is signed `elapsed` after the start, or later: two
+    /// milliseconds past the skew. Signing and judging both cut the clocks to whole
+    /// milliseconds, each at its own moment, which can cost one.
+    fn past_floor(elapsed: Duration, skew: u64) -> bool {
+        elapsed >= Duration::from_millis(skew.saturating_add(2))
+    }
+
     /// The time since the start, and the reading of the wall clock, in this
     /// order: a process that stands still between the two then finds the
     /// floor too high for this once, never too low.
@@ -474,6 +481,14 @@ impl SeenSignatures {
     pub(super) fn peek(&self, mac: [u8; 32], ts: u64, wall: impl FnOnce() -> u64) -> Spent {
         let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
         seen.judge(&mac, ts, seen.read_clocks(wall), self.cap)
+    }
+
+    /// Whether a signature made from now on, by a clock that agrees with this node's, is
+    /// past the start ([`Seen::floor`]) whenever it is judged. Once so, always so.
+    pub(super) fn takes_new(&self) -> bool {
+        let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.started
+            .is_none_or(|(started, skew)| Seen::past_floor(started.elapsed(), skew))
     }
 
     /// Whether `mac`, signed at `ts`, is a replay or from before the start.
@@ -1173,5 +1188,47 @@ impl Cluster {
         } else {
             &self.seen
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At the end of the skew, by the microsecond: what is signed once the floor counts as
+    /// past is taken whenever it is judged, wherever in its millisecond the wall clock was
+    /// at the start. Two milliseconds earlier one of them is refused.
+    #[test]
+    fn what_is_signed_past_the_floor_is_taken_whenever_it_is_judged() {
+        const SKEW_US: u64 = 1_000_000;
+        let seen = Seen {
+            started: Some((std::time::Instant::now(), SKEW_US / 1_000)),
+            ..Seen::default()
+        };
+        let (mut first, mut refused) = (None, None);
+        for start_us in (0..1_000).step_by(37).chain([999]) {
+            let wall_ms = |at_us: u64| 10_000_000 + (start_us + at_us) / 1_000;
+            for signed_us in (SKEW_US - 3_000..SKEW_US + 4_000).step_by(53) {
+                let past = Seen::past_floor(Duration::from_micros(signed_us), SKEW_US / 1_000);
+                if past {
+                    first = Some(first.unwrap_or(signed_us).min(signed_us));
+                }
+                for later_us in [0, 1, 400, 999, 1_000, 1_700, 30_000_000] {
+                    let judged_us = signed_us + later_us;
+                    let clocks = (Duration::from_micros(judged_us), wall_ms(judged_us));
+                    let found = seen.judge(&[1; 32], wall_ms(signed_us), clocks, 10);
+                    if past {
+                        assert_eq!(found, Spent::Fresh, "{start_us} {signed_us} {later_us}");
+                    } else if found == Spent::BeforeStart {
+                        refused = Some(refused.unwrap_or(signed_us).max(signed_us));
+                    }
+                }
+            }
+        }
+        let (first, refused) = (first.unwrap(), refused.unwrap());
+        assert!(
+            refused < first && first - refused < 2_500,
+            "{refused} {first}"
+        );
     }
 }

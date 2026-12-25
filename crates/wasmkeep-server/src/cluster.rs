@@ -2383,6 +2383,13 @@ impl Cluster {
                 return Some("cluster identity not published for a heartbeat period yet");
             }
         }
+        // Nor before it takes a call that a peer signs now. Here and not before
+        // the lease: a client comes to a node that says it is ready, and its
+        // actors are called from then on, while a peer that places an actor on
+        // a node that refuses it runs it itself.
+        if self.refuses_new_calls() {
+            return Some("calls that other nodes sign now are still refused after the start");
+        }
         None
     }
 
