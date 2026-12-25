@@ -981,7 +981,8 @@ a later merge. Export them and compare: versions do not say which write came las
 through the map what only the export has.
 
 **A `repair` that returned an error has not ended. Keep the map held and run it again until it returns and `check` is
-clean.** The same if it timed out, or you stopped it. Between two of its steps two shards can serve one range: only the hold keeps
+clean.** Also if `check` was clean before: its last step, the keeper's counters, can fail. The same if it timed out, or you
+stopped it. Between two of its steps two shards can serve one range: only the hold keeps
 clients away from it. **Call `repair` from an app that is built with an SDK of this version**, whatever the
 shards' class is built with. One of an SDK from 0.17.0 to 0.18.5 that stops there can cost rows, also when it runs again
 and `check` is clean: the node does not change that.
@@ -1000,6 +1001,9 @@ Such a shard goes on as it was at that moment, and serves what another shard ser
 asks for `--accept-old-rows` each time. **Follow all of this, in this order.** Otherwise the map can lose
 acknowledged writes, or a range's only copy, and `check` does not see every case
 ([#835](https://github.com/WasmKeep/wasmkeep/issues/835)):
+
+**With classes in TypeScript, build them with the SDK of 0.19.1 or later and deploy them, and only then restore a part.**
+Three faults that could cost rows after a restore are fixed there, and only between two shards that both have the fix.
 
 1. **Hold the map, and wait 31 s,** as above, with a policy too: hold it before the restore, not after. A call
    already on its way can still arrive, and a held shard obeys it.

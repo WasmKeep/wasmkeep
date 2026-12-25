@@ -40,11 +40,14 @@
   them. The node that holds such writes now brings them into the bucket by itself,
   about a minute after the owner is gone. On 0.19.0, call each actor once that
   `wasmkeep cluster verify` names as waiting.
+**The first three are about sharded maps with classes in TypeScript.** They hold only when every shard of the map runs a
+class built with this version: build and deploy it, and only then restore a part of the map.
+
 - **A shard written in TypeScript no longer deletes rows because its change "has ended".** During a split or
   a merge, the source deletes its rows once the target serves them. It also took the answer that the change had
   ended for that. After a restore or a `repair` it can mean something else: the target's copy is aside, and rows can be
   missing in it. The source now keeps its rows, aside, and ends the change, as a Rust shard does. Since 0.16.0. We
-  know of no way there without a restore. Build the shards' class again to have it.
+  know of no way there without a restore.
 - **A shard written in TypeScript takes no copy for whole once it has begun to delete it.** The copy kept its seal
   until the last batch. A `repair` that came between two batches could open it with rows missing. It now loses the seal
   with the first batch, takes no page, and is copied again, as in Rust. Since 0.16.0.
@@ -52,8 +55,8 @@
   an earlier page had been lost, it did not, and an acknowledged write could be missing in the copy when the source
   deleted its own rows ([#920](https://github.com/WasmKeep/wasmkeep/issues/920), fixed for Rust in 0.19.0).
 - **`Admin::cancel` of a split or a merge answers only once the bucket has it.** It could say `cancelling` while
-  the upload was still on its way. If the shard's node died then, the change went on. It is an error now, and
-  you call it again. In the Rust and the TypeScript shards, since 0.12.0.
+  the upload was still on its way. If the shard's node died then, the change went on. It is an error now: read
+  `status`, and call it again if the change still runs. In the Rust and the TypeScript shards, since 0.12.0.
 - **`Admin::repair` raises the keeper's counters also when `check` is clean.** It left them out if there was nothing
   else to do. A keeper of an SDK before 0.19, or in TypeScript, that had been put back could then give the number of
   a change or of a shard a second time. A Rust keeper of 0.19 is not concerned: it asks for a repair after every

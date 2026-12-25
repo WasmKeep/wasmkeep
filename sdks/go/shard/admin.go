@@ -237,7 +237,9 @@ func isShardError(err error) bool {
 }
 
 // Cancel asks the source of the change in progress to cancel it; false if
-// none is in progress.
+// none is in progress. After an error it is not known whether the change is
+// cancelled: read Status before you call it again. The second call is for the
+// change that is in progress then, which can be another.
 func (a *Admin) Cancel() (bool, error) {
 	k, err := a.keeperStatus()
 	if err != nil || k.Current == nil {

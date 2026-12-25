@@ -712,7 +712,10 @@ bool wk_shard_admin_merge(const wk_shard_admin *a, uint64_t lo, bool keep_right,
  * did not finish in this call's time. */
 bool wk_shard_admin_move_boundary(const wk_shard_admin *a, uint64_t lo, uint64_t at, wk_shard_error *err);
 /* Asks the source of the change in progress to cancel it; *cancelled
- * (may be NULL) false if none is in progress. */
+ * (may be NULL) false if none is in progress. After an error it is not known
+ * whether the change is cancelled: call wk_shard_admin_get_status before you
+ * call it again. The second call is for the change that is in progress then,
+ * which can be another. */
 bool wk_shard_admin_cancel(const wk_shard_admin *a, bool *cancelled, wk_shard_error *err);
 /* Reads the keeper, the map and the keeper's policy: no call to a shard,
  * so it stays cheap to poll while the shards are loaded or copying. */

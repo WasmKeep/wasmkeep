@@ -1295,7 +1295,9 @@ class Admin:
 
     def cancel(self) -> bool:
         """Asks the source of the change in progress to cancel it; False if
-        none is in progress."""
+        none is in progress. After an error it is not known whether the change
+        is cancelled: read `status` before you call it again. The second call
+        is for the change that is in progress then, which can be another."""
         g = self._keeper_status().current
         if g is None:
             return False
