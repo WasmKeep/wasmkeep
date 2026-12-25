@@ -244,8 +244,12 @@ stop ended after its 12 s with three uploads left, which the witness still held,
 up, as it takes every actor that waits for that node. One round was void too, so that only
 9 of the last kind were valid.
 
-The 30 rounds run again, by the same gates, on the published 0.19.0, with two corrections
-to `pairs.py`:
+The 30 rounds run again, by the same gates, on the published 0.19.0
+(`wasmkeep-0.19.0-x86_64-unknown-linux-gnu.tar.gz`, SHA-256
+`36de51f0e8386e6d52daf179e495d0c2ebd8c604cf012afcabb8589300ab3a29`, as in its
+`SHA256SUMS`; the `wasmkeep` in it
+`047be106c2ea0823c49054307cebfb41c5d413b3aa10d624ad91fc2db5c531c7`; guests from
+the source of `d9c63129`), with two corrections to `pairs.py`:
 
 - A loss is accepted for the actors of the round that lost both nodes, by name, and no
   longer for a node.
@@ -263,8 +267,8 @@ batched and no `peer-held` actors had been there for longer than the retention, 
 node had lost its lease while the bucket was in trouble. The gates allow one more run.
 
 - **On the published file**: the release's `wasmkeep` 0.19.0 for x86_64 Linux, checked
-  against its `SHA256SUMS`. Its SHA-256 is added here before the run. So this cell tests
-  what people download.
+  against its `SHA256SUMS`, the same file as in the second rounds. So this cell tests what
+  people download.
 - The same list, load and rules, alone, after the second run of Starts and the measurement
   of the deletes. It has the driver of the second run of Starts, so line
   6 is judged as there, and no flush that is to be cut begins around its one clean stop.
