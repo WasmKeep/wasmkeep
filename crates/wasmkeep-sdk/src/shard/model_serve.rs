@@ -2666,6 +2666,81 @@ fn a_list_is_accepted_once() {
         "the map's shard put back, and nobody was told"
     );
 }
+/// A merge is running, its source fenced, and the directory and the shard that
+/// receives are put back to before the split. The operator is shown the source's rows,
+/// does not accept them, and lifts the hold: nobody serves the old rows then, since the
+/// repair had taken no step. In 0.19.0 and 0.19.1 it had confirmed the keeper first.
+#[test]
+fn an_operator_who_stops_at_the_list_has_no_old_rows_served() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::Back);
+    let before = &film.frames[0];
+    let at = |f: &Frame| {
+        let row = restored_with(small(), 7, f, &[]).change_row("kv/m.1")?;
+        (row.side == change::Side::Source).then_some(row.step)
+    };
+    // Sealed, the plan that follows is refused: the target serves again, and has never
+    // heard of the change.
+    for (step, keeper) in [Step::Closed, Step::Sealed]
+        .into_iter()
+        .flat_map(|s| [(s, false), (s, true)])
+    {
+        let now = film.frames.iter().find(|f| at(f) == Some(step)).unwrap();
+        let mut back = vec![("kv/m.0", before), ("directory", before)];
+        back.extend(keeper.then_some((KEEPER, before)));
+        let w = restored_with(small(), 7, now, &back);
+        w.set_hold(Some("m"));
+        let mut io = super::repairs::io_of(&w);
+        let r = crate::shard::repair::run(&Names::new("kv", "m"), &mut io, &[]);
+        let steps = io.steps.clone();
+        w.set_hold(None);
+        runs_all(&w, 60);
+        let (here, there) = (w.held_by("kv/m.0"), w.held_by("kv/m.1"));
+        let old = there.iter().filter(|(k, (version, _))| {
+            let read = asked(&w, "kv/m.0", k, KeyOp::Get);
+            read.is_ok_and(|r| r.0 == 200) && here.get(*k).is_some_and(|h| h.0 < *version)
+        });
+        let old: Vec<_> = old.map(|(k, _)| String::from_utf8_lossy(k)).collect();
+        let context = format!("{step:?}, keeper back {keeper}, {steps:?}");
+        assert!(old.is_empty(), "read old, {context}: {old:?}");
+        let Err(Error::Newer(list, _)) = r else {
+            panic!("no list, {context}: {r:?}")
+        };
+        assert_eq!((list[0].shard, list[0].named), (1, 0), "{context}");
+        assert!(steps.is_empty(), "{context}");
+        // The list accepted, the repair goes on as ever.
+        let end = repair_and_lift(&w);
+        if step == Step::Closed {
+            assert!(end.starts_with("ok") && all_served(&w), "{context}: {end}");
+        }
+    }
+}
+/// A split is over, and both its shards are put back to before it: the source has every
+/// row, and the map names the target, which has none. An operator who stops at the list
+/// has nobody read those keys as absent.
+#[test]
+fn an_operator_who_stops_at_the_list_has_no_key_read_as_absent() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let (last, before) = (film.frames.last().unwrap(), &film.frames[0]);
+    let back = [("kv/m.0", before), ("kv/m.1", before)];
+    let w = restored_with(small(), 7, last, &back);
+    w.put_back(KEEPER, &last.buckets[KEEPER]);
+    w.set_hold(Some("m"));
+    let mut io = super::repairs::io_of(&w);
+    let r = crate::shard::repair::run(&Names::new("kv", "m"), &mut io, &[]);
+    let steps = io.steps.clone();
+    w.set_hold(None);
+    runs_all(&w, 60);
+    let has = w.held_by("kv/m.0");
+    let absent = has.keys().filter(|k| {
+        let read = asked(&w, "kv/m.1", k, KeyOp::Get);
+        directory::point(k) >= HALF && read.is_ok_and(|r| r.0 == 404)
+    });
+    assert_eq!(absent.count(), 0, "read as absent, {steps:?}");
+    assert!(matches!(r, Err(Error::Newer(..))), "{steps:?}: {r:?}");
+    assert!(steps.is_empty(), "{steps:?}");
+}
 /// The keeper put back between a repair's reading and its first step.
 #[test]
 fn a_raise_is_for_the_keeper_that_was_read() {

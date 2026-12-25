@@ -225,10 +225,10 @@ fn world_at(
 
 /// The repair's loop over the model: `check` through the handlers, each
 /// step a call, each wait one alarm with the invariant after it.
-struct Io<'w> {
+pub(super) struct Io<'w> {
     w: &'w World,
     waits: usize,
-    steps: Vec<String>,
+    pub(super) steps: Vec<String>,
     /// The ranges after the restore: a repair never has two shards serve a
     /// point that one served then.
     baseline: Ranges,
@@ -247,9 +247,25 @@ impl Io<'_> {
 fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
     let names = Names::new("kv", "m");
     let mut accepted: Vec<newer::Newer> = Vec::new();
+    let unconfirmed = |w: &World| {
+        let keeper = w.report(Some(w.highest())).keeper;
+        keeper.is_some_and(|k| k.unconfirmed)
+    };
+    let (first, parts) = (unconfirmed(io.w), io.w.incarnations());
     for _ in 0..6 {
         match repair::run(&names, io, &accepted) {
-            Err(Error::Newer(list, _)) => accepted.extend(list),
+            Err(Error::Newer(list, _)) => {
+                // Once the keeper is confirmed, the shards serve what the map gives
+                // them: what they stand beside was shown before that.
+                let confirmed = first && io.steps.iter().any(|s| s.starts_with("raise"));
+                assert!(
+                    !confirmed || parts != io.w.incarnations(),
+                    "SHOWN AFTER THE KEEPER WAS CONFIRMED: {list:?} after {:?}",
+                    io.steps
+                );
+                io.w.accepted.borrow_mut().extend(list.clone());
+                accepted.extend(list);
+            }
             Ok(r) => {
                 // An SDK before 0.19 cannot compare: the advice says so instead.
                 if r.clean() && io.w.lives.get() && io.w.older.borrow().is_empty() {
@@ -265,6 +281,12 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
     panic!("the list never ends: {accepted:?}")
 }
 impl World {
+    /// Which part has been put back how often.
+    fn incarnations(&self) -> Vec<(u64, u64)> {
+        let of = |a: &RefCell<Actor>| (a.borrow().scope, a.borrow().restores);
+        let dir = (0, self.dir_restores.get());
+        self.actors.values().map(of).chain([dir]).collect()
+    }
     /// After a repair that ended clean: a row that the map's shard lacks, or has
     /// under a lower number, or the same with another value, is on a shard that a
     /// list has named, or travels in a change; or a client deleted it.
@@ -558,6 +580,15 @@ pub(super) fn stops_for(w: &World) -> usize {
             list.len()
         }
         r => r.map(|_| 0).unwrap(),
+    }
+}
+pub(super) fn io_of(w: &World) -> Io<'_> {
+    Io {
+        w,
+        waits: 0,
+        moved_pages: 0,
+        steps: vec![],
+        baseline: ranges_of(w),
     }
 }
 /// The first plan's steps, once: what a repair does before anything else runs.
