@@ -122,6 +122,8 @@ REVIEWED_PATHS = {
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},
     "docs/benchmarks.md": {"/work"},
     "docs/concepts.md": {"/history?limit=20"},
+    # A route of the examples of a sharded map.
+    "docs/kv-and-queues.md": {"/setup"},
     "docs/deploy/three-nodes.md": {"/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache"},
     "docs/deploy/front-door.md": {"/actor"},
     "docs/deploy/single-node.md": {
