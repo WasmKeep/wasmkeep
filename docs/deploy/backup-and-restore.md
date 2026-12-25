@@ -926,6 +926,12 @@ or the TypeScript `Admin` for that map.
    change and deletes nothing, but for a move `repair` started. `status`,
    `check`, `repair` and the calls of a change between shards are still
    served.
+
+   **If the app has a project file, set the hold there:** `config = "hold.env"` under `[classes.kv]`. A deploy from
+   `wasmkeep.toml` takes away what the file does not name, a hold that was set with `--no-project --config` too, and
+   the shards then take writes in the middle of a repair. Or stop every automatic deploy until the map is clean and
+   the hold is lifted.
+
    Wait 31 s after the deploy.
 2. **Restore,** one part or several, each to a moment after the last split or merge that it was in (the
    keeper's `status` lists the last 64):
