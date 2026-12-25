@@ -804,6 +804,17 @@ impl AppRef {
         if let Some((current, _, _)) = &base {
             manifest.previous = follows.unwrap_or_else(|| Some(current.version.clone()));
         }
+        // No node, and no later command, reads a larger one: `current` would name a
+        // version that nothing loads.
+        let size = manifest.format().len();
+        if size > super::MAX_MANIFEST {
+            return Err(DeployError::Refused(format!(
+                "{}: this version's manifest would take {size} bytes, and a node reads 1 MiB at \
+                 most: give it fewer or shorter required names, classes or rules. Nothing was \
+                 written",
+                self.name()
+            )));
+        }
         if !unchanged {
             if read.is_none() {
                 self.check_first_readers(&manifest).await?;
