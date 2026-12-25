@@ -7,8 +7,7 @@ RUN_DIR holds what tenures.sh leaves, and each node's events-[abc].jsonl and
 node-[abc].log. --retention judges whether the tenures were old: at each kill, and
 at the clean stop, at least 10 actors of each write mode held for longer than that,
 with a snapshot taken in the tenure and nothing left of its first minute.
---quick-starts asks for at least N starts right after a clean stop, and judges that
-they waited for nothing. Prints a line per gate, validity condition and number, as
+--quick-starts asks for at least N starts right after a clean stop that was complete. Prints a line per gate, validity condition and number, as
 check.py does. Exit 0: every gate passed and the cell is valid; 1: a gate failed;
 3: no gate failed, but the cell is void. Standard library only.
 """
@@ -158,6 +157,9 @@ def judge(run, retention, deaths, quick):
 
     for class_ in ("t", "tb"):
         problems, told, cut = flushes(run / "logs" / f"{class_}.log", class_, {"bucket at once": read / "bucket1", **folders})
+        if class_ == "t":
+            # A strict actor is given up when its flush is cut: the client gets an error.
+            cut = sum(1 for _, line in check.logged(run, "an upload was interrupted") if "actor=t/f" in line)
         verdict.gate(f"flush in {class_}: what it said is durable", not problems, "; ".join(problems[:5]) or f"{told} answers")
         verdict.valid(f"flush in {class_}: answers, and flushes cut", told > 0 and cut > 0, f"{told} answers, {cut} cut")
         metric(f"tenures/flush_{class_}/answers", told)
@@ -181,23 +183,34 @@ def judge(run, retention, deaths, quick):
     verdict.gate("every start ready within 120 s", not late, str(late) if late else "all")
     verdict.valid("run not cut short", not (run / "stopped").exists(), "whole" if not (run / "stopped").exists() else (run / "stopped").read_text(encoding="utf-8").strip())
 
-    # What each start came after: (node, "stop" or "kill", seconds until ready).
+    # Each start: after what, and whether the node had to wait out its earlier lease.
+    unfinished = [(node, moment(line.split()[0])) for node, line in check.logged(run, "the stop was not complete")]
     after, starts = {}, []
     for a in actions:
+        at = a["at_ms"] / 1000
         if a["what"] in ("stop", "kill"):
-            after[a["node"]] = a["what"]
-        elif a["what"] == "ready":
-            starts.append((a["node"], after.get(a["node"]), max(a["seconds"].values())))
-    for how in ("stop", "kill"):
-        took = [s for _, h, s in starts if h == how]
-        if took:
-            print(f"starts after a {how}: ready after {', '.join(f'{s:.1f}' for s in took)} s")
-            metric(f"tenures/start_after_{how}_max", round(max(took) * 1e9), "ns")
+            after[a["node"]] = (a["what"], at)
+        elif a["what"] == "start" and a["node"] in after:
+            how, down = after[a["node"]]
+            if how == "stop" and any(n == a["node"] and down - 2 < t < at + 2 for n, t in unfinished):
+                how = "stop that was not complete"
+            elif at - down > 5 and how == "kill":
+                how = "kill, a while later"
+            after[a["node"]] = (how, at)
+        elif a["what"] == "ready" and a["node"] in after:
+            starts.append((a["node"], after[a["node"]][0], max(a["seconds"].values())))
+    for how in sorted({h for _, h, _ in starts}):
+        print(f"starts after a {how}: ready after {', '.join(f'{s:.1f}' for _, h, s in starts if h == how)} s")
+    clean = [s for _, h, s in starts if h == "stop"]
+    slow = [s for s in clean if s > WAITED]
+    verdict.gate("a start after a complete stop waits for nothing", not slow, f"over {WAITED} s: {slow}" if slow else f"{len(clean)} starts, all ready within {WAITED} s")
+    owed = [(n, h, s) for n, h, s in starts if h in ("kill", "stop that was not complete")]
+    early = [x for x in owed if x[2] <= WAITED]
+    verdict.gate("a start at once after a kill, or a stop that was not complete, waits", not early, str(early) if early else f"{len(owed)} starts, none ready within {WAITED} s")
     if quick:
-        clean = [(n, s) for n, h, s in starts if h == "stop"]
-        slow = [x for x in clean if x[1] > WAITED]
-        verdict.valid("starts right after a clean stop", len(clean) >= quick, f"{len(clean)}, {quick} wanted")
-        verdict.gate("a start after a clean stop waits for nothing", not slow, f"over {WAITED} s: {slow}" if slow else f"all {len(clean)} ready within {WAITED} s")
+        verdict.valid("starts right after a complete stop", len(clean) >= quick, f"{len(clean)}, {quick} wanted")
+    if clean:
+        metric("tenures/start_after_stop_max", round(max(clean) * 1e9), "ns")
 
     used = collections.Counter()
     last = {}

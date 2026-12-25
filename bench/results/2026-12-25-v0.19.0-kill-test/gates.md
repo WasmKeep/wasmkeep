@@ -93,8 +93,10 @@ cause is looked for, and the failure is published with the rest.
 5. **No restore replays more than 128 segments**, in any mode. A snapshot is due every
    64, and it is taken beside the writes, so a few more than 64 can be right. Every
    restore over 64 is counted and reported with its actor.
-6. **A start right after a clean stop waits for nothing** (Starts): each is ready within
-   10 s. One that waited out a lease would need 15.
+6. **A start waits when it must, and only then.** After a clean stop that was complete, the
+   node is ready within 10 s; one that waits out its earlier lease needs 15. A start at once
+   after SIGKILL, or after a stop that the node's log calls not complete, is **not** ready
+   within 10 s: something the earlier process sent may still arrive.
 7. `cluster verify --deep` finds nothing wrong, and whatever it calls whole answered.
 8. **No node stops by itself**, and each is ready within 120 s of any start.
 9. Many deaths: the soak harness's own checks too, as on 0.18.2 (no lost write, no value
@@ -116,7 +118,10 @@ what, how long the slowest restore took, how many objects were read early and us
   each write mode must have been held for longer than the retention, with a snapshot
   taken in that tenure and nothing left of its first minute.
 - No restore in one of the three modes; no object read early and used in a takeover; no
-  flush answered in `t` or in `tb`, or none cut with "not durable".
+  flush answered in `t` or in `tb`, or none cut in its upload: `tb` answers "not durable"
+  then, `t` is given up, which the node logs.
+- Starts: fewer than 8 of its 14 clean stops complete. A stop gives an event 20 s, and one
+  whose flush is on its way then leaves it unfinished, as documented.
 - Many deaths, and a node and its witness: as in their earlier gates.
 
 A void cell is run again at most once, and both are listed.
@@ -131,6 +136,9 @@ A void cell is run again at most once, and both are listed.
   before the release.
 - **As shipped, the clean stop costs 75 minutes more**, since after its kill a node holds
   nothing old.
+- **Line 6 has two sides.** In a trial one start after a clean stop took 15 s: a flush was
+  still being uploaded when the stop's time was up, the node logged that the stop was not
+  complete, and the next one waited, as it should.
 - **The flushes are in both classes.** The fault that 0.19 fixes there was in a strict
   one, and showed when a flush that wrote nothing itself answered for a write that a cut
   one had lost.
@@ -147,7 +155,11 @@ A void cell is run again at most once, and both are listed.
 
 ## Before the servers
 
-Tried on one workstation, with a bucket behind a delay of 15 ms: a short cell with a stop,
-two kills after a start, a stop of all three nodes and two kills. And the checkers can
-fail: `bench/test_tenures_check.py` breaks each line in turn, and
+Each kind of cell was tried on one workstation, short, with a bucket behind a delay of
+15 ms: stops and kills after a start and a stop of all three nodes; tenures older than a
+retention of 120 s; three rounds of a node and its witness; two deaths under the load of
+many deaths. Every line held in the last three, on real output. (In the three rounds no
+acknowledged write was lost, so they showed that the tools work and nothing about a loss.)
+And the checkers can fail: two acknowledged writes taken out of a copy of
+such a run were both reported, `bench/test_tenures_check.py` breaks each line in turn, and
 `bench/test_pairs_check.py` does it for the rounds.

@@ -184,17 +184,22 @@ def seconds(text):
     return float(number) * {"s": 1, "ms": 1e-3, "µs": 1e-6, "ns": 1e-9}[unit]
 
 
+def logged(run, what):
+    """(node, line) for every line of the nodes' logs with these words in it."""
+    for node in "abc":
+        with open(run / f"node-{node}.log", encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if what in line:
+                    yield node, re.sub(r"\x1b\[[\d;]*m", "", line)
+
+
 def restores(run):
     """Every restore of an acquired actor that the nodes logged."""
     out = []
-    for node in "abc":
-        text = re.sub(r"\x1b\[[\d;]*m", "", (run / f"node-{node}.log").read_text(encoding="utf-8", errors="replace"))
-        for line in text.splitlines():
-            if "restored the acquired actor" not in line:
-                continue
-            found = dict(re.findall(r"(\w+)=\"?([^\s\"]+)", line))
-            out.append({"node": node, "actor": found["actor"].removeprefix("default/"), "segments": int(found["segments"]),
-                        "seconds": seconds(found["elapsed"])})
+    for node, line in logged(run, "restored the acquired actor"):
+        found = dict(re.findall(r"(\w+)=\"?([^\s\"]+)", line))
+        out.append({"node": node, "actor": found["actor"].removeprefix("default/"), "segments": int(found["segments"]),
+                    "seconds": seconds(found["elapsed"])})
     return out
 
 

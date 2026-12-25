@@ -53,14 +53,14 @@ def cell(run):
         for folder in ("bucket1", "nodes/a", "nodes/b", "nodes/c", "bucket2"):
             (run / "read" / folder / class_).mkdir()
             (run / "read" / folder / class_ / "f0.txt").write_text("durable 0\nplain 3\nfired 0\n")
-    (run / "node-a.log").write_text("")
+    (run / "node-a.log").write_text("2027-01-15T08:00:00Z WARN replication failed; giving the actor up app=kill/main actor=t/f0 reason=an upload was interrupted\n")
     (run / "node-b.log").write_text("\n".join(restored) + "\n")
     (run / "node-c.log").write_text("")
     for node in "abc":
         (run / f"events-{node}.jsonl").write_text('{"at_ms": 1, "event": "start", "pid": 1}\n')
     (run / "verify.log").write_text("fine\nverify-exit=0\n")
     actions = [("begin", {"action": "kill a"}), ("kill", {"node": "a"}), ("kill done", {"node": "a", "said": "kill 1, exit -9"}),
-               ("ready", {"node": "a", "seconds": {"kill/main": 16.0}}), ("stop", {"node": "b"}),
+               ("start", {"node": "a"}), ("ready", {"node": "a", "seconds": {"kill/main": 16.0}}), ("stop", {"node": "b"}), ("start", {"node": "b"}),
                ("ready", {"node": "b", "seconds": {"kill/main": 4.0}}), ("end", {"action": "kill a"}),
                ("early", {"nodes": {"a": {"read": 0}, "b": {"read": 9, "used": 8}, "c": "TimeoutError"}})]
     (run / "actions.jsonl").write_text("".join(json.dumps({"at_ms": (KILL + n) * 1000, "what": w, **more}) + "\n" for n, (w, more) in enumerate(actions)))
@@ -134,7 +134,17 @@ class TenuresCheck(unittest.TestCase):
 
     def test_a_start_that_waited(self):
         failed, _ = self.judged(("actions.jsonl", "4.0", "15.2"))
-        self.assertEqual(failed, ["a start after a clean stop waits for nothing"])
+        self.assertEqual(failed, ["a start after a complete stop waits for nothing"])
+
+    def test_a_stop_that_was_not_complete(self):
+        said = f'{iso(KILL + 5)} INFO the stop was not complete: a node started again waits\n'
+        failed, void = self.judged(("node-b.log", "INFO wasmkeep", said + "INFO wasmkeep"), ("actions.jsonl", "4.0", "15.2"))
+        self.assertEqual((failed, void), ([], ["starts right after a complete stop"]))
+        waits = ["a start at once after a kill, or a stop that was not complete, waits"]
+        failed, _ = self.judged(("node-b.log", "INFO wasmkeep", said + "INFO wasmkeep"))
+        self.assertEqual(failed, waits)
+        failed, _ = self.judged(("actions.jsonl", "16.0", "2.0"))
+        self.assertEqual(failed, waits)
 
     def test_a_node_that_ended_by_itself(self):
         failed, _ = self.judged(("events-c.jsonl", '"start"', '"exit-unasked"'))
@@ -154,7 +164,7 @@ class TenuresCheck(unittest.TestCase):
         self.assertEqual((verdict.failed, verdict.void), ([], ["old tenures, action 1 on a"]))
 
     def test_no_event_cut_makes_the_cell_void(self):
-        _, void = self.judged(("logs/t.log", "http-200:err:not_durable:_still_uploading", "http-500:actor_error"))
+        _, void = self.judged(("node-a.log", "interrupted", "fine"))
         self.assertEqual(void, ["flush in t: answers, and flushes cut"])
 
 
