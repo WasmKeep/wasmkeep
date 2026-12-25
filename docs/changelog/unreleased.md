@@ -40,3 +40,8 @@
   them. The node that holds such writes now brings them into the bucket by itself,
   about a minute after the owner is gone. On 0.19.0, call each actor once that
   `wasmkeep cluster verify` names as waiting.
+- **A shard written in TypeScript no longer deletes rows because its change "has ended".** During a split or
+  a merge, the source deletes its rows once the target serves them. It also took the answer that the change had
+  ended for that. After a restore or a `repair` it can mean something else: the target's copy is aside, and rows can be
+  missing in it. The source now keeps its rows, aside, and ends the change, as a Rust shard does. Since 0.16.0. We
+  know of no way there without a restore. Build the shards' class again to have it.

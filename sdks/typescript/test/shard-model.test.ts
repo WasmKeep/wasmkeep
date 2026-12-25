@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { World, HALF, KEEPER, Rng, type Fate } from './shard-model';
 import { loadChange, saveChange, rangesIn, admitIn, recordDelta, pt, heldIn, wakeIfLost } from '../src/shard-node';
-import { decodePage, decodeProgress, encodeProgress, encodeAsk, decodeShardStatus, decodeKeeperStatus, parseRefusal, defaultConfig, u64s, Names, type Ask } from '../src/shard-state';
+import { decodePage, decodeProgress, encodeProgress, encodeAsk, decodeShardStatus, decodeKeeperStatus, parseRefusal, defaultConfig, u64s, one, Names, type Ask } from '../src/shard-state';
 import { analyze, decodeShardView, lineText } from '../src/shard-restore';
 import { KvStore, keyRequest, listRequest, onAlarmWith } from '../src/kv-mapped';
+import { encodeStep, type RepairStep } from '../src/shard-repair';
 import { decodeListing } from '../src/kv-map-client';
 import { Writer, Reader, toBytes, hex } from '../src/wire';
 import { point, lookup } from '../src/directory-state';
@@ -320,8 +321,89 @@ test('a retried done is answered only once the end is in the bucket', () => {
         assert.equal(w.deliver(source, target, 'done', op).status, 200);
         w.restart(target);
         assert.equal(loadChange(w.env(target)), undefined, 'the restored target holds it');
-        w.finish();
+        // The source did not send that `done`: it has not cleaned. It deletes
+        // nothing on an end it did not ask for, and the change is over.
+        keptAside(w, source, rowsOf(w, source));
         assert.equal(w.directory.map.entries.length, 2);
+    }
+    finally {
+        w.close();
+    }
+});
+const names = new Names('kv', 'm');
+const rowsOf = (w: World, name: string): string[] => w.env(name).query('SELECT key, version FROM wasmkeep_shard_kv ORDER BY key').map(r => `${hex(r[0] as Uint8Array)} ${r[1]}`);
+/** The change ends with every row that the source had then, its range aside. */
+function keptAside(w: World, source: string, had: string[]): void {
+    for (let i = 0; i < 2000 && w.step(); i++) { /* settle */ }
+    assert.deepEqual(rowsOf(w, source), had, 'the source deleted rows');
+    assert.equal(loadChange(w.env(source)), undefined, 'the source still changes');
+    assert(rangesIn(w.env(source))[0].some(r => r.lo === HALF && r.state === 'aside'));
+    assert.equal(decodeKeeperStatus(w.deliver('driver/main', KEEPER, 'status', new Uint8Array()).body).current, undefined);
+    assert(new TextDecoder().decode(w.deliver('driver/main', source, 'status', new Uint8Array()).body).includes('not cleaned'));
+}
+/** The target ends the change with its copy aside, as a repair of 0.18.5 did
+ * before it was cut off; or it was put back to after its end. */
+for (const step of ['sealed', 'cleaning'] as const)
+    test(`a ${step} source whose target ended the change deletes nothing on that`, () => {
+        const w = new World(104, 24);
+        w.config = { ...w.config, cleanRows: 2 };
+        try {
+            const source = w.start(split), rows = () => rowsOf(w, source);
+            const all = rows().length;
+            let batches = 0;
+            w.script = (_f, _t, op) => op === 'commit' && step === 'sealed' ? 'before' : 'deliver';
+            const there = () => loadChange(w.env(source))?.step === step && (step === 'sealed' || rows().length < all);
+            for (; !there() && batches < 2000; batches++)
+                w.step();
+            assert(there(), step);
+            const target = names.shard(1), row = loadChange(w.env(target))!;
+            w.hold = 'm';
+            const end: RepairStep = row.step === 'open' ? { kind: 'end-target', shard: 1n, op: row.op! } : { kind: 'aside', shard: 1n, lo: row.lo, hi: row.hi, op: row.op! };
+            assert.equal(w.deliver('driver/main', target, 'repair', encodeStep(end)!).status, 200);
+            w.hold = undefined;
+            w.script = undefined;
+            keptAside(w, source, rows());
+        }
+        finally {
+            w.close();
+        }
+    });
+test('a change whose answers were lost, each once, ends with its rows moved', () => {
+    for (const lost of ['open', 'done', 'end', 'commit', 'page']) {
+        const w = new World(105, 24);
+        try {
+            const source = w.start(split);
+            let left = 2;
+            w.script = (_f, _t, op) => op === lost && left > 0 ? (left--, 'after') : 'deliver';
+            for (let i = 0; i < 2000 && w.step(); i++) { /* to the end */ }
+            assert.equal(left, 0, lost);
+            w.finish();
+            assert(!rangesIn(w.env(source))[0].some(r => r.state === 'aside'), lost);
+        }
+        finally {
+            w.close();
+        }
+    }
+});
+test('a target opens only the copy that the source names, and any of a source before 0.19', () => {
+    const w = new World(106, 24);
+    try {
+        const source = w.start(split);
+        w.script = (_f, _t, op) => op === 'open' ? 'before' : 'deliver';
+        for (let i = 0; i < 2000 && loadChange(w.env(source))?.step !== 'committed'; i++)
+            w.step();
+        const r = loadChange(w.env(source))!, [target, op] = [r.peer!, r.op!];
+        const old = () => new Writer().u64(op).u64(r.round).u64(r.version!);
+        const of = (id: Uint8Array) => old().u64(r.lo).u64(0).u64(0).bytes(id).finish();
+        const ask = (body: Uint8Array) => { const a = w.deliver(source, target, 'open', body); return `${a.status} ${new TextDecoder().decode(a.body)}`; };
+        assert(ask(of(new Uint8Array(16))).startsWith("409 not sealed by that copy's last page"));
+        assert(ask(old().finish()).startsWith('200'));
+        assert(ask(of(new Uint8Array(16))).startsWith('409 other:'));
+        assert(ask(of(loadChange(w.env(target))!.lastId)).startsWith('200'));
+        // What this source adds is nothing to a target before 0.19.
+        assert.deepEqual(one(of(new Uint8Array(16)), 3), [op, r.round, r.version]);
+        w.script = undefined;
+        w.finish();
     }
     finally {
         w.close();
