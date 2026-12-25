@@ -6,6 +6,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Upgrade soon if you run a cluster: after an event was cut at one exact moment, a later `flush` could say that everything is durable though that event's writes were not in the bucket. A failover then lost them. Classes with strict writes, the default. We know of no case outside our tests.
+- Nothing else changes, and there is nothing to do but upgrade.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.18.6 (2026-12-25)

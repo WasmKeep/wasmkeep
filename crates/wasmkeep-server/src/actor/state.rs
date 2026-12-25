@@ -1490,26 +1490,10 @@ impl ActorState {
         // actor up here, as a failed inline upload does.
         replica.settle_peer();
         if replica.failed().is_none() {
-            let mut attempt = 0;
-            let captured = loop {
-                let captured = with_db(&mut live.store, |db| db.take_changes()).await;
-                if let Ok(Err(e)) = &captured
-                    && let Some(wait) = capture_retry(attempt, e)
-                {
-                    attempt += 1;
-                    tokio::time::sleep(wait).await;
-                    continue;
-                }
-                break captured;
-            };
-            match captured {
-                Ok(Ok(Some(changes))) => {
-                    // On failure `ship` records why; handled below.
-                    let _ = replica.ship(&changes).await;
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => replica.fail(format!("capture: {e}")),
-                Err(e) => replica.fail(format!("capture: {e:#}")),
+            // On failure the replica records why; handled below.
+            let shipped = live.store.data_mut().ship_committed(&mut replica).await;
+            if let Err(e) = shipped {
+                replica.fail(format!("capture: {e:#}"));
             }
         }
         if replica.failed().is_none() && replica.snapshot_due() {
@@ -2651,6 +2635,12 @@ impl ActorState {
         named
     }
 }
+
+/// How long the next strict capture's result is kept on the database's worker
+/// once the capture is made ([`crate::ActorService::hold_next_capture_for_tests`]).
+#[cfg(feature = "test-hooks")]
+pub(super) static CAPTURE_HOLD_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// The panic of [`crate::ActorService::panic_next_request_for_tests`]: a
 /// host bug part way through a request event, on purpose.
