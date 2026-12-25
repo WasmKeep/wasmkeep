@@ -11,6 +11,6 @@ wit-bindgen c ../../../crates/wasmkeep-wit/wit --world actor --out-dir "$out"
   -I.. -I"$out" http_test.c -Wl,--gc-sections -o "$out/http_test"
 "$out/http_test"
 # The connectors' client over a fake host, against the shared vectors.
-"${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -O1 -g -Wall -Wextra -Werror \
-  -I.. -I"$out" connect_test.c -lm -o "$out/connect_test"
+"${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -I.. -I"$out" connect_test.c -Wl,--gc-sections -lm -o "$out/connect_test"
 "$out/connect_test"

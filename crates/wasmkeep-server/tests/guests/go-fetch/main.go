@@ -51,6 +51,9 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	if question, ok := strings.CutPrefix(path, "/pg/"); ok {
 		return wasmkeep.Text(200, pgAnswer(question, query))
 	}
+	if question, ok := strings.CutPrefix(path, "/mysql/"); ok {
+		return wasmkeep.Text(200, mysqlAnswer(question, query))
+	}
 	if r, ok := files(req, path, query); ok {
 		return r
 	}

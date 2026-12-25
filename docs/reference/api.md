@@ -1227,7 +1227,7 @@ One statement that returns rows, on a pooled connection.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::query` | `mysql.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `mysql::query` | `mysql.query` | `mysql.query` | `mysql.Query` | `wk_mysql_query` | `wk.mysql.query` |
 
 ### `exec`
 
@@ -1239,7 +1239,7 @@ One statement that returns no rows.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::exec` | `mysql.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `mysql::exec` | `mysql.exec` | `mysql.exec` | `mysql.Exec` | `wk_mysql_exec` | `wk.mysql.exec` |
 
 ### `batch`
 
@@ -1252,7 +1252,7 @@ between them: all kept, or none. One outcome per statement.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::batch` | `mysql.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `mysql::batch` | `mysql.batch` | `mysql.batch` | `mysql.Batch` | `wk_mysql_batch` | `wk.mysql.batch` |
 
 ## Interface `connect/nats`
 

@@ -1,13 +1,14 @@
-//! The PostgreSQL client of every SDK (ADR 0032) against a real PostgreSQL:
-//! one list of questions, asked of a guest in each language (`pg.*` in
-//! tests/guests/*-fetch, and tests/guests/pg-actor/src/langs.rs for Rust), and
-//! each answer the one Rust gives: the values of every type, both ways, what
-//! an error is called and what it means for a retry, a batch that is kept whole
-//! or not at all, and a transaction left in each of its ways.
+//! The connectors' clients of every SDK (ADR 0032) against real servers: for
+//! each connector one list of questions, asked of a guest in each language (`pg.*`
+//! and `mysql.*` in tests/guests/*-fetch, and `langs.rs` of the connector's own
+//! guest for Rust), and each answer the one Rust gives: the values of every type,
+//! both ways, what an error is called and what it means for a retry, a batch that
+//! is kept whole or not at all, and a transaction left in each of its ways.
 //!
-//! Gated on `WASMKEEP_TEST_POSTGRES_URL`, as tests/connect_examples.rs: without
-//! it each test passes and does nothing. The guests of the other languages are
-//! prebuilt: a missing one is skipped, or fails with `WASMKEEP_REQUIRE_LANGS=1`.
+//! Gated on `WASMKEEP_TEST_POSTGRES_URL` and `WASMKEEP_TEST_MYSQL_URL`, as
+//! tests/connect_examples.rs: without its server a test passes and does nothing.
+//! The guests of the other languages are prebuilt: a missing one is skipped, or
+//! fails with `WASMKEEP_REQUIRE_LANGS=1`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -26,62 +27,116 @@ use wasmkeep_server::{ActorConfig, ActorService};
 #[path = "support/guests.rs"]
 mod guests;
 
-const RETRY: &str = "unavailable - no yes: unavailable: ";
+/// A connector: its server, its Rust guest, and what it is asked.
+struct Connector {
+    /// The kind of its binding, and what its routes start with.
+    kind: &'static str,
+    route: &'static str,
+    /// The variable with the server's URL, and what the URL gets.
+    variable: &'static str,
+    plain: &'static str,
+    guest: (&'static str, &'static str),
+    /// The questions, in order, and what the answer starts with (the whole of it
+    /// where it says no server's or node's words): the rest is as Rust gives it.
+    questions: &'static [(&'static str, &'static str)],
+}
+
 const DUPLICATE: &str = "sql 23505 no no: sql 23505";
 
-/// The questions, in order, and what the answer starts with (the whole of it
-/// where it says no server's or node's words): the rest is as Rust gives it.
-const QUESTIONS: [(&str, &str); 21] = [
-    ("setup", "0"),
-    ("insert", "1"),
-    ("insert", DUPLICATE),
-    ("batch", "1 2"),
-    ("batch-fails", "sql 23505 no no: sql 23505 at statement 1: "),
-    ("count", "2"),
-    (
-        "rows",
-        "id:20,v:25,n:1700,id:25 / 1 d\u{e9}j\u{e0} 12.50 none / 2 null null none",
-    ),
-    (
-        "values",
-        "true | -7 | 123456 | -9000000000 | 1.5 | -2.25 | h\u{e9}llo | 0001feff | -12.50 | \
+const POSTGRES: Connector = Connector {
+    kind: "postgres",
+    route: "pg",
+    variable: "WASMKEEP_TEST_POSTGRES_URL",
+    plain: "?sslmode=disable",
+    guest: ("tests/guests/pg-actor", "pg_actor"),
+    questions: &[
+        ("setup", "0"),
+        ("insert", "1"),
+        ("insert", DUPLICATE),
+        ("batch", "1 2"),
+        ("batch-fails", "sql 23505 no no: sql 23505 at statement 1: "),
+        ("count", "2"),
+        (
+            "rows",
+            "id:20,v:25,n:1700,id:25 / 1 d\u{e9}j\u{e0} 12.50 none / 2 null null none",
+        ),
+        (
+            "values",
+            "true | -7 | 123456 | -9000000000 | 1.5 | -2.25 | h\u{e9}llo | 0001feff | -12.50 | \
          a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {\"a\": [1, 2]} | 2026-11-14 | 13:05:00.25 | \
          2026-11-14 13:05:00.123456 | 1763125500123456 | 10.0.0.1 | null",
-    ),
-    ("refused", "not-allowed - no no: not allowed: "),
-    ("nowhere", "not-allowed - no no: not allowed: "),
-    ("down", RETRY),
-    ("late", "timeout - yes no: timeout: the call may have run"),
-    (
-        "large",
-        "too-large - yes no: too large: the statement may have run",
-    ),
-    // Inserted; a plain call on the binding refused meanwhile; seen inside;
-    // and what is there once it ended.
-    ("tx-rollback", "1 not-allowed 3 2"),
-    ("tx-dropped", "1 not-allowed 3 2"),
-    // A statement that fails, what the commit after it says, and the count.
-    ("tx-aborted", DUPLICATE),
-    ("count", "2"),
-    ("tx-commit", "1 not-allowed 3 3"),
-    ("count", "3"),
-    // Its first insert finds the row there: an error left inside.
-    ("tx-commit", DUPLICATE),
-    ("count", "3"),
-];
+        ),
+        ("refused", "not-allowed - no no: not allowed: "),
+        ("nowhere", "not-allowed - no no: not allowed: "),
+        ("down", "unavailable - no yes: unavailable: "),
+        ("late", "timeout - yes no: timeout: the call may have run"),
+        (
+            "large",
+            "too-large - yes no: too large: the statement may have run",
+        ),
+        // Inserted; a plain call on the binding refused meanwhile; seen inside;
+        // and what is there once it ended.
+        ("tx-rollback", "1 not-allowed 3 2"),
+        ("tx-dropped", "1 not-allowed 3 2"),
+        // A statement that fails, what the commit after it says, and the count.
+        ("tx-aborted", DUPLICATE),
+        ("count", "2"),
+        ("tx-commit", "1 not-allowed 3 3"),
+        ("count", "3"),
+        // Its first insert finds the row there: an error left inside.
+        ("tx-commit", DUPLICATE),
+        ("count", "3"),
+    ],
+};
 
-/// The test database's URL with `sslmode=disable`, pointed at the address it
-/// answers on (`localhost` can name one it does not listen on), and that
-/// address: the only one the connection is allowed to.
-fn database() -> Option<(String, SocketAddr)> {
-    let url = std::env::var("WASMKEEP_TEST_POSTGRES_URL").ok();
+const MYSQL: Connector = Connector {
+    kind: "mysql",
+    route: "mysql",
+    variable: "WASMKEEP_TEST_MYSQL_URL",
+    plain: "?ssl-mode=DISABLED",
+    guest: ("tests/guests/mysql-actor", "mysql_actor"),
+    questions: &[
+        ("setup", "0 -"),
+        ("insert", "1 1"),
+        ("again", "sql 1062 23000 no no: sql 1062 (23000): "),
+        ("batch", "1 2 2"),
+        (
+            "batch-fails",
+            "sql 1062 23000 no no: sql 1062 (23000) at statement 1: ",
+        ),
+        ("count", "2"),
+        (
+            "rows",
+            "id:8,v:252,n:246,id:252 / 1 d\u{e9}j\u{e0} 12.50 none / 2 null null none",
+        ),
+        (
+            "values",
+            "-9000000000 | 18446744073709551615 | 1.5 | -2.25 | -12.50 | h\u{e9}llo | 0001feff | \
+             {\"a\": [1, 2]} | 2026-11-14 | -838:59:59 | 2026-11-14T13:05:00.123456 | 1 | null",
+        ),
+        ("refused", "not-allowed - - no no: not allowed: "),
+        ("nowhere", "not-allowed - - no no: not allowed: "),
+        ("down", "unavailable - - no yes: unavailable: "),
+        ("late", "timeout - - yes no: timeout: the call may have run"),
+        (
+            "large",
+            "too-large - - yes no: too large: the statement may have run",
+        ),
+    ],
+};
+
+/// The server's URL, pointed at the address it answers on (`localhost` can name
+/// one it does not listen on), and that address: the only one the connection is
+/// allowed to.
+fn server(connector: &Connector) -> Option<(String, SocketAddr)> {
+    let url = std::env::var(connector.variable).ok();
     let Some(url) = url.filter(|u| !u.is_empty()) else {
-        eprintln!("WASMKEEP_TEST_POSTGRES_URL is not set: skipped");
+        eprintln!("{} is not set: skipped", connector.variable);
         return None;
     };
     let (scheme, rest) = url.split_once("://").unwrap();
-    let (user, after) = rest.rsplit_once('@').unwrap();
-    let (host, path) = after.split_once('/').unwrap();
+    let (user, after) = rest.rsplit_once('@').map_or(("", rest), |(u, a)| (u, a));
+    let (host, path) = after.split_once('/').unwrap_or((after, ""));
     let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(host)
         .unwrap()
         .collect();
@@ -89,13 +144,14 @@ fn database() -> Option<(String, SocketAddr)> {
         |a: &SocketAddr| std::net::TcpStream::connect_timeout(a, Duration::from_secs(2)).is_ok();
     let addr = addrs.iter().copied().find(answers).unwrap_or(addrs[0]);
     let path = path.split('?').next().unwrap();
-    let url = format!("{scheme}://{user}@{addr}/{path}?sslmode=disable");
+    let at = if user.is_empty() { "" } else { "@" };
+    let url = format!("{scheme}://{user}{at}{addr}/{path}{}", connector.plain);
     Some((url, addr))
 }
 
-fn connection() -> Connection {
+fn connection(kind: &str) -> Connection {
     Connection {
-        kind: "postgres".into(),
+        kind: kind.into(),
         pool: 2,
         max_rows: 100,
         read_only: false,
@@ -105,13 +161,13 @@ fn connection() -> Connection {
         pool_total: None,
         allow_connection: Vec::new(),
         max_bytes: 1 << 20,
-        classes: BTreeSet::from(["pg".to_owned()]),
+        classes: BTreeSet::from(["langs".to_owned()]),
     }
 }
 
-/// A node with the guest as class `pg`: its binding `main` is the database,
+/// A node with the guest as class `langs`: its binding `main` is the server,
 /// and `down` a port where nobody listens.
-async fn start(data: &Path, wasm: &[u8], url: &str, db: SocketAddr) -> SocketAddr {
+async fn start(data: &Path, wasm: &[u8], kind: &str, url: &str, db: SocketAddr) -> SocketAddr {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 8,
         ..RuntimeConfig::default()
@@ -132,10 +188,10 @@ async fn start(data: &Path, wasm: &[u8], url: &str, db: SocketAddr) -> SocketAdd
         ),
     ]);
     config.connections = BTreeMap::from([
-        ("main".to_owned(), connection()),
-        ("down".to_owned(), connection()),
+        ("main".to_owned(), connection(kind)),
+        ("down".to_owned(), connection(kind)),
     ]);
-    let class = vec![("pg".into(), component, wasm.to_vec())];
+    let class = vec![("langs".into(), component, wasm.to_vec())];
     let service = ActorService::new(runtime, config, class).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -147,10 +203,11 @@ async fn start(data: &Path, wasm: &[u8], url: &str, db: SocketAddr) -> SocketAdd
     addr
 }
 
-async fn ask(node: SocketAddr, question: &str, table: &str) -> String {
+async fn ask(node: SocketAddr, route: &str, question: &str, table: &str) -> String {
     let mut stream = TcpStream::connect(node).await.unwrap();
     // HTTP/1.0: an answer without chunks.
-    let request = format!("GET /actor/pg/a/pg/{question}?{table} HTTP/1.0\r\nHost: t\r\n\r\n");
+    let request =
+        format!("GET /actor/langs/a/{route}/{question}?{table} HTTP/1.0\r\nHost: t\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
@@ -161,14 +218,14 @@ async fn ask(node: SocketAddr, question: &str, table: &str) -> String {
 }
 
 /// Every answer of a guest, each checked for its start.
-async fn transcript(lang: &str, wasm: &[u8]) -> Option<Vec<String>> {
-    let (url, db) = database()?;
+async fn transcript(connector: &Connector, lang: &str, wasm: &[u8]) -> Option<Vec<String>> {
+    let (url, server) = server(connector)?;
     let data = tempfile::tempdir().unwrap();
-    let node = start(data.path(), wasm, &url, db).await;
-    let table = format!("langs_{}_{}", lang.replace('-', "_"), std::process::id());
+    let node = start(data.path(), wasm, connector.kind, &url, server).await;
+    let table = format!("langs_{lang}_{}", std::process::id());
     let mut answers = Vec::new();
-    for (question, start) in QUESTIONS {
-        let answer = ask(node, question, &table).await;
+    for (question, start) in connector.questions {
+        let answer = ask(node, connector.route, question, &table).await;
         assert!(
             answer.starts_with(start),
             "{lang}: {question}: {answer:?}, not {start:?}..."
@@ -179,7 +236,7 @@ async fn transcript(lang: &str, wasm: &[u8]) -> Option<Vec<String>> {
 }
 
 /// The guest at this path, if it is built, against the Rust one.
-async fn like_rust(lang: &str, guest: &str) {
+async fn like_rust(connector: &Connector, lang: &str, guest: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/guests")
         .join(guest);
@@ -191,46 +248,36 @@ async fn like_rust(lang: &str, guest: &str) {
         }
         Err(e) => panic!("{lang}: {}: {e}", path.display()),
     };
-    let rust = guests::build_guest("tests/guests/pg-actor", "pg_actor");
+    let rust = guests::build_guest(connector.guest.0, connector.guest.1);
     // Each on a node, and with a table, of its own.
-    let Some(want) = transcript(&format!("rust_for_{lang}"), &rust).await else {
+    let Some(want) = transcript(connector, &format!("rust_for_{lang}"), &rust).await else {
         return;
     };
-    let got = transcript(lang, &wasm).await.unwrap();
+    let got = transcript(connector, lang, &wasm).await.unwrap();
     assert_eq!(got, want, "{lang} answers otherwise than Rust");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn typescript() {
-    like_rust("typescript", "ts-fetch/ts_fetch.wasm").await;
+/// The connector asked in each language.
+macro_rules! in_each_language {
+    ($connector:ident: $($lang:ident $guest:literal),* $(,)?) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $lang() {
+            super::like_rust(&super::$connector, stringify!($lang), $guest).await;
+        }
+    )*};
+    ($($module:ident $connector:ident),* $(,)?) => {$(
+        mod $module {
+            in_each_language! { $connector:
+                typescript "ts-fetch/ts_fetch.wasm",
+                typescript_starlingmonkey "ts-fetch/ts_fetch-starlingmonkey.wasm",
+                python "py-fetch/py_fetch.wasm",
+                go "go-fetch/go_fetch.wasm",
+                go_standard "go-fetch/go_fetch-std.wasm",
+                c "c-fetch/c_fetch.wasm",
+                zig "zig-fetch/zig_fetch.wasm",
+            }
+        }
+    )*};
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn typescript_starlingmonkey() {
-    like_rust("starlingmonkey", "ts-fetch/ts_fetch-starlingmonkey.wasm").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn python() {
-    like_rust("python", "py-fetch/py_fetch.wasm").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn go() {
-    like_rust("go", "go-fetch/go_fetch.wasm").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn go_standard() {
-    like_rust("go-std", "go-fetch/go_fetch-std.wasm").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn c() {
-    like_rust("c", "c-fetch/c_fetch.wasm").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn zig() {
-    like_rust("zig", "zig-fetch/zig_fetch.wasm").await;
-}
+in_each_language!(postgres POSTGRES, mysql MYSQL);

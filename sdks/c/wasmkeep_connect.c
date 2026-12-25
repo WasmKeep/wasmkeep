@@ -22,15 +22,15 @@ static void *checked(void *p) {
   return p;
 }
 
-/* ------------------------------------------------- PostgreSQL: errors */
+/* ------------------------------------------------------------- errors */
 
-/* Which function failed: too-large means "nothing kept" but after a single
- * statement. */
-typedef enum call { CALL_QUERY, CALL_EXEC, CALL_BATCH, CALL_TRANSACTION } call;
-
-static wk_pg_error last = {"", -1, false, false};
-
-wk_pg_error wk_pg_last_error(void) { return last; }
+/* What the last failure of any connector was, beside its kind and text. */
+static struct {
+  char sqlstate[6];
+  int code, err_code; /* MySQL's; a stream's */
+  int statement;
+  bool unknown_outcome, safe_to_retry;
+} last = {"", 0, 0, -1, false, false};
 
 /* Keeps the error, with the text every SDK gives it. */
 static void failed(const char *kind, const char *words, const actor_string_t *detail, bool unknown) {
@@ -44,36 +44,57 @@ static void failed(const char *kind, const char *words, const actor_string_t *de
   wk_set_error_(kind, said);
 }
 
-static void pg_failed(wasmkeep_connect_postgres_error_t *e, call c) {
+/* A SQL error: `words` is what comes before the statement's index. */
+static void sql_failed(const char *words, const actor_string_t *sqlstate, const actor_option_u32_t *statement,
+                       const actor_string_t *message) {
+  char all[96];
+  if (statement->is_some) snprintf(all, sizeof all, "%s at statement %u", words, (unsigned)statement->val);
+  else snprintf(all, sizeof all, "%s", words);
+  failed("sql", all, message, false);
+  memcpy(last.sqlstate, sqlstate->ptr, sqlstate->len < 5 ? sqlstate->len : 5);
+  if (statement->is_some) last.statement = (int)statement->val;
+}
+
+/* What a connector says of a deadline that passed, and of a limit; after one
+ * that `may_have_run`, the outcome is unknown. */
+static void connect_failed(const wasmkeep_connect_types_connect_error_t *e, const char *timeout, const char *too_large,
+                           bool may_have_run) {
+  switch (e->tag) {
+    case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_NOT_ALLOWED:
+      failed("not-allowed", "not allowed", &e->val.not_allowed, false);
+      break;
+    case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_UNAVAILABLE:
+      failed("unavailable", "unavailable", &e->val.unavailable, false);
+      break;
+    case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_TIMEOUT: failed("timeout", timeout, NULL, true); break;
+    case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_TOO_LARGE: failed("too-large", too_large, NULL, may_have_run); break;
+    default: failed("unknown-outcome", "unknown outcome", &e->val.unknown_outcome, true); break;
+  }
+}
+
+/* After one statement (`single`) its rows alone may be lost; after a batch, or
+ * in a transaction, nothing is kept. */
+static void database_failed(const wasmkeep_connect_types_connect_error_t *e, bool single) {
+  connect_failed(e, "timeout: the call may have run",
+                 single ? "too large: the statement may have run" : "too large: nothing of the batch was kept", single);
+}
+
+/* ------------------------------------------------- PostgreSQL: errors */
+
+wk_pg_error wk_pg_last_error(void) {
+  wk_pg_error e = {"", last.statement, last.unknown_outcome, last.safe_to_retry};
+  memcpy(e.sqlstate, last.sqlstate, sizeof e.sqlstate);
+  return e;
+}
+
+static void pg_failed(wasmkeep_connect_postgres_error_t *e, bool single) {
   if (e->tag == WASMKEEP_CONNECT_POSTGRES_ERROR_SQL) {
     const wasmkeep_connect_postgres_sql_error_t *s = &e->val.sql;
-    char words[64];
-    int state = (int)(s->sqlstate.len < 5 ? s->sqlstate.len : 5);
-    if (s->statement.is_some)
-      snprintf(words, sizeof words, "sql %.*s at statement %u", state, (char *)s->sqlstate.ptr, (unsigned)s->statement.val);
-    else snprintf(words, sizeof words, "sql %.*s", state, (char *)s->sqlstate.ptr);
-    failed("sql", words, &s->message, false);
-    memcpy(last.sqlstate, s->sqlstate.ptr, (size_t)state);
-    if (s->statement.is_some) last.statement = (int)s->statement.val;
+    char words[32];
+    snprintf(words, sizeof words, "sql %.*s", (int)(s->sqlstate.len < 5 ? s->sqlstate.len : 5), (char *)s->sqlstate.ptr);
+    sql_failed(words, &s->sqlstate, &s->statement, &s->message);
   } else {
-    const wasmkeep_connect_types_connect_error_t *k = &e->val.connect;
-    bool single = c == CALL_QUERY || c == CALL_EXEC;
-    switch (k->tag) {
-      case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_NOT_ALLOWED:
-        failed("not-allowed", "not allowed", &k->val.not_allowed, false);
-        break;
-      case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_UNAVAILABLE:
-        failed("unavailable", "unavailable", &k->val.unavailable, false);
-        break;
-      case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_TIMEOUT:
-        failed("timeout", "timeout: the call may have run", NULL, true);
-        break;
-      case WASMKEEP_CONNECT_TYPES_CONNECT_ERROR_TOO_LARGE:
-        failed("too-large", single ? "too large: the statement may have run" : "too large: nothing of the batch was kept",
-               NULL, single);
-        break;
-      default: failed("unknown-outcome", "unknown outcome", &k->val.unknown_outcome, true); break;
-    }
+    database_failed(&e->val.connect, single);
   }
   wasmkeep_connect_postgres_error_free(e);
 }
@@ -218,7 +239,7 @@ bool wk_pg_query_v(wk_pg_rows *rows, const char *binding, const char *sql, const
   bool ok = wasmkeep_connect_postgres_query(&b, &s, &list, &o, &raw, &err);
   free(list.ptr);
   if (ok) to_rows(&raw, rows);
-  else pg_failed(&err, CALL_QUERY);
+  else pg_failed(&err, true);
   return ok;
 }
 
@@ -230,7 +251,7 @@ int64_t wk_pg_exec_v(const char *binding, const char *sql, const wk_pg_value *pa
   wasmkeep_connect_postgres_error_t err;
   bool ok = wasmkeep_connect_postgres_exec(&b, &s, &list, &o, &changed, &err);
   free(list.ptr);
-  if (!ok) pg_failed(&err, CALL_EXEC);
+  if (!ok) pg_failed(&err, true);
   return ok ? (int64_t)changed : -1;
 }
 
@@ -252,7 +273,7 @@ bool wk_pg_batch(const char *binding, const wk_pg_statement *statements, size_t 
   for (size_t i = 0; i < count; i++) free(list.ptr[i].params.ptr);
   free(list.ptr);
   if (!ok) {
-    pg_failed(&err, CALL_BATCH);
+    pg_failed(&err, false);
     return false;
   }
   /* The host answers one outcome per statement. */
@@ -292,7 +313,7 @@ bool wk_pg_begin(const char *binding, uint32_t timeout_ms, wk_pg_transaction *ou
   wasmkeep_connect_postgres_transactions_own_transaction_t own;
   wasmkeep_connect_postgres_error_t err;
   if (!wasmkeep_connect_postgres_transactions_begin(&b, &o, &own, &err)) {
-    pg_failed(&err, CALL_TRANSACTION);
+    pg_failed(&err, false);
     return false;
   }
   out->handle_ = own.__handle;
@@ -313,7 +334,7 @@ bool wk_pg_tx_query_v(wk_pg_transaction *tx, wk_pg_rows *rows, const char *sql, 
   bool ok = wasmkeep_connect_postgres_transactions_method_transaction_query(borrowed(tx), &s, &values, &o, &raw, &err);
   free(list.ptr);
   if (ok) to_rows(&raw, rows);
-  else pg_failed(&err, CALL_TRANSACTION);
+  else pg_failed(&err, false);
   return ok;
 }
 
@@ -328,7 +349,7 @@ int64_t wk_pg_tx_exec_v(wk_pg_transaction *tx, const char *sql, const wk_pg_valu
   wasmkeep_connect_postgres_error_t err;
   bool ok = wasmkeep_connect_postgres_transactions_method_transaction_exec(borrowed(tx), &s, &values, &o, &changed, &err);
   free(list.ptr);
-  if (!ok) pg_failed(&err, CALL_TRANSACTION);
+  if (!ok) pg_failed(&err, false);
   return ok ? (int64_t)changed : -1;
 }
 
@@ -336,7 +357,7 @@ bool wk_pg_commit(wk_pg_transaction *tx) {
   if (!is_open(tx)) return false;
   wasmkeep_connect_postgres_error_t err;
   bool ok = wasmkeep_connect_postgres_transactions_method_transaction_commit(borrowed(tx), &err);
-  if (!ok) pg_failed(&err, CALL_TRANSACTION);
+  if (!ok) pg_failed(&err, false);
   wk_pg_close(tx);
   return ok;
 }
@@ -345,7 +366,7 @@ bool wk_pg_rollback(wk_pg_transaction *tx) {
   if (!is_open(tx)) return false;
   wasmkeep_connect_postgres_error_t err;
   bool ok = wasmkeep_connect_postgres_transactions_method_transaction_rollback(borrowed(tx), &err);
-  if (!ok) pg_failed(&err, CALL_TRANSACTION);
+  if (!ok) pg_failed(&err, false);
   wk_pg_close(tx);
   return ok;
 }
@@ -356,4 +377,216 @@ void wk_pg_close(wk_pg_transaction *tx) {
     wasmkeep_connect_postgres_transactions_transaction_drop_own(own);
   }
   memset(tx, 0, sizeof *tx);
+}
+
+/* ------------------------------------------------------ MySQL: errors */
+
+wk_mysql_error wk_mysql_last_error(void) {
+  wk_mysql_error e = {(uint16_t)last.code, "", last.statement, last.unknown_outcome, last.safe_to_retry};
+  memcpy(e.sqlstate, last.sqlstate, sizeof e.sqlstate);
+  return e;
+}
+
+static void mysql_failed(wasmkeep_connect_mysql_error_t *e, bool single) {
+  if (e->tag == WASMKEEP_CONNECT_MYSQL_ERROR_SQL) {
+    const wasmkeep_connect_mysql_sql_error_t *s = &e->val.sql;
+    char words[48];
+    snprintf(words, sizeof words, "sql %u (%.*s)", s->code, (int)(s->sqlstate.len < 5 ? s->sqlstate.len : 5),
+             (char *)s->sqlstate.ptr);
+    sql_failed(words, &s->sqlstate, &s->statement, &s->message);
+    last.code = s->code;
+  } else {
+    database_failed(&e->val.connect, single);
+  }
+  wasmkeep_connect_mysql_error_free(e);
+}
+
+/* ------------------------------------------------- MySQL: values */
+
+static wasmkeep_connect_mysql_value_t mysql_to_host(const wk_mysql_value *v) {
+  wasmkeep_connect_mysql_value_t out;
+  memset(&out, 0, sizeof out);
+  /* The WIT's cases are in the order of wk_mysql_type. */
+  out.tag = (uint8_t)v->type;
+  actor_string_t text = {(uint8_t *)v->as.text.ptr, v->as.text.len};
+  switch (v->type) {
+    case WK_MYSQL_NULL: break;
+    case WK_MYSQL_INT64: out.val.int64 = v->as.integer; break;
+    case WK_MYSQL_UINT64: out.val.uint64 = v->as.natural; break;
+    case WK_MYSQL_FLOAT32: out.val.float32 = (float)v->as.real; break;
+    case WK_MYSQL_FLOAT64: out.val.float64 = v->as.real; break;
+    case WK_MYSQL_DECIMAL: out.val.decimal = text; break;
+    case WK_MYSQL_TEXT: out.val.text = text; break;
+    case WK_MYSQL_BYTES:
+      out.val.bytes.ptr = text.ptr;
+      out.val.bytes.len = text.len;
+      break;
+    case WK_MYSQL_JSON: out.val.json = text; break;
+    case WK_MYSQL_DATE: out.val.date = text; break;
+    case WK_MYSQL_TIME: out.val.time = text; break;
+    case WK_MYSQL_DATETIME: out.val.datetime = text; break;
+  }
+  return out;
+}
+
+static wk_mysql_value mysql_from_host(const wasmkeep_connect_mysql_value_t *v) {
+  wk_mysql_value out = wk_mysql_null();
+  out.type = (wk_mysql_type)v->tag;
+  switch (out.type) {
+    case WK_MYSQL_NULL: break;
+    case WK_MYSQL_INT64: out.as.integer = v->val.int64; break;
+    case WK_MYSQL_UINT64: out.as.natural = v->val.uint64; break;
+    case WK_MYSQL_FLOAT32: out.as.real = v->val.float32; break;
+    case WK_MYSQL_FLOAT64: out.as.real = v->val.float64; break;
+    case WK_MYSQL_DECIMAL: out.as.text = view(&v->val.decimal); break;
+    case WK_MYSQL_TEXT: out.as.text = view(&v->val.text); break;
+    case WK_MYSQL_BYTES:
+      out.as.text.ptr = (const char *)v->val.bytes.ptr;
+      out.as.text.len = v->val.bytes.len;
+      break;
+    case WK_MYSQL_JSON: out.as.text = view(&v->val.json); break;
+    case WK_MYSQL_DATE: out.as.text = view(&v->val.date); break;
+    case WK_MYSQL_TIME: out.as.text = view(&v->val.time); break;
+    case WK_MYSQL_DATETIME: out.as.text = view(&v->val.datetime); break;
+  }
+  return out;
+}
+
+/* The values themselves are borrowed: free the list's `ptr` alone. */
+static wasmkeep_connect_mysql_list_value_t mysql_params(const wk_mysql_value *params, size_t n) {
+  wasmkeep_connect_mysql_list_value_t list = {NULL, n};
+  if (n == 0) return list;
+  list.ptr = checked(calloc(n, sizeof *list.ptr));
+  for (size_t i = 0; i < n; i++) list.ptr[i] = mysql_to_host(&params[i]);
+  return list;
+}
+
+static wasmkeep_connect_mysql_options_t mysql_options(uint32_t timeout_ms) {
+  wasmkeep_connect_mysql_options_t out;
+  out.timeout_ms.is_some = timeout_ms > 0;
+  out.timeout_ms.val = timeout_ms;
+  return out;
+}
+
+/* --------------------------------------------------- MySQL: rows */
+
+/* Takes the host's rows. */
+static void mysql_to_rows(const wasmkeep_connect_mysql_rows_t *raw, wk_mysql_rows *out) {
+  out->count = raw->values.len;
+  out->columns = raw->columns.len;
+  out->raw_ = checked(malloc(sizeof *raw));
+  memcpy(out->raw_, raw, sizeof *raw);
+}
+
+void wk_mysql_rows_free(wk_mysql_rows *rows) {
+  if (rows->raw_) {
+    wasmkeep_connect_mysql_rows_free(rows->raw_);
+    free(rows->raw_);
+  }
+  memset(rows, 0, sizeof *rows);
+}
+
+wk_mysql_value wk_mysql_get(const wk_mysql_rows *rows, size_t row, size_t column) {
+  const wasmkeep_connect_mysql_rows_t *raw = rows->raw_;
+  if (!raw || row >= raw->values.len || column >= raw->values.ptr[row].len) return wk_mysql_null();
+  return mysql_from_host(&raw->values.ptr[row].ptr[column]);
+}
+
+long wk_mysql_column(const wk_mysql_rows *rows, const char *name) {
+  size_t len = strlen(name);
+  for (size_t i = 0; i < rows->columns; i++) {
+    wk_bytes c = wk_mysql_column_name(rows, i);
+    if (c.len == len && memcmp(c.ptr, name, len) == 0) return (long)i;
+  }
+  return -1;
+}
+
+wk_bytes wk_mysql_column_name(const wk_mysql_rows *rows, size_t column) {
+  const wasmkeep_connect_mysql_rows_t *raw = rows->raw_;
+  wk_bytes none = {"", 0};
+  return raw && column < raw->columns.len ? view(&raw->columns.ptr[column].name) : none;
+}
+
+uint8_t wk_mysql_column_type(const wk_mysql_rows *rows, size_t column) {
+  const wasmkeep_connect_mysql_rows_t *raw = rows->raw_;
+  return raw && column < raw->columns.len ? raw->columns.ptr[column].type_code : 0;
+}
+
+uint16_t wk_mysql_column_flags(const wk_mysql_rows *rows, size_t column) {
+  const wasmkeep_connect_mysql_rows_t *raw = rows->raw_;
+  return raw && column < raw->columns.len ? raw->columns.ptr[column].flags : 0;
+}
+
+/* -------------------------------------------------- MySQL: calls */
+
+bool wk_mysql_query_v(wk_mysql_rows *rows, const char *binding, const char *sql, const wk_mysql_value *params, size_t n,
+                   uint32_t timeout_ms) {
+  memset(rows, 0, sizeof *rows);
+  actor_string_t b = str(binding), s = str(sql);
+  wasmkeep_connect_mysql_list_value_t list = mysql_params(params, n);
+  wasmkeep_connect_mysql_options_t o = mysql_options(timeout_ms);
+  wasmkeep_connect_mysql_rows_t raw;
+  wasmkeep_connect_mysql_error_t err;
+  bool ok = wasmkeep_connect_mysql_query(&b, &s, &list, &o, &raw, &err);
+  free(list.ptr);
+  if (ok) mysql_to_rows(&raw, rows);
+  else mysql_failed(&err, true);
+  return ok;
+}
+
+static wk_mysql_changed to_changed(const wasmkeep_connect_mysql_changed_t *c) {
+  wk_mysql_changed out = {c->rows, c->last_insert_id.is_some, c->last_insert_id.is_some ? c->last_insert_id.val : 0};
+  return out;
+}
+
+bool wk_mysql_exec_v(wk_mysql_changed *changed, const char *binding, const char *sql, const wk_mysql_value *params,
+                     size_t n, uint32_t timeout_ms) {
+  if (changed) memset(changed, 0, sizeof *changed);
+  actor_string_t b = str(binding), s = str(sql);
+  wasmkeep_connect_mysql_list_value_t list = mysql_params(params, n);
+  wasmkeep_connect_mysql_options_t o = mysql_options(timeout_ms);
+  wasmkeep_connect_mysql_changed_t raw;
+  wasmkeep_connect_mysql_error_t err;
+  bool ok = wasmkeep_connect_mysql_exec(&b, &s, &list, &o, &raw, &err);
+  free(list.ptr);
+  if (!ok) mysql_failed(&err, true);
+  else if (changed) *changed = to_changed(&raw);
+  return ok;
+}
+
+bool wk_mysql_batch(const char *binding, const wk_mysql_statement *statements, size_t count, uint32_t timeout_ms,
+                 wk_mysql_outcome *out) {
+  if (count) memset(out, 0, count * sizeof *out);
+  actor_string_t b = str(binding);
+  wasmkeep_connect_mysql_list_statement_t list = {NULL, count};
+  if (count) list.ptr = checked(calloc(count, sizeof *list.ptr));
+  for (size_t i = 0; i < count; i++) {
+    list.ptr[i].sql = str(statements[i].sql);
+    list.ptr[i].params = mysql_params(statements[i].params, statements[i].param_count);
+    list.ptr[i].rows = statements[i].rows;
+  }
+  wasmkeep_connect_mysql_options_t o = mysql_options(timeout_ms);
+  wasmkeep_connect_mysql_list_outcome_t raw;
+  wasmkeep_connect_mysql_error_t err;
+  bool ok = wasmkeep_connect_mysql_batch(&b, &list, &o, &raw, &err);
+  for (size_t i = 0; i < count; i++) free(list.ptr[i].params.ptr);
+  free(list.ptr);
+  if (!ok) {
+    mysql_failed(&err, false);
+    return false;
+  }
+  /* The host answers one outcome per statement. */
+  if (raw.len != count) abort();
+  for (size_t i = 0; i < count; i++) {
+    out[i].has_rows = raw.ptr[i].tag == WASMKEEP_CONNECT_MYSQL_OUTCOME_ROWS;
+    if (out[i].has_rows) mysql_to_rows(&raw.ptr[i].val.rows, &out[i].rows);
+    else out[i].changed = to_changed(&raw.ptr[i].val.changed);
+  }
+  /* The rows are the outcomes' now: the array alone goes. */
+  if (raw.len) free(raw.ptr);
+  return true;
+}
+
+void wk_mysql_outcomes_free(wk_mysql_outcome *out, size_t count) {
+  for (size_t i = 0; i < count; i++) wk_mysql_rows_free(&out[i].rows);
 }

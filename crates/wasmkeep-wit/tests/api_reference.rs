@@ -152,10 +152,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "mysql::query",
             "mysql.query",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "mysql.query",
+            "mysql.Query",
+            "wk_mysql_query",
+            "wk.mysql.query",
         ],
     ),
     (
@@ -163,10 +163,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "mysql::exec",
             "mysql.exec",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "mysql.exec",
+            "mysql.Exec",
+            "wk_mysql_exec",
+            "wk.mysql.exec",
         ],
     ),
     (
@@ -174,10 +174,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "mysql::batch",
             "mysql.batch",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "mysql.batch",
+            "mysql.Batch",
+            "wk_mysql_batch",
+            "wk.mysql.batch",
         ],
     ),
     (
@@ -986,7 +986,7 @@ fn every_name_is_in_its_sdk() {
         let mut text = String::new();
         source(&repository().join(directory), extension, &mut text);
         if *directory == "sdks/go/wasmkeep" {
-            for package in ["blobs", "pg"] {
+            for package in ["blobs", "pg", "mysql"] {
                 source(
                     &repository().join("sdks/go").join(package),
                     extension,

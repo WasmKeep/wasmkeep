@@ -71,6 +71,37 @@ const { changed, lastInsertId } = mysql.exec("main",
   "INSERT IGNORE INTO orders (idempotency_key, customer, item) VALUES (?, ?, ?)", [key, customer, item]);
 ```
 
+Python (`wasmkeep.mysql`), Go (the package `sdks/go/mysql`), C and Zig (with the
+C SDK's `wasmkeep_connect.c` in the build):
+
+```python
+from wasmkeep import mysql
+
+rows = mysql.query("main", "SELECT id, total FROM orders WHERE customer = ?", [customer])
+placed = mysql.exec("main", "INSERT IGNORE INTO orders (idempotency_key, item) VALUES (?, ?)", [key, item])
+placed.rows, placed.last_insert_id
+```
+
+```go
+rows, err := mysql.Query("main", "SELECT id, total FROM orders WHERE customer = ?", customer)
+placed, err := mysql.Exec("main", "INSERT IGNORE INTO orders (idempotency_key, item) VALUES (?, ?)", key, item)
+```
+
+```c
+wk_mysql_changed placed;
+if (!wk_mysql_exec(&placed, "main", "INSERT IGNORE INTO orders (idempotency_key, item) VALUES (?, ?)",
+                   wk_mysql_text(key), wk_mysql_text(item)))
+  return wk_reply(503, "%s\n", wk_error());
+```
+
+```zig
+var rows = try wk.mysql.query("main", "SELECT id, total FROM orders WHERE customer = ?", .{customer}, .{});
+defer rows.deinit();
+```
+
+One contract test asks every SDK the same questions of a real MySQL, and holds
+each answer against Rust's.
+
 - Statements are prepared and run over the binary protocol: every value
   is a parameter (`?`), and keeps its type both ways. SQL comes from your
   code, never from a request.

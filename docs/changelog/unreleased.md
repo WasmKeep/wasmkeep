@@ -51,10 +51,11 @@
 
 ### Added
 
-- **Python, Go, C and Zig reach PostgreSQL** through a connection of the app, as Rust and TypeScript do:
-  `wasmkeep.pg` and `wasmkeep.pg_transactions`, the package `sdks/go/pg`, `wk_pg_*`, `wk.pg`. Statements,
-  batches and transactions across calls, with the same values, error kinds and texts
-  ([PostgreSQL](../connect-postgres.md#call-it),
+- **Python, Go, C and Zig reach PostgreSQL and MySQL** through a connection of the app, as Rust and
+  TypeScript do: `wasmkeep.pg`, `wasmkeep.pg_transactions` and `wasmkeep.mysql`, the packages `sdks/go/pg`
+  and `sdks/go/mysql`, `wk_pg_*` and `wk_mysql_*`, `wk.pg` and `wk.mysql`. Statements, batches and, on
+  PostgreSQL, transactions across calls, with the same values, error kinds and texts
+  ([PostgreSQL](../connect-postgres.md#call-it), [MySQL](../connect-mysql.md#call-it),
   [#1070](https://github.com/WasmKeep/wasmkeep/issues/1070)). In C and Zig, add `wasmkeep_connect.c` to the
   build.
 - **Python, Go, C and Zig keep files** (`wasmkeep.blobs`, the package `sdks/go/blobs`, `wk_blobs_*`,

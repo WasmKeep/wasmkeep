@@ -1,5 +1,5 @@
 /* External databases through a binding the app declares (ADR 0032):
- * PostgreSQL. Included by wasmkeep.h; add wasmkeep_connect.c to the build to
+ * PostgreSQL (wk_pg_*), MySQL and MariaDB (wk_mysql_*). Included by wasmkeep.h; add wasmkeep_connect.c to the build to
  * use it. The app names the binding (`[connections.main]` in wasmkeep.toml);
  * the node holds the URL and its password, and never hands them over.
  *
@@ -34,7 +34,7 @@
 extern "C" {
 #endif
 
-/* ------------------------------------------------------------- errors */
+/* ================================================ PostgreSQL: errors */
 
 /* Why the last call failed, beside wk_error_kind() and wk_error():
  * - sql: the server answered an error (`sqlstate`: 23505 for a unique
@@ -241,6 +241,168 @@ bool wk_pg_rollback(wk_pg_transaction *tx);
 /* Lets go of the transaction: rolled back if still open. Safe to call more
  * than once, and after a commit or a rollback. */
 void wk_pg_close(wk_pg_transaction *tx);
+
+/* ===================================================== MySQL: errors */
+
+/* Why the last call failed, beside wk_error_kind() and wk_error(): the kinds of
+ * wk_pg_error, but for `sql`: the server answered an error (`code`: 1062 for a
+ * duplicate key, `sqlstate`: 23000, and `statement`, its index in a batch); in a
+ * batch nothing of it was kept. A write retried after an unknown outcome must be
+ * keyed (a unique key and INSERT IGNORE or ON DUPLICATE KEY UPDATE). */
+typedef struct wk_mysql_error {
+  uint16_t code;        /* for sql, else 0 */
+  char sqlstate[6];     /* for sql, else empty */
+  int statement;        /* for sql in a batch, else -1 */
+  bool unknown_outcome; /* what it changes may have been kept: run it again only if it is keyed */
+  bool safe_to_retry;   /* nothing of the call reached the server */
+} wk_mysql_error;
+wk_mysql_error wk_mysql_last_error(void);
+
+/* ------------------------------------------------------------- values */
+
+typedef enum wk_mysql_type {
+  WK_MYSQL_NULL,
+  WK_MYSQL_INT64,    /* as.integer: TINYINT to BIGINT, BOOLEAN too (0 or 1) */
+  WK_MYSQL_UINT64,   /* as.natural: the same, UNSIGNED, and YEAR */
+  WK_MYSQL_FLOAT32,  /* as.real */
+  WK_MYSQL_FLOAT64,  /* as.real */
+  WK_MYSQL_DECIMAL,  /* as.text, and every type below: exact decimal text, -12.50 */
+  WK_MYSQL_TEXT,
+  WK_MYSQL_BYTES,    /* binary strings, BIT and spatial values */
+  WK_MYSQL_JSON,
+  WK_MYSQL_DATE,     /* 2026-11-14 */
+  WK_MYSQL_TIME,     /* a duration: 13:05:00.25, -838:59:59 */
+  WK_MYSQL_DATETIME  /* DATETIME and TIMESTAMP, in UTC: 2026-11-14T13:05:00.25 */
+} wk_mysql_type;
+
+/* A parameter or a cell. A cell's text is not NUL-terminated and lives until
+ * the rows are freed. */
+typedef struct wk_mysql_value {
+  wk_mysql_type type;
+  union {
+    int64_t integer;
+    uint64_t natural;
+    double real;
+    wk_bytes text;
+  } as;
+} wk_mysql_value;
+
+static inline wk_mysql_value wk_mysql_null(void) {
+  wk_mysql_value v;
+  memset(&v, 0, sizeof v);
+  return v;
+}
+static inline wk_mysql_value wk_mysql_bytes_(wk_mysql_type type, const void *p, size_t n) {
+  wk_mysql_value v = wk_mysql_null();
+  v.type = type;
+  v.as.text.ptr = (const char *)p;
+  v.as.text.len = n;
+  return v;
+}
+static inline wk_mysql_value wk_mysql_int64(int64_t i) {
+  wk_mysql_value v = wk_mysql_null();
+  v.type = WK_MYSQL_INT64;
+  v.as.integer = i;
+  return v;
+}
+static inline wk_mysql_value wk_mysql_uint64(uint64_t i) {
+  wk_mysql_value v = wk_mysql_null();
+  v.type = WK_MYSQL_UINT64;
+  v.as.natural = i;
+  return v;
+}
+static inline wk_mysql_value wk_mysql_float32(float r) {
+  wk_mysql_value v = wk_mysql_null();
+  v.type = WK_MYSQL_FLOAT32;
+  v.as.real = r;
+  return v;
+}
+static inline wk_mysql_value wk_mysql_float64(double r) {
+  wk_mysql_value v = wk_mysql_null();
+  v.type = WK_MYSQL_FLOAT64;
+  v.as.real = r;
+  return v;
+}
+static inline wk_mysql_value wk_mysql_text_n(const char *s, size_t n) { return wk_mysql_bytes_(WK_MYSQL_TEXT, s, n); }
+static inline wk_mysql_value wk_mysql_text(const char *s) { return wk_mysql_text_n(s, strlen(s)); }
+static inline wk_mysql_value wk_mysql_bytes(const void *p, size_t n) { return wk_mysql_bytes_(WK_MYSQL_BYTES, p, n); }
+static inline wk_mysql_value wk_mysql_decimal(const char *s) { return wk_mysql_bytes_(WK_MYSQL_DECIMAL, s, strlen(s)); }
+static inline wk_mysql_value wk_mysql_json(const char *s) { return wk_mysql_bytes_(WK_MYSQL_JSON, s, strlen(s)); }
+static inline wk_mysql_value wk_mysql_date(const char *s) { return wk_mysql_bytes_(WK_MYSQL_DATE, s, strlen(s)); }
+static inline wk_mysql_value wk_mysql_time(const char *s) { return wk_mysql_bytes_(WK_MYSQL_TIME, s, strlen(s)); }
+static inline wk_mysql_value wk_mysql_datetime(const char *s) {
+  return wk_mysql_bytes_(WK_MYSQL_DATETIME, s, strlen(s));
+}
+
+/* The parameters of the macros below: an array and its length. */
+#define WK_MYSQL_PARAMS(...) ((const wk_mysql_value[]){wk_mysql_null(), ##__VA_ARGS__} + 1), \
+  (sizeof((const wk_mysql_value[]){wk_mysql_null(), ##__VA_ARGS__}) / sizeof(wk_mysql_value) - 1)
+
+/* --------------------------------------------------------------- rows */
+
+/* Rows of a query. Free with wk_mysql_rows_free. */
+typedef struct wk_mysql_rows {
+  size_t count;
+  size_t columns;
+  void *raw_; /* private */
+} wk_mysql_rows;
+void wk_mysql_rows_free(wk_mysql_rows *rows);
+/* A cell; WK_MYSQL_NULL outside the result. */
+wk_mysql_value wk_mysql_get(const wk_mysql_rows *rows, size_t row, size_t column);
+/* The index of the first column of this name, or -1. */
+long wk_mysql_column(const wk_mysql_rows *rows, const char *name);
+wk_bytes wk_mysql_column_name(const wk_mysql_rows *rows, size_t column);
+/* The type and the flags MySQL sent (type 3 is INT, 253 VARCHAR; flag 32 is
+ * UNSIGNED). */
+uint8_t wk_mysql_column_type(const wk_mysql_rows *rows, size_t column);
+uint16_t wk_mysql_column_flags(const wk_mysql_rows *rows, size_t column);
+
+/* -------------------------------------------------------------- calls */
+
+/* One statement that returns rows (a SELECT). `timeout_ms`: 0 is 5,000; never
+ * past the event's deadline. Returns false on failure (see
+ * wk_mysql_last_error), with *rows empty. */
+bool wk_mysql_query_v(wk_mysql_rows *rows, const char *binding, const char *sql, const wk_mysql_value *params, size_t n,
+                      uint32_t timeout_ms);
+#define wk_mysql_query(rows, binding, sql, ...) \
+  wk_mysql_query_v((rows), (binding), (sql), WK_MYSQL_PARAMS(__VA_ARGS__), 0)
+
+/* What a statement that returns no rows did. */
+typedef struct wk_mysql_changed {
+  uint64_t rows; /* it matched */
+  bool has_insert_id;
+  uint64_t last_insert_id; /* the AUTO_INCREMENT value it generated */
+} wk_mysql_changed;
+
+/* One statement that returns no rows; `changed` may be NULL. */
+bool wk_mysql_exec_v(wk_mysql_changed *changed, const char *binding, const char *sql, const wk_mysql_value *params,
+                     size_t n, uint32_t timeout_ms);
+#define wk_mysql_exec(changed, binding, sql, ...) \
+  wk_mysql_exec_v((changed), (binding), (sql), WK_MYSQL_PARAMS(__VA_ARGS__), 0)
+
+/* One statement of a batch. Zero what you do not set. */
+typedef struct wk_mysql_statement {
+  const char *sql;
+  const wk_mysql_value *params; /* `param_count` of them */
+  size_t param_count;
+  bool rows; /* answer its rows, else what it changed */
+} wk_mysql_statement;
+
+/* What one statement of a batch answered. */
+typedef struct wk_mysql_outcome {
+  bool has_rows;
+  wk_mysql_rows rows;       /* has_rows; freed by wk_mysql_outcomes_free */
+  wk_mysql_changed changed; /* !has_rows */
+} wk_mysql_outcome;
+
+/* Several statements in one transaction, in order, with no code between them:
+ * all kept, or none (on InnoDB; a statement MySQL commits on its own is
+ * refused). At most 100. out[i] is what statements[i] answered; free them with
+ * wk_mysql_outcomes_free. Returns false on failure, with nothing in `out` to
+ * free. */
+bool wk_mysql_batch(const char *binding, const wk_mysql_statement *statements, size_t count, uint32_t timeout_ms,
+                    wk_mysql_outcome *out);
+void wk_mysql_outcomes_free(wk_mysql_outcome *out, size_t count);
 
 #ifdef __cplusplus
 }

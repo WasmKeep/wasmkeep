@@ -53,14 +53,14 @@ fn values() pg.Error!void {
         \\  $8::bytea, $9::numeric, $10::uuid, $11::jsonb, $12::date, $13::time,
         \\  $14::timestamp, $15::timestamptz, $16::text::inet, $17::int4
     , .{
-        true,                                               @as(i16, -7),
-        @as(i32, 123456),                                   -9000000000,
-        @as(f32, 1.5),                                      -2.25,
-        "h\u{e9}llo",                                       pg.bytea(&.{ 0, 1, 254, 255 }),
-        pg.numeric("-12.50"),                               pg.uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
-        pg.json("{\"a\": [1, 2]}"),                         pg.date("2026-11-14"),
-        pg.time("13:05:00.25"),                             pg.timestamp("2026-11-14 13:05:00.123456"),
-        pg.timestamptz(1763125500123456),                   "10.0.0.1",
+        true,                             @as(i16, -7),
+        @as(i32, 123456),                 -9000000000,
+        @as(f32, 1.5),                    -2.25,
+        "h\u{e9}llo",                     pg.bytea(&.{ 0, 1, 254, 255 }),
+        pg.numeric("-12.50"),             pg.uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        pg.json("{\"a\": [1, 2]}"),       pg.date("2026-11-14"),
+        pg.time("13:05:00.25"),           pg.timestamp("2026-11-14 13:05:00.123456"),
+        pg.timestamptz(1763125500123456), "10.0.0.1",
         null,
     }, .{});
     defer r.deinit();

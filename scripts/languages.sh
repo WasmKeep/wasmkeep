@@ -221,7 +221,7 @@ WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$test
   --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test big_room "${threads[@]}"
 echo '-- what each language was told is saved, on two nodes, and its files'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "(test(/^saved_langs/) | test(/sdk_keeps_files/)) and ($tests)" "${threads[@]}"
-echo '-- PostgreSQL from every language (WASMKEEP_TEST_POSTGRES_URL; without it, nothing)'
+echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, WASMKEEP_TEST_MYSQL_URL; nothing without)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test connect_langs -E "$tests" "${threads[@]}"
 echo '-- the TypeScript aggregation tree against the default CPU budget'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"

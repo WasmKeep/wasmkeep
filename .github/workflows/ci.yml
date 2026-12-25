@@ -885,6 +885,18 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres -d langs_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      # Its health check logs in over TLS: the server then takes the same user
+      # over plain TCP (caching_sha2_password).
+      mysql:
+        image: mysql:8.4.6
+        env:
+          MYSQL_ROOT_PASSWORD: langs-test
+          MYSQL_DATABASE: langs_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysql -h 127.0.0.1 -uroot -plangs-test --ssl-mode=REQUIRED -e 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 30
     env:
       WASMKEEP_REQUIRE_LANGS: "1"
     steps:
@@ -1107,11 +1119,12 @@ jobs:
       # the node killed, read on the other.
       - name: what each language was told is saved, on two nodes, and its files
         run: cargo nextest run -p wasmkeep-server --test cluster --locked -E 'test(/^saved_langs/) | test(/sdk_keeps_files/)'
-      # The PostgreSQL client of each language against the service above, and
-      # the example in Rust and TypeScript.
-      - name: PostgreSQL from every language
+      # The connectors' clients of each language against the services above, and
+      # the PostgreSQL example in Rust and TypeScript.
+      - name: the connectors from every language
         env:
           WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:langs-test@localhost:5432/langs_test
+          WASMKEEP_TEST_MYSQL_URL: mysql://root:langs-test@127.0.0.1:3306/langs_test
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --locked
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
