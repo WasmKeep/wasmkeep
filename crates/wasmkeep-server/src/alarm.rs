@@ -9,7 +9,7 @@
 //! mailbox is for leaves that delivery as it is (ADR 0009, amendment of
 //! 2026-11-19): it runs after the event and reads the same alarm.
 
-use std::collections::{BTreeSet, HashMap, hash_map::RandomState};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -60,6 +60,10 @@ enum Cmd {
     Clear(ActorAddress),
     /// Like `Clear`, only if `address` is registered to wake at this time.
     ClearIf(ActorAddress, u64),
+    /// The start's scan of the stored alarms begins.
+    ScanBegins,
+    /// The scan's alarms, as it read them, and its end.
+    Scanned(Vec<(ActorAddress, u64)>),
     /// Every registration: (address, its wake time, or its due-time hint
     /// while a delivery is in flight).
     List(oneshot::Sender<Vec<(ActorAddress, u64)>>),
@@ -147,6 +151,20 @@ impl AlarmHandle {
         let _ = self.tx.send(Cmd::Complete(address, delivery));
     }
 
+    /// The scan for the stored alarms begins, before any event runs:
+    /// [`scanned`](Self::scanned) ends it, whatever it found.
+    pub(crate) fn scan_begins(&self) {
+        let _ = self.tx.send(Cmd::ScanBegins);
+    }
+
+    /// Fires each actor at the time that the scan read for it, unless an event told
+    /// this timer of the actor since [`scan_begins`](Self::scan_begins): what the event
+    /// committed counts, also that there is no alarm any more, and the scan may have
+    /// read the database before it.
+    pub(crate) fn scanned(&self, found: Vec<(ActorAddress, u64)>) {
+        let _ = self.tx.send(Cmd::Scanned(found));
+    }
+
     /// Per-timer observation for synchronized service tests. Unlike the
     /// process metric, concurrent tests cannot satisfy this observation.
     #[cfg(test)]
@@ -218,6 +236,8 @@ struct Timer {
     due: BTreeSet<(u64, ActorAddress)>,
     by_address: HashMap<ActorAddress, Registration>,
     generation: u64,
+    /// The actors that events told of while the start's scan runs; `None` when none does.
+    told: Option<HashSet<ActorAddress>>,
     jitter: RandomState,
     #[cfg(test)]
     admission_retries: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -276,7 +296,23 @@ impl Timer {
     }
 
     fn apply(&mut self, cmd: Cmd, now: u64) {
+        if let Some(told) = &mut self.told
+            && let Cmd::Set(a, _) | Cmd::Sync(a, _) | Cmd::SetIfEarlier(a, _) | Cmd::Clear(a) = &cmd
+        {
+            told.insert(a.clone());
+        }
         match cmd {
+            Cmd::ScanBegins => self.told = Some(HashSet::new()),
+            Cmd::Scanned(found) => {
+                let told = self.told.take().unwrap_or_default();
+                for (address, at) in found {
+                    // One registered without an event (a sweep of the bucket's index)
+                    // is due, and its delivery reads the database.
+                    if !told.contains(&address) && !self.by_address.contains_key(&address) {
+                        self.set(address, at);
+                    }
+                }
+            }
             Cmd::Set(address, at) => self.set(address, at),
             Cmd::Sync(address, at) => {
                 let in_flight = self
