@@ -26,12 +26,13 @@
 //!   record of any app under the prefix naming the node (as its holder, or
 //!   as its witness or tail, ADR 0046), found by a sweep of the records
 //!   (below); then the mark written `If-Match` on that version and deleted
-//!   ([`crate::node_lease::forget_released`]). Two differences from the
+//!   ([`crate::node_lease::forget_released`]). One difference from the
 //!   command: the gate is read before the records (the command reads the
-//!   records first), and a migration tombstone under `owners/` names
-//!   nobody (the command counts any object it cannot read as a record as
-//!   naming the node). When the gate blocks nothing is written: never the
-//!   delete without a condition that the command falls back to.
+//!   records first). As in the command, an object under `owners/` that
+//!   cannot be read as a record may name any node, a migration tombstone
+//!   included: it keeps every lease (`names_of`). When the gate blocks
+//!   nothing is written: never the delete without a condition that the
+//!   command falls back to.
 //! - A **live** lease of its app not written for the removal period, by
 //!   its own `written_at` and by the bucket's last-modified time both, is
 //!   fenced ([`crate::node_lease::fence`], the conditional write a

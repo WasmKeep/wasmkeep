@@ -80,6 +80,13 @@
 - [Usage ping](telemetry.md)
 - [Releasing](releasing.md)
 
+# How it works inside
+
+- [Node leases and ownership records](protocols/leases.md)
+- [Hand-over: the recorded head](protocols/hand-over.md)
+- [Witnesses: a write held by a second node](protocols/witnesses.md)
+- [Sharded maps (preview)](protocols/sharded-maps.md)
+
 # Changelog
 
 - [0.19.0](changelog/0.19.0.md)
@@ -226,5 +233,4 @@ are designs, not available capabilities. -->
 - [0056 Storage efficiency: objects and bucket requests (partly shipped; later work planned)](adr/0056-storage-efficiency.md)
 - [0057 Moving running actors by load (shipped in 0.17; off by default)](adr/0057-moving-running-actors-by-load.md)
 - [0058 A restore brings back rows, not the right to act (0.19; sharded maps are a preview)](adr/0058-a-restore-brings-back-rows-not-rights.md)
-  - [The notes: how it was found, and the details](adr/0058-notes.md)
 
