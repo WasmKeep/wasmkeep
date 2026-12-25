@@ -116,10 +116,6 @@ pub enum DeployError {
     /// Someone else changed `current` at the same moment; nothing changed.
     #[error("another deploy changed the app at the same time; retry")]
     Conflict,
-    /// The bucket prefix is being migrated, or holds the tenant's actor
-    /// state in the layout before 0.4.0 (ADR 0022): migrate with 0.8.x.
-    #[error("{0}")]
-    Layout(String),
     /// Nothing is deployed yet, or there is nothing to roll back to.
     #[error("{0}")]
     Nothing(&'static str),

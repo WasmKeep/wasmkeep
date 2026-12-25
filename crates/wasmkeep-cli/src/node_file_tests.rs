@@ -379,38 +379,6 @@ fn entries_are_compared_whatever_the_number_of_apps() {
 }
 
 #[test]
-fn two_apps_of_a_tenant_are_refused_over_the_layout_before_0_4_0() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("wasmkeep-node.toml");
-    let listen = format!("[process]\ndata-dir = \".\"\n{LISTEN}");
-    let two_of_acme = format!(
-        "{listen}{}{}",
-        app("acme/shop", "shop-1", ""),
-        app("acme/blog", "blog-1", "")
-    );
-    let acme_and_beta = format!(
-        "{listen}{}{}",
-        app("acme/shop", "shop-1", ""),
-        app("beta/blog", "blog-1", "")
-    );
-    assert!(parse_any(&two_of_acme, &file).is_ok());
-    std::fs::create_dir_all(dir.path().join("actors/acme/cart")).unwrap();
-    let e = parse_any(&two_of_acme, &file).unwrap_err();
-    assert!(e.contains("actors/acme"), "{e}");
-    assert!(e.contains("one app first"), "{e}");
-    // Another tenant's apps, or one app of the tenant: the move is not
-    // ambiguous.
-    assert!(parse_any(&acme_and_beta, &file).is_ok());
-    assert!(
-        parse(
-            &app("acme/shop", "shop-1", "").replace("node-id = \"shop-1\"\n", ""),
-            &file
-        )
-        .is_ok()
-    );
-}
-
-#[test]
 fn resident_floors_must_fit_the_process_limit() {
     let listen = LISTEN;
     let f = parse_any(

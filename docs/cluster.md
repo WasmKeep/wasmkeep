@@ -1094,7 +1094,5 @@ request for the actor answers 503. Idle
 expiry removes a deleted actor it visits the same way, and takes no
 actor that has an entry. Afterwards the name is unknown again under
 `existing` access, and a new actor of that name starts above every
-generation the removed one had. Actors deleted before 0.15 have no entry:
-`wasmkeep cluster records backfill` writes them (see
-[operations](cluster-operations.md)). Counted by
+generation the removed one had. Counted by
 `wasmkeep_records_removed_total{by}`.

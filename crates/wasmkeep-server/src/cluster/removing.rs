@@ -14,8 +14,7 @@ use wasmkeep_cluster::removal::{self, Keys, Mark, Removed};
 use super::*;
 
 /// Entries queued for writing at most; past it a new one is dropped (a
-/// hint: its actor is found by the expiry or the backfill instead, unless
-/// its name is shortened with a hash, #702).
+/// hint: its actor keeps its record until its expiry finds it).
 const ENTRIES_MAX: usize = 100_000;
 
 /// Pages of the ended index idle expiry lists for one window of a class,
@@ -25,17 +24,12 @@ const ENDED_PAGES: usize = 30;
 /// How often the queued entries are written.
 const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 
-/// Writes of one entry that may fail before it is dropped (#718): at
-/// least a minute of rounds.
-const ENTRY_TRIES: u32 = 60;
-
-/// Writes of an entry with a body (an actor whose record segment is
-/// shortened with a hash, #610) that may fail before it is dropped
-/// (#702): at least an hour of rounds. Nothing else finds such an actor
-/// (idle expiry and the backfill leave hashed records), and an entry
-/// written late is a hint, which the removal judges again under its own
-/// hold.
-const ENTRY_TRIES_NAMED: u32 = 3_600;
+/// Writes of one entry that may fail before it is dropped (#702, #718): at
+/// least an hour of rounds. Mostly nothing else finds its actor: idle expiry
+/// skips a deleted actor it kept, and one whose record segment is shortened
+/// with a hash. An entry written late is a hint, which the removal judges
+/// again under its own hold.
+const ENTRY_TRIES: u32 = 3_600;
 
 /// The app's generation floor as a round of the removal pass raised it,
 /// answered, in this node's lease `epoch` (ADR 0054, amendment 26): given
@@ -575,8 +569,8 @@ impl Cluster {
     /// its record segment is shortened with a hash (#610): the entries of
     /// `class`/`record` read from the highest generation down, the first
     /// whose body names an actor whose record segment is `record`. `None`
-    /// if none does (all written by 0.15, or by the backfill, which have
-    /// no body): such an actor is left, as before 0.16. Empty entries are
+    /// if none does (all written by 0.15, or by the backfill that there was
+    /// up to 0.19, which have no body): such an actor is left, as before 0.16. Empty entries are
     /// not read (#702).
     pub(crate) async fn name_from_entries(&self, class: &str, record: &str) -> Option<String> {
         use wasmkeep_cluster::control::Keys as _;
@@ -696,10 +690,8 @@ impl Cluster {
                 .unwrap_or_else(|p| p.into_inner())
                 .push(key.clone());
             queued.push((key, body, 0));
-        } else if body.is_empty() {
-            tracing::warn!(key = %crate::logging::text(&key), "an ended entry was dropped: the queue is full; the actor is found by its expiry or the backfill");
         } else {
-            tracing::warn!(key = %crate::logging::text(&key), "an ended entry was dropped: the queue is full. Its actor's name is shortened with a hash, so neither expiry nor the backfill finds it: it keeps its record until it is deleted again");
+            tracing::warn!(key = %crate::logging::text(&key), "an ended entry was dropped: the queue is full. Its actor keeps its record until its expiry finds it, or it is deleted again");
         }
     }
 
@@ -764,10 +756,7 @@ impl Cluster {
     /// one this node queued for an earlier hold of an actor is then
     /// cleared by a later hold's clear queued here meanwhile. An entry
     /// whose write fails is put back, unless a clear of this round covers
-    /// it, up to [`ENTRY_TRIES`] writes ([`ENTRY_TRIES_NAMED`] for one
-    /// with a body, which nothing else finds, #702); dropped, it is logged
-    /// (#718: idle expiry skips a deleted actor it kept, so only the
-    /// backfill would find it then, and nothing finds one with a body).
+    /// it, up to [`ENTRY_TRIES`] writes; dropped, it is logged.
     async fn write_entries(&self) {
         use wasmkeep_cluster::control::Keys as _;
         let queued = std::mem::take(
@@ -809,17 +798,10 @@ impl Cluster {
             if cleared {
                 continue;
             }
-            let tries = if body.is_empty() {
-                ENTRY_TRIES
-            } else {
-                ENTRY_TRIES_NAMED
-            };
-            if failed < tries {
+            if failed < ENTRY_TRIES {
                 again.push((key, body, failed));
-            } else if body.is_empty() {
-                tracing::warn!(key = %crate::logging::text(&key), tries = failed, "writing an ended entry failed; dropped, the actor is found by the backfill (or a later expiry visit)");
             } else {
-                tracing::warn!(key = %crate::logging::text(&key), tries = failed, "writing an ended entry failed; dropped. Its actor's name is shortened with a hash, so neither expiry nor the backfill finds it: it keeps its record until it is deleted again");
+                tracing::warn!(key = %crate::logging::text(&key), tries = failed, "writing an ended entry failed; dropped. Its actor keeps its record until its expiry finds it, or it is deleted again");
             }
         }
         if !again.is_empty() {
@@ -854,23 +836,12 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner());
         let room = ENTRIES_MAX.saturating_sub(queued.len());
         let dropped = entries.len().saturating_sub(room);
-        let named = entries
-            .iter()
-            .skip(room)
-            .filter(|(_, body, _)| !body.is_empty())
-            .count();
         queued.splice(0..0, entries.into_iter().take(room));
         drop(queued);
-        if dropped > named {
+        if dropped > 0 {
             tracing::warn!(
-                dropped = dropped - named,
-                "ended entries not written were dropped: the queue is full; their actors are found by the backfill"
-            );
-        }
-        if named > 0 {
-            tracing::warn!(
-                dropped = named,
-                "ended entries not written were dropped: the queue is full. Their actors' names are shortened with a hash, so neither expiry nor the backfill finds them: they keep their records until they are deleted again"
+                dropped,
+                "ended entries not written were dropped: the queue is full. Each actor keeps its record until its expiry finds it, or it is deleted again"
             );
         }
         let mut queued = self
@@ -1012,7 +983,7 @@ impl LongNames {
 #[cfg(test)]
 mod tests {
     use super::LongNames;
-    use super::{Cluster, ClusterConfig, ENTRY_TRIES, StateRoot};
+    use super::{Cluster, ClusterConfig, StateRoot};
     use object_store::ObjectStore;
     use object_store::path::Path as StorePath;
     use std::sync::Arc;
@@ -1098,7 +1069,7 @@ mod tests {
     }
 
     /// #702: the name of a hashed actor is found past a full page of
-    /// empty entries (written by 0.15 or the backfill) before its one
+    /// empty entries (written by 0.15, or by the backfill up to 0.19) before its one
     /// entry with a body.
     #[tokio::test]
     async fn a_name_is_found_past_a_page_of_empty_entries() {
@@ -1122,14 +1093,10 @@ mod tests {
         assert_eq!(c.name_from_entries("c", &record).await, Some(name));
     }
 
-    /// #702, item 4: an entry with a body (an actor whose record segment
-    /// is shortened with a hash) is the only thing that finds its actor:
-    /// expiry and the backfill both leave such records. Its write is
-    /// tried past the bound of an empty entry's, which expiry or the
-    /// backfill still find. Before, both were dropped after
-    /// [`ENTRY_TRIES`] failed writes.
+    /// #702, #718: an entry is mostly the only thing that finds its actor, so
+    /// one that a bucket refuses for some minutes is still written.
     #[tokio::test]
-    async fn an_entry_with_a_body_is_tried_past_an_empty_ones_bound() {
+    async fn an_entry_outlasts_minutes_of_failed_writes() {
         use wasmkeep_cluster::control::Keys as _;
         let store = Arc::new(FailEnded {
             inner: Arc::new(object_store::memory::InMemory::new()),
@@ -1143,7 +1110,7 @@ mod tests {
             (named.clone(), removal::entry_body("long"), 0),
             (empty.clone(), Vec::new(), 0),
         ]);
-        for _ in 0..ENTRY_TRIES + 10 {
+        for _ in 0..600 {
             c.write_entries().await;
         }
         store.failing.store(false, Ordering::SeqCst);
@@ -1153,7 +1120,8 @@ mod tests {
             Some(removal::entry_body("long")),
             "the entry with a body was dropped"
         );
-        assert_eq!(c.control_keys.get_body(&empty).await.unwrap(), None);
+        let written = c.control_keys.get_body(&empty).await.unwrap();
+        assert_eq!(written, Some(Vec::new()), "the empty one was dropped");
         assert!(c.removals.queued.lock().unwrap().is_empty());
     }
 

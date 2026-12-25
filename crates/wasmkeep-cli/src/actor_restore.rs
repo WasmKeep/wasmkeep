@@ -96,7 +96,7 @@ pub(crate) fn run(args: &RestoreArgs) -> anyhow::Result<()> {
         (Some(from), Some(file)) => {
             let (archive, live) =
                 wasmkeep_cli::backup::open_actor_restore(from, file, &args.bucket)?;
-            crate::refuse_locked(&args.bucket, &live.0, &live.1)?;
+            crate::answers(&args.bucket, &live.0, &live.1)?;
             (Some(archive), live)
         }
         (from, _) => {
@@ -107,7 +107,6 @@ pub(crate) fn run(args: &RestoreArgs) -> anyhow::Result<()> {
             (archive.transpose()?, live)
         }
     };
-    crate::check_layout(&args.bucket, &store, &prefix, &tenant)?;
     if args.resume.is_none() {
         crate::refuse_deleted(&store, &prefix, &tenant, &app)?;
     }

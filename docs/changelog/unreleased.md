@@ -40,6 +40,11 @@
   exits with 1. An old app can still be deleted (`app delete`) and saved (`backup create`), and a backup
   of any age restores, into an app that holds nothing: over an app from before 0.19 a restore is
   refused ([apps from before 0.19](../cluster-operations.md#apps-from-before-019)).
+- **A data directory from before 0.4 does not start.** A folder `actors/TENANT/` in it holds databases that
+  no version from 0.4 on moved yet: start once on 0.19 (0.19.1 or later) with the same options. This
+  version refuses the start, and changes nothing there.
+- **`wasmkeep cluster records backfill` is gone.** It listed, once per app, the actors that ended before
+  0.15, so that the nodes remove their last objects. If you want that, run it on 0.19 before.
 - **`cluster upgrade status --json` has the key `too_old`** (the apps above, each with the reason) in
   place of `markers`, whose per-actor markers no app of 0.19 has.
 - **`wasmkeep_node_lease_removals_total` has no `outcome="blocked"` any more:** nothing blocks the

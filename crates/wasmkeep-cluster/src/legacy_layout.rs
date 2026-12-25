@@ -1,29 +1,20 @@
 //! What is left of the layout before 0.4.0
-//! ([ADR 0022](../../../docs/adr/0022-app-owned-state-and-the-one-time-migration.md)).
+//! ([ADR 0022](../../../docs/adr/0022-app-owned-state-and-the-one-time-migration.md)):
+//! the keys that say that a tenant's actors are still in it, and one token, an
+//! app's `current` token `3` ([`ROOTED_TOKEN`]).
 //!
-//! `wasmkeep cluster migrate` moved a bucket's actor state from the bare
-//! layout (`<family>/<tenant>/<tail>`, [`Family::bare`]) into each app's
-//! root. It was removed in 0.9.0: a cluster older than 0.4.0 upgrades
-//! through 0.8.x first. What is left is the refusal of what this version
-//! cannot serve, and one token:
-//!
-//! - a tenant's commit (`cluster/migrated/<tenant>`) and a 0.8.x run's
-//!   lock (`cluster/migration`), which [`start_check`] reads before any
-//!   node or command of this version writes;
-//! - an app's `current` token `3` ([`ROOTED_TOKEN`]).
-//!
-//! The tombstones a migration left over the bare ownership records of
-//! each migrated tenant (`wasmkeep-owner moved`) are no longer decoded
-//! (0.15): no reader lists the bare keys, and a body of that form reads
-//! as an ownership object this version does not know, never as a record.
+//! `wasmkeep cluster migrate`, up to 0.8.x, moved a bucket's actor state from
+//! the bare layout (`<family>/<tenant>/<tail>`, [`Family::bare`]) into each
+//! app's root, and wrote a tenant's commit. The old keys may still be there
+//! beside it: copies, and a tombstone over each ownership record. No reader
+//! lists or decodes them. A version up to 0.19 refused to start on a tenant
+//! with old keys and no commit, so an app that is finalized there has none
+//! that matter: they are looked for only in an app that is not
+//! ([`crate::upgrade::too_old`]).
 
-use crate::lease::BucketError;
-use crate::state_root::Family;
-use crate::store::Store;
+#[cfg(feature = "object-store")]
+use crate::{lease::BucketError, object_store::ObjectStoreBucket, state_root::Family};
 
-/// The lock a 0.8.x `cluster migrate` run holds, relative to the bucket
-/// prefix.
-pub const LOCK_KEY: &str = "cluster/migration";
 /// A tenant's commit, `cluster/migrated/<tenant>`: from it on, the roots
 /// are the truth for the tenant.
 pub const COMMIT_PREFIX: &str = "cluster/migrated/";
@@ -32,6 +23,7 @@ pub const ROOTED_TOKEN: &str = "3";
 /// The families whose bare keys mean the tenant was not migrated. Moves
 /// are left out: they are transient, and an old `actor move` may still
 /// write one.
+#[cfg(feature = "object-store")]
 const BARE_FAMILIES: [Family; 4] = [
     Family::History,
     Family::Owners,
@@ -39,134 +31,61 @@ const BARE_FAMILIES: [Family; 4] = [
     Family::Alarms,
 ];
 
-/// Why a node or command of this version must not start on a bucket.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum StartRefusal {
-    /// A run of a 0.8.x `cluster migrate` holds the lock.
-    #[error(
-        "a migration of this bucket prefix is in progress ({LOCK_KEY} exists): let it finish, \
-         or run `wasmkeep cluster migrate --apply` (or `--rollback`) again with the 0.8.x \
-         binary that started it (this version has no `cluster migrate`: it was removed in \
-         0.9.0), then upgrade one minor version at a time, finalizing each, up to 0.14 before \
-         this one"
-    )]
-    InProgress,
-    /// The tenant has actor state in the layout before 0.4.0 and no commit.
-    #[error(
-        "tenant {0} has actor state in the layout of a version before 0.4.0 ({1} exists) and \
-         this bucket prefix was not migrated: this version cannot migrate it (`cluster \
-         migrate` was removed in 0.9.0). Stop every node, migrate with the 0.8.1 binary \
-         (`wasmkeep cluster migrate --bucket <this bucket>`, a dry run, then `--apply`), bring \
-         the cluster to 0.8.1 as the upgrade pages say, then upgrade one minor version at a \
-         time (0.9.0, 0.10, and so on), finalizing each, up to 0.14 before this one \
-         (docs/deploy/upgrading-before-0.15.md)"
-    )]
-    Unmigrated(String, String),
-    /// The bucket could not be read.
-    #[error("reading the bucket: {0}")]
-    Bucket(BucketError),
-}
-
-/// What a node or command of this version checks for `tenant` before it
-/// writes anything to the bucket: no lock, and either a commit or no bare
-/// key (moves aside). The commit is read first: a migrated tenant keeps
-/// its tombstones at bare ownership keys for good. `Ok(true)` when the
-/// tenant was migrated (its commit exists).
-pub async fn start_check<S: Store>(store: &S, tenant: &str) -> Result<bool, StartRefusal> {
-    if store
-        .get(LOCK_KEY)
-        .await
-        .map_err(StartRefusal::Bucket)?
-        .is_some()
-    {
-        return Err(StartRefusal::InProgress);
-    }
-    if store
-        .get(&format!("{COMMIT_PREFIX}{tenant}"))
-        .await
-        .map_err(StartRefusal::Bucket)?
-        .is_some()
-    {
-        return Ok(true);
-    }
+/// Where `tenant` has actor state in the layout before 0.4.0 that was not
+/// migrated, if it has any.
+///
+/// # Errors
+/// The bucket did not answer.
+#[cfg(feature = "object-store")]
+pub async fn unmigrated(
+    bucket: &ObjectStoreBucket,
+    tenant: &str,
+) -> Result<Option<String>, BucketError> {
+    use crate::lease::Bucket as _;
     for family in BARE_FAMILIES {
-        let base = format!("{}/{tenant}/", family.bare());
-        let dirs = store.list_dirs(&base).await.map_err(StartRefusal::Bucket)?;
-        if let Some(first) = dirs.first() {
-            return Err(StartRefusal::Unmigrated(
-                tenant.to_owned(),
-                format!("{base}{first}/"),
-            ));
+        let base = format!("{}/{tenant}", family.bare());
+        if bucket.any_key(&base).await? {
+            let commit = bucket.get(&format!("{COMMIT_PREFIX}{tenant}")).await?;
+            return Ok(commit.is_none().then(|| format!("{base}/")));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "object-store"))]
 mod tests {
     use super::*;
+    use crate::store::Store as _;
 
-    /// The start check: a fresh tenant starts; bare keys without a commit
-    /// refuse it, naming 0.8.1; a commit lets it start over its
-    /// tombstones; a 0.8.x run's lock refuses every tenant.
-    #[cfg(feature = "object-store")]
     #[tokio::test]
-    async fn the_start_check_refuses_an_unmigrated_tenant_and_a_running_migration() {
-        use std::sync::Arc;
-
-        use object_store::ObjectStore;
-        use object_store::memory::InMemory;
-
-        use crate::object_store::ObjectStoreBucket;
-
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let b = ObjectStoreBucket::new(Arc::clone(&store), "wk");
-        let other = ObjectStoreBucket::new(Arc::clone(&store), "other");
-        assert_eq!(start_check(&b, "acme").await, Ok(false));
+    async fn old_keys_without_the_tenants_commit_are_found() {
+        let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let b = ObjectStoreBucket::new(store.clone(), "wk");
+        let other = ObjectStoreBucket::new(store, "other");
         // Keys of another prefix, or a move, do not count.
         other.put("owners/acme/c/n", b"x".to_vec()).await.unwrap();
         b.put("control/move/acme/c/6e/node-b", b"x".to_vec())
             .await
             .unwrap();
-        assert_eq!(start_check(&b, "acme").await, Ok(false));
-        // Each copied family refuses on its own.
+        assert_eq!(unmigrated(&b, "acme").await, Ok(None));
         for (key, found) in [
-            ("actors/acme/c/n/wal/1.ltx", "actors/acme/c/"),
-            ("owners/acme/c/n", "owners/acme/c/"),
-            ("leases/acme/c/n", "leases/acme/c/"),
-            ("alarms/acme/0001/c.t/6e/1-ab", "alarms/acme/0001/"),
+            ("actors/acme/c/n/wal/1.ltx", "actors/acme/"),
+            ("owners/acme/c/n", "owners/acme/"),
+            ("leases/acme/c/n", "leases/acme/"),
+            ("alarms/acme/0001/c.t/6e/1-ab", "alarms/acme/"),
         ] {
             b.put(key, b"x".to_vec()).await.unwrap();
-            let e = start_check(&b, "acme").await.unwrap_err();
-            assert_eq!(
-                e,
-                StartRefusal::Unmigrated("acme".into(), found.into()),
-                "{key}"
-            );
-            let why = e.to_string();
-            assert!(why.contains("0.8.1") && why.contains("up to 0.14"), "{why}");
+            assert_eq!(unmigrated(&b, "acme").await, Ok(Some(found.into())));
+            assert_eq!(unmigrated(&b, "other").await, Ok(None));
             b.delete(key).await.unwrap();
         }
-        // Migrated: the commit, a tombstone at the bare ownership key.
-        b.put(
-            "owners/acme/c/n",
-            b"wasmkeep-owner moved\nstate/acme/shop/owners/c/n\n".to_vec(),
-        )
-        .await
-        .unwrap();
-        assert!(start_check(&b, "acme").await.is_err());
+        // Migrated: what is left of it is no state.
+        b.put("owners/acme/c/n", b"wasmkeep-owner moved\n".to_vec())
+            .await
+            .unwrap();
         b.put(&format!("{COMMIT_PREFIX}acme"), b"x".to_vec())
             .await
             .unwrap();
-        assert_eq!(start_check(&b, "acme").await, Ok(true));
-        assert_eq!(start_check(&b, "other").await, Ok(false));
-        b.put(LOCK_KEY, b"wasmkeep-migration 1\nmode apply\n".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(start_check(&b, "acme").await, Err(StartRefusal::InProgress));
-        assert_eq!(
-            start_check(&b, "other").await,
-            Err(StartRefusal::InProgress)
-        );
+        assert_eq!(unmigrated(&b, "acme").await, Ok(None));
     }
 }

@@ -414,26 +414,6 @@ Usage: `wasmkeep cluster upgrade finalize [OPTIONS] --bucket <BUCKET>`
 | `--app <APP>` |  | One app, TENANT/APP, instead of every app with registered nodes |
 | `--yes` |  | Write the floor; without it, print what would be done and exit with 2 |
 
-#### `wasmkeep cluster records`
-
-The ownership records of ended actors (ADR 0054): `backfill` writes the ended index for the actors that ended before 0.15, so the nodes remove their records and last history
-
-Usage: `wasmkeep cluster records [OPTIONS] <COMMAND>`
-
-#### `wasmkeep cluster records backfill`
-
-Write the ended index (ADR 0054) for the actors of an app that ended before 0.15: deleted, or woken and never written.
-
-Usage: `wasmkeep cluster records backfill [OPTIONS] --bucket <BUCKET> --app <APP>`
-
-| Flag or argument | Default | Meaning |
-|---|---|---|
-| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
-| `--app <APP>` |  | The app, TENANT/APP |
-| `--after <CLASS/NAME>` |  | Start after this record (`CLASS/NAME`, as printed by an earlier run) |
-| `--age-secs <SECS>` | `86400` | How long a record must not have been written: the nodes' `--ended-record-age-secs` (a day by default, two hours at least) |
-| `--yes` |  | Write the entries; without it, print the counts and exit with 2 |
-
 #### `wasmkeep cluster diagnose`
 
 Check that a bucket does what WasmKeep needs from it: conditional creates and replaces, reads and listings that follow writes and deletes, large objects, last-modified times and the clock.

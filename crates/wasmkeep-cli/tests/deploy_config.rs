@@ -235,8 +235,7 @@ fn current(bucket: &str, prefix: &str, app: &str) -> String {
 }
 
 /// Apps of one tenant share a prefix (ADR 0022); a `current` from before
-/// 0.4.0 is refused by `serve --app`; a migration in progress refuses
-/// deploys and starts.
+/// 0.4.0 is refused by `serve --app`.
 #[test]
 fn apps_of_a_tenant_share_a_prefix_and_old_currents_are_refused() {
     let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
@@ -276,15 +275,6 @@ fn apps_of_a_tenant_share_a_prefix_and_old_currents_are_refused() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("wasmkeep cluster migrate --bucket"), "{err}");
     assert!(err.contains("0.8.1"), "{err}");
-
-    // A migration in progress: deploys and starts refused.
-    put(&bucket, &format!("{prefix}/cluster/migration"), "lock\n");
-    let (ok, _, err) = deploy_app(&url, "acme/shop", &["--actor", &actor]);
-    assert!(!ok && err.contains("in progress"), "{err}");
-    let out = serve(&url, &dir.path().join("shop"), &[]).output().unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("in progress"), "{err}");
 }
 
 /// `wasmkeep deploy` from a project file (ADR 0026), in its directory: the

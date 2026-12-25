@@ -282,6 +282,54 @@ fn a_move_reuses_its_connections_without_waiting_for_a_timeout() {
     );
 }
 
+/// A bucket that takes the connection and never answers, or that nobody listens
+/// for: each command says so, and which bucket, within seconds and not at the end
+/// of the client's three minutes of retries.
+#[test]
+fn a_bucket_that_does_not_answer_is_named_within_seconds() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (to_silent, to_gone) = (silent.local_addr().unwrap(), gone.local_addr().unwrap());
+    drop(gone);
+    let commands: [&[&str]; 5] = [
+        &["actor", "list", "acme/shop", "room"],
+        &["actor", "where", "room/x", "--app", "acme/shop"],
+        &["actor", "move", "room/x", "--to", "b", "--app", "acme/shop"],
+        &["actor", "delete", "room/x", "--app", "acme/shop"],
+        &["deploy", "--rollback", "--app", "acme/shop"],
+    ];
+    let started = Instant::now();
+    let running: Vec<_> = [to_silent, to_gone]
+        .into_iter()
+        .flat_map(|addr| commands.map(|command| (addr, command)))
+        .map(|(addr, command)| {
+            let child = bucket_cmd(addr)
+                .args(command)
+                .args(["--bucket", "s3://b/p"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            (addr == to_silent, command, child)
+        })
+        .collect();
+    for (silent, command, child) in running {
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{command:?}");
+        assert!(
+            err.contains("Error: bucket s3://b/p: "),
+            "{command:?}: {err}"
+        );
+        assert_eq!(
+            err.contains("no answer within 10 s"),
+            silent,
+            "{command:?}: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(40), "{command:?}");
+    }
+}
+
 #[test]
 fn parallel_moves_all_succeed_when_the_bucket_answers_a_conflict() {
     const MOVES: usize = 6;

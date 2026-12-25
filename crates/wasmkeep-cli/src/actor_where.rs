@@ -147,14 +147,7 @@ pub(crate) fn report_on(
         targets.push(crate::move_target(actor, args.app.as_ref())?);
     }
     let (store, prefix) = open()?;
-    // A tenant left in the layout before 0.4.0 has its records elsewhere:
-    // refused, as `actor move` does, rather than reported as not placed.
-    let mut checked = std::collections::BTreeSet::new();
-    for ((tenant, _), _, _) in &targets {
-        if checked.insert(tenant.clone()) {
-            crate::check_layout(&args.bucket, &store, &prefix, tenant)?;
-        }
-    }
+    crate::answers(&args.bucket, &store, &prefix)?;
     let keys = ObjectStoreBucket::new(store, prefix);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

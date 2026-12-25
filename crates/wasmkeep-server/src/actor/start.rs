@@ -95,22 +95,12 @@ impl ActorService {
         if let Some(c) = &mut cluster_config {
             c.data_dir_held = held;
             crate::data_home::before_a_cluster(&app_dir).map_err(Error::LocalLayout)?;
-            if !c.migrated {
-                let bare = root.bare_local(wasmkeep_storage::encode_segment);
-                crate::data_home::bare_before_a_cluster(&config.storage.data_dir.join(bare))
-                    .map_err(Error::LocalLayout)?;
-            }
         }
         // The data directory's marker first: a layout written by a later
         // version refuses the start before anything reads it.
         crate::local_layout::mark(&config.storage.data_dir)?;
-        // The local databases of the layout before 0.4.0, moved once
-        // before anything else touches the data directory.
-        crate::local_layout::prepare(
-            &config.storage.data_dir,
-            &root,
-            config.cluster.as_ref().is_some_and(|c| c.migrated),
-        )?;
+        // Databases of the layout before 0.4.0: not passed by.
+        crate::local_layout::refuse_old(&config.storage.data_dir, &root)?;
         crate::data_home::mark(
             &app_dir,
             match &config.cluster {

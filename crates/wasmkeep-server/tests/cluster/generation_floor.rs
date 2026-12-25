@@ -299,6 +299,11 @@ async fn a_node_sends_no_request_under_leases() {
     );
     assert_eq!(body(&shared, &generation_floor_key()).await, None);
     let mut all = start;
+    // Of a new app a node asks once whether its tenant still has the layout
+    // from before 0.4.0: a look at the bucket's own `leases/`, not at an app's.
+    let old_layout = |(m, k): &(&'static str, String)| *m == "LIST" && k == "leases/default";
+    assert_eq!(all.iter().filter(|r| old_layout(r)).count(), 1);
+    all.retain(|r| !old_layout(r));
 
     // The first acquisition gives the app its floor, once, with the
     // node's lease valid: the floor's GET, the state's listing (one key at

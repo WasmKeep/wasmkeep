@@ -249,10 +249,6 @@ async fn start_runtime(
     (min_resident, max_resident): (Option<usize>, Option<usize>),
 ) -> anyhow::Result<wasmkeep_server::Runtime> {
     let (tenant, name) = args.app.clone().context("no app")?;
-    // Before anything reads or writes the app's state (ADR 0022): a tenant left
-    // in the layout before 0.4.0 stops this app alone.
-    let (store, prefix) = (&shared.store, &shared.prefix);
-    let migrated = crate::check_layout_async(&shared.bucket, store, prefix, &tenant).await?;
     let node_id = args.node_id.clone().context("no node id")?;
     let advertise = args.advertise.clone().context("no public-advertise")?;
     let egress = egress_policy(
@@ -471,7 +467,6 @@ async fn start_runtime(
         ClusterPlaintext::Refuse => wasmkeep_server::ClusterPlaintext::Refuse,
     };
     cluster.process = Some(Arc::clone(&shared.process));
-    cluster.migrated = migrated;
     config.cluster = Some(cluster);
     config.deploy_seq = current.seq;
     let service = ActorService::new(shared.runtime.clone(), config, classes)?;

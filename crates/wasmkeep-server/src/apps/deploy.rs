@@ -212,7 +212,6 @@ impl AppRef {
         plan: &mut (dyn FnMut(&Diff) -> bool + Send),
     ) -> Result<Deployed, DeployError> {
         self.check_not_deleted().await?;
-        self.check_layout().await?;
         let every_rule = changes.every_rule;
         // What the components given import of `storage` beyond 0.4.1's
         // (ADR 0034, section 15): checked against the live nodes below.
@@ -1209,7 +1208,6 @@ impl AppRef {
         lift_hold: &std::collections::BTreeSet<String>,
     ) -> Result<Deployed, DeployError> {
         self.check_not_deleted().await?;
-        self.check_layout().await?;
         let (current, read) = self
             .read_current()
             .await?

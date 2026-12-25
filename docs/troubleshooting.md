@@ -220,7 +220,7 @@ app no longer has. A bucket outage does not make a node behind: every node keeps
 | `sealed with key <id>, which this node does not hold` | The key is not the one that sealed the set | Give the right key, or both during a key change ([Secrets in the bucket](cluster-deploying.md#secrets-in-the-bucket)). |
 | `--access cannot be used with --app` | The app's access rules come with its deploys | Deploy the rules, then start without `--access`. |
 | `... with --app, the front comes with the app's deploy` | A front path was given with `--app` | Deploy the front: `wasmkeep deploy --front PATH`. |
-| `bucket <url>: ...` migration in progress, or no answer while checking its layout | The bucket is being migrated, or did not answer | Wait for the migration to end; check the bucket. A migration is of a bucket from before 0.4.0 ([upgrading before 0.15](deploy/upgrading-before-0.15.md)). |
+| `<dir>/actors/<tenant> holds the databases of a version before 0.4.0` | A data directory that no version since 0.4 started on | Start once on 0.19 (0.19.1 or later) with the same options, then on this version. Nothing there was changed. |
 | A cluster node without `--cluster-listen` | The default `--cluster-plaintext refuse` needs a cluster listener | Add `--cluster-listen` and `--cluster-advertise`, or accept plaintext on a private network on purpose ([Running a cluster](cluster.md#flags)). |
 | A node of a version more than one minor away from a live node of the app, or from its upgrade floor | A skipped minor version | [Node not ready](#node-not-ready). |
 | `--blob-links presigned` and the bucket's start proof failed | The bucket cannot presign downloads as asked | Use `auto`, or fix the bucket ([Files](files.md)). |

@@ -303,23 +303,6 @@ impl AppRef {
         }
     }
 
-    /// What a deploy checks before it writes (ADR 0022): no migration in
-    /// progress, and the tenant's actor state not left in the layout
-    /// before 0.4.0 (a `current` written now is rooted, token 3).
-    pub(super) async fn check_layout(&self) -> Result<(), DeployError> {
-        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
-            Arc::clone(&self.store),
-            self.prefix.clone(),
-        );
-        wasmkeep_cluster::legacy_layout::start_check(&keys, &self.tenant)
-            .await
-            .map(drop)
-            .map_err(|e| match e {
-                wasmkeep_cluster::legacy_layout::StartRefusal::Bucket(e) => bucket(e),
-                e => DeployError::Layout(e.to_string()),
-            })
-    }
-
     /// Refuses an app that this version does not take over
     /// ([`upgrade::too_old`]): what a server without a cluster asks before it
     /// touches its files of the app. A node of a cluster asks as it starts.
