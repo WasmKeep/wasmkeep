@@ -1812,6 +1812,7 @@ async fn a_round_leaves_a_never_uploaded_local_database_to_be_adopted() {
     store.put(&entry, Vec::new().into()).await.unwrap();
     let data = tempfile::tempdir().unwrap();
     write_locally(data.path(), "x");
+    joined_before_0_19(data.path());
     // The record old enough for the removal before the node starts.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let _a = removing("a", data.path(), &store, |_| {}).await;

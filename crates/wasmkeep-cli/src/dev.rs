@@ -208,6 +208,12 @@ pub(crate) fn run(options: DevOptions) -> anyhow::Result<()> {
         options.listen
     };
     config.blob_links.base = Some(format!("http://{host}"));
+    // The one before may still be ending.
+    rt.block_on(wasmkeep_server::data_lock::hold_soon(
+        &options.data_dir,
+        &config.tenant,
+        &config.app,
+    ))?;
     let service = ActorService::new(runtime, config, classes)?;
 
     rt.block_on(async move {

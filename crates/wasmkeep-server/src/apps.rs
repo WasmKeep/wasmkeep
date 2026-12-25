@@ -864,6 +864,7 @@ impl AppRef {
     ) -> Result<(String, WitnessEpoch), DeployError> {
         let remove = |why: &str| {
             if local.exists() {
+                crate::data_home::before_removal(local, why).map_err(DeployError::Local)?;
                 tracing::warn!(dir = %local.display(), "{why}: removing this node's local files of the app");
                 std::fs::remove_dir_all(local)
                     .map_err(|e| DeployError::Bucket(format!("removing {}: {e}", local.display())))

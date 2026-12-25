@@ -1558,7 +1558,10 @@ impl ActorService {
         // No new database is opened past the closed mailboxes.
         let dir = self.inner.local_app_dir.clone();
         let removed = tokio::task::spawn_blocking(move || {
-            if dir.exists() {
+            if let Err(why) = crate::data_home::before_removal(&dir, "the app was deleted") {
+                tracing::warn!("{why}");
+                Ok(())
+            } else if dir.exists() {
                 std::fs::remove_dir_all(&dir)
             } else {
                 Ok(())

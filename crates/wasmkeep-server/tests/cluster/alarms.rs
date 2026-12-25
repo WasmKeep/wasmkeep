@@ -55,6 +55,7 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
     assert_eq!(r.status, 200, "{}", r.body);
     drop(alone);
     tokio::time::sleep(Duration::from_millis(300)).await;
+    joined_before_0_19(da.path());
 
     // a joins with that data; b shares the bucket. a fires no alarm
     // itself: on a slow runner its start and the settling can outlast the
@@ -2016,6 +2017,7 @@ async fn a_swept_entry_takes_an_actor_whose_data_only_this_node_has() {
         assert_eq!(r.status, 200, "{}", r.body);
         stop_listening(alone).await;
     }
+    joined_before_0_19(data.path());
     markers_cleaned(&store, "default", "default").await;
     let record = wasmkeep_cluster::node_lease::OwnerRecord {
         holder: None,

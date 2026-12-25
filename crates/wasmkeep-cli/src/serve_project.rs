@@ -1,6 +1,7 @@
 //! `wasmkeep serve --project`: a project file (ADR 0026) served on one node
-//! without a bucket. The app is what the file says, under its own name, so
-//! its data is where `serve --app` looks for it when a bucket is added.
+//! without a bucket. The app is what the file says, under its own name. Its data
+//! is on this machine alone, and a start with a cluster refuses its directory
+//! (`wasmkeep_server::data_home`).
 //! Nothing is built or watched, and the file's `[dev]` section is
 //! `wasmkeep dev`'s alone. What one node without a bucket cannot do is
 //! refused at start, not ignored.

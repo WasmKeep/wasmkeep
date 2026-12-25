@@ -299,6 +299,12 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     let local_assets = config.local_assets.clone();
     let front_requests = sized.front_requests;
     config.max_front_requests = Some(front_requests);
+    // The one before may still be ending.
+    rt.block_on(wasmkeep_server::data_lock::hold_soon(
+        &options.data_dir,
+        &config.tenant,
+        &config.app,
+    ))?;
     let service = ActorService::new(runtime, config, loaded.classes)?;
     let front = HttpComponent::deployed(&service)
         .with_egress(options.egress)

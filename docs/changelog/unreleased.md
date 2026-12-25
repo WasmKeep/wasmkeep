@@ -19,6 +19,13 @@
   one is no longer read
   ([what to look for](../deploy/upgrading-to-0.19.md#names-that-start-with-wasmkeep_host_),
   [#992](https://github.com/WasmKeep/wasmkeep/pull/992)).
+- **A start with a cluster refuses a data directory that was served without one.** Up to
+  0.18 it took the directory over, but not all that was in it: files that actors had
+  stored stayed behind, an actor that nobody used soon could begin empty, and a bucket
+  that knew an app of that name as deleted, created again or restored had the directory
+  removed, the only copy of its data. Nothing there is touched now. A node that is in its
+  cluster already goes on
+  ([what to do](../deploy/upgrading-to-0.19.md#a-server-without-a-cluster-that-gets-a-bucket)).
 
 ### Added
 
@@ -37,8 +44,8 @@
   node's disk, and the bytes they take.
 - **`wasmkeep serve --project PATH` puts a project on one server without a bucket.**
   Copy `wasmkeep.toml` and the built components, and start it. The app's rules are the
-  file's, so a class without `access` is closed. The data goes on when you add a bucket
-  later ([One server](../deploy/single-node.md)).
+  file's, so a class without `access` is closed. With a bucket the app begins empty:
+  decide before there is data that matters ([One server](../deploy/single-node.md)).
 - **[Your first hour](../tutorials/first-actor.md)** replaces "Your first actor": one
   page from the download to a restored backup, in Rust or TypeScript, with nothing to
   clone. Every command on it is run nightly.
@@ -139,8 +146,8 @@
 - With several apps in one process, the ports open once the first app is ready, and
   another answers `503` until it is. Before, they opened with the last. A crashed node's
   wait for its earlier lease runs beside the compiling of its components.
-- `wasmkeep serve` locks its app's part of the data directory (`.locks/`) for as long as it
-  runs in a cluster. A second process on the same directory and app is refused after 5 s,
+- `wasmkeep serve` and `wasmkeep dev` lock their app's part of the data directory
+  (`.locks/`) for as long as they run. A second process on the same directory and app is refused after 5 s,
   with the directory named.
 - When every other node of the app stopped within a day, a starting node waits one
   heartbeat period (3 s) before it is ready.

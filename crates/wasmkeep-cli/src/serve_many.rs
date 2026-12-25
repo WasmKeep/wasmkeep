@@ -290,6 +290,7 @@ async fn start_runtime(
     // A deleted app is never served, and this node's files of it go
     // (ADR 0028).
     let local = wasmkeep_server::local_app_dir(&args.data_dir, &tenant, &name);
+    wasmkeep_server::data_home::before_a_cluster(&local).map_err(|why| anyhow::anyhow!(why))?;
     let (blob_epoch, witness_epoch) = app_ref
         .prepare_local_and_witness(&local)
         .await

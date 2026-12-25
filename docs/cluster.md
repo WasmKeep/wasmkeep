@@ -596,13 +596,17 @@ find "$DATA_DIR/state" -type f -regextype posix-extended \
   -regex '.*\.db\.replaced(\.[0-9]+)?(-wal|-shm)?' -mtime +30 -print -delete
 ```
 
-**Joining a cluster with existing data:** the first node to touch an actor
-decides its history when the bucket is empty. Start the node that holds the
-existing databases first, and let it serve each actor once, before adding
-nodes. A database replaced by mistake can be recovered from `.replaced`
-(or a numbered `.replaced.<n>`), until the actor is deleted, so copy it
-elsewhere before then. This is how an app that ran on one server without a
-bucket gets one ([add a bucket](deploy/single-node.md#5-add-a-bucket)).
+**Existing data does not join a cluster**, from 0.19. If an app was served without a
+cluster (`serve --project`, a component or `--actor` alone, `--app` without `--node-id`),
+its data is in no bucket, and a start with `--node-id` over that data directory is
+refused. It names the directory and changes nothing in it. Go on without the cluster, or
+give the node another `--data-dir`: the app then begins with what the bucket has
+([start with a bucket](deploy/single-node.md#5-start-with-a-bucket)). A node that joined
+its cluster with such data before 0.19 goes on. There, the first node to touch an actor
+decides its history when the bucket has none of it, so let the node that holds the
+databases serve each actor once before you remove its disk. A database replaced by
+mistake can be recovered from `.replaced` (or a numbered `.replaced.<n>`), until the actor
+is deleted, so copy it elsewhere before then.
 
 ## Try it locally
 
@@ -698,7 +702,8 @@ heartbeat, conditioned on the version it read last. So:
   refused: let the service manager retry it. A process locks its app's part of the
   data directory (`.locks/`) as long as it lives. On a file system without locks the
   node says so, and always waits the 15 s. Do not share a data directory between
-  machines: NFS mounted with `nolock` gives each of them the lock.
+  machines: NFS mounted with `nolock` gives each of them the lock. A server without a
+  cluster takes the same lock, from 0.19, and `wasmkeep dev` too.
 - If the bucket cannot be read, the node keeps retrying and does not
   start serving.
 - Two processes started within a moment of each other can both pass the

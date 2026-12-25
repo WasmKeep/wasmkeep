@@ -19,6 +19,7 @@ mod cluster;
 mod cluster_tls;
 pub mod connect;
 mod counted_store;
+pub mod data_home;
 pub mod data_lock;
 pub mod egress;
 pub mod env;

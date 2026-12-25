@@ -223,6 +223,22 @@ its own [incarnation](../concepts.md#incarnations).
 - `deploy --config`, `--requires`, `[dev] env` and `secrets set` refuse one too.
 - A value that a running app already has under such a name is no longer read: rename it.
 
+## A server without a cluster that gets a bucket
+
+Nothing changes for a node that runs with `--node-id` today, also if it ran without one
+once, or for a server that stays without. From 0.19, a start with `--node-id` over a data
+directory that was only ever served without it is refused: that data is in no bucket, and
+the start would not take all of it along, in 0.18 neither. It names the directory and
+changes nothing there.
+
+- To go on as before, start without `--node-id`.
+- To begin with what the bucket has, or empty if the app is new there, give another
+  `--data-dir`.
+
+A server that runs with `--app` and no `--node-id` keeps its files when the app is deleted,
+created again or restored in the bucket, if they are from before 0.19: the start says so
+and names the directory. Remove it yourself.
+
 ## An app with a `peer-held` class
 
 - **Upgrade its nodes to 0.18.5 or later before 0.19.** A node of 0.18.4 or older can refuse

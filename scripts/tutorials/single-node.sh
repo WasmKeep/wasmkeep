@@ -8,7 +8,7 @@
 # repository.
 #
 # Not run: systemd, the users and modes of the service, the proxy, the
-# bucket (crates/wasmkeep-cli/tests/serve_project.rs tests adding one).
+# bucket (crates/wasmkeep-cli/tests/serve_project.rs tests starting with one).
 
 need cargo curl awk sqlite3 tar
 root=$PWD

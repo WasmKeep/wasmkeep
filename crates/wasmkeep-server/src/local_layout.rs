@@ -19,10 +19,11 @@
 //!   exists) the bucket is the truth: the old folder is put aside, at
 //!   `<data_dir>/actors.pre-0.4/<t>`, and each actor restores from its new
 //!   root on its first wake.
-//! - **Otherwise** (alone, or joining a bucket with no state of the
-//!   tenant) the local copy is the only one: the old folder becomes this
-//!   app's, if no app of the tenant has local state yet. Otherwise the
-//!   start is refused: which app it belongs to is the operator's call.
+//! - **Otherwise** the local copy is the only one: the old folder becomes
+//!   this app's, if no app of the tenant has local state yet. Otherwise the
+//!   start is refused: which app it belongs to is the operator's call. A
+//!   start with a cluster over data that never was in one is refused before
+//!   it comes here ([`crate::data_home`]).
 //!
 //! Either way it is one `rename(2)` (atomic, the sidecars move with the
 //! databases; never a copy, so a rename across file systems is refused),
