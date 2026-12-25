@@ -72,12 +72,17 @@ impl Bucket {
         if n == 0 {
             return Ok(0);
         }
-        let stream = futures_util::stream::iter(listed.into_iter().map(Ok)).boxed();
-        let mut deleted = self.store.delete_stream(stream);
-        while let Some(r) = deleted.next().await {
-            match r {
-                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(err(e)),
+        // Not all in one: the client would put 1,000 in a request, and send several.
+        for batch in listed.chunks(crate::replica::COLLECT_BATCH) {
+            let keys: Vec<_> = batch.iter().cloned().map(Ok).collect();
+            let mut deleted = self
+                .store
+                .delete_stream(futures_util::stream::iter(keys).boxed());
+            while let Some(r) = deleted.next().await {
+                match r {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => return Err(err(e)),
+                }
             }
         }
         Ok(n)

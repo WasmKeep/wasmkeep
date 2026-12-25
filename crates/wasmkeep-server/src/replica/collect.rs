@@ -4,9 +4,15 @@ use super::*;
 use crate::settle::harmless_if_late;
 use wasmkeep_cluster::replication::split_erased;
 
-/// Deletes per batch in a collection pass; the lease is checked before each,
-/// and one under way is given up as it ends.
-pub(crate) const COLLECT_BATCH: usize = 100;
+/// Deletes per batch of a clean-up, of an actor's history or of its files; the lease is
+/// checked before each, and one under way is given up as it ends.
+///
+/// Small, and one after another: a bucket may delete the keys of a request in turn
+/// (measured on 2026-12-25: 11 ms a key, and ten times that when it is busy), so 100 keys
+/// can take longer than the 30 s that a request may, and batches side by side only wait
+/// for each other. The price is a request for every 20 objects that each took a request
+/// to write.
+pub(crate) const COLLECT_BATCH: usize = 20;
 
 /// Garbage collection of one actor's history by its owner (ADR 0012),
 /// detached from the replica: the owner's generation, and a view of its
