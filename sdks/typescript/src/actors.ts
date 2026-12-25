@@ -61,9 +61,14 @@ export const actors = {
   /** This actor's own address (requests arrive with `/actor/<class>/<name>`
    * removed, so this is how an actor learns who it is). In a front:
    * `{ tenant, class: "_front", name: "main" }`. */
-  self(): ActorAddress {
+  selfAddress(): ActorAddress {
     const a = wkActors.selfAddress();
     return { tenant: a.tenant, class: a.class, name: a.name };
+  },
+
+  /** @deprecated It is `selfAddress`, as in every SDK; this name goes in 0.21. */
+  self(): ActorAddress {
+    return actors.selfAddress();
   },
 
   /** Calls actor `class/name` (same app) and waits for its response.

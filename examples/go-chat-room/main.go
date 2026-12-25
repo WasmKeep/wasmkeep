@@ -60,7 +60,7 @@ func say(text string) error {
 // actor's name.
 func announce(what string) {
 	online := strconv.Itoa(len(wasmkeep.Connections()))
-	wasmkeep.Broadcast("* someone " + what + " #" + wasmkeep.Self().Name + " (" + online + " online)")
+	wasmkeep.Broadcast("* someone " + what + " #" + wasmkeep.SelfAddress().Name + " (" + online + " online)")
 }
 
 func open(conn uint64, _ string) error {

@@ -62,7 +62,8 @@ const TS_CONFIG: &str = include_str!("../templates/typescript/tsconfig.json.txt"
 const TS_COUNTER: &str = include_str!("../templates/typescript/counter.ts");
 const TS_FRONT: &str = include_str!("../templates/typescript/front.ts");
 const PY_COUNTER: &str = include_str!("../templates/python/counter.py");
-const PY_REQUIREMENTS: &str = include_str!("../templates/python/requirements.txt");
+// Not `.txt`: GitHub's dependency scan reads every requirements file and stops at `{{version}}`.
+const PY_REQUIREMENTS: &str = include_str!("../templates/python/requirements.template");
 const GO_MOD: &str = include_str!("../templates/go/go.mod.txt");
 const GO_COUNTER: &str = include_str!("../templates/go/main.go.txt");
 const GO_BUILD: &str = include_str!("../templates/go/build.sh.txt");

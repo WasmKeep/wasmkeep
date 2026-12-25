@@ -215,7 +215,7 @@ func script(req *wasmkeep.Request, route, url string) wasmkeep.Response {
 	case "delete-durable":
 		return ok(deleteDurable())
 	case "who":
-		a := wasmkeep.Self()
+		a := wasmkeep.SelfAddress()
 		return ok(a.Tenant + "/" + a.Class + "/" + a.Name)
 	case "env":
 		if v, set := wasmkeep.Env("NOT_SET"); set {

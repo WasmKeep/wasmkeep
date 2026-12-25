@@ -13,7 +13,7 @@
  *
  * // A write keyed by the caller's request: run again after an unknown
  * // outcome, it lands once.
- * const { changed, lastInsertId } = mysql.exec("main",
+ * const { rows, lastInsertId } = mysql.exec("main",
  *   "INSERT IGNORE INTO orders (`key`, customer, total) VALUES (?, ?, ?)",
  *   [key, customer, mysql.decimal("12.50")]);
  * ```
@@ -70,11 +70,19 @@ export interface Rows {
   rows: MysqlValue[][];
 }
 
-/** What a statement that returns no rows did: the rows it matched, and
- * the `AUTO_INCREMENT` value it generated, if any (a `bigint`). */
+/** What a statement of a `batch` that returns no rows did: the rows it
+ * matched, and the `AUTO_INCREMENT` value it generated, if any (a `bigint`). */
 export interface Changed {
   changed: number;
   lastInsertId?: bigint;
+}
+
+/** What `exec` did: the rows it matched, and the `AUTO_INCREMENT` value it
+ * generated, if any. */
+export interface Executed extends Changed {
+  rows: number;
+  /** @deprecated It is `rows`, as in every SDK; this name goes in 0.21. */
+  changed: number;
 }
 
 /** One statement of a `batch`: its SQL, its parameters, and whether it
@@ -85,7 +93,9 @@ export interface Statement {
   rows?: boolean;
 }
 
-/** What one statement of a `batch` answered. */
+/** What one statement of a `batch` answered: its rows, or how many it
+ * changed. `"rows" in outcome` tells them apart, so the number is `changed`
+ * here, as in `@wasmkeep/sdk/pg`. */
 export type Outcome = Rows | Changed;
 
 /** What a call takes. */
@@ -279,9 +289,10 @@ export function query(binding: string, sql: string, params: readonly Param[] = [
 /** One statement that returns no rows: the rows it matched, and the
  * `AUTO_INCREMENT` value it generated, if any. Throws a
  * {@link MysqlError}. */
-export function exec(binding: string, sql: string, params: readonly Param[] = [], options: Options = {}): Changed {
+export function exec(binding: string, sql: string, params: readonly Param[] = [], options: Options = {}): Executed {
   const values = params.map(toValue);
-  return changedOf(host("exec", () => wk.exec(binding, sql, values, wireOptions(options))));
+  const did = changedOf(host("exec", () => wk.exec(binding, sql, values, wireOptions(options))));
+  return { rows: did.changed, ...did };
 }
 
 /** Several statements in one transaction, in order, with no code between

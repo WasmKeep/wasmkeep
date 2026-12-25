@@ -475,15 +475,23 @@ typedef struct wk_kv_map {
   bool has_snapshot;
   uint64_t retry_for_ms;
   const wk_shard_io *io;        /* NULL: live */
-  /* The shard that answered the last key request (get, a write, a
-   * delete), "" if no shard's answer came (a conflict is an answer). */
+  /* Read them through wk_kv_map_last_answered: `answered` is deprecated as a
+   * public field, and goes in 0.21. */
   char answered[WK_SHARD_ADDRESS_LEN];
-  /* The map version of the range that it answered from; not set for a shard
-   * before 0.16.1. For a log that checks that no two shards answered one key
-   * under one version. */
   bool has_answered_version;
   uint64_t answered_version;
 } wk_kv_map;
+
+/* Which shard answered a map client's last key request (get, a write or a
+ * delete), and under which map version: for a log that checks that no two shards
+ * answered one key under one version. */
+typedef struct wk_kv_answered {
+  const char *shard;   /* `class/name`, until the client's next request; NULL if no
+                        * shard's answer came. A conflict is an answer. */
+  bool has_version;    /* false from a shard before 0.16.1 */
+  uint64_t version;    /* of the map, for the range it answered from */
+} wk_kv_answered;
+wk_kv_answered wk_kv_map_last_answered(const wk_kv_map *m);
 
 /* The map `map` of the shard class `class_name`, the directory class
  * `directory`, the route Directory, a retry time of 10 s. */

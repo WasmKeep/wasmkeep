@@ -1110,6 +1110,11 @@ void wk_kv_map_route_directory(wk_kv_map *m) {
   m->route = WK_SHARD_ROUTE_DIRECTORY;
 }
 
+wk_kv_answered wk_kv_map_last_answered(const wk_kv_map *m) {
+  wk_kv_answered out = {m->answered[0] ? m->answered : NULL, m->has_answered_version, m->answered_version};
+  return out;
+}
+
 void wk_kv_map_free(wk_kv_map *m) { drop_snapshot(m); }
 
 wk_kv_map wk_kv_map_copy(const wk_kv_map *m) {

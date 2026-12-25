@@ -20,7 +20,7 @@ function cell(v: mysql.MysqlValue | undefined): string {
   return String(v);
 }
 
-const did = (c: mysql.Changed) => `${c.changed} ${c.lastInsertId ?? "-"}`;
+const did = (c: mysql.Changed | mysql.Executed) => `${"rows" in c ? c.rows : c.changed} ${c.lastInsertId ?? "-"}`;
 
 function values(): string {
   const r = mysql.query(

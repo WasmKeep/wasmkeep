@@ -1504,7 +1504,7 @@ static void test_refusal_loop(void) {
   CHECK(wk_kv_map_put(&c, wk_str("a"), wk_str(""), &version, &err) && version == 3);
   CHECK(strcmp(fake.calls[1].address, "kv/users.7") == 0 && strcmp(fake.calls[2].address, "kv/users.7") != 0 &&
         fio.lookups == 1);
-  CHECK_STR(c.answered, fake.calls[2].address, "answered");
+  CHECK_STR(wk_kv_map_last_answered(&c).shard, fake.calls[2].address, "answered");
   wk_kv_map_free(&c);
 
   /* Closed for the whole retry time: closed, each wait capped. */
@@ -1517,7 +1517,7 @@ static void test_refusal_loop(void) {
   wk_kv_entry e;
   CHECK(wk_kv_map_get(&c, wk_str("a"), &e, &err) == -1 && err.kind == WK_KV_CLOSED);
   CHECK_STR(err.message, "closed: the key's range is moving; try again", "closed");
-  CHECK_STR(c.answered, "", "answered");
+  CHECK(!wk_kv_map_last_answered(&c).shard);
   for (int i = 0; i < fio.sleeps && i < 64; i++) CHECK(fio.slept[i] <= 800);
   wk_kv_map_free(&c);
   fake_reset(NULL, NULL);
@@ -2628,7 +2628,8 @@ static void test_mapped_list_failure_and_version(void) {
     said_answer = cases[i].header;
     fake_reset(version_answer, NULL);
     CHECK(wk_kv_map_put(&c, wk_str("a"), wk_str("v"), NULL, &err));
-    CHECK(c.has_answered_version == cases[i].has && c.answered_version == cases[i].version);
+    wk_kv_answered a = wk_kv_map_last_answered(&c);
+    CHECK(a.shard && a.has_version == cases[i].has && a.version == cases[i].version);
   }
   wk_kv_map_free(&c);
   fake_reset(NULL, NULL);

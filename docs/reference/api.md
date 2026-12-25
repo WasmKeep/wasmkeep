@@ -350,7 +350,7 @@ who it is, and for anything keyed by its name.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `actors::self_address` | `actors.self()` | `actors.self_address` | `wasmkeep.Self` | `wk_self_address` | `wk.selfAddress` |
+| `actors::self_address` | `actors.selfAddress` | `actors.self_address` | `wasmkeep.SelfAddress` | `wk_self_address` | `wk.selfAddress` |
 
 ## Interface `calls`
 
@@ -640,7 +640,7 @@ The stream to write the body to; only once.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `blobs::Writer (io::Write)` | `blobs.Writer.write` | `blobs.Writer.write` | `blobs.Writer.Write` | `wk_blobs_write` | `wk.blobs.Writer.write` |
+| `blobs::Writer::write (io::Write)` | `blobs.Writer.write` | `blobs.Writer.write` | `blobs.Writer.Write` | `wk_blobs_write` | `wk.blobs.Writer.write` |
 
 ### `upload.finish`
 
@@ -1383,7 +1383,8 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `kv::MapClient::delete` | `kv.MapClient.delete` | `kv.MapClient.delete` | `kv.MapClient.Delete` | `wk_kv_map_delete` | `wk.kv.MapClient.delete` |
 | `kv::MapClient::delete_if` | `kv.MapClient.deleteIf` | `kv.MapClient.delete_if` | `kv.MapClient.DeleteIf` | `wk_kv_map_delete_if` | `wk.kv.MapClient.deleteIf` |
 | `kv::MapClient::list` | `kv.MapClient.list` | `kv.MapClient.list` | `kv.MapClient.List` | `wk_kv_map_list` | `wk.kv.MapClient.list` |
-| `kv::MapClient::last_answered` | `kv.MapClient.lastAnswered` | `kv.MapClient.last_answered` | `kv.MapClient.LastAnswered` | `wk_kv_map (answered)` | `wk.kv.MapClient.answered` |
+| `kv::MapClient::last_answered` | `kv.MapClient.lastAnswered` | `kv.MapClient.last_answered` | `kv.MapClient.LastAnswered` | `wk_kv_map_last_answered` | `wk.kv.MapClient.lastAnswered` |
+| `kv::MapClient::directory_class` | `kv.MapClient.directoryClass` | `kv.MapClient (directory_class=)` | `kv.MapClient.DirectoryClass` | `wk_kv_map (names.directory_class)` | `wk.kv.MapClient.directoryClass` |
 
 ### Queues
 
@@ -1484,6 +1485,25 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | --- | --- | --- | --- | --- | --- |
 | `http::fetch` | `http.fetch` | `http.fetch` | `wasmkeep.Fetch` | `wk_http_fetch` | `wk.fetch` |
 | `http::fetch_all` | `http.fetchAll` | `http.fetch_all` | `wasmkeep.FetchAll` | `wk_http_fetch_all` | `wk.fetchAll` |
+
+### Names that differ
+
+Every other name on this page is the same word in every SDK, and CI holds it to that.
+
+| Rust | In | Why |
+| --- | --- | --- |
+| `Actor::on_websocket_open` | Go | a field of `wasmkeep.Actor`, whose only connections are WebSockets |
+| `Actor::on_websocket_open` | C | `ws` for WebSocket, as short as C names are |
+| `Actor::on_websocket_open` | Zig | `ws` for WebSocket, as in the C SDK it is made of |
+| `Actor::on_websocket_message` | Go | a field of `wasmkeep.Actor`, whose only connections are WebSockets |
+| `Actor::on_websocket_message` | C | `ws` for WebSocket, as short as C names are |
+| `Actor::on_websocket_message` | Zig | `ws` for WebSocket, as in the C SDK it is made of |
+| `Actor::on_websocket_close` | Go | a field of `wasmkeep.Actor`, whose only connections are WebSockets |
+| `Actor::on_websocket_close` | C | `ws` for WebSocket, as short as C names are |
+| `Actor::on_websocket_close` | Zig | `ws` for WebSocket, as in the C SDK it is made of |
+| `env::get` | Go | one flat namespace, where `get` alone says nothing: the call is the variable |
+| `env::get` | C | one flat namespace, where `get` alone says nothing: the call is the variable |
+| `env::get` | Zig | one flat namespace, where `get` alone says nothing: the call is the variable |
 
 ## Also available
 

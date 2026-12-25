@@ -63,7 +63,9 @@ test "a mapped key goes to the shard its shape gives it" {
     try std.testing.expectEqual(@as(u16, 404), wk.kv.lastStatus());
     var want: [32]u8 = undefined;
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "kv/m.{d}", .{n}), address());
-    try std.testing.expectEqualStrings(address(), users.answered());
+    try std.testing.expectEqualStrings(address(), users.lastAnswered().?.shard);
+    try std.testing.expect(users.lastAnswered().?.version == null);
+    try std.testing.expect(wk.kv.MapClient.init("kv", "m").lastAnswered() == null);
 }
 
 test "the admin refuses invalid names before any call" {

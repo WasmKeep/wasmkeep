@@ -38,7 +38,7 @@ GET /actor/chat/lobby/history?limit=20
 
 Names are URL-decoded (`room%201` is the actor `room 1`). The path an actor
 sees has its address removed; it reads its own address with
-`actors.self-address` (`actors::self_address()` in Rust, `actors.self()` in
+`actors.self-address` (`actors::self_address()` in Rust, `actors.selfAddress()` in
 TypeScript), for links to itself or anything keyed by its name.
 
 **Who may create an actor.** By default anyone who can reach the server
