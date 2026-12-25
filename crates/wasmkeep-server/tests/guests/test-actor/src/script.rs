@@ -30,6 +30,7 @@ fn why(e: &SendError) -> &'static str {
 /// Sends to a client that does not read, until a send fails: `/sdk/why`
 /// says why it did.
 pub fn fill(conn: u64) {
+    table();
     let frame = Message::Binary(vec![0; 65536]);
     for _ in 0..4096 {
         if let Err(e) = websockets::send(conn, &frame) {
@@ -40,11 +41,9 @@ pub fn fill(conn: u64) {
     }
 }
 
-pub fn alarm() {
-    run("INSERT OR REPLACE INTO t VALUES ('fired', 1)");
-}
-
-pub fn init() {
+/// The script's table, made at its first question and not in `on-init`: the
+/// cluster's golden traces hold the pages this actor writes without it.
+fn table() {
     run("CREATE TABLE IF NOT EXISTS t (k TEXT PRIMARY KEY, v)");
 }
 
@@ -138,6 +137,7 @@ fn first(request: &IncomingRequest, url: &str) -> String {
 
 /// Answers `route` (the path after `/sdk/`); `url` is the query's, decoded.
 pub fn serve(request: &IncomingRequest, out: ResponseOutparam, route: &str, url: &str) {
+    table();
     let with = |out, status, headers: &[(&str, &str)], body: &[u8]| {
         http::respond_headers(out, status, &headers.iter().copied().collect(), body);
     };
@@ -180,7 +180,7 @@ pub fn serve(request: &IncomingRequest, out: ResponseOutparam, route: &str, url:
             alarms::set_alarm(now_ms() + 50);
             alarms::get_alarm().is_some().to_string()
         }
-        "fired" => int("SELECT count(*) FROM t WHERE k = 'fired'").to_string(),
+        "fired" => int("SELECT count(*) FROM fired").to_string(),
         "fails" => {
             run("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)");
             "ran".into()
