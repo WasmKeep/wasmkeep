@@ -94,13 +94,14 @@ pub(super) struct DeleteArgs {
 #[derive(Debug, Args)]
 pub(super) struct AcceptLossArgs {
     /// The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for
-    /// the implicit app `default/default`. Or `--node` instead.
-    #[arg(required_unless_present = "node", conflicts_with = "node")]
+    /// the implicit app `default/default`. With `--node` too, only if it
+    /// is this node that the actor waits for.
+    #[arg(required_unless_present = "node")]
     actor: Option<String>,
 
-    /// Every actor of the app whose record names this node as its witness
-    /// or tail: after the node and the owners it witnessed were lost
-    /// together.
+    /// Without an actor, every actor of the app whose record names this node
+    /// as its witness or tail: after the node and the owners it witnessed
+    /// were lost together. Each is shown first with since when nobody has it.
     #[arg(long)]
     node: Option<String>,
 
@@ -690,9 +691,14 @@ pub(super) async fn accept_loss_on(
     };
     let mut shown = std::collections::BTreeMap::new();
     let mut unread = std::collections::BTreeSet::new();
+    // Since when nobody has each, and what is known of the node it names: a
+    // node lease is read once.
+    let mut since = std::collections::BTreeMap::new();
+    let mut leases = Leases::default();
+    let now = status::now_ms();
     for key in &keys {
-        let body = match wasmkeep_cluster::lease::Bucket::get(&bucket, key).await {
-            Ok(Some((body, _))) => body,
+        let (body, modified_ms) = match bucket.get_body_modified(key).await {
+            Ok(Some(read)) => read,
             Ok(None) => continue,
             // Read again at its turn, where a second failure stops the command
             // after what was done for those before it.
@@ -702,8 +708,12 @@ pub(super) async fn accept_loss_on(
             }
         };
         let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body);
-        if let Some(pointer) = record.as_ref().and_then(named_by) {
+        if let Some((record, pointer)) = record.and_then(|r| named_by(&r).map(|p| (r, p))) {
             shown.insert(key.clone(), pointer);
+            since.insert(
+                key.clone(),
+                leases.since(&bucket, &record, modified_ms, now).await,
+            );
         }
     }
     if !shown.is_empty() {
@@ -712,13 +722,29 @@ pub(super) async fn accept_loss_on(
         ));
         for (key, (node, _, generation)) in shown.iter().take(LOSSES_SHOWN) {
             say(&format!(
-                "  {}: writes of generation {generation} on {}",
+                "  {}: writes of generation {generation} on {}; {}",
                 key.strip_prefix(&owners).unwrap_or(key),
-                node.as_str()
+                node.as_str(),
+                since.get(key).map_or("", String::as_str)
             ));
         }
         if shown.len() > LOSSES_SHOWN {
             say(&format!("  ... and {} more", shown.len() - LOSSES_SHOWN));
+        }
+        let named: std::collections::BTreeSet<_> = shown
+            .values()
+            .map(|(node, store, _)| (*node, *store))
+            .collect();
+        for (node, store) in named {
+            if let Some(line) = leases.witness(&bucket, node, store, now).await {
+                say(&line);
+            }
+        }
+        if args.actor.is_none() && shown.len() > 1 {
+            say(
+                "They may not all wait for the same reason or since the same moment. To give up \
+                 the writes of one alone, name it: CLASS/NAME beside --node, or without.",
+            );
         }
         say(
             "How many writes cannot be known from here: only that node, or the one that ran the \
@@ -793,6 +819,13 @@ pub(super) async fn accept_loss_on(
                 ))?;
             }
             Loss::Corrupt => out(format!("{actor}: its record cannot be read: left alone."))?,
+            Loss::NotNamed if one.is_some() => {
+                named += 1;
+                out(format!(
+                    "{actor}: its record does not name {}: left alone.",
+                    args.node.as_deref().unwrap_or("that node")
+                ))?;
+            }
             Loss::Absent if one.is_some() => {
                 out(format!("{actor}: no ownership record: nothing to give up."))?;
             }
@@ -803,6 +836,7 @@ pub(super) async fn accept_loss_on(
         }
     }
     if let Some(node) = &args.node
+        && one.is_none()
         && named == 0
     {
         out(format!(
@@ -818,6 +852,101 @@ pub(super) async fn accept_loss_on(
         );
     }
     Ok(())
+}
+
+/// The node leases that `accept-loss` read for what it says before it asks:
+/// nothing is decided by them.
+#[derive(Debug, Default)]
+struct Leases(std::collections::HashMap<String, Result<Option<Vec<u8>>, ()>>);
+
+impl Leases {
+    async fn read(
+        &mut self,
+        bucket: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+        node: &str,
+    ) -> Result<Option<Vec<u8>>, ()> {
+        use wasmkeep_cluster::lease::Bucket as _;
+        if let Some(read) = self.0.get(node) {
+            return read.clone();
+        }
+        let read = match bucket.get(&format!("nodes/{node}")).await {
+            Ok(read) => Ok(read.map(|(body, _)| body)),
+            Err(_) => Err(()),
+        };
+        self.0.insert(node.to_owned(), read.clone());
+        read
+    }
+
+    /// Since when nobody has the actor of `record`, last written at
+    /// `modified_ms`, as far as the bucket tells.
+    async fn since(
+        &mut self,
+        bucket: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+        record: &wasmkeep_cluster::node_lease::OwnerRecord,
+        modified_ms: u64,
+        now: u64,
+    ) -> String {
+        use wasmkeep_cli::waiting::{self, ago};
+        use wasmkeep_cluster::node_lease::NodeLeaseObject;
+        let Some((holder, instance)) = &record.holder else {
+            // Written again at every try: the last one, not the first.
+            return format!(
+                "no node has the actor, last tried {}",
+                ago(now.saturating_sub(modified_ms))
+            );
+        };
+        let Ok(body) = self.read(bucket, holder).await else {
+            return format!("its node {holder} could not be looked up");
+        };
+        if waiting::holder_live(record, body.as_deref(), now) {
+            return format!("its node {holder} is live and has it: it waits for nobody");
+        }
+        match body.as_deref().and_then(NodeLeaseObject::decode) {
+            Some(lease) if lease.instance.as_deref() == Some(instance) => format!(
+                "its node {holder} is gone since {}",
+                ago(now.saturating_sub(lease.written_at_ms))
+            ),
+            _ => format!(
+                "its node {holder} was gone or restarted since; it had taken the actor {}",
+                ago(now.saturating_sub(modified_ms))
+            ),
+        }
+    }
+
+    /// What is known of the witness `node`, whose store is `store`; `None` if its
+    /// lease could not be read.
+    async fn witness(
+        &mut self,
+        bucket: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+        node: wasmkeep_cluster::recorded_head::NodeName,
+        store: wasmkeep_cluster::recorded_head::StoreId,
+        now: u64,
+    ) -> Option<String> {
+        use wasmkeep_cli::waiting::{Heard, ago};
+        let awaited = wasmkeep_cluster::takeover::Awaited {
+            node,
+            store,
+            generation: 0,
+        };
+        let name = node.as_str().to_owned();
+        let body = self.read(bucket, &name).await.ok()?;
+        match Heard::of(body.as_deref(), &awaited, now) {
+            Heard::Live => Some(format!(
+                "{name} is LIVE, with the store that has these writes: do not give them up. The \
+                 next request for an actor brings them back, and a node of 0.19.1 does so by \
+                 itself within some minutes."
+            )),
+            Heard::Replaced => Some(format!(
+                "{name} is live with another store: it started without its old data directory."
+            )),
+            Heard::Gone { written_at_ms, .. } => Some(format!(
+                "{name} is gone since {}.",
+                ago(now.saturating_sub(written_at_ms))
+            )),
+            Heard::Absent => Some(format!("{name} has no lease in the bucket.")),
+            Heard::Unknown => None,
+        }
+    }
 }
 
 /// The node leases seen unchanged for a lease and its grace on this process's own
