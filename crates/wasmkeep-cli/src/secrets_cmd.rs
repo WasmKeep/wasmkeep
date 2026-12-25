@@ -283,37 +283,6 @@ fn check_writer(bucket: &str, tenant: &str, app: &str) -> anyhow::Result<()> {
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))
 }
 
-/// Live nodes of `tenant/app` that read its secrets from the bucket
-/// (heartbeat line 10: a node run with `--no-secrets` never opens the set)
-/// and do not announce the capability word `front` (ADR 0023).
-fn nodes_without_front(bucket: &str, tenant: &str, app: &str) -> anyhow::Result<Vec<String>> {
-    Ok(readers(bucket, tenant, app)?.without_among(&["front"], |n| n.reads_secrets))
-}
-
-/// Refuses a set that gains a `_front` entry (`had`: the set before had
-/// one) while `lacking` (live nodes of the app that read its secrets,
-/// without the word `front`) is not empty: one entry such a node cannot
-/// check makes it fail to open the whole set, refuse every event and drain
-/// (ADR 0023). A set that already had one is not refused: such a node
-/// already opens nothing, and refusing would only block a fix. Unlike
-/// [`check_nodes`], there is no `--force`.
-fn refuse_front(
-    had: bool,
-    set: &SecretSet,
-    lacking: &[String],
-    tenant: &str,
-    app: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        had || !set.has_front() || lacking.is_empty(),
-        "live nodes of {tenant}/{app} cannot read the front's secrets ({}): with a `_front` \
-         entry in the set they could open none of the app's secrets, and would refuse every \
-         event. Upgrade them first (this check has no --force)",
-        lacking.join(", ")
-    );
-    Ok(())
-}
-
 /// Refuses a change while a node of the app would not see it, unless
 /// `--force`.
 fn check_nodes(args: &MutationArgs) -> anyhow::Result<()> {
@@ -812,16 +781,11 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             check_nodes(&args.app)?;
             let keys = load_keys(&args.app.common.keys)?;
             let (tenant, app) = &args.app.common.app;
-            let lacking = nodes_without_front(&args.app.common.bucket, tenant, app)?;
             let store = store_for(&args.app.common.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
                 let seq = store
-                    .change(&keys, &keys[0], |set| {
-                        let had = set.has_front();
-                        set.set_all(&changes)?;
-                        refuse_front(had, set, &lacking, tenant, app)
-                    })
+                    .change(&keys, &keys[0], |set| set.set_all(&changes))
                     .await??;
                 tidy(&store).await;
                 anyhow::Ok(seq)
@@ -958,15 +922,6 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             let set = read_set(&args.from, warn)?;
             set.check_connections()?;
             let (tenant, app) = &args.app;
-            // The current set cannot be opened (its key is lost): judged on
-            // the set written alone.
-            refuse_front(
-                false,
-                &set,
-                &nodes_without_front(&args.bucket, tenant, app)?,
-                tenant,
-                app,
-            )?;
             let store = store_for(&args.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 let seq = store.reset(&new, &set).await?;

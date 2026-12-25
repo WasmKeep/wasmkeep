@@ -1397,7 +1397,8 @@ async fn restore_if_head_drain_write(retry: bool) {
     if retry {
         // Fail the next pass's app/ownership preflight after 1012. A fresh
         // handshake reaching normal validation proves admission reopened.
-        flaky.fail_node_list.store(true, Ordering::SeqCst);
+        let fence = Key::from("apps/default/default/restoring");
+        store.put(&fence, b"{}".to_vec().into()).await.unwrap();
         eventually("retry reopens admission", async || {
             send(a.addr, "GET", "/actor/t/drain", "Upgrade: websocket\r\n")
                 .await
@@ -1405,7 +1406,7 @@ async fn restore_if_head_drain_write(retry: bool) {
                 == 400
         })
         .await;
-        flaky.fail_node_list.store(false, Ordering::SeqCst);
+        store.delete(&fence).await.unwrap();
     }
     // Seeing 1012 proves preflight accepted the head and entered its Busy sleep.
     let write = send(a.addr, "POST", "/actor/t/drain/durable", "").await;
@@ -2085,7 +2086,8 @@ async fn actor_restore_unexecutable_request_does_not_block_websocket() {
     .await;
     super::deletes::write(a.addr, "gate", 1).await;
     let stage = actor_restore_stage(&store, "gate").await;
-    store.put(&Key::from("nodes/old"), b"wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.4.2\ndefault/default\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
+    let fence = Key::from("apps/default/default/restoring");
+    store.put(&fence, b"{}".to_vec().into()).await.unwrap();
     let key = actor_restore_submit(&store, "gate", "7777777777777777", &stage).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!ended_as(&store, &key, "done").await);

@@ -520,13 +520,6 @@ pub(super) fn move_warnings(
             node.id, node.app
         ));
     }
-    if !node.can_take {
-        warnings.push(format!(
-            "{} does not take moved actors (an older version): the owner keeps the actor, \
-             or another node takes it",
-            node.id
-        ));
-    }
     if node.drain.is_some_and(|d| d != DrainState::Serving) {
         warnings.push(format!(
             "{} is draining: it takes no actors until undrained",

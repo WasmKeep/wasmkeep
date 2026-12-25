@@ -36,10 +36,10 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
 ```
 
 - **Nodes** come from their heartbeats (`nodes/<id>`): the WasmKeep version
-  each runs, the capability words it announces (`WORDS`, `words` in
-  `--json`: `flush`, `rate_limits`, `restore`, `actor-restore`,
-  `recorded-head`, `incarnations` (from 0.18) and `restore-wait`, `restore-state` (both from 0.19;
-  `actor restore` needs both on every node of the app), and the older ones), the app it serves, its advertised and cluster addresses, and
+  each runs, the capability words it announces of those that not every node
+  does (`WORDS`, `words` in `--json`: `witness`, `place`, `load-moves`,
+  `wasi3`, `traces`, `sealed-state`: a setting, a missing cluster listener or a
+  missing key withholds them), the app it serves, its advertised and cluster addresses, and
   whether it publishes a TLS pin. **State** is whether it takes actors:
   `serving`, or, while it is drained ([ADR 0014](adr/0014-draining-a-node-and-moving-an-actor.md)),
   `draining`, `drained` (no actors or WebSockets left) or `stuck` (actors
@@ -1005,8 +1005,7 @@ the node, then restart it with the word withheld.
 
 **A node without the `witness` word.** A record that names a witness or
 carries an earlier one is written only while every live node of the app
-announces `witness` (and `recorded-head`): an older node cannot read it,
-and an older format would drop the pointer. So a node that starts without
+announces `witness`. So a node that starts without
 the word (withheld, or without a cluster listener) closes that gate for the whole app: no new tenure names a witness,
 and a `peer-held` class's next tenures acknowledge at the bucket. Actors whose records carry a pointer are then
 refused at acquisition (503, retried), and the releases that must keep

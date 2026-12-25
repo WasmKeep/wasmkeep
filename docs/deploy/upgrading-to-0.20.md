@@ -18,6 +18,7 @@ Your components run on 0.20 as they are. What changes in your code when you buil
 | [A data directory from before 0.4](#what-only-019-can-still-do) | 0.20 does not start over it | It has a folder `actors/TENANT/` |
 | [`cluster records backfill`](#what-only-019-can-still-do) | It is gone | You want the last objects of actors that ended before 0.15 removed |
 | [`cluster verify`](operating.md#2-a-cluster-verify) | It ends with 3, not 0, while writes may be on the disk of a live witness only | A job looks at its exit code, and a class is `peer-held` |
+| [`cluster status`](#while-both-versions-run) | It shows six words at most for a node, not all | A script looks for one, such as `restore-wait` |
 | `cluster upgrade status --json` | `too_old` in place of `markers` | A script reads it |
 | Alerts and dashboards | `wasmkeep_node_lease_removals_total` has no `outcome="blocked"`; [the reason](../monitoring.md) for an app that a node may not serve has another text | You match one of them |
 | [The hold of a sharded map](backup-and-restore.md#a-sharded-key-value-store-hold-then-check) (preview) | A deploy with the `wasmkeep` of 0.20 lifts it only with `--lift-hold`. One of 0.19 still lifts it by leaving it out | An app has a map. Upgrade no node while one is held |
@@ -83,3 +84,12 @@ harmless. If you want them removed, run it on 0.19, for each app
 
 **An app in the bucket layout from before 0.4.** 0.20 refuses it as too old, like any app that was not finalized
 at 0.19.
+
+## While both versions run
+
+`actor restore` works, with the command of either version. For an actor that a node of 0.19 holds, it can
+wait up to 41 s after that node started, as before; a node of 0.20 carries it out at once. A restored actor waits
+31 s before it runs again, on both.
+
+The `cluster status` of 0.20 shows fewer words for every node: only those that a setting, a missing listener or a
+missing key can take away. Every node of 0.19 or later has the others.

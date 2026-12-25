@@ -61,6 +61,10 @@
 #   runs first keeps its count, one that a new node runs first gets `.1` once and
 #   keeps it on a node of the old release, and both versions' `cluster verify`
 #   find the restored app whole;
+# - the words that nothing of a new side of 0.20 reads and 0.19 still does (ADR
+#   0043, amendment of 2026-12-25): beside a node of 0.19, an `actor restore` is
+#   done by either CLI, of an actor of either node. A node or a CLI of 0.19
+#   refuses it beside a node that does not say them all;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -318,6 +322,9 @@ gate_restore_counts=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.20 && ! minor_ge "$old_minor" 0.20 && minor_ge "$old_minor" 0.19; then gate_restore_counts=1; fi
 if [ "$only" = restore-counts ] && [ $gate_restore_counts = 0 ]; then
   echo "restore-counts is checked from 0.19 to 0.20, not from $old_minor to $new_minor" >&2; exit 2; fi
+# The words that 0.20 writes for 0.19 alone.
+gate_said_words=0
+if [ $gated = 1 ] && [ "$old_minor" = 0.19 ]; then gate_said_words=1; fi
 # A node of this checkout starts beside the minor version before its own
 # (ADR 0043, section 5), and serves an app finalized there: 0.17 at least.
 minor_ge "$old_minor" 0.17 || {
@@ -1434,6 +1441,22 @@ restore_wait_mixed() {
     pass "a version 3 request at c ($old_short, the owner) is refused by it and replaces nothing (t/rsw still $RB)"
   else fail "a version 3 request at c ($old_short, on '$(holder t/rsw)'): outcome '$ended', t/rsw '$before' then '$RB'"; fi
 }
+# Beside c on 0.19, a and b new: done by either CLI, whoever owns the actor.
+restore_said_words() {
+  local cli owner name
+  for owner in a c; do
+    for cli in old new; do
+      name=rb-$cli-$owner
+      pin_actor "$name" "$owner" || return
+      req_retry 20 POST "$owner" "/actor/t/$name/durable"
+      run_cli "restore-$cli-at-$owner" "$cli" actor restore --app "$APP" --bucket "$BUCKET" "t/$name" \
+        --txid "$(head_txid "$name")"
+      if [ "$RC" = 0 ] && [[ $OUT == *"Restored to txid"* ]]; then
+        pass "actor restore by the $cli CLI, of an actor of $owner ($(label "${bin[$owner]}")), is done on a cluster of $(versions)"
+      else fail "actor restore by the $cli CLI, of an actor of $owner ($(label "${bin[$owner]}")): exit $RC: $OUT"; fi
+    done
+  done
+}
 # Every node new: the restore is done, the actor waits, then runs.
 restore_wait_new() {
   local started waited
@@ -1997,6 +2020,11 @@ if [ $gated = 1 ]; then
   if [ $gate_restore_wait = 1 ]; then
     begin "restore-wait-beside-$old_short"
     restore_wait_mixed
+    begin "gate-finalize-beside-$old_short"
+  fi
+  if [ $gate_said_words = 1 ]; then
+    begin "restore-beside-$old_short"
+    restore_said_words
     begin "gate-finalize-beside-$old_short"
   fi
   # What the refusal sends the operator to: refused too, naming the node.

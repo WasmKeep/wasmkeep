@@ -14,10 +14,6 @@ pub(crate) fn blob_actor() -> &'static [u8] {
     blob_actor_wasm()
 }
 
-pub(crate) fn test_front() -> &'static [u8] {
-    front_wasm()
-}
-
 fn front_wasm() -> &'static [u8] {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     WASM.get_or_init(|| guests::build_guest("tests/guests/test-front", "test_front"))
@@ -2412,34 +2408,6 @@ enum Unknown {
     Unanswered,
     /// The same, on a node that read it before its lease lapsed.
     UnansweredSinceALapse,
-    /// A live node of the app does not announce `recorded-head`.
-    OlderNode,
-}
-
-/// The heartbeat of a node of 0.4.2, written every 100 ms.
-async fn older_node(store: &Arc<dyn ObjectStore>) -> tokio::task::JoinHandle<()> {
-    async fn beat(store: &Arc<dyn ObjectStore>) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let body = format!(
-            "wasmkeep-node 3\nlive beef\n{now}\nold\nhttp://127.0.0.1:1\n0.4.2\n\
-             default/default\n\n\nserving\n\ntake front\n"
-        );
-        store
-            .put(&"nodes/old".into(), body.into_bytes().into())
-            .await
-            .unwrap();
-    }
-    beat(store).await;
-    let store = Arc::clone(store);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            beat(&store).await;
-        }
-    })
 }
 
 /// While the sweeping node cannot tell that the app is served in the
@@ -2470,13 +2438,8 @@ async fn nothing_is_judged_while(why: Unknown) {
         tokio::time::sleep(Duration::from_millis(2_500)).await;
         faulty.fail_leases.store(false, Ordering::SeqCst);
     }
-    let mut old = None;
     left_to_sweep(&faulty, async || {
-        if why == Unknown::OlderNode {
-            old = Some(older_node(&store).await);
-        } else {
-            faulty.fail_setting.store(true, Ordering::SeqCst);
-        }
+        faulty.fail_setting.store(true, Ordering::SeqCst);
     })
     .await;
     let before = owners_left(&store).await;
@@ -2508,11 +2471,6 @@ async fn nothing_is_judged_while(why: Unknown) {
     let (files, records) = file_keys(&store).await;
     assert_eq!((files.len(), records.len()), (3, 3), "{why:?}");
     faulty.fail_setting.store(false, Ordering::SeqCst);
-    if let Some(old) = old {
-        old.abort();
-        let _ = old.await;
-        store.delete(&"nodes/old".into()).await.unwrap();
-    }
     all_swept(&store).await;
 }
 
@@ -2526,11 +2484,6 @@ async fn no_idle_actor_is_judged_while_the_format_setting_does_not_answer() {
 async fn no_idle_actor_is_judged_after_a_lapse_until_the_format_setting_answers() {
     leases_run_out();
     nothing_is_judged_while(Unknown::UnansweredSinceALapse).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn no_idle_actor_is_judged_beside_a_node_without_recorded_heads() {
-    nothing_is_judged_while(Unknown::OlderNode).await;
 }
 
 /// An ended actor's record and history are removed after a day, and an

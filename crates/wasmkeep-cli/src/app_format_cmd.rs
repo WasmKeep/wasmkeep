@@ -1,8 +1,7 @@
 //! `wasmkeep app format`: an app's ownership-format setting ([ADR 0035],
 //! section 5), as the nodes read it, and with `--enable` the one-way switch
-//! to the recorded-head format: only while every registered node of the
-//! app announces `recorded-head`, none is live (the app stopped and
-//! drained), and the last of them stopped longer ago than the late-write
+//! to the recorded-head format: only while no node of the app is live (the
+//! app stopped and drained), and the last of them stopped longer ago than the late-write
 //! window. `cluster diagnose` probes the bucket's semantics, not this
 //! setting; its result says nothing about either.
 //!
@@ -129,16 +128,6 @@ pub(crate) fn enable_check(
         .iter()
         .filter(|n| wasmkeep_cluster::membership::serves(n, served))
         .collect();
-    // Every registered node, offline ones included, through the one test
-    // of "announces this word" (ADR 0043, section 2).
-    let old = wasmkeep_cluster::upgrade::without(&["recorded-head"], mine.iter().copied());
-    if !old.is_empty() {
-        return Err(format!(
-            "registered nodes do not announce `recorded-head` ({}): upgrade them, or once \
-             stopped remove them with `wasmkeep cluster forget`",
-            old.join(", ")
-        ));
-    }
     let live: Vec<&str> = mine
         .iter()
         .filter(|n| wasmkeep_cluster::membership::is_live(n, now_ms, horizon_ms))
@@ -168,16 +157,15 @@ pub(crate) fn describe(tenant: &str, app: &str, key: &str, body: Option<&[u8]>) 
         Ok(AppFormat::Version1) => {
             format!("ownership records in version 1 (wasmkeep-owner 1): no setting at {key}")
         }
-        Ok(AppFormat::RecordedHead) => format!(
-            "the recorded-head format is enabled (wasmkeep-owner 2), at {key}: served only \
-             by nodes announcing `recorded-head`"
-        ),
+        Ok(AppFormat::RecordedHead) => {
+            format!("the recorded-head format is enabled (wasmkeep-owner 2), at {key}")
+        }
         Err(e) => format!("{e}: servers refuse to serve the app (at {key})"),
     };
     format!(
         "{tenant}/{app}: {setting}\n\
-         This CLI and servers of this version read ownership records of both versions \
-         and announce `recorded-head`; `app format --enable` switches an app, one way. \
+         This CLI and servers of this version read ownership records of both versions; \
+         `app format --enable` switches an app, one way. \
          `cluster diagnose` does not check this setting."
     )
 }
@@ -186,17 +174,11 @@ pub(crate) fn describe(tenant: &str, app: &str, key: &str, body: Option<&[u8]>) 
 mod tests {
     use super::*;
 
-    fn node(
-        id: &str,
-        capable: bool,
-        written_at_ms: u64,
-        stopped: bool,
-    ) -> wasmkeep_cluster::membership::NodeInfo {
+    fn node(id: &str, written_at_ms: u64, stopped: bool) -> wasmkeep_cluster::membership::NodeInfo {
         let mut n = wasmkeep_cluster::membership::NodeInfo::decode(
             format!(
-                "wasmkeep-node 3\n{} i1\n{written_at_ms}\n{id}\nhttp://{id}\n0.5.0\nt/a\n\n\nserving\n\n{}\n",
+                "wasmkeep-node 3\n{} i1\n{written_at_ms}\n{id}\nhttp://{id}\n0.5.0\nt/a\n\n\nserving\n\ntake\n",
                 if stopped { "released" } else { "live" },
-                if capable { "take recorded-head" } else { "take" }
             )
             .as_bytes(),
         )
@@ -205,37 +187,28 @@ mod tests {
         n
     }
 
-    /// ADR 0035, section 5: enabled only with every registration capable,
-    /// none live, and the late-write window passed.
+    /// ADR 0035, section 5: enabled only with no node live, and the late-write
+    /// window passed.
     #[test]
-    fn enabling_waits_for_capable_stopped_nodes() {
+    fn enabling_waits_for_stopped_nodes() {
         let (horizon, late) = (15_000, 40_000);
         let now = 1_000_000;
-        let ok = [
-            node("a", true, now - 60_000, true),
-            node("b", true, now - 70_000, true),
-        ];
+        let ok = [node("a", now - 60_000, true), node("b", now - 70_000, true)];
         assert_eq!(enable_check(&ok, "t/a", now, horizon, late), Ok(()));
-        let old = [
-            node("a", true, now - 60_000, true),
-            node("o", false, now - 90_000, true),
-        ];
-        let why = enable_check(&old, "t/a", now, horizon, late).unwrap_err();
-        assert!(why.contains("(o)") && why.contains("forget"), "{why}");
-        let live = [node("a", true, now - 1_000, false)];
+        let live = [node("a", now - 1_000, false)];
         assert!(
             enable_check(&live, "t/a", now, horizon, late)
                 .unwrap_err()
                 .contains("stop")
         );
-        let recent = [node("a", true, now - 20_000, true)];
+        let recent = [node("a", now - 20_000, true)];
         assert!(
             enable_check(&recent, "t/a", now, horizon, late)
                 .unwrap_err()
                 .contains("wait")
         );
         // Another app's nodes do not count.
-        let mut other = node("x", false, now, false);
+        let mut other = node("x", now, false);
         other.app = "t/other".into();
         assert_eq!(enable_check(&[other], "t/a", now, horizon, late), Ok(()));
     }

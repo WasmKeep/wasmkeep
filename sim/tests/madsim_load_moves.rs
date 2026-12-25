@@ -371,7 +371,6 @@ impl World {
                     serving_for: s
                         .serving_since
                         .map(|t| Duration::from_secs(now.saturating_sub(t))),
-                    can_take: true,
                     load: fresh.then_some(load),
                     failed: suspected,
                 },

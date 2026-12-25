@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used)] // test code
 
-use super::{refuse_front, value_from};
-use wasmkeep_server::secrets::SecretSet;
+use super::value_from;
 
 #[test]
 fn rotate_all_attempts_every_app_before_reporting_failures() {
@@ -371,26 +370,6 @@ mod finish {
             .unwrap()
             .len()
     }
-}
-
-#[test]
-fn a_set_with_the_front_is_refused_while_a_node_cannot_read_it() {
-    let mut classes = SecretSet::default();
-    classes.set("api", "KEY", "v").unwrap();
-    let mut front = classes.clone();
-    front.set("_front", "SESSION_KEY", "v").unwrap();
-    let old = vec!["old-1".to_owned()];
-    // Classes only: an older node reads it, whatever is live.
-    assert!(refuse_front(false, &classes, &old, "acme", "shop").is_ok());
-    // A `_front` entry: refused while such a node is live, naming it.
-    let e = refuse_front(false, &front, &old, "acme", "shop")
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("old-1") && e.contains("no --force"), "{e}");
-    assert!(refuse_front(false, &front, &[], "acme", "shop").is_ok());
-    // Already there: such a node opens nothing already; refusing would
-    // only block a fix.
-    assert!(refuse_front(true, &front, &old, "acme", "shop").is_ok());
 }
 
 /// A file of secrets that others can open is read, with one warning that

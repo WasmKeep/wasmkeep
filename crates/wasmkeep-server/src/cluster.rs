@@ -139,11 +139,6 @@ pub(crate) const CHAIN: &str = "x-wasmkeep-chain";
 /// sends, and never reaches a guest.
 pub(crate) const APP: &str = "x-wasmkeep-app";
 
-/// Readiness while a live node lacks `multi-app` and the process serves
-/// several apps (ADR 0038, section 10).
-pub(crate) const MULTI_APP_MISSING: &str =
-    "a live node of an older version (no multi-app) runs in this cluster";
-
 /// What only nodes send each other on a hop, removed before a guest sees
 /// the request (a call, or a WebSocket's open): the signature, the
 /// sender's proof (ADR 0038), the caller and chain it vouches for, and a
@@ -167,8 +162,7 @@ const SECRET_KEY: &str = "cluster/secret";
 /// Longest wait for the owner's response headers when forwarding. It also
 /// bounds how long after it was sent a call may still start at its callee,
 /// its wait in the callee's queue included ([`StartBy`]; the sender has given
-/// up by then). [`Cluster::incarnations_settle`] and
-/// [`Cluster::restore_wait`] rest on it.
+/// up by then). [`Cluster::restore_wait`] rests on it.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How this node joins a cluster.
@@ -371,11 +365,6 @@ pub struct ClusterConfig {
     /// The constants of moves by load; `None` for the record's. Tests
     /// shorten them.
     pub load_move_settings: Option<wasmkeep_cluster::rebalance::by_load::Settings>,
-    /// How long every node of the app must have announced `incarnations`
-    /// before this one carries out an `actor restore` (ADR 0049, amendment
-    /// of 2026-12-22): `None` for the time a call from before can last, 41 s
-    /// with the default timings. No flag sets it; tests shorten it.
-    pub incarnations_settle: Option<Duration>,
     /// How long a restored actor waits before it runs again (ADR 0058,
     /// section 1.2): `None` for the time a call from before can last, 31 s
     /// with the default timings. No flag sets it; tests shorten it.
@@ -498,7 +487,6 @@ impl ClusterConfig {
             rebalance_settings: None,
             rebalance_by_load: false,
             load_move_settings: None,
-            incarnations_settle: None,
             restore_wait: None,
             call_start_limit: None,
             withhold_witness: false,
@@ -521,39 +509,6 @@ pub fn heartbeat_horizon_ms(heartbeat: Duration, lease: &LeaseConfig) -> u64 {
     heartbeat_ttl_ms(heartbeat).saturating_add(lease.max_skew_ms())
 }
 
-/// Since when each node of this app has announced `incarnations`, as this
-/// node saw it.
-#[derive(Default)]
-struct AnnouncedSince(HashMap<String, tokio::time::Instant>);
-
-impl AnnouncedSince {
-    /// Notes `all`, every node as read at `now`. One of `app` that does not
-    /// announce the word is forgotten: it counts anew once upgraded.
-    fn note(&mut self, all: &[NodeInfo], app: &str, now: tokio::time::Instant) {
-        let announces = |n: &NodeInfo| n.app == app && n.can_incarnations;
-        self.0
-            .retain(|id, _| all.iter().any(|n| n.id == *id && announces(n)));
-        for n in all.iter().filter(|n| announces(n)) {
-            self.0.entry(n.id.clone()).or_insert(now);
-        }
-    }
-
-    /// Whether each of `nodes` has announced it for `settle`; `None` if one
-    /// was never seen to.
-    fn settled(
-        &self,
-        nodes: &[NodeInfo],
-        settle: Duration,
-        now: tokio::time::Instant,
-    ) -> Option<bool> {
-        let mut all = true;
-        for n in nodes {
-            all &= now.duration_since(*self.0.get(&n.id)?) >= settle;
-        }
-        Some(all)
-    }
-}
-
 /// How the hold of a map stands, that a restore was asked for under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HoldNow {
@@ -567,12 +522,6 @@ pub(crate) enum HoldNow {
     Unread,
 }
 
-/// [`Cluster::incarnations_settle`] for these timings.
-fn settle_after(heartbeat_horizon_ms: u64, lease: &LeaseConfig) -> Duration {
-    Duration::from_millis(heartbeat_horizon_ms.saturating_add(lease.max_skew_ms()))
-        .saturating_add(FORWARD_TIMEOUT)
-}
-
 /// How long after a restore a call sent before it may still start (ADR 0058,
 /// section 1.2). A node starts none that is older than [`FORWARD_TIMEOUT`]
 /// by its own clock, which may be behind the sender's by the tolerated skew.
@@ -584,15 +533,6 @@ fn wait_after_restore(lease: &LeaseConfig) -> Duration {
 /// with the default timings: for the command to say.
 pub fn restored_actor_waits() -> Duration {
     wait_after_restore(&LeaseConfig::default_safe())
-}
-
-/// How long an `actor restore` may wait before it starts, with the default
-/// timings, when the last node of the app was just upgraded or the actor's
-/// node just started (ADR 0049, amendment of 2026-12-22): for the command
-/// to say.
-pub fn actor_restore_settle() -> Duration {
-    let lease = LeaseConfig::default_safe();
-    settle_after(heartbeat_horizon_ms(DEFAULT_HEARTBEAT, &lease), &lease)
 }
 
 /// How often a node writes its heartbeat unless configured otherwise.
@@ -925,11 +865,6 @@ pub(crate) struct Cluster {
     /// the `written_at` of the heartbeat it comes from: what an early read
     /// is planned on.
     trust_ends: Mutex<HashMap<String, (u64, u64)>>,
-    /// Each node of this app this runtime knows to announce `incarnations`,
-    /// with when it first saw it do so ([`Self::incarnations_settled`]).
-    incarnations_since: Mutex<AnnouncedSince>,
-    /// [`ClusterConfig::incarnations_settle`].
-    incarnations_settle: Option<Duration>,
     /// [`ClusterConfig::restore_wait`].
     restore_wait: Duration,
     /// [`ClusterConfig::call_start_limit`].
@@ -986,9 +921,6 @@ pub(crate) struct Cluster {
     /// they expire, likewise.
     ended_deletes: Mutex<Vec<control::DeleteIntent>>,
     ended_restores: Mutex<Vec<control::RestoreIntent>>,
-    /// Live nodes the last listing found without `multi-app`, while the
-    /// process serves several apps (ADR 0038, section 10).
-    multi_app_missing: Mutex<Vec<String>>,
 }
 
 /// One page of the alarm index, as the sweep reads it.
@@ -1021,15 +953,6 @@ pub(crate) struct Peer {
     pub(crate) app: String,
     /// Its heartbeat line 9; `None` from a node that predates ADR 0014.
     pub(crate) drain: Option<DrainState>,
-    /// It answers take calls (heartbeat line 11, ADR 0017).
-    pub(crate) can_take: bool,
-    /// It opens sockets the front hands over (heartbeat line 11, ADR 0027).
-    pub(crate) can_handoff: bool,
-    /// It expires idle actors and honours an app's tombstone (heartbeat
-    /// line 11, ADR 0028).
-    pub(crate) can_end: bool,
-    /// It ends actors' files with them (heartbeat line 11, ADR 0030).
-    pub(crate) can_blobs: bool,
     /// The process its heartbeat names: routing trusts a record only if
     /// it names this one (ADR 0020).
     pub(crate) instance: Option<String>,
@@ -1039,9 +962,6 @@ pub(crate) struct Peer {
     /// It has moves by load on (heartbeat line 11, `load-moves`, ADR 0057,
     /// section 10).
     pub(crate) can_load_moves: bool,
-    /// It takes the caller's incarnation on a hop (heartbeat line 11,
-    /// `incarnations`, ADR 0049, amendment of 2026-12-22).
-    pub(crate) can_incarnations: bool,
     /// Until when (this node's clock, ms) its heartbeat may be believed:
     /// the horizon after it was written.
     pub(crate) believed_until_ms: u64,
@@ -1058,14 +978,8 @@ pub(crate) struct Peer {
     /// It reads `wasmkeep-owner 3` and answers the witness calls
     /// (heartbeat line 11, `witness`, ADR 0046).
     pub(crate) can_witness: bool,
-    /// Its witness store takes landings told outside the level (heartbeat
-    /// line 11, `witness-landings`).
-    pub(crate) can_witness_landings: bool,
     /// The furthest `state-keys/current` it says it checked (ADR 0051).
     pub(crate) sealed_seen: Option<wasmkeep_cluster::sealed_state::Seen>,
-    /// Its witness store answers `landed` at a position of an earlier
-    /// generation than the tenure's (heartbeat line 11, `witness-open`).
-    pub(crate) can_witness_open: bool,
     /// Its witness store's id, from its heartbeat (ADR 0046).
     pub(crate) witness_store: Option<wasmkeep_cluster::witness::StoreId>,
     /// Since when this node has seen it `serving` on line 9 without a
@@ -1145,14 +1059,9 @@ impl Peer {
             tls,
             app: node.app.clone(),
             drain: node.drain,
-            can_take: node.can_take,
-            can_handoff: node.can_handoff,
-            can_end: node.can_end,
-            can_blobs: node.can_blobs,
             instance: node.instance.clone(),
             can_place: node.can_place,
             can_load_moves: node.can_load_moves,
-            can_incarnations: node.can_incarnations,
             believed_until_ms: node.written_at_ms.saturating_add(horizon_ms),
             pool_claims: node.pool_claims.clone(),
             traces: node.can_trace,
@@ -1163,9 +1072,7 @@ impl Peer {
             }),
             version: node.version.clone(),
             can_witness: node.can_witness,
-            can_witness_landings: node.can_witness_landings,
             sealed_seen: node.sealed_state.as_ref().and_then(|s| s.seen.clone()),
-            can_witness_open: node.can_witness_open,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
                 .then(tokio::time::Instant::now),
@@ -1505,8 +1412,6 @@ impl Cluster {
             follows_app: config.follows_app,
             known_nodes: Mutex::new(Vec::new()),
             trust_ends: Mutex::new(HashMap::new()),
-            incarnations_since: Mutex::new(AnnouncedSince::default()),
-            incarnations_settle: config.incarnations_settle,
             restore_wait: config
                 .restore_wait
                 .unwrap_or_else(|| wait_after_restore(&config.lease)),
@@ -1530,7 +1435,6 @@ impl Cluster {
             unread_moves: Mutex::default(),
             ended_deletes: Mutex::new(Vec::new()),
             ended_restores: Mutex::new(Vec::new()),
-            multi_app_missing: Mutex::new(Vec::new()),
         });
         let peers = Arc::downgrade(&cluster);
         cluster.sealing.ask_peers(Box::new(move || {
@@ -1589,51 +1493,9 @@ impl Cluster {
     }
 
     /// Whether its process serves several apps (ADR 0038): hops then must
-    /// name their sender, forwards carry their proof, and every live node
-    /// must announce `multi-app`.
+    /// name their sender, and forwards carry their proof.
     pub(crate) fn several_apps(&self) -> bool {
         self.joined.process().several()
-    }
-
-    /// Notes the live nodes that lack the `multi-app` word, for readiness
-    /// (ADR 0038, section 10): checked at every listing while the process
-    /// serves several apps.
-    pub(super) fn note_multi_app(&self, live: &[NodeInfo]) {
-        let missing: Vec<String> = if self.several_apps() {
-            live.iter()
-                .filter(|n| !n.can_multi_app)
-                .map(|n| n.id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut last = self
-            .multi_app_missing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if !missing.is_empty() && *last != missing {
-            tracing::error!(
-                nodes = %missing.join(", "),
-                "nodes of an older version (no multi-app) are live in this cluster: this \
-                 process serves several apps and reports not ready until they are upgraded"
-            );
-        }
-        *last = missing;
-    }
-
-    /// The live nodes found without `multi-app` at the last listing.
-    pub(crate) fn multi_app_missing(&self) -> Vec<String> {
-        self.multi_app_missing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
-    /// Why this runtime is not ready for want of `multi-app`, if it is not.
-    #[cfg(test)]
-    pub(crate) fn multi_app_reason(&self) -> Option<String> {
-        let missing = self.multi_app_missing();
-        (!missing.is_empty()).then(|| format!("{MULTI_APP_MISSING}: {}", missing.join(", ")))
     }
 
     /// What this node serves, `tenant/app`.
@@ -2014,12 +1876,6 @@ impl Cluster {
         if never_forward(&req) {
             return unavailable("actor ownership is changing; retry\n");
         }
-        // The front's hand-off travels signed (ADR 0027), to a node that
-        // reads it: an older one would take it for a client's upgrade.
-        let front = opener == crate::websocket::Opener::Front;
-        if front && !self.can_handoff(owner) {
-            return unavailable("the actor's node runs an older version; retry\n");
-        }
         // Sent at most twice: the upgrade has no body, so it can be built
         // again, and it is sent again only when the owner never read it.
         let mut first = true;
@@ -2080,7 +1936,9 @@ impl Cluster {
             if self.sign_admission(owner, &path, &mut out).await.is_err() {
                 return unavailable("cannot authenticate ingress admission; retry\n");
             }
-            if front && let Err(e) = self.sign_hand_off(owner, &path, &mut out).await {
+            if opener == crate::websocket::Opener::Front
+                && let Err(e) = self.sign_hand_off(owner, &path, &mut out).await
+            {
                 tracing::warn!(owner, error = %e, "relaying a hand-off refused");
                 return unavailable("cannot relay this socket now; retry\n");
             }
@@ -2340,14 +2198,6 @@ impl Cluster {
             }
             Identity::Unique => {}
         }
-        if !self.multi_app_missing().is_empty() {
-            // MULTI_APP_MISSING, spelled out for the list of reasons.
-            debug_assert_eq!(
-                MULTI_APP_MISSING,
-                "a live node of an older version (no multi-app) runs in this cluster"
-            );
-            return Some("a live node of an older version (no multi-app) runs in this cluster");
-        }
         if self.secret.get().is_none() {
             return Some("cluster secret not loaded");
         }
@@ -2569,23 +2419,6 @@ impl Cluster {
         headers.insert(FORWARDED, hyper::header::HeaderValue::from_static("1"));
         // Signed below with the rest (ADR 0022).
         headers.insert(APP, self.app_header()?);
-        // A node that predates it would not verify the hop.
-        if headers.contains_key(CALLER_INCARNATION) {
-            match self.takes_incarnations(owner) {
-                Some(true) => {}
-                Some(false) => {
-                    headers.remove(CALLER_INCARNATION);
-                }
-                // Not sent without it on the word of an old heartbeat: a
-                // restored caller would then pass for one that was not.
-                None => {
-                    self.read_soon(owner);
-                    return Err(CallFailure::Other(format!(
-                        "node {owner} is not reachable: its heartbeat is too old"
-                    )));
-                }
-            }
-        }
         headers.remove(CHAIN);
         for a in chain {
             if let Ok(v) = hyper::header::HeaderValue::from_str(&encode_address(a)) {
@@ -2845,29 +2678,11 @@ impl Cluster {
         })
     }
 
-    /// Whether `id` opens sockets the front hands over (ADR 0027): a live
-    /// peer that advertises `handoff`.
-    pub(crate) fn can_handoff(&self, id: &str) -> bool {
-        self.peers
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(id)
-            .is_some_and(|p| p.can_handoff)
-    }
-
     /// Whether `id` may be a move's target (ADR 0017): an eligible peer
-    /// that advertises `take`, live by its heartbeat's own horizon
+    /// live by its heartbeat's own horizon
     /// ([`Self::reaches`]): the view keeps a silent node while no read lands.
     pub(crate) fn can_take(&self, id: &str) -> bool {
-        id != self.node_id
-            && self.eligible_peers().iter().any(|p| p == id)
-            && self
-                .peers
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(id)
-                .is_some_and(|p| p.can_take)
-            && self.reaches(id)
+        id != self.node_id && self.eligible_peers().iter().any(|p| p == id) && self.reaches(id)
     }
 
     /// Tests: `id` in the view, a live peer of this app, `serving`, that
@@ -2879,23 +2694,16 @@ impl Cluster {
             tls: None,
             app: self.serves.clone(),
             drain: Some(DrainState::Serving),
-            can_take: true,
-            can_handoff: true,
-            can_end: true,
-            can_blobs: true,
             instance: None,
             can_place: false,
             can_load_moves: false,
-            can_incarnations: false,
             believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
             version: String::new(),
             can_witness: false,
-            can_witness_landings: false,
             sealed_seen: None,
-            can_witness_open: false,
             witness_store: None,
             serving_since: None,
         };
@@ -3220,24 +3028,6 @@ impl Cluster {
 
     /// Fail closed on an app tombstone, whole-app restore, or unreadable gate.
     pub(crate) async fn actor_restore_allowed(&self) -> bool {
-        let nodes = tokio::time::timeout(
-            Duration::from_secs(10),
-            wasmkeep_cluster::membership::all_heartbeats(&self.control_keys),
-        )
-        .await;
-        let Ok(Ok(mut nodes)) = nodes else {
-            return false;
-        };
-        let app = format!("{}/{}", self.root.tenant(), self.root.app());
-        nodes.retain(|node| node.app == app);
-        if !nodes.iter().all(|node| {
-            wasmkeep_cluster::actor_restore::NEEDS
-                .iter()
-                .all(|word| node.announces(word))
-        }) || !self.incarnations_settled(&nodes)
-        {
-            return false;
-        }
         for marker in ["deleted", "restoring"] {
             let path = StorePath::from(format!(
                 "{}apps/{}/{}/{marker}",
@@ -3506,30 +3296,6 @@ impl Cluster {
         self.address_in(peer)
     }
 
-    /// Whether `node`, as this node last saw it, takes the caller's
-    /// incarnation on a hop. `None` when the heartbeat that says it does
-    /// not is too old to believe: the node may have been upgraded since.
-    fn takes_incarnations(&self, node: &str) -> Option<bool> {
-        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
-        match peers.get(node) {
-            Some(p) if p.can_incarnations => Some(true),
-            Some(p) if now_ms() > p.believed_until_ms => None,
-            _ => Some(false),
-        }
-    }
-
-    /// How long after its heartbeat first says it takes incarnations no call
-    /// can reach a node with the caller's left out by a view from before.
-    /// Such a view rests on a heartbeat written before, and no node acts on
-    /// one older than the heartbeat horizon by its own clock
-    /// ([`Self::takes_incarnations`]), which may be behind the writer's by
-    /// the tolerated skew. The last call sent by it may still wait at its
-    /// callee for [`FORWARD_TIMEOUT`].
-    pub(crate) fn incarnations_settle(&self) -> Duration {
-        self.incarnations_settle
-            .unwrap_or_else(|| settle_after(self.heartbeat_horizon_ms, &self.lease_config))
-    }
-
     /// How long a restored actor waits on this node before it runs again.
     pub(crate) fn restore_wait(&self) -> Duration {
         self.restore_wait
@@ -3538,35 +3304,6 @@ impl Cluster {
     /// Until when an event may start for the call `signed` checked.
     pub(crate) fn start_by(&self, signed: &Signed) -> StartBy {
         StartBy::new(signed, self.call_start_limit)
-    }
-
-    /// Notes which nodes of this app announce `incarnations`, from every
-    /// node as last read.
-    fn note_incarnations(&self, all: &[NodeInfo]) {
-        self.incarnations_since
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .note(all, &self.serves, tokio::time::Instant::now());
-    }
-
-    /// Whether every one of `nodes` has announced `incarnations` for
-    /// [`Self::incarnations_settle`], as this node saw it: no call still
-    /// leaves the caller's incarnation out because of a view from before.
-    /// A node this one has not seen yet is looked for.
-    fn incarnations_settled(&self, nodes: &[NodeInfo]) -> bool {
-        let settled = self
-            .incarnations_since
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .settled(
-                nodes,
-                self.incarnations_settle(),
-                tokio::time::Instant::now(),
-            );
-        if settled.is_none() {
-            self.want_listing();
-        }
-        settled == Some(true)
     }
 
     /// [`Self::address_of`] for a peer of the view at hand.

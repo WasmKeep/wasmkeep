@@ -356,8 +356,7 @@ could still arrive somewhere, as if it were new. Two rules prevent this:
    data says that it was restored, and later that the wait is over. A next holder that does not find
    the end of the wait there begins the wait anew.
 
-A restore begins only when every node of the app announces `incarnations` and `restore-wait`,
-and has done so for long enough that no call without the value can be on its way (41 s). Not
+Not
 covered: a client's own request sent before the restore, and whatever the actor sent out of the
 platform.
 

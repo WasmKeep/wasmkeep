@@ -628,7 +628,7 @@ fn a_tenant_kept_in_front_with_app_gets_a_warning() {
 #[test]
 fn a_move_target_that_cannot_take_it_gets_a_warning() {
     use wasmkeep_cluster::membership::{DrainState, NodeInfo};
-    let node = |can_take, drain| NodeInfo {
+    let node = |drain| NodeInfo {
         id: "c".into(),
         address: "http://c:8080".into(),
         version: "0.0.0".into(),
@@ -638,39 +638,13 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         tls_pins: Vec::new(),
         drain,
         reads_secrets: true,
-        can_take,
-        can_front: true,
-        can_handoff: true,
-        can_end: true,
-        can_flush: true,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: true,
-        can_actor_restore: false,
         instance: None,
         lease: None,
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -678,24 +652,19 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_trace: false,
         process: None,
     };
-    assert!(move_warnings(&node(true, Some(DrainState::Serving)), "acme/shop").is_empty());
-    assert!(move_warnings(&node(true, None), "acme/shop").is_empty());
+    assert!(move_warnings(&node(Some(DrainState::Serving)), "acme/shop").is_empty());
+    assert!(move_warnings(&node(None), "acme/shop").is_empty());
     // Another app's node, of the same tenant or not: it refuses the
     // hop (ADR 0022).
     for app in ["globex/shop", "acme/admin"] {
-        let other = move_warnings(&node(true, None), app);
+        let other = move_warnings(&node(None), app);
         assert!(
             other.len() == 1 && other[0].contains(&format!("not {app}")),
             "{other:?}"
         );
     }
-    let old = move_warnings(&node(false, None), "acme/shop");
-    assert!(
-        old.len() == 1 && old[0].contains("does not take moved actors"),
-        "{old:?}"
-    );
     for state in [DrainState::Draining, DrainState::Drained] {
-        let w = move_warnings(&node(true, Some(state)), "acme/shop");
+        let w = move_warnings(&node(Some(state)), "acme/shop");
         assert!(w.len() == 1 && w[0].contains("is draining"), "{w:?}");
     }
 }

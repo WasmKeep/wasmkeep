@@ -113,8 +113,7 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo --yes
 Until you finalize, any node may go back to the previous version, and
 nothing the previous version cannot read is written. After it, no node of
 an older version starts, and going back is not supported. A format a new
-version introduces is refused until the app is finalized, and then still
-while a live node does not announce its capability word. Commands that
+version introduces is refused until the app is finalized. Commands that
 write (`deploy`, `secrets`, `app delete`, `app format --enable`) are
 refused from a `wasmkeep` older than the app's floor, or while a live
 node of the app is more than one minor version away from it. The way
@@ -269,19 +268,14 @@ wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix --enable  # s
 ```
 
 Before `--enable`, **stop and drain the app**. The command refuses, writing
-nothing, while a registered node of the app does not announce
-`recorded-head` (a node too old: upgrade it, or `cluster forget` it once
-stopped), while one still runs the app, or within 40 s of the last one stopping. It then
+nothing, while a node still runs the app, or within 40 s of the last one stopping. It then
 writes `formats/<tenant>/<app>/recorded-head`, outside the app's own
 prefixes: deploys, rollbacks, `app delete --recreate` and `backup
 restore` keep it. Start the nodes again: their records are converted on
 first use, starting with no recorded position.
 
 **There is no way back.** An enabled app cannot return to version 1
-records. An enabled app refuses
-service on any node while a live node of it lacks `recorded-head`, so a
-mistakenly started old binary stops the app rather than corrupting it:
-stop that node.
+records.
 
 What it does not cover: a node that crashes after writing (it records no
 head), where the next owner relies on the bucket's strongly consistent

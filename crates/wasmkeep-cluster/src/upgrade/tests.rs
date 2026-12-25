@@ -81,17 +81,6 @@ fn a_peer_held_deploy_names_what_blocks_it() {
     )
     .unwrap_err();
     assert_eq!(e, PeerHeldBlocked::FormatUnreadable { len: 3 });
-    // The rest of the gate: another word of manifest 9.
-    let apartless = node(
-        "apartless",
-        "0.12.0",
-        "live",
-        "take front ends flush rate_limits assets recorded-head witness",
-    );
-    assert!(matches!(
-        peer_held(Ok(Some(v(0, 12))), [&new, &apartless], rh.clone()),
-        Err(PeerHeldBlocked::Gate(Blocked::Nodes { word: "apart", .. }))
-    ));
     assert!(matches!(
         peer_held(Err(Unknown { len: 1 }), [&new], rh.clone()),
         Err(PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: 1 }))
@@ -218,11 +207,11 @@ fn a_gate_needs_the_floor_and_every_live_word() {
     let new = Format {
         name: "wasmkeep-next 1",
         since: v(0, 9),
-        rule: Rule::Gate(&["place", "front"]),
+        rule: Rule::Gate(&["place", "traces"]),
         unknown: "",
     };
-    let with = node("a", "0.9.0", "live", "take front place");
-    let without_word = node("b", "0.9.0", "live", "take front");
+    let with = node("a", "0.9.0", "live", "take traces place");
+    let without_word = node("b", "0.9.0", "live", "take traces");
     let all = [with.clone()];
     let one_lacks = [with.clone(), without_word.clone()];
     let none: [NodeInfo; 0] = [];
@@ -268,8 +257,8 @@ fn a_gate_needs_the_floor_and_every_live_word() {
         rule: Rule::Gate(&[]),
         unknown: "",
     };
-    let late = node("late", "0.8.1", "live", "take front place");
-    let odd = node("odd", "nine", "live", "take front place");
+    let late = node("late", "0.8.1", "live", "take traces place");
+    let odd = node("odd", "nine", "live", "take traces place");
     assert_eq!(gate(&floor_only, Ok(Some(v(0, 9))), &all[..]), Ok(()));
     let blocked = gate(&floor_only, Ok(Some(v(0, 9))), [&with, &late, &odd]).unwrap_err();
     assert_eq!(
@@ -301,86 +290,6 @@ fn a_gate_needs_the_floor_and_every_live_word() {
         why,
         "wasmkeep-next 1 needs `place` on every live node; without it: b"
     );
-
-    // A format 0.8.1 writes keeps its live words alone: every floor is at
-    // or above it, a missing one included.
-    let seven = manifest_format(7).unwrap();
-    let old = node("old", "0.8.1", "live", "take front ends flush rate_limits");
-    assert_eq!(
-        gate(seven, Ok(None), [&old]),
-        Err(Blocked::Nodes {
-            format: "wasmkeep-manifest 7",
-            word: "assets",
-            nodes: vec!["old".to_owned()],
-        })
-    );
-    let able = node(
-        "n",
-        "0.8.1",
-        "live",
-        "take front ends flush rate_limits assets",
-    );
-    assert_eq!(gate(seven, Ok(None), [&able]), Ok(()));
-    // Manifest 8 is the first format behind the floor (the per-class
-    // placement keys): refused under a floor below 0.9, beside a live
-    // node of 0.8.1, and beside a node of 0.9 that does not announce
-    // `apart`; written once all three hold.
-    let eight = manifest_format(8).unwrap();
-    assert_eq!(eight.since, v(0, 9));
-    let every = "take front ends flush rate_limits assets";
-    let new = node("new", "0.9.0", "live", &format!("{every} apart"));
-    let wordless = node("wordless", "0.9.0", "live", every);
-    for floor in [None, Some(v(0, 8))] {
-        assert_eq!(
-            gate(eight, Ok(floor), [&new]),
-            Err(Blocked::Floor {
-                format: "wasmkeep-manifest 8",
-                needs: v(0, 9),
-                floor: v(0, 8),
-            })
-        );
-    }
-    assert_eq!(
-        gate(eight, Ok(Some(v(0, 9))), [&new, &able]),
-        Err(Blocked::OlderNodes {
-            format: "wasmkeep-manifest 8",
-            needs: v(0, 9),
-            nodes: vec!["n (0.8.1)".to_owned()],
-        })
-    );
-    assert_eq!(
-        gate(eight, Ok(Some(v(0, 9))), [&new, &wordless]),
-        Err(Blocked::Nodes {
-            format: "wasmkeep-manifest 8",
-            word: "apart",
-            nodes: vec!["wordless".to_owned()],
-        })
-    );
-    assert_eq!(gate(eight, Ok(Some(v(0, 9))), [&new]), Ok(()));
-    assert_eq!(gate(eight, Ok(Some(v(0, 10))), [&new]), Ok(()));
-    // The words of a manifest number are named highest first.
-    let bare = node("bare", "0.8.1", "live", "take");
-    let Err(Blocked::Nodes { word, .. }) = gate(manifest_format(5).unwrap(), Ok(None), [&bare])
-    else {
-        unreachable!()
-    };
-    assert_eq!(word, "flush");
-    // What is frozen or extended has no gate.
-    for name in [
-        "wasmkeep-node 3",
-        "wasmkeep-blob-usage 1",
-        "wasmkeep-call v4",
-    ] {
-        assert_eq!(
-            gate(format(name).unwrap(), Err(Unknown { len: 1 }), [&bare]),
-            Ok(())
-        );
-    }
-    assert_eq!(
-        without(&["actor-restore", "blobs"], [&able, &bare]),
-        ["n", "bare"]
-    );
-    assert_eq!(without(&["take"], [&able, &bare]), Vec::<String>::new());
 }
 
 /// Sections 3 and 5, the CLI: a writer refuses under a floor above its
@@ -1753,14 +1662,13 @@ mod forgotten {
 /// `recorded-head`. Its gate decides whether a tenure may name a new
 /// witness; the record's own writer refuses to carry one otherwise.
 #[test]
-fn version_3_records_are_gated_on_the_floor_witness_and_recorded_head() {
+fn version_3_records_are_gated_on_the_floor_and_witness() {
     let row = format("wasmkeep-owner 3").expect("version 3 has a row");
     assert_eq!(row.since, v(0, 12));
-    assert_eq!(row.rule, Rule::Gate(&["witness", "recorded-head"]));
+    assert_eq!(row.rule, Rule::Gate(&["witness"]));
     assert_eq!(row.name, crate::recorded_head::OWNER_HEADER_V3);
     let new = node("a", "0.12.0", "live", "take witness recorded-head");
     let no_witness = node("b", "0.12.0", "live", "take recorded-head");
-    let no_head = node("c", "0.12.0", "live", "take witness");
     let old = node("d", "0.11.0", "live", "take recorded-head");
     for floor in [Ok(None), Ok(Some(v(0, 11)))] {
         assert!(matches!(
@@ -1775,10 +1683,6 @@ fn version_3_records_are_gated_on_the_floor_witness_and_recorded_head() {
     assert!(matches!(
         gate(row, Ok(Some(v(0, 12))), [&new, &no_witness]),
         Err(Blocked::Nodes { word: "witness", ref nodes, .. }) if nodes == &["b".to_owned()]
-    ));
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 12))), [&new, &no_head]),
-        Err(Blocked::Nodes { word: "recorded-head", ref nodes, .. }) if nodes == &["c".to_owned()]
     ));
     assert!(matches!(
         gate(row, Err(Unknown { len: 3 }), [&new]),

@@ -142,24 +142,7 @@ async fn execute(
         }
         return wait(args, &keys, &key, id, None).await;
     }
-    // Every registered node of the app, offline ones included, through
-    // the one test of "announces these words" (ADR 0043, section 2).
-    let nodes = wasmkeep_cluster::membership::all_heartbeats(&keys).await?;
     let served = format!("{tenant}/{app}");
-    let lacking = wasmkeep_cluster::upgrade::without(
-        &wasmkeep_cluster::actor_restore::NEEDS,
-        nodes.iter().filter(|n| n.app == served),
-    );
-    if !lacking.is_empty() {
-        bail!(
-            "node {} lacks what a restore needs (stopped nodes count). Every node of the app must \
-             run 0.19 or later (capabilities {}): an older one would run a call that the actor \
-             sent before it was restored, or bring back an earlier incarnation of the actor or of \
-             its files. Upgrade each, or `wasmkeep cluster forget` one that is gone",
-            lacking.join(", "),
-            wasmkeep_cluster::actor_restore::NEEDS.join(", ")
-        );
-    }
     // As every other command that writes: not below the app's upgrade floor.
     let readers =
         wasmkeep_server::apps::Readers::read(store.clone(), &prefix, &tenant, &app).await?;
@@ -611,13 +594,8 @@ fn moment_of(point: Point, written: i64, run: Option<Option<i64>>) -> i64 {
 }
 
 /// What the command says while a restore has not started.
-fn waiting() -> String {
-    format!(
-        "Waiting. Just after an upgrade, or after the actor's node started, that node first \
-         waits until every node of the app has been on this version for {} seconds.",
-        wasmkeep_server::actor_restore_settle().as_secs()
-    )
-}
+const WAITING: &str = "Waiting for the actor's node. One that runs 0.19 begins only once every node \
+     of the app has been up for 41 seconds.";
 
 /// What the command says of a restore that was done some time before it asked.
 fn answered_again() -> String {
@@ -703,7 +681,7 @@ async fn wait(
         }
         if !explained && std::time::Instant::now() >= explain {
             explained = true;
-            println!("{}", waiting());
+            println!("{WAITING}");
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
@@ -1510,9 +1488,9 @@ mod tests {
         assert!(failed.contains("announcing restore failed"), "{failed}");
     }
 
-    /// The time the command waits by default leaves room for the owner's
-    /// own wait, for the listing that finds the last node (ten periods),
-    /// and for the restore.
+    /// The time the command waits by default leaves room for the wait of an
+    /// owner on 0.19 (41 s), for the listing that finds the last node (ten
+    /// periods), and for the restore.
     #[test]
     fn the_default_wait_outlasts_the_owners_own() {
         #[derive(Parser)]
@@ -1521,10 +1499,10 @@ mod tests {
             args: RestoreArgs,
         }
         let cli = Cli::parse_from(["restore", "c/n", "--bucket", "s3://b", "--txid", "1"]);
-        let owner = wasmkeep_server::actor_restore_settle();
+        let owner = std::time::Duration::from_secs(41);
         let listing = wasmkeep_server::DEFAULT_HEARTBEAT * 10;
         assert!(cli.args.wait >= (owner + listing).as_secs() + 30);
-        assert!(waiting().contains(&format!("{} seconds", owner.as_secs())));
+        assert!(super::WAITING.contains(&format!("{} seconds", owner.as_secs())));
         assert!(answers_again().contains("about 31 seconds"));
         assert!(answered_again().contains("may already do so again"));
     }
@@ -1574,24 +1552,9 @@ mod tests {
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
+        // What a node of before 0.18 left holds nothing up: it cannot start.
         let old = Path::from("nodes/old");
-        store.put(&old, b"wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.4.2\nt/a\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
-        let refused = execute(
-            &args,
-            None,
-            store.clone(),
-            String::new(),
-            "t".into(),
-            "a".into(),
-            "c".into(),
-            "n".into(),
-            Point::Head,
-            None,
-        )
-        .await;
-        assert!(refused.is_err(), "old nodes must prevent staging a restore");
-        assert!(refused.unwrap_err().to_string().contains("actor-restore"));
-        store.delete(&old).await.unwrap();
+        store.put(&old, b"wasmkeep-node 3\nreleased test\n0\nold\nhttp://old\n0.17.6\nt/a\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
         execute(
             &args,
             None,

@@ -419,7 +419,7 @@ impl crate::replica::WitnessCalls for NodeWitness {
         let peers = cluster.peers.read().unwrap_or_else(|p| p.into_inner());
         peers
             .get(witness.node.as_str())
-            .is_some_and(|p| p.can_witness_landings)
+            .is_some_and(|p| p.can_witness)
     }
 
     fn opens_earlier(&self, witness: Named) -> bool {

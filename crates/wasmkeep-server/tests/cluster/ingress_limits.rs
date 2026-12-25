@@ -197,12 +197,8 @@ async fn ingress_limits_header_keys_and_internal_forwarding() {
     assert_eq!(send(b.addr, "GET", "/self", header).await.status, 429);
 }
 
-async fn old_reader(store: &Arc<dyn ObjectStore>) {
-    store.put(&"nodes/old-reader".into(),format!("wasmkeep-node 3\nlive test\n{1}\nold-reader\nhttp://10.0.0.9:8080\n{0}\ndefault/shop\n\n\nserving\nsecrets\ntake front ends flush\n",wasmkeep_server::VERSION,now_ms()).into_bytes().into()).await.unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn ingress_limits_deploy_and_rollback_refuse_old_readers() {
+async fn ingress_limits_are_deployed_removed_and_rolled_back() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = AppRef::new(store.clone(), "", "default", "shop");
     let rt = rate_runtime();
@@ -215,21 +211,6 @@ async fn ingress_limits_deploy_and_rollback_refuse_old_readers() {
     )
     .await
     .unwrap();
-    let before = app.current().await.unwrap();
-    old_reader(&store).await;
-    let err = app
-        .deploy_changes(
-            &rt,
-            Changes {
-                limits: Some(policy("/*", "ip")),
-                ..Changes::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("rate_limits"), "{err}");
-    assert_eq!(app.current().await.unwrap(), before);
-    store.delete(&"nodes/old-reader".into()).await.unwrap();
     app.deploy_changes(
         &rt,
         Changes {
@@ -244,10 +225,8 @@ async fn ingress_limits_deploy_and_rollback_refuse_old_readers() {
         .await
         .unwrap();
     assert_eq!(removal.diff.limits, vec!["ingress: removed"]);
-    old_reader(&store).await;
-    let err = app.rollback(true).await.unwrap_err();
-    assert!(err.to_string().contains("rate_limits"), "{err}");
-    assert_eq!(app.current().await.unwrap().unwrap(), removal.current);
+    app.rollback(true).await.unwrap();
+    assert_ne!(app.current().await.unwrap().unwrap(), removal.current);
 }
 
 #[tokio::test(flavor = "multi_thread")]

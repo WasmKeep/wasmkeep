@@ -840,7 +840,6 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
             drain_requested: p.drain_requested,
             reachable: p.reachable,
             serving_for: p.serving_for,
-            can_take: p.can_take,
             load: p.load,
             failed: p.suspected
                 || inner
@@ -996,7 +995,6 @@ fn by_load_pass(
                 drain_requested: p.drain_requested,
                 reachable: p.reachable,
                 serving_for: p.serving_for,
-                can_take: p.can_take,
                 load: p.load,
                 failed: inner.rebalance.load_target_failed(p, placing),
             },
@@ -1729,7 +1727,6 @@ mod load_tests {
             drain_requested: false,
             reachable: true,
             serving_for: None,
-            can_take: true,
             load: None,
             last_load: None,
             suspected,

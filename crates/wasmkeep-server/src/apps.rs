@@ -97,11 +97,6 @@ pub(crate) async fn bounded_bytes(
 /// Why a deploy, rollback or update failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DeployError {
-    /// A live node cannot read or serve static assets.
-    #[error(
-        "live nodes of {app} cannot read a version with assets (manifest format 7) ({nodes}): upgrade them first"
-    )]
-    NodesWithoutAssets { app: String, nodes: String },
     /// A component does not implement the actor world (nothing was uploaded).
     #[error("class {0:?} is not a valid actor: {1}")]
     Invalid(String, String),
@@ -126,64 +121,6 @@ pub enum DeployError {
     /// were given for a version without a front (ADR 0023).
     #[error("front: {0}")]
     Front(String),
-    /// Live nodes of the app do not announce the capability word `front`
-    /// (ADR 0023): they could not read a version with a front. There is no
-    /// `--force`.
-    #[error(
-        "live nodes of {app} cannot read a version with a front or a rule written `open` \
-         (manifest format 3) ({nodes}): upgrade them first (this check has no --force: such a \
-         node could not read the version at all)"
-    )]
-    NodesWithoutFront {
-        /// `tenant/app`.
-        app: String,
-        /// Their ids, comma separated.
-        nodes: String,
-    },
-    /// Live nodes of the app do not announce the capability word `ends`
-    /// (ADR 0028): they could not read a version with an idle limit
-    /// (manifest format 4).
-    #[error(
-        "live nodes of {app} cannot read a version with an idle limit (manifest format 4) \
-         ({nodes}): upgrade them first"
-    )]
-    NodesWithoutEnds {
-        /// `tenant/app`.
-        app: String,
-        /// Their ids, comma separated.
-        nodes: String,
-    },
-    /// Live nodes of the app do not announce the capability word `flush`
-    /// (ADR 0034, section 15): they cannot link a component that imports
-    /// `storage.flush`, nor read a version with a batched class (manifest
-    /// format 5). There is no `--force`.
-    #[error(
-        "live nodes of {app} do not have storage.flush ({nodes}), which {what}: upgrade \
-         every node of the app first, then deploy (this check has no --force: such a node \
-         would stay not ready on the version)"
-    )]
-    NodesWithoutFlush {
-        /// `tenant/app`.
-        app: String,
-        /// Their ids, comma separated.
-        nodes: String,
-        /// What needs it: the classes importing it, or the format.
-        what: String,
-    },
-    /// Live nodes of the app do not announce the capability word `apart`
-    /// (ADR 0043, section 2): they cannot read a version with a per-class
-    /// placement key (manifest format 8). There is no `--force`.
-    #[error(
-        "live nodes of {app} cannot read a version with a per-class placement key, apart-from \
-         or spread (manifest format 8) ({nodes}): upgrade every node of the app first, then \
-         deploy"
-    )]
-    NodesWithoutApart {
-        /// `tenant/app`.
-        app: String,
-        /// Their ids, comma separated.
-        nodes: String,
-    },
     /// Live nodes of the app do not announce the capability word `wasi3`
     /// (ADR 0048, amendment of 2026-12-05, section 6) while a component of
     /// the version targets WASI 0.3: they run without the experimental
@@ -199,38 +136,6 @@ pub enum DeployError {
         /// Their ids, comma separated.
         nodes: String,
         /// The classes (or `_front`) built for WASI 0.3.
-        what: String,
-    },
-    /// Live nodes of the app do not announce the capability word `blobs`
-    /// (ADR 0030, section 11) while a class or the front imports
-    /// `wasmkeep:actor/blobs`: they cannot link it, nor end an actor's
-    /// files with it. There is no `--force`.
-    #[error(
-        "live nodes of {app} do not have files ({nodes}), which {what} wasmkeep:actor/blobs: \
-         upgrade every node of the app first, then deploy (this check has no --force)"
-    )]
-    NodesWithoutBlobs {
-        /// `tenant/app`.
-        app: String,
-        /// Their ids, comma separated.
-        nodes: String,
-        /// The classes (or `_front`) importing it.
-        what: String,
-    },
-    /// Live nodes of the app do not announce the capability word `ends`
-    /// (ADR 0028) while a component imports `storage.delete-self-durable`
-    /// (ADR 0034, section 1, exception 2): they cannot link it.
-    #[error(
-        "live nodes of {app} do not have storage.delete-self-durable ({nodes}), which {what}: \
-         upgrade every node of the app first, then deploy (this check has no --force: such a \
-         node would stay not ready on the version)"
-    )]
-    NodesWithoutDeleteDurable {
-        /// `tenant/app`.
-        app: String,
-        /// Their ids, comma separated.
-        nodes: String,
-        /// The classes importing it.
         what: String,
     },
     /// The app was deleted (`wasmkeep app delete`, ADR 0028): its
@@ -1230,18 +1135,10 @@ pub struct Deployed {
     pub newly_marked: bool,
 }
 
-/// The `storage` functions a component imports that a node of 0.4.1 or
-/// 0.4.2 may lack (ADR 0034, section 15). TypeScript and Python components
-/// import the whole interface, called or not; Rust, Go, C and Zig ones
-/// only what they call.
+/// What a component imports that a deploy or a restore asks about.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorageImports {
-    /// `storage.flush`: a node announcing `flush`.
-    pub flush: bool,
-    /// `storage.delete-self-durable`: a node announcing `ends`.
-    pub delete_self_durable: bool,
-    /// `wasmkeep:actor/blobs`, any function of it: a node announcing
-    /// `blobs` (ADR 0030, section 11).
+    /// `wasmkeep:actor/blobs`, any function of it (ADR 0030).
     pub blobs: bool,
     /// Any `wasi:*@0.3.*` import or export: a component built for WASI
     /// 0.3, linked only by a node announcing `wasi3` (ADR 0048, amendment
@@ -1251,38 +1148,20 @@ pub struct StorageImports {
 
 impl StorageImports {
     /// Read from the component's type, as the front's link check reads its
-    /// exports: the functions of its `wasmkeep:actor/storage` import, at
-    /// any version of the package.
+    /// exports.
     #[must_use]
     pub fn of(runtime: &Runtime, component: &wasmtime::component::Component) -> Self {
-        use wasmtime::component::types::ComponentItem;
         let engine = runtime.engine();
-        let mut found = Self::default();
         let ty = component.component_type();
-        found.wasi3 = ty
-            .imports(engine)
-            .chain(ty.exports(engine))
-            .any(|(name, _)| wasmkeep_runtime::is_wasi_0_3(name));
-        for (name, item) in component.component_type().imports(engine) {
-            let ComponentItem::ComponentInstance(instance) = item.ty else {
-                continue;
-            };
-            if name.starts_with("wasmkeep:actor/blobs@") {
-                found.blobs = true;
-                continue;
-            }
-            if !name.starts_with("wasmkeep:actor/storage@") {
-                continue;
-            }
-            for (function, _) in instance.exports(engine) {
-                match function {
-                    "flush" => found.flush = true,
-                    "delete-self-durable" => found.delete_self_durable = true,
-                    _ => {}
-                }
-            }
+        Self {
+            blobs: ty
+                .imports(engine)
+                .any(|(name, _)| name.starts_with("wasmkeep:actor/blobs@")),
+            wasi3: ty
+                .imports(engine)
+                .chain(ty.exports(engine))
+                .any(|(name, _)| wasmkeep_runtime::is_wasi_0_3(name)),
         }
-        found
     }
 }
 

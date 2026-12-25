@@ -9,7 +9,6 @@ use object_store::ObjectStoreExt as _;
 use wasmkeep_cluster::app_format::floor;
 use wasmkeep_server::apps::{Changes, DeployError};
 
-use super::upgrade::lease_of;
 use super::*;
 
 /// Every other word that a manifest needs.
@@ -185,22 +184,7 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
         Some("a")
     );
 
-    // The keys make manifest format 8.
-    let refused = async || {
-        let e = app.deploy_changes(&rt, keys()).await.unwrap_err();
-        let current = app.current().await.unwrap().unwrap();
-        assert_eq!(current, first.current, "nothing deployed: {e}");
-        e
-    };
-    // Beside a node that does not announce `apart`: refused, naming it.
-    lease_of(&store, "old", wasmkeep_server::VERSION, "live", WORDS).await;
-    let e = refused().await;
-    assert!(
-        matches!(&e, DeployError::NodesWithoutApart { nodes, .. } if nodes == "old"),
-        "{e}"
-    );
-    // A deploy without the keys is still accepted beside it, in the older
-    // format.
+    // A deploy without the keys is written in the older format.
     let plain = app
         .deploy_changes(
             &rt,
@@ -214,15 +198,7 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
     let text = manifest_text(&store, &plain.current.version).await;
     assert!(text.starts_with("wasmkeep-manifest 4\n"), "{text}");
 
-    // Every live node announces the word: accepted, in format 8.
-    lease_of(
-        &store,
-        "old",
-        wasmkeep_server::VERSION,
-        "live",
-        &format!("{WORDS} apart"),
-    )
-    .await;
+    // The keys make manifest format 8.
     let done = app.deploy_changes(&rt, keys()).await.unwrap();
     let text = manifest_text(&store, &done.current.version).await;
     assert!(text.starts_with("wasmkeep-manifest 8\n"), "{text}");
@@ -235,9 +211,7 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
         ]
     );
 
-    // The written lease goes; the three nodes that follow the app run the
-    // version and apply its keys.
-    store.delete(&"nodes/old".into()).await.unwrap();
+    // The three nodes that follow the app run the version and apply its keys.
     for service in [&sa, &sb, &sc] {
         runs_deploy(service, done.current.seq).await;
     }

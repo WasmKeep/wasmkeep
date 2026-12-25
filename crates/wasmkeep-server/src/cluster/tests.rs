@@ -90,39 +90,13 @@ fn only_nodes_of_the_version_before_are_refused() {
         tls_pins: Vec::new(),
         drain: None,
         reads_secrets: false,
-        can_take: false,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
         instance: None,
         lease: None,
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -974,23 +948,16 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
         tls: None,
         app: app.into(),
         drain,
-        can_take: false,
-        can_handoff: false,
-        can_end: false,
-        can_blobs: false,
         instance: None,
         can_place: false,
         can_load_moves: false,
-        can_incarnations: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
         version: String::new(),
         can_witness: false,
-        can_witness_landings: false,
         sealed_seen: None,
-        can_witness_open: false,
         witness_store: None,
         serving_since: None,
     };
@@ -1044,136 +1011,33 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
     assert!(me.draining());
 }
 
-/// A second write of a record (ADR 0046) skips a store that would refuse
-/// the open it asks first: a node that does not announce `witness-open`
-/// (0.13.0), while the tenure's head is of an earlier generation. With a
-/// head of its own generation that store is a candidate again, and an
-/// acquisition, which tells a store nothing, chooses from every one.
-#[tokio::test]
-async fn a_rewrite_skips_a_store_without_witness_open_for_an_earlier_head() {
-    use wasmkeep_cluster::witness::{Position as At, StoreId};
-    let me = node("me"); // serves `t/default`
-    // Reachable from this plain node, and with a cluster address (a
-    // witness is called on the cluster port).
-    let peer = |store: u8, open: bool| Peer {
-        sealed_seen: None,
-        plain: Some("http://x".into()),
-        tls: Some("https://x:7443".into()),
-        app: "t/default".into(),
-        drain: Some(DrainState::Serving),
-        can_take: false,
-        can_handoff: false,
-        can_end: false,
-        can_blobs: false,
-        instance: None,
-        can_place: false,
-        can_load_moves: false,
-        can_incarnations: false,
-        believed_until_ms: u64::MAX,
-        pool_claims: std::collections::BTreeMap::new(),
-        traces: false,
-        seen: None,
-        version: "0.13.0".into(),
-        can_witness: true,
-        can_witness_landings: true,
-        can_witness_open: open,
-        witness_store: Some(StoreId([store; 16])),
-        serving_since: None,
-    };
-    *me.peers.write().unwrap() = HashMap::from([
-        ("old".to_owned(), peer(1, false)),
-        ("new".to_owned(), peer(2, true)),
-    ]);
-    let nodes = |c: Vec<(String, StoreId)>| {
-        let mut n: Vec<String> = c.into_iter().map(|(n, _)| n).collect();
-        n.sort();
-        n
-    };
-    let earlier = At {
-        generation: 4,
-        txid: 9,
-    };
-    let own = At {
-        generation: 5,
-        txid: 1,
-    };
-    assert_eq!(nodes(me.rewrite_candidates(5, earlier)), ["new"]);
-    assert_eq!(nodes(me.rewrite_candidates(5, At::default())), ["new"]);
-    assert_eq!(nodes(me.rewrite_candidates(5, own)), ["new", "old"]);
-    assert_eq!(nodes(me.witness_candidates()), ["new", "old"]);
-    assert!(me.opens_earlier("new") && !me.opens_earlier("old"));
-    // Read from the view at each call: once the node announces the word,
-    // its store is a candidate; once it no longer does (a rollback), not.
-    me.peers
-        .write()
-        .unwrap()
-        .get_mut("old")
-        .unwrap()
-        .can_witness_open = true;
-    assert_eq!(nodes(me.rewrite_candidates(5, earlier)), ["new", "old"]);
-    me.peers
-        .write()
-        .unwrap()
-        .get_mut("old")
-        .unwrap()
-        .can_witness_open = false;
-    assert_eq!(nodes(me.rewrite_candidates(5, earlier)), ["new"]);
-    // The choice itself: of the old store alone, at an earlier head, none.
-    me.peers.write().unwrap().remove("new");
-    let named = wasmkeep_cluster::hold_cell::Named::default();
-    let choose = |at| {
-        let c = me.rewrite_candidates(5, at);
-        wasmkeep_cluster::takeover::choose_witness_again(
-            "t/room/a",
-            "me",
-            c.iter().map(|(n, s)| (n.as_str(), *s)),
-            &named,
-            None,
-        )
-    };
-    assert_eq!(choose(earlier), None);
-    assert_eq!(
-        choose(own).map(|w| w.node.as_str().to_owned()).as_deref(),
-        Some("old")
-    );
-}
-
 /// The rewrite path itself (`rewrite_hold`), its outgoing witness calls
 /// observed: a tenure that has landed nothing of its own generation asks a
-/// store announcing `witness-open` to open at its restored head (of an
-/// earlier generation). When that node stops announcing the word while
-/// the rewrite waits for the backlog (it went back to 0.13.0), the
-/// position it would send is not sent: no call reaches that store, the
-/// attempt is forgotten, and nothing is named. A store whose node does not
-/// announce the word is not chosen: with another that does, the rewrite
-/// asks that one, even where the first is the better choice.
+/// store to open at its restored head (of an earlier generation). When that
+/// node stops announcing `witness` while the rewrite waits for the backlog (it
+/// was started again with `--no-witness`), no call reaches that store, the
+/// attempt is forgotten, and nothing is named. A node that does not announce
+/// the word is not chosen.
 #[tokio::test]
-async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
+async fn a_rewrite_sends_nothing_to_a_node_that_gave_the_witness_up() {
     use crate::replica::{Outcome, Rewrite, Why};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use wasmkeep_cluster::witness::{StoreId, codec::Message};
-    let peer = |store: u8, open: bool| Peer {
+    let peer = |store: u8, witness: bool| Peer {
         sealed_seen: None,
         plain: Some("http://x".into()),
         tls: Some("https://x:7443".into()),
         app: "t/default".into(),
         drain: Some(DrainState::Serving),
-        can_take: false,
-        can_handoff: false,
-        can_end: false,
-        can_blobs: false,
         instance: None,
         can_place: false,
         can_load_moves: false,
-        can_incarnations: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
         version: "0.13.0".into(),
-        can_witness: true,
-        can_witness_landings: true,
-        can_witness_open: open,
+        can_witness: witness,
         witness_store: Some(StoreId([store; 16])),
         serving_since: None,
     };
@@ -1199,14 +1063,6 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
             .into_iter()
             .map(|(n, p)| (n.to_owned(), p))
             .collect::<HashMap<_, _>>();
-        // The choice over every candidate, the word not asked for.
-        let candidates = me.witness_candidates();
-        let first = wasmkeep_cluster::takeover::choose_witness(
-            &encode_address(&address),
-            "me",
-            candidates.iter().map(|(n, s)| (n.as_str(), *s)),
-        )
-        .map(|w| w.node.as_str().to_owned());
         // Restored at the empty history: its head is of generation 0.
         let lease = LeaseView::always_valid(5);
         lease.set_recorded();
@@ -1225,7 +1081,7 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
                         .unwrap()
                         .get_mut(node)
                         .unwrap()
-                        .can_witness_open = false;
+                        .can_witness = false;
                     seen.store(true, SeqCst);
                 }
                 Box::pin(async move { first() })
@@ -1235,29 +1091,20 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
         let sent = me.witness_sent.lock().unwrap().clone();
         assert_eq!(lease.peers().and_then(|p| p.rewrite), None, "forgotten");
         assert_eq!(outcome, Outcome::Not);
-        (sent, withdrawn.load(SeqCst), first)
+        (sent, withdrawn.load(SeqCst))
     };
     // Announced throughout: asked.
-    let (sent, _, _) = run(vec![("w", peer(3, true))], None).await;
+    let (sent, _) = run(vec![("w", peer(3, true))], None).await;
     assert_eq!((earlier(&sent, "w"), sent.len()), (1, 1), "{sent:?}");
     // Withdrawn during the wait: chosen, then not asked.
-    let (sent, withdrawn, _) = run(vec![("w", peer(3, true))], Some("w")).await;
+    let (sent, withdrawn) = run(vec![("w", peer(3, true))], Some("w")).await;
     assert!(withdrawn);
     assert!(sent.is_empty(), "{sent:?}");
     // Never announced: not chosen, nothing asked.
-    let (sent, _, _) = run(vec![("w", peer(3, false))], None).await;
+    let (sent, _) = run(vec![("w", peer(3, false))], None).await;
     assert!(sent.is_empty(), "{sent:?}");
-    // Two stores, the one that comes first without the word: the rewrite
-    // asks the other.
-    // (Node `new` is the one this key's rendezvous prefers; here it runs
-    // 0.13.0.)
     let (old, new) = (("old", peer(1, true)), ("new", peer(2, false)));
-    let (sent, _, first) = run(vec![old, new], None).await;
-    assert_eq!(
-        first.as_deref(),
-        Some("new"),
-        "this key's rendezvous prefers the store without the word"
-    );
+    let (sent, _) = run(vec![old, new], None).await;
     assert_eq!(earlier(&sent, "new"), 0, "{sent:?}");
     assert_eq!(earlier(&sent, "old"), 1, "{sent:?}");
 }
@@ -1270,23 +1117,16 @@ async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
         tls: None,
         app: app.into(),
         drain,
-        can_take: false,
-        can_handoff: false,
-        can_end: false,
-        can_blobs: false,
         instance: None,
         can_place: false,
         can_load_moves: false,
-        can_incarnations: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
         version: String::new(),
         can_witness: false,
-        can_witness_landings: false,
         sealed_seen: None,
-        can_witness_open: false,
         witness_store: None,
         serving_since: None,
     };
@@ -1338,23 +1178,16 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
             tls: None,
             app: "t/default".to_owned(),
             drain: None,
-            can_take: false,
-            can_handoff: false,
-            can_end: false,
-            can_blobs: false,
             instance: None,
             can_place: false,
             can_load_moves: false,
-            can_incarnations: false,
             believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
             version: String::new(),
             can_witness: false,
-            can_witness_landings: false,
             sealed_seen: None,
-            can_witness_open: false,
             witness_store: None,
             serving_since: None,
         };
@@ -1422,23 +1255,16 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     tls: Some("https://b:7443".into()),
                     app: String::new(),
                     drain: None,
-                    can_take: false,
-                    can_handoff: false,
-                    can_end: false,
-                    can_blobs: false,
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
-                    can_incarnations: false,
                     believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
                     seen: None,
                     version: String::new(),
                     can_witness: false,
-                    can_witness_landings: false,
                     sealed_seen: None,
-                    can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1450,23 +1276,16 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     tls: None,
                     app: String::new(),
                     drain: None,
-                    can_take: false,
-                    can_handoff: false,
-                    can_end: false,
-                    can_blobs: false,
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
-                    can_incarnations: false,
                     believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
                     seen: None,
                     version: String::new(),
                     can_witness: false,
-                    can_witness_landings: false,
                     sealed_seen: None,
-                    can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1478,23 +1297,16 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     tls: Some("https://d:7443".into()),
                     app: String::new(),
                     drain: None,
-                    can_take: false,
-                    can_handoff: false,
-                    can_end: false,
-                    can_blobs: false,
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
-                    can_incarnations: false,
                     believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
                     seen: None,
                     version: String::new(),
                     can_witness: false,
-                    can_witness_landings: false,
                     sealed_seen: None,
-                    can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1760,23 +1572,16 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 tls: Some("https://b:7443".into()),
                 app: String::new(),
                 drain: None,
-                can_take: false,
-                can_handoff: false,
-                can_end: false,
-                can_blobs: false,
                 instance: None,
                 can_place: false,
                 can_load_moves: false,
-                can_incarnations: false,
                 believed_until_ms: u64::MAX,
                 pool_claims: std::collections::BTreeMap::new(),
                 traces: false,
                 seen: None,
                 version: String::new(),
                 can_witness: false,
-                can_witness_landings: false,
                 sealed_seen: None,
-                can_witness_open: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -1788,23 +1593,16 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 tls: None,
                 app: String::new(),
                 drain: None,
-                can_take: false,
-                can_handoff: false,
-                can_end: false,
-                can_blobs: false,
                 instance: None,
                 can_place: false,
                 can_load_moves: false,
-                can_incarnations: false,
                 believed_until_ms: u64::MAX,
                 pool_claims: std::collections::BTreeMap::new(),
                 traces: false,
                 seen: None,
                 version: String::new(),
                 can_witness: false,
-                can_witness_landings: false,
                 sealed_seen: None,
-                can_witness_open: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -4671,39 +4469,13 @@ async fn a_node_lease_dated_ahead_is_logged() {
         tls_pins: Vec::new(),
         drain: None,
         reads_secrets: false,
-        can_take: false,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
         instance: Some("iz".into()),
         lease: Some(wasmkeep_cluster::node_lease::NodeState::Live),
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -4866,39 +4638,13 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         tls_pins: Vec::new(),
         drain: None,
         reads_secrets: false,
-        can_take: false,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
         instance: Some("0011223344556677".to_owned()),
         lease: Some(state),
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -7028,48 +6774,6 @@ async fn a_replacement_is_the_recorded_head() {
     );
 }
 
-/// ADR 0035, section 5 (part of simulation case 11 on the real code): an
-/// app that enabled the recorded-head format is not served while a live
-/// node of it does not announce `recorded-head` (an older binary started
-/// by mistake); served again once that node is gone. Nothing is written
-/// meanwhile.
-#[tokio::test]
-async fn an_enabled_app_refuses_service_beside_an_incapable_peer() {
-    use wasmkeep_cluster::app_format;
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    store
-        .put(
-            &StorePath::from(app_format::key("", "t", "default")),
-            app_format::ENABLED_BODY.to_vec().into(),
-        )
-        .await
-        .unwrap();
-    let a = fast_node("a", &store);
-    a.identity().await.unwrap();
-    wait_lease_valid(&a).await;
-    let old = StorePath::from("nodes/old");
-    let body = format!(
-        "wasmkeep-node 3\nlive beef\n{}\nold\nhttp://old\n0.4.2\nt/default\n\n\nserving\n\ntake front\n",
-        now_ms()
-    );
-    store.put(&old, body.into_bytes().into()).await.unwrap();
-    let x = ActorAddress::new("t", "c", "x").unwrap();
-    a.validity.bump_epoch();
-    let got = LeaseHold::acquire(&a, &x).await;
-    assert!(
-        matches!(&got, Err(OwnershipError::Refused(why)) if why.contains("old")),
-        "{:?}",
-        got.as_ref().map(|_| ())
-    );
-    assert!(matches!(
-        store.head(&a.location(&a.owner_key(&x))).await,
-        Err(object_store::Error::NotFound { .. })
-    ));
-    store.delete(&old).await.unwrap();
-    a.validity.bump_epoch();
-    LeaseHold::acquire(&a, &x).await.unwrap();
-}
-
 /// ADR 0035, section 3, simulation case 5 on the real code: liveness after
 /// collection on a strongly consistent bucket. A releases H (stamped g1);
 /// B inherits it, verifies, writes, snapshots at P and collects every
@@ -7229,18 +6933,6 @@ async fn heartbeats_name_the_app_the_capability_checks_compare() {
         wasmkeep_cluster::membership::serves(me, &served),
         "heartbeat app {:?} vs {served:?}",
         me.app
-    );
-    // As an older binary would announce it: found by the check.
-    let mut old = me.clone();
-    old.can_recorded_head = false;
-    assert_eq!(
-        wasmkeep_cluster::membership::without_recorded_head(
-            &[old],
-            &served,
-            now_ms(),
-            a.heartbeat_horizon_ms
-        ),
-        vec!["a"]
     );
 }
 
@@ -7896,39 +7588,13 @@ fn node_info(id: &str) -> NodeInfo {
         tls_pins: Vec::new(),
         drain: Some(DrainState::Serving),
         reads_secrets: false,
-        can_take: false,
-        can_front: false,
-        can_handoff: false,
-        can_end: false,
-        can_flush: false,
-        can_rate_limits: false,
-        can_assets: false,
-        can_blobs: false,
-        can_restore: false,
-        can_actor_restore: false,
         instance: None,
         lease: None,
         load: None,
-        can_recorded_head: false,
-        can_multi_app: false,
         can_place: false,
-        can_apart: false,
-        can_genfloor: false,
         can_witness: false,
-        can_witness_landings: false,
-        can_witness_open: false,
-        can_connect: false,
-        can_connect_redis: false,
-        can_connect_mysql: false,
-        can_connect_nats: false,
-        can_connect_postgres_transactions: false,
-        can_remove_records: false,
         can_wasi3: false,
-        can_pool_total: false,
         can_load_moves: false,
-        can_incarnations: false,
-        can_restore_wait: false,
-        can_restore_state: false,
         can_sealed_state: false,
         sealed_state: None,
         pool_claims: Default::default(),
@@ -10319,7 +9985,6 @@ async fn idle_sweep_election_ignores_a_lower_id_peer_of_the_version_before() {
     wait_lease_valid(&b).await;
     let mut info = node_info("a");
     info.version = "0.19.1".into();
-    info.can_end = true;
     b.peers
         .write()
         .unwrap()
@@ -10365,7 +10030,6 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     // still make the election and execute discovery at their due time.
     let mut info = node_info("a");
     info.version = "0.20.0".into();
-    info.can_end = true;
     b.peers
         .write()
         .unwrap()
@@ -10596,22 +10260,15 @@ async fn a_witness_whose_process_stops_is_away_not_leaving() {
         tls: Some("https://w:7443".into()),
         app: "t/default".into(),
         drain,
-        can_take: false,
-        can_handoff: false,
-        can_end: false,
-        can_blobs: false,
         instance: None,
         can_place: false,
         can_load_moves: false,
-        can_incarnations: false,
         believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
         version: String::new(),
         can_witness,
-        can_witness_landings: true,
-        can_witness_open: true,
         witness_store: Some(StoreId([store; 16])),
         serving_since: None,
     };

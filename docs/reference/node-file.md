@@ -188,9 +188,8 @@ Start refuses, before binding a listener or writing a heartbeat: an
 unknown field; a duplicate app, node id or hostname; an invalid name or
 hostname; an app ceiling above the node's; resident floors above the
 process's limit; two apps whose local roots overlap; a second app
-without a cluster listener; several apps with `--cluster-plaintext
-accept`; and, with several apps, any live node of the cluster that does
-not announce `multi-app` (a version too old to run beside). Errors name the file, line
+without a cluster listener; and several apps with `--cluster-plaintext
+accept`. Errors name the file, line
 and field.
 
 Several apps share one process, one engine and one address space: the

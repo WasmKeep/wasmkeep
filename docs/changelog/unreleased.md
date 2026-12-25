@@ -30,6 +30,8 @@
   the writes into the bucket by itself, mostly within minutes, so a job should run it again before it alerts on a 3
   ([exit codes](../deploy/operating.md#2-a-cluster-verify)).
 - **For scripts and alerts:** `cluster upgrade status --json` has `too_old` in place of `markers`.
+  `cluster status` shows only the words that a setting or a missing key can take from a node: `witness`, `place`,
+  `load-moves`, `wasi3`, `traces` and `sealed-state`; every node that can serve an app has the others.
   `wasmkeep_node_lease_removals_total` has no `outcome="blocked"` any more. The reason of a node that may not serve an app
   is `the app's upgrade floor is not one that this node's version serves, or is unreadable`.
 
@@ -138,6 +140,9 @@
 
 - Python, Go, C and Zig list a sharded map 16 shards at a time, as Rust and TypeScript do. In Go, make the client with
   `kv.NewMap(class, map, wasmkeep.Actors)`: `kv.NewMapped` asks one shard after the other, and is deprecated.
+- **`actor restore` begins at once,** also right after a node's start, where it could wait up to 41 s. The restored actor
+  still waits 31 s before it runs.
+- The first actor of a new app takes 14 requests to the bucket in a row, not 17, and a deploy takes fewer too.
 - `serve` keeps `--no-placement`, `--no-rebalance`, `--rebalance-by-load`, `--no-witness`, `--no-idle-compaction`,
   `--no-idle-sweep` and `--no-lease-removal`. The notes of 0.19.0 said that 0.20 would take them in the node file only.
 

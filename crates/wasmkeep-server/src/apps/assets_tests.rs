@@ -142,32 +142,6 @@ async fn assets_kept_missing_refuses_and_marker_is_cleaned() {
     );
 }
 
-#[tokio::test]
-async fn assets_format_7_needs_assets_and_every_word_below_it() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    super::tests::finalized(&store).await;
-    let app = AppRef::new(store.clone(), "", "default", "shop");
-    let runtime = runtime();
-    for missing in ["assets", "rate_limits", "flush", "ends", "front"] {
-        let words = ["assets", "rate_limits", "flush", "ends", "front"]
-            .into_iter()
-            .filter(|w| *w != missing)
-            .collect::<Vec<_>>()
-            .join(" ");
-        super::tests::heartbeat(&store, "n", &words).await;
-        let error = app
-            .deploy_changes(&runtime, changes(b"abc"))
-            .await
-            .unwrap_err();
-        if missing == "assets" {
-            assert!(matches!(error, DeployError::NodesWithoutAssets { .. }));
-        }
-        assert_eq!(keys(&store).await.len(), 2, "refusal writes nothing");
-    }
-    super::tests::heartbeat(&store, "n", "assets rate_limits flush ends front").await;
-    app.deploy_changes(&runtime, changes(b"abc")).await.unwrap();
-}
-
 #[tokio::test(start_paused = true)]
 async fn assets_marker_wait_refresh_kill_and_stale_collection() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());

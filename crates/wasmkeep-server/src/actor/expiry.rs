@@ -2,8 +2,8 @@
 //! section 4): a class may say how long its actors may stay idle before
 //! they are deleted.
 //!
-//! One node of the app collects: the lowest-id live node that serves and
-//! announces `ends`, once every pass period (ten minutes). It lists a part
+//! One node of the app collects: the lowest-id live node that serves,
+//! once every pass period (ten minutes). It lists a part
 //! of the app's `alarms/`, at most
 //! [`ALARM_PAGES_PER_PASS`](wasmkeep_cluster::expiry::ALARM_PAGES_PER_PASS)
 //! pages from where the previous pass stopped, and per class with a limit a
@@ -44,8 +44,7 @@
 //! delete's own empty database, nothing written since, and finds its
 //! history down to the reset and the snapshot at it, deletes nothing
 //! (`Kept("deleted")`); the version the release of that hold writes is
-//! remembered ([`DeletedRecords`]), once the gate of `records-removed` is
-//! open, and later passes skip the record while it is that version. A history with more left (an erase that failed or
+//! remembered ([`DeletedRecords`]), and later passes skip the record while it is that version. A history with more left (an erase that failed or
 //! was lost, an upload that landed after it) is deleted again: for a class
 //! with an idle limit, which the idle sweep leaves out, that visit is the
 //! retry.

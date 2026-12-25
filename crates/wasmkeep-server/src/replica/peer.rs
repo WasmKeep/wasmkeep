@@ -60,9 +60,9 @@
 //!   backlog, never while a rewrite is unresolved, and only once the app's
 //!   upgrade floor allows it ([`WitnessCalls::tends`]).
 //!   A tenure that has landed nothing of its own generation yet tells a
-//!   store a position of an earlier generation, which the store of
-//!   0.13.0 refuses: it resumes on, or names, only a store whose node
-//!   announces `witness-open` now (`wasmkeep_cluster::takeover::opens`).
+//!   store a position of an earlier generation: it resumes on, or names,
+//!   only a store whose node announces `witness` now
+//!   (`wasmkeep_cluster::takeover::opens`).
 //!
 //! The witness's calls are behind [`WitnessCalls`]: the node's client is
 //! `cluster::witness_client`, tests use doubles. The witness is named in
@@ -90,14 +90,13 @@ use super::*;
 /// [`Patience::answer`].
 pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
     /// Whether `witness` takes a landing told outside the level (after the
-    /// level ended, at the end of the hold): its node announces
-    /// `witness-landings` now. A witness of 0.12.0 does not, and is told
-    /// only what that version's owner told it.
+    /// level ended, at the end of the hold): its node announces `witness`
+    /// now.
     fn takes_late_landings(&self, witness: Witness) -> bool;
     /// Whether `witness`'s store answers an open at a position of an
-    /// earlier generation than the tenure's: its node announces
-    /// `witness-open` now. Read at each try, never kept: a node may roll
-    /// back to 0.13.0, whose store refuses one.
+    /// earlier generation than the tenure's: its node announces `witness`
+    /// now. Read at each try, never kept: a node may be started again
+    /// without it.
     fn opens_earlier(&self, witness: Witness) -> bool;
     /// Asks `witness` to hold `append`.
     fn append(

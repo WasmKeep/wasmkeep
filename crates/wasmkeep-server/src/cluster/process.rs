@@ -75,8 +75,7 @@ impl NodeProcess {
     }
 
     /// Marks the process as serving several apps: its runtimes then require
-    /// the sender and the forward proof on every hop, and the `multi-app`
-    /// word of every live node (ADR 0038, sections 5 and 10).
+    /// the sender and the forward proof on every hop (ADR 0038, section 5).
     pub fn serve_several(&self) {
         self.several.store(true, Ordering::Release);
     }

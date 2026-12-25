@@ -47,6 +47,40 @@ pub const NODES_PREFIX: &str = "nodes/";
 /// same day).
 pub const FULL_LISTING_EVERY: u32 = 10;
 
+/// The capability words that every node says, whatever its configuration. No
+/// version from 0.20 on reads one: an app is served by no node older than 0.19
+/// ([`crate::upgrade::too_old`]), and each of those says them all. **A node of
+/// 0.19 beside this one still reads them** (it refuses a deploy, an `actor
+/// restore` or a second app in a process beside a node that lacks one), so they
+/// are written until 0.21. `witness-landings` and `witness-open` are said with
+/// `witness`, for the same reader.
+pub const SAID_BY_ALL: [&str; 24] = [
+    "take",
+    "front",
+    "handoff",
+    "ends",
+    "flush",
+    "rate_limits",
+    "restore",
+    "actor-restore",
+    "recorded-head",
+    "multi-app",
+    "assets",
+    "blobs",
+    "apart",
+    "genfloor",
+    "connect",
+    "connect-redis",
+    "connect-mysql",
+    "connect-nats",
+    "connect-postgres-transactions",
+    "records-removed",
+    "pool-total",
+    "incarnations",
+    "restore-wait",
+    "restore-state",
+];
+
 /// What a node publishes about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInfo {
@@ -75,51 +109,6 @@ pub struct NodeInfo {
     /// It reads the app's secrets from the bucket (heartbeat line 10, ADR
     /// 0016); `false` from nodes that predate it.
     pub reads_secrets: bool,
-    /// It answers take calls, so it can be a move's target (heartbeat line
-    /// 11, `take`, ADR 0017); `false` from nodes that predate it.
-    pub can_take: bool,
-    /// It runs a version's front and reads manifest format 3 and the
-    /// `_front` secrets scope (heartbeat line 11, `front`, ADR 0023);
-    /// `false` from nodes that predate it, which cannot read such a
-    /// version or set.
-    pub can_front: bool,
-    /// It opens sockets the front hands over, from a signed relay
-    /// (heartbeat line 11, `handoff`, ADR 0027); `false` from nodes that
-    /// predate it, which take such a relay for an outside upgrade.
-    pub can_handoff: bool,
-    /// It reads manifest format 4 (`expire` lines) and honours an app's
-    /// tombstone (heartbeat line 11, `ends`, ADR 0028); `false` from nodes
-    /// that predate it, which cannot read such a version and would keep
-    /// serving a deleted app.
-    pub can_end: bool,
-    /// It has `storage.flush` and reads manifest format 5 (`writes`
-    /// lines, ADR 0034, section 15) (heartbeat line 11, `flush`); `false`
-    /// from nodes that predate it, which cannot link a component that
-    /// imports `storage.flush` nor read such a version. Announced from the
-    /// binary alone. Until batched writes are built (ADR 0034, slice S9), a
-    /// node announcing it runs a batched class's events as strict ones,
-    /// which keeps every promise a batched class makes.
-    pub can_flush: bool,
-    /// Reads manifest format 6 and enforces ingress admission.
-    pub can_rate_limits: bool,
-    /// Reads format 7 and serves static assets. Announced only from A4.
-    pub can_assets: bool,
-    /// It keeps actors' and the front's files, ends them with their actor
-    /// and carries an incarnation through a restore (ADR 0030, section 11).
-    pub can_blobs: bool,
-    /// Honours whole-app restore fences (capability word `restore`).
-    pub can_restore: bool,
-    /// Supports live actor restores and delete supersession markers.
-    pub can_actor_restore: bool,
-    /// Reads, preserves and enforces the recorded-head ownership format
-    /// (ADR 0035, section 5; capability word `recorded-head`): an app
-    /// that enables it may be served only by nodes announcing it.
-    pub can_recorded_head: bool,
-    /// It can serve several apps in one process, and sends the sender and
-    /// the forward proof on every hop (ADR 0038, section 10; capability
-    /// word `multi-app`): a process serving several apps refuses to start,
-    /// and reports not ready, while a live node lacks it.
-    pub can_multi_app: bool,
     /// It publishes the room fields, reads the placed mark and has
     /// placement on (heartbeat line 11, `place`, ADR 0041, section 9):
     /// only such a node is a candidate, or counts in `N`. `false` from
@@ -130,32 +119,9 @@ pub struct NodeInfo {
     /// a target. `false` from nodes that predate it, and with the setting
     /// off.
     pub can_load_moves: bool,
-    /// It sends the caller's and the callee's incarnation on calls between
-    /// actors, and `actor restore` on it counts (capability word
-    /// `incarnations`, ADR 0049, amendment of 2026-12-22).
-    pub can_incarnations: bool,
-    /// It starts no event for a call sent too long ago, and has an actor
-    /// that was restored wait before it runs (capability word
-    /// `restore-wait`, ADR 0058, section 1.2).
-    pub can_restore_wait: bool,
-    /// Whether it keeps what became of a restore request in one object, which it
-    /// claims before it replaces anything (`restore-state`, ADR 0033, amendment of
-    /// 2026-12-24).
-    pub can_restore_state: bool,
     /// It opens and seals the history of an encrypted app, and has a secrets
     /// key for it (capability word `sealed-state`, ADR 0051, section 9).
     pub can_sealed_state: bool,
-    /// It reads manifest format 8, the per-class placement keys `apart` and
-    /// `spread` (heartbeat line 11, `apart`, ADR 0043, section 2): a deploy
-    /// that writes one is refused while a live node lacks it. `false` from
-    /// nodes that predate it.
-    pub can_apart: bool,
-    /// It reads an app's generation floor (heartbeat line 11, `genfloor`,
-    /// ADR 0045, section 5): a restore or `cluster markers clean` (up to
-    /// 0.14) that writes one is refused while a live node of the app lacks
-    /// it.
-    /// `false` from nodes that predate it.
-    pub can_genfloor: bool,
     /// It reads ownership records of version 3 and answers the witness
     /// calls (heartbeat line 11, `witness`, ADR 0046): a record that names
     /// a witness or carries a tail is written only while every live node
@@ -163,64 +129,12 @@ pub struct NodeInfo {
     /// class (manifest format 9). Announced by every node of 0.12 or later
     /// with a cluster listener, unless its configuration withholds it.
     pub can_witness: bool,
-    /// Its witness store takes a landing told outside the level: after the
-    /// level ended, and once more when the hold ends (heartbeat line 11,
-    /// `witness-landings`). An owner sends those only to a witness that
-    /// announces it: the store of 0.12.0 could record such a landing at
-    /// its tenure's base and then refuse to open. Announced with
-    /// `witness` by every node whose store answers one without storing it.
-    pub can_witness_landings: bool,
-    /// Its witness store answers `landed` at a position of an earlier
-    /// generation than the tenure's, which a hold that has landed nothing
-    /// of its own generation yet sends when it takes its level back or
-    /// names that store in a second write of its record (heartbeat line
-    /// 11, `witness-open`). A holder sends such a position only to a store
-    /// whose node announces it now: the store of 0.13.0 refuses it.
-    /// Announced with `witness` and `witness-landings`, from 0.13.1: only
-    /// by a node with a cluster listener whose configuration does not
-    /// withhold the witness.
-    pub can_witness_open: bool,
-    /// It reads manifest format 10 (`connection` lines), opens a secrets
-    /// set with a `_connection` scope and links `wasmkeep:connect`
-    /// (heartbeat line 11, `connect`, ADR 0032, section 15): a version
-    /// with a connection is written only while every live node of the app
-    /// announces it.
-    pub can_connect: bool,
-    /// It carries the Redis connector: it reads a `connection` line of
-    /// kind `redis` and links `wasmkeep:connect/redis` (heartbeat line 11,
-    /// `connect-redis`, ADR 0032, section 4). Every node since 0.14 announces
-    /// it.
-    pub can_connect_redis: bool,
-    /// It carries the MySQL connector: it reads a `connection` line of
-    /// kind `mysql` and links `wasmkeep:connect/mysql` (`connect-mysql`,
-    /// ADR 0032, section 4). Every node since 0.15 announces it.
-    pub can_connect_mysql: bool,
-    /// It carries the NATS connector: it reads a `connection` line of
-    /// kind `nats` and links `wasmkeep:connect/nats` (`connect-nats`,
-    /// ADR 0032, section 4). Every node since 0.15 announces it.
-    pub can_connect_nats: bool,
-    /// It carries PostgreSQL transactions across calls: it links
-    /// `wasmkeep:connect/postgres-transactions`
-    /// (`connect-postgres-transactions`, ADR 0032, section 6). Every node
-    /// since 0.15 announces it.
-    pub can_connect_postgres_transactions: bool,
-    /// It knows the removal of ended actors' records (heartbeat line 11,
-    /// `records-removed`, ADR 0054, section 7): it reads the mark
-    /// `wasmkeep-owner-removed 1` under `owners/` and the ended index. The
-    /// mark, the index and a node's raise of the generation floor are
-    /// written only while every live node of the app announces it
-    /// ([`crate::upgrade::RECORDS_REMOVED`]).
-    pub can_remove_records: bool,
     /// It runs components built for WASI 0.3, an experimental world its
     /// operator opted into (heartbeat line 11, `wasi3`, ADR 0048,
     /// amendment of 2026-12-05, section 6): a version holding such a
     /// component is deployed only while every live node of the app
     /// announces it. Withheld by a node without the opt-in.
     pub can_wasi3: bool,
-    /// It keeps claims for a binding's pool total (heartbeat line 11,
-    /// `pool-total`, ADR 0055, section 10): the gate of the `connection
-    /// total` format. `false` from nodes that predate it.
-    pub can_pool_total: bool,
     /// Its claims, by binding (heartbeat line 11, `pool:<binding>=<claim>`,
     /// ADR 0055, section 2): the most connections it may hold for each
     /// binding with a total in the version it runs. Empty from a node that
@@ -466,7 +380,11 @@ impl NodeInfo {
     /// invisible to them.
     pub fn payload(&self) -> Vec<u8> {
         let pins: Vec<String> = self.tls_pins.iter().map(hex).collect();
-        let mut words: Vec<String> = self.capabilities().map(str::to_owned).collect();
+        let mut words: Vec<String> = SAID_BY_ALL.map(str::to_owned).to_vec();
+        words.extend(self.capabilities().map(str::to_owned));
+        if self.can_witness {
+            words.extend(["witness-landings".to_owned(), "witness-open".to_owned()]);
+        }
         // ADR 0055, section 2: among the capability words, which every
         // reader skips when it does not know them.
         words.extend(
@@ -532,37 +450,11 @@ impl NodeInfo {
             tls_pins,
             drain,
             reads_secrets,
-            can_take: words.can_take,
-            can_front: words.can_front,
-            can_handoff: words.can_handoff,
-            can_end: words.can_end,
-            can_flush: words.can_flush,
-            can_rate_limits: words.can_rate_limits,
-            can_assets: words.can_assets,
-            can_blobs: words.can_blobs,
-            can_restore: words.can_restore,
-            can_actor_restore: words.can_actor_restore,
-            can_recorded_head: words.can_recorded_head,
-            can_multi_app: words.can_multi_app,
             can_place: words.can_place,
             can_load_moves: words.can_load_moves,
-            can_incarnations: words.can_incarnations,
-            can_restore_wait: words.can_restore_wait,
-            can_restore_state: words.can_restore_state,
             can_sealed_state: words.can_sealed_state,
-            can_apart: words.can_apart,
-            can_genfloor: words.can_genfloor,
             can_witness: words.can_witness,
-            can_witness_landings: words.can_witness_landings,
-            can_witness_open: words.can_witness_open,
-            can_connect: words.can_connect,
-            can_connect_redis: words.can_connect_redis,
-            can_connect_mysql: words.can_connect_mysql,
-            can_connect_nats: words.can_connect_nats,
-            can_connect_postgres_transactions: words.can_connect_postgres_transactions,
-            can_remove_records: words.can_remove_records,
             can_wasi3: words.can_wasi3,
-            can_pool_total: words.can_pool_total,
             pool_claims: words.pool_claims,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
@@ -584,59 +476,25 @@ impl NodeInfo {
         words
     }
 
-    /// The capability words this node announces on line 11, in order
-    /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
-    /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
-    /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
-    /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
-    /// `connect-postgres-transactions`,
-    /// `records-removed`, `traces`, `wasi3`, `pool-total`, `load-moves`, `incarnations`,
-    /// `restore-wait`, `restore-state`, `sealed-state`).
-    /// Readers ignore words they do not know.
+    /// The capability words that not every node says, of those this node
+    /// announces on line 11: a setting, a missing listener or a key withholds
+    /// them. The others are [`SAID_BY_ALL`]. Readers ignore words they do not
+    /// know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
-            (self.can_take, "take"),
-            (self.can_front, "front"),
-            (self.can_handoff, "handoff"),
-            (self.can_end, "ends"),
-            (self.can_flush, "flush"),
-            (self.can_rate_limits, "rate_limits"),
-            (self.can_restore, "restore"),
-            (self.can_actor_restore, "actor-restore"),
-            (self.can_recorded_head, "recorded-head"),
-            (self.can_multi_app, "multi-app"),
-            (self.can_assets, "assets"),
-            (self.can_blobs, "blobs"),
             (self.can_place, "place"),
-            (self.can_apart, "apart"),
-            (self.can_genfloor, "genfloor"),
             (self.can_witness, "witness"),
-            (self.can_witness_landings, "witness-landings"),
-            (self.can_witness_open, "witness-open"),
-            (self.can_connect, "connect"),
-            (self.can_connect_redis, "connect-redis"),
-            (self.can_connect_mysql, "connect-mysql"),
-            (self.can_connect_nats, "connect-nats"),
-            (
-                self.can_connect_postgres_transactions,
-                "connect-postgres-transactions",
-            ),
-            (self.can_remove_records, crate::removal::WORD),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
-            (self.can_pool_total, crate::pool_total::WORD),
             (self.can_load_moves, crate::rebalance::by_load::WORD),
-            (self.can_incarnations, crate::incarnation::WORD),
-            (self.can_restore_wait, crate::restore_wait::WORD),
-            (self.can_restore_state, crate::restore_state::WORD),
             (self.can_sealed_state, crate::sealed_state::WORD),
         ]
         .into_iter()
         .filter_map(|(has, word)| has.then_some(word))
     }
 
-    /// Whether this node announces the capability word `word`. A word
-    /// this version does not know is announced by no node it reads.
+    /// Whether this node announces the capability word `word`, one of
+    /// [`Self::capabilities`].
     pub fn announces(&self, word: &str) -> bool {
         self.capabilities().any(|w| w == word)
     }
@@ -661,37 +519,11 @@ impl NodeInfo {
             lease: None,
             load: None,
             sealed_state: None,
-            can_take: words.contains(&"take"),
-            can_front: words.contains(&"front"),
-            can_handoff: words.contains(&"handoff"),
-            can_end: words.contains(&"ends"),
-            can_flush: words.contains(&"flush"),
-            can_rate_limits: words.contains(&"rate_limits"),
-            can_assets: words.contains(&"assets"),
-            can_blobs: words.contains(&"blobs"),
-            can_restore: words.contains(&"restore"),
-            can_actor_restore: words.contains(&"actor-restore"),
-            can_recorded_head: words.contains(&"recorded-head"),
-            can_multi_app: words.contains(&"multi-app"),
             can_place: words.contains(&"place"),
             can_load_moves: words.contains(&crate::rebalance::by_load::WORD),
-            can_incarnations: words.contains(&crate::incarnation::WORD),
-            can_restore_wait: words.contains(&crate::restore_wait::WORD),
-            can_restore_state: words.contains(&crate::restore_state::WORD),
             can_sealed_state: words.contains(&crate::sealed_state::WORD),
-            can_apart: words.contains(&"apart"),
-            can_genfloor: words.contains(&"genfloor"),
             can_witness: words.contains(&"witness"),
-            can_witness_landings: words.contains(&"witness-landings"),
-            can_witness_open: words.contains(&"witness-open"),
-            can_connect: words.contains(&"connect"),
-            can_connect_redis: words.contains(&"connect-redis"),
-            can_connect_mysql: words.contains(&"connect-mysql"),
-            can_connect_nats: words.contains(&"connect-nats"),
-            can_connect_postgres_transactions: words.contains(&"connect-postgres-transactions"),
-            can_remove_records: words.contains(&crate::removal::WORD),
             can_wasi3: words.contains(&"wasi3"),
-            can_pool_total: words.contains(&crate::pool_total::WORD),
             pool_claims: crate::pool_total::claims(words.iter().copied()),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
@@ -1099,47 +931,12 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             tls_pins: self.tls_pins.clone(),
             drain,
             reads_secrets: self.reads_secrets,
-            can_take: true,
-            can_front: true,
-            can_handoff: true,
-            can_end: true,
-            can_flush: true,
-            can_rate_limits: true,
-            can_assets: true,
-            can_blobs: true,
-            can_restore: true,
-            can_actor_restore: true,
-            can_recorded_head: true,
-            can_multi_app: true,
             can_place: self.place,
             can_load_moves: self.load_moves,
-            can_incarnations: true,
-            can_restore_wait: true,
-            can_restore_state: true,
             can_sealed_state,
-            can_apart: true,
-            // Only a node of the version that reads the generation floor
-            // (ADR 0045, section 5): one of an older version, or one whose
-            // version does not parse, does not announce it.
-            can_genfloor: crate::app_format::floor::Minor::of_node_version(&self.version)
-                .is_some_and(|v| v >= crate::generation_floor::SINCE),
             // ADR 0046: announced once the whole feature is built.
             can_witness: self.witness_enabled(),
-            can_witness_landings: self.witness_enabled(),
-            can_witness_open: self.witness_enabled(),
-            // ADR 0032, section 15.
-            can_connect: true,
-            can_connect_redis: true,
-            can_connect_mysql: true,
-            can_connect_nats: true,
-            can_connect_postgres_transactions: true,
-            // ADR 0054, section 7: every node of this version knows the
-            // mark and the ended index.
-            can_remove_records: true,
             can_wasi3: self.wasi3,
-            // ADR 0055, section 10: every node of this version keeps
-            // claims for a binding with a total.
-            can_pool_total: true,
             pool_claims: self.pool_claims(),
             witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
@@ -1224,22 +1021,6 @@ pub fn is_live(node: &NodeInfo, now_ms: u64, horizon_ms: u64) -> bool {
 /// the heartbeat.
 pub fn serves(node: &NodeInfo, served: &str) -> bool {
     node.app == served || (node.app.is_empty() && served.ends_with("/default"))
-}
-
-/// The live nodes serving `served` (`tenant/app`) that do not announce
-/// `recorded-head` (ADR 0035, section 5): an app that enabled the format
-/// refuses service while any is found.
-pub fn without_recorded_head<'a>(
-    nodes: &'a [NodeInfo],
-    served: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-) -> Vec<&'a str> {
-    nodes
-        .iter()
-        .filter(|n| serves(n, served) && !n.can_recorded_head && is_live(n, now_ms, horizon_ms))
-        .map(|n| n.id.as_str())
-        .collect()
 }
 
 /// Which peers to read again before the next round of heartbeat reads,

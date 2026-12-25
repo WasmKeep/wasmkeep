@@ -33,7 +33,6 @@ fn claims_ride_line_11_and_an_older_reader_skips_them() {
     }
     .encode_with(&payload);
     let info = NodeInfo::decode(&body).unwrap();
-    assert!(info.can_pool_total);
     assert_eq!(info.pool_claims.get("main"), Some(&4));
     assert_eq!(info.pool_claims.get("cache"), Some(&0));
     // Every other capability reads as it did without the claims.
