@@ -198,6 +198,8 @@ bool wk_outcome_unknown(const wk_call_response *r);
  * that failed, not the callee's refusal. */
 bool wk_call_known(const char *address, const char *method, const char *path, const wk_header *headers, size_t count,
                    const void *body, size_t len, wk_call_response *out, char *failure, size_t size);
+/* The same for one result of wk_call_many to `address`. */
+bool wk_call_result_known(const char *address, const wk_call_result *result, char *failure, size_t size);
 
 #ifdef __cplusplus
 }

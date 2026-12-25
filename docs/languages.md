@@ -94,10 +94,9 @@ MoonBit build actors only; their front targets come later. Any plain
 **Several calls at once** (`calls.call-many`,
 [ADR 0025](adr/0025-calling-several-actors-at-once.md)): Rust
 (`calls::call_many`) and TypeScript (`actors.callMany`), from actors and
-fronts. Python, Go, C, Zig, D and MoonBit get it later; until then they
-call one actor at a time with `actors.call`, and keep building unchanged:
-the interface is an import of its own, which the host provides whether a
-component imports it or not.
+fronts; Python (`actors.call_many`), Go (`wasmkeep.CallMany`), C
+(`wk_call_many`) and Zig (`wk.callMany`), from actors. D and MoonBit call
+one actor at a time.
 
 **Typed actor clients and structured errors**: TypeScript
 (`@wasmkeep/sdk/contracts`, `actorClient()`) describes an actor's operations
@@ -207,6 +206,8 @@ Among them:
   slowly. Broadcasts skip both.
 - The clients of the patterns give each error one kind and one text. `refused` means that the request was
   not carried out; `call` that it may have been.
+- A listing of a sharded map asks 16 shards at once, and the map's client says which shard answered a
+  request, and under which version of the map.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
@@ -598,7 +599,7 @@ sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) keep their
 node classes (leaf, sum, shard, keeper, directory) in Rust or TypeScript.
 The Go and Python SDKs also have their callers: `directory` (a
 map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
-(`kv.NewMapped` in Go, `kv.MapClient` in Python) and `shard.Admin`
+(`kv.NewMap` in Go, `kv.MapClient` in Python) and `shard.Admin`
 ([Go](kv-and-queues.md#go), [Python](kv-and-queues.md#python)), and so do
 the C and Zig SDKs (`wk_directory`, `wk_aggregate`, `wk_kv_map` and
 `wk_shard_admin` in C; `wk.directory`, `wk.aggregate`, `wk.kv.MapClient`

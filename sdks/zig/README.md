@@ -59,6 +59,7 @@ of 0.57 MB, measured with huge pages on).
 | Parameters | integers, floats, bools, `null`, optionals, strings (`[]const u8`, bound as text), `wk.Blob{ .bytes = b }` |
 | `wk.setAlarm(ms)`, `wk.getAlarm()`, `wk.clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `wk.call(address, method, path, body)` | `CallResponse`: `status()`, `body()`, `deinit()`; `error.Call` |
+| `wk.callMany(calls, out)` | Several calls at once, at most 16 (`wk.CallEntry`); each `CallResult`: `ok()`, `status()`, `body()`, `errorKind()`, `deinit()` |
 | `wk.fetch(url, options)`, `wk.fetchAll(requests, out)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); `Fetched`: `status()`, `body()`, `header(name)`, `err()`, `deinit()`; `error.Fetch` |
 | `wk.send`, `wk.sendBinary`, `wk.broadcast`, `wk.close`, `wk.connectionCount`, `wk.connections` | WebSockets; a send that returns false has its reason in `wk.lastErrorKind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
 | `req.method`, `req.path`, `req.readBody()`, `req.header("name")` | The request; `readBody` returns `error.Body` on failure (`lastError()` has the detail) |

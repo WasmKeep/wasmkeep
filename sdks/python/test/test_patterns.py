@@ -893,7 +893,9 @@ class MappedKv(unittest.TestCase):
             return Response(200, w.bytes(keys).finish())
 
         calls = host(answer)
+        host_stub.batches.clear()
         self.assertEqual(kv.MapClient("kv", "users", io=fio.io()).list("k", limit=10), [b"k0", b"k1"])
+        self.assertEqual(host_stub.batches, [2, 2])  # both shards at once, twice
         self.assertEqual((len(calls), len(fio.slept)), (4, 1))
 
 

@@ -154,7 +154,7 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   the class, `kv.Client.onMap("kv", "users")` and `new shard.Admin("kv",
   "users")`, with versions and hash points as `bigint`
   ([the TypeScript SDK](../sdks/typescript/README.md)).
-- **Go** calls a map: `kv.NewMapped("kv", "users", ...)` and
+- **Go** calls a map: `kv.NewMap("kv", "users", ...)` and
   `shard.NewAdmin("kv", "users", ...)` ([Go](#go)). The classes stay Rust
   or TypeScript.
 - **Python** calls a map: `kv.MapClient("kv", "users")` and
@@ -521,7 +521,7 @@ The names and semantics follow the Rust ones (`GetFresh`,
 
 The Go SDK also calls a [store on a map](#a-store-on-a-map-preview)
 and an aggregation tree, whose classes stay Rust or TypeScript: deploy
-those, and call them from Go. `kv.NewMapped` is the mapped client,
+those, and call them from Go. `kv.NewMap` is the mapped client,
 `shard.NewAdmin` the operator's calls, `directory.New` reads a map, and
 `aggregate.New` adds to a tree
 ([`examples/go-page-views`](../examples/go-page-views)):
@@ -536,7 +536,7 @@ import (
 
 admin := shard.NewAdmin("kv", "users", wasmkeep.Caller)
 _, err := admin.Setup(8)                            // repeat on shard.ErrNotBuilt
-users := kv.NewMapped("kv", "users", wasmkeep.Caller).Route(shard.Shape(8))
+users := kv.NewMap("kv", "users", wasmkeep.Actors).Route(shard.Shape(8))
 v1, err := users.Put("user:42", []byte("Ada"))
 _, err = users.CompareAndSet("user:42", kv.Version(v1), []byte("Ada L."))
 op, err := admin.Split(0, 1<<59)                    // behind the app's own check

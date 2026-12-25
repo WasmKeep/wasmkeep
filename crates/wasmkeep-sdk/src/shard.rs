@@ -105,7 +105,22 @@ pub enum Error {
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Closed => f.write_str("closed"),
+            Self::Forbidden => f.write_str("forbidden"),
+            Self::Conflict => f.write_str("conflict"),
+            Self::NotBuilt(m)
+            | Self::Busy(m)
+            | Self::Refused(m)
+            | Self::Invalid(m)
+            | Self::Storage(m)
+            | Self::Call(m) => f.write_str(m),
+            #[cfg(feature = "actor")]
+            Self::Newer(list, first) => {
+                let lines = list.iter().map(ToString::to_string).chain(first.clone());
+                f.write_str(&lines.collect::<Vec<_>>().join("\n"))
+            }
+        }
     }
 }
 impl std::error::Error for Error {}
@@ -582,6 +597,13 @@ impl Admin {
         self
     }
     fn call(&self, address: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), Error> {
+        let r = wire::call_known(address, "POST", format!("{PREFIX}{op}"), vec![], body)
+            .map_err(Error::Call)?;
+        Ok((r.status, r.body))
+    }
+    /// For a request that is sent again after a `503`, whatever became of it.
+    #[cfg(feature = "actor")]
+    fn ask(&self, address: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), Error> {
         let r = wire::call(address, "POST", format!("{PREFIX}{op}"), vec![], body)
             .map_err(Error::Call)?;
         Ok((r.status, r.body))
@@ -847,7 +869,7 @@ impl Admin {
         );
         let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
         loop {
-            let (status, answer) = self.call(&me, "aside", body.clone())?;
+            let (status, answer) = self.ask(&me, "aside", body.clone())?;
             match status {
                 200 if Reader::new(&answer).u64() == Some(1) => return Ok(()),
                 200 => {}
@@ -1377,7 +1399,7 @@ impl repair::RepairIo for LiveRepair<'_> {
         let deadline = self.deadline;
         newer::list(&admin.names, report, steps, &mut |to, op, body| {
             loop {
-                match admin.call(to, op, body.clone())? {
+                match admin.ask(to, op, body.clone())? {
                     (200, answer) => return Ok(answer),
                     (503, _) if crate::now_ms() < deadline => pause(50),
                     (s, answer) => return Err(answer_error(s, &answer)),
@@ -1563,7 +1585,7 @@ fn set_up(
         (s, body) => Err(answer_error(s, &body)),
     }
 }
-fn answer_error(status: u16, body: &[u8]) -> Error {
+pub(crate) fn answer_error(status: u16, body: &[u8]) -> Error {
     let text = String::from_utf8_lossy(body).trim().to_owned();
     match status {
         400 => Error::Invalid(text),

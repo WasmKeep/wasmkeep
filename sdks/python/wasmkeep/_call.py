@@ -2,7 +2,7 @@
 SDK's `wire::call`). A failed call becomes a message, worded as in Rust: the
 call failing, not the callee's answer (that is in the status)."""
 
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, Iterator, List, Sequence, Tuple
 
 from . import CallError, actors
 from .wire import lossy
@@ -10,6 +10,20 @@ from .wire import lossy
 
 class CallFailed(Exception):
     """The call got no answer; the text says why, as in Rust."""
+
+
+def _failed(address: str, e: CallError) -> Exception:
+    if e.kind == "invalid-address":
+        return CallFailed(f"invalid address {address}: {e.detail}")
+    if e.kind == "reentrant":
+        return CallFailed(f"call to {address} would re-enter an actor already in this call chain")
+    if e.kind == "too-large":
+        return CallFailed(f"call to {address}: body too large")
+    if e.kind == "timeout":
+        return CallFailed(f"call to {address} timed out")
+    if e.kind == "failed":
+        return CallFailed(f"call to {address} failed: {e.detail}")
+    return e
 
 
 def outcome_unknown(headers: Iterable[Tuple[str, str]]) -> bool:
@@ -31,9 +45,25 @@ def call(address: str, method: str, path: str, headers: Dict[str, str], body: by
 def call_known(address: str, method: str, path: str, headers: Dict[str, str], body: bytes) -> Tuple[int, List[Tuple[str, str]], bytes]:
     """`call`, with the answer's headers."""
     status, answered, reply = call_with_headers(address, method, path, headers, body)
-    if status != 200 and outcome_unknown(answered):
-        raise CallFailed(f"call to {address} answered {status} of unknown outcome: {lossy(reply)}")
+    _known(address, status, answered, reply)
     return status, answered, reply
+
+
+def _known(address: str, status: int, headers: List[Tuple[str, str]], body: bytes) -> None:
+    if status != 200 and outcome_unknown(headers):
+        raise CallFailed(f"call to {address} answered {status} of unknown outcome: {lossy(body)}")
+
+
+def get_many(addresses: Sequence[str], path: str) -> Iterator[Tuple[int, bytes]]:
+    """A GET of `path` from each actor, 16 at once: what `call` gives for
+    each, in order; `CallFailed` at the first that failed."""
+    for at in range(0, len(addresses), 16):
+        some = addresses[at : at + 16]
+        for address, r in zip(some, actors.call_many([(a, {"path": path}) for a in some])):
+            if isinstance(r, CallError):
+                raise _failed(address, r)
+            _known(address, r.status, r.header_list, r.body)
+            yield r.status, r.body
 
 
 def call_with_headers(address: str, method: str, path: str, headers: Dict[str, str], body: bytes) -> Tuple[int, List[Tuple[str, str]], bytes]:
@@ -43,17 +73,5 @@ def call_with_headers(address: str, method: str, path: str, headers: Dict[str, s
     try:
         r = actors.call(address, method=method, path=path, headers=headers, body=body)
     except CallError as e:
-        if e.kind == "invalid-address":
-            text = f"invalid address {address}: {e.detail}"
-        elif e.kind == "reentrant":
-            text = f"call to {address} would re-enter an actor already in this call chain"
-        elif e.kind == "too-large":
-            text = f"call to {address}: body too large"
-        elif e.kind == "timeout":
-            text = f"call to {address} timed out"
-        elif e.kind == "failed":
-            text = f"call to {address} failed: {e.detail}"
-        else:
-            raise
-        raise CallFailed(text) from None
+        raise _failed(address, e) from None
     return r.status, list(r.header_list), bytes(r.body)

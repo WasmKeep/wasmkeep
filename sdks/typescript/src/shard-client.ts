@@ -3,7 +3,7 @@ import { subscribeDuration } from 'wasi:clocks/monotonic-clock@0.2.12';
 import { getRandomU64 } from 'wasi:random/random@0.2.12';
 import { Client as Directory } from './directory-client';
 import { lookup, type Map, type Entry, type Keep } from './directory-state';
-import { call } from './call';
+import { call, callKnown } from './call';
 import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
 import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
@@ -206,7 +206,8 @@ function quiet<T>(f: () => T): T | undefined {
 }
 export function answerError(status: number, body: Uint8Array): ShardError {
     const text = new TextDecoder().decode(body).trim();
-    return new ShardError(status === 400 ? 'invalid' : status === 403 ? 'forbidden' : status === 409 ? text.startsWith('busy') ? 'busy' : text.startsWith('conflict') ? 'conflict' : 'refused' : 'call', text);
+    return new ShardError(status === 400 ? 'invalid' : status === 403 ? 'forbidden' : status === 409 ? text.startsWith('busy') ? 'busy' : text.startsWith('conflict') ? 'conflict' : 'refused' : 'call',
+        status === 400 || status === 403 || status === 409 ? text || undefined : `answered ${status}: ${text}`);
 }
 /** What a keeper that has no map yet says over one that looks new, before it
  * stores anything (ADR 0058, section 4). */
@@ -216,11 +217,13 @@ export class Admin {
     private names: Names;
     constructor(cls: string, map: string) { this.names = new Names(cls, map); }
     withDirectoryClass(cls: string): this { this.names = this.names.withDirectoryClass(cls); return this; }
-    private ask(address: string, op: string, body: Uint8Array = new Uint8Array()): {
+    /** `again`: for a request that is sent again after a `503`, whatever became
+     * of it; else an answer of unknown outcome is a failed call. */
+    private ask(address: string, op: string, body: Uint8Array = new Uint8Array(), again = false): {
         status: number;
         body: Uint8Array;
     } {
-        const r = call(address, 'POST', PREFIX + op, [], body);
+        const r = (again ? call : callKnown)(address, 'POST', PREFIX + op, [], body);
         if ('error' in r)
             throw new ShardError('call', r.error);
         return r.reply;
@@ -234,7 +237,7 @@ export class Admin {
     /** The same, asked again while it answers `503`, until `deadline`. */
     private callUntil(deadline: number, address: string, op: string, body: Uint8Array): Uint8Array {
         for (;;) {
-            const r = this.ask(address, op, body);
+            const r = this.ask(address, op, body, true);
             if (r.status === 200)
                 return r.body;
             if (r.status !== 503 || Date.now() >= deadline)
@@ -261,7 +264,7 @@ export class Admin {
      * 0.17 has no `policy` route and is read as off. */
     policy(): AutoStatus {
         this.names.validate();
-        const r = call(this.names.keeper(), 'POST', PREFIX + 'policy', [], new Uint8Array());
+        const r = callKnown(this.names.keeper(), 'POST', PREFIX + 'policy', [], new Uint8Array());
         if ('error' in r)
             throw new ShardError('call', r.error);
         if (r.reply.status === 404)
@@ -285,7 +288,7 @@ export class Admin {
             throw new ShardError('refused', `${first.target} reports no size: a map whose store counts no bytes cannot have a policy`);
         if (first) {
             // And names where to cut: a shard before 0.17 has no `middle`.
-            const m = call(first.target, 'POST', PREFIX + 'middle', [], putHi(new Writer().u64(first.lo), first.hi).finish());
+            const m = callKnown(first.target, 'POST', PREFIX + 'middle', [], putHi(new Writer().u64(first.lo), first.hi).finish());
             if ('error' in m)
                 throw new ShardError('call', m.error);
             if (m.reply.status === 404 || m.reply.status === 501)
@@ -296,7 +299,7 @@ export class Admin {
     /** Turns the policy off. A change it started finishes, unless cancelled. */
     autoOff(): AutoStatus { this.names.validate(); return this.sendAuto(undefined); }
     private sendAuto(policy?: Policy): AutoStatus {
-        const r = call(this.names.keeper(), 'POST', PREFIX + 'auto', [], encodeAuto(policy));
+        const r = callKnown(this.names.keeper(), 'POST', PREFIX + 'auto', [], encodeAuto(policy));
         if ('error' in r)
             throw new ShardError('call', r.error);
         if (r.reply.status === 404)
@@ -421,7 +424,7 @@ export class Admin {
         const report = this.check(highest), [hi, call] = asideDecision(this.names, report, shard, lo, how);
         const body = encodeAside(report, shard, lo, hi, call, highest), deadline = Date.now() + SETUP_FOR_MS;
         for (;;) {
-            const r = this.ask(this.names.shard(shard), 'aside', body);
+            const r = this.ask(this.names.shard(shard), 'aside', body, true);
             if (r.status === 200 && new Reader(r.body).u64() === 1n)
                 return;
             if (r.status === 404)

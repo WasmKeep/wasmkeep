@@ -88,6 +88,23 @@ _module("wit_world")
 _module("wit_world.exports")
 _module("wit_world.imports")
 _module("wit_world.imports.actors", Request=Request, Response=Response, call=_call)
+
+
+def _call_many(calls):
+    """Each through `call`, one after the other, as the host words them."""
+    batches.append(len(calls))
+    results = []
+    for address, request in calls:
+        try:
+            results.append(Ok(_call(address, request)))
+        except Err as e:
+            results.append(e)
+    return results
+
+
+# How many calls each batch of `call_many` had.
+batches = []
+_module("wit_world.imports.calls", call_many=_call_many)
 for _name in (
     "alarms",
     "env",

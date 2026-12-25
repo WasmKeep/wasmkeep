@@ -126,7 +126,7 @@ fn zero(url: [*:0]const u8) Response {
 pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response {
     const Route = enum {
         values, syntax, durable, tx, int, keep, delete, who, env, many, alarm, fired,
-        fails, ttl, texts, gone, why, zero, first, twice, type, @"bad-header", echo,
+        fails, ttl, @"many-calls", texts, gone, why, zero, first, twice, type, @"bad-header", echo,
     };
     var ok = wk.reply(200, "ok", .{});
     switch (std.meta.stringToEnum(Route, route) orelse return wk.reply(404, "no such route\n", .{})) {
@@ -174,6 +174,21 @@ pub fn serve(req: *wk.Request, route: []const u8, url: [*:0]const u8) !Response 
         .fails => {
             _ = try wk.exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)", .{});
             return ok;
+        },
+        .@"many-calls" => {
+            var got: [3]wk.CallResult = undefined;
+            wk.callMany(&.{
+                .{ .address = "counter/other", .path = "/sdk/twice" },
+                .{ .address = "nowhere/x", .path = "/sdk/twice" },
+                .{ .address = "counter/a", .path = "/sdk/twice" },
+            }, &got);
+            defer for (&got) |*r| r.deinit();
+            var bufs: [3][16]u8 = undefined;
+            var said: [3][]const u8 = undefined;
+            for (&got, &bufs, &said) |*r, *buf, *s| {
+                s.* = r.errorKind() orelse std.fmt.bufPrint(buf, "{d}", .{r.status()}) catch unreachable;
+            }
+            return wk.reply(200, "{s} {s} {s}", .{ said[0], said[1], said[2] });
         },
         .ttl => return ttl(),
         .texts => return texts(),

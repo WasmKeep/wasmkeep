@@ -295,6 +295,35 @@ size_t wk_connections(uint64_t *out, size_t max) {
 
 /* --------------------------------------------------------- actor calls */
 
+/* A failed call's kind, and the host's words for it (the kind without any). */
+static actor_string_t call_error_text(const wasmkeep_actor_actors_call_error_t *err, const char **kind) {
+  static const char *const kinds[] = {"invalid-address", "reentrant", "too-large", "timeout", "failed"};
+  *kind = err->tag < sizeof kinds / sizeof *kinds ? kinds[err->tag] : "failed";
+  if (err->tag == WASMKEEP_ACTOR_ACTORS_CALL_ERROR_INVALID_ADDRESS) return err->val.invalid_address;
+  if (err->tag == WASMKEEP_ACTOR_ACTORS_CALL_ERROR_FAILED) return err->val.failed;
+  return str(*kind);
+}
+
+/* `headers` as the host takes them, its strings borrowed; free the list. */
+static actor_tuple2_string_string_t *header_pairs(const wk_header *headers, size_t count) {
+  if (!headers || !count) return NULL;
+  actor_tuple2_string_string_t *pairs = calloc(count, sizeof *pairs);
+  if (!pairs) abort();
+  for (size_t i = 0; i < count; i++) {
+    pairs[i].f0 = str(headers[i].name);
+    pairs[i].f1 = str(headers[i].value ? headers[i].value : "");
+  }
+  return pairs;
+}
+
+/* An answer of the host's as the caller gets it: raw is the response's. */
+static void call_answered(wk_call_response *out, wasmkeep_actor_actors_response_t *raw) {
+  out->status = raw->status;
+  out->body.ptr = (const char *)raw->body.ptr;
+  out->body.len = raw->body.len;
+  out->raw_ = raw;
+}
+
 bool wk_call(const char *address, const char *method, const char *path,
              const void *body, size_t body_len, wk_call_response *out) {
   return wk_call_with_headers(address, method, path, NULL, 0, body, body_len, out);
@@ -311,17 +340,9 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
   req.body.ptr = (uint8_t *)body;
   req.body.len = body ? body_len : 0;
   /* The request is borrowed by the call: the strings stay the caller's. */
-  actor_tuple2_string_string_t *pairs = NULL;
-  if (headers && count) {
-    pairs = calloc(count, sizeof *pairs);
-    if (!pairs) abort();
-    for (size_t i = 0; i < count; i++) {
-      pairs[i].f0 = str(headers[i].name);
-      pairs[i].f1 = str(headers[i].value ? headers[i].value : "");
-    }
-    req.headers.ptr = pairs;
-    req.headers.len = count;
-  }
+  actor_tuple2_string_string_t *pairs = header_pairs(headers, count);
+  req.headers.ptr = pairs;
+  req.headers.len = pairs ? count : 0;
   wasmkeep_actor_actors_response_t *raw = calloc(1, sizeof *raw);
   if (!raw) abort();
   wasmkeep_actor_actors_call_error_t err;
@@ -329,22 +350,58 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
   free(pairs);
   if (!ok) {
     free(raw);
-    static const char *const kinds[] = {"invalid-address", "reentrant", "too-large", "timeout", "failed"};
-    const char *kind = err.tag < 5 ? kinds[err.tag] : "failed";
-    if (err.tag == WASMKEEP_ACTOR_ACTORS_CALL_ERROR_INVALID_ADDRESS)
-      set_error(kind, err.val.invalid_address.ptr, err.val.invalid_address.len);
-    else if (err.tag == WASMKEEP_ACTOR_ACTORS_CALL_ERROR_FAILED)
-      set_error(kind, err.val.failed.ptr, err.val.failed.len);
-    else
-      set_error(kind, (const uint8_t *)kind, strlen(kind));
+    const char *kind;
+    actor_string_t said = call_error_text(&err, &kind);
+    set_error(kind, said.ptr, said.len);
     wasmkeep_actor_actors_call_error_free(&err);
     return false;
   }
-  out->status = raw->status;
-  out->body.ptr = (const char *)raw->body.ptr;
-  out->body.len = raw->body.len;
-  out->raw_ = raw;
+  call_answered(out, raw);
   return true;
+}
+
+void wk_call_many(const wk_call_entry *calls, size_t count, wk_call_result *out) {
+  if (count == 0) return;
+  memset(out, 0, count * sizeof *out);
+  wasmkeep_actor_calls_tuple2_string_request_t *entries = calloc(count, sizeof *entries);
+  if (!entries) abort();
+  for (size_t i = 0; i < count; i++) {
+    const wk_call_entry *c = &calls[i];
+    entries[i].f0 = str(c->address);
+    entries[i].f1.method = str(c->method ? c->method : "GET");
+    entries[i].f1.path = str(c->path ? c->path : "/");
+    entries[i].f1.headers.ptr = header_pairs(c->headers, c->header_count);
+    entries[i].f1.headers.len = entries[i].f1.headers.ptr ? c->header_count : 0;
+    entries[i].f1.body.ptr = (uint8_t *)c->body;
+    entries[i].f1.body.len = c->body ? c->body_len : 0;
+  }
+  wasmkeep_actor_calls_list_tuple2_string_request_t list = {entries, count};
+  wasmkeep_actor_calls_list_result_response_call_error_t got;
+  wasmkeep_actor_calls_call_many(&list, &got);
+  /* The strings stay the caller's. */
+  for (size_t i = 0; i < count; i++) free(entries[i].f1.headers.ptr);
+  free(entries);
+  /* One result for each entry, in order: each takes what it holds. */
+  for (size_t i = 0; i < count && i < got.len; i++) {
+    if (got.ptr[i].is_err) {
+      actor_string_t said = call_error_text(&got.ptr[i].val.err, &out[i].error_kind);
+      out[i].error = dup_str(&said);
+      wasmkeep_actor_calls_call_error_free(&got.ptr[i].val.err);
+      continue;
+    }
+    wasmkeep_actor_actors_response_t *raw = malloc(sizeof *raw);
+    if (!raw) abort();
+    *raw = got.ptr[i].val.ok;
+    call_answered(&out[i].response, raw);
+    out[i].ok = true;
+  }
+  if (got.len) free(got.ptr);
+}
+
+void wk_call_result_free(wk_call_result *result) {
+  wk_call_response_free(&result->response);
+  free((char *)result->error);
+  memset(result, 0, sizeof *result);
 }
 
 void wk_call_response_free(wk_call_response *response) {

@@ -388,7 +388,7 @@ in `timeout`.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `calls::call_many` | `actors.callMany` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1068) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1068) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1068) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1068) |
+| `calls::call_many` | `actors.callMany` | `actors.call_many` | `wasmkeep.CallMany` | `wk_call_many` | `wk.callMany` |
 
 ## Interface `websockets`
 

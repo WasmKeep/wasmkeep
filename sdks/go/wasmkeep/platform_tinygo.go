@@ -10,6 +10,7 @@ import (
 	wallclock "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasi_clocks_wall_clock"
 	actors "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_actors"
 	alarms "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_alarms"
+	calls "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_calls"
 	env "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_env"
 	websockets "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_websockets"
 	witTypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/wit/types"
@@ -76,6 +77,39 @@ func Self() Address {
 // (no answer) is a [*call.Error]; an answer, whatever its status, is not
 // an error.
 func Call(address string, req CallRequest) (Response, error) {
+	r := actors.Call(address, toRequest(req))
+	if r.IsErr() {
+		return Response{}, callError(address, r.Err())
+	}
+	return fromResponse(r.Ok()), nil
+}
+
+// CallMany calls several actors at once: every call starts together, and it
+// returns once all have answered or the event's deadline for calls passed,
+// one result per call in order, each what [Call] gives. One failing does not
+// fail the others. At most 16 calls: a longer batch starts none, and every
+// result is an error. The bodies together, and the answers together, hold at
+// most 16 MB; no order between the calls is promised.
+func CallMany(list []ActorCall) []CallResult {
+	entries := make([]witTypes.Tuple2[string, actors.Request], len(list))
+	for i, c := range list {
+		entries[i] = witTypes.Tuple2[string, actors.Request]{F0: c.Address, F1: toRequest(c.CallRequest)}
+	}
+	results := make([]CallResult, len(list))
+	for i, r := range calls.CallMany(entries) {
+		if i == len(results) {
+			break
+		}
+		if r.IsErr() {
+			results[i].Err = callError(list[i].Address, r.Err())
+		} else {
+			results[i].Response = fromResponse(r.Ok())
+		}
+	}
+	return results
+}
+
+func toRequest(req CallRequest) actors.Request {
 	method, path := req.methodAndPath()
 	headers := make([]witTypes.Tuple2[string, string], len(req.Headers))
 	for i, h := range req.Headers {
@@ -85,16 +119,15 @@ func Call(address string, req CallRequest) (Response, error) {
 	if body == nil {
 		body = []byte{}
 	}
-	r := actors.Call(address, actors.Request{Method: method, Path: path, Headers: headers, Body: body})
-	if r.IsErr() {
-		return Response{}, callError(address, r.Err())
-	}
-	ok := r.Ok()
+	return actors.Request{Method: method, Path: path, Headers: headers, Body: body}
+}
+
+func fromResponse(ok actors.Response) Response {
 	resp := Response{Status: ok.Status, Body: append([]byte(nil), ok.Body...)}
 	for _, h := range ok.Headers {
 		resp.Headers = append(resp.Headers, [2]string{h.F0, h.F1})
 	}
-	return resp, nil
+	return resp
 }
 
 // callErrors is the host's call-error cases, in the WIT's order.

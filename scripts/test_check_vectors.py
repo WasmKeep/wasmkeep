@@ -99,10 +99,9 @@ class Vectors(unittest.TestCase):
         self.excuse('vectors other go aggregate/wire')
         self.fails('no gap is named other')
 
-    def test_rust_has_no_exception(self):
-        self.write(f'{SOURCE}/aggregate/tests.rs', '')
-        self.excuse('vectors maps rust aggregate/wire')
-        self.fails('rust is not an SDK that can have a gap')
+    def test_an_exception_for_a_language_without_tests_here(self):
+        self.excuse('vectors maps zig aggregate/wire')
+        self.fails('zig is not an SDK that can have a gap')
 
     def test_a_line_that_is_neither(self):
         self.excuse('vector maps go shard/wire')

@@ -310,6 +310,71 @@ func TestWireVectorsMappedStore(t *testing.T) {
 	}
 }
 
+// actorsOf calls one actor at a time, and counts the most of one batch.
+type actorsOf struct {
+	call func(call.Request) (call.Answer, error)
+	most int
+}
+
+func (a *actorsOf) Call(r call.Request) (call.Answer, error) { return a.call(r) }
+func (a *actorsOf) CallMany(requests []call.Request) []call.Result {
+	a.most = max(a.most, len(requests))
+	results := make([]call.Result, len(requests))
+	for i, r := range requests {
+		results[i].Answer, results[i].Err = a.call(r)
+	}
+	return results
+}
+
+// A listing asks at most 16 shards at once, and says which one failed; an
+// answer about a key has the version of the range it came from.
+func TestMappedListAtOnceAndTheVersion(t *testing.T) {
+	const shards = 40
+	m := directory.Map{Version: 1}
+	for i := range shards {
+		m.Entries = append(m.Entries, directory.Entry{Lo: uint64(i) << 58, Hi: uint64(i+1) << 58, Unbounded: i == shards-1, Target: "kv/users." + strconv.Itoa(i)})
+	}
+	fail := false
+	actors := &actorsOf{call: func(r call.Request) (call.Answer, error) {
+		n, _ := strconv.Atoi(r.Address[len("kv/users."):])
+		if fail && n == 17 {
+			return call.Answer{Status: 503, Headers: [][2]string{{"x-wasmkeep-outcome", "unknown"}}, Body: []byte("late")}, nil
+		}
+		w := new(wire.Writer).U64(1).U64(uint64(n) << 58)
+		if n == shards-1 {
+			w.U64(0).U64(0)
+		} else {
+			w.U64(1).U64(uint64(n+1) << 58)
+		}
+		keys := new(wire.Writer).U64(1).Bytes([]byte("k" + strconv.Itoa(n))).Finish()
+		return call.Answer{Status: 200, Body: w.Bytes(keys).Finish()}, nil
+	}}
+	c := NewMap("kv", "users", actors).WithIo((&fakeIo{m: m}).io())
+	keys, err := c.List("k", 100)
+	if err != nil || len(keys) != shards || actors.most != 16 {
+		t.Fatal(keys, err, actors.most)
+	}
+	fail = true
+	if _, err = c.List("k", 100); err == nil || err.Error() != "listing a shard: call to kv/users.17 answered 503 of unknown outcome: late" {
+		t.Fatal(err)
+	}
+	for header, want := range map[string]string{"7": "7", "x": "none", "": "none", "18446744073709551616": "none"} {
+		actors.call = func(call.Request) (call.Answer, error) {
+			return call.Answer{Status: 200, Headers: [][2]string{{"WasmKeep-Shard-Version", header}}, Body: u64(3)}, nil
+		}
+		if _, err := c.Put("a", nil); err != nil {
+			t.Fatal(err)
+		}
+		got := "none"
+		if v := c.LastAnswered().Version; v != nil {
+			got = strconv.FormatUint(*v, 10)
+		}
+		if got != want {
+			t.Fatalf("%q: %s", header, got)
+		}
+	}
+}
+
 func TestMappedListCoversOnce(t *testing.T) {
 	fio := &fakeIo{m: twoShards()}
 	calls := 0

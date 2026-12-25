@@ -14,9 +14,9 @@ import (
 // over the shards of a map that [shard.Admin] splits and merges while the
 // app writes. The shard and directory classes are Rust or TypeScript; this
 // client speaks their `wasmkeep-shard/v1/` wire through the app's
-// [call.Caller].
+// [call.Actors].
 //
-//	users := kv.NewMapped("kv", "users", wasmkeep.Caller).Route(shard.Shape(4))
+//	users := kv.NewMap("kv", "users", wasmkeep.Actors).Route(shard.Shape(4))
 //	version, err := users.Put("user:42", []byte("Ada"))
 //
 // A shard checks every key against its own ranges. When the key is not
@@ -28,7 +28,7 @@ import (
 // cache. Not safe for concurrent use.
 type MapClient struct {
 	names   shard.Names
-	call    call.Caller
+	actors  call.Actors
 	route   shard.Route
 	retryMs uint64
 	io      *shard.Io
@@ -38,9 +38,8 @@ type MapClient struct {
 
 // Answered is which shard answered a [MapClient]'s last key request
 // ([MapClient.LastAnswered]): the one called last (`class/name`). Version is
-// the map version of the range that served it, which a shard of 0.16.1 sends
-// in a response header; a [call.Caller] returns no headers, so it is nil
-// here.
+// the map version of the range that served it; nil from a shard before
+// 0.16.1, and through a [call.Caller] ([NewMapped]), which has no headers.
 type Answered struct {
 	Shard   string
 	Version *uint64
@@ -58,12 +57,19 @@ func (c *MapClient) LastAnswered() *Answered {
 	return &a
 }
 
-// NewMapped reaches map (`a-z`, `0-9`, `_`, `-`, at most 48) of the shard
-// class class, with the directory class `directory` and the route
-// [shard.Directory], through c.
-func NewMapped(class, m string, c call.Caller) *MapClient {
-	return &MapClient{names: shard.NewNames(class, m), call: c, route: shard.Directory(), retryMs: shard.RetryForMs}
+// NewMap reaches map (`a-z`, `0-9`, `_`, `-`, at most 48) of the shard class
+// class, with the directory class `directory` and the route
+// [shard.Directory], through actors.
+func NewMap(class, m string, actors call.Actors) *MapClient {
+	return &MapClient{names: shard.NewNames(class, m), actors: actors, route: shard.Directory(), retryMs: shard.RetryForMs}
 }
+
+// NewMapped is [NewMap] through c.
+//
+// Deprecated: use [NewMap] with wasmkeep.Actors. A [call.Caller] calls one
+// actor at a time and gives no headers, so a listing asks one shard after the
+// other, and [Answered] has no version.
+func NewMapped(class, m string, c call.Caller) *MapClient { return NewMap(class, m, call.OneByOne(c)) }
 
 // Route sets where a request goes first: [shard.Shape], [shard.Snapshot]
 // or [shard.Directory]. Returns the client.
@@ -87,7 +93,7 @@ func (c *MapClient) liveIo() shard.Io {
 	if c.io != nil {
 		return *c.io
 	}
-	return shard.LiveIo(directory.New(c.names.Directory(), c.call))
+	return shard.LiveIo(directory.New(c.names.Directory(), call.CallerOf(c.actors)))
 }
 
 // convert is a shard error as the key-value client reports it.
@@ -114,16 +120,21 @@ func (c *MapClient) send(key, method string, headers [][2]string, body []byte, s
 	path := shard.Prefix + "kv/k/" + wire.Hex([]byte(key))
 	c.answered = nil
 	err := shard.Routed(c.names, &c.route, directory.Point(key), c.retryMs, c.liveIo(), func(target string) (bool, shard.Refusal, error) {
-		status, reply, err := c.call(target, method, path, headers, body)
+		answer, err := call.Known(target)(c.actors.Call(call.Request{Address: target, Method: method, Path: path, Headers: headers, Body: body}))
 		if err != nil {
 			// The request may have run: never sent again.
 			return false, shard.Refusal{}, callFailed(err)
 		}
-		if a, ok := shard.ParseRefusal(status, reply); ok {
+		if a, ok := shard.ParseRefusal(answer.Status, answer.Body); ok {
 			return false, a, nil
 		}
 		c.answered = &Answered{Shard: target}
-		return true, shard.Refusal{}, served(status, reply)
+		if h, ok := answer.Header(shard.VersionHeader); ok {
+			if v, err := strconv.ParseUint(h, 10, 64); err == nil {
+				c.answered.Version = &v
+			}
+		}
+		return true, shard.Refusal{}, served(answer.Status, answer.Body)
 	})
 	return convert(err)
 }
@@ -302,7 +313,7 @@ func coversOnce(spans []shard.Span) bool {
 }
 
 // List returns up to limit keys starting with prefix, in byte order. It
-// asks every shard the map names (one call each), and is accepted only
+// asks every shard the map names (16 at once), and is accepted only
 // when the shards' served ranges cover the whole map exactly once: while a
 // range moves it waits and asks again, up to RetryFor, then [Closed]. Not a
 // snapshot across shards.
@@ -346,24 +357,31 @@ func (c *MapClient) list(keyPrefix string, after *string, limit uint32) ([]strin
 		var spans []shard.Span
 		var pages [][]string
 		complete := true
-		for _, t := range targets {
-			status, body, err := c.call(t, "GET", path, [][2]string{}, []byte{})
-			if err != nil {
-				return nil, &Error{Kind: Call, Detail: "listing a shard: " + err.Error()}
+		for at := 0; at < len(targets); at += call.MaxMany {
+			some := targets[at:min(at+call.MaxMany, len(targets))]
+			requests := make([]call.Request, len(some))
+			for i, t := range some {
+				requests[i] = call.Request{Address: t, Method: "GET", Path: path, Headers: [][2]string{}, Body: []byte{}}
 			}
-			if _, ok := shard.ParseRefusal(status, body); ok {
-				complete = false
-				continue
+			for i, r := range c.actors.CallMany(requests) {
+				answer, err := call.Known(some[i])(r.Answer, r.Err)
+				if err != nil {
+					return nil, &Error{Kind: Call, Detail: "listing a shard: " + err.Error()}
+				}
+				if _, ok := shard.ParseRefusal(answer.Status, answer.Body); ok {
+					complete = false
+					continue
+				}
+				if answer.Status != 200 {
+					return nil, refused(answer.Status, answer.Body)
+				}
+				s, keys, ok := DecodeListing(answer.Body)
+				if !ok {
+					return nil, badReply()
+				}
+				spans = append(spans, s...)
+				pages = append(pages, keys)
 			}
-			if status != 200 {
-				return nil, refused(status, body)
-			}
-			s, keys, ok := DecodeListing(body)
-			if !ok {
-				return nil, badReply()
-			}
-			spans = append(spans, s...)
-			pages = append(pages, keys)
 		}
 		if complete && coversOnce(spans) {
 			return mergePages(pages, limit), nil

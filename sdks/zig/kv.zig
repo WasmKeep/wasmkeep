@@ -291,6 +291,12 @@ pub const MapClient = struct {
         return std.mem.sliceTo(&self.raw.answered, 0);
     }
 
+    /// The map version of the range it answered from; null from a shard
+    /// before 0.16.1.
+    pub fn answeredVersion(self: *const MapClient) ?u64 {
+        return if (self.raw.has_answered_version) self.raw.answered_version else null;
+    }
+
     pub fn deinit(self: *MapClient) void {
         c.wk_kv_map_free(&self.raw);
     }
@@ -340,7 +346,7 @@ pub const MapClient = struct {
     }
 
     /// Up to `limit` keys starting with `prefix`, in byte order, after
-    /// `after` (exclusive) if given. Asks every shard the map names, and
+    /// `after` (exclusive) if given. Asks every shard the map names, 16 at once, and
     /// waits while a range moves. Not a snapshot across shards.
     pub fn list(self: *MapClient, prefix: []const u8, after: ?[]const u8, limit: u32) Error!Keys {
         var keys: Keys = .{ .raw = .{} };

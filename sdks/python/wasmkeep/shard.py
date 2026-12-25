@@ -105,7 +105,7 @@ def answer_error(status: int, body: bytes) -> ShardError:
         if text.startswith("conflict"):
             return ShardError("conflict", text)
         return ShardError("refused", text)
-    return ShardError("call", text)
+    return ShardError("call", f"answered {status}: {text}")
 
 
 # ------------------------------------------------------------------- names

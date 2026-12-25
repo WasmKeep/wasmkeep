@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <time.h>
 
 /* ------------------------------------------------------------ memory */
@@ -750,7 +751,8 @@ void wk_shard_answer_error(uint16_t status, wk_bytes body, wk_shard_error *err) 
                                                                                              : WK_SHARD_REFUSED;
   if (err) {
     err->kind = kind;
-    snprintf(err->message, sizeof err->message, "%s", text);
+    if (kind == WK_SHARD_CALL) snprintf(err->message, sizeof err->message, "answered %u: %.480s", (unsigned)status, text);
+    else snprintf(err->message, sizeof err->message, "%s", text[0] ? text : wk_shard_kind_name(kind));
   }
 }
 
@@ -1172,6 +1174,18 @@ bool wk_kv_map_decode_entry(const void *p, size_t len, wk_kv_entry *out) {
   return true;
 }
 
+/* A header's whole number; false for anything else. */
+static bool decimal(wk_bytes text, uint64_t *out) {
+  uint64_t v = 0;
+  for (size_t i = 0; i < text.len; i++) {
+    unsigned d = (unsigned char)text.ptr[i] - (unsigned)'0';
+    if (d > 9 || v > (UINT64_MAX - d) / 10) return false;
+    v = v * 10 + d;
+  }
+  *out = v;
+  return text.len > 0;
+}
+
 static attempt_result kv_attempt(void *ctx, const char *target, refusal_t *refusal) {
   kv_request *q = ctx;
   wk_call_response r;
@@ -1192,6 +1206,11 @@ static attempt_result kv_attempt(void *ctx, const char *target, refusal_t *refus
     return ATTEMPT_REFUSED;
   }
   snprintf(q->m->answered, sizeof q->m->answered, "%s", target);
+  wk_bytes name, value;
+  for (size_t i = 0; !q->m->has_answered_version && wk_call_response_header(&r, i, &name, &value); i++)
+    q->m->has_answered_version = name.len == strlen(WK_SHARD_VERSION_HEADER) &&
+                                 strncasecmp(name.ptr, WK_SHARD_VERSION_HEADER, name.len) == 0 &&
+                                 decimal(value, &q->m->answered_version);
   bool get = strcmp(q->method, "GET") == 0, del = strcmp(q->method, "DELETE") == 0;
   wk_reader rr = wk_reader_of(r.body.ptr, r.body.len);
   q->result = -1;
@@ -1229,6 +1248,8 @@ static int kv_send(kv_request *q, wk_bytes key) {
   q->path = path;
   q->result = -1;
   q->m->answered[0] = 0;
+  q->m->has_answered_version = false;
+  q->m->answered_version = 0;
   wk_shard_error e;
   routed_result got = routed(q->m, wk_directory_point(key), kv_attempt, q, &e);
   if (got == ROUTED_SHARD_ERROR) {
@@ -1372,6 +1393,49 @@ static bool covers_once(wk_shard_span *spans, size_t n) {
   return end;
 }
 
+/* One shard's answer to a listing: its page into *out (at most `limit` keys
+ * plus the page) and the ranges it serves into *spans; *complete is false when
+ * it refuses. False on an error. */
+static bool list_page(const char *target, wk_call_result *result, uint32_t limit, wk_kv_keys *out,
+                      wk_shard_span **spans, size_t *span_count, bool *complete, wk_kv_error *err) {
+  char failure[512], message[600];
+  if (!wk_call_result_known(target, result, failure, sizeof failure)) {
+    snprintf(message, sizeof message, "listing a shard: %s", failure);
+    kv_fail(err, WK_KV_CALL, 0, message);
+    return false;
+  }
+  const wk_call_response *r = &result->response;
+  wk_shard_refusal a;
+  if (wk_shard_parse_refusal(r->status, r->body.ptr, r->body.len, &a)) {
+    *complete = false;
+    return true;
+  }
+  if (r->status != 200) {
+    kv_refused(err, r->status, r->body);
+    return false;
+  }
+  wk_shard_span *s = NULL;
+  size_t sn = 0;
+  wk_kv_keys page = {0};
+  if (!decode_listing_bounded(r->body.ptr, r->body.len, &s, &sn, &page, limit)) {
+    /* Malformed, more keys than asked, or a key no store holds: not a shard's answer.
+     * The decoder dropped the keys it copied; the array is ours. */
+    wk_kv_keys_free(&page);
+    kv_bad_reply(err);
+    return false;
+  }
+  out->keys = xrealloc(out->keys, sizeof(wk_bytes) * (out->count + page.count + 1));
+  if (page.count) memcpy(out->keys + out->count, page.keys, sizeof(wk_bytes) * page.count);
+  out->count += page.count;
+  free(page.keys);
+  wk_kv_merge_keys(out, limit);
+  *spans = xrealloc(*spans, sizeof **spans * (*span_count + sn + 1));
+  if (sn) memcpy(*spans + *span_count, s, sizeof *s * sn);
+  *span_count += sn;
+  free(s);
+  return true;
+}
+
 bool wk_kv_map_list(wk_kv_map *m, wk_bytes prefix, const wk_bytes *after, uint32_t limit, wk_kv_keys *out,
                     wk_kv_error *err) {
   out->keys = NULL;
@@ -1400,6 +1464,8 @@ bool wk_kv_map_list(wk_kv_map *m, wk_bytes prefix, const wk_bytes *after, uint32
       break;
     }
     /* Each shard the map names, once, in the map's order. */
+    char (*targets)[WK_SHARD_ADDRESS_LEN] = xrealloc(NULL, (map.count + 1) * sizeof *targets);
+    size_t target_count = 0;
     wk_shard_span *spans = NULL;
     size_t span_count = 0;
     bool complete = true, failed = false;
@@ -1407,49 +1473,25 @@ bool wk_kv_map_list(wk_kv_map *m, wk_bytes prefix, const wk_bytes *after, uint32
       bool seen = false;
       for (size_t j = 0; j < i; j++) seen = seen || strcmp(map.entries[j].target, map.entries[i].target) == 0;
       if (seen) continue;
-      char target[WK_SHARD_ADDRESS_LEN], failure[512];
-      if (!target_of(&m->names, map.entries[i].target, target, &e)) {
+      if (!target_of(&m->names, map.entries[i].target, targets[target_count++], &e)) {
         kv_convert(err, &e);
         failed = true;
-        break;
       }
-      wk_call_response r;
-      if (!call(target, "GET", path, NULL, 0, NULL, 0, &r, failure, sizeof failure)) {
-        char message[600];
-        snprintf(message, sizeof message, "listing a shard: %s", failure);
-        kv_fail(err, WK_KV_CALL, 0, message);
-        failed = true;
-        break;
-      }
-      wk_shard_refusal a;
-      wk_shard_span *s = NULL;
-      size_t sn = 0;
-      wk_kv_keys page = {0};
-      if (wk_shard_parse_refusal(r.status, r.body.ptr, r.body.len, &a)) {
-        complete = false;
-      } else if (r.status != 200) {
-        kv_refused(err, r.status, r.body);
-        failed = true;
-      } else if (!decode_listing_bounded(r.body.ptr, r.body.len, &s, &sn, &page, limit)) {
-        /* Malformed, more keys than asked, or a key no store holds: not a shard's answer.
-         * The decoder dropped the keys it copied; the array is ours. */
-        wk_kv_keys_free(&page);
-        kv_bad_reply(err);
-        failed = true;
-      } else {
-        /* Merge this page into the result now, keeping at most `limit` keys plus the page. */
-        out->keys = xrealloc(out->keys, sizeof(wk_bytes) * (out->count + page.count + 1));
-        if (page.count) memcpy(out->keys + out->count, page.keys, sizeof(wk_bytes) * page.count);
-        out->count += page.count;
-        free(page.keys);
-        wk_kv_merge_keys(out, limit);
-        spans = xrealloc(spans, sizeof *spans * (span_count + sn + 1));
-        memcpy(spans + span_count, s, sizeof *s * sn);
-        span_count += sn;
-        free(s);
-      }
-      wk_call_response_free(&r);
     }
+    for (size_t at = 0; at < target_count && !failed; at += WK_CALL_MANY_MAX) {
+      wk_call_entry calls[WK_CALL_MANY_MAX];
+      wk_call_result results[WK_CALL_MANY_MAX];
+      size_t n = target_count - at < WK_CALL_MANY_MAX ? target_count - at : WK_CALL_MANY_MAX;
+      for (size_t i = 0; i < n; i++) calls[i] = (wk_call_entry){.address = targets[at + i], .path = path};
+      wk_call_many(calls, n, results);
+      for (size_t i = 0; i < n; i++) {
+        if (!failed) {
+          failed = !list_page(targets[at + i], &results[i], limit, out, &spans, &span_count, &complete, err);
+        }
+        wk_call_result_free(&results[i]);
+      }
+    }
+    free(targets);
     wk_directory_map_free(&map);
     if (failed) {
       free(spans);

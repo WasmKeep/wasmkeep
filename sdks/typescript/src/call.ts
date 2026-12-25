@@ -3,6 +3,7 @@
 // the call failing, not the callee's answer (that is in the status).
 
 import * as wkActors from "wasmkeep:actor/actors@0.2.0";
+import * as wkCalls from "wasmkeep:actor/calls@0.2.0";
 import { lossy, outcomeUnknown } from "./wire";
 
 export interface Reply {
@@ -16,9 +17,41 @@ export interface Reply {
  * the host's for a request that did not run. An answer of unknown outcome is
  * a call that failed, not the callee's refusal. */
 export function callKnown(...request: Parameters<typeof call>): ReturnType<typeof call> {
-  const r = call(...request);
+  return known(request[0], call(...request));
+}
+
+function known(address: string, r: ReturnType<typeof call>): ReturnType<typeof call> {
   if ("error" in r || r.reply.status === 200 || !outcomeUnknown(r.reply.headers)) return r;
-  return { error: `call to ${request[0]} answered ${r.reply.status} of unknown outcome: ${lossy(r.reply.body)}` };
+  return { error: `call to ${address} answered ${r.reply.status} of unknown outcome: ${lossy(r.reply.body)}` };
+}
+
+/** A GET of `path` from each actor (at most 16) at once: what
+ * {@link callKnown} gives for each, in order. */
+export function getMany(addresses: string[], path: string): ReturnType<typeof call>[] {
+  const request = { method: "GET", path, headers: [], body: new Uint8Array() };
+  return wkCalls.callMany(addresses.map((a) => [a, request])).map((r, i) => {
+    if (r.tag === "ok") return known(addresses[i], { reply: { status: r.val.status, body: r.val.body, headers: r.val.headers } });
+    const error = failure(addresses[i], r.val);
+    return { error: error ?? `call to ${addresses[i]} failed: ${r.val.tag}` };
+  });
+}
+
+/** A failed call's message, worded as in Rust; `undefined` for a case this
+ * SDK does not know. */
+function failure(address: string, e: { tag?: string; val?: string } | undefined): string | undefined {
+  switch (e?.tag) {
+    case "invalid-address":
+      return `invalid address ${address}: ${e.val ?? ""}`;
+    case "reentrant":
+      return `call to ${address} would re-enter an actor already in this call chain`;
+    case "too-large":
+      return `call to ${address}: body too large`;
+    case "timeout":
+      return `call to ${address} timed out`;
+    case "failed":
+      return `call to ${address} failed: ${e.val ?? ""}`;
+  }
+  return undefined;
 }
 
 /** `{ reply }` once the callee answered, or `{ error }` (text) if the call
@@ -34,21 +67,9 @@ export function call(
   try {
     r = wkActors.call(address, { method, path, headers, body });
   } catch (e) {
-    const p = (e as { payload?: { tag?: string; val?: string } }).payload;
-    switch (p?.tag) {
-      case "invalid-address":
-        return { error: `invalid address ${address}: ${p.val ?? ""}` };
-      case "reentrant":
-        return { error: `call to ${address} would re-enter an actor already in this call chain` };
-      case "too-large":
-        return { error: `call to ${address}: body too large` };
-      case "timeout":
-        return { error: `call to ${address} timed out` };
-      case "failed":
-        return { error: `call to ${address} failed: ${p.val ?? ""}` };
-      default:
-        throw e;
-    }
+    const error = failure(address, (e as { payload?: { tag?: string; val?: string } }).payload);
+    if (error === undefined) throw e;
+    return { error };
   }
   return { reply: { status: r.status, body: r.body, headers: r.headers } };
 }

@@ -96,7 +96,7 @@ def check(root):
     for gap, language, file in exceptions:
         if gap not in names:
             problems.append(f'sdks/gaps.txt: no gap is named {gap}')
-        if language not in TESTS or language == 'rust':
+        if language not in TESTS:
             problems.append(f'sdks/gaps.txt: {language} is not an SDK that can have a gap')
         if file not in files:
             problems.append(f'sdks/gaps.txt: there is no {file}-vectors.txt')

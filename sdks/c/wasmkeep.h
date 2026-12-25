@@ -208,6 +208,40 @@ void wk_call_response_free(wk_call_response *response);
 size_t wk_call_response_header_count(const wk_call_response *response);
 bool wk_call_response_header(const wk_call_response *response, size_t i, wk_bytes *name, wk_bytes *value);
 
+/* One call of wk_call_many. Zero every field you do not set. */
+typedef struct wk_call_entry {
+  const char *address;       /* "class/name" */
+  const char *method;        /* NULL: GET */
+  const char *path;          /* NULL: "/" */
+  const wk_header *headers;  /* `header_count` request headers */
+  size_t header_count;
+  const void *body;          /* `body_len` bytes */
+  size_t body_len;
+} wk_call_entry;
+
+/* What one call of wk_call_many gave: a response (ok), or why there is none.
+ * Free with wk_call_result_free. */
+typedef struct wk_call_result {
+  bool ok;
+  wk_call_response response;
+  /* When !ok: the kind, as wk_error_kind gives it for a call, and the host's
+   * words for invalid-address and failed (NUL-terminated); NULL when ok. */
+  const char *error_kind;
+  const char *error;
+} wk_call_result;
+
+/* The most calls of one wk_call_many. */
+#define WK_CALL_MANY_MAX 16
+
+/* Calls several actors at once and waits until all have answered, or the
+ * event's deadline for calls passed: out[i] is what wk_call_with_headers would
+ * give for calls[i]. One failing does not fail the others. A longer batch than
+ * WK_CALL_MANY_MAX starts no call: every entry failed. The bodies together,
+ * and the answers together, hold at most 16 MB. No order between the calls is
+ * promised. Free each out[i] with wk_call_result_free. */
+void wk_call_many(const wk_call_entry *calls, size_t count, wk_call_result *out);
+void wk_call_result_free(wk_call_result *result);
+
 /* --------------------------------------------------------------- HTTP */
 
 typedef struct wk_request {

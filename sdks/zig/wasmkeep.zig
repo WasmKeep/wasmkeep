@@ -286,6 +286,72 @@ pub fn call(address: [*:0]const u8, method: [*:0]const u8, path: [*:0]const u8, 
     return r;
 }
 
+/// One call of `callMany`.
+pub const CallEntry = struct {
+    /// "class/name", same tenant.
+    address: [*:0]const u8,
+    method: [*:0]const u8 = "GET",
+    path: [*:0]const u8 = "/",
+    headers: []const c.wk_header = &.{},
+    body: []const u8 = "",
+};
+
+/// What one call of `callMany` gave: a response, or why there is none
+/// (`errorKind`). Call `deinit` when done, in both cases.
+pub const CallResult = struct {
+    raw: c.wk_call_result,
+
+    /// Whether there is a response (a status, 404 or 500 included).
+    pub fn ok(self: *const CallResult) bool {
+        return self.raw.ok;
+    }
+
+    pub fn status(self: *const CallResult) u16 {
+        return self.raw.response.status;
+    }
+
+    pub fn body(self: *const CallResult) []const u8 {
+        return self.raw.response.body.ptr[0..self.raw.response.body.len];
+    }
+
+    /// Why there is no response, as `lastErrorKind` says it of a `call`;
+    /// null when there is one.
+    pub fn errorKind(self: *const CallResult) ?[]const u8 {
+        const kind = self.raw.error_kind orelse return null;
+        return std.mem.span(kind);
+    }
+
+    pub fn deinit(self: *CallResult) void {
+        c.wk_call_result_free(&self.raw);
+    }
+};
+
+/// Calls several actors at once and waits until all have answered, or the
+/// event's deadline for calls passed: `out[i]` (which must be as long as
+/// `calls`) is what `call` gives for `calls[i]`. One failing does not fail
+/// the others. At most 16 calls: a longer batch starts none, and every one
+/// failed. No order between them is promised. `deinit` each result.
+pub fn callMany(calls: []const CallEntry, out: []CallResult) void {
+    std.debug.assert(out.len == calls.len);
+    if (calls.len == 0) return;
+    const alloc = std.heap.c_allocator;
+    const raw = alloc.alloc(c.wk_call_entry, calls.len) catch @panic("out of memory");
+    defer alloc.free(raw);
+    const got = alloc.alloc(c.wk_call_result, calls.len) catch @panic("out of memory");
+    defer alloc.free(got);
+    for (calls, raw) |e, *into| into.* = .{
+        .address = e.address,
+        .method = e.method,
+        .path = e.path,
+        .headers = e.headers.ptr,
+        .header_count = e.headers.len,
+        .body = e.body.ptr,
+        .body_len = e.body.len,
+    };
+    c.wk_call_many(raw.ptr, raw.len, got.ptr);
+    for (got, out) |g, *into| into.* = .{ .raw = g };
+}
+
 // ---------------------------------------------------------------- HTTP
 
 pub const Request = struct {

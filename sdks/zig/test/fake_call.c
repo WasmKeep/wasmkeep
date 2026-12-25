@@ -27,6 +27,13 @@ void wk_call_response_free(wk_call_response *r) {
   memset(r, 0, sizeof *r);
 }
 
+void wk_call_many(const wk_call_entry *calls, size_t count, wk_call_result *out) {
+  memset(out, 0, count * sizeof *out);
+  for (size_t i = 0; i < count; i++)
+    out[i].ok = wk_call_with_headers(calls[i].address, "GET", "/", NULL, 0, NULL, 0, &out[i].response);
+}
+void wk_call_result_free(wk_call_result *r) { wk_call_response_free(&r->response); }
+
 /* The fake's answers carry no header. */
 size_t wk_call_response_header_count(const wk_call_response *r) {
   (void)r;

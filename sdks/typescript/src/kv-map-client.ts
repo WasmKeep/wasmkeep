@@ -1,6 +1,5 @@
 /** The key-value API on an explicitly reshardable map. */
-import { callKnown } from './call';
-import { actors, CallError } from './actors';
+import { callKnown, getMany } from './call';
 import { Reader, Writer, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, mergePages } from './wire';
 import { point } from './directory-state';
 import { Names, PREFIX, RETRY_FOR_MS, ShardError, HINT_HEADER, VERSION_HEADER, parseRefusal, coversOnce, num, bytes, getHi, end, type Route, type Bounds } from './shard-state';
@@ -159,9 +158,10 @@ export class MapClient {
                 const targets = [...new Set(io.entries().entries.map(e => targetOf(this.names, e.target)))], ranges: Bounds[] = [], pages: Uint8Array[][] = [];
                 let complete = true;
                 for (let i = 0; i < targets.length; i += 16)
-                    for (const r of actors.callMany(targets.slice(i, i + 16).map(t => [t, { method: 'GET', path }] as const))) {
-                        if (r instanceof CallError)
-                            throw new KvError('call', `listing a shard: ${r}`);
+                    for (const answer of getMany(targets.slice(i, i + 16), path)) {
+                        if ('error' in answer)
+                            throw new KvError('call', `listing a shard: ${answer.error}`);
+                        const r = answer.reply;
                         if (parseRefusal(r.status, r.body)) {
                             complete = false;
                             continue;

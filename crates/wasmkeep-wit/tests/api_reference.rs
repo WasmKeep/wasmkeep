@@ -509,10 +509,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "calls::call_many",
             "actors.callMany",
-            "gap:call-many",
-            "gap:call-many",
-            "gap:call-many",
-            "gap:call-many",
+            "actors.call_many",
+            "wasmkeep.CallMany",
+            "wk_call_many",
+            "wk.callMany",
         ],
     ),
     (
