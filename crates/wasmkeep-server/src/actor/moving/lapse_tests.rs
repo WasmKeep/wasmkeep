@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)] // test code
 
-use super::closing_slot_tests::fixture;
+use super::closing_slot_tests::{Fixture, fixture};
 use super::*;
 
 /// A take whose lease runs out while it reads the actor's alarm: the hold
@@ -111,4 +111,77 @@ async fn a_restarted_target_is_not_blamed_for_its_predecessors_failure() {
     assert_eq!(doubts("second"), (true, false));
     state.blame(&f.cluster, "b", Some("second".into()), true);
     assert_eq!(doubts("second"), (true, true));
+}
+
+/// Whether `f`'s actor holds a valid lease here.
+async fn held_here(f: &Fixture) -> bool {
+    f.mailboxes
+        .submit(&f.address, |s: &mut ActorState| {
+            Box::pin(async move { s.held.as_ref().is_some_and(Held::is_valid) })
+        })
+        .await
+        .unwrap()
+}
+
+/// A drain withdrawn while its hand-over flushes: the flush can take 20 s,
+/// and the actor then stays, its lease held, rather than be released to
+/// nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_withdrawn_during_a_hand_overs_flush_keeps_the_actor() {
+    let f = fixture().await;
+    let busy = f
+        .mailboxes
+        .submit(&f.address, |s: &mut ActorState| {
+            Box::pin(async move {
+                crate::actor::batched_state_tests::restored(s).await;
+                // A write to flush, and its replica busy.
+                let sql = "INSERT INTO t VALUES (1)";
+                s.db.as_mut().unwrap().exec(sql, &[]).unwrap();
+                s.batched_replica().unwrap().lock_owned().await
+            })
+        })
+        .await
+        .unwrap();
+    let job = loop {
+        // Again if the node's own refresh of its view, which finds no b,
+        // came before the job looked.
+        f.cluster.add_take_peer_for_tests("b");
+        f.cluster.set_draining_for_tests(true);
+        let keep = f.keep();
+        let job = tokio::spawn(
+            f.mailboxes
+                .submit_if_resident(&f.address, move |s: &mut ActorState| {
+                    Box::pin(async move { s.hand_over(keep).await })
+                }),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if !job.is_finished() {
+            break job; // flushing
+        }
+        let out = job.await.unwrap().unwrap();
+        assert!(matches!(out, drain::HandOver::Kept), "{out:?}");
+    };
+    f.cluster.set_draining_for_tests(false);
+    drop(busy);
+    let out = job.await.unwrap().unwrap();
+    assert!(matches!(out, drain::HandOver::Kept), "{out:?}");
+    assert!(held_here(&f).await);
+}
+
+/// A node told to stop while a move's job waits: the actor is not released
+/// to a take the process may not live to see answered; the stop releases it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_job_keeps_the_actor_if_the_node_stops() {
+    let f = fixture().await;
+    f.mailboxes
+        .submit(&f.address, |s: &mut ActorState| {
+            Box::pin(crate::actor::batched_state_tests::restored(s))
+        })
+        .await
+        .unwrap();
+    f.cluster.add_take_peer_for_tests("b");
+    f.cluster.begin_stop();
+    let out = f.move_out(7, &f.keep()).await;
+    assert!(matches!(out, MoveOut::Kept), "{out:?}");
+    assert!(held_here(&f).await);
 }

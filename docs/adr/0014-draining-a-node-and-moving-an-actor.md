@@ -40,6 +40,10 @@
 - Amended 2026-12-22 (0.18.0): a hand-over keeps its place in the actor's
   queue, so a long backlog no longer keeps a drain from ending.
   See "Amendment of 2026-12-22" at the end.
+- Amended 2026-12-24: a hand-over looks again, after its flush and right
+  before its release, whether the node still drains and has a peer to hand
+  to. A drain withdrawn during the flush (up to 20 s) released the actor
+  all the same, for nobody to take before its next event.
 - Date: 2026-11-05
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster)
 

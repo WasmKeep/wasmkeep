@@ -25,6 +25,10 @@
   not only in the owner's view ([below](#moving-a-resident-actor-the-owner-acts)).
 - Amended 2026-12-24: a node reads a move request again before it acts on
   it; see "Amendment of 2026-12-24" at the end.
+- Amended 2026-12-24: a take answers `held` only under a lease still valid
+  once it read the alarm; a parked actor has one move at a time; and a
+  node told to stop starts no release for a move; see "Second amendment of
+  2026-12-24" at the end.
 - Date: 2026-11-05
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster) (the part [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) left open)
 
@@ -493,3 +497,23 @@ sends it back to an ended request's target.
 `a_request_that_ended_does_not_take_the_actor_back`; the job's last read in
 `actor/moving/withdrawn_tests.rs`; the reads that fail in
 `cluster::tests::a_move_request_that_cannot_be_read_waits_and_is_said_once`.
+
+## Second amendment of 2026-12-24: what changed while a step waited
+
+- **The target's lease can run out during the take**, while it reads the
+  actor's alarm. The hold ended with it, so the take answers `503`, not
+  `held`: the sender asks again and, if that fails, keeps the alarm and the
+  request. Told `held`, it dropped both. The alarm was never lost, since its
+  entry stays in the bucket's index ([ADR 0009](0009-alarms-in-a-cluster.md))
+  and the target registered it too; but if the target did not come back, the
+  alarm waited for a sweep. A lease that runs out after the answer is the
+  loss of an owner like any other.
+- **A parked actor has one move at a time.** Two requests, or a request and
+  a rebalance, could find the same parked record. The second replaced where
+  the actor's events go, then found nothing to release and removed the
+  entry, while the first still waited for its target: an event arriving then
+  could take the actor back. The second now leaves it and is tried again.
+- **A node told to stop releases nothing for a move**: the process may be
+  gone before the target answered. The stop releases the actor.
+
+**Tests:** `actor/moving/lapse_tests.rs`.

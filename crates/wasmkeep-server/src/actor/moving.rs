@@ -735,8 +735,11 @@ async fn move_one(
         // to the target), release the record, close the sockets with 1012,
         // then ask the target to take it.
         if cluster.is_parked(&address) {
-            if cluster.can_take(&intent.target)
-                && cluster.move_stands(intent).await
+            // The target and this node looked at last: the read before it
+            // takes as long as the bucket does.
+            if cluster.move_stands(intent).await
+                && cluster.takes_actors()
+                && cluster.can_take(&intent.target)
                 && move_parked(inner, cluster, awaiting, &intent.target, &address)
                     .await
                     .0
@@ -1217,10 +1220,11 @@ async fn wait_for_closes_through_blinks(
 }
 
 /// Whether the move of `key` is still wanted: this node does not drain (its
-/// hand-over moves the actor then), and an operator's move still has a
+/// hand-over moves the actor then) nor stop (it releases the actor then, and
+/// may be gone before the target answered the take), and an operator's move still has a
 /// request to its target. A `rebalance/` key has none to withdraw.
 fn wanted(cluster: &Cluster, key: &str) -> bool {
-    !cluster.draining()
+    cluster.takes_actors()
         && (key.starts_with(REBALANCE) || cluster.moves().iter().any(|m| m.slot() == key))
 }
 

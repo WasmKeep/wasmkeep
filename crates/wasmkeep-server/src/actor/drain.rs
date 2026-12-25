@@ -191,6 +191,12 @@ impl ActorState {
             None => return HandOver::Busy,
         }
         let alarm = self.committed_alarm().await;
+        // Looked at again, last thing before the release, which cannot be
+        // undone: the flush can have taken its 20 s, and a drain withdrawn
+        // meanwhile, or a peer gone, would leave the actor to nobody.
+        if !cluster.draining() || cluster.chosen_peer(&self.address).is_none() {
+            return HandOver::Kept;
+        }
         // Every event before this job finished with its upload (a batched
         // hold's flushed above): nothing is left to replicate. Close the
         // instance and the database before giving the lease up.
