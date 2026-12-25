@@ -530,9 +530,10 @@ pub struct ServeLimits {
     /// The process's front reservations, shared between the apps it serves
     /// (ADR 0038, section 8); by default the first front's.
     pub front_reservations: Option<usize>,
-    /// With several apps, how long the public port stays closed for the
-    /// others once one of them has started
-    /// ([`crate::Supervisor::serve_apps`]).
+    /// How long a [`crate::Supervisor`] keeps the public port closed at
+    /// most: for a node that follows its app, until it has looked whether
+    /// the app was deleted; with several apps, for the others once one of
+    /// them has started.
     pub start_together: Duration,
 }
 
@@ -574,17 +575,40 @@ pub async fn serve_with(
     shutdown: impl Future<Output = ()>,
     limits: ServeLimits,
 ) -> Result<(), Error> {
-    let app = app.into();
-    if app
-        .actors
-        .as_ref()
-        .is_some_and(|a| a.cluster_tls().is_some())
-    {
-        return Err(Error::ClusterTls(
-            "a cluster listener is configured but not served".into(),
-        ));
-    }
-    serve_with_cluster(listener, None, app, shutdown, limits).await
+    let listener = std::future::ready(Ok(listener));
+    serve_one(listener, None, app.into(), shutdown, limits).await
+}
+
+/// [`serve_with`], or [`serve_with_cluster_listener`] if `cluster_listener` is given, the
+/// public port from when `listener` gives it ([`serve_served`]).
+pub(crate) async fn serve_one(
+    listener: impl Future<Output = Result<TcpListener, Error>>,
+    cluster_listener: Option<TcpListener>,
+    app: App,
+    shutdown: impl Future<Output = ()>,
+    limits: ServeLimits,
+) -> Result<(), Error> {
+    let tls = app.actors.as_ref().and_then(ActorService::cluster_tls);
+    let port = match (tls, cluster_listener) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(Error::ClusterTls(
+                "a cluster listener is configured but not served".into(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(Error::ClusterTls(
+                "no cluster listener configured for this node".into(),
+            ));
+        }
+        (Some(tls), Some(listener)) => Some(ClusterPort {
+            listener,
+            tls: tls.server_config().map_err(Error::ClusterTls)?,
+            pins: Arc::clone(tls.pins()),
+            handshake_timeout: CLUSTER_HANDSHAKE_TIMEOUT,
+        }),
+    };
+    serve_with_cluster(listener, port, app, shutdown, limits).await
 }
 
 /// [`serve_with`], and the cluster listener on `cluster_listener`: mutual
@@ -602,19 +626,15 @@ pub async fn serve_with_cluster_listener(
     shutdown: impl Future<Output = ()>,
     limits: ServeLimits,
 ) -> Result<(), Error> {
-    let app = app.into();
-    let Some(tls) = app.actors.as_ref().and_then(ActorService::cluster_tls) else {
-        return Err(Error::ClusterTls(
-            "no cluster listener configured for this node".into(),
-        ));
-    };
-    let port = ClusterPort {
-        listener: cluster_listener,
-        tls: tls.server_config().map_err(Error::ClusterTls)?,
-        pins: Arc::clone(tls.pins()),
-        handshake_timeout: CLUSTER_HANDSHAKE_TIMEOUT,
-    };
-    serve_with_cluster(listener, Some(port), app, shutdown, limits).await
+    let listener = std::future::ready(Ok(listener));
+    serve_one(
+        listener,
+        Some(cluster_listener),
+        app.into(),
+        shutdown,
+        limits,
+    )
+    .await
 }
 
 /// The cluster listener (ADR 0011): TLS 1.3 with a pinned client
@@ -720,17 +740,15 @@ fn cluster_serves(path: &str) -> bool {
 /// open connections finish (up to the grace period), then stops the
 /// actors.
 pub(crate) async fn serve_with_cluster(
-    listener: TcpListener,
+    listener: impl Future<Output = Result<TcpListener, Error>>,
     cluster: Option<ClusterPort>,
-    app: impl Into<App>,
+    mut app: App,
     shutdown: impl Future<Output = ()>,
     limits: ServeLimits,
 ) -> Result<(), Error> {
-    let mut app = app.into();
     if let Some(front) = app.front.as_mut() {
         front.wall = limits.front_wall;
     }
-    let listener = std::future::ready(Ok(listener));
     serve_served(listener, cluster, Served::One(app), shutdown, limits).await
 }
 

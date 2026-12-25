@@ -134,6 +134,9 @@
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not
   start holds the others up for 10 s at most
   ([retries at the balancer](../deploy/front-door.md#route-by-actor-recommended)).
+- **A node started with `serve --app` answers no first visitor with `503` either.** It opened its public
+  port a moment before it had looked in the bucket whether the app was deleted, and could run no actor
+  until then. It looks first, for 10 s at most.
 - A Zig handler that returned an error sent its name to the caller and logged nothing. The answer is
   `actor error`, as in the other SDKs, and the error is in the log.
 - A `content-type` added as a header in C, Zig and D is the response's only one; it was sent beside

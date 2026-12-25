@@ -191,7 +191,9 @@ impl Supervisor {
 
     /// Serves `app` on `listeners` until `stop()` resolves (`Ok(None)`),
     /// or until the app is deleted or its node id lost: then shuts down as
-    /// for a stop and returns why (`Ok(Some(why))`). `stop` is called once;
+    /// for a stop and returns why (`Ok(Some(why))`). The public port listens
+    /// once a node that follows its app has looked whether it was deleted
+    /// ([`ServeLimits::start_together`] at most). `stop` is called once;
     /// the metrics listener ends with this serving scope.
     pub async fn serve<F>(
         &self,
@@ -203,7 +205,23 @@ impl Supervisor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let public = listen(listeners.public, Port::Public)?;
+        // As with several apps ([`Self::serve_apps`]): a connection is refused until
+        // the first request for an actor can be served. At once for a node that
+        // follows no app, or has no cluster.
+        let (public, waits) = (listeners.public, app.actors.clone());
+        let public = async move {
+            if let Some(actors) = waits
+                && tokio::time::timeout(limits.start_together, actors.app_looked_up())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(
+                    "the bucket has not said yet whether the app was deleted; the public port \
+                     listens, and answers 503 for its actors until it has"
+                );
+            }
+            listen(public, Port::Public)
+        };
         let metrics = listeners
             .metrics
             .map(|m| listen(m, Port::Metrics))
@@ -250,13 +268,7 @@ impl Supervisor {
                 }
             }
         };
-        let served = match cluster {
-            Some(cluster) => {
-                crate::http::serve_with_cluster_listener(public, cluster, app, shutdown, limits)
-                    .await
-            }
-            None => crate::http::serve_with(public, app, shutdown, limits).await,
-        };
+        let served = crate::http::serve_one(public, cluster, app, shutdown, limits).await;
         metrics.shutdown().await;
         served?;
         Ok(lost

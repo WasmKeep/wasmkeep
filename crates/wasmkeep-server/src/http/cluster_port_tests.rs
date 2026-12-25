@@ -47,7 +47,7 @@ async fn start_app(
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let done = tokio::spawn(serve_with_cluster(
-        public,
+        std::future::ready(Ok(public)),
         Some(port),
         app,
         async {
