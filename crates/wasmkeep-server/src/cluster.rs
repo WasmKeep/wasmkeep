@@ -2848,6 +2848,24 @@ impl Cluster {
         {
             return false;
         }
+        self.drop_restore_request(intent).await;
+        true
+    }
+
+    /// Whether the restore request at `key` (an intent's key) has ended
+    /// ([`control::restore_request_ended`]), within one heartbeat read
+    /// attempt: it is asked with the actor held.
+    pub(crate) async fn restore_request_ended(&self, key: &str) -> Result<bool, String> {
+        control::restore_request_ended(&self.bounded_control(), key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes a restore request that has ended, and its staged database,
+    /// forgets it here and tells the other nodes.
+    pub(crate) async fn drop_restore_request(&self, intent: &control::RestoreIntent) {
+        use control::Keys as _;
+        let key = intent.key();
         // Delete the request before its data: a crash cannot leave an executable
         // request with missing data unless its durable marker already exists.
         if self.control_keys.delete(&key).await.is_ok() {
@@ -2863,7 +2881,6 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner())
             .push(intent.clone());
         let _ = control::announce(&self.control_keys, &self.change_token()).await;
-        true
     }
 
     /// Fail closed on an app tombstone, whole-app restore, or unreadable gate.

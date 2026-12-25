@@ -1297,6 +1297,84 @@ async fn a_restore_request_older_than_it_may_live_restores_nothing() {
     assert_eq!(read(a.addr, "aged").await, "2", "restored");
 }
 
+/// A node said how a request ended, and died before it deleted it: the next node drops
+/// the request and restores nothing over what was written since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_request_with_an_outcome_restores_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "told", 1).await;
+    let stage = actor_restore_stage(&store, "told").await;
+    let r = send(a.addr, "POST", "/actor/t/told/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let root = StateRoot::new("", "default", "default");
+    for (id, outcome) in [
+        ("2222222222222222", "absent"),
+        ("3333333333333333", "refused"),
+        ("4444444444444444", "conflict"),
+    ] {
+        let key = wasmkeep_cluster::control::checked_restore_key(&root, "t", "told", id).unwrap();
+        let said = Key::from(format!("{key}.{outcome}"));
+        store.put(&said, b"why".to_vec().into()).await.unwrap();
+        actor_restore_submit(&store, "told", id, &stage).await;
+        eventually("the request goes, and its database", async || {
+            store.head(&Key::from(key.clone())).await.is_err()
+                && store.head(&Key::from(format!("{key}.ltx"))).await.is_err()
+        })
+        .await;
+        let done = Key::from(format!("{key}.done"));
+        assert!(store.head(&done).await.is_err(), "{outcome}, then done");
+        let kept = store.get(&said).await.unwrap().bytes().await.unwrap();
+        assert_eq!(kept, "why", "{outcome}");
+        assert_eq!(read(a.addr, "told").await, "2", "{outcome}: restored");
+    }
+    // One that is pending is carried out all the same.
+    let key = actor_restore_submit(&store, "told", "5555555555555555", &stage).await;
+    actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(read(a.addr, "told").await, "1");
+}
+
+/// `a` holds the actor, and its replacement for a restore with `--if-head` stalls. The
+/// next node's own fence moves the head: it says "conflict", and is gone. What lands
+/// then is of an older generation than that fence, and on no chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_ended_as_a_conflict_does_not_land_later() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(30);
+    let node = async |id: &'static str, at: usize, store: &Arc<dyn ObjectStore>| {
+        node_with(id, dirs[at].path(), store, idle, "t", test_actor_wasm()).await
+    };
+    let a = node("a", 0, &seen).await;
+    super::deletes::write(a.addr, "asked", 1).await;
+    let mut stage = actor_restore_stage(&store, "asked").await;
+    let r = send(a.addr, "POST", "/actor/t/asked/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    stage.1.if_head = Some(head_of(&store, "asked").await);
+    flaky.strand_wal_puts.store(100, Ordering::SeqCst);
+    let id = "00000000000000d1";
+    let key = actor_restore_submit(&store, "asked", id, &stage).await;
+    let sent = async || flaky.strand_wal_puts.load(Ordering::SeqCst) < 100;
+    super::removal::within("the reset is sent", Duration::from_secs(30), sent).await;
+    drop(a);
+    let b = node("b", 1, &store).await;
+    let said = Key::from(format!("{key}.conflict"));
+    let told = async || store.head(&said).await.is_ok();
+    super::removal::within("the request ends", Duration::from_secs(30), told).await;
+    drop(b);
+    flaky.land_stranded.send_replace(true);
+    eventually("it lands", async || {
+        flaky.stranded_landed.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let c = node("c", 2, &store).await;
+    assert_eq!(read(c.addr, "asked").await, "2", "a conflict, and restored");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn actor_restore_retries_on_a_new_owner_after_upload_failure_and_moves() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

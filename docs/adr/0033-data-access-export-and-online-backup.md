@@ -1461,6 +1461,31 @@ exclusive-lock recovery rules. With no journal, it answers done only if
 receipts in this release; those move to 0.6.0.
 See [operation recovery](../operations.md).
 
+## Amendment of 2026-12-24, for 0.18.6: a restore that ended does not happen later
+
+A node that says how an `actor restore` ended may be gone right after, and so may the node
+that had begun the restore, with its replacement still on the way. Three rules, and one gap:
+
+- **A request that has ended is not carried out.** With the actor held, a node lists the
+  request's folder before it prepares the restore, and again right before the
+  replacement. With an outcome beside it, or without its key, the request is dropped.
+  So is one older than a request may live. Neither for one that the marker in the
+  actor's database answers.
+- **Before "refused", the history has a segment of the hold that says it.** A replacement
+  that lands after that is of a lower generation, on no chain.
+- **"Conflict" needs no such segment.** Let H be the head that the request names. A node
+  sends the replacement of such a request only if the head is H after its own fence. So
+  H is of that node's generation g, and the replacement goes to the place of H's
+  transaction + 1 in g: a segment's transaction is its head's + 1, always. A node says
+  "conflict" only of a head that is not H, and segments are created only where none is.
+  That head is either
+  - of g, after H: the place is taken, or was, and lies below the head of its own
+    generation; or
+  - of a later generation, by the fence of the node that says it or by a node after it:
+    the replacement is on no chain.
+- **The gap:** a "refused" that was sent, and lands after another node has taken the actor
+  and carried the request out, is still read by the command. 0.19 closes it.
+
 ## Amendment of 2026-12-24: the order in which a backup reads the app's markers
 
 A backup looks at four objects of the app before it lists the actors, once they are

@@ -73,6 +73,8 @@ impl ActorState {
 
 enum Restored {
     End(&'static str, String),
+    /// It had ended before this job: an outcome is beside it, or its key is gone.
+    Ended,
     Retry,
     Busy(Box<Prepared>),
 }
@@ -144,11 +146,26 @@ fn too_old(intent: &RestoreIntent) -> bool {
     !still_lives(intent.written_at_ms, now_ms(), RESTORE_TTL_MS)
 }
 
+/// Whether the request is too old, has ended meanwhile, or that cannot be read; `None`:
+/// it goes on. Another node may have ended it since this one listed it, and died before
+/// it deleted the key: whoever sent it was told that nothing was restored, and what the
+/// actor wrote since stays.
+async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
+    if too_old(intent) {
+        return Some(Restored::End("refused", TOO_OLD.into()));
+    }
+    match cluster.restore_request_ended(&intent.key()).await {
+        Ok(false) => None,
+        Ok(true) => Some(Restored::Ended),
+        Err(_) => Some(Restored::Retry),
+    }
+}
+
 impl ActorState {
     /// One pass of a restore request. Before a node says "refused", the history has a
     /// segment of its hold: a node that is gone may have sent the replacement, and one
-    /// that lands later is on no chain then ([`Self::fence`]). "Conflict" needs none:
-    /// such a node had compared the head, and left it as it was until the replacement.
+    /// that lands later is on no chain then ([`Self::fence`]). "Conflict" needs none
+    /// (ADR 0033, amendment of 2026-12-24 for 0.18.6).
     async fn operator_restore(
         &mut self,
         intent: RestoreIntent,
@@ -277,8 +294,10 @@ impl ActorState {
             let head = slot.lock().await.head();
             return Restored::End(outcome, format!("{}:{}", head.generation, head.txid));
         }
-        if too_old(&intent) {
-            return Restored::End("refused", TOO_OLD.into());
+        // Before any fence, which would be a write for nothing. Not for one that the
+        // marker answers, above. Asked again right before the reset.
+        if let Some(ended) = request_ends(&cluster, &intent).await {
+            return ended;
         }
         if let Some(prepared) = prepared {
             return self.finish_restore(intent, prepared, admission).await;
@@ -585,11 +604,11 @@ impl ActorState {
             }
             return Restored::Retry;
         }
-        if too_old(&intent) {
+        if let Some(ended) = request_ends(&cluster, &intent).await {
             if let Some(entry) = &fresh_entry {
                 let _ = cluster.delete_alarm_entry(&self.address, entry).await;
             }
-            return Restored::End("refused", TOO_OLD.into());
+            return ended;
         }
         self.end_capture_at_barrier().await;
         let mut replica = slot.lock().await;
@@ -781,6 +800,10 @@ async fn restore_one(
         match result {
             Ok(Restored::End(suffix, body)) => {
                 cluster.end_restore_request(&intent, suffix, body).await;
+                return false;
+            }
+            Ok(Restored::Ended) => {
+                cluster.drop_restore_request(&intent).await;
                 return false;
             }
             Ok(Restored::Busy(checked)) if attempt < 3 => {

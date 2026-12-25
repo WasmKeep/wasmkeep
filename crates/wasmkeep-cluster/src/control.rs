@@ -258,6 +258,28 @@ pub async fn delete_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, 
     Ok(outcome || !present)
 }
 
+/// The outcomes of an actor restore request, each a key beside it: `<id>.<outcome>`.
+pub const RESTORE_OUTCOMES: [&str; 5] = ["done", "conflict", "refused", "absent", "superseded"];
+
+/// Whether the actor restore request at `key` has ended, by one listing of
+/// its folder: an outcome is written beside it, or its key is gone (ended,
+/// expired, or taken back by its command).
+///
+/// # Errors
+///
+/// The listing's.
+pub async fn restore_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, BucketError> {
+    let folder = format!("{}/", key.rsplit_once('/').map_or("", |(f, _)| f));
+    let listed = keys.list_keys(&folder).await?;
+    let present = listed.iter().any(|(k, _)| k == key);
+    let outcome = listed.iter().any(|(k, _)| {
+        k.strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|suffix| RESTORE_OUTCOMES.contains(&suffix))
+    });
+    Ok(outcome || !present)
+}
+
 /// `<tenant>/<app>/deletes/<class>/<name hex>/<id>.<outcome>`, after
 /// `state/`.
 fn parse_outcome(rest: &str) -> bool {
