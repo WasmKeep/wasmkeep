@@ -829,6 +829,10 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 name,
             ))?;
             let local = wasmkeep_server::local_app_dir(&args.data_dir, tenant, name);
+            if args.node_id.is_some() {
+                wasmkeep_server::data_home::before_a_cluster(&local)
+                    .map_err(|why| anyhow::anyhow!(why))?;
+            }
             let (blob_epoch, witness_epoch) = rt
                 .block_on(app_ref.prepare_local_and_witness(&local))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1084,6 +1088,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         if let Some((_, seq)) = &follow {
             config.deploy_seq = *seq;
         }
+        // Without a cluster too: one process on an app's databases.
+        rt.block_on(wasmkeep_server::data_lock::hold_soon(
+            &args.data_dir,
+            &config.tenant,
+            &config.app,
+        ))?;
         // A cluster node checks the bucket's layout before it writes
         // anything there, even its heartbeat (ADR 0022).
         if let (Some(bucket), Some(cluster)) = (&args.bucket, config.cluster.as_mut()) {

@@ -19,6 +19,13 @@
   one is no longer read
   ([what to look for](../deploy/upgrading-to-0.19.md#names-that-start-with-wasmkeep_host_),
   [#992](https://github.com/WasmKeep/wasmkeep/pull/992)).
+- **A start with a cluster refuses a data directory that was served without one.** Up to
+  0.18 it took the directory over, but not all that was in it: files that actors had
+  stored stayed behind, an actor that nobody used soon could begin empty, and a bucket
+  that knew an app of that name as deleted, created again or restored had the directory
+  removed, the only copy of its data. Nothing there is touched now. A node that is in its
+  cluster already goes on
+  ([what to do](../deploy/upgrading-to-0.19.md#a-server-without-a-cluster-that-gets-a-bucket)).
 
 ### Added
 
@@ -37,8 +44,8 @@
   node's disk, and the bytes they take.
 - **`wasmkeep serve --project PATH` puts a project on one server without a bucket.**
   Copy `wasmkeep.toml` and the built components, and start it. The app's rules are the
-  file's, so a class without `access` is closed. The data goes on when you add a bucket
-  later ([One server](../deploy/single-node.md)).
+  file's, so a class without `access` is closed. With a bucket the app begins empty:
+  decide before there is data that matters ([One server](../deploy/single-node.md)).
 - **[Your first hour](../tutorials/first-actor.md)** replaces "Your first actor": one
   page from the download to a restored backup, in Rust or TypeScript, with nothing to
   clone. Every command on it is run nightly.
@@ -139,9 +146,10 @@
 - With several apps in one process, the ports open once the first app is ready, and
   another answers `503` until it is. Before, they opened with the last. A crashed node's
   wait for its earlier lease runs beside the compiling of its components.
-- `wasmkeep serve` locks its app's part of the data directory (`.locks/`) for as long as it
-  runs in a cluster. A second process on the same directory and app is refused after 5 s,
-  with the directory named.
+- `wasmkeep serve` and `wasmkeep dev` lock their app's part of the data directory
+  (`.locks/`) for as long as they run. A second process on the same directory and app is
+  refused after 5 s, with the directory named. Two servers of components without a project
+  file are one app, `default/default`: on one machine, give each its own `--data-dir`.
 - When every other node of the app stopped within a day, a starting node waits one
   heartbeat period (3 s) before it is ready.
 - `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy
@@ -153,8 +161,11 @@
   any more, though its rows stay in the bucket. Delete the actors they name first, or
   the whole app with `wasmkeep app delete`. `--accept-orphans` deletes one all the same:
   add it to a script that relies on that, or that deletes many ordinary actors, since
-  the command now reads each one first
+  the command now reads each one first, and refuses one that it cannot read
   ([deleting one actor](../cluster-operations.md#deleting-one-actor)).
+- **It also refuses an actor that it cannot read,** instead of a warning. A script that deletes actors
+  of an app encrypted in the bucket without `--secrets-key`, or with credentials that may not read, needs
+  `--accept-orphans`.
 - Every option of `wasmkeep --help` says what it does. About 30 of them, in `backup`,
   `feed`, `actor` and `deploy`, said nothing.
 - `wasmkeep new --lang rust` pins the SDK to its exact version (`=`). In a project you
@@ -389,3 +400,8 @@
   that moment was not in the bucket yet: ask again. Before, that write was gone after the restore.
 - `wasmkeep deploy --recreate` removes the mark of a deleted app with one request. If the app was deleted
   again at once, a repeated request could take the new mark away.
+- **A deploy whose list of required names, classes and rules is over 1 MiB is refused.** It was
+  published, no node could load it, and no deploy or rollback after it worked.
+- **A rollback can no longer end without its static files.** It took a collection that removed the old
+  version's manifest while the rollback ran, and another one right after it. The rollback is refused
+  then, and nothing changes.

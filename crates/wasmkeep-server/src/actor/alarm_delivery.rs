@@ -1155,7 +1155,8 @@ impl ActorState {
                         db.start_capture().map_err(|e| e.to_string())?;
                     }
                     db.set_meta(key, &value).map_err(|e| e.to_string())?;
-                    db.take_changes().map_err(|e| e.to_string())
+                    let changes = db.take_changes().map_err(|e| e.to_string())?;
+                    Ok::<_, String>((changes, db.captured_checksum()))
                 })();
                 (db, changes)
             })
@@ -1165,13 +1166,12 @@ impl ActorState {
             };
             self.db = Some(db);
             let shipped = match changes {
-                Ok(Some(changes)) => slot
+                Ok((changes, at)) => slot
                     .lock()
                     .await
-                    .ship(&changes)
+                    .ship_captured(changes.as_ref(), at)
                     .await
                     .map_err(|e| e.to_string()),
-                Ok(None) => Ok(()),
                 Err(e) => Err(e),
             };
             if let Err(e) = shipped {

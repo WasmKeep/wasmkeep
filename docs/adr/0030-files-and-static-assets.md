@@ -1407,6 +1407,12 @@ What this keeps, and why:
   read, whose version is kept.
 - **A rollback** writes no asset and takes no marker: it points
   `current` at a kept version, whose manifest was in use throughout.
+  (Amended on 2026-12-25. `current` names a copy since 0.19, and a late
+  DELETE may take the manifest it is made from (ADR 0012) before the
+  copy's is written; a collection in between found nobody that named the
+  assets. The copy's manifest is written first, and the other one is
+  looked for after that: if it is there, some manifest named the assets
+  at every moment; if not, the rollback is refused and changes nothing.)
 - **Two collectors at once** are harmless: both delete only what no
   manifest names, and a delete of a key already gone succeeds.
 

@@ -488,6 +488,22 @@ async fn faulty_with(
     (r, store)
 }
 
+/// Captured changes that cannot be shipped stop replication, whatever refused
+/// them, an error before their upload began included: the capture is used up,
+/// and the next one would find nothing.
+#[tokio::test]
+async fn captured_changes_refused_before_their_upload_stop_replication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = replica(dir.path()).await;
+    r.head.txid = u64::MAX; // no id is left for the next segment
+    let changes = changes(DbChecksum::from_value(7));
+    let refused = r
+        .ship_captured(Some(&changes), Some(changes.post_apply))
+        .await;
+    assert!(refused.is_err());
+    assert!(r.failed().is_some(), "the hold lives on: {refused:?}");
+}
+
 /// A segment upload that fails at once (a reset connection; the
 /// client's own retries spent) is sent again within the upload's
 /// deadline, not given up.

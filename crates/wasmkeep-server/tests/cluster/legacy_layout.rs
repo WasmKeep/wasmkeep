@@ -222,10 +222,11 @@ async fn deploys_and_starts_are_refused_while_a_migration_holds_the_prefix() {
 }
 
 /// A node joining a bucket with no state of its tenant, with databases of
-/// the layout before 0.4.0 from a single-node run: they are the only copy,
-/// so they move into its app's root (never aside), and it serves them.
+/// the layout before 0.4.0 from a single-node run: they are the only copy, so
+/// the start is refused and they stay where they are; without a cluster they
+/// move into the app's root, and are served.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_joining_with_single_node_data_keeps_it() {
+async fn single_node_data_of_before_0_4_does_not_join_a_cluster() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let data = tempfile::tempdir().unwrap();
     {
@@ -256,18 +257,13 @@ async fn a_node_joining_with_single_node_data_keeps_it() {
     }
     let b = keys(&store);
     assert!(!start_check(&b, "default").await.unwrap());
-    let a = node_with(
-        "a",
-        data.path(),
-        &store,
-        Duration::from_secs(60),
-        "t",
-        test_actor_wasm(),
-    )
-    .await;
-    settle().await;
-    assert!(!data.path().join("actors.pre-0.4").exists());
+    let why = super::data_home::joins(data.path(), &store).unwrap_err();
+    let old = data.path().join("actors/default");
+    assert!(why.contains(old.to_str().unwrap()), "{why}");
+    assert!(old.join("t").is_dir());
+    assert!(!data.path().join("state").exists());
+    let alone = super::data_home::node_of(data.path(), &store, true).await;
     assert!(data.path().join(test_dir("t")).is_dir());
-    let r = send_runnable(a.addr, "GET", "/actor/t/kept/durable", "").await;
+    let r = send_runnable(alone.addr, "GET", "/actor/t/kept/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
 }

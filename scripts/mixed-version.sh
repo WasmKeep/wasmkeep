@@ -1518,7 +1518,7 @@ old_node_returns() { # old_node_returns WHEN [BINARY]
   else
     pid[c]=
     if [ "$rc" != 0 ] && [ -n "$said" ]; then
-      pass "the $name node stopped itself after $secs s (exit $rc), on the $2: $said"
+      pass "the $name node stopped itself after $secs s (exit $rc): $said"
     else
       fail "the $name node exited with $rc after $secs s without the reason /$want/: $(tail -n +"$log_from" "$run/c.log" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"
     fi

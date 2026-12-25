@@ -756,3 +756,44 @@ upgrade, it can still delete an actor created since the answer.
 **Tests:** in `tests/cluster/deletes.rs`,
 `a_request_ended_as_absent_never_deletes_the_actor_created_since` and
 `a_request_that_cannot_be_read_again_waits`.
+
+## Amendment of 2026-12-25: a folder that may be the only copy
+
+A node removes its folder of an app (`<data-dir>/state/<tenant>/<app>`) when the bucket says
+that the app was deleted, created again or restored (section "Local files after
+`--recreate`"). That rests on the bucket having the data, or deciding about it. **An app
+served without a cluster has it nowhere else**: `serve --project`, a component or `--actor`
+alone, `--app` without `--node-id`. A cluster start over such a folder removed it when the
+bucket had one of those markers under the same name. Without a marker it left the actors'
+files behind (they are in the bucket or on the disk, never both), and took an actor nobody
+had used yet for a new one once its ended record was removed, or on another node.
+
+**Decision: a start with a cluster refuses such a folder** before it reads, writes or removes
+anything there, and names it. Moving the data into a bucket would be a command of its own.
+
+- **How it is known.** Each start leaves one word in the folder (`.served`): with a cluster,
+  a deployed version alone, alone, or alone after a cluster. The last start decides, since what
+  was written without a cluster is only there. After a cluster the refusal gives other advice:
+  the bucket has all but that, so the folder is moved away and the node restores. A folder with no actor's database or file in it is free for any
+  start.
+- **Without the word** (before 0.19) the folder is judged by what only a cluster's node leaves:
+  the spool of its files, made at every start, a database's `.replica`, or a copy that a
+  restore set aside. With one of them the node goes on as before, also one that ran alone once
+  and joined later. With none, the data counts as the only copy. A wrong guess then costs a refused start, and not the data.
+- **Nothing is removed from a folder served alone**, whatever a bucket says. A deployed version
+  served alone is the exception: its app's own delete, `--recreate` or restore still
+  removes its folder, but not data that was there before it.
+- **A removal is one rename**, to `.removing.<app>` beside the folder, then the files. One cut
+  short in the middle of the files would leave data without the word, the spool or a
+  `.replica`, and the next start would take it for the only copy. What a removal left goes at
+  the next start of that app there, under its lock.
+- **One process.** A start without a cluster takes the lock on the folder too (ADR 0020,
+  amendment of 2026-12-24), so a cluster start tried by hand beside it is refused.
+
+**What is left.** A server that got its bucket with 0.18 or before cannot be told from one that
+always had it: actors it has not used since are still only on its disk, as they were. And
+0.18 does not write the word: a folder served alone on 0.19, then with a cluster on 0.18, is
+refused when 0.19 comes back.
+
+**Tests:** `tests/cluster/data_home.rs` for both sides; with the binary and a bucket,
+`a_bucket_takes_no_data_that_a_project_left` in `crates/wasmkeep-cli/tests/serve_project.rs`.

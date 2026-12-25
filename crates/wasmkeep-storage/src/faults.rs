@@ -41,6 +41,8 @@ pub fn fail_next(point: &str) {
 /// thread), once: to hold an event at a known step while a test changes
 /// something around it. Points: `open` (opening an actor's database),
 /// `alarm_scan` (the startup scan for pending alarms, with a database open),
+/// `alarm_scan_read` (the same scan, every database read and none of its alarms
+/// armed yet),
 /// `returning:<step>` (as for [`fail_next`]), `statement` (a guest's, about to run),
 /// `commit` (a statement, right before SQLite commits it).
 pub fn delay_next(point: &str, delay: std::time::Duration) {

@@ -1,8 +1,8 @@
 //! `wasmkeep serve --project` (docs/deploy/single-node.md): a project file
 //! on one node without a bucket. Its rules, values, required names, front
 //! and assets as a deployed version has them; what one node cannot do
-//! refused; its data kept over a new version of the code,
-//! and when the app gets a bucket (that last one against a real S3
+//! refused; its data kept over a new version of the code, from a second process, and
+//! from a start with a bucket, which refuses it (that last one against a real S3
 //! API, skipped unless `WASMKEEP_TEST_S3_BUCKET` names a bucket).
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
@@ -272,11 +272,58 @@ fn a_new_version_keeps_the_data_and_runs_init_once() {
     drop(node);
 }
 
-/// The road from one server to a bucket: the app deployed, and the same
-/// data directory served with `--app` and `--bucket`. The data goes on, and
-/// is then in the bucket: another machine has it.
+/// Runs `wasmkeep serve` with `args` in `dir` until it gives up: what it said.
+fn refused(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+        .current_dir(dir)
+        .arg("serve")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{args:?} started");
+    let said = [out.stdout, out.stderr].concat();
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+/// A second process on a project's data directory waits a moment, and is refused.
 #[test]
-fn the_data_goes_on_when_a_bucket_is_added() {
+fn a_project_has_its_data_directory_for_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("wasmkeep.toml"),
+        format!("{APP}[classes.notes]\ncomponent = \"notes.wasm\"\naccess = \"open\"\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.wasm"), notes("v1")).unwrap();
+    let node = Node::start(dir, LOCAL);
+    let said = refused(dir, LOCAL);
+    assert!(said.contains("another process serves acme/shop"), "{said}");
+    assert!(said.contains(".wasmkeep/data"), "{said}");
+    assert_eq!(node.post("/actor/notes/a").1, "v1 inits=1 notes=1");
+    node.stop();
+}
+
+/// Every file under `dir`, with what it holds.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            let body = std::fs::read(&path).unwrap();
+            found.insert(path, body);
+        }
+    }
+    found
+}
+
+/// The app deployed to a bucket, and the project's data directory given to a start with
+/// it: refused, nothing there is touched, and the project goes on. With a directory of its
+/// own the app begins empty, and from then on its data is in the bucket.
+#[test]
+fn a_bucket_takes_no_data_that_a_project_left() {
     let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
         eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
         return;
@@ -297,7 +344,6 @@ fn the_data_goes_on_when_a_bucket_is_added() {
     let node = Node::start(dir, LOCAL);
     node.post("/actor/notes/a");
     assert_eq!(node.post("/actor/notes/a").1, "v1 inits=1 notes=2");
-    assert_eq!(node.post("/actor/notes/b").1, "v1 inits=1 notes=1");
     node.stop();
 
     let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
@@ -334,15 +380,34 @@ fn the_data_goes_on_when_a_bucket_is_added() {
         assert_eq!(node.addr, port);
         node
     };
-    let first = cluster("first", ".wasmkeep/data");
-    assert_eq!(first.get("/actor/notes/a").1, "v1 inits=1 notes=2");
-    assert_eq!(first.post("/actor/notes/a").1, "v1 inits=1 notes=3");
-    // Only read: its history goes to the bucket all the same.
-    assert_eq!(first.get("/actor/notes/b").1, "v1 inits=1 notes=1");
+    let left = files(&dir.join(".wasmkeep/data/state"));
+    let joins = [
+        "--app",
+        "acme/shop",
+        "--bucket",
+        &url,
+        "--listen",
+        "127.0.0.1:0",
+    ];
+    let id = ["--node-id", "first", "--advertise", "http://127.0.0.1:1"];
+    let plain = ["--cluster-plaintext", "accept"];
+    let said = refused(dir, &[&joins[..], &id, &plain].concat());
+    for word in ["state/acme/shop", "no bucket", "--project", "--data-dir"] {
+        assert!(said.contains(word), "{said}");
+    }
+    assert_eq!(files(&dir.join(".wasmkeep/data/state")), left);
+    let node = Node::start(dir, LOCAL);
+    assert_eq!(node.post("/actor/notes/a").1, "v1 inits=1 notes=3");
+    node.stop();
+
+    let first = cluster("first", "with-a-bucket");
+    assert_eq!(first.post("/actor/notes/a").1, "v1 inits=1 notes=1");
+    first.stop();
+    let first = cluster("first", "with-a-bucket");
+    assert_eq!(first.post("/actor/notes/a").1, "v1 inits=1 notes=2");
     first.stop();
     let second = cluster("second", "elsewhere");
-    assert_eq!(second.get("/actor/notes/a").1, "v1 inits=1 notes=3");
-    assert_eq!(second.get("/actor/notes/b").1, "v1 inits=1 notes=1");
+    assert_eq!(second.get("/actor/notes/a").1, "v1 inits=1 notes=2");
     second.stop();
 }
 

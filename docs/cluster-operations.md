@@ -727,10 +727,16 @@ they name is still there**, or has an `actor restore` that has not ended: withou
 them nobody finds that actor any more, though its rows stay in the bucket. Delete the actors they name first, or the whole app with
 `wasmkeep app delete`, which this does not concern. `--accept-orphans` deletes one all
 the same. To see what an actor is, the command first reads its newest state from the
-bucket, a few requests, unless that is over 16 MiB, which no directory is. A script
-that deletes thousands of ordinary actors saves the time and the traffic with
+bucket: a few requests for most, more for one that changed a lot since its last snapshot,
+which it says first. It stops reading at a database of 64 MiB, which no directory has. A
+script that deletes thousands of ordinary actors saves the time and the traffic with
 `--accept-orphans`. Of an app that is encrypted in the bucket it needs `--secrets-key` for
-that. Where it cannot read, it says that it did not check, and goes on.
+that. What it cannot read it refuses, too: try again, or delete the actor without the check
+with `--accept-orphans`.
+
+The check is one look before the delete is asked for. It does not see an actor that is
+created, or a restore that is asked for, after it: delete a map or a directory when nothing
+writes to it any more.
 
 Every node of the app reads the requests once per heartbeat (3 s):
 

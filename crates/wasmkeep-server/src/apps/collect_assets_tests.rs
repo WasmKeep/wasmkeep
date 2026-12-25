@@ -26,6 +26,8 @@ struct Bucket {
     deleted: Arc<Mutex<Vec<Path>>>,
     delete_landed: Arc<tokio::sync::Notify>,
     delete_resume: Arc<tokio::sync::Notify>,
+    // Holds the next write of a version's manifest before it lands (`listed`, `resume`).
+    pause_manifest: Arc<AtomicBool>,
     // Each read of the restore fence takes 3 s.
     slow_fence_read: Arc<AtomicBool>,
 }
@@ -62,6 +64,10 @@ impl Bucket {
 #[async_trait::async_trait]
 impl ObjectStore for Bucket {
     async fn put_opts(&self, p: &Path, b: PutPayload, o: PutOptions) -> Result<PutResult> {
+        if p.as_ref().ends_with("/manifest") && self.pause_manifest.swap(false, Ordering::SeqCst) {
+            self.listed.notify_one();
+            self.resume.notified().await;
+        }
         self.ages.lock().unwrap().remove(p);
         self.inner.put_opts(p, b, o).await
     }
@@ -455,6 +461,49 @@ async fn rollback_missing_index_refused_without_switching_current() {
         .unwrap();
     assert!(a.rollback(false).await.is_err());
     assert_eq!(a.current().await.unwrap(), before);
+}
+
+/// The manifest of the version a rollback goes back to is taken by a DELETE that lands
+/// late, before the rollback's own names the same assets. A collection in between finds
+/// nobody that names them: the rollback changes nothing, instead of an app without files.
+#[tokio::test]
+async fn a_rollback_whose_assets_nobody_named_for_a_while_changes_nothing() {
+    for taken in [true, false] {
+        let (s, a) = setup();
+        let runtime = crate::test_runtime();
+        let with = |assets| Changes {
+            assets,
+            ..Changes::default()
+        };
+        let first = a.deploy_changes(&runtime, with(Change::Set(bundle())));
+        let first = first.await.unwrap().current;
+        let second = a.deploy_changes(&runtime, with(Change::Remove)).await;
+        let second = second.unwrap().current;
+        s.pause_manifest.store(true, Ordering::SeqCst);
+        let back = a.clone();
+        let rollback = tokio::spawn(async move { back.rollback(false).await });
+        tokio::time::timeout(Duration::from_secs(5), s.listed.notified())
+            .await
+            .unwrap();
+        if taken {
+            s.delete(&a.manifest_path(&first.version)).await.unwrap();
+        }
+        let gone = a.collect_assets(Duration::ZERO).await.unwrap();
+        assert_eq!(gone, if taken { 2 } else { 0 });
+        s.resume.notify_one();
+        let done = rollback.await.unwrap();
+        let current = a.current().await.unwrap().unwrap();
+        if taken {
+            let why = done.unwrap_err().to_string();
+            assert!(why.contains("`current` was not changed"), "{why}");
+            assert_eq!(current, second);
+        } else {
+            assert_eq!(done.unwrap().current, current);
+            let manifest = a.manifest(&current.version).await.unwrap();
+            let index = a.read_assets_index(&manifest.assets.unwrap()).await;
+            assert!(index.is_ok());
+        }
+    }
 }
 
 #[tokio::test]

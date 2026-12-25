@@ -176,6 +176,55 @@ async fn an_alarm_set_before_a_crash_fires_exactly_once_after_restart() {
     assert_eq!(number(addr, "/attempts").await, 1, "fired more than once");
 }
 
+/// A node that starts again with the actor's alarm stored for in `stored` ms, held where
+/// its scan has read every database and armed nothing yet.
+async fn restarted_in_the_scan(data: &Path, stored: u64) -> (SocketAddr, oneshot::Sender<()>) {
+    {
+        let (addr, stop) = start(service(data, Duration::from_millis(50))).await;
+        ok(addr, "POST", &format!("/alarm?in={stored}")).await;
+        drop(stop);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    wasmkeep_storage::faults::hold_next("alarm_scan_read");
+    let started = start(service(data, Duration::from_secs(30))).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !wasmkeep_storage::faults::held("alarm_scan_read") {
+        assert!(Instant::now() < deadline, "the scan never ran");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    started
+}
+
+/// An alarm set while a node that just started still scans for the stored ones fires at
+/// its time: the scan read the actor before, and must not put the old time back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_set_during_the_start_scan_is_not_put_back_to_the_stored_time() {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _stop) = restarted_in_the_scan(data.path(), 60_000).await;
+    ok(addr, "POST", "/alarm?in=700").await;
+    // The event has ended, its alarm registered: the next one runs after it.
+    assert_ne!(call(addr, "GET", "/alarm").await.1, "none");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    wasmkeep_storage::faults::release("alarm_scan_read");
+    // The actor is left alone: the end of any event of it registers its alarm again.
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert_eq!(number(addr, "/fired").await, 1);
+}
+
+/// Nor does the scan wake an actor that was deleted meanwhile, which would create it
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_deleted_during_the_start_scan_is_not_brought_back() {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _stop) = restarted_in_the_scan(data.path(), 1_500).await;
+    ok(addr, "POST", "/delete").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(databases(data.path()), Vec::<std::path::PathBuf>::new());
+    wasmkeep_storage::faults::release("alarm_scan_read");
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert_eq!(databases(data.path()), Vec::<std::path::PathBuf>::new());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_without_alarms_leaves_a_due_alarm_pending_for_a_normal_node() {
     let data = tempfile::tempdir().unwrap();

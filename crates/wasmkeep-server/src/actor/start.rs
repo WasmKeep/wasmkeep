@@ -85,9 +85,21 @@ impl ActorService {
         // This process alone in the app's part of the data directory, before any file
         // there is read and before the node lease is written; for as long as it lives.
         let mut cluster_config = config.cluster.clone();
+        let held = crate::data_lock::hold(&config.storage.data_dir, root.tenant(), root.app())?;
+        let app_dir = config
+            .storage
+            .data_dir
+            .join(root.local_root(wasmkeep_storage::encode_segment));
+        crate::data_home::finish_removal(&app_dir);
+        // Data that never was in a bucket stays as it is, and this start does not go on.
         if let Some(c) = &mut cluster_config {
-            let data_dir = &config.storage.data_dir;
-            c.data_dir_held = crate::data_lock::hold(data_dir, root.tenant(), root.app())?;
+            c.data_dir_held = held;
+            crate::data_home::before_a_cluster(&app_dir).map_err(Error::LocalLayout)?;
+            if !c.migrated {
+                let bare = root.bare_local(wasmkeep_storage::encode_segment);
+                crate::data_home::bare_before_a_cluster(&config.storage.data_dir.join(bare))
+                    .map_err(Error::LocalLayout)?;
+            }
         }
         // The data directory's marker first: a layout written by a later
         // version refuses the start before anything reads it.
@@ -98,6 +110,14 @@ impl ActorService {
             &config.storage.data_dir,
             &root,
             config.cluster.as_ref().is_some_and(|c| c.migrated),
+        )?;
+        crate::data_home::mark(
+            &app_dir,
+            match &config.cluster {
+                Some(_) => crate::data_home::Home::Cluster,
+                None if config.deploy_seq > 0 => crate::data_home::Home::Deployed,
+                None => crate::data_home::Home::Alone,
+            },
         )?;
         let cluster = match &cluster_config {
             Some(c) => Some(Cluster::new(c, &root)?),
@@ -611,7 +631,9 @@ impl ActorService {
             return Ok(service);
         }
         let known = Arc::clone(&service.inner.classes);
+        alarms.scan_begins();
         tokio::spawn(async move {
+            let mut stored = Vec::new();
             match tokio::task::spawn_blocking(move || storage.pending_alarms()).await {
                 Ok(Ok(pending)) => {
                     for e in &pending.skipped {
@@ -623,13 +645,14 @@ impl ActorService {
                             continue;
                         }
                         if let Ok(address) = ActorAddress::new(t, class, name) {
-                            alarms.set(address, at);
+                            stored.push((address, at));
                         }
                     }
                 }
                 Ok(Err(e)) => tracing::warn!(error = %e, "scanning for pending alarms failed"),
                 Err(e) => tracing::warn!(error = %e, "alarm scan task failed"),
             }
+            alarms.scanned(stored);
         });
 
         Ok(service)

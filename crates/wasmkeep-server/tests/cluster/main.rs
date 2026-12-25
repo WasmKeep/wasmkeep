@@ -98,6 +98,8 @@ mod change_marker;
 mod channels;
 #[path = "connect.rs"]
 mod connect;
+#[path = "data_home.rs"]
+mod data_home;
 #[path = "deletes.rs"]
 mod deletes;
 #[path = "deploys.rs"]
@@ -375,6 +377,14 @@ async fn after_stopped(data: &Path) {
             .expect("the stopped node's server task")
             .expect("the stopped node's server");
     }
+}
+
+/// Makes `data`, of a node that ran alone, that of one that has joined a cluster with a
+/// version before 0.19, which took it as it was: no mark, and the spool of a cluster's node.
+fn joined_before_0_19(data: &Path) {
+    let local = wasmkeep_server::local_app_dir(data, "default", "default");
+    let _ = std::fs::remove_file(local.join(".served"));
+    std::fs::create_dir_all(local.join(".blob-spool")).unwrap();
 }
 
 /// How many servers stopped on `data` a node started there would still

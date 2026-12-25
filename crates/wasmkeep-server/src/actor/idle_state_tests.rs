@@ -527,3 +527,95 @@ async fn a_batched_hold_takes_its_idle_snapshot_at_its_barrier() {
     assert!(idle_snapshots_counted("created") > created);
     f.mailboxes.hibernate(&address);
 }
+
+/// Polls `f` at most `polls` times, then drops it: `None`, cut.
+async fn cut_at<F: std::future::Future>(polls: usize, f: F) -> Option<F::Output> {
+    let (mut f, mut left) = (Box::pin(f), polls);
+    std::future::poll_fn(move |cx| {
+        if left == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        left -= 1;
+        f.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// A strict event's flush cut at each of its steps in turn, up to the one
+/// that lets it end. At the event's end the bucket has every commit the
+/// database shows, or the hold is given up: a capture that a cut lost is
+/// never taken for nothing to ship.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_flush_cut_at_any_step_ships_its_commit_or_gives_the_hold_up() {
+    let f = fixture().await;
+    let wasm = super::admission_tests::guests::build_guest("tests/guests/test-actor", "test_actor");
+    let (mut given_up, mut kept) = (0, 0);
+    let mut whole = false;
+    for round in 0..200 {
+        // How many steps a flush takes depends on the machine: a step whose work is
+        // done at once is none. So the cuts go round until each kind was seen.
+        let polls = 1 + round % 6;
+        let address = ActorAddress::new("t", "c", format!("cut-{round}")).unwrap();
+        let wasm = wasm.clone();
+        let (ended, held, shown, head) = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    let component = s.runtime.compile(&wasm).unwrap();
+                    let mut class = ActorClass::clone(&s.class);
+                    class.pre = super::classes::actor_linker(&s.runtime)
+                        .unwrap()
+                        .instantiate_pre(&component)
+                        .unwrap();
+                    class.writes = crate::apps::Writes::Strict;
+                    s.class = Arc::new(class);
+                    restored_strict(s, true).await;
+                    s.prepare().await.unwrap().unwrap();
+                    let host = s.live.as_mut().unwrap().store.data_mut();
+                    host.with_db(|db| db.exec("INSERT INTO t VALUES (1)", &[]))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    // The capture's answer comes late, so one step always waits for it:
+                    // a fast worker otherwise has it ready, and no cut loses one.
+                    super::state::CAPTURE_HOLD_MS.store(20, std::sync::atomic::Ordering::SeqCst);
+                    let flushed = cut_at(polls, host.flush_untimed()).await;
+                    super::state::CAPTURE_HOLD_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(flushed) = &flushed {
+                        assert!(matches!(flushed, Ok(Ok(()))), "{flushed:?}");
+                    }
+                    s.finish_event(flushed.is_none()).await;
+                    let slot = s.replica().cloned();
+                    let head = match &slot {
+                        Some(r) => Some(r.lock().await.captured()),
+                        None => None,
+                    };
+                    let shown = s.db_at().run(|db| db.captured_checksum()).await;
+                    (
+                        flushed.is_some(),
+                        s.held.is_some(),
+                        shown.unwrap().flatten(),
+                        head,
+                    )
+                })
+            })
+            .await
+            .unwrap();
+        if held {
+            let (_, sum) = head.unwrap();
+            assert_eq!(shown, Some(sum), "cut at {polls}: a commit in no segment");
+            kept += 1;
+        } else {
+            given_up += 1;
+        }
+        f.mailboxes.hibernate(&address);
+        if ended {
+            assert!(held, "a flush that ended gave the hold up");
+            whole = true;
+        }
+        if round >= 5 && whole && given_up > 0 {
+            return;
+        }
+    }
+    panic!("a flush that ended: {whole}; {kept} kept, {given_up} given up");
+}

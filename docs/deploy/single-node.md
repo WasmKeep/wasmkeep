@@ -3,8 +3,9 @@
 WasmKeep on one Linux machine, behind a reverse proxy that terminates TLS,
 run by systemd. This is the right setup for most projects: one node serves
 thousands of requests per second (see [benchmarks](../benchmarks.md)). It needs
-no bucket (from 0.19); adding one later gives it continuous off-machine copies, and keeps
-the data you have ([step 5](#5-add-a-bucket)).
+no bucket (from 0.19). **Decide before there is data that matters**: a bucket gives
+continuous off-machine copies, and the data of a server without one does not move
+into it ([step 5](#5-start-with-a-bucket)).
 
 This page serves the project of [your first hour](../tutorials/first-actor.md),
 `my-team/hits`. Your own `wasmkeep.toml` takes its place.
@@ -270,7 +271,11 @@ Ports other protocols use (mail on 25, 465 and 587, SSH, FTP and the rest
 of the list browsers block) are refused too; `--allow-outbound-port 587`
 opens one, for a mail relay your actors call over HTTP.
 
-## 5. Add a bucket
+## 5. Start with a bucket
+
+For a new app, or one whose data you can leave behind: **with a bucket the app begins
+empty**, whatever it holds without one. A command that moves the data of a server into a
+bucket is not there yet.
 
 A snapshot (step 6) is as old as its last run. With an S3-compatible bucket
 (AWS S3, Cloudflare R2, MinIO: [what it must do](buckets.md)), the node uploads
@@ -284,8 +289,7 @@ From the project's directory, with the bucket's `AWS_*` variables set:
 wasmkeep deploy --bucket s3://my-bucket/wasmkeep
 ```
 
-In the unit, put these lines in the place of `--project`, and keep the same
-`--data-dir`:
+In the unit, put these lines in the place of `--project`:
 
 ```text
   --app my-team/hits --bucket s3://my-bucket/wasmkeep \
@@ -293,9 +297,12 @@ In the unit, put these lines in the place of `--project`, and keep the same
   --cluster-listen 127.0.0.1:7443 --cluster-advertise https://127.0.0.1:7443 \
 ```
 
-The data goes on where it was. **An actor's data reaches the bucket when the
-actor is next used**, not at the start: keep the disk and the snapshots until
-the actors that matter have each had a request or an alarm.
+**If `--data-dir` holds data from `--project`, the start is refused**, names the directory
+and changes nothing in it. Put `--project` back to go on with that data, or give the app
+a data directory of its own (made as in step 1, and added to `ReadWritePaths`), where it
+begins empty. The same holds for every app that was served
+without a cluster, by a component or `--actor` alone, or with `--app` and no
+`--node-id`, also before 0.19.
 
 With `--node-id`, a start also checks its node id in the bucket before it
 listens, for up to 15 s: all of it the first time or after a crash, and

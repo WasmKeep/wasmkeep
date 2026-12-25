@@ -9,13 +9,10 @@ upgrading page of the release you move to says
 [0.19](deploy/upgrading-to-0.19.md)):
 it is the rule for that release, and this page does not override it.
 
-- **From 0.18 to 0.19.0, which is not released yet**, with each app finalized
-  at 0.18 first. [Upgrading to 0.19](deploy/upgrading-to-0.19.md) says what to
-  change before the first node, and what differs while both versions run. Until
-  every node runs 0.19, stopped ones included, restore no single actor, with a
-  0.18 command either. The page will say whether nodes can be upgraded one at a
-  time once the [mixed-version check](releasing.md#the-mixed-version-check) has
-  passed; until it does, stop every node.
+- **From 0.18.6 to 0.19: one node at a time**, with each app finalized at 0.18 first.
+  [Upgrading to 0.19](deploy/upgrading-to-0.19.md) has the order, what to change before the
+  first node, and how to go back. Until every node runs 0.19, stopped ones included, restore no
+  single actor, with a 0.18 command either.
 - **From 0.17.6 to 0.18: one node at a time, or stop every node**, with each
   app finalized at 0.17 first. Some settings and apps that work on 0.17 stop
   working: [upgrading to 0.18](deploy/upgrading-to-0.18.md) says how to find

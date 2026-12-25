@@ -3805,3 +3805,93 @@ pub(crate) fn wait_applies_its_own_landed_outcome(wait: Wait) -> Outcome {
         w.outcome
     })
 }
+
+/// What the strict model of [`simulate_cut_captures`] met.
+#[derive(Debug, Default)]
+pub(crate) struct CutCaptures {
+    /// Events cut before the capture, between it and its delivery, and
+    /// while its upload is on its way.
+    pub(crate) cuts: [u64; 3],
+    pub(crate) flushes: u64,
+    pub(crate) given_up: u64,
+    pub(crate) violations: BTreeSet<Violation>,
+}
+
+/// Strict events cut at each step of their flush, then flushes of events that
+/// write nothing. A capture moves the captured position on; cut before its
+/// result is in hand, it is in no upload, and the next capture finds nothing.
+/// `compared`: that nothing means nothing only while the captured database is
+/// the head's (`Replica::ship_captured`), else the hold is given up.
+pub(crate) fn simulate_cut_captures(seed: u64, compared: bool) -> CutCaptures {
+    Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(async {
+        let mut w = World::new(seed, Switch::Safe, false);
+        let mut met = CutCaptures::default();
+        let a = 0;
+        for _ in 0..40 {
+            if w.actors[a].hold.is_none() {
+                w.acquire(a);
+                // Anchored in this hold before a read-only promise
+                // ([`World::request_flush`]).
+                w.commit(a, None);
+                w.flush(a).await;
+            }
+            if w.actors[a].hold.is_none() {
+                w.advance(1).await;
+                continue;
+            }
+            if w.rng.below(3) > 0 {
+                w.commit(a, None);
+                let step = w.rng.below(4) as usize;
+                if let Some(n) = met.cuts.get_mut(step) {
+                    *n += 1;
+                }
+                match step {
+                    1 => {
+                        // Captured by the database's worker, for nobody.
+                        let h = w.actors[a].hold.as_mut().unwrap();
+                        let lost = h.pending.pop().unwrap();
+                        h.captured_db = lost.db;
+                    }
+                    2 => {
+                        // Cut with its upload under way: replication stops.
+                        w.capture(a);
+                        w.drop_hold(a, false);
+                        met.given_up += 1;
+                    }
+                    // Cut before the capture, or not at all: the event's end
+                    // captures and waits for the upload.
+                    _ => {
+                        w.flush(a).await;
+                    }
+                }
+            }
+            // The event's end, or a flush of a later event that writes nothing.
+            let Some(h) = &w.actors[a].hold else {
+                continue;
+            };
+            if !h.pending.is_empty() || !h.flights.is_empty() {
+                w.advance(1).await;
+                continue;
+            }
+            if compared && h.captured_db != h.acknowledged {
+                w.drop_hold(a, false);
+                met.given_up += 1;
+                continue;
+            }
+            let shown = h.local.clone();
+            w.promise(a, &shown);
+            met.flushes += 1;
+            // A failover now and then: what was promised is in the bucket.
+            if w.rng.below(4) == 0 {
+                w.crash_node(a);
+            }
+            w.check();
+            w.advance(1).await;
+        }
+        w.drop_hold(a, false);
+        w.advance(100).await;
+        w.check();
+        met.violations = w.outcome.violations.clone();
+        met
+    })
+}

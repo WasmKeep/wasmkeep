@@ -1,7 +1,7 @@
-//! The lock a node takes on its app's part of the data directory, for as long as its
-//! process lives (ADR 0020, amendment of 2026-12-24).
+//! The lock a process takes on its app's part of the data directory, for as long as it
+//! lives (ADR 0020, amendment of 2026-12-24), with a bucket or without one.
 //!
-//! A predecessor whose lease says that its stop was complete sends nothing more to the
+//! In a cluster, a predecessor whose lease says that its stop was complete sends nothing more to the
 //! bucket, but its process may still be ending. The lock keeps the two apart on the disk.
 //! It says nothing about who owns an actor: that is the leases'. It is never given back:
 //! the kernel does, when the process is gone.
@@ -57,8 +57,8 @@ pub fn hold(data_dir: &Path, tenant: &str, app: &str) -> io::Result<bool> {
             tracing::warn!(
                 path = %at.display(),
                 error = %e,
-                "the data directory cannot be locked: a restart of this node waits until its \
-                 earlier lease is ttl plus grace old"
+                "the data directory cannot be locked: do not start a second process on it. A \
+                 restart of a cluster's node waits until its earlier lease is ttl plus grace old"
             );
             None
         }

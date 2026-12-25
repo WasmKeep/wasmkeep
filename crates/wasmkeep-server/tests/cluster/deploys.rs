@@ -571,6 +571,41 @@ async fn a_version_carries_its_access_rules_and_configuration() {
     assert_eq!(raw, format!("{} {} 3\n", v3.version, v3.seq));
 }
 
+/// A version's manifest that no node would read is refused before anything is written:
+/// published, it would leave the app without a version that loads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_that_no_node_reads_is_never_written() {
+    use futures_util::TryStreamExt as _;
+    use wasmkeep_server::apps::Changes;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    let names = |from: usize, to: usize| -> std::collections::BTreeSet<String> {
+        (from..to).map(|n| format!("N{n:0>99}")).collect()
+    };
+    let deploy = async |requires| {
+        let changes = Changes {
+            classes: Some(vec![("c".into(), counter_wasm().to_vec())]),
+            requires: vec![("c".into(), requires)],
+            ..Changes::default()
+        };
+        app.deploy_changes(&rt, changes).await
+    };
+    let keys = async || {
+        let listed = store.list(None).map_ok(|o| o.location.to_string());
+        listed.try_collect::<Vec<_>>().await.unwrap()
+    };
+    let refused = deploy(names(0, 11_000)).await.unwrap_err().to_string();
+    assert!(refused.contains("1 MiB"), "{refused}");
+    assert_eq!(keys().await, Vec::<String>::new());
+    // One that a node reads, and then too many again.
+    let first = deploy(names(0, 9_000)).await.unwrap().current;
+    let before = keys().await;
+    assert!(deploy(names(0, 11_000)).await.is_err());
+    assert_eq!(keys().await, before);
+    assert_eq!(app.current().await.unwrap(), Some(first));
+}
+
 /// ADR 0016: the names a class requires travel with its version, are kept
 /// by a deploy that does not name them, removed with `CLASS=`, and listed
 /// in what a deploy changed.

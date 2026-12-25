@@ -862,10 +862,13 @@ impl AppRef {
         &self,
         local: &std::path::Path,
     ) -> Result<(String, WitnessEpoch), DeployError> {
+        // One that a process did not live to finish.
+        crate::data_home::finish_removal(local);
         let remove = |why: &str| {
             if local.exists() {
+                crate::data_home::before_removal(local, why).map_err(DeployError::Local)?;
                 tracing::warn!(dir = %local.display(), "{why}: removing this node's local files of the app");
-                std::fs::remove_dir_all(local)
+                crate::data_home::remove(local)
                     .map_err(|e| DeployError::Bucket(format!("removing {}: {e}", local.display())))
             } else {
                 Ok(())
