@@ -146,7 +146,9 @@ export interface ActorDefinition {
   /** The alarm fired. Throwing retries it with backoff. */
   alarm?(): void;
   websocket?: {
-    /** A client connected. Return false (or throw) to refuse it. */
+    /** A client connected. Return false (or throw) to refuse it. Without
+     * it, connections are accepted when there is a `message` hook, and
+     * refused otherwise. */
     open?(conn: ConnId, path: string): boolean | void;
     message?(conn: ConnId, data: string | Uint8Array): void;
     close?(conn: ConnId, code: number, reason: string): void;
@@ -179,9 +181,11 @@ export function exportsFor(definition: ActorDefinition) {
       }
     },
     onWebsocketOpen(conn: bigint, path: string): void {
+      const { open, message } = definition.websocket ?? {};
+      if (!open && !message) throw "this actor takes no WebSockets";
       let accepted: boolean | void = true;
       try {
-        accepted = definition.websocket?.open ? definition.websocket.open(conn, path) : true;
+        if (open) accepted = definition.websocket!.open!(conn, path);
       } catch (e) {
         throw failed(e);
       }

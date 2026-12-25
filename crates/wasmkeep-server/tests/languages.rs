@@ -1,6 +1,7 @@
 //! The counter contract every supported language must pass (see
 //! docs/languages.md): the same black-box test, against the same HTTP API,
-//! whatever language the actor is written in.
+//! whatever language the actor is written in. And the behaviour script: a
+//! list of requests with the answers every SDK must give ([`behaviour`]).
 //!
 //! Rust always runs (it is built here). Other languages run when their
 //! component has been built (`examples/<lang>-counter`, see each README);
@@ -11,15 +12,19 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::Message;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
-use wasmkeep_server::{ActorConfig, ActorService};
+use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
 
 #[path = "support/guests.rs"]
 mod guests;
@@ -50,6 +55,11 @@ impl Server {
 }
 
 async fn start(data: &Path, wasm: &[u8]) -> Server {
+    start_with(data, &[("counter", wasm)]).await
+}
+
+/// [`start`], with these classes; they may call servers on loopback.
+async fn start_with(data: &Path, classes: &[(&str, &[u8])]) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
         // What is asked here is what an SDK answers, not how fast: 2,000 queries in one
@@ -58,15 +68,17 @@ async fn start(data: &Path, wasm: &[u8]) -> Server {
         ..RuntimeConfig::default()
     })
     .unwrap();
-    let component = guests::compile(&runtime, wasm);
     let mut config = ActorConfig::new(data);
+    config.egress = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
     config.mailbox.idle_timeout = Duration::from_millis(100);
-    let service = ActorService::new(
-        runtime,
-        config,
-        vec![("counter".into(), component, wasm.to_vec())],
-    )
-    .unwrap();
+    let classes = classes
+        .iter()
+        .map(|(class, wasm)| {
+            let component = guests::compile(&runtime, wasm);
+            ((*class).into(), component, wasm.to_vec())
+        })
+        .collect();
+    let service = ActorService::new(runtime, config, classes).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -81,24 +93,69 @@ async fn start(data: &Path, wasm: &[u8]) -> Server {
     }
 }
 
-async fn send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
+/// An answer, its header names in lower case, in order.
+#[derive(Debug)]
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    /// Every value of the header.
+    fn all(&self, name: &str) -> Vec<&str> {
+        let same = self.headers.iter().filter(|(n, _)| n == name);
+        same.map(|(_, v)| v.as_str()).collect()
+    }
+}
+
+/// Sends a request with these header lines and this body.
+async fn ask(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8]) -> Answer {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: t\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     );
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await.unwrap();
-    let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
-    let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-    // Plain or one chunk.
-    let body = match body.split_once("\r\n") {
-        Some((size, rest)) if usize::from_str_radix(size.trim(), 16).is_ok() => {
-            rest.split("\r\n").next().unwrap_or("")
-        }
-        _ => body,
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(raw[..split].to_vec()).unwrap();
+    let headers = head.lines().skip(1).map(|line| {
+        let (name, value) = line.split_once(':').unwrap();
+        (name.to_ascii_lowercase(), value.trim().to_owned())
+    });
+    let mut answer = Answer {
+        status: head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        headers: headers.collect(),
+        body: raw[split + 4..].to_vec(),
     };
-    (status, body.trim().to_owned())
+    if answer.all("transfer-encoding") == ["chunked"] {
+        answer.body = unchunked(&answer.body);
+    }
+    answer
+}
+
+/// The body of these chunks.
+fn unchunked(mut rest: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    loop {
+        let line = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size = std::str::from_utf8(&rest[..line]).unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        if size == 0 {
+            return body;
+        }
+        body.extend_from_slice(&rest[line + 2..][..size]);
+        rest = &rest[line + 2 + size + 2..];
+    }
+}
+
+async fn send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
+    let answer = ask(addr, method, path, "", b"").await;
+    let body = String::from_utf8(answer.body).unwrap();
+    (answer.status, body.trim().to_owned())
 }
 
 /// The contract: GET reads, POST increments, names are separate actors,
@@ -163,37 +220,182 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
     );
 }
 
-/// What the small SDKs (sdks/blood, sdks/goose) offer beside the counter: a
-/// guest of each answers the same routes (tests/guests/blood-sdk and
-/// goose-sdk).
-async fn small_sdk_contract(lang: &str, wasm: &[u8]) {
+/// An SDK, as the behaviour script asks its guest.
+struct Sdk {
+    lang: &'static str,
+    /// What its guest's routes start with.
+    prefix: &'static str,
+    /// Only what the small SDKs have (sdks/blood, sdks/goose): no clients,
+    /// WebSockets or response headers beyond one.
+    small: bool,
+    /// Questions about what the SDK does not have.
+    lacks: &'static [&'static str],
+    /// Questions it still answers in its own way: known drift, to be fixed.
+    /// A mark whose answer is right fails: it goes with the fix.
+    drifts: &'static [&'static str],
+}
+
+impl Sdk {
+    const fn new(lang: &'static str) -> Self {
+        Self {
+            lang,
+            prefix: "/sdk",
+            small: false,
+            lacks: &[],
+            drifts: &[],
+        }
+    }
+
+    const fn small(lang: &'static str) -> Self {
+        Self {
+            prefix: "",
+            small: true,
+            ..Self::new(lang)
+        }
+    }
+}
+
+/// The answers of one guest: every one that is not as expected is told at
+/// the end, not only the first.
+struct Asked<'a> {
+    sdk: &'a Sdk,
+    faults: RefCell<Vec<String>>,
+}
+
+impl<'a> Asked<'a> {
+    fn new(sdk: &'a Sdk) -> Self {
+        let faults = RefCell::default();
+        Self { sdk, faults }
+    }
+
+    /// Holds the answer to `question` against the one every SDK gives.
+    fn check<T: PartialEq + std::fmt::Debug>(&self, question: &str, got: &T, want: &T) {
+        let (marked, right) = (self.sdk.drifts.contains(&question), got == want);
+        if marked && right {
+            let fault = format!("{question}: right now: take its mark away");
+            self.faults.borrow_mut().push(fault);
+        } else if marked {
+            eprintln!("{}: {question}: known drift: {got:?}", self.sdk.lang);
+        } else if !right {
+            let fault = format!("{question}: {got:?}, not {want:?}");
+            self.faults.borrow_mut().push(fault);
+        }
+    }
+
+    fn end(self) {
+        let faults = self.faults.into_inner();
+        assert!(
+            faults.is_empty(),
+            "{}:\n{}",
+            self.sdk.lang,
+            faults.join("\n")
+        );
+    }
+}
+
+/// What the guests of this test's process wrote to their logs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Each test runs in a process of its own (nextest).
+    fn install() -> Self {
+        let log = Self::default();
+        let writer = log.clone();
+        tracing_subscriber::fmt()
+            .with_env_filter("wasmkeep::guest=info")
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .init();
+        log
+    }
+
+    /// How many lines have this.
+    fn lines(&self, with: &str) -> usize {
+        let log = self.0.lock().unwrap();
+        let log = String::from_utf8_lossy(&log);
+        log.lines().filter(|line| line.contains(with)).count()
+    }
+}
+
+/// The questions each guest answers in the body, and the answers.
+const SMALL: [(&str, &str); 7] = [
+    (
+        "values",
+        "1 5 true -9007199254740993 1.5 d\u{e9}j\u{e0} vu, plus long que vingt-trois octets 3:255",
+    ),
+    ("syntax", "syntax"),
+    ("durable", "1 refused"),
+    ("who", "default/counter/a"),
+    ("env", "none"),
+    ("many", "2000000"),
+    ("alarm", "true"),
+];
+
+/// Those of the SDKs with the clients.
+const FULL: [(&str, &str); 9] = [
+    // Rolled back, an exec_durable inside refused, committed by exec_durable.
+    ("tx", "0 not-allowed 1"),
+    // An integer, a query that fails, one without a row.
+    ("int", "7 error error"),
+    // A key that expires after 0 ms, and one that never does.
+    ("ttl", "none v"),
+    (
+        "texts",
+        "conflict: the key changed | key longer than 1024 bytes | \
+         invalid address nowhere/shard-0: no such actor class",
+    ),
+    // Why a message to a closed connection was not sent.
+    ("gone", "gone"),
+    // A deleted actor starts again, without its alarm: before `alarm`.
+    ("keep", "1"),
+    ("keep", "2"),
+    ("delete", "deleted"),
+    ("keep", "1"),
+];
+
+/// What every SDK does alike, one request at a time: a guest of each
+/// language answers the same routes (tests/guests/*-fetch, test-actor for
+/// Rust, blood-sdk and goose-sdk).
+async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
+    let (lang, prefix) = (sdk.lang, sdk.prefix);
+    let asked = Asked::new(sdk);
+    let log = Log::install();
     let data = tempfile::tempdir().unwrap();
-    let server = start(data.path(), wasm).await;
+    let store = if sdk.small {
+        Vec::new()
+    } else {
+        guests::build_guest("../../examples/jobs/kv", "jobs_kv")
+    };
+    let classes = [("counter", wasm), ("kv", store.as_slice())];
+    let classes = &classes[..if sdk.small { 1 } else { 2 }];
+    let server = start_with(data.path(), classes).await;
     let addr = server.addr;
-    for (path, want) in [
-        (
-            "values",
-            "1 5 true -9007199254740993 1.5 d\u{e9}j\u{e0} vu, plus long que vingt-trois octets 3:255",
-        ),
-        ("syntax", "syntax"),
-        ("durable", "1 refused"),
-        ("who", "default/counter/a"),
-        ("env", "none"),
-        ("many", "2000000"),
-        ("alarm", "true"),
-    ] {
-        let got = send(addr, "GET", &format!("/actor/counter/a/{path}")).await;
-        assert_eq!(got, (200, want.into()), "{lang}: /{path}");
+    let at = |route: &str| format!("/actor/counter/a{prefix}/{route}");
+
+    let full: &[_] = if sdk.small { &[] } else { &FULL };
+    for (route, want) in full.iter().chain(&SMALL) {
+        if !sdk.lacks.contains(route) {
+            let got = send(addr, "GET", &at(route)).await;
+            asked.check(route, &got, &(200, (*want).to_owned()));
+        }
     }
     // A failure the app does not catch is logged, not sent to the caller,
     // and the statement that failed left nothing.
-    assert_eq!(
-        send(addr, "GET", "/actor/counter/a/fails").await,
-        (500, "actor error".into()),
-        "{lang}: must not expose sdk-test-secret"
-    );
+    let got = send(addr, "GET", &at("fails")).await;
+    asked.check("fails", &got, &(500, "actor error".into()));
     let started = std::time::Instant::now();
-    while send(addr, "GET", "/actor/counter/a/fired").await.1 != "1" {
+    while send(addr, "GET", &at("fired")).await.1 != "1" {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{lang}: the alarm never fired"
@@ -203,27 +405,120 @@ async fn small_sdk_contract(lang: &str, wasm: &[u8]) {
     // A body with a NUL in it, longer than one write, and headers both ways.
     let mut body = vec![b'x'; 100_000];
     body[7] = 0;
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let head = format!(
-        "POST /actor/counter/a/echo HTTP/1.1\r\nHost: t\r\nContent-Type: a/b\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(&body).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8(raw[..split].to_vec())
-        .unwrap()
-        .to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 201"), "{lang}: {head}");
-    assert!(head.contains("content-type: a/b"), "{lang}: {head}");
-    assert!(head.contains("x-method: post"), "{lang}: {head}");
-    // The body, whatever its chunks.
-    let echoed = raw[split..].iter().filter(|b| **b == b'x').count();
-    assert_eq!(echoed, body.len() - 1, "{lang}: the body");
-    assert_eq!(raw[split..].iter().filter(|b| **b == 0).count(), 1);
+    let echoed = ask(addr, "POST", &at("echo"), "Content-Type: a/b\r\n", &body).await;
+    assert_eq!(echoed.status, 201, "{lang}: echo");
+    assert_eq!(echoed.all("content-type"), ["a/b"], "{lang}: echo");
+    assert_eq!(echoed.all("x-method"), ["POST"], "{lang}: echo");
+    assert!(echoed.body == body, "{lang}: the body");
+    if !sdk.small {
+        headers_and_requests(&asked, addr, &at).await;
+        sockets(&asked, addr).await;
+    }
     server.stop().await;
+    if !sdk.small {
+        // What was left out of an answer is in the log: the cause of the
+        // failure, and the two headers the host refused.
+        if !sdk.lacks.contains(&"fails-log") {
+            let causes = log.lines("UNIQUE constraint failed: t.k");
+            asked.check("fails-log", &causes, &1);
+        }
+        let headers = ["bad name", "x-bad"].map(|name| {
+            let said = format!("response header \\\"{name}\\\" left out");
+            log.lines(&said)
+        });
+        asked.check("bad-header-log", &headers, &[1, 1]);
+    }
+    asked.end();
+}
+
+/// The headers of a response, repeated headers, and requests out with the
+/// zero of each option.
+async fn headers_and_requests(asked: &Asked<'_>, addr: SocketAddr, at: &impl Fn(&str) -> String) {
+    // A content type of one's own takes the default's place.
+    let typed = ask(addr, "GET", &at("type"), "", b"").await;
+    asked.check("type", &typed.all("content-type"), &vec!["a/b"]);
+    // Two headers the host refuses, one by its name and one by its value,
+    // between two it takes.
+    let got = ask(addr, "GET", &at("bad-header"), "", b"").await;
+    let kept = ["x-good", "bad name", "x-bad", "x-after"].map(|n| got.all(n).join(","));
+    let want = ["1", "", "", "3"].map(str::to_owned);
+    let answer = (got.status, kept, String::from_utf8(got.body).unwrap());
+    asked.check("bad-header", &answer, &(200, want, "ok".into()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let origin = tokio::spawn(slow_origin(listener));
+    // The first value, of the request, of an actor's answer and of a server's.
+    let path = at(&format!("first?url={url}"));
+    let twice = "X-Twice: one\r\nX-Twice: two\r\n";
+    let got = ask(addr, "GET", &path, twice, b"").await;
+    let got = (got.status, String::from_utf8(got.body).unwrap());
+    asked.check("first", &got, &(200, "one one one".into()));
+    // A timeout and a limit of 0 are the defaults.
+    let got = send(addr, "GET", &at(&format!("zero?url={url}"))).await;
+    asked.check("zero", &got, &(200, "200:hello".into()));
+    origin.abort();
+}
+
+/// Answers each request after a moment, with a header it has twice.
+async fn slow_origin(listener: TcpListener) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let answer = b"HTTP/1.1 200 OK\r\nX-Twice: one\r\nX-Twice: two\r\n\
+            Content-Length: 5\r\nConnection: close\r\n\r\nhello";
+        let _ = stream.write_all(answer).await;
+    }
+}
+
+/// An actor that only has a hook for messages takes a connection; asked to
+/// send to a client that does not read, it learns why that failed.
+async fn sockets(asked: &Asked<'_>, addr: SocketAddr) {
+    let sdk = asked.sdk;
+    let url = format!("ws://{addr}/actor/counter/socket/");
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    socket.send("fill".into()).await.unwrap();
+    let path = format!("/actor/counter/socket{}/why", sdk.prefix);
+    let mut why = send(addr, "GET", &path).await;
+    for _ in 0..100 {
+        if why.1 != "nothing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        why = send(addr, "GET", &path).await;
+    }
+    asked.check("why", &why, &(200, "backpressure".into()));
+    let first = socket.next().await;
+    assert!(
+        matches!(first, Some(Ok(m)) if m.is_binary()),
+        "{}",
+        sdk.lang
+    );
+}
+
+/// An actor without a hook for WebSockets refuses the connection, and says
+/// so. The counters have none.
+async fn no_websocket(sdk: &Sdk, wasm: &[u8]) {
+    let asked = Asked::new(sdk);
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), wasm).await;
+    let url = format!("ws://{}/actor/counter/a/", server.addr);
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    // Refused in the actor's event: a close, or nothing if it was accepted.
+    let answer = tokio::time::timeout(Duration::from_secs(2), socket.next()).await;
+    let answer = match answer {
+        Ok(Some(Ok(Message::Close(Some(why))))) => format!("{} {}", why.code, why.reason),
+        Ok(other) => format!("{other:?}"),
+        Err(_) => "accepted".into(),
+    };
+    let want = "1008 this actor takes no WebSockets".to_owned();
+    asked.check("no-websocket", &answer, &want);
+    drop(socket);
+    server.stop().await;
+    asked.end();
 }
 
 /// Uncaught SDK handler exceptions are logged, never sent to the caller.
@@ -253,7 +548,7 @@ fn prebuilt(lang: &str, relative: &str) -> Option<Vec<u8>> {
         Ok(bytes) => Some(bytes),
         Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
             eprintln!(
-                "{lang}: {} not built; skipping (see examples/{lang}-counter)",
+                "{lang}: {} not built; skipping (see its README or build.sh)",
                 path.display()
             );
             None
@@ -262,13 +557,59 @@ fn prebuilt(lang: &str, relative: &str) -> Option<Vec<u8>> {
     }
 }
 
+const RUST: Sdk = Sdk {
+    // No helper: a query gives its rows, or its error.
+    lacks: &["int"],
+    ..Sdk::new("rust")
+};
+const TYPESCRIPT: Sdk = Sdk {
+    lacks: &["int"],
+    ..Sdk::new("typescript")
+};
+const STARLINGMONKEY: Sdk = Sdk {
+    lang: "typescript-starlingmonkey",
+    ..TYPESCRIPT
+};
+const PYTHON: Sdk = Sdk {
+    lacks: &["int"],
+    ..Sdk::new("python")
+};
+const GO: Sdk = Sdk::new("go");
+const GO_STANDARD: Sdk = Sdk {
+    lang: "go-std",
+    ..GO
+};
+const C: Sdk = Sdk {
+    // No errors that a handler can return: the app ends the event itself.
+    lacks: &["fails-log"],
+    ..Sdk::new("c")
+};
+const ZIG: Sdk = Sdk::new("zig");
+const D: Sdk = Sdk {
+    lacks: &["fails-log"],
+    ..Sdk::new("d")
+};
+const MOONBIT: Sdk = Sdk::new("moonbit");
+
+/// The behaviour script, for the guest at this path, if it is built.
+async fn behaviour_of(sdk: &Sdk, guest: &str) {
+    let guest = format!("crates/wasmkeep-server/tests/guests/{guest}");
+    if let Some(wasm) = prebuilt(sdk.lang, &guest) {
+        behaviour(sdk, &wasm).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rust() {
-    counter_contract(
-        "rust",
-        &guests::build_guest("../../examples/counter", "counter"),
-    )
-    .await;
+    let wasm = guests::build_guest("../../examples/counter", "counter");
+    counter_contract("rust", &wasm).await;
+    no_websocket(&RUST, &wasm).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_sdk() {
+    let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
+    behaviour(&RUST, &wasm).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -276,7 +617,13 @@ async fn rust() {
 async fn typescript() {
     if let Some(wasm) = prebuilt("ts", "examples/ts-counter/counter.wasm") {
         counter_contract("typescript", &wasm).await;
+        no_websocket(&TYPESCRIPT, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typescript_sdk() {
+    behaviour_of(&TYPESCRIPT, "ts-fetch/ts_fetch.wasm").await;
 }
 
 /// The same TypeScript counter on StarlingMonkey
@@ -285,14 +632,26 @@ async fn typescript() {
 async fn typescript_starlingmonkey() {
     if let Some(wasm) = prebuilt("ts", "examples/ts-counter/counter-starlingmonkey.wasm") {
         counter_contract("typescript-starlingmonkey", &wasm).await;
+        no_websocket(&STARLINGMONKEY, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typescript_starlingmonkey_sdk() {
+    behaviour_of(&STARLINGMONKEY, "ts-fetch/ts_fetch-starlingmonkey.wasm").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c() {
     if let Some(wasm) = prebuilt("c", "examples/c-counter/counter.wasm") {
         counter_contract("c", &wasm).await;
+        no_websocket(&C, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c_sdk() {
+    behaviour_of(&C, "c-fetch/c_fetch.wasm").await;
 }
 
 /// A C actor's call stack that overflows ends the event: it does not run over
@@ -321,7 +680,13 @@ async fn c_call_stack() {
 async fn zig() {
     if let Some(wasm) = prebuilt("zig", "examples/zig-counter/counter.wasm") {
         counter_contract("zig", &wasm).await;
+        no_websocket(&ZIG, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zig_sdk() {
+    behaviour_of(&ZIG, "zig-fetch/zig_fetch.wasm").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -329,21 +694,39 @@ async fn python() {
     if let Some(wasm) = prebuilt("py", "examples/py-counter/counter.wasm") {
         exception_contract("python", &wasm).await;
         counter_contract("python", &wasm).await;
+        no_websocket(&PYTHON, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn python_sdk() {
+    behaviour_of(&PYTHON, "py-fetch/py_fetch.wasm").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn go() {
     if let Some(wasm) = prebuilt("go", "examples/go-counter/counter.wasm") {
         counter_contract("go", &wasm).await;
+        no_websocket(&GO, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn go_sdk() {
+    behaviour_of(&GO, "go-fetch/go_fetch.wasm").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn d() {
     if let Some(wasm) = prebuilt("d", "examples/d-counter/counter.wasm") {
         counter_contract("d", &wasm).await;
+        no_websocket(&D, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d_sdk() {
+    behaviour_of(&D, "d-fetch/d_fetch.wasm").await;
 }
 
 /// A Goose data stack that outgrows its reservation ends the event, however
@@ -416,7 +799,7 @@ async fn blood() {
 #[ignore = "needs the Blood compiler: its guest's build.sh first; the nightly's Blood job runs it"]
 async fn blood_sdk() {
     let wasm = built("crates/wasmkeep-server/tests/guests/blood-sdk/blood_sdk.wasm");
-    small_sdk_contract("blood", &wasm).await;
+    behaviour(&Sdk::small("blood"), &wasm).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -429,7 +812,7 @@ async fn goose() {
 #[ignore = "needs the Goose compiler: its guest's build.sh first; the nightly's Goose job runs it"]
 async fn goose_sdk() {
     let wasm = built("crates/wasmkeep-server/tests/guests/goose-sdk/goose_sdk.wasm");
-    small_sdk_contract("goose", &wasm).await;
+    behaviour(&Sdk::small("goose"), &wasm).await;
     // The program's main runs once per instance, before its first hook: also
     // at a wake, where on-init does not run.
     let data = tempfile::tempdir().unwrap();
@@ -453,7 +836,13 @@ async fn moonbit() {
     if let Some(wasm) = prebuilt("moonbit", "examples/moonbit-counter/counter.wasm") {
         exception_contract("moonbit", &wasm).await;
         counter_contract("moonbit", &wasm).await;
+        no_websocket(&MOONBIT, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moonbit_sdk() {
+    behaviour_of(&MOONBIT, "moonbit-fetch/moonbit_fetch.wasm").await;
 }
 
 /// C# with componentize-dotnet (preview), straight on its bindings.
@@ -470,5 +859,11 @@ async fn csharp() {
 async fn go_standard() {
     if let Some(wasm) = prebuilt("go-std", "examples/go-std-counter/counter.wasm") {
         counter_contract("go-std", &wasm).await;
+        no_websocket(&GO_STANDARD, &wasm).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn go_standard_sdk() {
+    behaviour_of(&GO_STANDARD, "go-fetch/go_fetch-std.wasm").await;
 }

@@ -13,8 +13,11 @@
 // GET /count answers how many times it ran in this instance; GET /large
 // answers 16 MiB, for a caller that leaves after the head. GET /throw
 // throws an object with a secret field, which no answer may show.
+//
+// /sdk/... is the behaviour script of every SDK (script.ts).
 
-import { defineActor, http } from "@wasmkeep/sdk";
+import { defineActor, http, storage } from "@wasmkeep/sdk";
+import { fill, script } from "./script";
 
 /** The query's values of `name`, decoded. */
 function params(path: string, name: string): string[] {
@@ -40,8 +43,16 @@ function line(r: http.FetchResult): string {
 
 let count = 0;
 export default defineActor({
+  init() {
+    storage.exec("CREATE TABLE IF NOT EXISTS t (k TEXT PRIMARY KEY, v)");
+  },
+  alarm() {
+    storage.exec("INSERT OR REPLACE INTO t VALUES ('fired', 1)");
+  },
+  websocket: { message: fill },
   fetch(req) {
-    const path = req.path.split("?")[0];
+    const [path, query] = req.path.split("?");
+    if (path.startsWith("/sdk/")) return script(req, path.slice(5), (query ?? "").slice("url=".length));
     if (req.method !== "GET") return { status: 404, body: "GET only\n" };
     if (path === "/count") return String(++count);
     if (path === "/large") return new Uint8Array(16 * 1024 * 1024);

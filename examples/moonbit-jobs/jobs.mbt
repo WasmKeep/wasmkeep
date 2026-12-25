@@ -135,8 +135,8 @@ fn kv_route(req : @wasmkeep.Request, key : String) -> @wasmkeep.Response raise {
         Some(v) => Version(v)
         None => if req.header("if-none-match") == Some("*") { Absent } else { Any }
       }
-      let ttl_ms = number(param(req.path, "ttl_ms")).unwrap_or(0).reinterpret_as_int64()
-      let v = store.put(key, req.body(), expect~, ttl_ms~)
+      let ttl_ms = number(param(req.path, "ttl_ms")).map(fn(ms) { ms.reinterpret_as_int64() })
+      let v = store.put(key, req.body(), expect~, ttl_ms?)
       text(200, "\{v}\n").with_header("etag", v.to_string())
     }
     "DELETE" => {

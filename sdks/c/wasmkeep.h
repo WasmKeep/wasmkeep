@@ -12,7 +12,7 @@
  *   }
  *
  * Define only the hooks you need; the others have defaults (fetch answers
- * 404, a WebSocket is accepted and ignored). Every hook runs one event at a
+ * 404, a WebSocket is refused). Every hook runs one event at a
  * time per actor: no locks needed.
  *
  * Build: compile wasmkeep.c, wasmkeep_kv.c, wasmkeep_wire.c,
@@ -81,7 +81,8 @@ const char *wk_error(void);
 /* SQL failures: syntax, constraint, bind, multiple-statements,
  * quota-exceeded, not-allowed, internal. Calls: invalid-address, reentrant,
  * too-large, timeout, failed. Request body reads: body. Outbound HTTP
- * (wk_http_fetch): fetch. */
+ * (wk_http_fetch): fetch. WebSocket messages: unknown-connection,
+ * backpressure. */
 const char *wk_error_kind(void);
 
 /* Runs a statement that returns no rows. Returns the rows changed, or -1
@@ -90,8 +91,8 @@ int64_t wk_exec_v(const char *sql, const wk_value *params, size_t n);
 #define wk_exec(sql, ...) wk_exec_v((sql), WK_PARAMS(__VA_ARGS__))
 
 /* Like wk_exec, but returns only once the write is durable (replicated to
- * the cluster's bucket, or fsynced on a single node). Not inside a
- * transaction. */
+ * the cluster's bucket, or fsynced on a single node). Inside a transaction it
+ * takes only COMMIT (or END), which makes the whole transaction durable. */
 int64_t wk_exec_durable_v(const char *sql, const wk_value *params, size_t n);
 #define wk_exec_durable(sql, ...) wk_exec_durable_v((sql), WK_PARAMS(__VA_ARGS__))
 
@@ -121,8 +122,13 @@ static inline wk_bytes wk_get_text(const wk_rows *r, size_t row, size_t col) {
   return v.type == WK_TEXT || v.type == WK_BLOB ? v.as.bytes : empty;
 }
 
-/* The first column of the first row as an integer; 0 if there is none or on
- * failure. */
+/* The first column of the first row as an integer, into *value. Returns false
+ * (see wk_error) if the query failed, and if it gave no row (kind
+ * "internal"); *value is then 0. */
+bool wk_try_query_int_v(int64_t *value, const char *sql, const wk_value *params, size_t n);
+#define wk_try_query_int(value, sql, ...) wk_try_query_int_v((value), (sql), WK_PARAMS(__VA_ARGS__))
+/* The same, for a query that cannot fail or be without a row (a count):
+ * either ends the event as a trap does, with the reason in the log. */
 int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n);
 #define wk_query_int(sql, ...) wk_query_int_v((sql), WK_PARAMS(__VA_ARGS__))
 
@@ -157,8 +163,9 @@ void wk_alarm_clear(void);
 
 /* --------------------------------------------------------- WebSockets */
 
-/* Sends a message. Returns false if the connection is gone or its buffer is
- * full. */
+/* Sends a message. Returns false if it was not queued; wk_error_kind says why:
+ * "unknown-connection" (closed, or another actor's) or "backpressure" (the
+ * client is not reading fast enough, and this message was dropped). */
 bool wk_send(uint64_t conn, const char *text);
 bool wk_send_n(uint64_t conn, const char *text, size_t len);
 bool wk_send_binary(uint64_t conn, const void *data, size_t len);
@@ -237,7 +244,9 @@ wk_response wk_reply_copy(uint16_t status, const char *content_type, const void 
 
 /* Adds a header to a response (`etag`, `cache-control`, ...). Name and
  * value are copied, so they may be temporary; the SDK frees them once the
- * response is sent. */
+ * response is sent. A `content-type` takes the place of the response's own.
+ * A header the host refuses (its name or its value is not a header's) is
+ * left out, and logged. */
 void wk_response_header_n(wk_response *r, const char *name, const char *value, size_t value_len);
 static inline void wk_response_header(wk_response *r, const char *name, const char *value) {
   wk_response_header_n(r, name, value, strlen(value));
@@ -313,7 +322,8 @@ void wk_http_response_free(wk_http_response *response);
 void wk_init(void);
 wk_response wk_fetch(wk_request *req);
 void wk_alarm(void);
-/* Return false to refuse the connection. */
+/* Return false to refuse the connection. Without it, connections are accepted
+ * when wk_ws_message is defined, and refused otherwise. */
 bool wk_ws_open(uint64_t conn, const char *path);
 void wk_ws_message(uint64_t conn, wk_bytes data, bool binary);
 void wk_ws_close(uint64_t conn, uint16_t code, const char *reason);

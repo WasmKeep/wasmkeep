@@ -29,7 +29,7 @@ import { poll, type Pollable } from "wasi:io/poll@0.2.12";
 import type { InputStream } from "wasi:io/streams@0.2.12";
 import { describe, describeStreamError as describeStreamErrorOf, dispose, streamErrorTag } from "./stream-error";
 import { FetchError, splitUrl } from "./url";
-import { HeaderList, fetchedRecord, fieldsToPairs, pairsOf, type HeadersInit } from "./headers";
+import { HeaderList, fieldsToPairs, firstValues, pairsOf, type HeadersInit } from "./headers";
 
 export { FetchError } from "./url";
 
@@ -42,10 +42,10 @@ export interface FetchOptions {
   headers?: HeadersInit;
   body?: string | Uint8Array;
   /** Bounds connecting, the first byte of the response and each gap
-   * between bytes; 10 s unless given. */
+   * between bytes; 10 s unless given, and for 0. */
   timeoutMs?: number;
   /** Bytes of the response body kept (the rest is dropped unread, and the
-   * response is still returned); 16 MiB unless given. */
+   * response is still returned); 16 MiB unless given, and for 0. */
   limit?: number;
 }
 
@@ -60,8 +60,8 @@ export type FetchResult = { ok: true; response: Fetched } | { ok: false; error: 
 /** A response. */
 export interface Fetched {
   status: number;
-  /** By lower-case name; repeats are joined with `, ` except `set-cookie`,
-   * which is its first value. Use `fields` for every value. */
+  /** By name in lower case; of a repeated header, the first value.
+   * @deprecated Use `fields`: it finds a name in any case, and has every value. */
   headers: Record<string, string>;
   /** Every header in the order received, repeats included. */
   headerList: [string, string][];
@@ -221,6 +221,11 @@ function failed(it: Item, message: string): void {
   end(it, { ok: false, error: new FetchError(message) });
 }
 
+/** An option's value: the default for none and for 0, as in every SDK. */
+function orDefault(value: number | undefined, fallback: number): number {
+  return value !== undefined && value > 0 ? value : fallback;
+}
+
 /** Builds the request and hands it to the host; false (and done) if it
  * could not. */
 function start(it: Item): boolean {
@@ -261,7 +266,7 @@ function start(it: Item): boolean {
       throw new FetchError(`${url}: invalid request (${describe(e)})`);
     }
     const outgoing = request.body();
-    const timeout = BigInt(Math.max(1, Math.round(options.timeoutMs ?? 10_000))) * 1_000_000n;
+    const timeout = BigInt(Math.max(1, Math.round(orDefault(options.timeoutMs, 10_000)))) * 1_000_000n;
     const requestOptions = new RequestOptions();
     requestOptions.setConnectTimeout(timeout);
     requestOptions.setFirstByteTimeout(timeout);
@@ -320,7 +325,7 @@ function sendBody(it: Item): void {
 /** Moves `it` on as far as it goes without waiting. */
 function advance(it: Item): void {
   const url = it.request.url;
-  const limit = it.request.limit ?? 16 * 1024 * 1024;
+  const limit = orDefault(it.request.limit, 16 * 1024 * 1024);
   for (;;) {
     if (it.phase === "head") {
       const result = it.future!.get();
@@ -421,7 +426,7 @@ function fetched(it: Item): Fetched {
   const decoder = new TextDecoder();
   return {
     status: it.status!,
-    headers: fetchedRecord(it.headers!),
+    headers: firstValues(it.headers!),
     headerList: it.headers!.map(([n, v]) => [n, v]),
     fields: new HeaderList(it.headers),
     body: bytes,

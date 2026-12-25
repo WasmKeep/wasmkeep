@@ -140,7 +140,8 @@ fn check(cfg: &Config) -> Check {
         &[("user-agent", USER_AGENT)],
         &[],
         std::time::Duration::from_millis(cfg.timeout_ms),
-        0,
+        // Only the status counts: the body is dropped after its first byte.
+        1,
     );
     let ms = now() - started;
     match result {

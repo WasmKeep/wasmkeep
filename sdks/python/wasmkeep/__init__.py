@@ -29,7 +29,7 @@ import json as _json
 import sys as _sys
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from .headers import Headers, HeadersInit, last_values, pairs_of, response_pairs
+from .headers import Headers, HeadersInit, first_values, pairs_of, response_pairs
 
 # componentize-py generates these two modules into the component: they exist
 # there and nowhere else. Under plain CPython (`python -m wasmkeep build`, an
@@ -226,7 +226,8 @@ class CallResponse:
 
     def __init__(self, status: int, headers: Dict[str, str], body: bytes, header_list: Optional[List[Tuple[str, str]]] = None):
         self.status = status
-        # By name as sent; of a repeated header, the last value.
+        # By name as sent; of a repeated header, the first value. Deprecated:
+        # use `fields`, which finds a name in any case and has every value.
         self.headers = headers
         # Every header in the order received, repeats included.
         self.header_list: List[Tuple[str, str]] = list(header_list) if header_list is not None else list(headers.items())
@@ -289,7 +290,7 @@ class _Actors:
             kind = _kebab(type(e.value).__name__)
             detail = getattr(e.value, "value", None) or ""
             raise CallError(kind, detail or kind, detail) from None
-        return CallResponse(r.status, last_values(r.headers), bytes(r.body), list(r.headers))
+        return CallResponse(r.status, first_values(r.headers), bytes(r.body), list(r.headers))
 
 
 actors = _Actors()
@@ -313,15 +314,21 @@ env = _Env()
 
 
 class _Sockets:
-    def send(self, conn: int, data: Union[str, bytes]) -> bool:
-        """Sends a text or binary message. Returns False if the connection
-        is gone or its buffer is full."""
+    def try_send(self, conn: int, data: Union[str, bytes]) -> str:
+        """Sends a text or binary message: "ok", or why it was not queued,
+        "gone" (closed, or another actor's) or "backpressure" (the client is
+        not reading fast enough, and this message was dropped)."""
         msg = _ws.Message_Text(data) if isinstance(data, str) else _ws.Message_Binary(bytes(data))
         try:
             _ws.send(conn, msg)
-            return True
-        except Err:
-            return False
+            return "ok"
+        except Err as e:
+            return "backpressure" if isinstance(e.value, _ws.SendError_Backpressure) else "gone"
+
+    def send(self, conn: int, data: Union[str, bytes]) -> bool:
+        """Sends a text or binary message. Returns False if the connection
+        is gone or its buffer is full (`try_send` says which)."""
+        return self.try_send(conn, data) == "ok"
 
     def broadcast(self, data: Union[str, bytes], except_conn: Optional[int] = None) -> None:
         """Sends to every open connection of this actor, except `except_conn`."""
@@ -363,8 +370,9 @@ class Request:
             ]
         finally:
             fields.__exit__(None, None, None)
-        # By name; of a repeated header, the last value.
-        self.headers: Dict[str, str] = last_values(self.header_list)
+        # By name; of a repeated header, the first value. Deprecated: use
+        # `fields`, which finds a name in any case and has every value.
+        self.headers: Dict[str, str] = first_values(self.header_list)
         # The same list, with `get`, `get_all` (every Set-Cookie), without case.
         self.fields = Headers(self.header_list)
 
@@ -459,6 +467,22 @@ def _response_fields(r: Response) -> List[Tuple[str, bytes]]:
     return [(k, v.encode()) for k, v in response_pairs(r.headers, getattr(r, "header_list", None))]
 
 
+def _fields_of(pairs: List[Tuple[str, bytes]]):
+    """The headers of a response. One the host refuses (its name or its value
+    is not a header's) is left out, and logged without its value."""
+    try:
+        return Fields.from_list(pairs)
+    except Err:
+        pass  # Refused as a whole: again, one by one.
+    fields = Fields()
+    for name, value in pairs:
+        try:
+            fields.append(name, value)
+        except Err:
+            print(f"response header {_json.dumps(name)} left out: not a header's name or value", file=_sys.stderr)
+    return fields
+
+
 def _respond(out, response: Any) -> None:
     if isinstance(response, Response):
         r = response
@@ -469,7 +493,7 @@ def _respond(out, response: Any) -> None:
     else:
         r = Response(response)
     body = r.body.encode() if isinstance(r.body, str) else bytes(r.body)
-    outgoing = OutgoingResponse(Fields.from_list(_response_fields(r)))
+    outgoing = OutgoingResponse(_fields_of(_response_fields(r)))
     sent = False
     try:
         outgoing.set_status_code(r.status)
@@ -514,7 +538,9 @@ class Actor:
         """The alarm fired. Raising retries it with backoff."""
 
     def websocket_open(self, conn: int, path: str) -> Optional[bool]:
-        """A client connected. Return False (or raise) to refuse it."""
+        """A client connected. Return False (or raise) to refuse it.
+        Without it, connections are accepted when `websocket_message` is
+        overridden, and refused otherwise."""
         return True
 
     def websocket_message(self, conn: int, data: Union[str, bytes]) -> None:
@@ -552,6 +578,11 @@ class Actor:
                 guarded(instance().alarm)
 
             def on_websocket_open(self, conn: int, path: str) -> None:
+                if (
+                    cls.websocket_open is Actor.websocket_open
+                    and cls.websocket_message is Actor.websocket_message
+                ):
+                    raise Err("this actor takes no WebSockets")
                 if guarded(instance().websocket_open, conn, path) is False:
                     raise Err("refused")
 

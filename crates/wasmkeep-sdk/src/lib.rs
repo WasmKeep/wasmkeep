@@ -135,8 +135,9 @@ pub fn now_ms() -> u64 {
 }
 
 /// Lifecycle hooks, all optional: `on_init` and `on_alarm` default to
-/// `Ok(())`, `on_websocket_open` to refusing the connection, and the other
-/// WebSocket hooks to ignoring the event.
+/// `Ok(())`, `on_websocket_open` to refusing the connection (an actor that
+/// only handles messages accepts it here: a trait cannot tell), and the
+/// other WebSocket hooks to ignoring the event.
 #[cfg(feature = "actor")]
 pub trait Actor {
     /// Runs before the first event this instance handles with this component
@@ -154,7 +155,7 @@ pub trait Actor {
     /// refuses it; return `Ok(())` to accept.
     fn on_websocket_open(conn: u64, path: String) -> Result<(), String> {
         let _ = (conn, path);
-        Err("this actor does not accept WebSockets".into())
+        Err("this actor takes no WebSockets".into())
     }
 
     /// A message arrived on connection `conn`.

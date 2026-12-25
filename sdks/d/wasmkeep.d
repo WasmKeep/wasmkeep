@@ -39,7 +39,7 @@ generates from the actor world (`gen/wit`, `-Igen`).
 module wasmkeep;
 
 import core.stdc.stdarg : va_list, va_start, va_end;
-import core.stdc.stdio : vsnprintf;
+import core.stdc.stdio : snprintf, vsnprintf;
 import core.stdc.stdlib : malloc, realloc, free;
 import core.stdc.string : memcpy, strlen;
 
@@ -117,7 +117,8 @@ const(char)[] lastError() @trusted => errorBuf[0 .. errorLen];
 /// "multiple-statements", "quota-exceeded", "not-allowed", "internal") or
 /// a call-error case ("invalid-address", "reentrant", "too-large",
 /// "timeout", "failed"), "body" for request body reads, "fetch" for
-/// outbound requests, or a client's kind (see wasmkeep_clients).
+/// outbound requests, "unknown-connection" or "backpressure" for WebSocket
+/// messages, or a client's kind (see wasmkeep_clients).
 const(char)[] lastErrorKind() @trusted => errorKindName;
 
 private __gshared const(char)[] failure;
@@ -327,11 +328,26 @@ private void freeRows() @trusted {
     rowsLen = 0;
 }
 
-/// The first column of the first row as an integer; 0 when the query
-/// failed or returned nothing (check `lastError` if that matters).
-long queryInt(Args...)(const(char)[] sql, Args args) @trusted {
+/// The first column of the first row as an integer, into value. False
+/// (then `lastError`) if the query failed, and if it gave no row (kind
+/// "internal").
+bool tryQueryInt(Args...)(out long value, const(char)[] sql, Args args) @trusted {
     auto rows = query(sql, args);
-    return rows.ok && rows.count ? rows.getInt(0, 0) : 0;
+    if (!rows.ok) return false;
+    if (!rows.count) {
+        setError("internal", "query returned no rows");
+        return false;
+    }
+    value = rows.getInt(0, 0);
+    return true;
+}
+
+/// The same, for a query that cannot fail or be without a row (a count):
+/// either traps, which ends the event.
+long queryInt(Args...)(const(char)[] sql, Args args) @trusted {
+    long value;
+    if (!tryQueryInt(value, sql, args)) assert(0, "queryInt: the query failed or gave no row");
+    return value;
 }
 
 /// Deletes this actor once the current event ends: its database is
@@ -438,14 +454,24 @@ CallResponse call(const(char)[] address, const(char)[] method, const(char)[] pat
 
 // -------------------------------------------------------------- websockets
 
-/// Queues a text message on conn; false if the connection is gone or the
-/// client is not reading fast enough (the message was dropped).
+/// Queues a text message on conn. False if it was not; `lastErrorKind` says
+/// why: "unknown-connection" (gone) or "backpressure" (the client is not
+/// reading fast enough, and this message was dropped).
 bool send(ulong conn, const(char)[] text) @trusted =>
-    websockets.send(conn, websockets.Message.text(ws(text))).isOk;
+    sent(websockets.send(conn, websockets.Message.text(ws(text))));
 
-/// Queues a binary message on conn.
+/// Queues a binary message on conn; as `send`.
 bool sendBinary(ulong conn, const(ubyte)[] data) @trusted =>
-    websockets.send(conn, websockets.Message.binary(wb(cast(const(ubyte)[]) data))).isOk;
+    sent(websockets.send(conn, websockets.Message.binary(wb(cast(const(ubyte)[]) data))));
+
+private bool sent(R)(R r) @trusted {
+    if (r.isOk) return true;
+    if (r.unwrapErr == websockets.SendError.backpressure)
+        setError("backpressure", "websocket send: backpressure");
+    else
+        setError("unknown-connection", "websocket send: unknown-connection");
+    return false;
+}
 
 /// Sends text to every open connection of this actor except `except` (0:
 /// none).
@@ -515,7 +541,9 @@ struct Request {
 }
 
 /// What `fetch` answers. Without a content type it is
-/// `text/plain; charset=utf-8`.
+/// `text/plain; charset=utf-8`; a `content-type` among the headers takes its
+/// place. A header the host refuses (its name or its value is not a
+/// header's) is left out, and logged.
 struct Response {
     ushort status = 200;
     const(char)[] contentType;
@@ -1042,8 +1070,10 @@ private Request incoming(http.IncomingRequest handle) @trusted {
 private void respond(http.ResponseOutparam out_, ref Response r) @trusted {
     auto fields = http.Fields.makeNew();
     auto type = r.contentType.length ? r.contentType : "text/plain; charset=utf-8";
-    appendField(fields, "content-type", type);
-    foreach (h; r.headers) appendField(fields, h.name, h.value);
+    bool typed = false;
+    foreach (h; r.headers) typed = typed || equalFold(h.name, "content-type");
+    if (!typed && !appendField(fields, "content-type", type)) logLeftOut("content-type");
+    foreach (h; r.headers) if (!appendField(fields, h.name, h.value)) logLeftOut(h.name);
     auto resp = http.OutgoingResponse.makeNew(fields);
     cast(void) resp.borrow.setStatusCode(r.status);
     auto bodyResult = resp.borrow.body_();
@@ -1072,13 +1102,24 @@ private void respond(http.ResponseOutparam out_, ref Response r) @trusted {
     }
 }
 
-private void appendField(http.Fields f, const(char)[] name, const(char)[] value) @trusted {
+private bool appendField(http.Fields f, const(char)[] name, const(char)[] value) @trusted {
     auto r = f.borrow.append(ws(name), wb(cast(const(ubyte)[]) value));
-    if (r.isErr) {
-        auto e = r.unwrapErr;
-        e.witFree;
-    }
+    if (!r.isErr) return true;
+    auto e = r.unwrapErr;
+    e.witFree;
+    return false;
 }
+
+/// Logs a response header the host refused, without its value.
+private void logLeftOut(const(char)[] name) @trusted {
+    char[256] line;
+    const n = snprintf(line.ptr, line.length, "response header \"%.*s\" left out: not a header's name or value\n",
+        cast(int)(name.length < 180 ? name.length : 180), name.ptr);
+    if (n > 0) write(2, line.ptr, n);
+}
+
+/// wasi-libc's: 2 is stderr, which goes to the host's log.
+private extern (C) ptrdiff_t write(int fd, const(void)* bytes, size_t n);
 
 // ------------------------------------------------------------------- hooks
 

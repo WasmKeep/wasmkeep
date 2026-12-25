@@ -9,7 +9,7 @@ import { CallError } from "./errors";
 
 export { CallError } from "./errors";
 
-import { HeaderList, pairsOf, type HeadersInit } from "./headers";
+import { HeaderList, firstValues, pairsOf, type HeadersInit } from "./headers";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -27,8 +27,8 @@ export interface CallRequest {
 /** Another actor's answer. */
 export interface CallResponse {
   status: number;
-  /** By name, lower case or as sent; of a repeated header, the last value.
-   * Use `fields` to read them all. */
+  /** By name, lower case or as sent; of a repeated header, the first value.
+   * @deprecated Use `fields`: it finds a name in any case, and has every value. */
   headers: Record<string, string>;
   /** Every header in the order received, repeats included. */
   headerList: [string, string][];
@@ -112,7 +112,7 @@ function lower(request: CallRequest): wkActors.Request {
 function lift(r: wkActors.Response): CallResponse {
   return {
     status: r.status,
-    headers: Object.fromEntries(r.headers),
+    headers: firstValues(r.headers),
     headerList: r.headers.map(([n, v]) => [n, v]),
     fields: new HeaderList(r.headers),
     body: r.body,

@@ -60,8 +60,9 @@ fn exec(sql: const u8[:], a, b, c) -> i64 { bind(a); bind(b); bind(c); return ex
 fn exec(sql: const u8[:], a, b, c, d) -> i64 { bind(a); bind(b); bind(c); bind(d); return exec(sql); }
 
 // exec, returning only once the write is durable: replicated to the cluster's
-// bucket, or fsynced on a single node. For what an answer promises. Not inside
-// a transaction. After try_exec_durable gave -1, answer a failure: the write
+// bucket, or fsynced on a single node. For what an answer promises. Inside a
+// transaction it takes only COMMIT (or END), which makes all of it durable.
+// After try_exec_durable gave -1, answer a failure: the write
 // may not be safe.
 fn try_exec_durable(sql: const u8[:]) -> i64 { return exec_durable_raw(sql); }
 fn exec_durable(sql: const u8[:]) -> i64 {

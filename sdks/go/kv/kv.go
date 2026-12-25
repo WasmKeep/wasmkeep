@@ -131,15 +131,18 @@ var nowMs = func() uint64 { return uint64(time.Now().UnixMilli()) }
 type PutOptions struct {
 	// Expect is the condition the write needs (zero value: none).
 	Expect Expect
-	// TTLMs expires the key this many milliseconds after the write; 0
-	// means never.
-	TTLMs uint64
+	// TTLMs expires the key this many milliseconds after the write
+	// ([TTL](60_000)), at once for 0; nil means never.
+	TTLMs *uint64
 	// Local acknowledges the write once committed on the shard's node,
 	// without waiting for it to be durable (in the bucket in a cluster,
 	// fsynced on one node): faster, but a node lost in that window loses
 	// it. The default (false) waits.
 	Local bool
 }
+
+// TTL is a [PutOptions.TTLMs]: ms milliseconds.
+func TTL(ms uint64) *uint64 { return &ms }
 
 // Client reaches the shards of one class. Cheap to create; keep one per
 // class. Not safe for concurrent use (an actor runs one event at a time).
@@ -258,8 +261,8 @@ func (c *Client) PutWith(key string, value []byte, options PutOptions) (uint64, 
 		durable = "0"
 	}
 	headers := [][2]string{{hdrExpect, options.Expect.encode()}, {hdrDurable, durable}}
-	if options.TTLMs > 0 {
-		headers = append(headers, [2]string{hdrTTL, strconv.FormatUint(options.TTLMs, 10)})
+	if options.TTLMs != nil {
+		headers = append(headers, [2]string{hdrTTL, strconv.FormatUint(*options.TTLMs, 10)})
 	}
 	if value == nil {
 		value = []byte{}
@@ -277,8 +280,8 @@ func (c *Client) PutWith(key string, value []byte, options PutOptions) (uint64, 
 			return 0, badReply()
 		}
 		entry := &Entry{Value: value, Version: version}
-		if options.TTLMs > 0 {
-			entry.ExpiresAt = saturatingAdd(sent, options.TTLMs)
+		if options.TTLMs != nil {
+			entry.ExpiresAt = saturatingAdd(sent, *options.TTLMs)
 		}
 		c.remember(key, entry)
 		return version, nil

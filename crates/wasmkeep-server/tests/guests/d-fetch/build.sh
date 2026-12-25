@@ -17,7 +17,7 @@ mkdir -p gen
 wit-bindgen d "$WIT" --world actor --out-dir gen >/dev/null
 SDK=$ROOT/sdks/d
 "$LDC" -mtriple=wasm32-unknown-wasi -betterC -O2 -release -Igen -I"$SDK" -od=gen/obj -oq -c \
-  fetch.d "$SDK/wasmkeep.d" $(find gen/wit -name '*.d')
+  fetch.d script.d "$SDK"/wasmkeep*.d $(find gen/wit -name '*.d')
 # A 1 MiB call stack, as Rust's, below all data: one that overflows traps instead of running
 # over the actor's static data. What is not used takes no memory.
 "$CC" --target=wasm32-wasi --sysroot="$SYSROOT" -mexec-model=reactor -nostartfiles \

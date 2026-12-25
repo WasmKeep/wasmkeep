@@ -5,10 +5,13 @@ fetchUrl behind the same route as the Rust test-actor's.
 GET /fetch?url=U&send=N fetches U (percent-encoded) with a 5 s timeout and
 a 4096-byte limit: a GET, or a POST of N bytes of `x` when N > 0. It
 answers `STATUS:BODY`, or `error: ...`.
+
+/sdk/... is the behaviour script of every SDK (script.d).
 +/
 module fetch;
 
 import core.stdc.string : memcpy, memset;
+import script;
 import wasmkeep;
 
 /// The percent-decoded value of name in the query, or null.
@@ -47,9 +50,15 @@ const(char)[] decode(const(char)[] s) {
 }
 
 struct Guest {
+    static void init() => createTable();
+    static void alarm() => fired();
+    static void message(ulong conn, const(ubyte)[] data, bool binary) => fill(conn);
+
     static Response fetch(ref Request req) {
         size_t q = 0;
         while (q < req.path.length && req.path[q] != '?') q++;
+        if (q > 5 && req.path[0 .. 5] == "/sdk/")
+            return serve(req, req.path[5 .. q], q < req.path.length ? param(req.path[q + 1 .. $], "url") : "");
         if (req.method != "GET" || req.path[0 .. q] != "/fetch") return replyText(404, "GET /fetch?url=...\n");
         auto query = q < req.path.length ? req.path[q + 1 .. $] : "";
         FetchOptions o;

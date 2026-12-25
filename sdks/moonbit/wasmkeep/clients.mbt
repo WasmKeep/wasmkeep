@@ -208,7 +208,8 @@ pub fn KvClient::get_fresh(self : KvClient, key : String) -> KvEntry? raise Clie
 ///|
 /// Stores `value` at `key`; the new version. `expect` makes it conditional
 /// (`Absent` or `Version(v)`: Conflict when it does not hold); `ttl_ms`
-/// expires the key that long after the write (0: never); `local_ack`
+/// expires the key that long after the write, at once for 0 or less (never
+/// unless given); `local_ack`
 /// acknowledges it once committed on the shard's node, without waiting for
 /// it to be durable (faster, but a node lost in that window loses it).
 pub fn KvClient::put(
@@ -216,13 +217,14 @@ pub fn KvClient::put(
   key : String,
   value : Bytes,
   expect~ : Expect = Any,
-  ttl_ms~ : Int64 = 0,
+  ttl_ms? : Int64,
   local_ack~ : Bool = false,
 ) -> UInt64 raise ClientError {
   let k = key_bytes(key)
   let headers = [("x-wasmkeep-kv-expect", expect.encode()), ("x-wasmkeep-kv-durable", if local_ack { "0" } else { "1" })]
-  if ttl_ms > 0 {
-    headers.push(("x-wasmkeep-kv-ttl-ms", ttl_ms.to_string()))
+  let ttl : UInt64? = ttl_ms.map(fn(ms) { (if ms < 0 { 0L } else { ms }).reinterpret_as_uint64() })
+  if ttl is Some(ms) {
+    headers.push(("x-wasmkeep-kv-ttl-ms", ms.to_string()))
   }
   // Every write drops the key's cached entry before it is sent, so no
   // outcome leaves an older value cached.
@@ -233,11 +235,9 @@ pub fn KvClient::put(
   match status {
     200 => {
       guard @wire.Reader::new(body).u64() is Some(version) else { raise bad_reply("shard") }
-      let expires_at : UInt64 = if ttl_ms > 0 {
-        let ttl = ttl_ms.reinterpret_as_uint64()
-        if sent + ttl < sent { 0xffff_ffff_ffff_ffffUL } else { sent + ttl }
-      } else {
-        0
+      let expires_at : UInt64 = match ttl {
+        Some(ms) => if sent + ms < sent { 0xffff_ffff_ffff_ffffUL } else { sent + ms }
+        None => 0
       }
       self.remember(k, Some({ value, version, expires_at }))
       version

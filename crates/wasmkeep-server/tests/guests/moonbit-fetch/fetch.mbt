@@ -4,9 +4,11 @@
 // GET /fetch?url=U&send=N fetches U (percent-encoded) with a 5 s timeout
 // and a 4096-byte limit: a GET, or a POST of N bytes of `x` when N > 0. It
 // answers `STATUS:BODY`, or `error: ...`.
+//
+// /sdk/... is the behaviour script of every SDK (script.mbt).
 
 ///|
-pub let actor : @wasmkeep.Actor = @wasmkeep.Actor::new(fetch~)
+pub let actor : @wasmkeep.Actor = @wasmkeep.Actor::new(init=create_table, fetch~, alarm=fired, message=fill)
 
 ///|
 fn hex_digit(c : Byte) -> Int? {
@@ -56,6 +58,9 @@ fn fetch(req : @wasmkeep.Request) -> @wasmkeep.Response raise {
   let (path, query) = match req.path.find("?") {
     Some(q) => (req.path.view(end_offset=q).to_string(), req.path.view(start_offset=q + 1).to_string())
     None => (req.path, "")
+  }
+  if path.has_prefix("/sdk/") {
+    return script(req, path.view(start_offset=5).to_string(), param(query, "url").unwrap_or(""))
   }
   if req.method_ != "GET" || path != "/fetch" {
     return @wasmkeep.reply(404, "GET /fetch?url=...\n")

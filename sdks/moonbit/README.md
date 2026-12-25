@@ -79,7 +79,7 @@ official installer does this, some distribution packages do not.
 | `null()`, `int(n)`, `real(d)`, `text(s)`, `blob(b)` | Parameters (`Value`) |
 | `set_alarm(ms)`, `get_alarm()`, `clear_alarm()` | The actor's single alarm, ms since the Unix epoch |
 | `call(address, verb~, path~, headers~, body~)` | Calls another actor (`class/name`): a `CallResponse` (`status`, `headers`, `body`); no answer raises `Failure("<case>: <detail>")` |
-| `send`, `send_binary`, `broadcast(text, except?)`, `close(conn, code~, reason~)`, `connections()` | WebSockets |
+| `send`, `send_binary`, `try_send(conn, message)` (`Ok`, or `Err` with `UnknownConnection` or `Backpressure`), `broadcast(text, except?)`, `close(conn, code~, reason~)`, `connections()` | WebSockets |
 | `Request` | `method_`, `path` (with the query), `headers`; `header(name)`, `body()` and `text()` (raise `Failure` on a body read error) |
 | `reply(status, text)`, `reply_bytes(status, type, bytes)`, `Response::with_header` | Responses |
 | `env(name)` | The class's configuration value or secret, if set |

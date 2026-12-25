@@ -2,6 +2,7 @@ package wasmkeep
 
 import (
 	"errors"
+	"os"
 	"strconv"
 )
 
@@ -81,7 +82,8 @@ func NewRequest(method, path string, headers [][2]string, body []byte) *Request 
 type Response struct {
 	Status uint16
 	// Headers sent in this order. Without a content-type, the response is
-	// `text/plain; charset=utf-8`.
+	// `text/plain; charset=utf-8`. One the host refuses (its name or its
+	// value is not a header's) is left out, and logged.
 	Headers [][2]string
 	Body    []byte
 }
@@ -161,6 +163,11 @@ func (r Response) withDefaults() Response {
 		r.Status = 200
 	}
 	return r
+}
+
+// logLeftOut logs a response header the host refused, without its value.
+func logLeftOut(name string) {
+	os.Stderr.WriteString("response header " + strconv.Quote(name) + " left out: not a header's name or value\n")
 }
 
 var methodNames = [...]string{"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}

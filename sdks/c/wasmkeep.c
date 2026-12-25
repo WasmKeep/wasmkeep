@@ -23,6 +23,8 @@ static void set_error(const char *kind, const uint8_t *msg, size_t len) {
   error_message[len] = 0;
 }
 
+static void fail_with(const char *kind, const char *msg) { set_error(kind, (const uint8_t *)msg, strlen(msg)); }
+
 const char *wk_error(void) { return error_message; }
 const char *wk_error_kind(void) { return error_kind; }
 
@@ -152,11 +154,23 @@ long wk_column(const wk_rows *rows, const char *name) {
   return -1;
 }
 
-int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n) {
+bool wk_try_query_int_v(int64_t *value, const char *sql, const wk_value *params, size_t n) {
   wk_rows rows;
-  if (!wk_query_v(&rows, sql, params, n)) return 0;
-  int64_t value = wk_get_int(&rows, 0, 0);
+  *value = 0;
+  if (!wk_query_v(&rows, sql, params, n)) return false;
+  bool found = rows.count > 0;
+  if (found) *value = wk_get_int(&rows, 0, 0);
+  else fail_with("internal", "query returned no rows");
   wk_rows_free(&rows);
+  return found;
+}
+
+int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n) {
+  int64_t value;
+  if (!wk_try_query_int_v(&value, sql, params, n)) {
+    fprintf(stderr, "wk_query_int: %s: %s\n", error_kind, error_message);
+    abort();
+  }
   return value;
 }
 
@@ -231,7 +245,12 @@ void wk_alarm_clear(void) { wasmkeep_actor_alarms_clear_alarm(); }
 
 static bool send_message(uint64_t conn, wasmkeep_actor_websockets_message_t *msg) {
   wasmkeep_actor_websockets_send_error_t err;
-  return wasmkeep_actor_websockets_send(conn, msg, &err);
+  if (wasmkeep_actor_websockets_send(conn, msg, &err)) return true;
+  if (err.tag == WASMKEEP_ACTOR_WEBSOCKETS_SEND_ERROR_BACKPRESSURE)
+    fail_with("backpressure", "websocket send: backpressure");
+  else
+    fail_with("unknown-connection", "websocket send: unknown-connection");
+  return false;
 }
 
 bool wk_send_n(uint64_t conn, const char *text, size_t len) {
@@ -545,28 +564,24 @@ wk_response wk_reply_copy(uint16_t status, const char *content_type, const void 
   return r;
 }
 
+/* Adds a header to a response's; one the host refuses (its name or its value
+ * is not a header's) is left out, and logged without its value. */
+static void append_header(wasi_http_types_own_fields_t fields, const char *name, const char *value, size_t len) {
+  actor_string_t n = str(name);
+  wasi_http_types_field_value_t v = {(uint8_t *)value, len};
+  wasi_http_types_header_error_t err;
+  if (!wasi_http_types_method_fields_append(wasi_http_types_borrow_fields(fields), &n, &v, &err))
+    fprintf(stderr, "response header \"%s\" left out: not a header's name or value\n", name);
+}
+
 static void send_response(wasi_http_types_own_response_outparam_t out, wk_response *r) {
   const char *type = r->content_type ? r->content_type : "text/plain; charset=utf-8";
-  size_t count = 1;
-  for (response_header *h = r->headers_; h; h = h->next) count++;
-  wasi_http_types_tuple2_field_name_field_value_t *headers = calloc(count, sizeof *headers);
-  if (!headers) abort();
-  headers[0].f0.ptr = (uint8_t *)"content-type";
-  headers[0].f0.len = strlen("content-type");
-  headers[0].f1.ptr = (uint8_t *)type;
-  headers[0].f1.len = strlen(type);
-  size_t i = 1;
-  for (response_header *h = r->headers_; h; h = h->next, i++) {
-    headers[i].f0.ptr = (uint8_t *)h->name;
-    headers[i].f0.len = strlen(h->name);
-    headers[i].f1.ptr = (uint8_t *)h->value;
-    headers[i].f1.len = h->value_len;
-  }
-  wasi_http_types_list_tuple2_field_name_field_value_t list = {headers, count};
-  wasi_http_types_own_fields_t fields;
-  wasi_http_types_header_error_t herr;
-  if (!wasi_http_types_static_fields_from_list(&list, &fields, &herr)) fields = wasi_http_types_constructor_fields();
-  free(headers);
+  wasi_http_types_own_fields_t fields = wasi_http_types_constructor_fields();
+  bool typed = false;
+  for (response_header *h = r->headers_; h; h = h->next) typed = typed || strcasecmp(h->name, "content-type") == 0;
+  /* A content type added as a header takes the place of the response's. */
+  if (!typed) append_header(fields, "content-type", type, strlen(type));
+  for (response_header *h = r->headers_; h; h = h->next) append_header(fields, h->name, h->value, h->value_len);
 
   wasi_http_types_own_outgoing_response_t resp = wasi_http_types_constructor_outgoing_response(fields);
   wasi_http_types_method_outgoing_response_set_status_code(wasi_http_types_borrow_outgoing_response(resp), r->status);
@@ -659,16 +674,9 @@ WK_WEAK wk_response wk_fetch(wk_request *req) {
   (void)req;
   return wk_reply_static(404, NULL, "no fetch handler\n", strlen("no fetch handler\n"));
 }
-WK_WEAK bool wk_ws_open(uint64_t conn, const char *path) {
-  (void)conn;
-  (void)path;
-  return true;
-}
-WK_WEAK void wk_ws_message(uint64_t conn, wk_bytes data, bool binary) {
-  (void)conn;
-  (void)data;
-  (void)binary;
-}
+/* NULL when the actor does not define them. */
+WK_WEAK bool wk_ws_open(uint64_t conn, const char *path);
+WK_WEAK void wk_ws_message(uint64_t conn, wk_bytes data, bool binary);
 WK_WEAK void wk_ws_close(uint64_t conn, uint16_t code, const char *reason) {
   (void)conn;
   (void)code;
@@ -689,10 +697,10 @@ bool exports_actor_on_alarm(actor_string_t *err) {
 
 bool exports_actor_on_websocket_open(uint64_t conn, actor_string_t *path, actor_string_t *err) {
   char *p = dup_n(path->ptr, path->len);
-  bool accepted = wk_ws_open(conn, p ? p : "");
+  bool accepted = wk_ws_open ? wk_ws_open(conn, p ? p : "") : wk_ws_message != NULL;
   free(p);
   actor_string_free(path);
-  if (!accepted) actor_string_dup(err, "refused");
+  if (!accepted) actor_string_dup(err, wk_ws_open ? "refused" : "this actor takes no WebSockets");
   return accepted;
 }
 
@@ -700,7 +708,7 @@ void exports_actor_on_websocket_message(uint64_t conn, actor_message_t *msg) {
   bool binary = msg->tag == WASMKEEP_ACTOR_WEBSOCKETS_MESSAGE_BINARY;
   wk_bytes data = binary ? (wk_bytes){(const char *)msg->val.binary.ptr, msg->val.binary.len}
                          : (wk_bytes){(const char *)msg->val.text.ptr, msg->val.text.len};
-  wk_ws_message(conn, data, binary);
+  if (wk_ws_message) wk_ws_message(conn, data, binary);
   actor_message_free(msg);
 }
 

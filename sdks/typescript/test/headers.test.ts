@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { install } from "./host-stub";
 import { actors } from "../src/actors";
-import { HeaderList, fieldsToPairs, fetchedRecord, responsePairs } from "../src/headers";
+import { HeaderList, fieldsToPairs, firstValues, responsePairs } from "../src/headers";
 import { header as wireHeader } from "../src/wire";
 
 const COOKIES: [string, string][] = [
@@ -74,14 +74,15 @@ test("a response keeps repeated headers and does not add a second content-type",
   );
 });
 
-test("headers read from the host keep every pair; the record joins all but Set-Cookie", () => {
+test("headers read from the host keep every pair; the record has the first value", () => {
   const enc = new TextEncoder();
   const raw = COOKIES.map(([k, v]) => [k, enc.encode(v)] as [string, Uint8Array]);
   raw.push(["accept", enc.encode("a")], ["Accept", enc.encode("b")]);
   const pairs = fieldsToPairs(raw);
   assert.equal(pairs.length, 5);
-  const rec = fetchedRecord(pairs);
-  assert.equal(rec["accept"], "a, b");
+  const rec = firstValues([...pairs, ["accept", "c"], ["constructor", "d"]]);
+  assert.equal(rec["accept"], "a");
+  assert.equal(rec["constructor"], "d");
   assert.equal(rec["set-cookie"], "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT");
 });
 
@@ -99,8 +100,8 @@ test("a call sends every header it is given and a response keeps every header it
   ]);
   assert.deepEqual(r.fields.getAll("set-cookie"), ["a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT", "b=2"]);
   assert.deepEqual(r.headerList, COOKIES);
-  // The record is as it was: lower-case-insensitive keys, the last value.
   assert.equal(r.headers["Set-Cookie"], "b=2");
+  assert.equal(firstValues([["a", "1"], ["a", "2"]]).a, "1");
 
   actors.call("t/x", {
     headers: [

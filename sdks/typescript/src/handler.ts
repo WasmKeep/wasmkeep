@@ -14,7 +14,7 @@ import {
 import { poll, type Pollable } from "wasi:io/poll@0.2.12";
 import { Body, incomingSource, type BodySource } from "./body";
 import type { ActorRequest, ActorResponse } from "./request";
-import { HeaderList, fieldsToPairs, responsePairs } from "./headers";
+import { HeaderList, fieldsToPairs, firstValues, responsePairs } from "./headers";
 import { writeBody } from "./response-body";
 import { dispose } from "./stream-error";
 
@@ -64,7 +64,7 @@ export function toRequest(request: IncomingRequest): ActorRequest {
   const req: ActorRequest = {
     method: methodName(request.method()),
     path: request.pathWithQuery() ?? "/",
-    headers: Object.fromEntries(headerList),
+    headers: firstValues(headerList),
     headerList,
     fields: new HeaderList(headerList),
     // `none` is `null` on QuickJS.
@@ -83,13 +83,33 @@ export function release(request: IncomingRequest): void {
   dispose(request);
 }
 
+/** The headers of a response. One the host refuses (its name or its value
+ * is not a header's) is left out, and logged without its value. */
+function fieldsOf(pairs: [string, string][]): Fields {
+  const list = pairs.map(([k, v]) => [k, encoder.encode(v)] as [string, Uint8Array]);
+  try {
+    return Fields.fromList(list);
+  } catch {
+    // Refused as a whole: again, one by one.
+    const fields = new Fields();
+    for (const [name, value] of list) {
+      try {
+        fields.append(name, value);
+      } catch {
+        console.error(`response header ${JSON.stringify(name)} left out: not a header's name or value`);
+      }
+    }
+    return fields;
+  }
+}
+
 /** Writes `response` to `out`. */
 export function respond(out: ResponseOutparam, response: ActorResponse): void {
   // Bytes read from SQL on StarlingMonkey are Uint8Arrays of another realm
   // (not `instanceof Uint8Array` here): any typed-array view is a body.
   const r = typeof response === "string" || ArrayBuffer.isView(response) ? { body: response as string | Uint8Array } : response;
   const body = typeof r.body === "string" ? encoder.encode(r.body) : (r.body ?? new Uint8Array());
-  const fields = Fields.fromList(responsePairs(r.headers, "headerList" in r ? r.headerList : undefined).map(([k, v]) => [k, encoder.encode(v)] as [string, Uint8Array]));
+  const fields = fieldsOf(responsePairs(r.headers, "headerList" in r ? r.headerList : undefined));
   const outgoing = new OutgoingResponse(fields);
   outgoing.setStatusCode(r.status ?? 200);
   const outBody = outgoing.body();

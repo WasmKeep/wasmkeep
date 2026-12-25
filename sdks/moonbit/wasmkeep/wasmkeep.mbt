@@ -441,8 +441,32 @@ pub fn call(
 // -------------------------------------------------------------- websockets
 
 ///|
+/// Why a message was not queued.
+pub(all) enum SendError {
+  /// The connection is closed, or another actor's.
+  UnknownConnection
+  /// The client is not reading fast enough; the message was dropped.
+  Backpressure
+} derive(Eq)
+
+///|
+/// Queues a message on `conn`, or says why it was not queued.
+pub fn try_send(conn : UInt64, msg : Message) -> Result[Unit, SendError] {
+  let sent = match msg {
+    Text(s) => @websockets.send(conn, Text(s))
+    Binary(b) => @websockets.send(conn, Binary(b.to_fixedarray()))
+  }
+  match sent {
+    Ok(_) => Ok(())
+    Err(Backpressure) => Err(Backpressure)
+    Err(UnknownConnection) => Err(UnknownConnection)
+  }
+}
+
+///|
 /// Queues a text message on `conn`; false if the connection is gone or the
-/// client is not reading fast enough (the message was dropped).
+/// client is not reading fast enough (the message was dropped): `try_send`
+/// says which.
 pub fn send(conn : UInt64, text : String) -> Bool {
   @websockets.send(conn, Text(text)) is Ok(_)
 }
@@ -534,7 +558,8 @@ pub fn Request::text(self : Request) -> String raise {
 
 ///|
 /// What `fetch` answers. Without a content-type header it is
-/// `text/plain; charset=utf-8`.
+/// `text/plain; charset=utf-8`. A header the host refuses (its name or its
+/// value is not a header's) is left out, and logged.
 pub(all) struct Response {
   status : Int
   headers : Array[(String, String)]
@@ -658,7 +683,9 @@ fn respond(out : @http.ResponseOutparam, r : Response) -> Unit {
     fields.append("content-type", @utf8.encode("text/plain; charset=utf-8").to_fixedarray()) |> ignore
   }
   for h in r.headers {
-    fields.append(h.0, @utf8.encode(h.1).to_fixedarray()) |> ignore
+    if fields.append(h.0, @utf8.encode(h.1).to_fixedarray()) is Err(_) {
+      log_error("response header \"\{h.0}\" left out: not a header's name or value")
+    }
   }
   let resp = @http.OutgoingResponse::outgoing_response(fields)
   resp.set_status_code(r.status.reinterpret_as_uint()) |> ignore

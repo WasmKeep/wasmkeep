@@ -83,9 +83,13 @@ class Headers:
         return f"Headers({self._list!r})"
 
 
-def last_values(pairs: Iterable[Tuple[str, str]]) -> Dict[str, str]:
-    """The older dict view: by name as sent, of a repeat the last value."""
-    return {k: v for k, v in pairs}
+def first_values(pairs: Iterable[Tuple[str, str]]) -> Dict[str, str]:
+    """The older dict view: by name as sent, of a repeat the first value, as
+    `Headers.get` gives it."""
+    first: Dict[str, str] = {}
+    for name, value in pairs:
+        first.setdefault(name, value)
+    return first
 
 
 def response_pairs(headers: Optional[HeadersInit], more: Optional[HeadersInit] = None) -> Pairs:

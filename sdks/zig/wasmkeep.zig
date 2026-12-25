@@ -22,7 +22,7 @@
 //! Hooks, all optional: `init`, `fetch`, `alarm`, `wsOpen`, `wsMessage`,
 //! `wsClose` (signatures below, at `actor`). A hook may return an error: in
 //! `init` and `alarm` it fails the event (an alarm is retried), in `fetch` it
-//! becomes a 500. Every hook runs one event at a time per actor: no locks
+//! becomes a 500 that says only `actor error`, and the error is logged. Every hook runs one event at a time per actor: no locks
 //! needed.
 //!
 //! Key-value and queue clients (ADR 0015): `wk.kv` and `wk.queue`, below;
@@ -83,7 +83,8 @@ pub fn lastError() []const u8 {
 }
 
 /// The last failure's kind: syntax, constraint, ... for SQL; timeout, ...
-/// for calls; body for request body reads.
+/// for calls; body for request body reads; unknown-connection or
+/// backpressure for WebSocket messages.
 pub fn lastErrorKind() []const u8 {
     return std.mem.span(c.wk_error_kind());
 }
@@ -99,8 +100,9 @@ pub fn exec(sql: [*:0]const u8, params: anytype) Error!i64 {
 }
 
 /// Like `exec`, but returns only once the write is durable (replicated to
-/// the cluster's bucket, or fsynced on a single node). Not inside a
-/// transaction.
+/// the cluster's bucket, or fsynced on a single node). Inside a transaction
+/// it takes only `COMMIT` (or `END`), which makes the whole transaction
+/// durable.
 pub fn execDurable(sql: [*:0]const u8, params: anytype) Error!i64 {
     const values = toValues(params);
     const n = c.wk_exec_durable_v(sql, &values, values.len);
@@ -164,11 +166,12 @@ pub fn query(sql: [*:0]const u8, params: anytype) Error!Rows {
     return rows;
 }
 
-/// The first column of the first row as an integer (0 if there is no row).
+/// The first column of the first row as an integer; `error.Sql` if the
+/// query failed, and if it gave no row.
 pub fn queryInt(sql: [*:0]const u8, params: anytype) Error!i64 {
-    var rows = try query(sql, params);
-    defer rows.deinit();
-    return rows.int(0, 0);
+    const values = toValues(params);
+    var n: i64 = 0;
+    return if (c.wk_try_query_int_v(&n, sql, &values, values.len)) n else error.Sql;
 }
 
 /// Deletes this actor once the current event ends.
@@ -226,8 +229,9 @@ pub fn clearAlarm() void {
 
 // ---------------------------------------------------------- WebSockets
 
-/// Sends a text message. False if the connection is gone or its buffer is
-/// full.
+/// Sends a text message. False if it was not queued; `lastErrorKind()` says
+/// why: `unknown-connection` (gone) or `backpressure` (the client is not
+/// reading fast enough, and this message was dropped).
 pub fn send(conn: u64, text: []const u8) bool {
     return c.wk_send_n(conn, text.ptr, text.len);
 }
@@ -331,7 +335,8 @@ pub fn replyBytes(status: u16, content_type: ?[*:0]const u8, body: []const u8) R
 }
 
 /// Adds a header to a response (`etag`, `cache-control`, ...); name and
-/// value are copied.
+/// value are copied. A `content-type` takes the place of the response's
+/// own. A header the host refuses is left out, and logged.
 pub fn setHeader(response: *Response, name: [*:0]const u8, value: []const u8) void {
     c.wk_response_header_n(response, name, value.ptr, value.len);
 }
@@ -478,6 +483,15 @@ fn failed(err: anyerror) void {
     c.wk_fail(@errorName(err).ptr);
 }
 
+/// The caller only learns that the actor failed: the error, and what the SDK
+/// last said if it is one of its own, go to the log.
+fn logFailure(err: anyerror) void {
+    switch (err) {
+        error.Sql, error.Call, error.Body, error.Fetch => std.debug.print("{s}: {s}\n", .{ @errorName(err), lastError() }),
+        else => std.debug.print("{s}\n", .{@errorName(err)}),
+    }
+}
+
 fn ReturnType(comptime f: anytype) type {
     return @typeInfo(@TypeOf(f)).@"fn".return_type.?;
 }
@@ -493,6 +507,8 @@ fn isErrorUnion(comptime T: type) bool {
 /// - `pub fn fetch(req: *wk.Request) wk.Response` (or `!wk.Response`).
 /// - `pub fn alarm() void` (or `!void`): the alarm fired.
 /// - `pub fn wsOpen(conn: u64, path: []const u8) bool`: false refuses it.
+///   Without it, connections are accepted when `wsMessage` is declared, and
+///   refused otherwise.
 /// - `pub fn wsMessage(conn: u64, data: []const u8, binary: bool) void`.
 /// - `pub fn wsClose(conn: u64, code: u16, reason: []const u8) void`.
 pub fn actor(comptime T: type) void {
@@ -521,7 +537,10 @@ pub fn actor(comptime T: type) void {
                     .path = std.mem.span(raw.*.path),
                 };
                 if (comptime isErrorUnion(ReturnType(T.fetch))) {
-                    return T.fetch(&req) catch |e| reply(500, "{s}\n", .{@errorName(e)});
+                    return T.fetch(&req) catch |e| {
+                        logFailure(e);
+                        return reply(500, "actor error\n", .{});
+                    };
                 }
                 return T.fetch(&req);
             }

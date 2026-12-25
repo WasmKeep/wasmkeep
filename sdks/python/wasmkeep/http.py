@@ -23,7 +23,7 @@ browsers block.
 import json as _json
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .headers import Headers, HeadersInit, last_values, pairs_of
+from .headers import Headers, HeadersInit, first_values, pairs_of
 
 # The bindings componentize-py generates exist only inside a component; see
 # the same guard in `wasmkeep/__init__.py`.
@@ -68,7 +68,7 @@ except ModuleNotFoundError as _missing:
 
 __all__ = ["FetchError", "FetchRequest", "FetchResult", "Fetched", "fetch", "fetch_all"]
 
-# The defaults of `timeout_ms` and `limit`, as in the other SDKs.
+# The defaults of `timeout_ms` and `limit`, also for 0, as in the other SDKs.
 DEFAULT_TIMEOUT_MS = 10_000
 DEFAULT_LIMIT = 16 * 1024 * 1024
 
@@ -95,8 +95,9 @@ class Fetched:
         self.status = status
         # Every header in the order received, names in lower case.
         self.header_list = header_list
-        # By name; of a repeated header, the last value (as `CallResponse`).
-        self.headers: Dict[str, str] = last_values(header_list)
+        # By name; of a repeated header, the first value. Deprecated: use
+        # `fields`, which finds a name in any case and has every value.
+        self.headers: Dict[str, str] = first_values(header_list)
         # The same list, with `get`, `get_all` (every Set-Cookie), without case.
         self.fields = Headers(header_list)
         # The whole body, or its first `limit` bytes.
@@ -164,7 +165,8 @@ def fetch(
     of pairs or a `Headers`; a str body is sent as UTF-8. `timeout_ms`
     bounds connecting, the first byte of the response and each gap between
     bytes. Only the first `limit` bytes of the body are kept: the rest is
-    dropped unread, and that is not an error.
+    dropped unread, and that is not an error. 0 is the default of either
+    (10 s, 16 MiB).
 
     Raises `FetchError` when there is no response (refused, timed out, an
     egress rule, a bad URL), and when the body breaks before its end (a
@@ -405,7 +407,8 @@ class _Item:
             request.__exit__(None, None, None)
             self.end(error=f"{url}: invalid request ({_describe(e)})")
             return False
-        timeout = max(1, int(r.timeout_ms)) * 1_000_000
+        timeout_ms = r.timeout_ms if r.timeout_ms and r.timeout_ms > 0 else DEFAULT_TIMEOUT_MS
+        timeout = max(1, int(timeout_ms)) * 1_000_000
         options = RequestOptions()
         try:
             options.set_connect_timeout(timeout)

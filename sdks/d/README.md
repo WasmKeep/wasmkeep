@@ -84,12 +84,13 @@ CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 | `fail(msg)` | Fails the current `init` or `alarm` event (an alarm is retried) |
 | `exec(sql, args...)`, `execDurable(sql, args...)` | Rows changed, or -1 (then `lastError()`, `lastErrorKind()`). Arguments are `null`, `bool`, integers, floats, `const(char)[]` (text), `const(ubyte)[]` (blob); an unsigned integer above `long.max` is a `bind` error, and the statement does not run |
 | `query(sql, args...)` | `Rows`: `ok`, `count`, `width`, `columnName(c)`, `column(name)`, `getInt`, `getReal`, `getText`, `getBlob`, `isNull` |
-| `queryInt(sql, args...)` | First column of the first row (0 when there is none) |
+| `tryQueryInt(out n, sql, args...)` | First column of the first row; false if the query failed or gave no row |
+| `queryInt(sql, args...)` | The same as its result, for a query that always gives a row: a failure, or no row, ends the event |
 | `setAlarm(ms)`, `getAlarm(out ms)`, `clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `call(address, method, path, body, headers)` | Calls another actor (`class/name`): a `CallResponse` (`ok`, `status`, `body`, `headers`) |
 | `fetchUrl(url, FetchOptions)` | An outbound HTTP request (`http://` or `https://`; options `method`, `headers`, `body`, `timeoutMs` (10 s), `limit` (16 MiB kept)): a `Fetched` (`ok`, `status`, `headers`, `body`, `header(name)`); on failure `lastError()`, kind `fetch`. A body cut short is a failure (`<url>: incomplete body: ...`) |
 | `kvClient(class, shards)`, `queueClient(address)`, `workflowClient(class)` | The [key-value, queue](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#d) and [workflow](https://github.com/WasmKeep/wasmkeep/blob/main/docs/workflows.md#d) clients, in `wasmkeep_clients` |
-| `send`, `sendBinary`, `broadcast(text, except)`, `close`, `connections` | WebSockets |
+| `send`, `sendBinary`, `broadcast(text, except)`, `close`, `connections` | WebSockets; a send that returns false has its reason in `lastErrorKind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
 | `Request` | `method`, `path` (with the query), `headers`; `header(name)`, `readBody(out bytes)` (false on failure; `lastError()`, kind `body`), `body()`, `text()` |
 | `reply(status, fmt, ...)`, `replyText(status, text, type)`, `withHeader(r, name, value)` | Responses (`Response`: `status`, `contentType`, `body`, `headers`) |
 | `env(name)` | The class's configuration value or secret, or `null` |

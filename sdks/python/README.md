@@ -121,10 +121,10 @@ plain values.
 | `env.get(name, default=None)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/reference/api.md#interface-env)), or `default` |
 | `actors.self_address()` | This actor's `ActorAddress` (`tenant`, `class_name`, `name`) |
 | `actors.call("class/name", method=, path=, headers=, body=)` | Calls another actor; returns a `CallResponse` (`status`, `headers`, `body`, `text()`, `json()`) |
-| `sockets.send(conn, data)`, `broadcast(data, except_conn=)`, `close(conn, code, reason)`, `connections()` | The actor's WebSockets (str is text, bytes binary) |
+| `sockets.send(conn, data)`, `try_send(conn, data)` (`"ok"`, `"gone"` or `"backpressure"`), `broadcast(data, except_conn=)`, `close(conn, code, reason)`, `connections()` | The actor's WebSockets (str is text, bytes binary) |
 | `http.fetch(url, method=, headers=, body=, timeout_ms=, limit=)`, `http.fetch_all(requests)` | Outbound HTTP, one request or several at once ([below](#outbound-http)) |
 | `Response(body, status, headers)`, `json(value, status)` | Full responses; a handler may also return str, bytes, a dict or a list |
-| `Headers`, `req.fields`, `CallResponse.fields` | Ordered header pairs, names compared without case: `get(name)` is the first value, `get_all(name)` every value in order, `append`, `set` (replaces all), `delete`. `req.header_list` and `CallResponse.header_list` are the raw pairs; a `Response` may take `header_list=[("set-cookie", "a=1"), ("set-cookie", "b=2")]`, and `actors.call` takes `headers=` as a dict (list values repeat), pairs or `Headers`. `Set-Cookie` is never joined |
+| `Headers`, `req.fields`, `CallResponse.fields` | Ordered header pairs, names compared without case: `get(name)` is the first value, `get_all(name)` every value in order, `append`, `set` (replaces all), `delete`. `req.header_list` and `CallResponse.header_list` are the raw pairs; a `Response` may take `header_list=[("set-cookie", "a=1"), ("set-cookie", "b=2")]`, and `actors.call` takes `headers=` as a dict (list values repeat), pairs or `Headers`. `Set-Cookie` is never joined. The older `headers` dicts hold the first value of each name, and are deprecated |
 
 SQL values are `None`, `int`, `float`, `str` and `bytes` (`bool` binds as 0
 or 1). Failures raise `SqlError` (with `.kind`: syntax, constraint, bind, ...)
@@ -161,11 +161,11 @@ class Prices(Actor):
 | `method` | `GET` unless given |
 | `headers` | A dict (a list value sends one header per value), pairs in order, or a `Headers` |
 | `body` | bytes, or a str sent as UTF-8; sent with its `content-length` |
-| `timeout_ms` | Bounds connecting, the first byte of the response and each gap between bytes; 10 s unless given |
-| `limit` | Bytes of the response body kept (the rest is dropped unread, and that is not an error); 16 MiB unless given |
+| `timeout_ms` | Bounds connecting, the first byte of the response and each gap between bytes; 10 s unless given, and for 0 |
+| `limit` | Bytes of the response body kept (the rest is dropped unread, and that is not an error); 16 MiB unless given, and for 0 |
 
-The response, a `Fetched`, has `status`, `headers` (by name, the last value
-of a repeated one), `header_list` (every header in the order received),
+The response, a `Fetched`, has `status`, `headers` (by name, the first value
+of a repeated one; deprecated), `header_list` (every header in the order received),
 `fields` (a `Headers`), `body`, `text()` and `json()`. A status is never an
 error, 404 and 500 included. `http.FetchError` is raised when there is no
 response (refused, timed out, an unsupported scheme, the host's egress
