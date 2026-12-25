@@ -150,6 +150,7 @@ line at the release's version; it fails while the line still names
 | `blobs` (package `sdks/go/blobs`) | [Files](../../docs/files.md): `Put` (`ContentType`, `IfAbsent`, `IfMatch`), `Get`, `Head`, `Delete`, `List`, `ListAll`, `LinkDownload`, `LinkUpload`; a `*blobs.Error`, or `errors.Is(err, blobs.ErrConflict)` |
 | `pg` (package `sdks/go/pg`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app: `Query`, `Exec`, `Batch`, `Begin` (a `*Transaction`), each with a `...With(Options)`; a `*pg.Error` with `SQLState`, `UnknownOutcome` and `SafeToRetry()` |
 | `mysql` (package `sdks/go/mysql`) | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way: `Query`, `Exec` (a `Changed`, with the `AUTO_INCREMENT` value), `Batch`; a `*mysql.Error` with `Code` |
+| `redis` (package `sdks/go/redis`) | [Redis and Valkey](../../docs/connect-redis.md), the same way: `Command`, `Pipeline`, `Atomic`, `Text`; a `*redis.Error` |
 | `Flush()` | Returns once everything committed so far is durable, or a `*SQLError` |
 | `DeleteSelf()`, `DeleteSelfDurable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (a `*SQLError` if not) |
 | `NowMs()` | |

@@ -50,6 +50,7 @@ _IMPORTS = {
     "wasmkeep.pg": ["wasmkeep:connect/postgres@0.1.0"],
     "wasmkeep.mysql": ["wasmkeep:connect/mysql@0.1.0"],
     "wasmkeep.pg_transactions": ["wasmkeep:connect/postgres-transactions@0.1.0"],
+    "wasmkeep.redis": ["wasmkeep:connect/redis@0.1.0"],
 }
 
 

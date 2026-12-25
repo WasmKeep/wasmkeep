@@ -1,12 +1,12 @@
 //! The connectors' clients of every SDK (ADR 0032) against real servers: for
-//! each connector one list of questions, asked of a guest in each language (`pg.*`
-//! and `mysql.*` in tests/guests/*-fetch, and `langs.rs` of the connector's own
+//! each connector one list of questions, asked of a guest in each language (`pg.*`,
+//! `mysql.*` and `redis.*` in tests/guests/*-fetch, and `langs.rs` of the connector's own
 //! guest for Rust), and each answer the one Rust gives: the values of every type,
 //! both ways, what an error is called and what it means for a retry, a batch that
 //! is kept whole or not at all, and a transaction left in each of its ways.
 //!
-//! Gated on `WASMKEEP_TEST_POSTGRES_URL` and `WASMKEEP_TEST_MYSQL_URL`, as
-//! tests/connect_examples.rs: without its server a test passes and does nothing.
+//! Gated on `WASMKEEP_TEST_POSTGRES_URL`, `WASMKEEP_TEST_MYSQL_URL` and
+//! `WASMKEEP_TEST_REDIS_URL`, as tests/connect_examples.rs: without its server a test passes and does nothing.
 //! The guests of the other languages are prebuilt: a missing one is skipped, or
 //! fails with `WASMKEEP_REQUIRE_LANGS=1`.
 
@@ -125,6 +125,35 @@ const MYSQL: Connector = Connector {
     ],
 };
 
+const REDIS: Connector = Connector {
+    kind: "redis",
+    route: "redis",
+    variable: "WASMKEEP_TEST_REDIS_URL",
+    plain: "",
+    guest: ("tests/guests/redis-actor", "redis_actor"),
+    questions: &[
+        ("set", "status OK"),
+        ("set", "nil"),
+        ("get", "bulk 64c3a96ac3a0"),
+        // A text to count with, and one that only a script answers.
+        ("incr", "server no no: server: ERR "),
+        ("script-fails", "server yes no: server: "),
+        ("script", "[integer 1, error ERR "),
+        ("pipeline", "status OK ; integer 42 ; error ERR "),
+        ("atomic", "integer 43 ; integer 1 ; error ERR "),
+        // Refused while queueing: none of it ran.
+        ("atomic-refused", "not-allowed no no: not allowed: "),
+        ("count", "bulk 3433"),
+        ("refused", "not-allowed no no: not allowed: "),
+        ("nowhere", "not-allowed no no: not allowed: "),
+        ("down", "unavailable no yes: unavailable: "),
+        (
+            "large",
+            "too-large yes no: too large: the commands may have run",
+        ),
+    ],
+};
+
 /// The server's URL, pointed at the address it answers on (`localhost` can name
 /// one it does not listen on), and that address: the only one the connection is
 /// allowed to.
@@ -217,9 +246,25 @@ async fn ask(node: SocketAddr, route: &str, question: &str, table: &str) -> Stri
     body.trim_end().to_owned()
 }
 
+/// A user of the test's own on a scratch Redis, which may run scripts: the node
+/// refuses them to one that could reach other servers from a script. The URL
+/// with that user.
+async fn scripting_user(server: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(server).await.unwrap();
+    let user = "ACL SETUSER langs on >langs-test ~* &* +@all -migrate -cluster|meet\r\n";
+    stream.write_all(user.as_bytes()).await.unwrap();
+    let mut answer = [0; 5];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"+OK\r\n");
+    format!("redis://langs:langs-test@{server}/0")
+}
+
 /// Every answer of a guest, each checked for its start.
 async fn transcript(connector: &Connector, lang: &str, wasm: &[u8]) -> Option<Vec<String>> {
-    let (url, server) = server(connector)?;
+    let (mut url, server) = server(connector)?;
+    if connector.kind == "redis" {
+        url = scripting_user(server).await;
+    }
     let data = tempfile::tempdir().unwrap();
     let node = start(data.path(), wasm, connector.kind, &url, server).await;
     let table = format!("langs_{lang}_{}", std::process::id());
@@ -280,4 +325,4 @@ macro_rules! in_each_language {
     )*};
 }
 
-in_each_language!(postgres POSTGRES, mysql MYSQL);
+in_each_language!(postgres POSTGRES, mysql MYSQL, redis REDIS);

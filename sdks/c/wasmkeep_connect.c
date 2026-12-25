@@ -590,3 +590,174 @@ bool wk_mysql_batch(const char *binding, const wk_mysql_statement *statements, s
 void wk_mysql_outcomes_free(wk_mysql_outcome *out, size_t count) {
   for (size_t i = 0; i < count; i++) wk_mysql_rows_free(&out[i].rows);
 }
+
+/* ------------------------------------------------------------- Redis */
+
+wk_redis_error wk_redis_last_error(void) {
+  wk_redis_error e = {last.unknown_outcome, last.safe_to_retry};
+  return e;
+}
+
+static void redis_connect_failed(wasmkeep_connect_types_connect_error_t *e) {
+  connect_failed(e, "timeout: the call may have run", "too large: the commands may have run", true);
+  wasmkeep_connect_types_connect_error_free(e);
+}
+
+/* Whether a command runs code, which can write and then answer an error. */
+static bool is_script(wk_bytes name) {
+  static const char *const scripts[] = {"EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO"};
+  for (size_t i = 0; i < sizeof scripts / sizeof *scripts; i++) {
+    size_t n = strlen(scripts[i]), same = 0;
+    while (name.len == n && same < n && (name.ptr[same] == '_' ? '_' : (name.ptr[same] & ~0x20)) == scripts[i][same]) same++;
+    if (name.len == n && same == n) return true;
+  }
+  return false;
+}
+
+/* The value that starts at node `*at`, and past it. A list cut short reads its
+ * missing children as nil. The node bounds a reply's depth. */
+static wk_redis_value redis_read(const wasmkeep_connect_redis_list_node_t *nodes, size_t *at) {
+  wk_redis_value v;
+  memset(&v, 0, sizeof v);
+  if (*at >= nodes->len) return v;
+  const wasmkeep_connect_redis_node_t *n = &nodes->ptr[(*at)++];
+  size_t children = 0;
+  switch (n->tag) {
+    case WASMKEEP_CONNECT_REDIS_NODE_STATUS: v.type = WK_REDIS_STATUS, v.as.text = view(&n->val.status); break;
+    case WASMKEEP_CONNECT_REDIS_NODE_INTEGER: v.type = WK_REDIS_INTEGER, v.as.integer = n->val.integer; break;
+    case WASMKEEP_CONNECT_REDIS_NODE_DOUBLE: v.type = WK_REDIS_DOUBLE, v.as.real = n->val.double_; break;
+    case WASMKEEP_CONNECT_REDIS_NODE_BOOLEAN: v.type = WK_REDIS_BOOLEAN, v.as.boolean = n->val.boolean; break;
+    case WASMKEEP_CONNECT_REDIS_NODE_BULK:
+      v.type = WK_REDIS_BULK;
+      v.as.text.ptr = (const char *)n->val.bulk.ptr;
+      v.as.text.len = n->val.bulk.len;
+      break;
+    case WASMKEEP_CONNECT_REDIS_NODE_ERROR: v.type = WK_REDIS_ERROR, v.as.text = view(&n->val.error); break;
+    case WASMKEEP_CONNECT_REDIS_NODE_ARRAY: v.type = WK_REDIS_ARRAY, children = n->val.array; break;
+    case WASMKEEP_CONNECT_REDIS_NODE_MAP: v.type = WK_REDIS_MAP, children = 2 * (size_t)n->val.map; break;
+    default: break;
+  }
+  if (children > nodes->len - *at) children = nodes->len - *at;
+  if (v.type == WK_REDIS_MAP) children += children % 2;
+  if (children == 0) return v;
+  wk_redis_value *items = checked(malloc(children * sizeof *items));
+  for (size_t i = 0; i < children; i++) items[i] = redis_read(nodes, at);
+  v.items = items;
+  v.count = v.type == WK_REDIS_MAP ? children / 2 : children;
+  return v;
+}
+
+static void redis_free_items(const wk_redis_value *v) {
+  if (!v->items) return;
+  size_t children = v->type == WK_REDIS_MAP ? 2 * v->count : v->count;
+  for (size_t i = 0; i < children; i++) redis_free_items(&v->items[i]);
+  free((void *)v->items);
+}
+
+/* Takes the host's reply. */
+static void to_reply(const wasmkeep_connect_redis_reply_t *raw, wk_redis_reply *out) {
+  size_t at = 0;
+  out->value = redis_read(&raw->nodes, &at);
+  out->raw_ = checked(malloc(sizeof *raw));
+  memcpy(out->raw_, raw, sizeof *raw);
+}
+
+void wk_redis_reply_free(wk_redis_reply *reply) {
+  redis_free_items(&reply->value);
+  if (reply->raw_) {
+    wasmkeep_connect_redis_reply_free(reply->raw_);
+    free(reply->raw_);
+  }
+  free(reply->error_);
+  memset(reply, 0, sizeof *reply);
+}
+
+void wk_redis_replies_free(wk_redis_reply *out, size_t count) {
+  for (size_t i = 0; i < count; i++) wk_redis_reply_free(&out[i]);
+}
+
+static wasmkeep_connect_redis_options_t redis_options(uint32_t timeout_ms) {
+  wasmkeep_connect_redis_options_t out;
+  out.timeout_ms.is_some = timeout_ms > 0;
+  out.timeout_ms.val = timeout_ms;
+  return out;
+}
+
+/* The arguments themselves are borrowed: free the list's `ptr` alone. */
+static actor_list_list_u8_t redis_args(const wk_bytes *args, size_t n) {
+  actor_list_list_u8_t list = {NULL, n};
+  if (n == 0) return list;
+  list.ptr = checked(malloc(n * sizeof *list.ptr));
+  for (size_t i = 0; i < n; i++) {
+    list.ptr[i].ptr = (uint8_t *)args[i].ptr;
+    list.ptr[i].len = args[i].len;
+  }
+  return list;
+}
+
+bool wk_redis_command_v(wk_redis_reply *reply, const char *binding, const wk_bytes *args, size_t n,
+                        uint32_t timeout_ms) {
+  memset(reply, 0, sizeof *reply);
+  actor_string_t b = str(binding);
+  actor_list_list_u8_t list = redis_args(args, n);
+  wasmkeep_connect_redis_options_t o = redis_options(timeout_ms);
+  wasmkeep_connect_redis_reply_t raw;
+  wasmkeep_connect_redis_error_t err;
+  bool ok = wasmkeep_connect_redis_command(&b, &list, &o, &raw, &err);
+  free(list.ptr);
+  if (ok) {
+    to_reply(&raw, reply);
+  } else if (err.tag == WASMKEEP_CONNECT_REDIS_ERROR_SERVER) {
+    failed("server", "server", &err.val.server, n > 0 && is_script(args[0]));
+    wasmkeep_connect_redis_error_free(&err);
+  } else {
+    redis_connect_failed(&err.val.connect);
+  }
+  return ok;
+}
+
+typedef bool (*several_fn)(actor_string_t *, actor_list_list_list_u8_t *, wasmkeep_connect_redis_options_t *,
+                           wasmkeep_connect_redis_list_result_reply_string_t *, wasmkeep_connect_redis_connect_error_t *);
+
+static bool redis_several(several_fn f, const char *binding, const wk_redis_command_args *commands, size_t count,
+                          uint32_t timeout_ms, wk_redis_reply *out) {
+  if (count) memset(out, 0, count * sizeof *out);
+  actor_string_t b = str(binding);
+  actor_list_list_list_u8_t list = {NULL, count};
+  if (count) list.ptr = checked(calloc(count, sizeof *list.ptr));
+  for (size_t i = 0; i < count; i++) list.ptr[i] = redis_args(commands[i].args, commands[i].count);
+  wasmkeep_connect_redis_options_t o = redis_options(timeout_ms);
+  wasmkeep_connect_redis_list_result_reply_string_t raw;
+  wasmkeep_connect_redis_connect_error_t err;
+  bool ok = f(&b, &list, &o, &raw, &err);
+  for (size_t i = 0; i < count; i++) free(list.ptr[i].ptr);
+  free(list.ptr);
+  if (!ok) {
+    redis_connect_failed(&err);
+    return false;
+  }
+  /* The host answers one result per command. */
+  if (raw.len != count) abort();
+  for (size_t i = 0; i < count; i++) {
+    if (raw.ptr[i].is_err) {
+      out[i].value.type = WK_REDIS_ERROR;
+      out[i].value.as.text = view(&raw.ptr[i].val.err);
+      if (raw.ptr[i].val.err.len) out[i].error_ = raw.ptr[i].val.err.ptr;
+    } else {
+      to_reply(&raw.ptr[i].val.ok, &out[i]);
+    }
+  }
+  /* What it holds is the replies' now: the array alone goes. */
+  if (raw.len) free(raw.ptr);
+  return true;
+}
+
+bool wk_redis_pipeline(const char *binding, const wk_redis_command_args *commands, size_t count, uint32_t timeout_ms,
+                       wk_redis_reply *out) {
+  return redis_several(wasmkeep_connect_redis_pipeline, binding, commands, count, timeout_ms, out);
+}
+
+bool wk_redis_atomic(const char *binding, const wk_redis_command_args *commands, size_t count, uint32_t timeout_ms,
+                     wk_redis_reply *out) {
+  return redis_several(wasmkeep_connect_redis_atomic, binding, commands, count, timeout_ms, out);
+}

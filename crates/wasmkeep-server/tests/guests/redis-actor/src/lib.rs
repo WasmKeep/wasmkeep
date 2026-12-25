@@ -9,7 +9,12 @@
 //! - `POST /pg`: one command on a binding of another kind, through
 //!   `wasmkeep:connect/postgres` (`SELECT 1`), to see it refused
 //!
+//! - `GET /redis/QUESTION?KEY`: what every SDK's client must answer alike
+//!   ([`langs`])
+//!
 //! Every error answers `error: ` and its `Debug` form.
+
+mod langs;
 
 use wasmkeep_sdk::Actor;
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
@@ -76,7 +81,10 @@ impl http::Guest for RedisActor {
                 Ok(_) => "rows".to_owned(),
                 Err(e) => format!("error: {e:?}"),
             },
-            _ => "no such route".to_owned(),
+            _ => match path.strip_prefix("/redis/") {
+                Some(question) => langs::answer(question, full.split_once('?').map_or("", |q| q.1)),
+                None => "no such route".to_owned(),
+            },
         };
         http::respond(out, 200, "text/plain", format!("{answer}\n").as_bytes());
     }

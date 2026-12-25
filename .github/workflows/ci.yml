@@ -885,6 +885,13 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres -d langs_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      valkey:
+        image: valkey/valkey:8.1.13
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
       # Its health check logs in over TLS: the server then takes the same user
       # over plain TCP (caching_sha2_password).
       mysql:
@@ -1125,6 +1132,7 @@ jobs:
         env:
           WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:langs-test@localhost:5432/langs_test
           WASMKEEP_TEST_MYSQL_URL: mysql://root:langs-test@127.0.0.1:3306/langs_test
+          WASMKEEP_TEST_REDIS_URL: redis://127.0.0.1:6379
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --locked
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the

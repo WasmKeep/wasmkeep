@@ -14,12 +14,13 @@
 // answers 16 MiB, for a caller that leaves after the head. GET /throw
 // throws an object with a secret field, which no answer may show.
 //
-// /sdk/... is the behaviour script of every SDK (script.ts), and /pg/... and
-// /mysql/... the connectors' questions (pg.ts, mysql.ts).
+// /sdk/... is the behaviour script of every SDK (script.ts), and /pg/...,
+// /mysql/... and /redis/... the connectors' questions (pg.ts, ...).
 
 import { defineActor, http, storage } from "@wasmkeep/sdk";
 import * as mysql from "./mysql";
 import * as pg from "./pg";
+import * as redis from "./redis";
 import { fill, script } from "./script";
 
 /** The query's values of `name`, decoded. */
@@ -58,6 +59,7 @@ export default defineActor({
     if (path.startsWith("/sdk/")) return script(req, path.slice(5), (query ?? "").slice("url=".length));
     const [, route, question] = path.split("/");
     if (route === "pg") return pg.answer(question, query ?? "");
+    if (route === "redis") return redis.answer(question, query ?? "");
     if (route === "mysql") return mysql.answer(question, query ?? "");
     if (req.method !== "GET") return { status: 404, body: "GET only\n" };
     if (path === "/count") return String(++count);

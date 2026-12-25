@@ -1082,7 +1082,7 @@ One command: `["SET", "k", "v", "NX"]`.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::command` | `redis.command` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `redis::command` | `redis.command` | `redis.command` | `redis.Command` | `wk_redis_command` | `wk.redis.command` |
 
 ### `pipeline`
 
@@ -1097,7 +1097,7 @@ call before anything is sent.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::pipeline` | `redis.pipeline` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `redis::pipeline` | `redis.pipeline` | `redis.pipeline` | `redis.Pipeline` | `wk_redis_pipeline` | `wk.redis.pipeline` |
 
 ### `atomic`
 
@@ -1117,7 +1117,7 @@ the whole block ran or none of it did, never a part.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::atomic` | `redis.atomic` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `redis::atomic` | `redis.atomic` | `redis.atomic` | `redis.Atomic` | `wk_redis_atomic` | `wk.redis.atomic` |
 
 ## Interface `connect/mysql`
 

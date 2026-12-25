@@ -545,6 +545,9 @@ pub const pg = @import("pg.zig");
 /// MySQL and MariaDB (ADR 0032); add `wasmkeep_connect.c` to the build.
 pub const mysql = @import("mysql.zig");
 
+/// Redis and Valkey (ADR 0032); add `wasmkeep_connect.c` to the build.
+pub const redis = @import("redis.zig");
+
 /// Files (ADR 0030).
 pub const blobs = @import("blobs.zig");
 

@@ -9,7 +9,7 @@ building an actor needs no wit-bindgen. Needs Zig 0.17.
 
 In this directory:
 
-- `zig/`: the SDK (`wasmkeep.zig`, with `blobs.zig`, `pg.zig`, `mysql.zig`, `kv.zig`, `queue.zig`,
+- `zig/`: the SDK (`wasmkeep.zig`, with `blobs.zig`, `pg.zig`, `mysql.zig`, `redis.zig`, `kv.zig`, `queue.zig`,
   `workflow.zig`, `directory.zig`, `aggregate.zig` and `shard.zig`); `version` in `wasmkeep.zig` is `"@SDK_VERSION@"`.
 - `c/`: the C SDK it wraps, and `c/gen/`, the generated bindings.
 - `wit/`: the WIT they were generated from.

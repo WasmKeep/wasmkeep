@@ -62,10 +62,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "redis::command",
             "redis.command",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "redis.command",
+            "redis.Command",
+            "wk_redis_command",
+            "wk.redis.command",
         ],
     ),
     (
@@ -73,10 +73,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "redis::pipeline",
             "redis.pipeline",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "redis.pipeline",
+            "redis.Pipeline",
+            "wk_redis_pipeline",
+            "wk.redis.pipeline",
         ],
     ),
     (
@@ -84,10 +84,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "redis::atomic",
             "redis.atomic",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "redis.atomic",
+            "redis.Atomic",
+            "wk_redis_atomic",
+            "wk.redis.atomic",
         ],
     ),
     // PostgreSQL transactions across calls (ADR 0032, section 6).
@@ -986,7 +986,7 @@ fn every_name_is_in_its_sdk() {
         let mut text = String::new();
         source(&repository().join(directory), extension, &mut text);
         if *directory == "sdks/go/wasmkeep" {
-            for package in ["blobs", "pg", "mysql"] {
+            for package in ["blobs", "pg", "mysql", "redis"] {
                 source(
                     &repository().join("sdks/go").join(package),
                     extension,

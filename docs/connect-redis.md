@@ -72,6 +72,40 @@ const replies = redis.pipeline("cache", [["INCR", "a"], ["GET", "b"]]);
 const block = redis.atomic("cache", [["INCR", "visits"], ["EXPIRE", "visits", 60]]);
 ```
 
+Python (`wasmkeep.redis`), Go (the package `sdks/go/redis`), C and Zig (with the
+C SDK's `wasmkeep_connect.c` in the build):
+
+```python
+from wasmkeep import redis
+
+redis.command("cache", ["SET", "session:42", "token", "NX", "EX", 3600])
+token = redis.text(redis.command("cache", ["GET", "session:42"]))
+visits, _ = redis.atomic("cache", [["INCR", "visits"], ["EXPIRE", "visits", 60]])
+```
+
+```go
+_, err := redis.Command("cache", "SET", "session:42", "token", "NX", "EX", 3600)
+reply, err := redis.Command("cache", "GET", "session:42")
+token, ok := redis.Text(reply)
+replies, err := redis.Atomic("cache", redis.Cmd("INCR", "visits"), redis.Cmd("EXPIRE", "visits", 60))
+```
+
+```c
+wk_redis_reply reply;
+if (!wk_redis_command(&reply, "cache", wk_str("GET"), wk_str("session:42"))) return wk_reply(503, "%s\n", wk_error());
+if (reply.value.type == WK_REDIS_BULK) { /* reply.value.as.text */ }
+wk_redis_reply_free(&reply);
+```
+
+```zig
+var reply = try wk.redis.command("cache", &.{ "GET", "session:42" }, .{});
+defer reply.deinit();
+const token = reply.value().text(); // null if there is no such key
+```
+
+One contract test asks every SDK the same questions of a real server, and holds
+each answer against Rust's.
+
 - **`command`**: one command; its reply, or `Error::Server` with the
   server's error (`WRONGTYPE ...`, see [server errors](#server-errors);
   in TypeScript a `RedisError` of kind `server`).
@@ -89,7 +123,9 @@ const block = redis.atomic("cache", [["INCR", "visits"], ["EXPIRE", "visits", 60
 A reply comes back as a tree (`Value`: nil, status, integer, bulk,
 array, and an error inside an array, as a script's table can hold; in
 TypeScript `{ tag, val }` objects, and a `pipeline` or `atomic` result is
-`{ ok: true, value }` or `{ ok: false, error }`). The host sends it as a
+`{ ok: true, value }` or `{ ok: false, error }`; in Python and Go the
+language's own values, with a `ReplyError` where the server answered one, and in
+C and Zig a tree of values). The host sends it as a
 flat list of nodes (the WIT's `reply`), which the SDK rebuilds. The
 default timeout is 2 s (`command_with` and the others take
 `Options::timeout_ms`; in TypeScript the last argument, `{ timeoutMs }`),

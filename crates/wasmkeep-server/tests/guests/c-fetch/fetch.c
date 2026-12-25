@@ -12,8 +12,8 @@
  *
  * /sdk/... is the behaviour script of every SDK (script.c), and /files/...,
  * /info/..., /all, /page, /link/... and /upload-link/... are the files routes
- * of every SDK (files.c); /pg/... and /mysql/... the
- * connectors' questions (pg.c, mysql.c). */
+ * of every SDK (files.c); /pg/..., /mysql/... and /redis/... the connectors'
+ * questions (pg.c, mysql.c, redis.c). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,10 +111,11 @@ wk_response script(wk_request *req, const char *route, const char *url);
 bool files(wk_request *req, const char *query, wk_response *out);
 wk_response pg(const char *question, const char *table);
 wk_response mysql(const char *question, const char *table);
+wk_response redis(const char *question, const char *key);
 static const struct {
   const char *route;
   wk_response (*answer)(const char *question, const char *table);
-} connectors[] = {{"/pg/", pg}, {"/mysql/", mysql}};
+} connectors[] = {{"/pg/", pg}, {"/mysql/", mysql}, {"/redis/", redis}};
 
 wk_response wk_fetch(wk_request *req) {
   const char *q = strchr(req->path, '?');

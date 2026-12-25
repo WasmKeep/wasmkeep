@@ -1,5 +1,6 @@
 /* External databases through a binding the app declares (ADR 0032):
- * PostgreSQL (wk_pg_*), MySQL and MariaDB (wk_mysql_*). Included by wasmkeep.h; add wasmkeep_connect.c to the build to
+ * PostgreSQL (wk_pg_*), MySQL and MariaDB (wk_mysql_*), Redis and Valkey
+ * (wk_redis_*). Included by wasmkeep.h; add wasmkeep_connect.c to the build to
  * use it. The app names the binding (`[connections.main]` in wasmkeep.toml);
  * the node holds the URL and its password, and never hands them over.
  *
@@ -403,6 +404,103 @@ typedef struct wk_mysql_outcome {
 bool wk_mysql_batch(const char *binding, const wk_mysql_statement *statements, size_t count, uint32_t timeout_ms,
                     wk_mysql_outcome *out);
 void wk_mysql_outcomes_free(wk_mysql_outcome *out, size_t count);
+
+/* ============================================================= Redis */
+
+/* Why the last call failed, beside wk_error_kind() and wk_error():
+ * - server: the server answered an error to wk_redis_command (WRONGTYPE ...): a
+ *   plain command did not run; a script or a function may have written;
+ * - not-allowed: the binding does not exist, is not a Redis binding, this class
+ *   is not listed, it has no URL, or the command was refused before anything was
+ *   sent. In wk_redis_atomic, the server refused the block or a command while
+ *   queueing: none of it ran;
+ * - unavailable: nothing of the call ran: safe to retry;
+ * - timeout: the deadline passed after the call was sent: an unknown outcome;
+ * - unknown-outcome: the connection broke once a byte may have left. In
+ *   wk_redis_atomic, the block ran whole or not at all;
+ * - too-large: the request or the answer passed a limit. A request over a limit is
+ *   not sent; an answer over a limit is read after the commands ran.
+ *
+ * The host never sends a command twice: a write retried after an unknown outcome
+ * must be keyed (SET key value NX). */
+typedef struct wk_redis_error {
+  bool unknown_outcome; /* what it changes may have happened: run it again only if it is keyed */
+  bool safe_to_retry;   /* nothing of the call reached the server */
+} wk_redis_error;
+wk_redis_error wk_redis_last_error(void);
+
+typedef enum wk_redis_type {
+  WK_REDIS_NIL,     /* a key that does not exist */
+  WK_REDIS_STATUS,  /* as.text: OK, PONG */
+  WK_REDIS_INTEGER, /* as.integer */
+  WK_REDIS_DOUBLE,  /* as.real: RESP3's, for a later release, as the next */
+  WK_REDIS_BOOLEAN, /* as.boolean */
+  WK_REDIS_BULK,    /* as.text: bytes, as the server stored them */
+  WK_REDIS_ARRAY,   /* `count` items */
+  WK_REDIS_MAP,     /* `count` pairs: items[2 * i] is a key, items[2 * i + 1] its value */
+  WK_REDIS_ERROR    /* as.text: one command's of several, or an item of a script's table. The server's first
+                     * word (1 to 16 letters A-Z, else ERR), then the node's own text: match on the word */
+} wk_redis_type;
+
+/* A reply, or a part of one. Its text is not NUL-terminated; all of it lives
+ * until the reply is freed. */
+typedef struct wk_redis_value {
+  wk_redis_type type;
+  union {
+    int64_t integer;
+    double real;
+    bool boolean;
+    wk_bytes text;
+  } as;
+  const struct wk_redis_value *items;
+  size_t count;
+} wk_redis_value;
+
+/* Free with wk_redis_reply_free. */
+typedef struct wk_redis_reply {
+  wk_redis_value value;
+  void *raw_;   /* private */
+  void *error_; /* private */
+} wk_redis_reply;
+void wk_redis_reply_free(wk_redis_reply *reply);
+
+/* One command, its name first:
+ *
+ *     wk_redis_reply reply;
+ *     if (!wk_redis_command(&reply, "cache", wk_str("GET"), wk_str("k"))) ...
+ *     if (reply.value.type == WK_REDIS_BULK) ...
+ *     wk_redis_reply_free(&reply);
+ *
+ * `timeout_ms`: 0 is 2,000; never past the event's deadline. Returns false on
+ * failure (see wk_redis_last_error), with *reply empty. */
+bool wk_redis_command_v(wk_redis_reply *reply, const char *binding, const wk_bytes *args, size_t n,
+                        uint32_t timeout_ms);
+#define wk_redis_command(reply, binding, ...) \
+  wk_redis_command_v((reply), (binding), (const wk_bytes[]){__VA_ARGS__}, \
+                     sizeof((const wk_bytes[]){__VA_ARGS__}) / sizeof(wk_bytes), 0)
+
+/* One command of several: WK_REDIS_ARGS(wk_str("INCR"), wk_str("visits")). */
+typedef struct wk_redis_command_args {
+  const wk_bytes *args;
+  size_t count;
+} wk_redis_command_args;
+#define WK_REDIS_ARGS(...) \
+  {(const wk_bytes[]){__VA_ARGS__}, sizeof((const wk_bytes[]){__VA_ARGS__}) / sizeof(wk_bytes)}
+
+/* Several commands in one round trip, in order, not atomic: another client's
+ * command can run between two of them. out[i] is what commands[i] answered, or
+ * the server's error (WK_REDIS_ERROR). A refused command refuses the whole call
+ * before anything is sent. At most 100. Free them with wk_redis_replies_free.
+ * Returns false on failure, with nothing in `out` to free. */
+bool wk_redis_pipeline(const char *binding, const wk_redis_command_args *commands, size_t count, uint32_t timeout_ms,
+                       wk_redis_reply *out);
+
+/* The same as MULTI ... EXEC: run together, with no other client's command
+ * between them. As in Redis, a command that fails at run time does not undo the
+ * others; one refused while queueing runs none of them (not-allowed). */
+bool wk_redis_atomic(const char *binding, const wk_redis_command_args *commands, size_t count, uint32_t timeout_ms,
+                     wk_redis_reply *out);
+void wk_redis_replies_free(wk_redis_reply *out, size_t count);
 
 #ifdef __cplusplus
 }
