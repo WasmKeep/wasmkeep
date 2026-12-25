@@ -68,6 +68,13 @@ pub fn hold_node_upload_budget() -> impl Drop + Send {
     NODE_BUDGET.hold_all()
 }
 
+/// Takes the whole room of the copies that wait for their segment
+/// ([`crate::replica::Copies`]) until the guard is dropped: for tests.
+#[doc(hidden)]
+pub fn hold_node_snapshot_copies() -> impl Drop + Send {
+    crate::replica::COPIES.hold_all()
+}
+
 /// How far a batched flush got by its deadline (ADR 0034, section 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FlushError {
@@ -209,7 +216,7 @@ async fn start_snapshot(
             return Ok(());
         }
     };
-    let job = match replica.start_periodic_snapshot(all).await {
+    let job = match replica.start_periodic_snapshot(all, None).await {
         Ok(job) => job,
         Err(crate::replica::ReplicaError::Refused(e)) => {
             return Err(format!(
@@ -221,27 +228,42 @@ async fn start_snapshot(
             return Ok(());
         }
     };
-    let snapshots = snapshots.clone();
-    tokio::spawn(async move {
-        let (position, collector) = (job.position(), job.collector());
-        // Collection only once it is created and acknowledged, and below
-        // the head it is labelled at, not the head it lands at.
-        if job.run().await == crate::replica::PeriodicOutcome::Created
-            && let Some(retention) = snapshots.retention
-        {
-            spawn_collection(
-                snapshots.address,
-                snapshots.collecting,
-                CollectRequest {
-                    collector,
-                    snapshot: position,
-                    retention,
-                    erase: None,
-                },
-            );
-        }
-    });
+    snapshots.clone().upload(job, None);
     Ok(())
+}
+
+impl Snapshots {
+    /// Runs `job` in a task of its own, and collects below its position once it
+    /// landed. With `beside`, only if no node older than 0.18.5 is live then: one
+    /// that joined since the copy refuses an actor whose recorded head went. What
+    /// is left goes with a later snapshot's collection.
+    pub(super) fn upload(
+        self,
+        job: crate::replica::PeriodicSnapshot,
+        beside: Option<Arc<crate::cluster::Cluster>>,
+    ) {
+        let snapshots = self;
+        tokio::spawn(async move {
+            let (position, collector) = (job.position(), job.collector());
+            // Collection only once it is created and acknowledged, and below
+            // the head it is labelled at, not the head it lands at.
+            if job.run().await == crate::replica::PeriodicOutcome::Created
+                && beside.is_none_or(|cluster| cluster.peers_prove_collected_heads())
+                && let Some(retention) = snapshots.retention
+            {
+                spawn_collection(
+                    snapshots.address,
+                    snapshots.collecting,
+                    CollectRequest {
+                        collector,
+                        snapshot: position,
+                        retention,
+                        erase: None,
+                    },
+                );
+            }
+        });
+    }
 }
 
 impl Completion {
@@ -699,12 +721,17 @@ impl ActorState {
             service: self.service.get().cloned(),
             address: self.address.clone(),
             waiting: Arc::clone(&self.completion_waiting),
-            snapshots: Some(Snapshots {
-                timing: Arc::clone(&self.timing),
-                address: self.address.clone(),
-                collecting: Arc::clone(&self.collecting),
-                retention: self.cluster.as_ref().map(|c| c.history_retention),
-            }),
+            snapshots: Some(self.snapshots()),
+        }
+    }
+
+    /// What a periodic snapshot uploading off the mailbox needs.
+    pub(super) fn snapshots(&self) -> Snapshots {
+        Snapshots {
+            timing: Arc::clone(&self.timing),
+            address: self.address.clone(),
+            collecting: Arc::clone(&self.collecting),
+            retention: self.cluster.as_ref().map(|c| c.history_retention),
         }
     }
 
@@ -825,6 +852,11 @@ impl ActorState {
         let _timed = self.timing.work(super::timing::Work::FlushToBarrier);
         self.held.as_ref()?;
         let Some(slot) = self.batched_replica() else {
+            // The caller ends the hold, or resets: a periodic snapshot that still
+            // waits for its segment is given up, not waited out (ADR 0046).
+            if matches!(snapshot, Snapshot::Settled) && self.peer_held() {
+                self.cancel_periodic_upload();
+            }
             // A strict hold is at its barrier once a snapshot uploading off
             // the mailbox (an idle one a cut step left, ADR 0042) ended.
             if matches!(snapshot, Snapshot::Settled) && !self.settle_flight(deadline).await {

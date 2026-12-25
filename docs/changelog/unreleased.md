@@ -344,3 +344,15 @@
   Two moves within about 3 s could leave it on the first target
   ([moving one actor](../cluster-operations.md#moving-one-actor),
   [#1019](https://github.com/WasmKeep/wasmkeep/pull/1019)).
+- **An actor of a `peer-held` class that writes all the time is snapshotted as often as
+  one of another class.** It was only by chance: when the actor's node was lost, another
+  one could have hundreds of writes to replay, or more than a thousand, before it served.
+  Now it is about 64, and the writes do not wait for the snapshot. When the bucket is
+  slower than the writes for more than 10 s, no snapshot is made, and the next try is
+  30 s later. Before 0.19, upgrade every node to 0.18.5: beside an older one nothing
+  changes ([why](../deploy/upgrading-to-0.19.md#an-app-with-a-peer-held-class)).
+- **A backup made while a restore in place of the same app began could lack actors, and
+  `backup verify` found nothing.** It is refused now. It took a restore that began within
+  the few requests in which `backup create` looks at the app, and that ended while the
+  backup was still copying. If a backup of yours ran beside such a
+  restore, make a new one: the old one cannot be told by looking at it.

@@ -1555,10 +1555,12 @@ impl ActorState {
             self.replicate_batched(slot).await;
             return;
         }
+        let snapshots = self.snapshots();
         let Some(live) = self.live.as_mut() else {
             return;
         };
         let mut replica = slot.lock().await;
+        replica.settle_periodic();
         // An upload of the backlog that failed since (ADR 0046) gives the
         // actor up here, as a failed inline upload does.
         replica.settle_peer();
@@ -1585,8 +1587,41 @@ impl ActorState {
                 Err(e) => replica.fail(format!("capture: {e:#}")),
             }
         }
-        if replica.failed().is_none() && replica.snapshot_due() {
+        // With a backlog, the event's own segment is still on its way to the
+        // bucket: the snapshot is sent off the mailbox, once it is there (ADR
+        // 0046, amendment of 2026-12-24). Beside a node that could not take the
+        // actor over then, as before: only once the backlog is empty.
+        let aside = replica.has_backlog()
+            && self
+                .cluster
+                .as_ref()
+                .is_some_and(|c| c.peers_prove_collected_heads());
+        let due = replica.failed().is_none()
+            && replica.snapshot_due()
+            && if aside {
+                !replica.snapshot_uploading()
+            } else {
+                replica.backlog_empty()
+            };
+        // Its room before the copy. Without any it stays due; or, with nothing on
+        // its way, it is taken here as a strict hold's is, or a database larger
+        // than the room there ever is would have none.
+        let copy = if due && aside {
+            let bytes = with_db(&mut live.store, |db| db.captured_bytes()).await;
+            let bytes = bytes.ok().flatten().unwrap_or(u64::MAX);
+            crate::replica::COPIES.take(bytes)
+        } else {
+            None
+        };
+        let aside = copy.is_some();
+        if due && (aside || replica.backlog_empty()) {
             match with_db(&mut live.store, |db| db.snapshot()).await {
+                Ok(Ok(all)) if aside => match replica.start_periodic_snapshot(all, copy).await {
+                    Ok(job) => snapshots.upload(job, self.cluster.clone()),
+                    Err(e) => {
+                        crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "a periodic snapshot could not start");
+                    }
+                },
                 Ok(Ok(all)) => match replica
                     .ship_snapshot(&all, crate::replica::SnapshotKind::Periodic)
                     .await

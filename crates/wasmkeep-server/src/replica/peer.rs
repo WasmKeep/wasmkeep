@@ -38,9 +38,12 @@
 //! - A failed upload stops the uploads for good: replication has failed,
 //!   the actor is given up, and the backlog stays on the witness for the
 //!   takeover to carry to the bucket.
-//! - `storage.flush`, a snapshot, a reset and `delete-self-durable` wait
-//!   for an empty backlog first ([`Replica::drain_backlog`]): their
-//!   meaning does not change.
+//! - `storage.flush`, a reset, the snapshot after it, an idle one and
+//!   `delete-self-durable` wait for an empty backlog first
+//!   ([`Replica::drain_backlog`]): their meaning does not change. A periodic
+//!   snapshot does not: under steady writes the backlog is never empty at an
+//!   event's end. It is copied there, and sent once the bucket has the segment
+//!   at its position ([`Replica::start_periodic_snapshot`]).
 //!
 //! - A level that ended comes back (ADR 0046, the holder's second write).
 //!   Each tenure of the level has a task that tends it ([`tend`]): once
@@ -875,6 +878,34 @@ impl Peer {
         }
     }
 
+    /// Resolves once the bucket has this tenure's segment `txid`, `true`: by
+    /// what landed, never by the acknowledged head, which moves at the witness's
+    /// answer. `false` once the uploads stopped, or the hold ended first. Holds
+    /// nothing of the hold.
+    fn lands(&self, txid: u64) -> BoxFuture<'static, bool> {
+        let shared = Arc::downgrade(&self.shared);
+        let mut changes = self.shared.changed.subscribe();
+        Box::pin(async move {
+            loop {
+                {
+                    let Some(shared) = shared.upgrade() else {
+                        return false;
+                    };
+                    let queue = shared.queue();
+                    if queue.stopped().is_some() {
+                        return false;
+                    }
+                    if queue.bucket_head().is_some_and(|landed| landed >= txid) {
+                        return true;
+                    }
+                }
+                if changes.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+    }
+
     /// Waits, by `deadline`, for the bucket to hold every segment queued:
     /// `Ok(true)` then, `Ok(false)` past the deadline, an error if the
     /// uploads stopped.
@@ -1471,6 +1502,20 @@ impl Replica {
             }
             None => self.lease.drained_strict(),
         }
+    }
+
+    /// Whether this hold queues its segments for the bucket ([`Peer`]): its
+    /// periodic snapshots then upload off the mailbox, each once the segment at
+    /// its position landed.
+    pub(crate) fn has_backlog(&self) -> bool {
+        self.peer.is_some()
+    }
+
+    /// A wait for the segment at `at` to be in the bucket ([`Peer::lands`]);
+    /// `None` without a backlog, or for a head of an earlier hold: it is there.
+    pub(super) fn lands(&self, at: SegmentId) -> Option<BoxFuture<'static, bool>> {
+        let peer = self.peer.as_ref()?;
+        (at.generation == self.generation).then(|| peer.lands(at.txid))
     }
 
     /// Whether the bucket holds every write this hold acknowledged.

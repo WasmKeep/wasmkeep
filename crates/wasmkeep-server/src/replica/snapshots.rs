@@ -208,7 +208,7 @@ struct PeriodicFlightsInner {
 struct PeriodicFlight {
     id: u64,
     settled: watch::Receiver<Option<PeriodicOutcome>>,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: watch::Sender<bool>,
 }
 
 impl PeriodicFlights {
@@ -223,19 +223,20 @@ impl PeriodicFlights {
         &self,
         address: &ActorAddress,
         settled: watch::Receiver<Option<PeriodicOutcome>>,
-    ) -> Option<(u64, Arc<std::sync::atomic::AtomicBool>)> {
+    ) -> Option<(u64, watch::Receiver<bool>)> {
         let mut inner = self.inner();
         if inner.flights.contains_key(address) {
             return None;
         }
         inner.next = inner.next.wrapping_add(1);
-        let (id, cancelled) = (inner.next, Arc::default());
+        let id = inner.next;
+        let (cancel, cancelled) = watch::channel(false);
         inner.flights.insert(
             address.clone(),
             PeriodicFlight {
                 id,
                 settled,
-                cancelled: Arc::clone(&cancelled),
+                cancelled: cancel,
             },
         );
         Some((id, cancelled))
@@ -266,10 +267,11 @@ impl PeriodicFlights {
     }
 
     /// `address`'s hold ended without its barrier: its upload sends no
-    /// request it has not started. It stays recorded until it ends.
+    /// request it has not started, and waits for no segment any more. It stays
+    /// recorded until it ends.
     pub(crate) fn cancel(&self, address: &ActorAddress) {
         if let Some(f) = self.inner().flights.get(address) {
-            f.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            f.cancelled.send_replace(true);
         }
     }
 
@@ -290,6 +292,65 @@ impl PeriodicFlights {
         if let Some(mut open) = held {
             let _ = open.wait_for(|open| *open).await;
         }
+    }
+}
+
+/// The bytes of databases copied for periodic snapshots that wait for their
+/// segment to land (ADR 0046, amendment of 2026-12-24), on the whole node:
+/// each is a whole database, held through the wait and the upload, and most
+/// wait at once when the bucket is slow.
+pub(crate) const SNAPSHOT_COPY_BYTES: usize = 64 << 20;
+
+/// The room of [`SNAPSHOT_COPY_BYTES`]. Taken before the copy, or not at all:
+/// nothing waits for it, and a snapshot that finds none stays due.
+#[derive(Debug)]
+pub(crate) struct Copies {
+    room: Arc<tokio::sync::Semaphore>,
+    total: usize,
+}
+
+/// The node's.
+pub(crate) static COPIES: std::sync::LazyLock<Copies> =
+    std::sync::LazyLock::new(|| Copies::new(SNAPSHOT_COPY_BYTES));
+
+impl Copies {
+    pub(super) fn new(total: usize) -> Self {
+        Self {
+            room: Arc::new(tokio::sync::Semaphore::new(total)),
+            total,
+        }
+    }
+
+    /// Room for a copy of `bytes` now, or `None`. A database larger than all of
+    /// it takes all of it: it is copied when no other is.
+    pub(crate) fn take(&self, bytes: u64) -> Option<CopyRoom> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        let units = u32::try_from(bytes.clamp(1, self.total)).unwrap_or(u32::MAX);
+        let permit = Arc::clone(&self.room).try_acquire_many_owned(units);
+        permit.ok().map(CopyRoom)
+    }
+}
+
+impl Copies {
+    /// Everything free now, until dropped (tests).
+    pub(crate) fn hold_all(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let free = u32::try_from(self.room.available_permits()).unwrap_or(u32::MAX);
+        Arc::clone(&self.room)
+            .try_acquire_many_owned(free)
+            .unwrap_or_else(|_| unreachable!("a semaphore of this node is never closed"))
+    }
+}
+
+/// One copy's room in [`Copies`], given back when dropped.
+#[derive(Debug)]
+pub(crate) struct CopyRoom(tokio::sync::OwnedSemaphorePermit);
+
+impl CopyRoom {
+    /// The copy is `bytes` long now, encoded: the rest is given back.
+    pub(super) fn shrunk(mut self, bytes: usize) -> Self {
+        let kept = bytes.clamp(1, self.0.num_permits());
+        drop(self.0.split(self.0.num_permits() - kept));
+        self
     }
 }
 
@@ -337,10 +398,16 @@ pub(crate) struct PeriodicSnapshot {
     target: UploadTarget,
     position: SegmentId,
     all: Changes,
+    /// In a tenure with a backlog (ADR 0046): resolves once the segment at
+    /// `position` is in the bucket, `false` if it will not be. Nothing is sent
+    /// before.
+    lands: Option<futures_util::future::BoxFuture<'static, bool>>,
+    /// Its room among the node's copies, for one that may wait ([`Copies`]).
+    copy: Option<CopyRoom>,
     collector: Collector,
     outcome: watch::Sender<Option<PeriodicOutcome>>,
     record: FlightRecord,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: watch::Receiver<bool>,
 }
 
 impl PeriodicSnapshot {
@@ -360,15 +427,23 @@ impl PeriodicSnapshot {
     /// to the replica. The object's conditional create is the only
     /// publication: a restore lists it once it is whole, and until then
     /// finds the previous snapshot and every segment after it.
+    ///
+    /// Taken with its segment still on its way to the bucket (acknowledged on
+    /// the witness, ADR 0046), it waits for that one first: a snapshot is never
+    /// listed without the segment at its position (ADR 0012, ADR 0035). The
+    /// wait is bounded as the longest attempt is: it keeps a copy of the
+    /// database.
     pub(crate) async fn run(self) -> PeriodicOutcome {
         let Self {
             kind,
             target,
             position,
             all,
+            lands,
+            copy,
             outcome,
             record,
-            cancelled,
+            mut cancelled,
             ..
         } = self;
         let what = if kind == SnapshotKind::Idle {
@@ -376,23 +451,50 @@ impl PeriodicSnapshot {
         } else {
             "a periodic snapshot"
         };
-        let sealer = target.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
+        // Encoded first: what is held through the wait is smaller than the
+        // copy, and so is its room.
+        let room = target.room();
+        let made = tokio::task::spawn_blocking(move || {
             let (last, now) = (position.txid.max(1), crate::alarm::now_ms_i64());
-            let ltx = all
-                .to_ltx_with_room(1, last, now, sealer.room())
-                .map_err(|e| ReplicaError::Local(e.to_string()))?;
-            sealer.seal_now(Writer::SnapshotAside, snapshot_key(position), ltx)
+            all.to_ltx_with_room(1, last, now, room)
         })
         .await;
+        let encoded = match made {
+            Ok(Ok(ltx)) => {
+                let copy = copy.map(|copy| copy.shrunk(ltx.len()));
+                let landed = match lands {
+                    None => true,
+                    Some(lands) => {
+                        let longest = target.upload_idle.saturating_mul(PERIODIC_SNAPSHOT_IDLES);
+                        tokio::select! {
+                            landed = tokio::time::timeout(longest, lands) => landed.unwrap_or(false),
+                            // A move, a drain or a stop does not wait it out.
+                            Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => false,
+                        }
+                    }
+                };
+                let sealer = target.clone();
+                let sealed = tokio::task::spawn_blocking(move || {
+                    if !landed {
+                        return Err(ReplicaError::Local(
+                            "its segment is not in the bucket".into(),
+                        ));
+                    }
+                    sealer.seal_now(Writer::SnapshotAside, snapshot_key(position), ltx)
+                });
+                sealed.await.map(|made| made.map(|object| (object, copy)))
+            }
+            Ok(Err(e)) => Ok(Err(ReplicaError::Local(e.to_string()))),
+            Err(e) => Err(e),
+        };
         #[cfg(test)]
         record.flights.before_request().await;
         let result = match encoded {
             // Its hold ended without its barrier before the request: none.
-            Ok(Ok(_)) if cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
-                PeriodicOutcome::Failed
-            }
-            Ok(Ok(object)) => {
+            Ok(Ok(_)) if *cancelled.borrow() => PeriodicOutcome::Failed,
+            // Its hold is looked at right before the request and after it
+            // ([`UploadTarget::put_once`]).
+            Ok(Ok((object, _copy))) => {
                 let bound = periodic_snapshot_bound(target.upload_idle, object.len());
                 match target.put_once(object, bound).await {
                     Ok(()) => PeriodicOutcome::Created,
@@ -404,7 +506,7 @@ impl PeriodicSnapshot {
                 }
             }
             Ok(Err(e)) => {
-                tracing::warn!(prefix = %crate::logging::text(&target.prefix), ?position, error = %e, "{what} could not be encoded");
+                tracing::warn!(prefix = %crate::logging::text(&target.prefix), ?position, error = %e, "{what} was not sent");
                 PeriodicOutcome::Failed
             }
             Err(e) => {
@@ -509,7 +611,7 @@ impl Replica {
         }
         // Before anything is counted or uploaded, so a refusal leaves the
         // periodic snapshot's schedule as it was.
-        self.refuse_unless_at_head(all, kind)?;
+        self.refuse_unless_at_head(all, kind, false)?;
         let target = self.target();
         let (last, now) = (position.txid.max(1), crate::alarm::now_ms_i64());
         let ltx = all
@@ -582,6 +684,12 @@ impl Replica {
     /// head, which is where it is labelled (ADR 0034, section 7). Checked
     /// here as `ship_snapshot` checks it, before anything is counted.
     ///
+    /// Also that of a tenure with a backlog (ADR 0046), from the database right
+    /// after an event's segment (`ActorDb::snapshot`): the head is then what the
+    /// witness acknowledged, and the job waits until the bucket has the segment
+    /// there before it sends anything. Segments after it may be queued: they
+    /// land after it, in order.
+    ///
     /// Only the label and the bookkeeping happen here; the encoding and the
     /// upload run in the returned job, off the actor's mailbox, while the
     /// actor captures and uploads the segments after the head. Until the
@@ -592,6 +700,7 @@ impl Replica {
     pub(crate) async fn start_periodic_snapshot(
         &mut self,
         all: Changes,
+        copy: Option<CopyRoom>,
     ) -> Result<PeriodicSnapshot, ReplicaError> {
         self.finish_sidecar().await?;
         if let Some(reason) = &self.failed {
@@ -604,7 +713,9 @@ impl Replica {
                 "a periodic snapshot is uploading".into(),
             ));
         }
-        self.refuse_unless_at_head(&all, SnapshotKind::Periodic)?;
+        // Later segments may be queued, and the head's own: `lands` is waited
+        // for.
+        self.refuse_unless_at_head(&all, SnapshotKind::Periodic, self.has_backlog())?;
         let (outcome, settled) = watch::channel(None);
         let Some((id, cancelled)) = self.periodic_flights.start(&self.address, settled.clone())
         else {
@@ -623,6 +734,8 @@ impl Replica {
             target: self.target(),
             position: self.head,
             all,
+            lands: self.lands(self.head),
+            copy,
             collector: self.collector(),
             outcome,
             record: FlightRecord {
@@ -662,7 +775,7 @@ impl Replica {
         }
         let bytes = u64::from(all.commit).saturating_mul(u64::from(all.page_size));
         self.idle_snapshot_wanted(bytes)?;
-        if let Err(e) = self.refuse_unless_at_head(&all, SnapshotKind::Idle) {
+        if let Err(e) = self.refuse_unless_at_head(&all, SnapshotKind::Idle, false) {
             return Err(IdleSkip::Refused(e.to_string()));
         }
         let (outcome, settled) = watch::channel(None);
@@ -680,6 +793,8 @@ impl Replica {
             target: self.target(),
             position: self.head,
             all,
+            lands: None,
+            copy: None,
             collector: self.collector(),
             outcome,
             record: FlightRecord {
@@ -806,14 +921,18 @@ impl Replica {
     /// ([`Self::resume_snapshot_wait`]). Each try captures the whole
     /// database and, with strict writes, holds the actor for its upload:
     /// [`PERIODIC_SNAPSHOT_IDLES`] has the sums. A batched hold's upload
-    /// runs off the mailbox ([`Self::start_periodic_snapshot`]).
+    /// runs off the mailbox ([`Self::start_periodic_snapshot`]), and so does
+    /// that of a tenure with a backlog ([`Self::has_backlog`]).
     pub(crate) fn snapshot_due(&self) -> bool {
-        // Taken only on the bucket's head (ADR 0046): with a backlog, at a
-        // later event.
-        self.backlog_empty()
-            && self.since_snapshot >= SNAPSHOT_EVERY.max(self.snapshot_retry_at)
+        self.since_snapshot >= SNAPSHOT_EVERY.max(self.snapshot_retry_at)
             && (self.snapshot_failures == 0
                 || tokio::time::Instant::now() >= self.snapshot_retry_after)
+    }
+
+    /// Whether a periodic or idle snapshot of this actor is uploading: one at a
+    /// time.
+    pub(crate) fn snapshot_uploading(&self) -> bool {
+        self.batched.periodic.is_some() || self.periodic_flights.uploading(&self.address)
     }
 
     /// A snapshot holds the database at the head: the count starts again.

@@ -697,7 +697,7 @@ pub(super) async fn bounded_get(
         time,
         turn,
         expected: false,
-        modified: None,
+        shown: None,
         pause: READ_PAUSE,
         last: String::new(),
     };
@@ -706,7 +706,8 @@ pub(super) async fn bounded_get(
 
 /// Reads the object at `location` that a listing showed as `listed`, before its
 /// actor is taken over ([`super::early`]): [`bounded_get`] of that size, ended
-/// also if the answer says that the object was modified at another second.
+/// also if the answer says that the object was modified at another second, or gives
+/// another `ETag`, or none: what is kept under the listing's names is what it named.
 pub(super) async fn early_get(
     store: &Arc<dyn ObjectStore>,
     location: &StorePath,
@@ -721,7 +722,7 @@ pub(super) async fn early_get(
         time,
         turn: None,
         expected: false,
-        modified: Some(listed.last_modified.timestamp()),
+        shown: Some(listed),
         pause: READ_PAUSE,
         last: String::new(),
     };
@@ -749,11 +750,18 @@ pub(super) async fn get_expected(
         time: &time,
         turn: None,
         expected: true,
-        modified: None,
+        shown: None,
         pause: READ_PAUSE,
         last: String::new(),
     };
     bucket::read(store.as_ref(), location, rules).await
+}
+
+/// The `ETag` of an object, without the quotes that a listing or an answer may put
+/// around it. `None`: it has none.
+fn tag(meta: &object_store::ObjectMeta) -> Option<&str> {
+    let tag = meta.e_tag.as_deref()?.trim_matches('"');
+    (!tag.is_empty()).then_some(tag)
 }
 
 /// A restore's rules for a read ([`bounded_get`]).
@@ -767,9 +775,8 @@ struct RestoreRead<'a> {
     /// A read-back ([`get_expected`]): a body longer than declared ends
     /// the read.
     expected: bool,
-    /// An early read ([`early_get`]): when the listing says the object was last
-    /// modified (Unix seconds, all that an answer's header says).
-    modified: Option<i64>,
+    /// An early read ([`early_get`]): the object as the listing showed it.
+    shown: Option<&'a object_store::ObjectMeta>,
     /// The pause before the next resend of a refused attempt: twice as
     /// long each time.
     pause: std::time::Duration,
@@ -798,12 +805,14 @@ impl bucket::ReadRules for RestoreRead<'_> {
 
     fn accept(&self, answered: &object_store::ObjectMeta) -> Result<(), ReplicaError> {
         let (location, size) = (self.location, answered.size);
-        if self
-            .modified
-            .is_some_and(|at| at != answered.last_modified.timestamp())
-        {
+        // A second is all that an answer's header says of the time.
+        if self.shown.is_some_and(|shown| {
+            shown.last_modified.timestamp() != answered.last_modified.timestamp()
+                || tag(shown).is_none()
+                || tag(shown) != tag(answered)
+        }) {
             return Err(ReplicaError::Restore(format!(
-                "{location}: modified since it was listed"
+                "{location}: not the object that was listed"
             )));
         }
         if let Some(listed) = self.listed

@@ -780,6 +780,9 @@ In place, a verified backup of the old state is made first; `--force` may
 accept failed actors only in this undo backup. All successfully copied actors
 and the deploy metadata are still verified. Scheduled `backup create` refuses
 while `restoring` exists and detects changes to `restored` across its copy.
+**Do not restore from a backup that 0.18.5 or older made while a restore in place of
+the same app was beginning:** it can lack actors, and `backup verify` does not find it.
+Make a new one.
 Only the internal undo creator may read through its own exact restore fence.
 The archive's `before-restore/<operation-id>` object names its run; the
 restore journal also records `before_restore`. Restore that run to undo.
@@ -1437,6 +1440,10 @@ What it costs and what is not checked:
   has no command for it, and nothing in the repository runs a cluster on
   a versioned bucket or restores one from versions: the paragraph above
   is what versioning promises, not something measured here.
+- Start the nodes on it with **an empty data directory**, also if you put the
+  objects back under the same prefix. A database file that a node kept from
+  after that moment can have the number of a later, different write, and the
+  node would go on from the file.
 - Nothing is deleted any more, so the bucket grows until a lifecycle rule
   expires old versions. That rule's age is how far back you can restore.
 - A deleted actor's data stays in the old versions until that rule

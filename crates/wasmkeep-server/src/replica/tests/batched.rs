@@ -1512,13 +1512,13 @@ async fn a_periodic_snapshot_uploads_beside_segments_and_counts_from_its_label()
     db.exec("INSERT INTO t VALUES ('behind')", &[]).unwrap();
     db.mark_boundary().unwrap().unwrap();
     let job = r
-        .start_periodic_snapshot(db.snapshot_at_captured().unwrap())
+        .start_periodic_snapshot(db.snapshot_at_captured().unwrap(), None)
         .await
         .unwrap();
     assert_eq!(job.position(), head);
     assert!(!r.batched_snapshot_due(), "one at a time");
     assert!(
-        r.start_periodic_snapshot(db.snapshot_at_captured().unwrap())
+        r.start_periodic_snapshot(db.snapshot_at_captured().unwrap(), None)
             .await
             .is_err()
     );
@@ -1540,7 +1540,7 @@ async fn a_periodic_snapshot_uploads_beside_segments_and_counts_from_its_label()
     assert_eq!(restored(&r, dir.path()).await, r.acknowledged_position().1);
     // A dropped job: a failed try, which waits.
     let dropped = r
-        .start_periodic_snapshot(db.snapshot_at_captured().unwrap())
+        .start_periodic_snapshot(db.snapshot_at_captured().unwrap(), None)
         .await
         .unwrap();
     drop(dropped);

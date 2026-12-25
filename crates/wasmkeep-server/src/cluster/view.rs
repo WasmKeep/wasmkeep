@@ -1001,6 +1001,19 @@ impl Cluster {
         self.collects(|peer| Minor::of_node_version(&peer.version).is_some_and(|v| v >= own))
     }
 
+    /// Whether every other live node of the app would take over an actor whose
+    /// recorded head its own holder collected
+    /// ([`wasmkeep_cluster::local_heads::proves_collected_heads`]). Beside one
+    /// that would refuse it for good, a tenure with a witness makes no such
+    /// history more often than that node's release does.
+    pub(crate) fn peers_prove_collected_heads(&self) -> bool {
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        peers
+            .iter()
+            .filter(|(id, peer)| **id != self.node_id && peer.app == self.serves)
+            .all(|(_, peer)| wasmkeep_cluster::local_heads::proves_collected_heads(&peer.version))
+    }
+
     fn collects(&self, also: impl Fn(&Peer) -> bool) -> bool {
         if self.draining() || !self.lease_valid_now() {
             return false;

@@ -375,7 +375,8 @@ segments exactly as a strict class's are:
 | the upload of plain writes at an event's end | the witness holds them, wherever a strict class waits for the bucket |
 | `storage.flush` | the bucket holds every write committed before the call: its meaning does not change, and the backlog is empty when it returns |
 | `storage.delete-self-durable` | the bucket holds the delete, as today |
-| a snapshot, a reset | taken only when the backlog is empty, on the bucket's head |
+| a reset, a snapshot after one, an idle one | taken only when the backlog is empty, on the bucket's head |
+| a periodic snapshot | copied at an event's end, sent once the bucket has the segment there (amendment of 2026-12-24) |
 
 `storage.flush` **captures and drains**: it first captures this event's
 committed writes that have not yet been queued, then waits for those
@@ -643,8 +644,9 @@ What each end of such a hold does:
 | A failed upload, a failed flush, a lapsed lease, a panic with a backlog | the hold is given up; its release, written once the node may write it (ADR 0020), keeps the witness as a tail at its generation, and the head it froze |
 | The same process acquiring again | rule 1: its own witness becomes the tail, resolved like any other |
 
-`storage.flush`, a snapshot, a reset and `delete-self-durable` wait for
-an empty backlog first, so they keep their meaning. A hold keeps its
+`storage.flush`, a reset, the snapshot after it, an idle one and
+`delete-self-durable` wait for an empty backlog first, so they keep their
+meaning. A periodic snapshot does not (amendment of 2026-12-24). A hold keeps its
 level until it ends: a deploy that changes its class's mode of writes
 takes effect at the next hold.
 
@@ -1961,6 +1963,70 @@ the takeover is told "behind" until the loss is accepted.
 - `sim/tests/madsim_witness.rs`, on the records the real `Owners` write,
   after every takeover, release and rewrite: a tenure with an acknowledged
   write that no restore of the bucket reaches is never over.
+
+## Amendment (2026-12-24): snapshots under steady writes
+
+**What went wrong.** A periodic snapshot was taken at an event's end, and only on an
+empty backlog. Right after a write, the write's own segment is still on its way to
+the bucket. So an actor that only writes took a snapshot only by chance: at a write
+that the bucket had before the witness answered, or that waited for the bucket. In
+between, its history was neither compacted nor collected, and a takeover replayed
+hundreds of segments, up to 1,140 in one test, where other classes replay about 64.
+
+**What the empty backlog stood for.** The head is what the *witness* acknowledged. A
+snapshot at a head whose segment the bucket does not have would break one rule that
+restores and collections rest on: a snapshot at *P* has its segment at *P* ([ADR
+0012](0012-bucket-garbage-collection.md), [ADR
+0035](0035-a-recorded-head-on-hand-over.md)). Segments after *P* take nothing from it:
+the uploader lands them one at a time, in order.
+
+**The rule.** At an event's end, once 64 segments are behind, the database is copied
+at the head *P*, which the witness acknowledged. Off the actor's path, the copy is
+encoded, waits until **the bucket has this tenure's segment at *P***, and is then sent.
+A collection below *P* follows once it is acknowledged, wherever the head is by then.
+
+- *The signal is the landing,* never the acknowledged head. Uploads that stopped, a
+  hold that ended, or 10 s without the landing give the snapshot up: nothing is sent,
+  and the next try waits as after any that failed (30 s, and more segments).
+- *The hold is looked at again* right before the request and after it, and before each
+  batch of the collection. One already sent may land late: a delete owes its second
+  erase for that ([ADR 0028](0028-actors-that-end.md)).
+- *A wait that is given up is a failed try,* cancelled or out of time: the next one
+  comes 30 s later at the earliest. Where the segment at *P* always takes more than
+  10 s to land, every try fails, and the actor is snapshotted as before this
+  amendment.
+- *A move, a drain, a stop or a reset gives up the wait* at once. One upload runs at a
+  time for an actor, and is waited for as a batched hold's is
+  ([ADR 0034](0034-batched-plain-writes.md), section 7).
+- *The copies that wait have 64 MiB on a node,* taken before the copy. Without room
+  there is no copy and no wait: the snapshot stays due, and is not counted as a failed
+  try. A larger database takes all of it, so it is copied when no other is. Once
+  encoded, a copy keeps only what it holds. An event that finds no room and an empty
+  backlog takes the snapshot itself, as before: so does a tenure whose level ended.
+- *Beside a live node older than 0.18.5,* nothing changes: the snapshot waits for an
+  event that finds the backlog empty. More snapshots in a tenure mean more recorded
+  heads collected by their own holder, and such a node refuses those actors for good
+  (ADR 0035, amendment of 2026-12-24). The versions are those of the node's view,
+  looked at before the copy and again before the collection.
+- *A removal owes nothing for a late snapshot.* It takes only a record that names no
+  holder and was not written for the age of ended records, 24 hours. A request of an
+  earlier hold began before that hold's release, so it landed or died long before
+  ([ADR 0054](0054-ownership-records-that-are-removed.md), section 1). The hold of the
+  removal itself runs no event, so it starts none.
+
+**What it costs the writer:** the copy (a checkpoint and one read of the file) every 64
+segments, as in a strict class, and no wait for the bucket, which a strict class has.
+A bucket slower than the writes for longer than 10 s gives no snapshot, as before.
+
+**Not taken.** *One write that waits for the bucket, every 64 segments:* it would wait
+for the whole backlog, then for the snapshot's upload, in the mode chosen for its
+latency. *A gate on the upgrade floor:* it names 0.18, not 0.18.5.
+
+**Checked by** the tests of `replica/tests/peer.rs` (the wait, a second snapshot in the
+same tenure, a cancel, a lapse right before the request, the time limit, the room), those of
+`tests/cluster/witness_rewrite.rs` (also beside a node of 0.18.4), and
+`sim/tests/madsim_witness.rs`: a tenure whose backlog is never empty, stopped at any
+point. A snapshot sent at the acknowledged head is caught.
 
 ## Not settled
 
