@@ -1295,7 +1295,9 @@ class Admin:
 
     def cancel(self) -> bool:
         """Asks the source of the change in progress to cancel it; False if
-        none is in progress."""
+        none is in progress. After an error it is not known whether the change
+        is cancelled: read `status` before you call it again. The second call
+        is for the change that is in progress then, which can be another."""
         g = self._keeper_status().current
         if g is None:
             return False
@@ -1665,6 +1667,44 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
     return steps
 
 
+def _left_behind(names: Names, report: Report, steps: List[Step]) -> Optional[Tuple[int, Tuple[int, Optional[int]], int]]:
+    """The first shard and range of this kind, and whose the map says it is.
+    Rows of a shard in a range that the map gives another can be newer than what is
+    served. The Rust and the TypeScript SDK compare them, and stop with a list. This
+    one cannot, and would leave them aside without a word: it refuses instead
+    (repair-behind-vectors.txt).
+    """
+    if report.map is None:
+        return None
+    for e in report.map.entries:
+        to = names.shard_number(e.target)
+        if to is None or to >= len(report.shards) or report.shards[to] is None:
+            continue
+        sender = report.shards[to].change
+        for n, v in enumerate(report.shards):
+            if v is None or n == to:
+                continue
+            c = v.change
+            mine = [s for s in steps if s.kind in ("aside", "adopt") and s.shard == n]
+            kept = any(s.kind == "aside" for s in mine)
+            stops = kept or any(s.how != "commit" for s in mine)
+            # The map's shard sends them this very copy, and goes on with it.
+            sent = bool(sender and sender.source and c and sender.op == c.op and sender.peer == names.shard(n))
+            if c and not c.source and c.step == "incoming" and sent and not kept:
+                continue
+            # On their way there, unless the plan stops them.
+            brings = bool(c and c.source and c.peer == e.target and not stops) and (
+                c.step in ("closed", "sealed", "committed", "cleaning") or (c.kind == "move" and c.step == "copying")
+            )
+            for r in v.ranges:
+                part = _meet((r.lo, r.hi), (e.lo, e.hi))
+                if part is None or r.rows == 0 or (brings and _overlaps((c.lo, c.hi), part)):
+                    continue
+                if not any(s.kind == "move" and s.shard == n and _overlaps((s.lo, s.hi), part) for s in steps):
+                    return n, part, to
+    return None
+
+
 def _repair_run(
     names: Names,
     check: Callable[[], Report],
@@ -1691,17 +1731,25 @@ def _repair_run(
         # lifted). Its plan runs when it has a step past the counters. A
         # refused plan (a shard not held) leaves it as it is; any other
         # error is raised (#850).
-        if report.clean:
-            try:
-                steps = plan(names, report)
-            except ShardError as e:
-                if e.kind != "refused":
-                    raise
-                return report
-            if all(s.kind == "raise" for s in steps):
-                return report
-        else:
+        try:
             steps = plan(names, report)
+        except ShardError as e:
+            if e.kind != "refused" or not report.clean:
+                raise
+            return report
+        behind = _left_behind(names, report, steps)
+        if behind is not None:
+            n, (lo, hi), to = behind
+            raise ShardError("refused", f"shard {n} has rows in {lo:x}-{'max' if hi is None else format(hi, 'x')}, which the map gives to shard {to}, and this SDK's repair does not compare them: run the repair of the Rust or the TypeScript SDK")
+        if report.clean:
+            if all(s.kind == "raise" for s in steps):
+                # Nothing else to do, but for the keeper's counters: one of an SDK before
+                # 0.19, or in TypeScript, does not notice that it was put back, and would give
+                # a number a second time. The counters alone, which change nothing if they
+                # are high enough.
+                for step in steps if last is None else []:
+                    apply(step)
+                return report
         key = ";".join(str(s) for s in steps)
         if key == last:
             return report

@@ -143,7 +143,9 @@ pub fn tail(body: &[u8]) -> &[u8] {
 const WORDS_LINE: usize = 8;
 /// The word a node adds there when it writes `released` and its stop was complete: no
 /// write of that process may still reach the bucket (ADR 0020, amendment of
-/// 2026-12-24). It names the instance, so that a body that carries the payload on (a
+/// 2026-12-24), but for a DELETE of a clean-up of an actor's history. Such a one may still
+/// be under way: it takes only keys below a snapshot, which no later owner writes or
+/// reads, this node's next process included (ADR 0054, the table of 2026-12-24). It names the instance, so that a body that carries the payload on (a
 /// fence) does not say it of another.
 const COMPLETE: &str = "complete=";
 
@@ -165,7 +167,8 @@ pub fn stopped_complete(payload: &[u8], instance: &str) -> Vec<u8> {
 }
 
 /// Whether `body` is a `released` lease that says its own instance's stop was complete:
-/// then nothing that process sent can still land, and its successor need not wait. False
+/// then nothing that process sent can still land that its successor would have to wait for
+/// (a clean-up's DELETE may, and does no harm: see the word itself). False
 /// for any other state, and for a release that does not say so (one cut short, or by a
 /// version before 0.19).
 pub fn is_stopped_complete(body: &[u8]) -> bool {

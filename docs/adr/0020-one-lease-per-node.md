@@ -3594,3 +3594,13 @@ that does not wait for the date; a wait counted from the question; and one that 
 shortens. On real nodes: `tests/cluster/restart_at_once.rs`, with a stop
 whose upload hangs, which leaves no word. With the published binaries: 0.18.3 and 0.17.6 read the
 lease as released, and a node of 0.18.3 stopped, this version started, waits as before.
+
+## Amendment of 2026-12-25: a history clean-up does not count
+
+A stop is complete although a clean-up of an actor's history still has DELETEs under way,
+or had no answer to one. They take only objects below a snapshot. Every later owner starts
+from that snapshot or a newer one, and writes under a higher generation. So nobody needs
+such an object again, and nobody writes one of its name. Another node can take the actor
+right after any stop, complete or not, so this is no new case. A restore of the whole app
+does write such names again. It does not read the word of a complete stop, and waits for
+late requests by itself. Any other write counts, the other DELETEs too.

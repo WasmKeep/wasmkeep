@@ -1041,7 +1041,10 @@ impl Admin {
         }
     }
     /// Cancels the change in progress, if the source has not seen its seal;
-    /// `false` if there is none.
+    /// `false` if there is none. After an error it is not known whether the
+    /// change is cancelled: read [`Admin::status`] before you call it again. The
+    /// second call is for the change that is in progress then, which can be
+    /// another.
     #[cfg(feature = "actor")]
     pub fn cancel(&self) -> Result<bool, Error> {
         let Some(g) = self.keeper_status()?.current else {

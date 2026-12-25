@@ -908,7 +908,8 @@ depends on the classes that the map's shards and directory are built with:**
 keeper says: its `check` can be clean although a part was put back, and its `repair` then confirms nothing. The calls below are Rust's; in
 TypeScript they are `admin.check(7n)`, `admin.advice(report)`, `admin.repair(7n)`. The Go, Python, C and
 Zig SDKs have no `advice`, and their `repair` does not confirm a keeper of 0.19 that was put back: from 0.19
-their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two. They have no
+their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two. They do not compare rows either: their `repair`
+refuses before its first step if a shard has rows in a range that the map gives to another. They have no
 `clear_aside` either: where `check` says `blocked`, their `repair` can end nothing while the rows are there. Use the Rust
 or the TypeScript `Admin` for that map.
 
@@ -970,13 +971,18 @@ shards have rows that the map leaves behind: newer ones, or keys that a client h
 first: it says so if putting the directory forward loses nothing. Otherwise export the shards that it names
 (`wasmkeep actor export`), and go on with that very list: `Admin::repair_accepting(7, &list)`.
 
+**A `repair` that ends without a list has not always compared everything:** it cannot if a shard's class is written in
+TypeScript or built with an SDK before 0.19. Read `advice` of the report that it returns: it names each such range, `Not
+compared: ...`, and says what to do.
+
 **`aside N RANGE`** are rows that a shard keeps and does not serve. They do not make the report unclean, but keep out
 a later merge. Export them and compare: versions do not say which write came last. Then
 `Admin::clear_aside`, as the advice writes it out, deletes them. Once the hold is lifted, write again
 through the map what only the export has.
 
 **A `repair` that returned an error has not ended. Keep the map held and run it again until it returns and `check` is
-clean.** The same if it timed out, or you stopped it. Between two of its steps two shards can serve one range: only the hold keeps
+clean.** Also if `check` was clean before: its last step, the keeper's counters, can fail. The same if it timed out, or you
+stopped it. Between two of its steps two shards can serve one range: only the hold keeps
 clients away from it. **Call `repair` from an app that is built with an SDK of this version**, whatever the
 shards' class is built with. One of an SDK from 0.17.0 to 0.18.5 that stops there can cost rows, also when it runs again
 and `check` is clean: the node does not change that.
@@ -995,6 +1001,9 @@ Such a shard goes on as it was at that moment, and serves what another shard ser
 asks for `--accept-old-rows` each time. **Follow all of this, in this order.** Otherwise the map can lose
 acknowledged writes, or a range's only copy, and `check` does not see every case
 ([#835](https://github.com/WasmKeep/wasmkeep/issues/835)):
+
+**With classes in TypeScript, build them with the SDK of 0.19.1 or later and deploy them, and only then restore a part.**
+Three faults that could cost rows after a restore are fixed there, and only between two shards that both have the fix.
 
 1. **Hold the map, and wait 31 s,** as above, with a policy too: hold it before the restore, not after. A call
    already on its way can still arrive, and a held shard obeys it.

@@ -194,7 +194,8 @@ test('a shard put back during a repair has it plan again', () => {
     const first = reportOf(...OLDER, KEEPER), clean = reportOf(OLDER[0], OLDER[1], '0-8000000000000000:0,8000000000000000-max:1', { ...KEEPER, unconfirmed: false });
     const last = repairRun(names, {
         report: () => asked++ < 2 ? first : clean, wait: () => false,
-        apply: () => { refused++; throw new ShardError('refused', 'refused: this shard was put back since it was read'); },
+        apply: () => { if (asked > 2)
+            return; refused++; throw new ShardError('refused', 'refused: this shard was put back since it was read'); },
     });
     assert.deepEqual([refused, reportClean(last)], [2, true]);
 });

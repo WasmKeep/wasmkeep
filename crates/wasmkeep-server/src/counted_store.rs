@@ -391,6 +391,9 @@ impl ObjectStore for Counted {
             Ok(writing) => writing,
             Err(e) => return futures_util::stream::once(async { Err(e) }).boxed(),
         };
+        if crate::settle::is_harmless_if_late() {
+            writing.end(true);
+        }
         let mut all_answered = true;
         self.inner
             .delete_stream(locations)
@@ -640,6 +643,26 @@ mod tests {
         drop(deletes);
         assert!(!soon(&writes).await);
     }
+    /// Deletes that do no harm however late they land count for nothing, wherever their
+    /// stream is dropped. But none begins once the node said that it writes nothing more.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_is_finished_beside_deletes_that_are_harmless_if_late() {
+        use crate::settle::harmless_if_late;
+        let (_, writes, store) = slow();
+        let keys = || futures_util::stream::iter(["a", "b"].map(|k| Ok(Path::from(k)))).boxed();
+        let halfway = harmless_if_late(async {
+            let mut deletes = store.delete_stream(keys());
+            let _ = deletes.next().await;
+            deletes
+        })
+        .await;
+        assert!(soon(&writes).await);
+        drop(halfway);
+        assert!(soon(&writes).await);
+        let refused = harmless_if_late(async { store.delete_stream(keys()).next().await }).await;
+        assert!(matches!(refused, Some(Err(_))), "{refused:?}");
+    }
+
     use object_store::{ObjectStoreExt as _, PutMode};
 
     use super::*;

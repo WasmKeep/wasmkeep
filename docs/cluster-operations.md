@@ -268,7 +268,10 @@ line then says that what the bucket holds is whole, and how many actors wait; an
 actor asked for with `--actor` is not called whole. The exit code depends on the
 witness:
 
-- its node is live: the actor's next request ends the wait, and the code stays 0;
+- its node is live: the actor's next request ends the wait, or from 0.19.1 the node
+  itself within some minutes, and the code stays 0. The bucket does not show
+  whether that node just started or fails again and again: watch
+  `wasmkeep_witness_owed_oldest_seconds` for that;
 - its node is gone, or came back without its data directory: nobody serves the
   actor before you act, and the code is 1. `waiting_down` counts these;
 - its lease could not be read: no verdict, 2.
@@ -792,14 +795,20 @@ wait began: the record is written again at every try. The date of the witness's
 lease is the nearest thing to it.
 
 Bringing the witness's node back with its data directory ends the wait:
-its store keeps its id across restarts, and the next try resolves.
+its store keeps its id across restarts, and the next try resolves. From 0.19.1
+that node starts one itself, also for an actor nobody calls: once nobody has
+called about it for 15 s and its owner is gone, some actors at a time. It logs
+each one, `writes that only this node's witness store held are in the bucket`. If
+its tries fail, `wasmkeep_witness_owed_oldest_seconds` rises above 0 and the log
+says why, as a warning after ten minutes. A node of 0.19.0 waits for a call.
 
 **Not from an older copy of its disk.** A machine put back from a snapshot or
 a backup of the whole machine has an older store under the same id, and nothing
 tells it from the right one: it would answer without the newest writes, and they
 would be gone without a word. Remove `witness/` from its data directory before
 you start such a node. It is then a new store, and the wait goes on until you
-decide.
+decide. From 0.19.1 there is no time to do it afterwards: the node takes such
+actors by itself within a minute of its start, where before only a call did.
 
 If that node is lost for good, together with the owner it witnessed,
 the writes acknowledged on it and not yet in the bucket are gone (at most
@@ -822,6 +831,13 @@ what is meant. Each record is written only if it is still as it was shown.
 
 Afterwards an actor can answer 503 for up to 30 s more: a node that waited for it
 asks again less and less often.
+
+The question tells the actors apart. For each of the first 20 it says since when
+its own node is gone; or that no node has it, and when one last tried, which is
+not when the wait began; or that a live node has it, and it waits for nobody. If
+the node named is live again with the store that has the writes, the command says
+so: do not give them up then. An actor written beside `--node` is given up alone,
+and only if it is that node that it waits for.
 
 The first names one actor (as for `actor move`). The second takes every
 actor of the app whose record names node `n3` as its witness, or as the

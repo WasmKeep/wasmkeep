@@ -1754,6 +1754,11 @@ impl Cluster {
         {
             let mut view = self.peers.write().unwrap_or_else(|p| p.into_inner());
             carry_first_seen(&view, &mut peers);
+            // A test's peer has no heartbeat to be read.
+            #[cfg(test)]
+            for (id, peer) in view.iter().filter(|(_, p)| p.believed_until_ms == u64::MAX) {
+                peers.entry(id.clone()).or_insert_with(|| peer.clone());
+            }
             *view = peers;
             *self.away_nodes.lock().unwrap_or_else(|p| p.into_inner()) = away;
         }

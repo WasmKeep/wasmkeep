@@ -337,8 +337,10 @@ What each call means in a `peer-held` class:
   before you answer.
 - `delete-self-durable`, a snapshot and a reset wait until the bucket
   holds every earlier write first.
-- A drain, a move, hibernation and a clean stop flush first and hand over
-  nothing owed to the witness.
+- A drain, a move and hibernation flush first and hand over nothing owed to
+  the witness. So does a clean stop, but only while the bucket keeps up: it
+  waits for some seconds, not for as long as it takes. A stop that logs
+  `not complete` can leave acknowledged writes on the witness alone.
 
 What it promises: **one node lost loses no acknowledged write.** The owner
 lost: the node that takes the actor over first seals what the witness
@@ -373,6 +375,14 @@ What it does not promise:
   ownership records name it, every minute, and its directory can go when
   that count is zero
   ([cluster operations](cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **A stop of all nodes while the bucket is slow** can leave the last
+  acknowledged writes of an actor on its witness's disk alone. If a node's stop
+  said `not complete`, keep the data directory of every node until they run
+  again. From 0.19.1 the witness then brings those writes into the bucket by
+  itself, within about a minute for a few actors and some minutes for a
+  thousand, whether or not anybody calls them (an actor whose name has more than
+  small letters, digits, `-`, `_` and `.`: after five minutes); before 0.19.1 only a call to the
+  actor does. `wasmkeep cluster verify` names the actors that still wait.
 - A backup or an export taken while writes are held only by the witness
   does not have them yet.
 - After a takeover from an unclean stop, the actor's tenure is strict

@@ -6,7 +6,9 @@
   (amendment of 2026-12-07); a store's sweep of bytes no owner lands, in
   `0.15` (amendment of 2026-12-12), in steps and on every segment in
   `0.16` (amendment of 2026-12-15), and by the ownership record in
-  `0.18.1` (amendment of 2026-12-23). **Measured first, designed
+  `0.18.1` (amendment of 2026-12-23); a witness that starts the takeover of
+  an actor whose owner is gone, in `0.19.1` (amendment of 2026-12-25).
+  **Measured first, designed
   second.** Measured on 2026-11-28 (section 2): both conditions are met,
   and the answer is to build in `0.12`. Section 1 was written before the
   run. Statements marked
@@ -2027,6 +2029,101 @@ same tenure, a cancel, a lapse right before the request, the time limit, the roo
 `tests/cluster/witness_rewrite.rs` (also beside a node of 0.18.4), and
 `sim/tests/madsim_witness.rs`: a tenure whose backlog is never empty, stopped at any
 point. A snapshot sent at the acknowledged head is caught.
+
+## Amendment (2026-12-25): writes owed come home without a call
+
+Built in `0.19.1`. Nothing new on the wire, on disk, in the bucket or in what a
+takeover does.
+
+### What went wrong
+
+Three nodes stopped cleanly while the bucket was slow. The owner's stop ended
+"not complete", with acknowledged writes on its witness alone. All nodes started
+again, and nothing happened: only an event starts a takeover, and nobody called
+the actor. Its last writes stayed on one disk for as long as nobody did, and the
+loss of that disk would have lost them, though the promise is that one node lost
+loses no acknowledged write. The same holds for an owner that was killed.
+
+### The rule
+
+The node with the store looks at its own tenures that hold bytes, twice in 15 s.
+For one that nobody called about for 15 s it reads the actor's ownership record,
+one GET. It starts the takeover if
+
+1. the record points at this store for this tenure (`takeover::owed_to`): the
+   next taker will ask it, whoever that is;
+2. no live node holds the actor, and none is taking it here;
+3. no request to delete or to restore the actor is pending.
+
+It then takes the actor as an operator's move to this node would, and lets it go
+once the takeover has restored it: by then the bucket has the writes. While this
+node drains, a peer is asked to take it, since a drained node's directory goes
+next. Four at a time in the process, whatever the number of its apps, the longest
+quiet first.
+
+A tenure is let go for good only where the record proves that nobody will ask for
+it: the record is gone, of a later generation, or the tenure's own release, and
+points at none of it. One that cannot be read, or is older than the tenure, is
+read again later.
+
+An actor that the store holds by a digest is looked for in a listing of its
+class's records, as the sweep does, only once its tenure was quiet for five
+minutes: a live owner on a slow bucket is quiet for a while too, and the listing
+is of the whole class.
+
+A look that finds a live owner comes again after 15 s, then each time after twice
+as long, up to a minute. One whose takeover failed (the bucket slow, the owner's
+lease not ended) comes again the same way, up to five minutes.
+
+### Why it is sound
+
+It decides nothing about ownership. The acquisition is the ordinary conditional
+write, with the evidence it needs that the owner is gone, so of two takers, or of
+a taker and the owner that comes back, one wins; the takeover reads in the order
+it always did, and one cut short keeps the tail. An accepted loss leaves no
+pointer in the record, and none comes back (amendment of 2026-12-23), so those
+bytes never start one. The simulations of the takeover, whose cases are the
+witness as the taker, two takers at once, the owner's late uploads, a taker
+stopped half-way and an accepted loss, cover what it starts as they are.
+
+A take asks first whether the bucket has anything of the actor. It always does
+when a witness holds writes of it: a new actor's first snapshot is in the bucket
+before its first event runs, though its record can name a witness earlier.
+
+### By when
+
+15 s of quiet, half of that to the next look, and the owner's lease and grace,
+which run beside them: well within a minute with a bucket that answers. The
+quiet time leaves an owner that restarts, or a caller, the time to do it first.
+A thousand actors came home within some seconds on a bucket in memory; on a real
+one each takes about ten requests one after another, so some minutes.
+
+### What an operator sees
+
+A line for each actor brought home, `wasmkeep_witness_owed_total{outcome}`, and
+`wasmkeep_witness_owed_oldest_seconds`: 0, or how long the oldest writes are owed
+since a first try failed. After ten minutes the line of a failed try is a
+warning. `cluster verify` still ends with 0 for an actor whose witness is live:
+the bucket does not tell a witness that started a moment ago from one whose tries
+fail. Neither the record nor the node's lease says since when a node runs, and
+the record is written again at each try. Its text says where to look.
+
+### What is left
+
+- **An actor whose name is so long that its keys hold a digest of it** (over
+  about 200 characters as the keys encode it): no key tells its name, so nothing
+  can be started for it. The witness says so once, and the next call to the actor
+  brings the writes home.
+- **An older copy of the node's own disk** answers without the newest writes, as
+  it did for a call; now it does within a minute of the node's start.
+- **A node that has the store but no longer serves the app or the class** starts
+  nothing.
+- **Between the owner's stop and that takeover** the writes are on one disk.
+
+**Tests:** `tests/cluster/witness_owed.rs`, on three nodes: all stopped with a
+slow bucket and started again, nobody calling; the owner back and two takers at
+once; the witness lost between its acquisition and its uploads; an accepted loss;
+many actors, some held by a digest; a witness that drains.
 
 ## Not settled
 

@@ -918,7 +918,7 @@ enum Stop {
     Failure,
     /// An event waits behind its job: that event's hold comes next.
     Waiting,
-    /// The node drains.
+    /// The node drains, or stops.
     Drain,
     /// Its hold's lease ended.
     Lease,
@@ -1220,13 +1220,30 @@ async fn compact_under(
     // the deadline: a listing that alone outlasts it would leave every
     // pass of the chain without a delete.
     let event_waiting = Arc::clone(&waiting);
+    let yields = move || {
+        if event_waiting() {
+            Some(Stop::Waiting)
+        } else if stopping.draining() || stopping.stop_deadline().is_some() {
+            Some(Stop::Drain)
+        } else {
+            None
+        }
+    };
+    // And while a batch has no answer, which can take minutes: its deletes do no harm
+    // however late they land, so nobody is kept waiting for them.
+    let (yields_now, why_now) = (yields.clone(), Arc::clone(&reason));
+    let let_go = move || {
+        let why = yields_now();
+        if why.is_some() {
+            *why_now.lock().unwrap_or_else(|p| p.into_inner()) = why;
+        }
+        why.is_some()
+    };
     let begun = std::sync::atomic::AtomicBool::new(false);
     let stop = move |batch: bool| {
         let first = batch && !begun.load(std::sync::atomic::Ordering::SeqCst);
-        let why = if event_waiting() {
-            Some(Stop::Waiting)
-        } else if stopping.draining() {
-            Some(Stop::Drain)
+        let why = if let Some(why) = yields() {
+            Some(why)
         } else if (!first && std::time::Instant::now() >= deadline)
             || limits
                 .is_some_and(|(_, most)| batches.load(std::sync::atomic::Ordering::SeqCst) >= most)
@@ -1256,7 +1273,7 @@ async fn compact_under(
     let mut wait = Duration::from_secs(1);
     for attempt in 1..=PASS_ATTEMPTS {
         match collector
-            .collect_idle(retention, batch, &|| stop(true))
+            .collect_idle(retention, batch, &|| stop(true), &let_go)
             .await
         {
             Ok(IdleCollected::NoSnapshot) => return (Compacted::Nothing, None),

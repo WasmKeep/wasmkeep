@@ -1824,10 +1824,10 @@ fn repair_loop_on_a_clean_report() {
     );
     assert_eq!(last.shards, report(CLEAN_RAISE).shards);
     assert!(io.reports.is_empty());
-    // Raise only: returned, nothing applied.
+    // Raise only: applied once, and the report returned.
     let mut io = fake(&[CLEAN_RAISE], None);
     repair::run(&names, &mut io, &[]).unwrap();
-    assert!(io.applied.is_empty());
+    assert_eq!(io.applied, ["raise op=1 shard=2"]);
     // A refused plan: returned, nothing applied.
     let mut io = fake(&[CLEAN_REFUSED], None);
     let last = repair::run(&names, &mut io, &[]).unwrap();

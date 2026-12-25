@@ -136,7 +136,9 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   range being moved is unavailable for a bounded time; other ranges keep
   serving, the source's own included: it pauses between two pages of the
   copy so that their requests run. `admin.cancel()` is accepted only
-  before the change's seal.
+  before the change's seal. After an error, read `admin.status()` before you
+  call it again: the change can be cancelled already, and the second call is for
+  the one that is in progress then.
 - **Status**: `admin.summary()` reads the keeper and the map and asks no
   shard, so poll it; `admin.source()` adds the source's view of the change
   (its step, pages, `delta`), one call to the source; `admin.sizes()`

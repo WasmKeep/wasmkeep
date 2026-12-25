@@ -469,6 +469,10 @@ export class Admin {
                 throw new ShardError('not-built', 'the boundary is still moving; run moveBoundary again');
         }
     }
+    /** Asks the source of the change in progress to cancel it; false if none is
+     * in progress. After an error it is not known whether the change is
+     * cancelled: read `status` before you call it again. The second call is for
+     * the change that is in progress then, which can be another. */
     cancel(): boolean { const g = this.keeperStatus().current; if (!g)
         return false; this.call(g.source, 'cancel', new Writer().u64(g.op).bytes(new Uint8Array()).finish()); return true; }
     split(lo: bigint, at: bigint): bigint {

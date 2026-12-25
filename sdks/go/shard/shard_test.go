@@ -342,7 +342,14 @@ func shardViews(t *testing.T, s string) []*ShardView {
 		if ranges != "-" {
 			for _, r := range strings.Split(ranges, ",") {
 				sp, state, _ := strings.Cut(r, ":")
-				g := RangeView{Span: span(t, sp), State: state}
+				// "*": it has rows; "?": not counted; else none.
+				rows := new(uint64)
+				if s, ok := strings.CutSuffix(state, "*"); ok {
+					state, *rows = s, 1
+				} else if s, ok := strings.CutSuffix(state, "?"); ok {
+					state, rows = s, nil
+				}
+				g := RangeView{Span: span(t, sp), State: state, Rows: rows}
 				if state == "held" {
 					g.State, g.Held = "serving", true
 				}
@@ -547,6 +554,38 @@ const (
 )
 
 // The repair's loop over a fake io: reports given in turn, steps recorded.
+// A repair refuses before its first step what it cannot compare, clean or not.
+func TestRepairBehindVectors(t *testing.T) {
+	seen := 0
+	for _, line := range vectors(t, "repair-behind") {
+		f := strings.Split(line, "|")
+		seen++
+		report := reportOf(t, f)
+		steps, err := RepairPlan(m, report)
+		if err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		got := "goes on"
+		if n, s, to, found := leftBehind(m, report, steps); found {
+			got = u(n) + " " + s.String() + " " + u(to)
+		}
+		if got != f[4] {
+			t.Errorf("%s:\n got %s", line, got)
+		}
+		applied := 0
+		_, err = repairRun(m, repairIo{
+			report: func() (Report, error) { return report, nil },
+			apply:  func(Step) error { applied++; return nil },
+			wait:   func() bool { return false },
+		})
+		if refused := errors.Is(err, ErrRefused) && strings.Contains(err.Error(), "does not compare them: run the repair of the Rust"); refused != (f[4] != "goes on") || refused && applied > 0 {
+			t.Errorf("%s: %v after %d steps", line, err, applied)
+		}
+	}
+	if seen != 11 {
+		t.Errorf("%d vectors", seen)
+	}
+}
 func TestRepairLoopOnACleanReport(t *testing.T) {
 	report := func(l string) Report { return reportOf(t, strings.Split(l, "|")) }
 	type run struct {
@@ -587,9 +626,9 @@ func TestRepairLoopOnACleanReport(t *testing.T) {
 	if err != nil || strings.Join(r.applied, ";") != want || len(r.reports) != 0 || len(last.Shards) != 2 || last.Shards[1].Change != nil {
 		t.Fatalf("acting: %v %q %d", err, r.applied, len(r.reports))
 	}
-	// Raise only: returned, nothing applied.
+	// Raise only: applied once, and the report returned.
 	r, _, err = loop([]string{cleanRaise}, nil)
-	if err != nil || len(r.applied) != 0 {
+	if err != nil || strings.Join(r.applied, ";") != "raise op=1 shard=2" {
 		t.Fatalf("raise only: %v %q", err, r.applied)
 	}
 	// A refused plan: returned, nothing applied.
