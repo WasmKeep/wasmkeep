@@ -15,6 +15,7 @@ use object_store::{
 };
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
+use super::host::Gate;
 use super::keys::{DEFAULT_CONTENT_TYPE, check_key};
 use super::streams::{Source, Spooled};
 use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
@@ -318,9 +319,16 @@ impl Bucket {
         Ok(written(key, spooled.size, write, r))
     }
 
-    pub(super) async fn delete(&self, ns: &Namespace, key: &str) -> Result<(), BlobError> {
+    /// Deletes the file `key`, under `gate` ([`Gate::send`]): a DELETE takes no condition
+    /// that would refuse one that comes after the next owner's file.
+    pub(super) async fn delete(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        gate: &Gate,
+    ) -> Result<(), BlobError> {
         let path = self.path(ns, key)?;
-        match self.store.delete(&path).await {
+        match gate.send(self.store.delete(&path)).await? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(bucket_error(e)),
         }

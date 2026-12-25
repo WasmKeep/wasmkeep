@@ -1127,8 +1127,8 @@ impl Cluster {
             || Arc::clone(&store),
             |once| crate::counted_store::counted(Arc::clone(once)),
         );
-        let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone())
-            .with_once(store_once);
+        let bucket =
+            ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone()).with_once(store_once);
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
             return Err(crate::Error::LeaseTiming(format!(

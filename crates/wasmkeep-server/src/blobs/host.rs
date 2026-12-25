@@ -36,6 +36,21 @@ impl Gate {
             Self::Unheld => false,
         }
     }
+
+    /// `request`, a write to the bucket: given up as soon as the lease that the actor is
+    /// held under ends, and not sent at all once the actor is not held any more. The
+    /// client sends a request again by itself after an error, for minutes, and a process
+    /// that was paused goes on where it was: by then another node may have written the
+    /// same file.
+    pub(super) async fn send<T>(&self, request: impl Future<Output = T>) -> Result<T, BlobError> {
+        if !self.valid() {
+            return Err(lapsed());
+        }
+        match self {
+            Self::Held(view) => view.while_valid(request).await.ok_or_else(lapsed),
+            Self::Free | Self::Unheld => Ok(request.await),
+        }
+    }
 }
 
 /// An open streamed write, in the instance's resource table.
@@ -191,7 +206,7 @@ impl Caller {
         check_key(&key).map_err(invalid)?;
         let blobs = self.blobs()?;
         self.may_write()?;
-        let r = blobs.delete(&self.ns, &key).await;
+        let r = blobs.delete(&self.ns, &key, &self.gate).await;
         self.acknowledged(r)
     }
 

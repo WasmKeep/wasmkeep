@@ -87,3 +87,7 @@ Two things about `wasmkeep actor restore` are not fixed in 0.18:
   sent it again, and could erase the record of the same actor created anew in between:
   two nodes could then hold it, and writes already acknowledged were lost. Since
   0.15.0.
+- **Deleting an actor's file can no longer erase a newer one of the same name.** If
+  the bucket's answer to the delete was a 5xx, the bucket client sent it again for
+  minutes, also once the actor had moved to another node. A file that the actor had
+  written there since, under the same name, was erased. Since 0.6.0.
