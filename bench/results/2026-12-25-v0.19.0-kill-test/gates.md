@@ -240,8 +240,11 @@ The first run was **void**: all its gates passed, but at the kill of c only 5 st
 batched and no `peer-held` actors had been there for longer than the retention, since that
 node had lost its lease while the bucket was in trouble. The gates allow one more run.
 
-- The same list, load and rules, on the final binary, alone, after the second run of Starts
-  and the measurement of the deletes. It has the driver of the second run of Starts, so line
+- **On the published file**: the release's `wasmkeep` 0.19.0 for x86_64 Linux, checked
+  against its `SHA256SUMS`. Its SHA-256 is added here before the run. So this cell tests
+  what people download.
+- The same list, load and rules, alone, after the second run of Starts and the measurement
+  of the deletes. It has the driver of the second run of Starts, so line
   6 is judged as there, and no flush that is to be cut begins around its one clean stop.
 - If leases run out again because the bucket is in trouble, the times are noted and the
   cell goes on. It is judged by its rules at the end, and is not run a third time.

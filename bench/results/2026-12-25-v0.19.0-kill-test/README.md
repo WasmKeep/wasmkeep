@@ -14,7 +14,7 @@ Every run is listed.
 | Old tenures, as shipped, 3 h | `276dacb2` | 3 | 1,424,173 | 0 | **VOID** ([verdict](verdict-shipped-1.txt)) |
 | A node and its witness, 30 rounds | `276dacb2` | 60 | running | | |
 | Starts, a second time | `d9c63129` | 5 | to come | | |
-| Old tenures, as shipped, a second time | `d9c63129` | 3 | to come | | |
+| Old tenures, as shipped, a second time | the published 0.19.0 | 3 | to come | | |
 
 ## What ran
 
@@ -23,7 +23,8 @@ name the SHA-256. 0.19.0 is released from `d9c63129` and what only changes
 documentation and the version. **The release's own binary is another build of the same
 source:** it is built by CI for `x86_64-unknown-linux-gnu` against glibc 2.28
 (`scripts/build-portable.sh`), and these natively on one workstation, so that they need
-glibc 2.39. No cell ran the published file.
+glibc 2.39. Only the last cell, the second run of old tenures as shipped, runs the
+published file.
 
 Why three builds: the first cell had begun when an upgrade test found a fault in what a
 node says about being ready ([#1058](https://github.com/WasmKeep/wasmkeep/pull/1058)); and
