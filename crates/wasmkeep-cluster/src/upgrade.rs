@@ -1856,6 +1856,10 @@ pub async fn too_old(
 /// [`too_old`] for an app below the oldest floor, among the nodes `listed`. A
 /// starting node (`own`, its id and version) leaves out what is under its own
 /// id, which its start check watches, unless that names an older version.
+///
+/// `found` was read before the rest: the app's first node may have raised the
+/// floor since, and written its lease or an actor. So the floor is read again
+/// before anything is said to be too old.
 #[cfg(feature = "object-store")]
 async fn holds(
     bucket: &crate::object_store::ObjectStoreBucket,
@@ -1896,6 +1900,10 @@ async fn holds(
         return Ok(None);
     };
     let oldest = floor::OLDEST;
+    let now = read_floor(bucket, served).await?;
+    if now.is_ok_and(|now| floor::in_force(now) >= oldest) {
+        return Ok(None);
+    }
     Ok(Some(format!(
         "this version takes over an app from {oldest} on, and this app's upgrade floor is {} \
          and it has {what}. Start it once on {oldest}, run `wasmkeep cluster upgrade finalize` \

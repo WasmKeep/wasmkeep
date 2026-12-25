@@ -1169,6 +1169,25 @@ mod bucket {
         );
     }
 
+    /// The floor is read before the nodes and the state: an app whose first node
+    /// raised it in between, then wrote its lease and an actor, is not taken for
+    /// an old one.
+    #[tokio::test]
+    async fn an_app_born_while_it_is_looked_at_is_not_too_old() {
+        let b = bucket();
+        put(&b, "first", "0.20.0", "live").await;
+        b.put_body("state/acme/shop/owners/room/lobby", b"x".to_vec())
+            .await
+            .unwrap();
+        let listed = list_nodes(&b).await.unwrap();
+        let looked = async || holds(&b, "acme/shop", None, &listed, None).await.unwrap();
+        assert!(looked().await.is_some());
+        b.put_body("formats/acme/shop/floor", floor::encode(v(0, 20)))
+            .await
+            .unwrap();
+        assert_eq!(looked().await, None);
+    }
+
     /// Section 3: the first writer of a fresh app must not shut the prefix's
     /// live nodes out of it. It gives the app the lower of its own version and
     /// the lowest live version under the prefix (of every app: the new app has
