@@ -1915,7 +1915,7 @@ async fn holds(
             too_old: None,
         });
     };
-    let oldest = floor::OLDEST;
+    let (oldest, through) = (floor::OLDEST, floor::THROUGH);
     if let Ok(now) = read_floor(bucket, served).await?
         && floor::in_force(now) >= oldest
     {
@@ -1926,7 +1926,7 @@ async fn holds(
     }
     let why = format!(
         "this version takes over an app from {oldest} on, and this app's upgrade floor is {} \
-         and it has {what}. Start it once on {oldest}, run `wasmkeep cluster upgrade finalize` \
+         and it has {what}. Start it once on {through}, run `wasmkeep cluster upgrade finalize` \
          with that version's `wasmkeep`, then install this one again",
         found.map_or_else(|| "not set".to_owned(), |f| f.to_string())
     );

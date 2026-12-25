@@ -818,8 +818,9 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             // A node of a cluster asks as it starts, before its first lease.
             if args.node_id.is_none() {
                 rt.block_on(app_ref.check_age()).with_context(|| {
+                    let through = wasmkeep_cluster::app_format::floor::THROUGH;
                     format!(
-                        "this server has no cluster, and what is said below needs a node. On 0.19, \
+                        "this server has no cluster, and what is said below needs a node. On {through}, \
                          start one beside this server's data: `wasmkeep serve --app {tenant}/{name} \
                          --bucket {bucket} --node-id upgrade --advertise http://127.0.0.1:8080 \
                          --cluster-plaintext accept --data-dir AN-EMPTY-FOLDER --no-alarms`, and run the finalize. Then stop \

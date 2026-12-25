@@ -166,12 +166,15 @@ pub mod floor {
     /// The oldest floor this version takes an app over from (ADR 0043,
     /// section 5): an app below it that has actors in the bucket or
     /// registered nodes is not started, written to or restored over
-    /// ([`crate::upgrade::holds`]). Raised only by a release that removes a
+    /// ([`crate::upgrade::too_old`]). Raised only by a release that removes a
     /// reader.
     pub const OLDEST: Minor = Minor {
         major: 0,
         minor: 19,
     };
+
+    /// What to install to bring an older app to [`OLDEST`], for a message.
+    pub const THROUGH: &str = "0.19 (0.19.1 or later)";
 
     /// The floor in force: the record's, or [`ABSENT`] without one.
     pub fn in_force(floor: Option<Minor>) -> Minor {

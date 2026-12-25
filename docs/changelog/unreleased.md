@@ -32,9 +32,9 @@
 - **This version takes over an app from 0.19 on.** An app that has actors in the bucket, or registered
   nodes, and is not finalized at 0.19 is refused: by a node, by a server with `--app` and a bucket, and by
   every command that writes to it. Nothing is written. Before you install this version:
-  1. start each app once on 0.19, also an app that no node serves now, and one of a version before 0.18
+  1. start each app once on 0.19 (0.19.1 or later), also an app that no node serves now, and one of a version before 0.18
      on each minor version in turn;
-  2. run `wasmkeep cluster upgrade finalize` with the `wasmkeep` of 0.19.
+  2. run `wasmkeep cluster upgrade finalize` with that `wasmkeep`.
 
   After the install, `wasmkeep cluster upgrade status` names each app that is still too old, and then
   exits with 1. An old app can still be deleted (`app delete`) and saved (`backup create`), and a backup

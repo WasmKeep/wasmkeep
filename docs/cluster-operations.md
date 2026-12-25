@@ -385,9 +385,9 @@ other apps, and tries that one again.
 dormant ones included, and exits with 1 while there is one (`too_old` in
 `--json`). For each:
 
-1. Start it once on 0.19. An app whose nodes last ran a version before 0.18 goes
+1. Start it once on 0.19 (0.19.1 or later). An app whose nodes last ran a version before 0.18 goes
    through each minor version in turn.
-2. Run `wasmkeep cluster upgrade finalize` with the `wasmkeep` of 0.19.
+2. Run `wasmkeep cluster upgrade finalize` with that `wasmkeep`.
 3. Come back to this version.
 
 Not refused: an app that holds nothing but a deploy, whose floor the next deploy
@@ -401,7 +401,7 @@ stopped, or is called off with `--abort` while it has replaced nothing.
 **A server with `--app` and no `--node-id`** keeps its data on its own disk, and
 normally has nothing in the bucket. It is refused only if a cluster served the app
 too. Its data is not what is old, and it needs no upgrade: the bucket's part does.
-Start a node on 0.19 for it, with an empty data directory and `--no-alarms`,
+Start a node on 0.19 (0.19.1 or later) for it, with an empty data directory and `--no-alarms`,
 finalize, stop that node, and start the server again as it was. The refusal has the
 command.
 
