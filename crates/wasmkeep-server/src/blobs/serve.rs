@@ -427,7 +427,10 @@ where
         content_type: content_type.to_owned(),
         condition: Condition::Absent,
     };
-    match blobs.commit(ns, key, spooled, write).await {
+    match blobs
+        .commit(ns, key, spooled, write, &super::host::Gate::Free)
+        .await
+    {
         Ok(_) => {
             crate::metrics::blob_node_link(blobs.labels(), "ok");
             refuse(StatusCode::CREATED, "created\n")

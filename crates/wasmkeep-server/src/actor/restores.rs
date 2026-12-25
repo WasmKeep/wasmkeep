@@ -2,7 +2,7 @@
 use super::*;
 use wasmkeep_cluster::{
     actor_restore::{Request as RestoreRequest, replay},
-    control::RestoreIntent,
+    control::{RequestIs, RestoreIntent},
     replication::SegmentId,
 };
 use wasmkeep_storage::wal::{Changes, Restorer};
@@ -73,6 +73,11 @@ impl ActorState {
 
 enum Restored {
     End(&'static str, String),
+    /// It had ended before this job: an outcome is beside it.
+    Ended,
+    /// Its key is gone, with no outcome: taken back by its command, perhaps after a node
+    /// had begun it.
+    Gone,
     Retry,
     Busy(Box<Prepared>),
 }
@@ -133,8 +138,56 @@ fn delete_order_unread(e: ReplicaError) -> Restored {
     }
 }
 
+/// Why a request that a node had stalled on is not carried out.
+const TOO_OLD: &str = "the request is older than it may live, so that nothing says any more \
+     whether it was carried out; ask for the restore again if it is still needed";
+
+/// Whether `intent` is older than a request may live. Asked with the actor held: how
+/// it ended may have been swept, and it looks as if nobody had ended it.
+fn too_old(intent: &RestoreIntent) -> bool {
+    use wasmkeep_cluster::control::{RESTORE_TTL_MS, still_lives};
+    !still_lives(intent.written_at_ms, now_ms(), RESTORE_TTL_MS)
+}
+
+/// Whether the request is too old, has ended meanwhile, or that cannot be read; `None`:
+/// it goes on. Another node may have ended it since this one listed it, and died before
+/// it deleted the key: whoever sent it was told that nothing was restored, and what the
+/// actor wrote since stays.
+async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
+    if too_old(intent) {
+        return Some(Restored::End("refused", TOO_OLD.into()));
+    }
+    match cluster.restore_request_is(&intent.key()).await {
+        Ok(RequestIs::Pending) => None,
+        Ok(RequestIs::Ended) => Some(Restored::Ended),
+        Ok(RequestIs::Gone) => Some(Restored::Gone),
+        Err(_) => Some(Restored::Retry),
+    }
+}
+
 impl ActorState {
+    /// One pass of a restore request. Before a node says "refused", or drops a request
+    /// that was taken back, the history has a segment of its hold: a node that is gone
+    /// may have sent the replacement, and one that lands later is on no chain then
+    /// ([`Self::fence`]). "Conflict" needs none
+    /// (ADR 0033, amendment of 2026-12-24 for 0.18.6).
     async fn operator_restore(
+        &mut self,
+        intent: RestoreIntent,
+        admission: Arc<Admission>,
+        prepared: Option<Box<Prepared>>,
+    ) -> Restored {
+        let pass = self.restore_pass(intent, admission, prepared).await;
+        // The database that the fence is written in.
+        if matches!(pass, Restored::End("refused", _) | Restored::Gone)
+            && (self.delete_marks().await.is_err() || !self.fence().await)
+        {
+            return Restored::Retry;
+        }
+        pass
+    }
+
+    async fn restore_pass(
         &mut self,
         intent: RestoreIntent,
         admission: Arc<Admission>,
@@ -245,6 +298,11 @@ impl ActorState {
             }
             let head = slot.lock().await.head();
             return Restored::End(outcome, format!("{}:{}", head.generation, head.txid));
+        }
+        // Before any fence, which would be a write for nothing. Not for one that the
+        // marker answers, above. Asked again right before the reset.
+        if let Some(ended) = request_ends(&cluster, &intent).await {
+            return ended;
         }
         if let Some(prepared) = prepared {
             return self.finish_restore(intent, prepared, admission).await;
@@ -551,6 +609,12 @@ impl ActorState {
             }
             return Restored::Retry;
         }
+        if let Some(ended) = request_ends(&cluster, &intent).await {
+            if let Some(entry) = &fresh_entry {
+                let _ = cluster.delete_alarm_entry(&self.address, entry).await;
+            }
+            return ended;
+        }
         self.end_capture_at_barrier().await;
         let mut replica = slot.lock().await;
         if replica.ship_reset(all.clone()).await.is_err() {
@@ -743,6 +807,10 @@ async fn restore_one(
                 cluster.end_restore_request(&intent, suffix, body).await;
                 return false;
             }
+            Ok(Restored::Ended | Restored::Gone) => {
+                cluster.drop_restore_request(&intent).await;
+                return false;
+            }
             Ok(Restored::Busy(checked)) if attempt < 3 => {
                 prepared = Some(checked);
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -783,7 +851,8 @@ mod tests {
     fn actor_restore_replay_and_delete_supersession() {
         assert_eq!(replay(Some("10 a"), None, 10, "a"), Some("done"));
         assert_eq!(replay(Some("11 b"), None, 10, "a"), Some("superseded"));
-        assert_eq!(replay(Some("10 b"), None, 10, "a"), None);
+        assert_eq!(replay(Some("10 b"), None, 10, "a"), Some("superseded"));
+        assert_eq!(replay(Some("10 a"), None, 10, "b"), None);
         assert_eq!(
             replay(None, Some("delete 8 11"), 10, "a"),
             Some("superseded")

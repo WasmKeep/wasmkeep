@@ -797,6 +797,13 @@ the witness may hold.
 Bringing the witness's node back with its data directory ends the wait:
 its store keeps its id across restarts, and the next try resolves.
 
+**Not from an older copy of its disk.** A machine put back from a snapshot or
+a backup of the whole machine has an older store under the same id, and nothing
+tells it from the right one: it would answer without the newest writes, and they
+would be gone without a word. Remove `witness/` from its data directory before
+you start such a node. It is then a new store, and the wait goes on until you
+decide.
+
 If that node is lost for good, together with the owner it witnessed,
 the writes acknowledged on it and not yet in the bucket are gone (at most
 4 MiB and 2 s of each actor's writes). Give them up with:
@@ -815,7 +822,8 @@ actor of that pair waits, not only those that wrote in the last seconds.
 For each record that names nobody, or whose holder is free by the same
 evidence a takeover needs (its node lease names another process, or
 ended more than a lease and its grace ago by this machine's clock and by
-the bucket's time for that lease), the command writes it one generation
+the bucket's time for that lease, and does not change while the command
+watches it for that long, 15 s, once for each node), the command writes it one generation
 up, naming nobody, with no witness and no recorded head, and prints the
 actor, the node and store given up and the generation whose writes they
 may have held. A record held by a live node is left alone, and so is one
@@ -1097,7 +1105,9 @@ runs a version from before (its heartbeat lacks the word `ends`).
   that serves and announces `ends`, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership
   record is written when it wakes and when it hibernates, so its
-  last-modified time says how long it has been idle), and a part of the
+  last-modified time says how long it has been idle; two seconds are added
+  to the limit, for clocks that differ and because a bucket tells whole
+  seconds), and a part of the
   app's alarm index (at most ten pages of 1,000 entries, going on from
   where the previous pass stopped). An actor with an entry in that part,
   or whose alarm this node's timer holds, is not a candidate; any other

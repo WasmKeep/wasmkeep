@@ -2073,21 +2073,37 @@ impl Copier<'_> {
 async fn incarnation(source: &Store, base: &str) -> anyhow::Result<Option<Vec<u8>>> {
     incarnation_for(source, base, None).await
 }
+/// What tells one life of the app's state from the next: its `recreated` and
+/// `restored` markers. Refused while the app is being restored (but for the restore
+/// `undo_fence` is of) or is deleted.
+///
+/// **The order of the four reads matters,** and the two pairs go opposite ways:
+/// each marker is read on the side of its mark where a change shows.
+///
+/// - A restore writes its fence, then `restored`, replaces the state, and removes
+///   the fence last. So `restored` is read before the fence: with no fence after
+///   it, the state of that marker is whole; and a restore that begins later changes
+///   the marker before it touches the state, which the next look finds. Read after
+///   the fence, it could be the new marker of a restore that began in between: a
+///   backup would list what is not put back yet, and nothing would tell.
+/// - A new life writes `recreated` last, once the state is gone, right before the
+///   tombstone goes. So the tombstone is read before `recreated`: gone by then, the
+///   new marker is there.
 async fn incarnation_for(
     source: &Store,
     base: &str,
     undo_fence: Option<&[u8]>,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     ensure!(
-        optional(source, &key(base, "restoring")).await?.as_deref() == undo_fence,
-        "app is restoring (or undo fence changed)"
-    );
-    ensure!(
         optional(source, &key(base, "deleted")).await?.is_none(),
         "app is deleted"
     );
     let recreated = optional(source, &key(base, "recreated")).await?;
     let restored = optional(source, &key(base, "restored")).await?;
+    ensure!(
+        optional(source, &key(base, "restoring")).await?.as_deref() == undo_fence,
+        "app is restoring (or undo fence changed)"
+    );
     let marker = if recreated.is_none() && restored.is_none() {
         None
     } else {

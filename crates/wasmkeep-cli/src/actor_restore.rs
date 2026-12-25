@@ -254,7 +254,7 @@ async fn execute(
         };
         restore_guard::check(&asked, &member).await?;
     }
-    let id = control::new_request_id();
+    let id = control::new_ordered_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
     let request = wasmkeep_cluster::actor_restore::Request {
         source: format!(
@@ -272,7 +272,9 @@ async fn execute(
         keys.put_large(&staged, bytes)
             .await
             .context("sending the staged database")?;
-        keys.put_body(&key, request.encode())
+        // Before the request is filed: it may stand though the write of it fails.
+        println!("Operation ID: {id}");
+        crate::file_request(&keys, &key, &request.encode())
             .await
             .context("writing the restore request")?;
         app_ref.check_not_deleted().await?;
@@ -287,9 +289,12 @@ async fn execute(
         // request first, never left without its data.
         let _ = keys.delete(&key).await;
         let _ = keys.delete(&staged).await;
-        return Err(e);
+        return Err(e.context(format!(
+            "restore {id} failed, and was taken back. A node may have begun it before that, or a \
+             write without an answer may still land: look at the actor in a minute, and run this \
+             command again with --resume {id} to see what became of the request"
+        )));
     }
-    println!("Operation ID: {id}");
     wait(args, &keys, &key, &id, Some(export.position)).await
 }
 

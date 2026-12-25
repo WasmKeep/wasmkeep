@@ -9,7 +9,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, PutPayload};
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, Condition, WriteOptions};
-use wasmtime::component::ResourceTable;
+use wasmtime::component::{Resource, ResourceTable};
 
 use super::host::{Caller, Gate};
 use super::*;
@@ -554,7 +554,9 @@ impl ObjectStore for LapseOnWrite {
         location: &StorePath,
         opts: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        let begun = self.inner.put_multipart_opts(location, opts).await;
+        self.validity.invalidate();
+        begun
     }
 
     async fn get_opts(
@@ -617,6 +619,212 @@ async fn a_write_acknowledged_after_the_hold_lapsed_is_unavailable() {
         c.put("b".into(), b"x".to_vec(), any()).await,
         Err(BlobError::NotAllowed(_))
     ));
+}
+
+/// A bucket behind a gateway that loses the answer of the first DELETE, which took
+/// effect. Then the caller's hold ends and the next owner writes the file again, if
+/// `lapses`; and the client sends the DELETE again after a pause, as the bucket's does.
+#[derive(Debug)]
+struct AnswerLost {
+    inner: Arc<InMemory>,
+    validity: Arc<crate::cluster::NodeValidity>,
+    lapses: bool,
+    sent: Arc<std::sync::atomic::AtomicU32>,
+    /// The next PUT's answer is lost in the same way.
+    puts_lost: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for AnswerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnswerLost")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for AnswerLost {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if !self
+            .puts_lost
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return self.inner.put_opts(location, payload, opts).await;
+        }
+        let first = self.inner.put_opts(location, payload.clone(), opts.clone());
+        let _ = first.await;
+        if self.lapses {
+            use object_store::ObjectStoreExt as _;
+            self.validity.invalidate();
+            let next = "the next owner's".into();
+            self.inner.put(location, next).await?;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        use futures_util::StreamExt as _;
+        use object_store::ObjectStoreExt as _;
+        let (inner, validity) = (Arc::clone(&self.inner), Arc::clone(&self.validity));
+        let (lapses, sent) = (self.lapses, Arc::clone(&self.sent));
+        locations
+            .then(move |path| {
+                let (inner, validity) = (Arc::clone(&inner), Arc::clone(&validity));
+                let sent = Arc::clone(&sent);
+                let first = sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                async move {
+                    let path = path?;
+                    let _ = inner.delete(&path).await;
+                    if !first {
+                        return Ok(path);
+                    }
+                    if lapses {
+                        validity.invalidate();
+                        inner.put(&path, "the next owner's".into()).await?;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    inner.delete(&path).await?;
+                    Ok(path)
+                }
+            })
+            .boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A DELETE whose answer was lost is sent again only while the actor is this node's: a
+/// repeat after that would erase the file its next owner wrote.
+#[tokio::test]
+async fn a_files_delete_is_repeated_only_while_the_actor_is_held() {
+    for lapses in [true, false] {
+        let (view, validity) = LeaseView::lapsable(1);
+        let sent = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let store = Arc::new(AnswerLost {
+            inner: Arc::new(InMemory::new()),
+            validity,
+            lapses,
+            sent: Arc::clone(&sent),
+            puts_lost: false.into(),
+        });
+        let f = bucket_with(store, DEFAULT_MAX_FILE);
+        let ns = Namespace::actor("c", "n", "0");
+        let c = Caller::new(Some(Arc::clone(&f.blobs)), ns.clone(), Gate::Held(view));
+        c.put("a".into(), b"x".to_vec(), any()).await.unwrap();
+        let deleted = c.delete("a".into()).await;
+        let there = f.blobs.get(&ns, "a").await.unwrap().map(|(_, body)| body);
+        let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+        if lapses {
+            assert_eq!(there.as_deref(), Some(&b"the next owner's"[..]));
+            assert!(matches!(deleted, Err(BlobError::Unavailable(_))));
+            assert_eq!(sent, 1);
+        } else {
+            deleted.unwrap();
+            assert_eq!((there, sent), (None, 2));
+        }
+    }
+}
+
+/// So is a write: a repeat after that would put older content over the file that the next
+/// owner wrote.
+#[tokio::test]
+async fn a_files_write_is_repeated_only_while_the_actor_is_held() {
+    for lapses in [true, false] {
+        let (view, validity) = LeaseView::lapsable(1);
+        let store = Arc::new(AnswerLost {
+            inner: Arc::new(InMemory::new()),
+            validity,
+            lapses,
+            sent: Arc::default(),
+            puts_lost: true.into(),
+        });
+        let f = bucket_with(store, DEFAULT_MAX_FILE);
+        let ns = Namespace::actor("c", "n", "0");
+        let c = Caller::new(Some(Arc::clone(&f.blobs)), ns.clone(), Gate::Held(view));
+        let wrote = c.put("a".into(), b"mine".to_vec(), any()).await;
+        let there = f.blobs.get(&ns, "a").await.unwrap().unwrap().1;
+        if lapses {
+            assert_eq!(there, b"the next owner's");
+            assert!(matches!(wrote, Err(BlobError::Unavailable(_))));
+        } else {
+            wrote.unwrap();
+            assert_eq!(there, b"mine");
+        }
+    }
+}
+
+/// A large file whose upload meets the end of the lease is never completed.
+#[tokio::test]
+async fn a_large_write_stops_at_the_end_of_the_lease() {
+    let (view, validity) = LeaseView::lapsable(1);
+    let store = Arc::new(LapseOnWrite {
+        inner: InMemory::new(),
+        validity,
+    });
+    let f = bucket_with(Arc::clone(&store) as _, DEFAULT_MAX_FILE);
+    let ns = Namespace::actor("c", "n", "0");
+    let mut c = Caller::new(Some(Arc::clone(&f.blobs)), ns.clone(), Gate::Held(view));
+    let mut table = ResourceTable::new();
+    let upload = c.open_write(&mut table, "f".into(), any()).await;
+    let upload = upload.unwrap().unwrap();
+    let borrowed = Resource::new_borrow(upload.rep());
+    let body = c.body(&mut table, &borrowed).unwrap().unwrap();
+    for _ in 0..17 {
+        let stream = table.get_mut(&body).unwrap();
+        stream.ready().await;
+        stream.write_ready().await.unwrap();
+        stream.write(vec![1; 1 << 20].into()).unwrap();
+    }
+    table.delete(body).unwrap();
+    let e = c.finish(&mut table, upload).await.unwrap().unwrap_err();
+    assert!(matches!(e, BlobError::Unavailable(_)), "{e:?}");
+    assert!(f.blobs.head(&ns, "f").await.unwrap().is_none(), "completed");
 }
 
 #[tokio::test]

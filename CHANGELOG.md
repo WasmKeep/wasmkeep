@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Upgrade soon: this version closes a group of faults that could lose data in rare moments, such as a node that dies or an answer of the bucket that is lost at one exact point. Found by reading; we know of no case outside our tests.
+- An actor created again just as its last traces were removed, a file written again just after its delete, and the alarm of an actor that deletes itself are safe now, and an idle limit never comes early.
+- `wasmkeep actor restore` and `actor delete` are carried out once only, and "refused" means it, as far as 0.18 can: the notes name what 0.19 closes.
+- A backup beside an in-place restore of the same app is refused: it could lack actors and still verify. And if you use sharded maps, build the app that calls `Admin::repair` again: one that stopped half way could cost rows.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.18.5 (2026-12-24)

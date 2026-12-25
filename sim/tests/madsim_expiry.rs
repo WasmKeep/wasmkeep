@@ -64,7 +64,7 @@ use std::time::Duration;
 
 use madsim::runtime::Handle;
 use madsim::time::{Instant, sleep};
-use wasmkeep_cluster::expiry::{Listed, candidates, due, next_cursor};
+use wasmkeep_cluster::expiry::{Listed, candidates, due, next_cursor, surely_idle_ms};
 use wasmkeep_cluster::lease::{Bucket as _, Clock, LeaseConfig};
 use wasmkeep_cluster::node_lease::{AcquireError, OwnerRecord, Owners, Released};
 use wasmkeep_sim::driver::{Env, SkewedClock};
@@ -221,13 +221,12 @@ fn taken_twice(s: &Shared) -> Option<(Take, Take)> {
     })
 }
 
-/// An expiry of an actor active within the limit: the event and the
-/// expiry.
+/// An expiry of an actor active within the limit, by the time of the run and no
+/// clock: the event and the expiry.
 fn active_expired(s: &Shared) -> Option<(Act, Expiry)> {
-    let slack = config().max_skew_ms();
     s.expiries.iter().find_map(|e| {
         s.acts.get(&e.actor)?.iter().find_map(|a| {
-            (a.generation < e.generation && a.at_ms + IDLE_MS > e.acquired_ms + slack)
+            (a.generation < e.generation && a.at_ms + IDLE_MS > e.acquired_ms)
                 .then(|| (*a, e.clone()))
         })
     })
@@ -482,7 +481,8 @@ async fn expiry_pass<F: Fn() -> u64 + Copy>(
         .filter_map(|(k, version, modified_ms)| {
             Some(Listed {
                 name: k.strip_prefix(OWNERS)?.to_owned(),
-                modified_ms,
+                // A bucket lists whole seconds.
+                modified_ms: modified_ms / 1_000 * 1_000,
                 version,
                 idle_since_ms: None,
             })
@@ -496,7 +496,8 @@ async fn expiry_pass<F: Fn() -> u64 + Copy>(
     // The listing's times are the bucket's (since the start); this node's
     // clock is skewed.
     let now = clock.now_ms().saturating_sub(EPOCH_MS);
-    let due = due(listed, &alarmed, |_| false, now, IDLE_MS);
+    let limit = surely_idle_ms(IDLE_MS, config().max_skew_ms());
+    let due = due(listed, &alarmed, |_| false, now, limit);
     let cut = due.len() > PER_PASS;
     let chosen: Vec<Listed> = due.into_iter().take(PER_PASS).collect();
     let from = cursor.take();

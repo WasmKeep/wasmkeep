@@ -218,26 +218,26 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // The grant's target holding a copy of the grant's op (#835): the
         // source, put back to before it learnt the op, would find that copy
         // ahead of it once the hold is lifted, and the guard would empty it.
-        // The copy is set aside, its change ended, and the ask forgotten.
+        // The ask is forgotten, then the copy set aside, its change ended.
         let copy = grant.and_then(|g| {
             let t = names.shard_number(&g.target)?;
             let tc = views.get(t as usize)?.change.as_ref()?;
             (!tc.source && tc.op == Some(g.op) && tc.step == "incoming").then_some((t, tc, g.op))
         });
-        if asking && let Some((t, tc, op)) = copy {
-            steps.push(RepairStep::Aside {
-                shard: t,
-                lo: tc.lo,
-                hi: tc.hi,
-                op,
-            });
-        }
         if asking && (grant.is_none() || activated || copy.is_some()) {
             steps.push(RepairStep::Adopt {
                 shard: n as u64,
                 op: 0,
                 how: Adopt::Forget,
                 version: map.version,
+            });
+        }
+        if asking && let Some((t, tc, op)) = copy {
+            steps.push(RepairStep::Aside {
+                shard: t,
+                lo: tc.lo,
+                hi: tc.hi,
+                op,
             });
         }
     }
@@ -349,28 +349,53 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             // by the protocol, under the hold, the target's copy set aside
             // first (below).
             "closed" | "sealed" if ungranted || behind => Some(Adopt::Cancel),
+            // Its target has ended the change: a repair of an SDK before 0.18.6
+            // was cut off between the two. Left so, a sealed one commits once
+            // the hold is lifted, takes "ended" for opened, and deletes the only
+            // rows that anybody serves.
+            "closed" | "sealed" if ended && !knows => Some(if named_here {
+                Adopt::Cancel
+            } else {
+                Adopt::ForgetAside
+            }),
             "copying" if opened || serves => Some(forget),
             // Ungranted, or its target holding a copy (#835): a source put
             // back inside its copy, the keeper still granting, would find
             // that copy ahead of it once the hold is lifted, and the guard
             // would empty it. Cancelled under the hold, the copy set aside
             // first (below). One whose target holds nothing is left alone.
-            "copying" if ungranted || copy => Some(Adopt::Cancel),
+            // One whose target has ended the change copies to nobody.
+            "copying" if ungranted || copy || (ended && !knows) => Some(Adopt::Cancel),
             _ => None,
         };
-        // A cancel drops the target's copy, which may hold rows newer than
-        // what the source serves (#830): a source put back, even inside its
-        // round, sent them from the history the restore took back, and no
-        // line of `check` tells that apart from a keeper put back. A copy
-        // it has not opened is set aside first, its change ended with it:
-        // kept, reported, the operator's (the source's drop then finds the
-        // op ended there and deletes nothing). One cancelling already sent
-        // its target nothing past what it holds.
-        if how == Some(Adopt::Cancel)
-            && c.step != "cancelling"
-            && let (Some(t), Some(tc)) = (names.shard_number(&c.peer), tc)
-            && tc.step == "incoming"
-        {
+        // A copy at the target: forgotten here, never cancelled (below).
+        let parted = how == Some(Adopt::Cancel) && copy && c.step != "cancelling";
+        // A range that serves again after a reopening is held until the bucket has
+        // it. A shard before 0.18.6 that forgets its change there never releases it,
+        // if its store is the app's own. So that one is cancelled, after its target's
+        // copy is aside: it still copies, so nothing is committed if a repair stops
+        // between the two.
+        let held = |r: &RangeView| r.held && overlaps((r.lo, r.hi), span);
+        let held = parted && forget == Adopt::Forget && v.ranges.iter().any(held);
+        let how = if parted && !held { Some(forget) } else { how };
+        // The source first, with `forget`: it asks the target nothing, so the copy
+        // stays, which may hold rows newer than what the source serves (#830; no
+        // line of `check` tells a source put back from a keeper put back). A cancel
+        // would drop it. Then the copy goes aside, its change ended with it: kept,
+        // reported, the operator's. The next round ends the grant that nobody is in.
+        // The target first, and a repair cut off between the two, a source of an SDK
+        // before 0.19 took "ended" for opened, and deleted its rows. One cancelling
+        // already sent its target nothing past what it holds.
+        let mut own = how.map(|how| RepairStep::Adopt {
+            shard: n,
+            op,
+            how,
+            version: map.version,
+        });
+        if !held {
+            steps.extend(own.take());
+        }
+        if parted && let (Some(t), Some(tc)) = (names.shard_number(&c.peer), tc) {
             steps.push(RepairStep::Aside {
                 shard: t,
                 lo: tc.lo,
@@ -378,14 +403,7 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
                 op,
             });
         }
-        if let Some(how) = how {
-            steps.push(RepairStep::Adopt {
-                shard: n,
-                op,
-                how,
-                version: map.version,
-            });
-        }
+        steps.extend(own);
     }
     // Incoming ranges no change brings: opened when sealed and the map
     // names their shard for all of them (any other shard serving some of
@@ -911,7 +929,7 @@ mod node_side {
                         // Its range serves again, as before the change; the
                         // next round sees what the other shards hold of it.
                         db.exec(
-                            "UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0 WHERE lo = ?1 AND state = 'closed'",
+                            "UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0 WHERE lo = ?1 AND state IN ('closed', 'serving')",
                             &[pt(c.lo)],
                         )
                         .map_err(sql)?;

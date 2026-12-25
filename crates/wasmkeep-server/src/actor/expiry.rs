@@ -68,6 +68,7 @@ use super::*;
 use crate::cluster::RECORD_CHANGED;
 use wasmkeep_cluster::expiry::{
     Budget, Listed, PAGES_PER_PASS, PARALLEL, VISITS_PER_ROUND, deleted_at_head, due, next_cursor,
+    surely_idle_ms,
 };
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::replication::{Listing, SegmentId};
@@ -249,7 +250,7 @@ pub(super) enum Expired {
     /// Not deleted: the record changed since the listing (a wake), or
     /// names a holder.
     Changed,
-    /// Not deleted, and why (`alarm`, `socket`, `active`, `deleted`): a label of
+    /// Not deleted, and why (`alarm`, `socket`, `active`, `limit`, `deleted`): a label of
     /// `wasmkeep_expiry_kept_total`.
     Kept(&'static str),
     /// Not deleted: a part of something larger (`part_of`), and of what: a
@@ -267,12 +268,14 @@ impl ActorState {
     /// The expiry job: acquire the actor only as the listing showed its
     /// record (`listed`, its `ETag`), restore it, and delete it unless its
     /// database holds an alarm or it has a socket. Runs no guest code.
+    /// `due`: whether the limit in force now says so; asked last, under the hold.
     pub(super) async fn expire_idle(
         &mut self,
         listed: String,
         idle_origin_ms: u64,
         modified_ms: u64,
         arms: bool,
+        due: impl Fn() -> bool,
     ) -> Expired {
         let Some(cluster) = self.cluster.clone() else {
             return Expired::Refused("not in a cluster".into());
@@ -410,6 +413,11 @@ impl ActorState {
                 Ok(false) => {}
                 Err(e) => return Expired::Refused(format!("listing the history: {e}")),
             }
+        }
+        // The pass may have waited for the bucket, and this job for the actor: a
+        // deploy may have changed the limit since.
+        if !due() {
+            return Expired::Kept("limit");
         }
         // The operator delete's marker is carried over, as `delete-self`
         // carries it: a request left behind never deletes a later actor.
@@ -592,7 +600,7 @@ async fn pass(
                 continue;
             }
         };
-        let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+        let idle_ms = surely_idle(cluster, *idle);
         // ADR 0035: a record this node refused was rewritten by its refused
         // cycles; its carried `idle-since` is its idle origin.
         for l in &mut listed {
@@ -691,6 +699,12 @@ async fn pass(
             "idle expiry: a pass took longer than its period; idle actors it did not reach wait for a later pass"
         );
     }
+}
+
+/// [`surely_idle_ms`] of a class's limit, for this node's clock.
+fn surely_idle(cluster: &Cluster, limit: Duration) -> u64 {
+    let limit = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    surely_idle_ms(limit, cluster.lease_config.max_skew_ms())
 }
 
 /// Where this collector's first pass of `class` lists from (#599): a point
@@ -804,11 +818,28 @@ async fn expire_one(
     let arms = !inner.no_alarms;
     let origin = listed.idle_origin_ms();
     let modified = listed.modified_ms;
+    let due = {
+        let (inner, cluster) = (Arc::downgrade(inner), Arc::clone(cluster));
+        let class = class.to_owned();
+        move || {
+            let limit = inner.upgrade().and_then(|inner| {
+                let limits = inner.expiry.read();
+                let limits = limits.unwrap_or_else(std::sync::PoisonError::into_inner);
+                limits.get(&class).copied()
+            });
+            limit
+                .is_some_and(|limit| now_ms().saturating_sub(origin) > surely_idle(&cluster, limit))
+        }
+    };
+    // Not woken for nothing.
+    if !due() {
+        return Expired::Kept("limit");
+    }
     let job =
         inner
             .mailboxes
             .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                Box::pin(state.expire_idle(etag, origin, modified, arms))
+                Box::pin(state.expire_idle(etag, origin, modified, arms, due))
             });
     let outcome = match tokio::time::timeout(EXPIRE_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,

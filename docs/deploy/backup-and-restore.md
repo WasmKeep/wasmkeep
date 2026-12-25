@@ -640,6 +640,11 @@ In place, a verified backup of the old state is made first; `--force` may
 accept failed actors only in this undo backup. All successfully copied actors
 and the deploy metadata are still verified. Scheduled `backup create` refuses
 while `restoring` exists and detects changes to `restored` across its copy.
+**Do not restore from a backup that a `wasmkeep` of 0.18.5 or older made while a
+restore in place of the same app was beginning:** it can lack actors, and
+`backup verify` does not find it. Make a new one. What counts is the version of the
+command that *makes* the backup: upgrade the machine that runs a scheduled
+`backup create`, also when the nodes and the command that restores are newer.
 Only the internal undo creator may read through its own exact restore fence.
 The archive's `before-restore/<operation-id>` object names its run; the
 restore journal also records `before_restore`. Restore that run to undo.
@@ -785,9 +790,12 @@ fix them):
   last 64 changes: choose a moment after the last one that this shard was in. To go
   back further, restore the whole map, or the app, to one moment.
 - **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
-- **If `repair` stops before its end,** by an error, a time-out or your own hand,
-  keep the map held and run it again. Between two of its steps, two shards can
-  serve one range: only the hold keeps clients away from it.
+- **A `repair` that returned an error has not ended.** Keep the map held and run it
+  again until it returns and `check` is clean. The same if it timed out, or you
+  stopped it. Between two of its steps, two shards can serve one range: only the hold
+  keeps clients away from it. Before 0.18.6 a repair
+  that stopped there could cost rows, also when it ran again: call `repair` from an app
+  built with the SDK of 0.18.6 or later.
 - **If three runs in a row say that `repair` is moving a range, and the lines of
   `check` stay the same, it does not end.** That takes two or more actors put back
   beside a split or merge that was running: their changes wait for each other. Do not
@@ -838,7 +846,7 @@ From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
 of a map in three cases, says why, and writes nothing:
 
 - the deployed configuration of the shards' class does not hold the map;
-- it does, but was deployed less than 30 s ago;
+- it does, but was deployed less than 30 s ago, or at a time that cannot be read;
 - a split or a merge ran less than 30 s from the moment you chose, held or not. It
   then offers a moment before and one after, if this actor's history has them.
 
@@ -930,7 +938,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      keeper's counters are raised past every operation and shard number
      the shards and the bucket know.
    - A change it cancels never drops its target's copy (0.17): the copy
-     the target has not opened is set `aside` first. If the source was
+     the target has not opened is set `aside`. If the source was
      put back, that copy can hold writes newer than the source's restore
      point, and `repair` cannot tell that from a keeper put back. Export
      the aside rows and compare them with what the source serves; the
@@ -939,7 +947,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      `Admin::clear_aside`.
    - A change still copying, or still asking for its grant, whose target
      holds a copy of it is cancelled (or its ask forgotten) the same way,
-     the copy set aside first, though `check` reads it as a change in
+     the copy set aside too, though `check` reads it as a change in
      progress (0.17). Once the hold was lifted, the source would find that
      copy ahead of it and empty it. A change running when the map was
      held, with nothing restored, is cancelled too: rerun it after the

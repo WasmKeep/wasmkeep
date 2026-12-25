@@ -83,21 +83,29 @@ pub async fn print_warning(opener: &wasmkeep_server::history::Opener) {
     }
 }
 
-/// The bucket client a collection sends its deletes with (`wasmkeep
-/// deploy`'s pass and `assets collect`, `AppRef::with_collector_store`):
-/// configured from the AWS_* environment as [`open_bucket_unchecked`]'s,
-/// but with no client retries. A delete answered 5xx, 429 or 408, or that
-/// failed in transit, is never resent by the client: only the collector's
-/// loop sends it again, behind a fresh read of the app's state (#577).
-pub fn open_collector_store(
+/// The bucket, by a client that sends no request twice: configured from the AWS_*
+/// environment as [`open_bucket_unchecked`]'s, but with no retries.
+///
+/// For every DELETE of a key that is written again once it is gone. The other client
+/// repeats one that was answered 5xx, 429 or 408, or that failed in transit, for
+/// minutes, though the first may have taken effect: the repeat then deletes what
+/// somebody else wrote there since, and a DELETE takes no condition that could refuse
+/// it. Whoever uses this one decides whether to send again, after a look at what is
+/// there now:
+///
+/// - a node, for an ownership record's mark
+///   ([`delete_once`](wasmkeep_cluster::store::Store::delete_once));
+/// - a collection of `wasmkeep deploy` and `assets collect`
+///   (`AppRef::with_collector_store`, #577).
+pub fn open_bucket_once(
     url: &str,
 ) -> anyhow::Result<std::sync::Arc<dyn object_store::ObjectStore>> {
     let (bucket, _) = parse_bucket(url)?;
-    collector_store_of(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket))
+    once_store_of(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket))
         .with_context(|| format!("opening bucket {url}"))
 }
 
-fn collector_store_of(
+fn once_store_of(
     builder: object_store::aws::AmazonS3Builder,
 ) -> object_store::Result<std::sync::Arc<dyn object_store::ObjectStore>> {
     let retry = object_store::RetryConfig {
@@ -297,7 +305,7 @@ mod collector_store_tests {
     use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::collector_store_of;
+    use super::once_store_of;
 
     const UNAVAILABLE: &[u8] =
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -386,7 +394,7 @@ mod collector_store_tests {
         assert_eq!(deletes.load(Ordering::SeqCst), 2);
         for bulk in [true, false] {
             let (addr, deletes) = first_delete_unavailable().await;
-            let store = collector_store_of(
+            let store = once_store_of(
                 builder(addr)
                     .with_config(AmazonS3ConfigKey::DisableBulkDelete, (!bulk).to_string()),
             )

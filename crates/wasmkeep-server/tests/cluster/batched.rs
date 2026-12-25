@@ -638,6 +638,46 @@ async fn a_durable_delete_lists_the_alarm_it_flushes_first() {
     assert!(entries > 0, "the flushed alarm has no entry");
 }
 
+/// A `delete-self` whose reset never lands leaves the actor as it was, with the alarm
+/// that its database holds in the bucket's index: nobody else would ever ring it. The
+/// event's own segment may land before (`left`), and may carry another alarm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_that_does_not_land_keeps_the_alarm_listed() {
+    for (left, path) in [
+        (0, "/actor/t/x/delete"),
+        (1, "/actor/t/x/delete"),
+        (0, "/actor/t/x/delete?alarm=900000"),
+        (1, "/actor/t/x/delete?alarm=900000"),
+    ] {
+        let p = batched_pair(Duration::from_secs(30), |_| {}).await;
+        warmed(&p).await;
+        let store: Arc<dyn ObjectStore> = p.flaky.clone();
+        let due = epoch_ms() + 600_000;
+        let r = send(p.a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        wait_indexed_at(&store, due).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        p.flaky.wal_left.store(left, Ordering::SeqCst);
+        let r = send(p.a.addr, "POST", path, "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // The node that has it is gone; another reads what is in the bucket.
+        let listed: Vec<u128> = index_entries_for_x(&store)
+            .await
+            .iter()
+            .filter_map(|k| k.split('/').nth(4)?.parse().ok())
+            .collect();
+        let alarm = b_answers(&p, "/actor/t/x/alarm").await;
+        let alarm: Option<u128> = alarm.body.trim().parse().ok();
+        assert!(
+            alarm.is_none_or(|at| listed.contains(&at)),
+            "{left} {path}: the alarm {alarm:?} is not among {listed:?}"
+        );
+        // Nothing landed, or the delete did not: the actor is there.
+        assert!(alarm.is_some() || left == 1, "{path}");
+    }
+}
+
 /// A completion job refused by a full mailbox is dropped; its outcome waits
 /// in the replica and is applied at the next boundary, and nothing is lost
 /// (ADR 0034, section 2).

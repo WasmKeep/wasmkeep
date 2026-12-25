@@ -47,8 +47,10 @@
 //! be caught on some seed: the floor raised after the mark (once it is
 //! deleted), a finisher that deletes without claiming the mark, a remover
 //! that sends past its lease and its deadline, today's adoption of a
-//! local file over an empty history, and a remover that trusts any raise
-//! of its round, even one below its generation.
+//! local file over an empty history, a remover that trusts any raise of its
+//! round, even one below its generation, and a mark's delete sent through a
+//! client that repeats it. Every fifth DELETE takes effect and is answered
+//! with a 502, after which the bucket's client sends it again.
 //!
 //! Timings: ttl 6 s, grace 2 s, safety 1 s, 200 ms of skew. A mark's
 //! delete is given up 5.3 s after the timer made before its write, and a
@@ -155,6 +157,7 @@ enum Variant {
     Unfenced,
     AdoptsLocal,
     CoverTrusted,
+    MarkRepeated,
 }
 
 impl Variant {
@@ -164,6 +167,7 @@ impl Variant {
             Self::Unclaimed => Fault::Unclaimed,
             Self::Unfenced => Fault::Unfenced,
             Self::CoverTrusted => Fault::CoverTrusted,
+            Self::MarkRepeated => Fault::MarkRepeated,
             Self::Correct | Self::AdoptsLocal => Fault::None,
         }
     }
@@ -181,9 +185,22 @@ struct Client {
     /// none), and where a delete of a history key above it is told.
     removing: Arc<AtomicU64>,
     out: Option<Arc<Mutex<Outcome>>>,
+    /// DELETEs sent: every fifth that takes effect is answered with a 502.
+    deletes: AtomicU64,
 }
 
 impl Client {
+    /// Whether the gateway answers the DELETE just done with a 502.
+    fn answer_lost(&self) -> bool {
+        self.deletes.fetch_add(1, Ordering::SeqCst) % 5 == 2
+    }
+
+    /// The pause of the bucket's client before it sends a request again.
+    async fn backoff(&self) {
+        let sent = self.deletes.load(Ordering::SeqCst);
+        sleep(Duration::from_millis(300 + sent % 7 * 400)).await;
+    }
+
     async fn new(dies: Arc<AtomicU64>, pause_ms: Arc<AtomicU64>, frozen: Arc<AtomicBool>) -> Self {
         Self {
             ep: EpBucket::connect_with_timeout(Duration::from_millis(ATTEMPT_MS)).await,
@@ -192,6 +209,7 @@ impl Client {
             frozen,
             removing: Arc::new(AtomicU64::new(u64::MAX)),
             out: None,
+            deletes: AtomicU64::new(0),
         }
     }
 
@@ -282,7 +300,29 @@ impl wasmkeep_cluster::store::Store for Client {
         self.step().await;
         self.ep.put(key, body).await
     }
+    /// As the bucket's client sends one: again after a 502, though the first took
+    /// effect.
     async fn delete(&self, key: &str) -> Result<(), BucketError> {
+        self.sent(key).await?;
+        while self.answer_lost() {
+            self.backoff().await;
+            self.step().await;
+            self.ep.delete(key).await?;
+        }
+        Ok(())
+    }
+    async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+        self.sent(key).await?;
+        if self.answer_lost() {
+            return Err(BucketError::Unavailable("502".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Client {
+    /// The first request of a DELETE.
+    async fn sent(&self, key: &str) -> Result<(), BucketError> {
         let pause = self.pause_ms.load(Ordering::SeqCst);
         if pause > 0 && pause & BEFORE_MARK == 0 {
             self.pause_ms.store(0, Ordering::SeqCst);
@@ -1128,6 +1168,7 @@ fn each_broken_removal_rule_is_caught() {
         Variant::Unfenced,
         Variant::AdoptsLocal,
         Variant::CoverTrusted,
+        Variant::MarkRepeated,
     ] {
         let caught = (0..seeds().max(200)).find_map(|seed| {
             broken(&simulate(seed, variant, Duration::from_secs(150))).map(|why| (seed, why))

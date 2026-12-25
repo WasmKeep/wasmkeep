@@ -4,6 +4,7 @@ use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_ke
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
 mod before_clear;
+mod beside_restore;
 mod bodies;
 mod from_env;
 mod late;

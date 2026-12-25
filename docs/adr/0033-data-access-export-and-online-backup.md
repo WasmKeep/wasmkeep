@@ -1460,3 +1460,60 @@ exclusive-lock recovery rules. With no journal, it answers done only if
 `apps/<tenant>/<app>/restored` holds that nonce. There are no durable completion
 receipts in this release; those move to 0.6.0.
 See [operation recovery](../operations.md).
+
+## Amendment of 2026-12-24, for 0.18.6: a restore that ended does not happen later
+
+A node that says how an `actor restore` ended may be gone right after, and so may the node
+that had begun the restore, with its replacement still on the way. Three rules, and one gap:
+
+- **A request that has ended is not carried out.** With the actor held, a node lists the
+  request's folder before it prepares the restore, and again right before the
+  replacement. With an outcome beside it the request is dropped. Without its key and
+  without an outcome too, but the history gets a segment of this hold first: the command
+  took the request back, perhaps after a node had begun it.
+  So is one older than a request may live. Neither for one that the marker in the
+  actor's database answers.
+- **Before "refused", the history has a segment of the hold that says it.** A replacement
+  that lands after that is of a lower generation, on no chain.
+- **"Conflict" needs no such segment.** Let H be the head that the request names. A node
+  sends the replacement of such a request only if the head is H after its own fence. So
+  H is of that node's generation g, and the replacement goes to the place of H's
+  transaction + 1 in g: a segment's transaction is its head's + 1, always. A node says
+  "conflict" only of a head that is not H, and segments are created only where none is.
+  That head is either
+  - of g, after H: the place is taken, or was, and lies below the head of its own
+    generation; or
+  - of a later generation, by the fence of the node that says it or by a node after it:
+    the replacement is on no chain.
+- **The gaps:** a "refused" or an "absent" that was sent, and lands after another node has
+  taken the actor and carried the request out, is still read by the command, until
+  that node writes "done", which the command reads first. And a request that was taken
+  back before the next node had listed it is looked at by nobody: a replacement on its
+  way lands if nothing is written before it.
+
+## Amendment of 2026-12-24: the order in which a backup reads the app's markers
+
+A backup looks at four objects of the app before it lists the actors, once they are
+copied, and again before it completes: `restoring` and `deleted`, which refuse it,
+and `restored` and `recreated`, which must not have changed. It read the first two
+before the others. A restore in place that began between two of those reads gave it
+the *new* `restored`. It then listed the actors while the restore replaced them, and
+if the restore ended before the next look, that one found no fence and the same
+marker. The run completed, verified, and lacked every actor that was not back yet.
+
+**The order now:** `deleted`, `recreated`, `restored`, `restoring`. The pairs go
+opposite ways, because their writers do:
+
+- a restore writes `restoring`, then `restored`, replaces the state, and removes
+  `restoring` last. So `restored` is read *before* the fence;
+- a new life writes `recreated` last, once nothing of the old state is left, then
+  removes `deleted`. So `recreated` is read *after* the tombstone. Reading both
+  markers first closes the case above and opens this one.
+
+An abort puts `restored` back, and is possible only before anything was replaced (in
+place), so the marker of before says the truth. A resumed restore keeps its fence.
+
+**Checked by** `backup/tests/beside_restore.rs`, which runs every order of the writes
+of a restore (whole, resumed, aborted, two in a row), of a new life, and of one after
+the other, against two looks with the listing between them. Each other order of the
+four reads that was tried fails it.

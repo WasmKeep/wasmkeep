@@ -1000,6 +1000,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         {
             let (store, prefix) = open_bucket(bucket)?;
             let mut cluster = ClusterConfig::new(node_id, advertise, store);
+            cluster.store_once = Some(wasmkeep_cli::open_bucket_once(bucket)?);
             cluster.prefix = prefix;
             cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
             cluster.idle_compaction = !args.no_idle_compaction;

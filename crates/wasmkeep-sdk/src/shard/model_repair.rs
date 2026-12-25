@@ -163,6 +163,8 @@ struct Io<'w> {
     baseline: BTreeSet<u64>,
     /// Alarms of a held move's source in `copying`, checked unpaced.
     moved_pages: usize,
+    /// The repair is cut off after so many steps.
+    cut: usize,
 }
 impl Io<'_> {
     fn never_more(&self, context: &str) {
@@ -176,6 +178,9 @@ impl RepairIo for Io<'_> {
         Ok(self.w.report(Some(SHARDS - 1)))
     }
     fn apply(&mut self, step: &RepairStep) -> Result<(), Error> {
+        if self.steps.len() == self.cut {
+            return Err(Error::Call("cut off".into()));
+        }
         self.steps.push(step.to_string());
         let (to, op, body) = match step {
             RepairStep::Raise { op, shard } => {
@@ -250,6 +255,7 @@ fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Er
         waits: 0,
         moved_pages: 0,
         steps: Vec::new(),
+        cut: usize::MAX,
         baseline: doubled(w),
     };
     let report = match repair::run(&Names::new("kv", "m"), &mut io) {
@@ -681,10 +687,10 @@ fn a_source_behind_a_target_of_a_later_round_is_cancelled_not_committed() {
     let aside = steps.iter().position(|s| s.starts_with("aside 1 "));
     let cancel = steps
         .iter()
-        .position(|s| s.starts_with("adopt 0 ") && s.ends_with(" cancel"));
+        .position(|s| s.starts_with("adopt 0 ") && s.contains(" forget"));
     assert!(
-        aside.is_some() && aside < cancel,
-        "the target's copy set aside, then the change cancelled: {steps:?}"
+        cancel.is_some() && cancel < aside,
+        "the change forgotten, then the target's copy set aside: {steps:?}"
     );
     assert!(
         !steps.iter().any(|s| s.contains(" committed ")),
@@ -701,6 +707,118 @@ fn a_source_behind_a_target_of_a_later_round_is_cancelled_not_committed() {
     );
 }
 
+/// A repair is cut off after any of its steps, and the operator lifts the hold, at
+/// once or after a second repair: no row goes. The change had committed when its
+/// target was put back to before the copy; the source sent a second round; then it
+/// was put back itself, to its sealed first one. When the target's copy ended first,
+/// the source took the target's "ended" for opened, and deleted the only rows.
+#[test]
+fn a_repair_cut_off_after_any_step_loses_no_row_once_the_hold_is_lifted() {
+    let config = Config {
+        page_rows: 1,
+        ..small()
+    };
+    let mut r = Run::new(77, config);
+    let hold_back = |r: &Run, what: &'static str| {
+        r.w.faults(true);
+        r.w.f.borrow_mut().script = Some(Box::new(move |_, _, op, body| {
+            let last = op == "page" && Page::decode(body).is_ok_and(|p| p.last > 0);
+            if op == what || last && what == "last page" {
+                return Fate::LostBefore;
+            }
+            Fate::Deliver
+        }));
+    };
+    let until = |r: &mut Run, done: &dyn Fn(&World) -> bool| {
+        for _ in 0..300 {
+            if done(&r.w) {
+                return r.w.frame();
+            }
+            let _ = r.go(1, 0);
+        }
+        panic!("never there");
+    };
+    let first = r.w.frame();
+    hold_back(&r, "commit");
+    let s = split_half(&mut r);
+    let at = |w: &World, n: &str| w.change_row(n).map(|c| (c.step, c.round, c.sealed));
+    let sealed = until(&mut r, &|w| at(w, &s) == Some((Step::Sealed, 1, 1)));
+    r.w.put_back(&shard(1), &first.buckets[&shard(1)]);
+    hold_back(&r, "last page");
+    let ahead = until(&mut r, &|w| {
+        at(w, &shard(1)) == Some((Step::Incoming, 2, 0))
+    });
+    for again in [false, true] {
+        for cut in 2.. {
+            let w = restored_with(config, 77, &ahead, &[(&shard(0), &sealed)]);
+            let before = w.rows();
+            w.set_hold(Some("m"));
+            let mut io = Io {
+                w: &w,
+                waits: 0,
+                moved_pages: 0,
+                steps: Vec::new(),
+                cut,
+                baseline: doubled(&w),
+            };
+            let end = repair::run(&Names::new("kv", "m"), &mut io);
+            let off = matches!(&end, Err(Error::Call(e)) if e == "cut off");
+            assert!(off || end.is_ok(), "{end:?} after {:?}", io.steps);
+            let steps = io.steps;
+            if again {
+                repair_held(&w, &r.c);
+            }
+            w.set_hold(None);
+            for _ in 0..2_000 {
+                let Some((t, name)) = w.next_alarm().filter(|_| !w.quiescent()) else {
+                    break;
+                };
+                w.now.set(w.now.get().max(t) + 7);
+                w.fire(&name);
+            }
+            no_write_lost(
+                &w,
+                &before,
+                &format!("cut after {cut}, again {again}: {steps:?}"),
+            );
+            if !off {
+                assert!(steps.iter().any(|s| s.starts_with("aside 1 ")), "{steps:?}");
+                break;
+            }
+        }
+    }
+}
+/// The hold arrives as a reopened range waits for the bucket, and a repair ends that
+/// change: it leaves no range held. Nothing would release one afterwards in a shard
+/// with a store of its own, whose alarm is only what [`node::on_alarm_with`] asks for.
+#[test]
+fn a_repair_leaves_no_range_held_after_a_reopening() {
+    let (f, c) = frames_reopened(81);
+    let mut met = 0;
+    for frame in &f {
+        let w = restored(81, frame, &[]);
+        let reopened = |c: &ChangeRow| c.step == Step::Copying && c.round >= 2;
+        let copy = |c: &ChangeRow| c.step == Step::Incoming;
+        if !w.change_row(&shard(0)).is_some_and(|c| reopened(&c))
+            || !w.change_row(&shard(1)).is_some_and(|c| copy(&c))
+        {
+            continue;
+        }
+        met += 1;
+        w.ctx(&shard(0), true)
+            .exec(
+                "UPDATE wasmkeep_shard_ranges SET held = 1 WHERE lo = ?1",
+                &[node::pt(HALF)],
+            )
+            .unwrap();
+        let (report, steps) = repair_held(&w, &c);
+        assert!(report.clean(), "{:?} after {steps:?}", report.lines);
+        let ranges = node::ranges_in(&mut w.ctx(&shard(0), true)).unwrap().0;
+        assert!(!ranges.iter().any(|r| r.held), "{ranges:?} after {steps:?}");
+        lifted(&w, &c, "reopened, and repaired");
+    }
+    assert!(met > 0);
+}
 /// #835: after #830's directed case both copies are aside, and the map
 /// names the target. `clear_aside` refuses to reopen the target's copy,
 /// which was never opened (version 0) and lacks what was never sent to it,
@@ -785,10 +903,10 @@ fn a_cancelled_changes_target_copy_is_set_aside_not_dropped() {
     let aside = steps.iter().position(|s| s.starts_with("aside 1 "));
     let cancel = steps
         .iter()
-        .position(|s| s.starts_with("adopt 0 ") && s.ends_with(" cancel"));
+        .position(|s| s.starts_with("adopt 0 ") && s.contains(" forget"));
     assert!(
-        aside.is_some() && aside < cancel,
-        "the target's copy set aside before the cancel: {steps:?}"
+        cancel.is_some() && cancel < aside,
+        "the change forgotten, then the target's copy set aside: {steps:?}"
     );
     let r1 = node::ranges_in(&mut w.ctx(&shard(1), true)).unwrap().0;
     assert!(r1.iter().any(|r| r.state == State::Aside), "{r1:?}");
@@ -1170,6 +1288,7 @@ fn a_target_put_back_beside_a_source_at_its_last_step_is_told() {
             waits: 0,
             moved_pages: 0,
             steps: Vec::new(),
+            cut: usize::MAX,
             baseline: doubled(w),
         };
         repair::run(&names, &mut io).map(|r| (r.clean(), io.steps))

@@ -1826,7 +1826,7 @@ static void test_repair_loop_on_a_clean_report(void) {
   /* An acting plan is applied, then the next report, raise only, returned. */
   const char *two[] = {acting, raise};
   CHECK(repair_loop(f, two, 2, &out, &err));
-  CHECK_STR(f->applied, "raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel", "acting");
+  CHECK_STR(f->applied, "raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6", "acting");
   CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && out.line_count == f->parts[1].r.line_count);
   wk_shard_report_free(&out);
   /* Raise only: returned, nothing applied. */

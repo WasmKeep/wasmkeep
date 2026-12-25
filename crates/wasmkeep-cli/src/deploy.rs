@@ -573,7 +573,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     // done either way: a failure here only leaves them for next time.
     let retention = std::time::Duration::from_secs(args.version_retention_secs);
     // Its deletes through a client that never resends one (#577).
-    let collected = match wasmkeep_cli::open_collector_store(&args.bucket) {
+    let collected = match wasmkeep_cli::open_bucket_once(&args.bucket) {
         Ok(deletes) => rt.block_on(
             app_ref
                 .clone()

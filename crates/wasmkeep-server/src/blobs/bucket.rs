@@ -15,6 +15,7 @@ use object_store::{
 };
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
+use super::host::Gate;
 use super::keys::{DEFAULT_CONTENT_TYPE, check_key};
 use super::streams::{Source, Spooled};
 use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
@@ -199,12 +200,14 @@ impl Bucket {
         }
     }
 
+    /// Under `gate` ([`Gate::send`]): the client repeats a write over a file as it is.
     pub(super) async fn put(
         &self,
         ns: &Namespace,
         key: &str,
         body: Bytes,
         write: &Write,
+        gate: &Gate,
     ) -> Result<BlobInfo, BlobError> {
         let path = self.path(ns, key)?;
         let size = body.len() as u64;
@@ -221,11 +224,8 @@ impl Bucket {
             attributes: attributes(write),
             ..PutOptions::default()
         };
-        match self
-            .store
-            .put_opts(&path, PutPayload::from(body), options)
-            .await
-        {
+        let sent = self.store.put_opts(&path, PutPayload::from(body), options);
+        match gate.send(sent).await? {
             Ok(r) => Ok(written(key, size, write, r)),
             Err(
                 object_store::Error::AlreadyExists { .. }
@@ -256,6 +256,7 @@ impl Bucket {
         key: &str,
         spooled: Spooled,
         write: &Write,
+        gate: &Gate,
     ) -> Result<BlobInfo, BlobError> {
         if spooled.size <= MAX_BUFFERED {
             let path = spooled.path.clone();
@@ -264,7 +265,7 @@ impl Bucket {
                 .map_err(unavailable)?
                 .map_err(unavailable)?;
             drop(spooled);
-            return self.put(ns, key, Bytes::from(body), write).await;
+            return self.put(ns, key, Bytes::from(body), write, gate).await;
         }
         if !matches!(write.condition, Condition::Any) {
             return Err(BlobError::TooLarge);
@@ -274,11 +275,8 @@ impl Bucket {
             attributes: attributes(write),
             ..PutMultipartOptions::default()
         };
-        let mut upload = self
-            .store
-            .put_multipart_opts(&path, options)
-            .await
-            .map_err(bucket_error)?;
+        let begun = self.store.put_multipart_opts(&path, options);
+        let mut upload = gate.send(begun).await?.map_err(bucket_error)?;
         // One part at a time, in order: a part is read from the spool file
         // only once the one before it was acknowledged.
         let sent = async {
@@ -300,12 +298,10 @@ impl Bucket {
                 .map_err(unavailable)?;
                 file = Some(f);
                 left -= chunk.len() as u64;
-                upload
-                    .put_part(PutPayload::from(chunk))
-                    .await
-                    .map_err(bucket_error)?;
+                let part = upload.put_part(PutPayload::from(chunk));
+                gate.send(part).await?.map_err(bucket_error)?;
             }
-            upload.complete().await.map_err(bucket_error)
+            gate.send(upload.complete()).await?.map_err(bucket_error)
         }
         .await;
         let r = match sent {
@@ -318,9 +314,16 @@ impl Bucket {
         Ok(written(key, spooled.size, write, r))
     }
 
-    pub(super) async fn delete(&self, ns: &Namespace, key: &str) -> Result<(), BlobError> {
+    /// Deletes the file `key`, under `gate` ([`Gate::send`]): a DELETE takes no condition
+    /// that would refuse one that comes after the next owner's file.
+    pub(super) async fn delete(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        gate: &Gate,
+    ) -> Result<(), BlobError> {
         let path = self.path(ns, key)?;
-        match self.store.delete(&path).await {
+        match gate.send(self.store.delete(&path)).await? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(bucket_error(e)),
         }

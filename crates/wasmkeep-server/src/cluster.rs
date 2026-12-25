@@ -161,6 +161,9 @@ pub struct ClusterConfig {
     pub advertise: String,
     /// The shared bucket (S3, R2, MinIO, ...).
     pub store: Arc<dyn ObjectStore>,
+    /// The same bucket, by a client that repeats no request: for a DELETE of a key
+    /// that is written again. `None`: [`Self::store`] is such a client, or in memory.
+    pub store_once: Option<Arc<dyn ObjectStore>>,
     /// Key prefix in the bucket, so several clusters can share one.
     pub prefix: String,
     /// Lease timing.
@@ -382,6 +385,7 @@ impl ClusterConfig {
             node_id: node_id.into(),
             advertise: advertise.into(),
             store,
+            store_once: None,
             prefix: String::new(),
             lease: LeaseConfig::default_safe(),
             heartbeat: DEFAULT_HEARTBEAT,
@@ -1119,7 +1123,12 @@ impl Cluster {
         let store = crate::counted_store::counted(Arc::clone(&config.store));
         let (fences_due, fences_due_rx) = tokio::sync::mpsc::unbounded_channel();
         let (reads_wanted, reads_wanted_rx) = tokio::sync::mpsc::unbounded_channel();
-        let bucket = ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone());
+        let store_once = config.store_once.as_ref().map_or_else(
+            || Arc::clone(&store),
+            |once| crate::counted_store::counted(Arc::clone(once)),
+        );
+        let bucket =
+            ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone()).with_once(store_once);
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
             return Err(crate::Error::LeaseTiming(format!(
@@ -2848,6 +2857,24 @@ impl Cluster {
         {
             return false;
         }
+        self.drop_restore_request(intent).await;
+        true
+    }
+
+    /// Whether the restore request at `key` (an intent's key) has ended
+    /// ([`control::restore_request_is`]), within one heartbeat read
+    /// attempt: it is asked with the actor held.
+    pub(crate) async fn restore_request_is(&self, key: &str) -> Result<control::RequestIs, String> {
+        control::restore_request_is(&self.bounded_control(), key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes a restore request that has ended, and its staged database,
+    /// forgets it here and tells the other nodes.
+    pub(crate) async fn drop_restore_request(&self, intent: &control::RestoreIntent) {
+        use control::Keys as _;
+        let key = intent.key();
         // Delete the request before its data: a crash cannot leave an executable
         // request with missing data unless its durable marker already exists.
         if self.control_keys.delete(&key).await.is_ok() {
@@ -2863,7 +2890,6 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner())
             .push(intent.clone());
         let _ = control::announce(&self.control_keys, &self.change_token()).await;
-        true
     }
 
     /// Fail closed on an app tombstone, whole-app restore, or unreadable gate.

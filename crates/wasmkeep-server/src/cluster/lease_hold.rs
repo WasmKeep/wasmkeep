@@ -86,6 +86,45 @@ impl NodeValidity {
         self.0.send_modify(Validity::invalidate);
     }
 
+    /// `request`, given up (`None`) as soon as the lease of `epoch`, the one
+    /// it was decided under, is not valid any more. For a DELETE that goes on
+    /// behind its actor: the bucket's client sends one again after an error,
+    /// for minutes, and a restore of the whole app, which waits only for what
+    /// a node sent under its lease, may write the same key again.
+    pub(crate) async fn while_valid<T>(
+        &self,
+        epoch: u64,
+        request: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut changes = self.subscribe();
+        let mut request = std::pin::pin!(request);
+        loop {
+            // Marked seen before the check, as in `LeaseHold::expiry`.
+            let until = changes.borrow_and_update().until_ms.unwrap_or(0);
+            if !self.valid_in(epoch) {
+                return None;
+            }
+            // Asked again each time the request goes on: a process that was
+            // frozen may find its answer, and the lease long gone, at once.
+            let going = std::future::poll_fn(|cx| {
+                if self.valid_in(epoch) {
+                    request.as_mut().poll(cx).map(Some)
+                } else {
+                    std::task::Poll::Ready(None)
+                }
+            });
+            tokio::select! {
+                done = going => return done,
+                () = tokio::time::sleep(Duration::from_millis(until.saturating_sub(now_ms()))) => {}
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     /// Wakes on every change.
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Validity> {
         self.0.subscribe()
@@ -2691,6 +2730,12 @@ impl LeaseView {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .and_then(|h| h.head.inherited)
+    }
+
+    /// [`NodeValidity::while_valid`]. Not whether the hold is still here:
+    /// what its holder decided may still be sent once it let the actor go.
+    pub(crate) async fn while_valid<T>(&self, request: impl Future<Output = T>) -> Option<T> {
+        self.validity.while_valid(self.epoch, request).await
     }
 
     /// Whether this node may still act as the owner: the hold exists here

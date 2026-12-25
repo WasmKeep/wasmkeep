@@ -320,6 +320,9 @@ pub enum Fault {
     /// floor at all, even below its own generation: a round's raise
     /// trusted past what it covered (ADR 0054, amendment 26).
     CoverTrusted,
+    /// The mark's delete goes through the client that repeats a request whose answer
+    /// was a 5xx, though it took effect.
+    MarkRepeated,
 }
 
 /// Removal jobs at once, at the least: what a round with little to remove
@@ -620,6 +623,8 @@ pub async fn remove<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
         &may_send,
         give_up.as_mut(),
         &attempt,
+        #[cfg(madsim)]
+        fault,
     )
     .await;
     // A broken variant raises the floor only once its mark is gone.
@@ -632,7 +637,12 @@ pub async fn remove<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
 /// Steps 5 to 7, after the mark (or its claim): the history's deletes,
 /// the mark's delete before `give_up`, the entries, each request also
 /// within `attempt`. A request with no answer leaves the mark for a
-/// finisher; the mark's delete is never sent twice.
+/// finisher; the mark's delete is never sent twice, not by the bucket's client
+/// either: whoever finds the record gone may create it at once, and a repeat of a
+/// delete that took effect would erase that one under its owner. One that got no
+/// answer, or a 5xx, may still land later, so nobody sends another before the mark is
+/// stale ([`stale_mark_ms`]).
+#[cfg_attr(madsim, allow(clippy::too_many_arguments))] // the fault
 async fn finish_after_mark<S: Store, F: std::future::Future<Output = ()>>(
     store: &S,
     keys: &Keys,
@@ -641,6 +651,7 @@ async fn finish_after_mark<S: Store, F: std::future::Future<Output = ()>>(
     may_send: &impl Fn() -> bool,
     mut give_up: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     attempt: &impl Fn() -> F,
+    #[cfg(madsim)] fault: Fault,
 ) -> Removed {
     for key in removable(history, g).0 {
         if !may_send() {
@@ -657,12 +668,15 @@ async fn finish_after_mark<S: Store, F: std::future::Future<Output = ()>>(
     if !may_send() {
         return Removed::Unfinished;
     }
+    let delete = async {
+        #[cfg(madsim)]
+        if fault == Fault::MarkRepeated {
+            return store.delete(&keys.record).await;
+        }
+        store.delete_once(&keys.record).await
+    };
     if !matches!(
-        before(
-            bounded(store.delete(&keys.record), attempt()),
-            give_up.as_mut()
-        )
-        .await,
+        before(bounded(delete, attempt()), give_up.as_mut()).await,
         Some(Some(Ok(())))
     ) {
         return Removed::Unfinished;
@@ -792,6 +806,8 @@ pub async fn finish<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
         &may_send,
         give_up.as_mut(),
         &attempt,
+        #[cfg(madsim)]
+        fault,
     )
     .await)
 }
@@ -1030,6 +1046,139 @@ mod tests {
         async fn delete(&self, key: &str) -> Result<(), BucketError> {
             self.gate("delete", key).await;
             Store::delete(&self.inner, key).await
+        }
+        async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+            self.gate("delete", key).await;
+            self.inner.delete_once(key).await
+        }
+    }
+
+    /// A bucket behind a gateway that loses the answer of the first DELETE of the
+    /// record, which took effect. An acquirer creates the record at once; the bucket's
+    /// client, where it repeats requests, then sends the DELETE again.
+    struct AnswerLost {
+        inner: crate::object_store::ObjectStoreBucket,
+        /// The record of the acquirer that came in between.
+        next: Vec<u8>,
+    }
+    impl AnswerLost {
+        /// The first DELETE, and what the acquirer does then.
+        async fn first(&self, key: &str) -> Result<(), BucketError> {
+            use crate::lease::Bucket as _;
+            Store::delete(&self.inner, key).await?;
+            self.inner.create(key, self.next.clone()).await.map(drop)
+        }
+    }
+    impl crate::lease::Bucket for AnswerLost {
+        async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
+            self.inner.get(key).await
+        }
+        async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
+            self.inner.create(key, body).await
+        }
+        async fn replace(
+            &self,
+            key: &str,
+            body: Vec<u8>,
+            expected: &Version,
+        ) -> Result<Version, BucketError> {
+            self.inner.replace(key, body, expected).await
+        }
+    }
+    impl Store for AnswerLost {
+        async fn list(&self, prefix: &str) -> Result<Vec<crate::store::ObjectMeta>, BucketError> {
+            Store::list(&self.inner, prefix).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            after: Option<&str>,
+            max: usize,
+        ) -> Result<crate::store::Page, BucketError> {
+            self.inner.list_page(prefix, after, max).await
+        }
+        async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
+            self.inner.list_dirs(prefix).await
+        }
+        async fn copy(&self, from: &str, to: &str) -> Result<(), BucketError> {
+            self.inner.copy(from, to).await
+        }
+        async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+            Store::put(&self.inner, key, body).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), BucketError> {
+            if key.contains("/owners/") {
+                self.first(key).await?;
+            }
+            Store::delete(&self.inner, key).await
+        }
+        async fn delete_once(&self, key: &str) -> Result<(), BucketError> {
+            assert!(key.contains("/owners/"), "{key} is never written again");
+            self.first(key).await?;
+            Err(BucketError::Unavailable("502".into()))
+        }
+    }
+
+    /// The mark's DELETE took effect, its answer was lost, and an acquirer created the
+    /// record: no repeat of the DELETE may take that one away, neither of a removal nor
+    /// of a finish.
+    #[tokio::test]
+    async fn the_record_of_the_next_owner_outlives_a_lost_answer() {
+        use crate::lease::Bucket as _;
+        let next = crate::node_lease::OwnerRecord {
+            holder: None,
+            generation: 6,
+            recorded: None,
+        }
+        .encode();
+        for finished in [false, true] {
+            let b = stalled("", "nothing");
+            let config = LeaseConfig::default_safe();
+            let (attempt, far) = (|| tokio::time::sleep(FAR), tokio::time::sleep(FAR));
+            let done = if finished {
+                let (keys, mark, version) = stale_mark(&b).await;
+                let now = Clocked(1_001 + stale_mark_ms(&config));
+                let lost = AnswerLost {
+                    inner: b.inner.clone(),
+                    next: next.clone(),
+                };
+                finish(
+                    &lost,
+                    &now,
+                    &config,
+                    &keys,
+                    mark,
+                    &version,
+                    || true,
+                    far,
+                    attempt,
+                )
+                .await
+            } else {
+                let (keys, version) = ended(&b).await;
+                let lost = AnswerLost {
+                    inner: b.inner.clone(),
+                    next: next.clone(),
+                };
+                let clock = Clocked(1_000);
+                remove(
+                    &lost,
+                    &clock,
+                    &keys,
+                    5,
+                    &version,
+                    &[],
+                    0,
+                    || true,
+                    far,
+                    attempt,
+                )
+                .await
+            };
+            let record = b.inner.get("state/acme/shop/owners/c/x").await.unwrap();
+            let record = record.map(|(body, _)| body);
+            assert_eq!(record, Some(next.clone()), "finished: {finished}");
+            assert_eq!(done.unwrap(), Removed::Unfinished, "finished: {finished}");
         }
     }
 
