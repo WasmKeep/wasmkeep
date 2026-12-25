@@ -95,6 +95,8 @@ fn a_connection_file_others_can_open_is_refused() {
         assert!(!out.status.success(), "{log}");
         assert_eq!(log.contains("chmod 600"), refused, "{command}: {log}");
         assert_eq!(log.contains("db.urls"), refused, "{command}: {log}");
+        // The folder has a random name, which can have "zq" in it.
+        let log = log.replace(&*temp.path().to_string_lossy(), "");
         // Past the connections, `serve` stops at having nothing to serve.
         assert_eq!(log.contains("--actor"), !refused, "{command}: {log}");
         assert!(
