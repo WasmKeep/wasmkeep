@@ -14,13 +14,7 @@ use std::io::{Read as _, Write as _};
 pub fn respond(out: ResponseOutparam, status: u16, content_type: &str, body: &[u8]) {
     let headers = Fields::new();
     let _ = headers.set("content-type", &[content_type.as_bytes().to_vec()]);
-    let response = OutgoingResponse::new(headers);
-    let _ = response.set_status_code(status);
-    let Ok(outgoing) = response.body() else {
-        return;
-    };
-    ResponseOutparam::set(out, Ok(response));
-    write_body(outgoing, body);
+    respond_fields(out, status, headers, body);
 }
 
 /// Sends `response` (status, headers, body) as the answer: an actor's
@@ -31,13 +25,17 @@ pub fn respond_with(out: ResponseOutparam, response: &crate::actors::Response) {
     for (name, value) in &response.headers {
         let _ = headers.append(name, value.as_bytes());
     }
-    let outgoing_response = OutgoingResponse::new(headers);
-    let _ = outgoing_response.set_status_code(response.status);
-    let Ok(outgoing) = outgoing_response.body() else {
+    respond_fields(out, response.status, headers, &response.body);
+}
+
+fn respond_fields(out: ResponseOutparam, status: u16, headers: Fields, body: &[u8]) {
+    let response = OutgoingResponse::new(headers);
+    let _ = response.set_status_code(status);
+    let Ok(outgoing) = response.body() else {
         return;
     };
-    ResponseOutparam::set(out, Ok(outgoing_response));
-    write_body(outgoing, &response.body);
+    ResponseOutparam::set(out, Ok(response));
+    write_body(outgoing, body);
 }
 
 /// Writes a handed-over response's body and finishes it. The stream's
@@ -74,7 +72,8 @@ fn write_body(outgoing: OutgoingBody, body: &[u8]) {
 /// Sends a complete response with the given headers, every pair as given
 /// and in order (repeats of a name, `Set-Cookie` among them, stay separate
 /// headers), and `content-type: text/plain; charset=utf-8` unless one is
-/// set. Headers the host would not accept are left out.
+/// set. A header the host refuses (its name or its value is not a header's)
+/// is left out, and logged.
 pub fn respond_headers(
     out: ResponseOutparam,
     status: u16,
@@ -85,14 +84,13 @@ pub fn respond_headers(
     if !headers.contains("content-type") {
         headers.set("content-type", "text/plain; charset=utf-8");
     }
-    respond_with(
-        out,
-        &crate::actors::Response {
-            status,
-            headers: headers.into_pairs(),
-            body: body.to_vec(),
-        },
-    );
+    let fields = Fields::new();
+    for (name, value) in headers.iter() {
+        if fields.append(name, value.as_bytes()).is_err() {
+            eprintln!("response header {name:?} left out: not a header's name or value");
+        }
+    }
+    respond_fields(out, status, fields, body);
 }
 
 /// The headers of an incoming request in the order received, repeats

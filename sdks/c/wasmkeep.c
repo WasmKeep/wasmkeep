@@ -559,28 +559,24 @@ wk_response wk_reply_copy(uint16_t status, const char *content_type, const void 
   return r;
 }
 
+/* Adds a header to a response's; one the host refuses (its name or its value
+ * is not a header's) is left out, and logged without its value. */
+static void append_header(wasi_http_types_own_fields_t fields, const char *name, const char *value, size_t len) {
+  actor_string_t n = str(name);
+  wasi_http_types_field_value_t v = {(uint8_t *)value, len};
+  wasi_http_types_header_error_t err;
+  if (!wasi_http_types_method_fields_append(wasi_http_types_borrow_fields(fields), &n, &v, &err))
+    fprintf(stderr, "response header \"%s\" left out: not a header's name or value\n", name);
+}
+
 static void send_response(wasi_http_types_own_response_outparam_t out, wk_response *r) {
   const char *type = r->content_type ? r->content_type : "text/plain; charset=utf-8";
-  size_t count = 1;
-  for (response_header *h = r->headers_; h; h = h->next) count++;
-  wasi_http_types_tuple2_field_name_field_value_t *headers = calloc(count, sizeof *headers);
-  if (!headers) abort();
-  headers[0].f0.ptr = (uint8_t *)"content-type";
-  headers[0].f0.len = strlen("content-type");
-  headers[0].f1.ptr = (uint8_t *)type;
-  headers[0].f1.len = strlen(type);
-  size_t i = 1;
-  for (response_header *h = r->headers_; h; h = h->next, i++) {
-    headers[i].f0.ptr = (uint8_t *)h->name;
-    headers[i].f0.len = strlen(h->name);
-    headers[i].f1.ptr = (uint8_t *)h->value;
-    headers[i].f1.len = h->value_len;
-  }
-  wasi_http_types_list_tuple2_field_name_field_value_t list = {headers, count};
-  wasi_http_types_own_fields_t fields;
-  wasi_http_types_header_error_t herr;
-  if (!wasi_http_types_static_fields_from_list(&list, &fields, &herr)) fields = wasi_http_types_constructor_fields();
-  free(headers);
+  wasi_http_types_own_fields_t fields = wasi_http_types_constructor_fields();
+  bool typed = false;
+  for (response_header *h = r->headers_; h; h = h->next) typed = typed || strcasecmp(h->name, "content-type") == 0;
+  /* A content type added as a header takes the place of the response's. */
+  if (!typed) append_header(fields, "content-type", type, strlen(type));
+  for (response_header *h = r->headers_; h; h = h->next) append_header(fields, h->name, h->value, h->value_len);
 
   wasi_http_types_own_outgoing_response_t resp = wasi_http_types_constructor_outgoing_response(fields);
   wasi_http_types_method_outgoing_response_set_status_code(wasi_http_types_borrow_outgoing_response(resp), r->status);

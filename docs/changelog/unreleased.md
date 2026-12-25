@@ -20,3 +20,11 @@
 ### Changed
 
 ### Fixed
+
+- A Zig handler that returned an error sent its name to the caller and logged nothing. The answer is
+  `actor error`, as in the other SDKs, and the error is in the log.
+- A `content-type` added as a header in C, Zig and D is the response's only one; it was sent beside
+  the default.
+- One response header that is not valid is left out alone, and logged, in every SDK. In C and Zig all
+  headers were lost with it, and in TypeScript and Python the request ended with a `500` after its
+  writes.

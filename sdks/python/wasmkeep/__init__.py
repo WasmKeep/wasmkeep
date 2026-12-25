@@ -459,6 +459,22 @@ def _response_fields(r: Response) -> List[Tuple[str, bytes]]:
     return [(k, v.encode()) for k, v in response_pairs(r.headers, getattr(r, "header_list", None))]
 
 
+def _fields_of(pairs: List[Tuple[str, bytes]]):
+    """The headers of a response. One the host refuses (its name or its value
+    is not a header's) is left out, and logged without its value."""
+    try:
+        return Fields.from_list(pairs)
+    except Err:
+        pass  # Refused as a whole: again, one by one.
+    fields = Fields()
+    for name, value in pairs:
+        try:
+            fields.append(name, value)
+        except Err:
+            print(f"response header {_json.dumps(name)} left out: not a header's name or value", file=_sys.stderr)
+    return fields
+
+
 def _respond(out, response: Any) -> None:
     if isinstance(response, Response):
         r = response
@@ -469,7 +485,7 @@ def _respond(out, response: Any) -> None:
     else:
         r = Response(response)
     body = r.body.encode() if isinstance(r.body, str) else bytes(r.body)
-    outgoing = OutgoingResponse(Fields.from_list(_response_fields(r)))
+    outgoing = OutgoingResponse(_fields_of(_response_fields(r)))
     sent = False
     try:
         outgoing.set_status_code(r.status)

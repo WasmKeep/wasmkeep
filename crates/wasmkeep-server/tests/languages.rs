@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -292,6 +293,41 @@ impl<'a> Asked<'a> {
     }
 }
 
+/// What the guests of this test's process wrote to their logs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Each test runs in a process of its own (nextest).
+    fn install() -> Self {
+        let log = Self::default();
+        let writer = log.clone();
+        tracing_subscriber::fmt()
+            .with_env_filter("wasmkeep::guest=info")
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .init();
+        log
+    }
+
+    /// How many lines have this.
+    fn lines(&self, with: &str) -> usize {
+        let log = self.0.lock().unwrap();
+        let log = String::from_utf8_lossy(&log);
+        log.lines().filter(|line| line.contains(with)).count()
+    }
+}
+
 /// The questions each guest answers in the body, and the answers.
 const SMALL: [(&str, &str); 7] = [
     (
@@ -334,6 +370,7 @@ const FULL: [(&str, &str); 9] = [
 async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
     let (lang, prefix) = (sdk.lang, sdk.prefix);
     let asked = Asked::new(sdk);
+    let log = Log::install();
     let data = tempfile::tempdir().unwrap();
     let store = if sdk.small {
         Vec::new()
@@ -378,6 +415,19 @@ async fn behaviour(sdk: &Sdk, wasm: &[u8]) {
         sockets(&asked, addr).await;
     }
     server.stop().await;
+    if !sdk.small {
+        // What was left out of an answer is in the log: the cause of the
+        // failure, and the two headers the host refused.
+        if !sdk.lacks.contains(&"fails-log") {
+            let causes = log.lines("UNIQUE constraint failed: t.k");
+            asked.check("fails-log", &causes, &1);
+        }
+        let headers = ["bad name", "x-bad"].map(|name| {
+            let said = format!("response header \\\"{name}\\\" left out");
+            log.lines(&said)
+        });
+        asked.check("bad-header-log", &headers, &[1, 1]);
+    }
     asked.end();
 }
 
@@ -515,7 +565,7 @@ const RUST: Sdk = Sdk {
 };
 const TYPESCRIPT: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["bad-header", "first", "zero"],
+    drifts: &["first", "zero"],
     ..Sdk::new("typescript")
 };
 const STARLINGMONKEY: Sdk = Sdk {
@@ -524,7 +574,7 @@ const STARLINGMONKEY: Sdk = Sdk {
 };
 const PYTHON: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["gone", "bad-header", "first", "zero", "why"],
+    drifts: &["gone", "first", "zero", "why"],
     ..Sdk::new("python")
 };
 const GO: Sdk = Sdk::new("go");
@@ -533,15 +583,18 @@ const GO_STANDARD: Sdk = Sdk {
     ..GO
 };
 const C: Sdk = Sdk {
-    drifts: &["gone", "type", "bad-header", "why"],
+    // No errors that a handler can return: the app ends the event itself.
+    lacks: &["fails-log"],
+    drifts: &["gone", "why"],
     ..Sdk::new("c")
 };
 const ZIG: Sdk = Sdk {
-    drifts: &["gone", "fails", "type", "bad-header", "why"],
+    drifts: &["gone", "why"],
     ..Sdk::new("zig")
 };
 const D: Sdk = Sdk {
-    drifts: &["gone", "type", "why"],
+    lacks: &["fails-log"],
+    drifts: &["gone", "why"],
     ..Sdk::new("d")
 };
 const MOONBIT: Sdk = Sdk {

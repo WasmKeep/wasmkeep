@@ -22,7 +22,7 @@
 //! Hooks, all optional: `init`, `fetch`, `alarm`, `wsOpen`, `wsMessage`,
 //! `wsClose` (signatures below, at `actor`). A hook may return an error: in
 //! `init` and `alarm` it fails the event (an alarm is retried), in `fetch` it
-//! becomes a 500. Every hook runs one event at a time per actor: no locks
+//! becomes a 500 that says only `actor error`, and the error is logged. Every hook runs one event at a time per actor: no locks
 //! needed.
 //!
 //! Key-value and queue clients (ADR 0015): `wk.kv` and `wk.queue`, below;
@@ -332,7 +332,8 @@ pub fn replyBytes(status: u16, content_type: ?[*:0]const u8, body: []const u8) R
 }
 
 /// Adds a header to a response (`etag`, `cache-control`, ...); name and
-/// value are copied.
+/// value are copied. A `content-type` takes the place of the response's
+/// own. A header the host refuses is left out, and logged.
 pub fn setHeader(response: *Response, name: [*:0]const u8, value: []const u8) void {
     c.wk_response_header_n(response, name, value.ptr, value.len);
 }
@@ -479,6 +480,15 @@ fn failed(err: anyerror) void {
     c.wk_fail(@errorName(err).ptr);
 }
 
+/// The caller only learns that the actor failed: the error, and what the SDK
+/// last said if it is one of its own, go to the log.
+fn logFailure(err: anyerror) void {
+    switch (err) {
+        error.Sql, error.Call, error.Body, error.Fetch => std.debug.print("{s}: {s}\n", .{ @errorName(err), lastError() }),
+        else => std.debug.print("{s}\n", .{@errorName(err)}),
+    }
+}
+
 fn ReturnType(comptime f: anytype) type {
     return @typeInfo(@TypeOf(f)).@"fn".return_type.?;
 }
@@ -524,7 +534,10 @@ pub fn actor(comptime T: type) void {
                     .path = std.mem.span(raw.*.path),
                 };
                 if (comptime isErrorUnion(ReturnType(T.fetch))) {
-                    return T.fetch(&req) catch |e| reply(500, "{s}\n", .{@errorName(e)});
+                    return T.fetch(&req) catch |e| {
+                        logFailure(e);
+                        return reply(500, "actor error\n", .{});
+                    };
                 }
                 return T.fetch(&req);
             }

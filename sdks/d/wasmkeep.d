@@ -39,7 +39,7 @@ generates from the actor world (`gen/wit`, `-Igen`).
 module wasmkeep;
 
 import core.stdc.stdarg : va_list, va_start, va_end;
-import core.stdc.stdio : vsnprintf;
+import core.stdc.stdio : snprintf, vsnprintf;
 import core.stdc.stdlib : malloc, realloc, free;
 import core.stdc.string : memcpy, strlen;
 
@@ -530,7 +530,9 @@ struct Request {
 }
 
 /// What `fetch` answers. Without a content type it is
-/// `text/plain; charset=utf-8`.
+/// `text/plain; charset=utf-8`; a `content-type` among the headers takes its
+/// place. A header the host refuses (its name or its value is not a
+/// header's) is left out, and logged.
 struct Response {
     ushort status = 200;
     const(char)[] contentType;
@@ -1057,8 +1059,10 @@ private Request incoming(http.IncomingRequest handle) @trusted {
 private void respond(http.ResponseOutparam out_, ref Response r) @trusted {
     auto fields = http.Fields.makeNew();
     auto type = r.contentType.length ? r.contentType : "text/plain; charset=utf-8";
-    appendField(fields, "content-type", type);
-    foreach (h; r.headers) appendField(fields, h.name, h.value);
+    bool typed = false;
+    foreach (h; r.headers) typed = typed || equalFold(h.name, "content-type");
+    if (!typed && !appendField(fields, "content-type", type)) logLeftOut("content-type");
+    foreach (h; r.headers) if (!appendField(fields, h.name, h.value)) logLeftOut(h.name);
     auto resp = http.OutgoingResponse.makeNew(fields);
     cast(void) resp.borrow.setStatusCode(r.status);
     auto bodyResult = resp.borrow.body_();
@@ -1087,13 +1091,24 @@ private void respond(http.ResponseOutparam out_, ref Response r) @trusted {
     }
 }
 
-private void appendField(http.Fields f, const(char)[] name, const(char)[] value) @trusted {
+private bool appendField(http.Fields f, const(char)[] name, const(char)[] value) @trusted {
     auto r = f.borrow.append(ws(name), wb(cast(const(ubyte)[]) value));
-    if (r.isErr) {
-        auto e = r.unwrapErr;
-        e.witFree;
-    }
+    if (!r.isErr) return true;
+    auto e = r.unwrapErr;
+    e.witFree;
+    return false;
 }
+
+/// Logs a response header the host refused, without its value.
+private void logLeftOut(const(char)[] name) @trusted {
+    char[256] line;
+    const n = snprintf(line.ptr, line.length, "response header \"%.*s\" left out: not a header's name or value\n",
+        cast(int)(name.length < 180 ? name.length : 180), name.ptr);
+    if (n > 0) write(2, line.ptr, n);
+}
+
+/// wasi-libc's: 2 is stderr, which goes to the host's log.
+private extern (C) ptrdiff_t write(int fd, const(void)* bytes, size_t n);
 
 // ------------------------------------------------------------------- hooks
 

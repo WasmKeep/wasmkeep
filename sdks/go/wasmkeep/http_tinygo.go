@@ -119,7 +119,9 @@ func methodName(m http.Method) string {
 func respond(out *http.ResponseOutparam, r Response) {
 	headers := http.MakeFields()
 	for _, h := range r.Headers {
-		appendField(headers, h[0], h[1])
+		if !appendField(headers, h[0], h[1]) {
+			logLeftOut(h[0])
+		}
 	}
 	resp := http.MakeOutgoingResponse(headers)
 	resp.SetStatusCode(r.Status)

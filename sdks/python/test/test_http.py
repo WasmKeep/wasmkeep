@@ -128,6 +128,20 @@ class Http(unittest.TestCase):
                 wasmkeep._respond(object(), "hello")
         return events, finish
 
+    def test_a_header_the_host_refuses_is_left_out_and_logged(self):
+        def append(name, value):
+            if b"\n" in value:
+                raise Err("invalid-syntax")
+            kept.append((name, value))
+
+        kept, log = [], io.StringIO()
+        with patch.object(wasmkeep, "Fields") as fields, redirect_stderr(log):
+            fields.from_list.side_effect = Err("invalid-syntax")
+            fields.return_value.append = append
+            wasmkeep._fields_of([("a", b"1"), ("x-bad", b"se\ncret"), ("b", b"2")])
+        self.assertEqual(kept, [("a", b"1"), ("b", b"2")])
+        self.assertEqual(log.getvalue(), "response header \"x-bad\" left out: not a header's name or value\n")
+
     def test_failed_write_drops_stream_then_body_without_finishing(self):
         events, finish = self.respond("write")
         self.assertEqual(events, ["stream", "body"])

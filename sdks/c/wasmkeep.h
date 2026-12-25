@@ -242,7 +242,9 @@ wk_response wk_reply_copy(uint16_t status, const char *content_type, const void 
 
 /* Adds a header to a response (`etag`, `cache-control`, ...). Name and
  * value are copied, so they may be temporary; the SDK frees them once the
- * response is sent. */
+ * response is sent. A `content-type` takes the place of the response's own.
+ * A header the host refuses (its name or its value is not a header's) is
+ * left out, and logged. */
 void wk_response_header_n(wk_response *r, const char *name, const char *value, size_t value_len);
 static inline void wk_response_header(wk_response *r, const char *name, const char *value) {
   wk_response_header_n(r, name, value, strlen(value));

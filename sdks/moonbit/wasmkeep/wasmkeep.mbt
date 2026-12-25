@@ -534,7 +534,8 @@ pub fn Request::text(self : Request) -> String raise {
 
 ///|
 /// What `fetch` answers. Without a content-type header it is
-/// `text/plain; charset=utf-8`.
+/// `text/plain; charset=utf-8`. A header the host refuses (its name or its
+/// value is not a header's) is left out, and logged.
 pub(all) struct Response {
   status : Int
   headers : Array[(String, String)]
@@ -658,7 +659,9 @@ fn respond(out : @http.ResponseOutparam, r : Response) -> Unit {
     fields.append("content-type", @utf8.encode("text/plain; charset=utf-8").to_fixedarray()) |> ignore
   }
   for h in r.headers {
-    fields.append(h.0, @utf8.encode(h.1).to_fixedarray()) |> ignore
+    if fields.append(h.0, @utf8.encode(h.1).to_fixedarray()) is Err(_) {
+      log_error("response header \"\{h.0}\" left out: not a header's name or value")
+    }
   }
   let resp = @http.OutgoingResponse::outgoing_response(fields)
   resp.set_status_code(r.status.reinterpret_as_uint()) |> ignore

@@ -197,6 +197,9 @@ Among them:
 - An actor without a WebSocket hook refuses the connection. One with only a hook for messages accepts
   it. (Rust cannot tell a hook left out from one that does nothing: there, accept it in
   `on_websocket_open`.)
+- A handler that fails answers `500` with `actor error`; what failed is in the log only.
+- A response has one content type, the app's own when it gives one. A header that the host refuses is
+  left out and logged, and the others are sent.
 
 ## Component sizes
 
