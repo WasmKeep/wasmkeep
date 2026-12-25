@@ -352,3 +352,32 @@ async fn a_draining_witness_has_a_peer_bring_its_writes_home() {
     let r = served(&t, other).await;
     assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
 }
+
+/// A new actor on a bucket that takes nothing: its record can name a witness,
+/// but no write is acknowledged, nor sent to the witness, before the actor's
+/// first snapshot is in the bucket. So the bucket never shows nothing of an actor
+/// whose writes a witness holds, and a takeover always finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_write_is_on_a_witness_before_the_bucket_has_the_actor() {
+    if !over_tls() {
+        return;
+    }
+    let t = soon_trio().await;
+    t.flaky[0].hold_snapshot_puts.store(true, Ordering::SeqCst);
+    let addr = t.node("a").addr;
+    let write = tokio::spawn(async move { send(addr, "POST", PATH, "").await });
+    let started = std::time::Instant::now();
+    while t.flaky[0].snapshot_puts_held.load(Ordering::SeqCst) == 0 {
+        assert!(started.elapsed() < HOME, "no first snapshot");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Longer than a tenure takes to name its witness.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!write.is_finished(), "acknowledged before the snapshot");
+    assert_eq!(value(&metrics_page().await, "wasmkeep_witness_bytes"), 0);
+    let keys = bucket_keys(&t.shared).await;
+    assert!(!keys.iter().any(|k| k.contains("/wal/")), "{keys:?}");
+    t.flaky[0].hold_snapshot_puts.store(false, Ordering::SeqCst);
+    let r = write.await.unwrap();
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}

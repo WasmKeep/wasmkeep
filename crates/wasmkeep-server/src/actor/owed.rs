@@ -24,6 +24,7 @@ use std::sync::Weak;
 
 use futures_util::StreamExt as _;
 use tokio::time::Instant;
+use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::takeover::owed_to;
 
 use super::moving::Taken;
@@ -31,10 +32,17 @@ use super::*;
 use crate::cluster::TakeAnswer;
 use crate::cluster::witness::{Quiet, Witness};
 
-/// The tenures a node looks at, or takes the actor of, at once: some ten
-/// requests to the bucket and one restore each, so a thousand actors take
-/// some minutes and leave the bucket and the restores to the requests.
+/// The tenures a process looks at, or takes the actor of, at once, of all its
+/// apps: some ten requests to the bucket and one restore each, so a thousand
+/// actors take some minutes and leave the bucket and the restores to the
+/// requests.
 const AT_ONCE: usize = 4;
+static LOOKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_ONCE);
+/// How many times as long as for a look a tenure must be quiet before the
+/// ownership records of its class are listed for the name behind a digest: five
+/// minutes. A live owner on a slow bucket is quiet for less, mostly, and the
+/// listing is of the whole class.
+const NAMES_AFTER: u32 = 20;
 /// The longest wait before a tenure is looked at again whose actor a live
 /// node holds: that owner may go too.
 const AGAIN_HELD: Duration = Duration::from_secs(60);
@@ -46,13 +54,20 @@ const AGAIN: Duration = Duration::from_secs(300);
 /// the log says so as a warning: past the first five tries.
 const LATE: Duration = Duration::from_secs(600);
 
+/// Why a take found no such actor, though its record points at this store. A
+/// tenure's first write goes to the witness only after the actor's first
+/// snapshot is in the bucket (`ActorState::start_replication`), so there is
+/// always something there: said, and looked at again, rather than believed.
+const NOTHING: &str = "the bucket shows nothing of an actor whose record points at this store";
+
 /// What a look at a tenure found.
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
     /// The takeover ran: the bucket has what the store held.
     Home,
-    /// No takeover needs these bytes (they landed, their loss was accepted,
-    /// the actor is gone), or none can be started for them here.
+    /// The record shows that no takeover will ask for these bytes: they landed,
+    /// their loss was accepted, or the actor is gone. Final, so only where it is
+    /// proved.
     NotOwed,
     /// A live node holds the actor, or a request to delete or restore it is
     /// under way.
@@ -128,14 +143,19 @@ impl Looks {
 
 /// Looks for such tenures, twice in the time a tenure must be quiet, while
 /// the app's runtime lives.
-pub(super) async fn owed_loop(service: Weak<ServiceInner>, cluster: Arc<Cluster>) {
-    let after = cluster.witness_owed_after;
+pub(super) async fn owed_loop(service: Weak<ServiceInner>, cluster: Weak<Cluster>) {
+    let Some((after, app)) = cluster
+        .upgrade()
+        .map(|c| (c.witness_owed_after, c.serves().to_owned()))
+    else {
+        return;
+    };
     let every = (after / 2).max(Duration::from_millis(100));
     let mut looks = Looks::default();
-    let shown = Shown(cluster.serves().to_owned());
+    let shown = Shown(app);
     loop {
         tokio::time::sleep(every).await;
-        let Some(inner) = service.upgrade() else {
+        let (Some(inner), Some(cluster)) = (service.upgrade(), cluster.upgrade()) else {
             return;
         };
         if inner.mailboxes.is_closed() {
@@ -157,8 +177,8 @@ impl Drop for Shown {
     }
 }
 
-/// One look at every tenure due, [`AT_ONCE`] at a time, the one quiet for
-/// longest first.
+/// One look at every tenure due, [`AT_ONCE`] at a time in the process, the one
+/// quiet for longest first.
 async fn pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
@@ -166,7 +186,9 @@ async fn pass(
     looks: &mut Looks,
     after: Duration,
 ) {
-    let held = witness.holding(cluster, after).await;
+    let held = witness
+        .holding(cluster, after.saturating_mul(NAMES_AFTER))
+        .await;
     let known: std::collections::HashSet<_> = held.iter().map(Quiet::key).collect();
     looks.0.retain(|key, _| known.contains(key));
     let due: Vec<Quiet> = held
@@ -175,6 +197,8 @@ async fn pass(
         .collect();
     let mut looked = futures_util::stream::iter(due)
         .map(|tenure| async move {
+            // Never closed.
+            let _turn = LOOKING.acquire().await;
             let found = look(inner, cluster, witness, &tenure).await;
             (tenure, found)
         })
@@ -241,18 +265,14 @@ async fn look(
     let record = match cluster.owner_record_listed(&address).await {
         Ok(Some((_, Some(record)))) => record,
         Ok(None) => return Found::NotOwed,
-        // A removal's mark, or a record of a later version.
-        Ok(Some((_, None))) => return Found::NotOwed,
+        // A removal's mark, which goes, or a record of a later version.
+        Ok(Some((_, None))) => {
+            return Found::Later("the actor's ownership record cannot be read".into());
+        }
         Err(e) => return Found::Later(e),
     };
     if !owed_to(&record, &cluster.node_id, witness.id(), tenure.generation) {
-        // Held at that generation by an owner that named no witness yet, or
-        // another store since, it is not over: that owner may go too.
-        return if record.generation <= tenure.generation && record.holder.is_some() {
-            Found::Held
-        } else {
-            Found::NotOwed
-        };
+        return not_asked(&record, tenure.generation);
     }
     match cluster.other_owner(&address).await {
         Ok(None) => {}
@@ -260,6 +280,23 @@ async fn look(
         Err(e) => return Found::Later(format!("{e:?}")),
     }
     take(inner, cluster, &address).await
+}
+
+/// What `record`, which points at none of the tenure at `generation` of this
+/// store, says of it.
+fn not_asked(record: &OwnerRecord, generation: u64) -> Found {
+    match record.generation.cmp(&generation) {
+        // Moved on, and points at none of it.
+        std::cmp::Ordering::Greater => Found::NotOwed,
+        // Its own release, everything landed. Held still, by an owner that
+        // names another store or none: that owner may go too.
+        std::cmp::Ordering::Equal if record.holder.is_none() => Found::NotOwed,
+        std::cmp::Ordering::Equal => Found::Held,
+        // Older than the tenure: an old answer.
+        std::cmp::Ordering::Less => {
+            Found::Later("the actor's ownership record is older than what is held".into())
+        }
+    }
 }
 
 /// Takes `address` over, here, or on a peer while this node drains: it asks
@@ -275,7 +312,7 @@ async fn take(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: &Actor
         return match cluster.take(&peer, address).await.0 {
             TakeAnswer::Held => Found::Home,
             TakeAnswer::HeldBy(_) => Found::Held,
-            TakeAnswer::NoSuchActor => Found::NotOwed,
+            TakeAnswer::NoSuchActor => Found::Later(NOTHING.into()),
             TakeAnswer::Unavailable(why) | TakeAnswer::Failed(why) => Found::Later(why),
         };
     }
@@ -292,7 +329,7 @@ async fn take(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: &Actor
     match taken {
         Taken::Held => Found::Home,
         Taken::HeldBy(_) => Found::Held,
-        Taken::NoSuchActor => Found::NotOwed,
+        Taken::NoSuchActor => Found::Later(NOTHING.into()),
         Taken::Refused(why) => Found::Later(why),
     }
 }
@@ -328,6 +365,24 @@ mod tests {
             wasmkeep_storage::encode_segment(&"A".repeat(100))
         );
         assert_eq!(address_of("acme/shop", &long), None);
+    }
+
+    /// A tenure is let go for good only where the record proves that nobody will
+    /// ask for it: not on a record older than the tenure.
+    #[test]
+    fn only_a_record_that_moved_on_lets_a_tenure_go() {
+        let record = |generation, held: bool| OwnerRecord {
+            holder: held.then(|| ("n1".to_owned(), "i1".to_owned())),
+            generation,
+            recorded: None,
+        };
+        for held in [false, true] {
+            assert_eq!(not_asked(&record(6, held), 5), Found::NotOwed);
+            let old = not_asked(&record(4, held), 5);
+            assert!(matches!(old, Found::Later(_)), "{old:?}");
+        }
+        assert_eq!(not_asked(&record(5, false), 5), Found::NotOwed);
+        assert_eq!(not_asked(&record(5, true), 5), Found::Held);
     }
 
     /// A tenure is looked at again after twice the wait, up to a bound; one

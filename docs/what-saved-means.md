@@ -380,7 +380,8 @@ What it does not promise:
   said `not complete`, keep the data directory of every node until they run
   again. From 0.19.1 the witness then brings those writes into the bucket by
   itself, within about a minute for a few actors and some minutes for a
-  thousand, whether or not anybody calls them; before 0.19.1 only a call to the
+  thousand, whether or not anybody calls them (an actor whose name has more than
+  small letters, digits, `-`, `_` and `.`: after five minutes); before 0.19.1 only a call to the
   actor does. `wasmkeep cluster verify` names the actors that still wait.
 - A backup or an export taken while writes are held only by the witness
   does not have them yet.

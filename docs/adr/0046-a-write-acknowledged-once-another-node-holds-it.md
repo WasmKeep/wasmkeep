@@ -2058,7 +2058,18 @@ one GET. It starts the takeover if
 It then takes the actor as an operator's move to this node would, and lets it go
 once the takeover has restored it: by then the bucket has the writes. While this
 node drains, a peer is asked to take it, since a drained node's directory goes
-next. Four at a time, the longest quiet first.
+next. Four at a time in the process, whatever the number of its apps, the longest
+quiet first.
+
+A tenure is let go for good only where the record proves that nobody will ask for
+it: the record is gone, of a later generation, or the tenure's own release, and
+points at none of it. One that cannot be read, or is older than the tenure, is
+read again later.
+
+An actor that the store holds by a digest is looked for in a listing of its
+class's records, as the sweep does, only once its tenure was quiet for five
+minutes: a live owner on a slow bucket is quiet for a while too, and the listing
+is of the whole class.
 
 A look that finds a live owner comes again after 15 s, then each time after twice
 as long, up to a minute. One whose takeover failed (the bucket slow, the owner's
@@ -2074,6 +2085,10 @@ pointer in the record, and none comes back (amendment of 2026-12-23), so those
 bytes never start one. The simulations of the takeover, whose cases are the
 witness as the taker, two takers at once, the owner's late uploads, a taker
 stopped half-way and an accepted loss, cover what it starts as they are.
+
+A take asks first whether the bucket has anything of the actor. It always does
+when a witness holds writes of it: a new actor's first snapshot is in the bucket
+before its first event runs, though its record can name a witness earlier.
 
 ### By when
 
@@ -2099,6 +2114,8 @@ the record is written again at each try. Its text says where to look.
   about 200 characters as the keys encode it): no key tells its name, so nothing
   can be started for it. The witness says so once, and the next call to the actor
   brings the writes home.
+- **An older copy of the node's own disk** answers without the newest writes, as
+  it did for a call; now it does within a minute of the node's start.
 - **A node that has the store but no longer serves the app or the class** starts
   nothing.
 - **Between the owner's stop and that takeover** the writes are on one disk.
