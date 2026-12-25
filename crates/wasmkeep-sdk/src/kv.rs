@@ -144,6 +144,7 @@ impl PutOptions {
 
 /// Why a KV operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// A conditional write found another version (or a key where it
     /// expected none).

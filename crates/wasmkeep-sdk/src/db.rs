@@ -102,6 +102,7 @@ pub enum Outcome {
 
 /// Why a database request failed.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// A statement failed in the database (statement `statement`, from 0;
     /// `None` when the transaction around them failed to begin or commit).

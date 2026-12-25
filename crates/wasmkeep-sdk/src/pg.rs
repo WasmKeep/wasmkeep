@@ -255,6 +255,7 @@ pub(crate) enum Call {
 
 /// Why a call failed (ADR 0032, section 10).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The server answered an error ([`SqlError::sqlstate`]: `23505` for a
     /// unique violation). The statement's transaction was rolled back:

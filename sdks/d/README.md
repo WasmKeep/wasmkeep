@@ -78,6 +78,8 @@ CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 
 ## API
 
+What it lacks: [the experimental SDKs](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#what-the-experimental-sdks-lack).
+
 | | |
 | --- | --- |
 | Hooks | A struct of static functions, each optional, exported with `mixin Actor!S`: `init()`, `fetch(ref Request) -> Response`, `alarm()`, `open(ulong conn, const(char)[] path) -> bool` (false refuses), `message(ulong conn, const(ubyte)[] data, bool binary)`, `close(ulong conn, ushort code, const(char)[] reason)`. Without `open`, connections are accepted when `message` is defined |

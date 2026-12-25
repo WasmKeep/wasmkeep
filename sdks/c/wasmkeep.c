@@ -25,6 +25,8 @@ static void set_error(const char *kind, const uint8_t *msg, size_t len) {
 
 static void fail_with(const char *kind, const char *msg) { set_error(kind, (const uint8_t *)msg, strlen(msg)); }
 
+void wk_set_error_(const char *kind, const char *message) { fail_with(kind, message); }
+
 const char *wk_error(void) { return error_message; }
 const char *wk_error_kind(void) { return error_kind; }
 
@@ -240,6 +242,272 @@ int64_t wk_now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* --------------------------------------------------------------- files */
+
+static void *copied(const void *from, size_t size) {
+  void *out = malloc(size);
+  if (!out) abort();
+  memcpy(out, from, size);
+  return out;
+}
+
+static actor_string_t borrowed(wk_bytes b) {
+  actor_string_t out = {(uint8_t *)b.ptr, b.len};
+  return out;
+}
+
+static wk_bytes viewed(const actor_string_t *s) {
+  wk_bytes out = {(const char *)s->ptr, s->len};
+  return out;
+}
+
+/* An empty text is none given. */
+static actor_option_string_t optional_text(wk_bytes b) {
+  actor_option_string_t out = {b.len > 0, borrowed(b)};
+  return out;
+}
+
+/* The kind, and `kind: detail` (or the kind alone) as the message. */
+static void blobs_failed(wasmkeep_actor_blobs_blob_error_t *err) {
+  static const char *const kinds[] = {"invalid-key", "too-large", "quota-exceeded",
+                                      "conflict", "not-allowed", "unavailable"};
+  const char *kind = err->tag < sizeof kinds / sizeof *kinds ? kinds[err->tag] : "unavailable";
+  const actor_string_t *detail = NULL;
+  switch (err->tag) {
+    case WASMKEEP_ACTOR_BLOBS_BLOB_ERROR_INVALID_KEY: detail = &err->val.invalid_key; break;
+    case WASMKEEP_ACTOR_BLOBS_BLOB_ERROR_NOT_ALLOWED: detail = &err->val.not_allowed; break;
+    case WASMKEEP_ACTOR_BLOBS_BLOB_ERROR_UNAVAILABLE: detail = &err->val.unavailable; break;
+    default: break;
+  }
+  char said[sizeof error_message];
+  if (detail && detail->len > 0) snprintf(said, sizeof said, "%s: %.*s", kind, (int)detail->len, (char *)detail->ptr);
+  else snprintf(said, sizeof said, "%s", kind);
+  fail_with(kind, said);
+  wasmkeep_actor_blobs_blob_error_free(err);
+}
+
+static wk_blobs_info to_info(const wasmkeep_actor_blobs_blob_info_t *raw) {
+  wk_blobs_info out = {viewed(&raw->key), raw->size, viewed(&raw->content_type), viewed(&raw->etag),
+                       raw->modified_ms, NULL};
+  return out;
+}
+
+void wk_blobs_info_free(wk_blobs_info *info) {
+  if (info->raw_) {
+    wasmkeep_actor_blobs_blob_info_free(info->raw_);
+    free(info->raw_);
+  }
+  memset(info, 0, sizeof *info);
+}
+
+int wk_blobs_head(wk_bytes key, wk_blobs_info *out) {
+  memset(out, 0, sizeof *out);
+  actor_string_t k = borrowed(key);
+  wasmkeep_actor_blobs_option_blob_info_t found;
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (!wasmkeep_actor_blobs_head(&k, &found, &err)) {
+    blobs_failed(&err);
+    return -1;
+  }
+  if (!found.is_some) return 0;
+  *out = to_info(&found.val);
+  out->raw_ = copied(&found.val, sizeof found.val);
+  return 1;
+}
+
+int wk_blobs_get(wk_bytes key, wk_blobs_file *out) {
+  memset(out, 0, sizeof *out);
+  actor_string_t k = borrowed(key);
+  wasmkeep_actor_blobs_option_tuple2_blob_info_list_u8_t found;
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (!wasmkeep_actor_blobs_get(&k, &found, &err)) {
+    blobs_failed(&err);
+    return -1;
+  }
+  if (!found.is_some) return 0;
+  out->info = to_info(&found.val.f0);
+  out->body.ptr = (const char *)found.val.f1.ptr;
+  out->body.len = found.val.f1.len;
+  out->raw_ = copied(&found.val, sizeof found.val);
+  return 1;
+}
+
+void wk_blobs_file_free(wk_blobs_file *file) {
+  if (file->raw_) {
+    wasmkeep_actor_blobs_tuple2_blob_info_list_u8_free(file->raw_);
+    free(file->raw_);
+  }
+  memset(file, 0, sizeof *file);
+}
+
+bool wk_blobs_put(wk_bytes key, const void *body, size_t len, const wk_blobs_put_options *options,
+                  wk_blobs_info *out) {
+  if (out) memset(out, 0, sizeof *out);
+  wasmkeep_actor_blobs_write_options_t how = {0};
+  if (options) {
+    how.content_type = optional_text(options->content_type);
+    if (options->if_absent && options->if_match.len > 0) {
+      fail_with("not-allowed", "not-allowed: if-absent and if-match are exclusive");
+      return false;
+    }
+    if (options->if_absent) {
+      how.condition.tag = WASMKEEP_ACTOR_BLOBS_CONDITION_ABSENT;
+    } else if (options->if_match.len > 0) {
+      how.condition.tag = WASMKEEP_ACTOR_BLOBS_CONDITION_ETAG;
+      how.condition.val.etag = borrowed(options->if_match);
+    }
+  }
+  actor_string_t k = borrowed(key);
+  actor_list_u8_t bytes = {(uint8_t *)body, len};
+  wasmkeep_actor_blobs_blob_info_t info;
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (!wasmkeep_actor_blobs_put(&k, &bytes, &how, &info, &err)) {
+    blobs_failed(&err);
+    return false;
+  }
+  if (out) {
+    *out = to_info(&info);
+    out->raw_ = copied(&info, sizeof info);
+  } else {
+    wasmkeep_actor_blobs_blob_info_free(&info);
+  }
+  return true;
+}
+
+bool wk_blobs_delete(wk_bytes key) {
+  actor_string_t k = borrowed(key);
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (wasmkeep_actor_blobs_delete(&k, &err)) return true;
+  blobs_failed(&err);
+  return false;
+}
+
+/* A listing's memory: the host's, then the entries as this SDK gives them. */
+typedef struct listing_raw {
+  wasmkeep_actor_blobs_listing_t host;
+  wk_blobs_info entries[];
+} listing_raw;
+
+bool wk_blobs_list(wk_bytes prefix, wk_bytes after, uint32_t limit, wk_blobs_listing *out) {
+  memset(out, 0, sizeof *out);
+  actor_string_t p = borrowed(prefix), a = borrowed(after);
+  wasmkeep_actor_blobs_listing_t page;
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (!wasmkeep_actor_blobs_list(&p, after.len > 0 ? &a : NULL, limit ? limit : 1000, &page, &err)) {
+    blobs_failed(&err);
+    return false;
+  }
+  listing_raw *raw = malloc(sizeof *raw + page.entries.len * sizeof *raw->entries);
+  if (!raw) abort();
+  raw->host = page;
+  for (size_t i = 0; i < page.entries.len; i++) raw->entries[i] = to_info(&page.entries.ptr[i]);
+  out->entries = raw->entries;
+  out->count = page.entries.len;
+  if (page.next.is_some) out->next = viewed(&page.next.val);
+  out->raw_ = raw;
+  return true;
+}
+
+void wk_blobs_listing_free(wk_blobs_listing *listing) {
+  if (listing->raw_) {
+    wasmkeep_actor_blobs_listing_free(&((listing_raw *)listing->raw_)->host);
+    free(listing->raw_);
+  }
+  memset(listing, 0, sizeof *listing);
+}
+
+bool wk_blobs_list_all(wk_bytes prefix, uint32_t page_size, bool (*each)(const wk_blobs_info *info, void *context),
+                       void *context) {
+  wk_blobs_listing page;
+  wk_bytes start = {"", 0};
+  if (!wk_blobs_list(prefix, start, page_size, &page)) return false;
+  for (;;) {
+    for (size_t i = 0; i < page.count; i++) {
+      if (!each(&page.entries[i], context)) {
+        wk_blobs_listing_free(&page);
+        return true;
+      }
+    }
+    if (page.next.len == 0) {
+      wk_blobs_listing_free(&page);
+      return true;
+    }
+    wk_blobs_listing more;
+    bool ok = wk_blobs_list(prefix, page.next, page_size, &more);
+    wk_blobs_listing_free(&page);
+    if (!ok) return false;
+    page = more;
+  }
+}
+
+/* A link's memory: the host's, then the headers as this SDK gives them. */
+typedef struct link_raw {
+  wasmkeep_actor_blobs_upload_link_t host;
+  wk_blobs_link_header headers[];
+} link_raw;
+
+/* Takes the link's memory. */
+static void to_link(const wasmkeep_actor_blobs_upload_link_t *host, wk_blobs_link *out) {
+  link_raw *raw = malloc(sizeof *raw + host->headers.len * sizeof *raw->headers);
+  if (!raw) abort();
+  raw->host = *host;
+  for (size_t i = 0; i < host->headers.len; i++) {
+    raw->headers[i].name = viewed(&host->headers.ptr[i].f0);
+    raw->headers[i].value = viewed(&host->headers.ptr[i].f1);
+  }
+  out->url = viewed(&host->url);
+  out->method = viewed(&host->method);
+  out->headers = raw->headers;
+  out->header_count = host->headers.len;
+  out->expires_at_ms = host->expires_at_ms;
+  out->raw_ = raw;
+}
+
+void wk_blobs_link_free(wk_blobs_link *link) {
+  if (link->raw_) {
+    wasmkeep_actor_blobs_upload_link_free(&((link_raw *)link->raw_)->host);
+    free(link->raw_);
+  }
+  memset(link, 0, sizeof *link);
+}
+
+bool wk_blobs_link_download(wk_bytes key, const wk_blobs_download_options *options, wk_blobs_link *out) {
+  memset(out, 0, sizeof *out);
+  wasmkeep_actor_blobs_download_options_t how = {0};
+  how.disposition.tag = WASMKEEP_ACTOR_BLOBS_DISPOSITION_ATTACHMENT;
+  if (options) {
+    how.expires_in_secs.is_some = options->expires_in_secs > 0;
+    how.expires_in_secs.val = options->expires_in_secs;
+    if (options->show_inline) how.disposition.tag = WASMKEEP_ACTOR_BLOBS_DISPOSITION_INLINE;
+    else how.disposition.val.attachment = optional_text(options->filename);
+  }
+  actor_string_t k = borrowed(key);
+  wasmkeep_actor_blobs_upload_link_t link = {0};
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (!wasmkeep_actor_blobs_link_download(&k, &how, &link.url, &err)) {
+    blobs_failed(&err);
+    return false;
+  }
+  actor_string_dup(&link.method, "GET");
+  to_link(&link, out);
+  return true;
+}
+
+bool wk_blobs_link_upload(wk_bytes key, uint64_t size, wk_bytes content_type, uint32_t expires_in_secs,
+                          wk_blobs_link *out) {
+  memset(out, 0, sizeof *out);
+  actor_string_t k = borrowed(key);
+  wasmkeep_actor_blobs_upload_options_t how = {size, borrowed(content_type), {expires_in_secs > 0, expires_in_secs}};
+  wasmkeep_actor_blobs_upload_link_t link;
+  wasmkeep_actor_blobs_blob_error_t err;
+  if (!wasmkeep_actor_blobs_link_upload(&k, &how, &link, &err)) {
+    blobs_failed(&err);
+    return false;
+  }
+  to_link(&link, out);
+  return true;
 }
 
 /* -------------------------------------------------------------- alarms */

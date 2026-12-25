@@ -67,6 +67,8 @@ of 0.57 MB, measured with huge pages on).
 | `wk.env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/main/docs/reference/api.md#interface-env)), or `null` |
 | `wk.selfAddress()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `wk.setHeader(&response, name, value)` | Adds a header to a response |
+| `wk.blobs`: `put`, `get`, `head`, `delete`, `list`, `listAll`, `linkDownload`, `linkUpload` | [Files](../../docs/files.md); `error.Conflict`, `error.Unavailable`, ... |
+| `wk.pg`: `query`, `exec`, `batch`, `begin` (a `Transaction`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app; `error.Sql`, `error.Timeout`, ... and `wk.pg.lastFailure()`, with the SQLSTATE and if a retry is safe. Add the C SDK's `wasmkeep_connect.c` to the build |
 | `wk.flush()` | Returns once everything committed so far is durable; `error.Sql` |
 | `wk.deleteSelf()`, `wk.deleteSelfDurable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (`error.Sql`) |
 | `wk.nowMs()` | |

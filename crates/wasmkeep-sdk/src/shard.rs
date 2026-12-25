@@ -77,8 +77,10 @@ pub const CALLER_INCARNATION_HEADER: &str = "x-wasmkeep-caller-incarnation";
 /// drops from an actor's answer to a call.
 pub const VERSION_HEADER: &str = "wasmkeep-shard-version";
 
-/// Errors of the shard module, its client and its admin calls.
+/// Errors of the shard module, its client and its admin calls. Match with a
+/// last arm for the kinds to come.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The point stayed refused (`closed`, or `moved` with no better map)
     /// for the whole retry time.
@@ -91,8 +93,11 @@ pub enum Error {
     /// The change was refused (the caller does not own the entry, the
     /// change is sealed, there is none to cancel).
     Refused(String),
-    Forbidden,
-    Conflict,
+    /// The caller may not ask this: the shard's text, or empty.
+    Forbidden(String),
+    /// What the request was made for is not what is there any more, or is
+    /// another's: the shard's text.
+    Conflict(String),
     Invalid(String),
     Storage(String),
     Call(String),
@@ -107,9 +112,10 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => f.write_str("closed"),
-            Self::Forbidden => f.write_str("forbidden"),
-            Self::Conflict => f.write_str("conflict"),
+            Self::Forbidden(m) if m.is_empty() => f.write_str("forbidden"),
             Self::NotBuilt(m)
+            | Self::Forbidden(m)
+            | Self::Conflict(m)
             | Self::Busy(m)
             | Self::Refused(m)
             | Self::Invalid(m)
@@ -1589,9 +1595,9 @@ pub(crate) fn answer_error(status: u16, body: &[u8]) -> Error {
     let text = String::from_utf8_lossy(body).trim().to_owned();
     match status {
         400 => Error::Invalid(text),
-        403 => Error::Forbidden,
+        403 => Error::Forbidden(text),
         409 if text.starts_with("busy") => Error::Busy(text),
-        409 if text.starts_with("conflict") => Error::Conflict,
+        409 if text.starts_with("conflict") => Error::Conflict(text),
         409 => Error::Refused(text),
         s => Error::Call(format!("answered {s}: {text}")),
     }

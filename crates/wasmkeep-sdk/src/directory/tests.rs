@@ -59,10 +59,7 @@ fn split_merge_versions_and_replay() {
 #[test]
 fn ownership_limits_and_invalid_boundaries() {
     let a = initial();
-    assert_eq!(
-        a.change("other", &split(0, 10, 1, "x")),
-        Err(Error::Forbidden)
-    );
+    assert_eq!(a.change("other", &split(0, 10, 1, "x")), Err(forbidden()));
     for (lo, at) in [(1, 2), (0, 0)] {
         assert!(a.change("app/owner", &split(lo, at, 1, "x")).is_err());
     }
@@ -212,7 +209,7 @@ fn a_note_is_taken_out_by_its_own_change_only() {
         b.settled("app/other", "s").map(drop),
         b.noting("app/other", "s", None).map(drop),
     ] {
-        assert_eq!(r, Err(Error::Forbidden));
+        assert_eq!(r, Err(forbidden()));
     }
 }
 
@@ -265,7 +262,7 @@ fn a_change_shut_out_is_never_made_however_late() {
     let made = a.change(ME, &late).unwrap();
     assert_eq!(made.fenced(ME, "7", 1), Ok((made.clone(), true)));
     let other = a.fenced("app/other", "7", 1).map(drop);
-    assert_eq!(other, Err(Error::Forbidden));
+    assert_eq!(other, Err(forbidden()));
 }
 
 /// The bytes of the four questions, both ways (`note-vectors.txt`).

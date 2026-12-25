@@ -259,6 +259,7 @@ impl Default for Options {
 
 /// Why a call failed (ADR 0032, section 10).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The server answered an error to [`command`]: `WRONGTYPE ...`.
     /// A plain command did not run.

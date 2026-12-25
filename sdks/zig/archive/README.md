@@ -9,7 +9,7 @@ building an actor needs no wit-bindgen. Needs Zig 0.17.
 
 In this directory:
 
-- `zig/`: the SDK (`wasmkeep.zig`, with `kv.zig`, `queue.zig`,
+- `zig/`: the SDK (`wasmkeep.zig`, with `blobs.zig`, `pg.zig`, `kv.zig`, `queue.zig`,
   `workflow.zig`, `directory.zig`, `aggregate.zig` and `shard.zig`); `version` in `wasmkeep.zig` is `"@SDK_VERSION@"`.
 - `c/`: the C SDK it wraps, and `c/gen/`, the generated bindings.
 - `wit/`: the WIT they were generated from.
@@ -37,7 +37,7 @@ $ZIG translate-c -target wasm32-wasi -lc -I "$SDK/c/gen" -I "$SDK/c" "$SDK/c/was
 # A 1 MiB stack: Zig's default (16 MiB) is reserved in every actor's memory.
 $ZIG build-exe -target wasm32-wasi -fno-entry -mexec-model=reactor -rdynamic -O ReleaseSmall --stack 1048576 \
   -lc -I "$SDK/c/gen" -I "$SDK/c" \
-  "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" "$SDK/c/wasmkeep_patterns.c" \
+  "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" "$SDK/c/wasmkeep_patterns.c" "$SDK/c/wasmkeep_connect.c" \
   "$SDK/c/gen/actor.c" "$SDK/c/gen/actor_component_type.o" \
   --dep wasmkeep -Mroot=app.zig \
   --dep wasmkeep_c -Mwasmkeep="$SDK/zig/wasmkeep.zig" \

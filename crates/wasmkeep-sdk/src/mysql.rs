@@ -152,6 +152,7 @@ pub(crate) enum Call {
 
 /// Why a call failed (ADR 0032, section 10).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The server answered an error ([`SqlError::code`]: `1062` for a
     /// duplicate key; [`SqlError::sqlstate`]: `23000`). In a [`batch`],

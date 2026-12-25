@@ -1310,7 +1310,7 @@ impl Dir for MDir<'_> {
             .borrow()
             .as_ref()
             .map(|s| s.map.clone())
-            .ok_or(directory::Error::NotFound)
+            .ok_or_else(directory::not_found)
     }
     fn change(&mut self, _: &str, c: &directory::Change) -> Result<Map, directory::Error> {
         self.tick()?;
@@ -1333,7 +1333,7 @@ impl Dir for MDir<'_> {
         }
         let next = {
             let mut d = self.w.dir.borrow_mut();
-            let s = d.as_mut().ok_or(directory::Error::NotFound)?;
+            let s = d.as_mut().ok_or_else(directory::not_found)?;
             let mut next = s.change(&Self::owner(), c)?;
             if OLD_DIR.with(Cell::get) {
                 // It writes what it knows; the rest stays as it was.
@@ -1350,14 +1350,14 @@ impl Dir for MDir<'_> {
     }
     fn named(&mut self, _: &str) -> Result<(Map, node::Note, Option<String>), directory::Error> {
         if OLD_DIR.with(Cell::get) {
-            return Err(directory::Error::NotFound);
+            return Err(directory::not_found());
         }
         self.tick()?;
         if NO_ANSWER.with(|n| n.replace(n.get().saturating_sub(1)) == 1) {
             return Err(directory::Error::Call("503 restored, waiting".into()));
         }
         let d = self.w.dir.borrow();
-        let s = d.as_ref().ok_or(directory::Error::NotFound)?;
+        let s = d.as_ref().ok_or_else(directory::not_found)?;
         let life = Some(format!(
             "{:016x}.{}",
             self.w.dir_scope.get(),
@@ -1374,10 +1374,10 @@ impl Dir for MDir<'_> {
     ) -> Result<(), directory::Error> {
         self.tick()?;
         if OLD_DIR.with(Cell::get) {
-            return Err(directory::Error::NotFound);
+            return Err(directory::not_found());
         }
         let mut d = self.w.dir.borrow_mut();
-        let s = d.as_mut().ok_or(directory::Error::NotFound)?;
+        let s = d.as_mut().ok_or_else(directory::not_found)?;
         let open = open.map(node::Open::at_the_directory);
         *s = s.noting(&Self::owner(), op, open.as_ref())?;
         Ok(())
@@ -1385,7 +1385,7 @@ impl Dir for MDir<'_> {
     fn settle(&mut self, _: &str, op: u64) -> Result<(), directory::Error> {
         self.tick()?;
         if OLD_DIR.with(Cell::get) {
-            return Err(directory::Error::NotFound);
+            return Err(directory::not_found());
         }
         let (before, after) = {
             let mut f = self.w.f.borrow_mut();
@@ -1399,7 +1399,7 @@ impl Dir for MDir<'_> {
             return Err(directory::Error::Call("lost".into()));
         }
         let mut d = self.w.dir.borrow_mut();
-        let s = d.as_mut().ok_or(directory::Error::NotFound)?;
+        let s = d.as_mut().ok_or_else(directory::not_found)?;
         *s = s.settled(&Self::owner(), &op.to_string())?;
         if after {
             return Err(directory::Error::Call("timed out".into()));
@@ -1409,7 +1409,7 @@ impl Dir for MDir<'_> {
     fn fence(&mut self, _: &str, op: u64, expect: u64) -> Result<(bool, u64), directory::Error> {
         self.tick()?;
         if OLD_DIR.with(Cell::get) {
-            return Err(directory::Error::NotFound);
+            return Err(directory::not_found());
         }
         let (before, after) = {
             let mut f = self.w.f.borrow_mut();
@@ -1423,7 +1423,7 @@ impl Dir for MDir<'_> {
             return Err(directory::Error::Call("lost".into()));
         }
         let mut d = self.w.dir.borrow_mut();
-        let s = d.as_mut().ok_or(directory::Error::NotFound)?;
+        let s = d.as_mut().ok_or_else(directory::not_found)?;
         let (next, made) = s.fenced(&Self::owner(), &op.to_string(), expect)?;
         *s = next;
         let version = s.map.version;

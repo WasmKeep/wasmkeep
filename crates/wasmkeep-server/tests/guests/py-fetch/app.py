@@ -15,6 +15,8 @@ instead.
 
 from urllib.parse import parse_qs
 
+import files
+import pgs
 import script
 from wasmkeep import Actor, Response, http, storage
 
@@ -57,6 +59,11 @@ class Fetch(Actor):
         path, _, query = req.path.partition("?")
         if path.startswith("/sdk/"):
             return script.serve(req, path[len("/sdk/") :], query.removeprefix("url="))
+        if path.startswith("/pg/"):
+            return pgs.answer(path[len("/pg/") :], query)
+        filed = files.serve(req, path, query)
+        if filed is not None:
+            return filed
         q = parse_qs(query)
         if req.method == "GET" and path == "/fetch":
             return line(fetch_one(request(q.get("url", [""])[0], int(q.get("send", ["0"])[0]))))

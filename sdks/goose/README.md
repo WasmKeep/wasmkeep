@@ -60,6 +60,8 @@ event ends in an error. What must last goes in the database.
 | --- | --- |
 | `exec(sql, a, b, ...)` | Rows changed. Up to 4 parameters: integers, floats, text (`u8` slices), `blob(bytes)`, `null_value()`; call `bind(v)` first for each one before those |
 | `exec_durable(sql, a, b, ...)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Inside a transaction it takes only `COMMIT` |
+| `flush()`, `try_flush()` | Returns once everything committed so far is durable; `try_flush` gives 0, or -1 |
+| `delete_self_durable()`, `try_delete_self_durable()` | Deletes this actor now, returning once the delete is durable; `try_` gives 0, or -1 |
 | `query(sql, a, b, ...)` | `Rows`: `rows()`, `columns()`, then `int`, `real`, `bytes` (text and blobs), `is_null`, each `(row, column)`. Valid until the event ends |
 | `query_int(sql, a, b)` | First column of the first row; a query that failed or gave no row ends the event |
 | `try_exec(sql)`, `try_exec_durable(sql)`, `try_query(sql)` | The same after `bind`, for a failure you handle: -1, or `!rows.ok()`; then `error_kind()` and `error()` |

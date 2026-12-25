@@ -9,9 +9,12 @@
 // requests, GETs or POSTs of N bytes, with `fetchAll`, and answers one line
 // each, as /fetch words it; with seq=1, one `fetch` after the other instead.
 //
-// /sdk/... is the behaviour script of every SDK (script.zig).
+// /sdk/... is the behaviour script of every SDK (script.zig), and /files/... and
+// the like are the files routes of every SDK (files.zig).
 const std = @import("std");
 const wk = @import("wasmkeep");
+const files = @import("files.zig");
+const pg = @import("pg.zig");
 const script = @import("script.zig");
 
 pub const init = script.init;
@@ -101,10 +104,12 @@ pub fn fetch(req: *wk.Request) !wk.Response {
         const url: [*:0]const u8 = if (at) |i| req.raw.path + i + 5 else "";
         return script.serve(req, req.path[5 .. at orelse req.path.len], url);
     }
-    if (!std.mem.eql(u8, req.method, "GET")) return wk.reply(404, "GET /fetch?url=...\n", .{});
     const q = std.mem.indexOfScalar(u8, req.path, '?');
     const path = if (q) |i| req.path[0..i] else req.path;
     const query = if (q) |i| req.path[i + 1 ..] else "";
+    if (std.mem.startsWith(u8, path, "/pg/")) return pg.answer(path[4..], query);
+    if (files.serve(req, path, query)) |r| return r;
+    if (!std.mem.eql(u8, req.method, "GET")) return wk.reply(404, "GET /fetch?url=...\n", .{});
     if (std.mem.eql(u8, path, "/fetch")) {
         var url: [1][:0]const u8 = .{""};
         var send: [1][:0]const u8 = .{"0"};

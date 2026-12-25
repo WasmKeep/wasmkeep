@@ -112,9 +112,9 @@ fn every_error_has_its_kind_and_its_text() {
                     .0
                     .unwrap_err();
                 let kind = match e {
-                    aggregate::Error::Full => "full",
-                    aggregate::Error::Forbidden => "forbidden",
-                    aggregate::Error::Conflict => "conflict",
+                    aggregate::Error::Full(_) => "full",
+                    aggregate::Error::Forbidden(_) => "forbidden",
+                    aggregate::Error::Conflict(_) => "conflict",
                     aggregate::Error::Invalid(_) => "invalid",
                     aggregate::Error::Storage(_) => "storage",
                     aggregate::Error::Call(_) => "call",
@@ -128,8 +128,8 @@ fn every_error_has_its_kind_and_its_text() {
                 };
                 let kind = match e {
                     shard::Error::Invalid(_) => "invalid",
-                    shard::Error::Forbidden => "forbidden",
-                    shard::Error::Conflict => "conflict",
+                    shard::Error::Forbidden(_) => "forbidden",
+                    shard::Error::Conflict(_) => "conflict",
                     shard::Error::Busy(_) => "busy",
                     shard::Error::Refused(_) => "refused",
                     shard::Error::Call(_) => "call",
@@ -143,8 +143,8 @@ fn every_error_has_its_kind_and_its_text() {
                     .and_then(directory::answered)
                     .unwrap_err();
                 let kind = match e {
-                    directory::Error::NotFound => "404",
-                    directory::Error::Forbidden => "403",
+                    directory::Error::NotFound(_) => "404",
+                    directory::Error::Forbidden(_) => "403",
                     directory::Error::Conflict(_) => "409",
                     directory::Error::Invalid(_) => "400",
                     directory::Error::Storage(_) => "storage",

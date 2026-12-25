@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 from ._call import CallFailed, call
-from .wire import U64_MAX, Data, Reader, Writer, check_u64, to_bytes
+from .wire import U64_MAX, Data, Reader, Writer, check_u64, lossy, to_bytes
 
 __all__ = ["MAX_ENTRIES", "MAX_META", "Client", "DirectoryError", "Entry", "Map", "point", "decode_map", "encode_map"]
 
@@ -174,7 +174,8 @@ class Client:
         status, reply = call(self.address, "POST", PREFIX + op, {}, body)
         if status != 200:
             version = Reader(reply).u64() if status == 409 else None
-            raise DirectoryError(status, "directory refused request", version)
+            said = "" if status == 409 else lossy(reply)
+            raise DirectoryError(status, said or "directory refused request", version)
         return reply
 
     def entries(self) -> Map:

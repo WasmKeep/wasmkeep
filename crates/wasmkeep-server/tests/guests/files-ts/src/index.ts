@@ -29,7 +29,7 @@ function answer(f: () => string) {
   } catch (e) {
     if (e instanceof NotFound) return { status: 404, body: "none" };
     if (e instanceof blobs.BlobError) {
-      return { status: STATUS[e.kind] ?? 503, body: `err:${e.kind}` };
+      return { status: STATUS[e.kind] ?? 503, body: `err:${e.message}` };
     }
     throw e;
   }
@@ -84,7 +84,9 @@ export default defineActor({
       });
     }
     if (path.startsWith("/link/")) {
-      return answer(() => blobs.linkDownload(path.slice("/link/".length)));
+      return answer(() =>
+        blobs.linkDownload(path.slice("/link/".length), { inline: req.path.endsWith("?inline") }),
+      );
     }
     if (path.startsWith("/upload-link/")) {
       return answer(() => blobs.linkUpload(path.slice("/upload-link/".length), { size: 10, contentType: "image/png" }).url);

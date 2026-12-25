@@ -57,6 +57,29 @@ the component carries an interpreter or a managed runtime, and is larger.
 | **Blood** | Experimental | W | [Blood SDK](../sdks/blood) over the C SDK; Blood 0.0.22 exactly (`scripts/install-blood.sh`, pinned), wasi-sdk, the WASI 0.1 adapter | None (its bindings have no async) | The [counter](../examples/blood-counter) passes, and so does its outbound HTTP, nightly; 70 KB. Missing for Supported: a chat room and a jobs app, WebSockets, actor calls, the batch helper and the pattern clients in its SDK, numbers from `bench/run.sh`, and a stable language: Blood is early pre-alpha, with known gaps in its ownership checker (see [Blood](#blood)) |
 | **Goose** | Experimental | N | [Goose SDK](../sdks/goose) over the C SDK; Goose v2026.6 exactly (`scripts/install-goose.sh`, pinned) writes C, which wasi-sdk links for `wasm32-wasip2`, no adapter | None (its bindings have no async) | The [counter](../examples/goose-counter) passes, and so does its outbound HTTP, nightly; 75 KB. An array that outgrows its reservation (4 MB unless you set it) ends the event with a 500. Missing for Supported: a chat room and a jobs app, WebSockets, actor calls, the batch helper and the pattern clients in its SDK, and numbers from `bench/run.sh` (see [Goose](#goose)) |
 
+### What the experimental SDKs lack
+
+Look here before you begin with one of them. The rest of the interface is in each, with the names of its
+README, and what they have answers as the others do ([below](#the-same-in-every-language)). For the
+Supported languages, the [API reference](reference/api.md) says what each has.
+
+| | D | MoonBit | Blood | Goose | C# |
+| --- | --- | --- | --- | --- | --- |
+| An SDK | Yes | Yes | Yes | Yes | None: the generated bindings |
+| WebSockets | Yes | Yes | None | None | - |
+| Calls to other actors | One at a time | One at a time | None | None | - |
+| Deleting the actor | Yes | Yes | The durable delete only | The durable delete only | - |
+| Requests out | One at a time | One at a time | One at a time | One at a time | - |
+| Key-value, queue and workflow clients | Yes | Yes | None | None | - |
+| [Files](files.md) | None | None | None | None | - |
+| [PostgreSQL, MySQL, Redis, NATS](connections.md) | None | None | None | None | - |
+| Sharded maps, directories, counting trees | None | None | None | None | - |
+| The [database](database.md), big rooms, typed clients, fronts | None | None | None | None | - |
+
+What an SDK lacks can still be called: it is all in the
+[WIT files](../crates/wasmkeep-wit/wit/actor.wit), and each of these SDKs is built on bindings generated
+from them. There is no date for these.
+
 ### WASI 0.3
 
 WASI 0.3 is not a tier: it is an opt-in world, and each language has a
@@ -211,6 +234,9 @@ Among them:
 - After a `flush` or a durable delete that worked, what it covers survives the loss of the node; the error
   says when that is not known ([what saved means](what-saved-means.md#flush-earlier-commits)). A test
   kills the node and reads on another one, in each language.
+- Files are written under the same conditions, and refused with the same kinds: `conflict` when the
+  condition did not hold, `unavailable` when it is not known whether the write landed
+  ([files](files.md#writing-over-a-file)). Not in D and MoonBit.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.

@@ -220,6 +220,50 @@ pg.batch("main", [
 ]);
 ```
 
+Python (`wasmkeep.pg`, imported by its name):
+
+```python
+from wasmkeep import pg
+
+rows = pg.query("main", "SELECT id, total FROM orders WHERE customer = $1", [customer])
+pg.exec("main", "DELETE FROM carts WHERE customer = $1", [customer])
+pg.batch("main", [
+    pg.exec_stmt("INSERT INTO orders (key, customer) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING", [key, customer]),
+    pg.query_stmt("SELECT customer FROM orders WHERE key = $1", [key]),
+])
+```
+
+Go (the package `sdks/go/pg`):
+
+```go
+rows, err := pg.Query("main", "SELECT id, total FROM orders WHERE customer = $1", customer)
+_, err = pg.Exec("main", "DELETE FROM carts WHERE customer = $1", customer)
+outcomes, err := pg.Batch("main",
+	pg.ExecStmt("INSERT INTO orders (key, customer) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING", key, customer),
+	pg.QueryStmt("SELECT customer FROM orders WHERE key = $1", key))
+```
+
+C (`wasmkeep_connect.c` in the build):
+
+```c
+wk_pg_rows rows;
+if (!wk_pg_query(&rows, "main", "SELECT id, total FROM orders WHERE customer = $1", wk_pg_text(customer)))
+  return wk_reply(503, "%s\n", wk_error());
+wk_pg_rows_free(&rows);
+int64_t changed = wk_pg_exec("main", "DELETE FROM carts WHERE customer = $1", wk_pg_text(customer));
+```
+
+Zig (`wk.pg`, with the C SDK's `wasmkeep_connect.c` in the build):
+
+```zig
+var rows = try wk.pg.query("main", "SELECT id, total FROM orders WHERE customer = $1", .{customer}, .{});
+defer rows.deinit();
+_ = try wk.pg.exec("main", "DELETE FROM carts WHERE customer = $1", .{customer}, .{});
+```
+
+One contract test asks every SDK the same questions of a real PostgreSQL,
+and holds each answer against Rust's: values, error kinds and texts.
+
 - `query` and `exec` run one statement in its own transaction; `batch`
   runs up to 100 in one transaction, in order, with no code between them:
   all kept, or none. For code between the statements, see
@@ -281,6 +325,11 @@ try {
   tx.close(); // rolls back if not committed
 }
 ```
+
+In Python it is `pg_transactions.begin("main")`, a `with` block that rolls
+back unless `tx.commit()` ran; in Go `pg.Begin("main")` and
+`defer tx.Close()`; in C `wk_pg_begin` and `wk_pg_close`; in Zig
+`wk.pg.begin("main", .{})` and `defer tx.deinit()`.
 
 What the node holds to, whatever the code does:
 
@@ -402,7 +451,8 @@ given as `XX000`.
 
 The SDKs answer the two questions directly: Rust's
 `Error::is_safe_to_retry()` and `is_unknown_outcome()`, TypeScript's
-`err.safeToRetry` and `err.unknownOutcome`. The host never sends a
+`err.safeToRetry` and `err.unknownOutcome`, and the same two by each other
+SDK's spelling. The host never sends a
 statement twice on its own; a retry is always the code's decision. The
 connection error's text is one fixed message whatever the cause (refused
 by policy, TLS, authentication): the cause goes to the operator's log and

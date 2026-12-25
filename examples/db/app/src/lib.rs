@@ -58,6 +58,8 @@ fn describe(e: &Error) -> String {
         Error::TooLarge(_) => "too-large\n".into(),
         Error::Refused(status, _) => format!("refused {status}\n"),
         Error::Call(_) => "call\n".into(),
+        // A kind that a later SDK adds.
+        e => format!("{e}\n"),
     }
 }
 

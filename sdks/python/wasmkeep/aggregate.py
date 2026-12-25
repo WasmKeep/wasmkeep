@@ -155,13 +155,13 @@ def outcome(address: str, result) -> Tuple[Optional[bytes], Optional[AggregateEr
     if status == 503:
         if unknown:
             return None, AggregateError("call", f"aggregate answered 503 of unknown outcome: {lossy(body)}"), False
-        return None, AggregateError("full"), True
+        return None, AggregateError("full", lossy(body)), True
     if status == 400:
-        return None, _invalid(), False
+        return None, (AggregateError("invalid", lossy(body)) if lossy(body) else _invalid()), False
     if status == 403:
-        return None, AggregateError("forbidden"), False
+        return None, AggregateError("forbidden", lossy(body)), False
     if status == 409:
-        return None, AggregateError("conflict"), False
+        return None, AggregateError("conflict", lossy(body)), False
     # 429: the queue of a leaf on another node was full; never when the host
     # says the outcome is unknown.
     return None, AggregateError("call", f"aggregate answered {status}: {lossy(body)}"), status == 429 and not unknown

@@ -240,7 +240,7 @@ service's work part of the same transaction.
 In the Rust SDK it is `wasmkeep_sdk::storage::flush()`, and in the
 TypeScript SDK `storage.flush()`, which throws `SqlError`; in the others
 `storage.flush()` (Python), `wasmkeep.Flush()` (Go), `wk_flush()` (C),
-`wk.flush()` (Zig), `flush()` (D and MoonBit), with the same error kinds and
+`wk.flush()` (Zig), `flush()` (D, MoonBit, Blood and Goose), with the same error kinds and
 messages. A component that imports it
 needs nodes that have it: a deploy is refused while a live node lacks it.
 An `internal` error whose message starts `not durable: still uploading`

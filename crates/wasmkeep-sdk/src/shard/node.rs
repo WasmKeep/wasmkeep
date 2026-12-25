@@ -87,7 +87,7 @@ pub trait Dir {
     /// So do the defaults here: an implementation that leaves one out stands
     /// still, and does not pass for "no change runs" (ADR 0058).
     fn named(&mut self, _directory: &str) -> Result<(Map, Note, Option<String>), directory::Error> {
-        Err(directory::Error::NotFound)
+        Err(directory::not_found())
     }
     /// Notes for its last change, `op`, that it runs, or (`None`) has ended:
     /// one that code from before the note made. Repeated, the same.
@@ -97,11 +97,11 @@ pub trait Dir {
         _op: &str,
         _open: Option<&Open>,
     ) -> Result<(), directory::Error> {
-        Err(directory::Error::NotFound)
+        Err(directory::not_found())
     }
     /// Takes the note of `op` out: it has ended. Repeated, nothing.
     fn settle(&mut self, _directory: &str, _op: u64) -> Result<(), directory::Error> {
-        Err(directory::Error::NotFound)
+        Err(directory::not_found())
     }
     /// Shuts out the change `op`, asked at version `expect`, however late it comes:
     /// whether it was made before, and the map's version now. Repeated, the same.
@@ -111,7 +111,7 @@ pub trait Dir {
         _op: u64,
         _expect: u64,
     ) -> Result<(bool, u64), directory::Error> {
-        Err(directory::Error::NotFound)
+        Err(directory::not_found())
     }
 }
 /// What the map notes of its last change. A missing note is not "no change".

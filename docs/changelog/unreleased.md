@@ -4,6 +4,15 @@
 
 ### Breaking changes
 
+- **Errors in Rust keep the text of the actor that refused:** `Forbidden` and `Conflict` of
+  `shard::Error`, `Full`, `Forbidden` and `Conflict` of `aggregate::Error`, `NotFound` and `Forbidden` of
+  `directory::Error`. Write `Forbidden(_)` where you match them. And every `Error` of the clients and
+  connectors (`kv`, `queue`, `workflow`, `db`, `directory`, `aggregate`, `shard`, `pg`, `mysql`, `redis`,
+  `nats`) is `#[non_exhaustive]` now: a `match` on it needs a last arm (`e => ...`), and kinds to come
+  break nothing.
+- **The errors of a directory and of a counting tree say why, in every SDK:** `directory 403: not the
+  owner`, where they said `directory 403: directory refused request`. The kinds and the statuses are the
+  same: match on those.
 - **An expiry of 0 ms expires a key at once in Go, D and MoonBit too,** as in the other SDKs; it was
   dropped, and the key then never expired. In Go, `kv.PutOptions.TTLMs` is a pointer now: write
   `kv.TTL(60_000)`, or nothing for a key that stays.
@@ -42,7 +51,18 @@
 
 ### Added
 
-- **Python, Go, C, Zig, D and MoonBit have `flush` and a durable delete** (`storage.flush` and
+- **Python, Go, C and Zig reach PostgreSQL** through a connection of the app, as Rust and TypeScript do:
+  `wasmkeep.pg` and `wasmkeep.pg_transactions`, the package `sdks/go/pg`, `wk_pg_*`, `wk.pg`. Statements,
+  batches and transactions across calls, with the same values, error kinds and texts
+  ([PostgreSQL](../connect-postgres.md#call-it),
+  [#1070](https://github.com/WasmKeep/wasmkeep/issues/1070)). In C and Zig, add `wasmkeep_connect.c` to the
+  build.
+- **Python, Go, C and Zig keep files** (`wasmkeep.blobs`, the package `sdks/go/blobs`, `wk_blobs_*`,
+  `wk.blobs`): put, get, head, list, delete and links, with the conditions, kinds and texts of the other
+  SDKs ([files](../files.md), [#1069](https://github.com/WasmKeep/wasmkeep/issues/1069)). A whole file at a
+  time, up to 16 MiB. A component that uses none imports nothing new; `python -m wasmkeep build` reads the
+  app's imports to know.
+- **Every other SDK has `flush` and a durable delete too** (`storage.flush` and
   `storage.delete_self_durable`, `Flush` and `DeleteSelfDurable`, `wk_flush` and
   `wk_delete_self_durable`, ...), as Rust and TypeScript do. After either, what it covers survives the loss
   of the node ([what saved means](../what-saved-means.md#flush-earlier-commits),

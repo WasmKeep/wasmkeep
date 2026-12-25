@@ -124,8 +124,8 @@ fn old_map(m: &Map) -> old::directory::Map {
 }
 fn old_error(e: directory::Error) -> old::directory::Error {
     match e {
-        directory::Error::NotFound => old::directory::Error::NotFound,
-        directory::Error::Forbidden => old::directory::Error::Forbidden,
+        directory::Error::NotFound(_) => old::directory::Error::NotFound,
+        directory::Error::Forbidden(_) => old::directory::Error::Forbidden,
         directory::Error::Conflict(v) => old::directory::Error::Conflict(v),
         e => old::directory::Error::Call(e.to_string()),
     }

@@ -840,6 +840,7 @@ fn decode_status(buf: &[u8]) -> Option<Status> {
 
 /// What can go wrong talking to an instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// No instance with that id (never started, or deleted after its
     /// retention).

@@ -75,6 +75,28 @@ fn exec_durable(sql: const u8[:], a, b) -> i64 { bind(a); bind(b); return exec_d
 fn exec_durable(sql: const u8[:], a, b, c) -> i64 { bind(a); bind(b); bind(c); return exec_durable(sql); }
 fn exec_durable(sql: const u8[:], a, b, c, d) -> i64 { bind(a); bind(b); bind(c); bind(d); return exec_durable(sql); }
 
+extern fn flush_raw() -> i64 = "wk_flat_flush";
+extern fn delete_self_durable_raw() -> i64 = "wk_flat_delete_self_durable";
+
+// Returns once every write this actor committed before the call is durable
+// (in the cluster's bucket, or fsynced on a single node), without running a
+// statement. try_flush gives 0, or -1: error_kind() is then `not-allowed`
+// inside a transaction (use exec_durable("COMMIT")), or `internal` when those
+// writes are not known to be durable: answer a failure. An error() that starts
+// `not durable: still uploading` means that they stay committed here and
+// usually become durable soon after.
+fn try_flush() -> i64 { return flush_raw(); }
+fn flush() { must(flush_raw() >= 0, "flush"); }
+
+// Deletes this actor now, and returns only once the delete is durable
+// (recorded in the cluster's bucket, or the files removed and fsynced on a
+// single node). Later storage calls in the same event fail with `not-allowed`.
+// try_delete_self_durable gives 0, or -1: error_kind() is then `not-allowed`
+// inside a transaction (nothing changed), or `internal` when the delete is not
+// known to be durable (it may still land; calling it again is safe).
+fn try_delete_self_durable() -> i64 { return delete_self_durable_raw(); }
+fn delete_self_durable() { must(delete_self_durable_raw() >= 0, "delete_self_durable"); }
+
 // A query's rows, held until the event ends.
 struct Rows { set: i32 }
 

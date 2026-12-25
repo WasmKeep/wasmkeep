@@ -339,7 +339,7 @@ pub mod mapped {
 
     fn store_error(e: crate::shard::Error) -> Error {
         match e {
-            crate::shard::Error::Conflict => Error::Conflict,
+            crate::shard::Error::Conflict(_) => Error::Conflict,
             e => Error::Storage(e.to_string()),
         }
     }
@@ -444,7 +444,7 @@ pub mod mapped {
         transaction(db, durable, |db| {
             let current = live(db, key, now)?.map(|e| e.version);
             if !expect.allows(current) {
-                return Err(crate::shard::Error::Conflict);
+                return Err(crate::shard::Error::Conflict(Error::Conflict.to_string()));
             }
             let version = match put {
                 Some((value, expires)) => {

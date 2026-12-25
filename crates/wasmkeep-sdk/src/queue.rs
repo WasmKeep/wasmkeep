@@ -197,6 +197,7 @@ pub struct DeadLetter {
 
 /// Why a queue operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The queue's database refused the operation.
     Storage(String),

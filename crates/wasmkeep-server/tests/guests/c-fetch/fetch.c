@@ -10,7 +10,9 @@
  * one line each, as /fetch words it; with seq=1, one wk_http_fetch after
  * the other instead.
  *
- * /sdk/... is the behaviour script of every SDK (script.c). */
+ * /sdk/... is the behaviour script of every SDK (script.c), and /files/...,
+ * /info/..., /all, /page, /link/... and /upload-link/... are the files routes
+ * of every SDK (files.c); /pg/... its PostgreSQL questions (pg.c). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,6 +107,8 @@ static void line(text *t, wk_http_response *r) {
 #define MAX_BATCH 64
 
 wk_response script(wk_request *req, const char *route, const char *url);
+bool files(wk_request *req, const char *query, wk_response *out);
+wk_response pg(const char *question, const char *table);
 
 wk_response wk_fetch(wk_request *req) {
   const char *q = strchr(req->path, '?');
@@ -116,6 +120,14 @@ wk_response wk_fetch(wk_request *req) {
     free(route);
     return r;
   }
+  if (strncmp(req->path, "/pg/", 4) == 0) {
+    char *question = decode(req->path + 4, path_len - 4);
+    wk_response r = pg(question, query);
+    free(question);
+    return r;
+  }
+  wk_response filed;
+  if (files(req, query, &filed)) return filed;
   if (strcmp(req->method, "GET") != 0) return wk_reply(404, "GET /fetch?url=...\n");
   text out = {0};
   put(&out, "", 0);

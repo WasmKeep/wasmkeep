@@ -66,19 +66,37 @@ def _componentize_py_available():
     _componentize_py_available() and shutil.which("wasm-tools"), "needs componentize-py and wasm-tools"
 )
 class Built(unittest.TestCase):
-    def test_a_component_imports_no_files(self):
-        # The SDK has no files yet (ADR 0030): it builds for the world
-        # without them, so its components link on a node of any release.
+    def _imports_of(self, uses):
+        """What an app imports whose module `kept` runs this statement late."""
+        with tempfile.TemporaryDirectory() as app:
+            with open(os.path.join(app, "main_app.py"), "w") as f:
+                f.write("import kept\nfrom wasmkeep import Actor\n\nWitWorld, IncomingHandler = Actor.exports()\n")
+            with open(os.path.join(app, "kept.py"), "w") as f:
+                f.write(f"def late():\n    {uses}\n")
+            found = self._imports("main_app", app)
+        ours = ("import wasmkeep:actor/blobs", "import wasmkeep:connect/")
+        return sorted(i.split("/")[1].split("@")[0] for i in found if i.startswith(ours))
+
+    def _imports(self, app, directory):
         with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "counter.wasm")
-            done = _python("-m", "wasmkeep", "build", "app", "-p", _COUNTER, "-o", out)
+            out = os.path.join(tmp, "out.wasm")
+            done = _python("-m", "wasmkeep", "build", app, "-p", directory, "-o", out)
             self.assertEqual(done.returncode, 0, done.stderr)
             wit = subprocess.run(
                 ["wasm-tools", "component", "wit", out], capture_output=True, text=True, check=True
             ).stdout
         imports = [line.strip() for line in wit.splitlines() if line.strip().startswith("import ")]
         self.assertIn("import wasmkeep:actor/storage@0.2.0;", imports)
-        self.assertNotIn("import wasmkeep:actor/blobs@0.2.0;", imports)
+        return imports
+
+    def test_a_component_imports_the_files_and_connectors_it_uses_and_no_more(self):
+        # So one that uses none links on a node of any release (ADR 0030).
+        self.assertEqual(self._imports_of("pass"), [])
+        self.assertEqual(self._imports_of("from wasmkeep import blobs"), ["blobs"])
+        self.assertEqual(self._imports_of("import wasmkeep.pg"), ["postgres", "types"])
+        self.assertEqual(
+            self._imports_of("from wasmkeep import pg_transactions"), ["postgres", "postgres-transactions", "types"]
+        )
 
 
 if __name__ == "__main__":
