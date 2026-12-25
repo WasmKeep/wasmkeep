@@ -200,7 +200,7 @@ by its next event, and calling this again is safe.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `storage::delete_self_durable` | `storage.deleteSelfDurable` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) |
+| `storage::delete_self_durable` | `storage.deleteSelfDurable` | `storage.delete_self_durable` | `wasmkeep.DeleteSelfDurable` | `wk_delete_self_durable` | `wk.deleteSelfDurable` |
 
 ### `flush`
 
@@ -223,7 +223,7 @@ bucket, which is how such a class asks for the bucket by name.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `storage::flush` | `storage.flush` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1067) |
+| `storage::flush` | `storage.flush` | `storage.flush` | `wasmkeep.Flush` | `wk_flush` | `wk.flush` |
 
 ## Interface `alarms`
 

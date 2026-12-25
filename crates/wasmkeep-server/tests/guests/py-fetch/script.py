@@ -26,6 +26,15 @@ def kind(f, sql):
         return e.kind
 
 
+def said(f, *args):
+    """`ran`, or the error as `kind: message`."""
+    try:
+        f(*args)
+        return "ran"
+    except SqlError as e:
+        return f"{e.kind}: {e.message}"
+
+
 def count(sql):
     [row] = storage.query(sql)
     return row["n"]
@@ -66,6 +75,27 @@ def tx(req, url):
 def keep(req, url):
     storage.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')")
     return str(count("SELECT count(*) AS n FROM t WHERE v = 'kept'"))
+
+
+def flush(req, url):
+    """A flush after a write, one inside a transaction, then a write that no
+    flush covers."""
+    keep(req, url)
+    flushed = said(storage.flush)
+    storage.exec("BEGIN")
+    inside = said(storage.flush)
+    storage.exec("ROLLBACK")
+    keep(req, url)
+    return f"{flushed} | {inside}"
+
+
+def delete_durable(req, url):
+    """A durable delete inside a transaction, one outside, then a statement."""
+    storage.exec("BEGIN")
+    inside = said(storage.delete_self_durable)
+    storage.exec("ROLLBACK")
+    deleted = said(storage.delete_self_durable)
+    return f"{inside} | {deleted} | {said(storage.query, 'SELECT 1')}"
 
 
 def delete(req, url):
@@ -172,6 +202,8 @@ ROUTES = {
     "tx": tx,
     "keep": keep,
     "delete": delete,
+    "flush": flush,
+    "delete-durable": delete_durable,
     "who": who,
     "env": lambda req, url: env.get("NOT_SET", "none"),
     "many": many,

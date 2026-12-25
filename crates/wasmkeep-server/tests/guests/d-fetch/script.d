@@ -50,6 +50,47 @@ private Response values() @trusted {
         cast(int) text.length, text.ptr, cast(uint) blob.length, cast(uint) blob[1]);
 }
 
+/// `ran`, or the last error as `kind: message`.
+private const(char)[] said(bool ran) @trusted {
+    if (ran) return "ran";
+    const kind = lastErrorKind(), message = lastError();
+    const length = kind.length + 2 + message.length;
+    auto all = (cast(char*) eventAlloc(length))[0 .. length];
+    all[0 .. kind.length] = kind[];
+    all[kind.length] = ':';
+    all[kind.length + 1] = ' ';
+    all[kind.length + 2 .. $] = message[];
+    return all;
+}
+
+private void keep() {
+    must(exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')") >= 0);
+}
+
+/// A flush after a write, one inside a transaction, then a write that no
+/// flush covers.
+private Response flushes() @trusted {
+    keep();
+    const flushed = said(flush());
+    must(exec("BEGIN") >= 0);
+    const inside = said(flush());
+    must(exec("ROLLBACK") >= 0);
+    keep();
+    return reply(200, "%.*s | %.*s", cast(int) flushed.length, flushed.ptr, cast(int) inside.length, inside.ptr);
+}
+
+/// A durable delete inside a transaction, one outside, then a statement.
+private Response deleteDurable() @trusted {
+    must(exec("BEGIN") >= 0);
+    const inside = said(deleteSelfDurable());
+    must(exec("ROLLBACK") >= 0);
+    const deleted = said(deleteSelfDurable());
+    auto rows = query("SELECT 1");
+    const after = said(rows.ok);
+    return reply(200, "%.*s | %.*s | %.*s", cast(int) inside.length, inside.ptr, cast(int) deleted.length,
+        deleted.ptr, cast(int) after.length, after.ptr);
+}
+
 private Response tx() @trusted {
     enum count = "SELECT count(*) FROM t WHERE k = 'tx'";
     must(exec("BEGIN") >= 0);
@@ -144,11 +185,13 @@ Response serve(ref Request req, const(char)[] route, const(char)[] url) @trusted
         case "tx": return tx();
         case "int": return ints();
         case "keep":
-            must(exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')") >= 0);
+            keep();
             return reply(200, "%lld", queryInt("SELECT count(*) FROM t WHERE v = 'kept'"));
         case "delete":
             deleteSelf();
             return say("deleted");
+        case "flush": return flushes();
+        case "delete-durable": return deleteDurable();
         case "who":
             const a = self();
             return reply(200, "%.*s/%.*s/%.*s", cast(int) a.tenant.length, a.tenant.ptr, cast(int) a.class_.length,

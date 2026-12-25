@@ -2278,7 +2278,7 @@ if [ $gated = 1 ]; then
   else fail "node d ($old_short) started into the finalized $SIDE_APP: ${answered:-never ready}, $(tail -n +"$log_from" "$run/d.log" | tail -n 3 | tr '\n' ' ' | cut -c1-300)"; fi
   if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
   # Its lease goes, so that the cluster lists its three nodes again.
-  sleep 26
+  sleep 42
   run_cli side-forget new cluster forget d --bucket "$BUCKET"
   [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
   check_status
@@ -2347,7 +2347,7 @@ if wait_ready d 90; then
   else fail "t/gone after the cleanup: $RS, generation '${g:-?}' (want above 41)"; fi
 else fail "node d (new) never ready on $SIDE_APP after the cleanup"; fi
 stop_node d
-sleep 26
+sleep 42
 run_cli marks-forget new cluster forget d --bucket "$BUCKET"
 [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
 SIDE_APP=mv/side

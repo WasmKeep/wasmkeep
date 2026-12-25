@@ -343,7 +343,7 @@ const SMALL: [(&str, &str); 7] = [
 ];
 
 /// Those of the SDKs with the clients.
-const FULL: [(&str, &str); 10] = [
+const FULL: [(&str, &str); 14] = [
     // Rolled back, an exec_durable inside refused, committed by exec_durable.
     ("tx", "0 not-allowed 1"),
     // An integer, a query that fails, one without a row.
@@ -363,6 +363,19 @@ const FULL: [(&str, &str); 10] = [
     ("keep", "1"),
     ("keep", "2"),
     ("delete", "deleted"),
+    ("keep", "1"),
+    // Writes, flushes, is refused inside a transaction, writes again.
+    (
+        "flush",
+        "ran | not-allowed: flush inside a transaction: commit or roll back first",
+    ),
+    ("keep", "4"),
+    // Refused inside a transaction, done outside, and nothing after it.
+    (
+        "delete-durable",
+        "not-allowed: delete-self-durable inside a transaction: commit or roll back first | \
+         ran | not-allowed: the actor was deleted in this event",
+    ),
     ("keep", "1"),
 ];
 

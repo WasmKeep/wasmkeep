@@ -47,8 +47,11 @@ pub(crate) enum Forgettable {
 }
 
 /// Whether `wasmkeep cluster forget` may delete a heartbeat object with this
-/// body at `now_ms`, older than its horizon plus a lease's ttl and grace
-/// (the defaults, 25 s): a `released` node lease (ADR 0020, amendment of
+/// body at `now_ms`, older than its horizon plus a lease's ttl and grace, and than a
+/// request of its process may still land
+/// ([`LATE_WRITES`](wasmkeep_server::apps::LATE_WRITES), 41 s with the resolution of the
+/// date): a restore of the whole app waits for that from the date of the newest lease, and
+/// for nothing where there is none. A `released` node lease (ADR 0020, amendment of
 /// 2026-11-20: its instance never writes again; deleted only if no record
 /// names its node). A `live` one is never deleted (fence it to revoke the
 /// node), nor a `fenced` one: its process did not stop cleanly, so records
@@ -85,11 +88,18 @@ pub(crate) fn may_forget(body: &[u8], now_ms: u64) -> Result<Forgettable, String
     let window = wasmkeep_server::heartbeat_horizon_ms(wasmkeep_server::DEFAULT_HEARTBEAT, &lease)
         .saturating_add(lease.ttl_ms())
         .saturating_add(lease.grace_ms());
-    if info.written_at_ms > now_ms || now_ms - info.written_at_ms <= window {
+    // Also after a complete stop: that speaks to the node's next start alone, and leaves
+    // out what may land late and does no harm there.
+    let late = u64::try_from(wasmkeep_server::apps::LATE_WRITES.as_millis()).unwrap_or(u64::MAX);
+    let window =
+        window.max(late.saturating_add(wasmkeep_cluster::restore_fence::STAMP_RESOLUTION_MS));
+    let over = info.written_at_ms.saturating_add(window);
+    if now_ms <= over {
         return Err(format!(
-            "{}'s heartbeat is recent (or dated ahead of this clock): its node may still run; stop it and try again once it is {} s old",
+            "{} stopped less than {} s ago (or its lease is dated ahead of this clock): a request that it sent may still reach the bucket, and a restore of the whole app waits for that only while this lease is there. Run the command again in {} s",
             info.id,
-            window / 1000
+            window / 1000,
+            (over - now_ms) / 1000 + 1
         ));
     }
     Ok(what)
@@ -1877,6 +1887,30 @@ mod tests {
             let why = block_on(forget_on(&store, "", "b", NOW)).unwrap_err();
             assert!(why.contains("never deleted"), "{state}: {why}");
             assert!(exists(&store));
+        }
+    }
+
+    /// A released lease stays for as long as a request of its process may still land, also
+    /// after a complete stop: a restore of the whole app counts its wait from the lease,
+    /// and waits for nothing once it is gone.
+    #[test]
+    fn a_released_lease_is_kept_while_a_request_of_its_process_may_land() {
+        let released = |words: &str, age_ms: u64| {
+            let at = NOW - age_ms;
+            let head = format!("wasmkeep-node 3\nreleased beef\n{at}\nb\nhttp://b\n0.19.0\n");
+            format!("{head}acme/shop\n\n\nserving\n\n{words}\n").into_bytes()
+        };
+        for words in ["take", "take complete=beef"] {
+            assert_eq!(
+                wasmkeep_cluster::node_lease::is_stopped_complete(&released(words, 0)),
+                words != "take"
+            );
+            for (age_ms, left) in [(1_001, "40 s"), (25_001, "16 s"), (41_000, "1 s")] {
+                let why = may_forget(&released(words, age_ms), NOW).unwrap_err();
+                assert!(why.contains(&format!("again in {left}")), "{age_ms}: {why}");
+            }
+            let gone = may_forget(&released(words, 41_001), NOW);
+            assert_eq!(gone, Ok(Forgettable::Released));
         }
     }
 

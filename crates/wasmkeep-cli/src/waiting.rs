@@ -119,7 +119,11 @@ impl Waiting {
         let node = self.awaited.node.as_str();
         let heard = match &self.witness {
             Heard::Live => {
-                format!("{node} is live: the next request for the actor ends the wait")
+                format!(
+                    "{node} is live: the next request for the actor ends the wait. From 0.19.1 \
+                     {node} ends it by itself, within some minutes: if the actor is still here \
+                     then, look at wasmkeep_witness_owed_oldest_seconds and at the log of {node}"
+                )
             }
             Heard::Replaced => format!(
                 "{node} is live, with another witness store: it started without its old data \

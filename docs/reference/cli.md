@@ -374,7 +374,7 @@ Usage: `wasmkeep cluster fence [OPTIONS] --bucket <BUCKET> <NODE>`
 
 #### `wasmkeep cluster forget`
 
-Remove an unreadable node object by key, after stopping its writer, or a released node lease older than 25 s (its horizon plus a lease's ttl and grace).
+Remove an unreadable node object by key, after stopping its writer, or a released node lease older than 41 s (a request of its process may still land until then).
 
 Usage: `wasmkeep cluster forget [OPTIONS] --bucket <BUCKET> <NODE>`
 
@@ -591,7 +591,7 @@ Usage: `wasmkeep actor accept-loss [OPTIONS] --bucket <BUCKET> [ACTOR]`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `[ACTOR]` | | The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default`. |
-| `--node <NODE>` |  | Every actor of the app whose record names this node as its witness or tail: after the node and the owners it witnessed were lost together |
+| `--node <NODE>` |  | Without an actor, every actor of the app whose record names this node as its witness or tail: after the node and the owners it witnessed were lost together. |
 | `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` when the actor is written `default/CLASS/NAME`, or with `--node` and no `--app` |
 | `-y, --yes` |  | Give the writes up without the question that the command asks at a terminal (a script without one is never asked). |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |

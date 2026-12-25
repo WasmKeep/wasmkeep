@@ -147,7 +147,9 @@ line at the release's version; it fails while the line still names
 | `FetchAll([]FetchRequest{{URL: url, Options: FetchOptions{...}}, ...})` | Several outbound requests at once, waited for together: one `FetchResult` (`Fetched`, `Err`) per request, in input order ([below](#several-outbound-requests-at-once)) |
 | `Env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins), and whether it is set |
 | `Self()` | This actor's `Address` (`Tenant`, `Class`, `Name`) |
-| `DeleteSelf()`, `NowMs()` | |
+| `Flush()` | Returns once everything committed so far is durable, or a `*SQLError` |
+| `DeleteSelf()`, `DeleteSelfDurable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (a `*SQLError` if not) |
+| `NowMs()` | |
 
 Body reads cache either the complete body or a failure; they never return
 part of a body, whether its stream broke off or the host reported its

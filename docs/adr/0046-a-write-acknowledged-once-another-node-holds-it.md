@@ -114,6 +114,7 @@ file at the tag `v0.19.0`.
 | 2026-12-18 | Two stores lost under one tenure stay a limit (#684) | [Known limits](../protocols/witnesses.md#known-limits) |
 | 2026-12-23 | The sweep asks the ownership record first (#622). Segments collected since were kept for good. | [When a store forgets](../protocols/witnesses.md#when-a-store-forgets) |
 | 2026-12-24 | Snapshots under steady writes: a takeover replayed up to 1,140 segments, where other classes replay about 64 | [Writing](../protocols/witnesses.md#writing) |
+| 2026-12-25 | A witness starts the takeover of an actor whose owner is gone. Acknowledged writes stayed on its disk alone for as long as nobody called the actor. | [Without a call](../protocols/witnesses.md#without-a-call) |
 
 ## Alternatives
 

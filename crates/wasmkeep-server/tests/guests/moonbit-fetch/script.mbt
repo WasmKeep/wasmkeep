@@ -47,6 +47,46 @@ fn kind(f : () -> Unit raise) -> String {
 }
 
 ///|
+/// `ran`, or the error as `kind: message`.
+fn outcome(f : () -> Unit raise) -> String {
+  try f() catch {
+    Failure(m) => m
+    e => e.to_string()
+  } noraise {
+    _ => "ran"
+  }
+}
+
+///|
+fn keep() -> Unit raise {
+  @wasmkeep.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')") |> ignore
+}
+
+///|
+/// A flush after a write, one inside a transaction, then a write that no
+/// flush covers.
+fn flush() -> String raise {
+  keep()
+  let flushed = outcome(fn() raise { @wasmkeep.flush() })
+  @wasmkeep.exec("BEGIN") |> ignore
+  let inside = outcome(fn() raise { @wasmkeep.flush() })
+  @wasmkeep.exec("ROLLBACK") |> ignore
+  keep()
+  "\{flushed} | \{inside}"
+}
+
+///|
+/// A durable delete inside a transaction, one outside, then a statement.
+fn delete_durable() -> String raise {
+  @wasmkeep.exec("BEGIN") |> ignore
+  let inside = outcome(fn() raise { @wasmkeep.delete_self_durable() })
+  @wasmkeep.exec("ROLLBACK") |> ignore
+  let deleted = outcome(fn() raise { @wasmkeep.delete_self_durable() })
+  let after = outcome(fn() raise { @wasmkeep.query("SELECT 1") |> ignore })
+  "\{inside} | \{deleted} | \{after}"
+}
+
+///|
 fn values() -> String raise {
   let said = "d\u{e9}j\u{e0} vu, plus long que vingt-trois octets"
   let r = @wasmkeep.query("SELECT ?, ?, ?, ?, ?", params=[
@@ -173,13 +213,15 @@ fn script(req : @wasmkeep.Request, route : String, url : String) -> @wasmkeep.Re
     "tx" => tx()
     "int" => "\{int_text("SELECT 7")} \{int_text("NOT SQL")} \{int_text("SELECT 1 WHERE 0")}"
     "keep" => {
-      @wasmkeep.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')") |> ignore
+      keep()
       @wasmkeep.query_int("SELECT count(*) FROM t WHERE v = 'kept'").to_string()
     }
     "delete" => {
       @wasmkeep.delete_self()
       "deleted"
     }
+    "flush" => flush()
+    "delete-durable" => delete_durable()
     "who" => {
       let a = @wasmkeep.self_address()
       "\{a.tenant}/\{a.class}/\{a.name}"

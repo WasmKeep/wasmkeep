@@ -2464,12 +2464,126 @@ fn an_actor_that_waits_for_a_lost_witness_is_said_to() {
             },
         ));
         assert!(said.contains("c/a: writes of generation 4 on n3"), "{said}");
+        assert!(said.contains("no node has the actor, last tried"), "{said}");
+        assert!(said.contains("n3 is gone since 4 min ago"), "{said}");
         assert!(said.contains("cannot be known from here"), "{said}");
         let now = rt.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
         let written = OwnerRecord::decode(&now).unwrap() != record;
         assert_eq!((result.is_ok(), written), (answer, answer));
         assert_eq!(lines.len(), usize::from(answer), "{lines:?}");
         assert_eq!(said.contains("another 30 s"), answer, "{said}");
+    }
+}
+
+/// `actor accept-loss` says of each actor since when nobody has it, and of the
+/// node whether it is back with the writes; an actor beside `--node` is given up
+/// alone, and only if it is that node that it waits for.
+#[test]
+fn accept_loss_says_since_when_and_takes_one_actor_of_a_node() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState, OwnerRecord};
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail, Witness};
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
+    let record = |holder: Option<&str>, node: &str| OwnerRecord {
+        holder: holder.map(|n| (n.to_owned(), "i1".to_owned())),
+        generation: 5,
+        recorded: Some(RecordedHead {
+            witness: holder.map(|_| Witness {
+                node: NodeName::new(node).unwrap(),
+                store: StoreId([3; 16]),
+            }),
+            tail: holder.is_none().then(|| Tail {
+                node: NodeName::new(node).unwrap(),
+                store: StoreId([3; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let records = [
+        ("gone", record(Some("h1"), "n3")),
+        ("held", record(Some("h2"), "n3")),
+        ("tried", record(None, "n3")),
+        ("other", record(None, "n4")),
+    ];
+    rt.block_on(async {
+        for (name, r) in &records {
+            store.put(&key(name), r.encode().into()).await.unwrap();
+        }
+        for (node, state, ago) in [
+            ("h1", NodeState::Fenced, 7_300_000),
+            ("h2", NodeState::Live, 0),
+            ("n3", NodeState::Live, 0),
+        ] {
+            let lease = NodeLeaseObject {
+                state,
+                instance: Some("i1".into()),
+                written_at_ms: super::status::now_ms() - ago,
+            };
+            let at = Path::from(format!("wk/nodes/{node}"));
+            store.put(&at, lease.encode().into()).await.unwrap();
+        }
+    });
+    let run = |more: &[&str], answer: bool| {
+        let line = [
+            &["wasmkeep", "actor", "accept-loss", "--app", "acme/shop"],
+            more,
+            &["--node", "n3", "--bucket", "s3://b/wk"],
+        ]
+        .concat();
+        let super::Command::Actor(super::ActorCommand::AcceptLoss(args)) =
+            super::Cli::try_parse_from(line).unwrap().command
+        else {
+            unreachable!()
+        };
+        let (mut lines, mut said) = (Vec::new(), Vec::new());
+        let done = rt.block_on(super::accept_loss_on(
+            &args,
+            store.clone(),
+            "wk",
+            &mut super::actor_cmd::Operator {
+                out: &mut |l| {
+                    lines.push(l.to_owned());
+                    Ok(())
+                },
+                say: &mut |l| said.push(l.to_owned()),
+                ask: Some(&mut || Ok(answer)),
+            },
+        ));
+        assert_eq!(done.is_ok(), answer || said.is_empty());
+        (lines, said.join("\n"))
+    };
+    let read = |name: &str| {
+        let body = rt.block_on(async { store.get(&key(name)).await.unwrap().bytes().await });
+        OwnerRecord::decode(&body.unwrap()).unwrap()
+    };
+
+    let (_, said) = run(&[], false);
+    for line in [
+        "c/gone: writes of generation 5 on n3; its node h1 is gone since 2 h ago",
+        "c/held: writes of generation 5 on n3; its node h2 is live and has it",
+        "c/tried: writes of generation 4 on n3; no node has the actor, last tried 0 s ago",
+        "n3 is LIVE",
+        "name it: CLASS/NAME",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    assert!(!said.contains("c/other"), "{said}");
+
+    // Another node's: not touched, nor asked about.
+    let (lines, said) = run(&["c/other"], true);
+    assert!(lines[0].contains("does not name n3"), "{lines:?}");
+    assert_eq!((lines.len(), said.as_str()), (1, ""));
+    // One of the node's: that one alone.
+    let (lines, said) = run(&["c/tried"], true);
+    assert!(lines[0].contains("c/tried: gave up"), "{lines:?}");
+    assert!(!said.contains("c/gone"), "{said}");
+    assert!(!read("tried").carries());
+    for (name, before) in records.iter().filter(|(n, _)| *n != "tried") {
+        assert_eq!(&read(name), before, "{name}");
     }
 }
 

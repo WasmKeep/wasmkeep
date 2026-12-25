@@ -331,6 +331,27 @@ impl MultipartUpload for TrackedUpload {
     }
 }
 
+tokio::task_local! {
+    /// Set within [`harmless_if_late`].
+    static HARMLESS: ();
+}
+
+/// `request`, a DELETE that does no harm however late it lands: a stop does not wait for
+/// it, and is complete without its answer ([`Settle`], and the count of a node's writes).
+///
+/// Only for keys that nobody writes again and nobody reads any more, whoever owns the
+/// actor by then: a line of its own in the table of ADR 0054 says why for each kind. The
+/// mark belongs to the task that sends the request. Were it lost on the way, the request
+/// would count, as any other does.
+pub(crate) async fn harmless_if_late<T>(request: impl Future<Output = T>) -> T {
+    HARMLESS.scope((), request).await
+}
+
+/// Whether the caller runs within [`harmless_if_late`].
+pub(crate) fn is_harmless_if_late() -> bool {
+    HARMLESS.try_with(|()| ()).is_ok()
+}
+
 /// Whether an earlier attempt of one write may have landed, although the call has an
 /// answer: put in a request's extensions (`PutOptions::extensions`), and raised by the
 /// client [`observe`] wraps at each attempt without a definite answer. The store sends
@@ -374,6 +395,14 @@ impl HttpService for Observed {
     async fn call(&self, req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
         use http::{Method, StatusCode};
         if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+            let result = self.inner.execute(req).await;
+            self.settle.saw(&result);
+            return result;
+        }
+        // Never a write, whoever says so.
+        let deletes = *req.method() == Method::DELETE
+            || (*req.method() == Method::POST && req.uri().query() == Some("delete"));
+        if deletes && is_harmless_if_late() {
             let result = self.inner.execute(req).await;
             self.settle.saw(&result);
             return result;
@@ -741,6 +770,68 @@ mod tests {
         }
         // The answer to a plain PUT is its headers, whatever follows.
         assert!(sent("PUT", false, &[], true).await);
+    }
+
+    /// Never answers.
+    #[derive(Debug)]
+    struct Silent;
+    #[async_trait]
+    impl HttpService for Silent {
+        async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            std::future::pending().await
+        }
+    }
+    #[derive(Debug)]
+    struct NeverAnswers(Arc<Settle>);
+    impl object_store::client::HttpConnector for NeverAnswers {
+        fn connect(&self, _: &object_store::ClientOptions) -> Result<HttpClient> {
+            Ok(observe(HttpClient::new(Silent), Arc::clone(&self.0)))
+        }
+    }
+
+    /// A DELETE that may land late, said to be harmless, leaves no trace, sent by the
+    /// bucket's own client one by one or many at once. Only a DELETE, and only there.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_delete_said_to_be_harmless_is_not_remembered() {
+        let within = std::time::Duration::from_secs(40);
+        for bulk in [true, false] {
+            let settle = Settle::new();
+            let config = object_store::aws::AmazonS3ConfigKey::DisableBulkDelete;
+            let store = object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name("bucket")
+                .with_access_key_id("test")
+                .with_secret_access_key("test")
+                .with_config(config, (!bulk).to_string())
+                .with_http_connector(NeverAnswers(Arc::clone(&settle)))
+                .build()
+                .unwrap();
+            let keys = || futures_util::stream::iter(["a", "b"].map(|k| Ok(Path::from(k)))).boxed();
+            let short = std::time::Duration::from_secs(1);
+            let given_up = async |request: BoxStream<'static, ()>, harmless: bool| {
+                let mut request = request;
+                let sent = tokio::time::timeout(short, request.next());
+                let ended = if harmless {
+                    harmless_if_late(sent).await
+                } else {
+                    sent.await
+                };
+                assert!(ended.is_err());
+            };
+            let deletes = || store.delete_stream(keys()).map(drop).boxed();
+            given_up(deletes(), true).await;
+            assert!(settle.answered_within(within), "bulk: {bulk}");
+            let put = {
+                let store = store.clone();
+                let put = async move { drop(store.put(&Path::from("a"), "x".into()).await) };
+                futures_util::stream::once(put).boxed()
+            };
+            given_up(put, true).await;
+            assert!(!settle.answered_within(within), "a PUT, bulk: {bulk}");
+            tokio::time::sleep(within * 2).await;
+            assert!(settle.answered_within(within));
+            given_up(deletes(), false).await;
+            assert!(!settle.answered_within(within), "bulk: {bulk}");
+        }
     }
 
     /// An answer whose body nobody read to its end is none.

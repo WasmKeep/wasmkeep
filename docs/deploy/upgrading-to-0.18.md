@@ -306,7 +306,7 @@ limit, as before ([current limits](../limitations.md)).
 
 **No single actor can be restored until every node of the app runs 0.18.** The command
 names a node that does not. A stopped node counts until its lease is gone:
-start it on 0.18, or remove it once it has been stopped for 25 seconds:
+start it on 0.18, or remove it once it has been stopped for 41 seconds:
 
 ```bash
 wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX    # every node, stopped ones too

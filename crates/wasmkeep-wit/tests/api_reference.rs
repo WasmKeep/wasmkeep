@@ -431,10 +431,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "storage::delete_self_durable",
             "storage.deleteSelfDurable",
-            "gap:flush",
-            "gap:flush",
-            "gap:flush",
-            "gap:flush",
+            "storage.delete_self_durable",
+            "wasmkeep.DeleteSelfDurable",
+            "wk_delete_self_durable",
+            "wk.deleteSelfDurable",
         ],
     ),
     (
@@ -442,10 +442,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "storage::flush",
             "storage.flush",
-            "gap:flush",
-            "gap:flush",
-            "gap:flush",
-            "gap:flush",
+            "storage.flush",
+            "wasmkeep.Flush",
+            "wk_flush",
+            "wk.flush",
         ],
     ),
     (

@@ -183,6 +183,25 @@ class _Storage:
         """Deletes this actor once the current event ends."""
         _storage.delete_self()
 
+    def delete_self_durable(self) -> None:
+        """Deletes this actor now, and returns only once the delete is
+        durable (recorded in the cluster's bucket, or the files removed and
+        fsynced on a single node). Later storage calls in the same event
+        raise `not-allowed`. Raises a `SqlError`: `not-allowed` inside a
+        transaction (nothing changed), `internal` when the delete is not
+        known to be durable (it may still land; calling it again is safe)."""
+        _sql(_storage.delete_self_durable)
+
+    def flush(self) -> None:
+        """Returns once every write this actor committed before the call is
+        durable (in the cluster's bucket, or fsynced on a single node),
+        without running a statement. Raises a `SqlError`: `not-allowed`
+        inside a transaction (use `exec_durable("COMMIT")`), `internal` when
+        those writes are not known to be durable: fail the request. A message
+        starting `not durable: still uploading` means that they stay
+        committed here and usually become durable soon after."""
+        _sql(_storage.flush)
+
 
 storage = _Storage()
 

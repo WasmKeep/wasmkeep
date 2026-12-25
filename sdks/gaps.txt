@@ -12,7 +12,6 @@
 # wraps the C SDK, whose tests read the vectors for both. A line whose gap is
 # closed fails too: take it away with the change that closes it.
 
-gap flush #1067 Python, Go, C and Zig: `flush` and a durable delete
 gap files #1069 Python, Go, C and Zig: files (`blobs`)
 gap file-streams #1073 TypeScript: files read and written as streams
 gap connectors #1070 Python, Go, C and Zig: PostgreSQL, MySQL, Redis and NATS

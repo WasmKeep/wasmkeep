@@ -602,7 +602,15 @@ not wait. The node writes it only if both are true:
 1. All that the stop waits for ended in time.
 2. No write to the bucket is under way, and none ended without an answer in the
    last 40 s. The bucket client itself counts them, its own retries too. It first
-   refuses new writes, and only then is asked.
+   refuses new writes, and only then is asked. One kind is left out, below.
+
+**A clean-up of an actor's history does not count.** Its DELETEs may still be under way,
+or have had no answer. They take only objects below a snapshot. Every later owner starts
+from that snapshot or a newer one, and writes under a higher generation. So nobody needs
+such an object again, and nobody writes one of its name. Another node can take the actor
+right after any stop, complete or not, so this is no new case. A restore of the whole app
+does write such names again. It does not read this word, and waits for late requests by
+itself. Any other write counts, the other DELETEs too.
 
 Otherwise the lease is `released` without the word, and a restart waits until the
 lease is 15 s old. The word counts only in a `released` lease, and only for the
@@ -655,7 +663,8 @@ failed request the next removals wait 15, then 30, then 60 s.
 every node.
 
 `wasmkeep cluster forget <node>` does the same by hand for a `released` lease
-more than 25 s old. It also removes an unreadable object. It never removes a
+more than 41 s old. Until then a request of the old process may still land, and a
+restore of the whole app waits for that only while it finds the lease. It also removes an unreadable object. It never removes a
 `live` or `fenced` lease. For an unreadable object, or an app whose floor is
 below 0.9, there is no mark: the command reads the object again, then deletes it.
 
@@ -689,6 +698,7 @@ another broken promise. This shows that it can see the fault.
 | A stop while the first write is under way | What landed is released | `a_stop_while_the_first_lease_write_answers_releases_it`, `a_stop_after_the_first_lease_write_timed_out_releases_it` |
 | A stop with a hung or refused last write | Tried again within the limit | `a_clean_stop_during_a_hung_lease_write_still_releases`, `a_clean_stop_retries_a_failed_released_write` |
 | A restart after a complete stop | No wait | `a_node_started_again_after_a_complete_stop_does_not_wait`, sim `nothing_of_a_stopped_process_lands_after_its_successor_began` |
+| A stop with a clean-up under way whose DELETE never gets an answer | The word, and no wait for the clean-up | `a_stop_does_not_wait_for_a_clean_up_and_is_complete_without_it`, `only_a_delete_said_to_be_harmless_is_not_remembered` |
 | A stop with an upload under way | No word, so the restart waits | `a_stop_with_an_upload_under_way_does_not_say_it_was_complete`, `a_hidden_attempt_without_an_answer_costs_the_word` |
 | A file system without locks | The restart waits, whatever the lease says | `without_a_lock_on_its_directory_a_node_waits_as_before` |
 

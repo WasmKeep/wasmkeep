@@ -25,6 +25,39 @@ function kind(f: () => unknown): string {
   }
 }
 
+/** `ran`, or the error as `kind: message`. */
+function said(f: () => unknown): string {
+  try {
+    f();
+    return "ran";
+  } catch (e) {
+    return `${(e as SqlError).kind}: ${(e as SqlError).message}`;
+  }
+}
+
+const keep = () => storage.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')");
+
+/** A flush after a write, one inside a transaction, then a write that no
+ * flush covers. */
+function flush(): string {
+  keep();
+  const flushed = said(() => storage.flush());
+  storage.exec("BEGIN");
+  const inside = said(() => storage.flush());
+  storage.exec("ROLLBACK");
+  keep();
+  return `${flushed} | ${inside}`;
+}
+
+/** A durable delete inside a transaction, one outside, then a statement. */
+function deleteDurable(): string {
+  storage.exec("BEGIN");
+  const inside = said(() => storage.deleteSelfDurable());
+  storage.exec("ROLLBACK");
+  const deleted = said(() => storage.deleteSelfDurable());
+  return `${inside} | ${deleted} | ${said(() => storage.query("SELECT 1"))}`;
+}
+
 const count = (sql: string) => Number(storage.query(sql)[0].n);
 
 function values(): string {
@@ -119,11 +152,15 @@ export function script(req: ActorRequest, route: string, url: string): ActorResp
     case "tx":
       return tx();
     case "keep":
-      storage.exec("INSERT INTO t VALUES (hex(randomblob(8)), 'kept')");
+      keep();
       return String(count("SELECT count(*) AS n FROM t WHERE v = 'kept'"));
     case "delete":
       storage.deleteSelf();
       return "deleted";
+    case "flush":
+      return flush();
+    case "delete-durable":
+      return deleteDurable();
     case "who": {
       const a = actors.self();
       return `${a.tenant}/${a.class}/${a.name}`;

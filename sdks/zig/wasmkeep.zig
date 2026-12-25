@@ -179,6 +179,27 @@ pub fn deleteSelf() void {
     c.wk_delete_self();
 }
 
+/// Deletes this actor now, and returns only once the delete is durable
+/// (recorded in the cluster's bucket, or the files removed and fsynced on a
+/// single node). Later storage calls in the same event fail with
+/// `not-allowed`. `error.Sql` with the `lastErrorKind()` `not-allowed` inside
+/// a transaction (nothing changed), `internal` when the delete is not known
+/// to be durable (it may still land; calling it again is safe).
+pub fn deleteSelfDurable() Error!void {
+    if (!c.wk_delete_self_durable()) return error.Sql;
+}
+
+/// Returns once every write this actor committed before the call is durable
+/// (in the cluster's bucket, or fsynced on a single node), without running a
+/// statement. `error.Sql` with the `lastErrorKind()` `not-allowed` inside a
+/// transaction (use `execDurable("COMMIT", .{})`), `internal` when those
+/// writes are not known to be durable: fail the request. A `lastError()` that
+/// starts `not durable: still uploading` means that they stay committed here
+/// and usually become durable soon after.
+pub fn flush() Error!void {
+    if (!c.wk_flush()) return error.Sql;
+}
+
 /// An actor's address. Within a tenant, `class/name` is what `call` takes
 /// (the name is not encoded).
 pub const Address = struct {

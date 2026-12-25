@@ -208,6 +208,9 @@ Among them:
   not carried out; `call` that it may have been.
 - A listing of a sharded map asks 16 shards at once, and the map's client says which shard answered a
   request, and under which version of the map.
+- After a `flush` or a durable delete that worked, what it covers survives the loss of the node; the error
+  says when that is not known ([what saved means](what-saved-means.md#flush-earlier-commits)). A test
+  kills the node and reads on another one, in each language.
 - An integer read by a query (`query_int`) is an error when the query failed or gave no row, never 0.
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
@@ -332,9 +335,6 @@ Trade-offs:
   returns are copied into memory the collector owns, and the host's
   allocation is freed (`sdks/go/internal/wit/README.md`): reading a large
   result briefly takes twice its size.
-- **Not covered by the shared tests:** `ExecDurable` and `DeleteSelf`
-  from Go (`Call` is, through the jobs app's clients; alarms and the
-  `Alarm` hook are, on TinyGo and standard Go, by `fetch_langs`).
 
 ### Standard Go, through componentize-go
 

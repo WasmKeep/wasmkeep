@@ -294,6 +294,36 @@ If the new owner is the witness itself, it asks its own store.
 If the tail cannot be resolved, the actor stays unavailable (`503`). The node tries
 again after 1, 2, 4, 8, 16, then 30 s, and logs the store that it waits for.
 
+### Without a call
+
+An event starts a takeover, and nobody may call the actor for a long time. So the
+witness starts the takeover itself (since 0.19.1). Twice in 15 s it looks at its own
+tenures that hold bytes. It starts one if all of this holds:
+
+1. nobody called about the tenure for 15 s;
+2. the actor's record still points at this store for this tenure;
+3. no live node holds the actor, and none is taking it here;
+4. no request to delete or to restore the actor waits.
+
+It takes the actor as `wasmkeep actor move` to this node would, and lets it go when the
+takeover has restored it: the bucket then has the writes. A witness that drains asks a
+peer to take the actor. Four at a time in the process, the longest quiet first.
+
+This decides nothing about ownership: of two that try to take the actor, one wins, as
+always. After an accepted loss the record has no pointer, so nothing starts.
+
+**Again later.** While a live node holds the actor, the witness looks again after 15 s,
+then ever later, up to a minute. After a takeover that failed, up to five minutes. It
+gives a tenure up only where the record proves that nobody will ask for it: the record is
+gone, of a later generation, or the tenure's own release without a pointer. A record that
+cannot be read, or that is older than the tenure, is read again.
+
+**An actor stored under a digest** is looked for in a listing of its class's records,
+once its tenure was quiet for five minutes.
+
+**A new actor** is never missed: its first snapshot is in the bucket before its first
+event runs, so before a witness holds a write of it.
+
 ### Accepting a loss
 
 If owner and witness are both lost for good, say so:
@@ -302,7 +332,7 @@ If owner and witness are both lost for good, say so:
 wasmkeep actor accept-loss --app acme/shop --node n3 --bucket s3://my-bucket/prefix
 ```
 
-or name one actor in place of `--node`
+or name one actor in place of `--node`, or beside it: then only if it waits for that node
 ([how](../reference/cli.md#wasmkeep-actor-accept-loss)). The command takes a record that carries a pointer and whose holder
 is free. It writes it one generation up, naming nobody, with no pointer and no recorded
 head. The writes that only the witness had are given up. This cannot be undone.
@@ -413,6 +443,13 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | Case | What happens | Test |
 | --- | --- | --- |
 | The new owner dies before its upload | The tail stays for the next one | `the_taker_killed_before_its_upload_keeps_the_tail` |
+| All nodes stop while the bucket is slow, and nobody calls the actor afterwards | The witness brings its writes into the bucket | `writes_owed_after_a_stop_come_home_though_nobody_calls` |
+| Then the owner comes back, and two nodes take the actor at once | One wins; no write is lost | `the_owner_back_and_two_takers_at_once_lose_nothing` |
+| The witness is lost while it does so | It goes on when it is back | `a_witness_lost_while_it_brings_writes_home_does_it_when_it_is_back` |
+| The loss was accepted meanwhile | Nothing starts | `writes_whose_loss_was_accepted_are_never_brought_back` |
+| The witness drains | A peer takes the actor | `a_draining_witness_has_a_peer_bring_its_writes_home` |
+| Many actors at once | Four at a time | `many_actors_come_home_a_few_at_a_time` |
+| A new actor on a bucket that takes nothing | No write is acknowledged yet, and none is on the witness | `no_write_is_on_a_witness_before_the_bucket_has_the_actor` |
 | The old owner uploads late | The same segment; no harm | `an_owners_late_upload_beside_the_tails_is_the_same_segment` |
 | Owner and witness are both dead | The actor waits until the loss is accepted | `both_killed_the_actor_waits_until_the_loss_is_accepted` |
 | The witness's disk was replaced | Its answer does not count | `a_seal_answer_from_the_named_store_only`, sim `another_store_empty_answer_is_caught` |
@@ -460,7 +497,8 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 - **`actor restore` waits** while the actor waits for a witness. Accept the loss first.
 - **A witness's disk put back from an older copy** has the same store id and fewer
   bytes, and nothing tells it from the right one. A takeover then loses the newest writes
-  without a word. Remove `witness/` from the data directory before you start such a node
+  without a word, since 0.19.1 within a minute of the node's start, before anybody calls.
+  Remove `witness/` from the data directory before you start such a node
   ([why](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - **A bucket cloned with other tools** has the same `reclaim-root`. A node that is
   pointed at the clone sees another bucket only if the clone's floor is lower.
@@ -468,6 +506,9 @@ one at a time, and must then lose a write or find an actor that nobody can serve
   swept since. The takeover waits until the loss is accepted.
 - **Bytes of an app that the node no longer serves** are not swept
   (`wasmkeep_witness_orphan_bytes`).
+- **An actor whose name is longer than about 200 characters,** as its keys encode it,
+  waits for a call: its keys hold a digest, and nothing tells the name. The witness logs
+  it once.
 - **Batched classes** do not use a witness.
 
 ## What to watch
@@ -479,5 +520,6 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | `wasmkeep_witness_calls_total`, `wasmkeep_witness_call_seconds`, `wasmkeep_witness_fsync_seconds` | The calls, on both sides |
 | `wasmkeep_witness_rewrites_total`, `wasmkeep_witness_resumes_total` | Changes of witness, and levels that came back |
 | `wasmkeep_witness_bytes`, `wasmkeep_witness_sweeps_total` | What a store holds, and what the sweep did with it |
+| `wasmkeep_witness_owed_total`, `wasmkeep_witness_owed_oldest_seconds` | Takeovers that the witness started itself, and how long the oldest writes wait since a first try failed. Alert above 600 |
 
 All are in [the reference](../reference/metrics.md).

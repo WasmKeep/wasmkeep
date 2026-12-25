@@ -354,6 +354,31 @@ long queryInt(Args...)(const(char)[] sql, Args args) @trusted {
 /// removed and its alarm cleared.
 void deleteSelf() @trusted { storage.deleteSelf(); }
 
+/// Deletes this actor now, and returns only once the delete is durable:
+/// recorded in the bucket when the node has one, the files removed and
+/// fsynced when it does not. Later storage calls in the same event fail with
+/// "not-allowed". False (then `lastErrorKind`): "not-allowed" inside a
+/// transaction (nothing changed), "internal" when the delete is not known to
+/// be durable (it may still land; calling it again is safe).
+bool deleteSelfDurable() @trusted => done(storage.deleteSelfDurable());
+
+/// Returns once every write this actor committed before the call is durable
+/// (in the bucket when the node has one, else fsynced locally), without
+/// running a statement. False (then `lastErrorKind`): "not-allowed" inside a
+/// transaction (use `execDurable("COMMIT")`), "internal" when those writes
+/// are not known to be durable: fail the request. A `lastError` that starts
+/// `not durable: still uploading` means that they stay committed here and
+/// usually become durable soon after.
+bool flush() @trusted => done(storage.flush());
+
+private bool done(R)(R r) @trusted {
+    if (!r.isErr) return true;
+    auto e = r.unwrapErr;
+    setError(kindName(e.kind), e.message[]);
+    e.witFree;
+    return false;
+}
+
 // ------------------------------------------------------------------ alarms
 
 /// Schedules `alarm` at ms (milliseconds since the Unix epoch), replacing

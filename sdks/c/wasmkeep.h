@@ -135,6 +135,23 @@ int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n);
 /* Deletes this actor once the current event ends. */
 void wk_delete_self(void);
 
+/* Deletes this actor now, and returns only once the delete is durable
+ * (recorded in the cluster's bucket, or the files removed and fsynced on a
+ * single node). Later storage calls in the same event fail with not-allowed.
+ * Returns false on failure (see wk_error_kind): not-allowed inside a
+ * transaction (nothing changed), internal when the delete is not known to be
+ * durable (it may still land; calling it again is safe). */
+bool wk_delete_self_durable(void);
+
+/* Returns once every write this actor committed before the call is durable
+ * (in the cluster's bucket, or fsynced on a single node), without running a
+ * statement. Returns false on failure (see wk_error_kind): not-allowed inside
+ * a transaction (use wk_exec_durable("COMMIT")), internal when those writes
+ * are not known to be durable: fail the request. A wk_error() that starts
+ * `not durable: still uploading` means that they stay committed here and
+ * usually become durable soon after. */
+bool wk_flush(void);
+
 /* This actor's own address. The strings are NUL-terminated and live as long
  * as the instance; "class_name/name" is what wk_call takes (the name is not
  * encoded). */
