@@ -1988,10 +1988,10 @@ fn a_later_header_is_never_read_as_a_known_one() {
             |b| crate::blob_sweep::Record::decode(b).is_some(),
         ),
         ("wasmkeep-restore 1", renumbered(&request.encode(), "1"), |b| {
-            Request::decode(b).is_some()
+            Request::is_earlier(b)
         }),
         ("wasmkeep-restore 2", renumbered(&request.encode(), "2"), |b| {
-            Request::decode(b).is_some()
+            Request::is_earlier(b)
         }),
         ("wasmkeep-restore 3", request.encode(), |b| {
             Request::decode(b).is_some()

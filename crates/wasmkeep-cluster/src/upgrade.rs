@@ -1056,8 +1056,8 @@ pub const FORMATS: &[Format] = &[
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // From 0.18, gated on the words alone, never on the floor: a node
-    // before it refuses the request and replaces nothing. Version 1 is
-    // still read, and no longer written.
+    // before it refuses the request and replaces nothing. From 0.19 neither
+    // is carried out any more: the command that wrote it is told so.
     row(
         "wasmkeep-restore 2",
         m(0, 18),

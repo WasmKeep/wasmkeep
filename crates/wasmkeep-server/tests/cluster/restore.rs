@@ -1794,6 +1794,8 @@ async fn a_restore_whose_request_was_taken_back_does_not_land_later() {
     release.send(()).unwrap();
     let moved = async || head_of(&store, "back").await != head;
     super::removal::within("b's fence", Duration::from_secs(10), moved).await;
+    let why = actor_restore_outcome_as(&store, &key, "refused").await;
+    assert!(why.contains("was removed"), "{why}");
     drop(b);
     by_a.land_stranded.send_replace(true);
     eventually("it lands", async || {
@@ -1802,6 +1804,97 @@ async fn a_restore_whose_request_was_taken_back_does_not_land_later() {
     .await;
     let c = node("c", 2, &store).await;
     assert_eq!(read(c.addr, "back").await, "2", "taken back, and restored");
+}
+
+/// A restore is done, and its node cannot say so. The next one replaces the only
+/// marker that tells of it: the first is said to be done before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_was_done_is_not_said_to_be_replaced() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "both", 1).await;
+    let mut stage = actor_restore_stage(&store, "both").await;
+    let again = stage.clone();
+    let r = send(a.addr, "POST", "/actor/t/both/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    stage.1.if_head = Some(head_of(&store, "both").await);
+    let first = "00000000000000e1";
+    let key = restore_request_key("both", first);
+    *flaky.fail_done_of.lock().unwrap() = Some(key.clone());
+    actor_restore_submit(&store, "both", first, &stage).await;
+    let marked = async |id: &str| {
+        let mark = actor_restore_meta(&store, "both", "operator_restore").await;
+        mark.is_some_and(|mark| mark.ends_with(id))
+    };
+    eventually("carried out", async || marked(first).await).await;
+    // Filed a second later, as the bucket's clock tells them apart.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let second = actor_restore_submit(&store, "both", "00000000000000e2", &again).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(restore_ended(&store, &key).await, None);
+    *flaky.fail_done_of.lock().unwrap() = None;
+    for key in [&key, &second] {
+        let ended = async || restore_ended(&store, key).await.is_some();
+        super::removal::within("it ends", Duration::from_secs(40), ended).await;
+        let (outcome, why) = restore_ended(&store, key).await.unwrap();
+        assert_eq!(outcome, "done", "{why}");
+    }
+}
+
+/// The command stalled in the middle of its write, for longer than a request may live:
+/// it was filed before, and how that ended is gone. It is as old as its id says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_filed_long_after_it_was_made_restores_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "slept", 1).await;
+    let stage = actor_restore_stage(&store, "slept").await;
+    let r = send(a.addr, "POST", "/actor/t/slept/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let made = now_ms() - wasmkeep_cluster::control::RESTORE_TTL_MS - 1_000;
+    let key = actor_restore_submit(&store, "slept", &format!("{made:011x}abcde"), &stage).await;
+    let why = actor_restore_outcome_as(&store, &key, "refused").await;
+    assert!(why.contains("older than it may live"), "{why}");
+    assert_eq!(read(a.addr, "slept").await, "2");
+}
+
+/// A restore to a moment that the clocks have not reached waits for a socket to close,
+/// and the actor writes meanwhile: that is of before the moment, and is not replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_to_a_moment_looks_again_once_the_sockets_are_closed() {
+    use futures_util::StreamExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &store, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "closing", 1).await;
+    let mut stage = actor_restore_stage(&store, "closing").await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/actor/t/closing", a.addr))
+        .await
+        .unwrap();
+    // Opening one is a write.
+    let last = head_of(&store, "closing").await;
+    let ms = i64::try_from(now_ms()).unwrap() + 60_000;
+    stage.1.moment = Some(wasmkeep_cluster::actor_restore::Moment { ms, last });
+    let key = actor_restore_submit(&store, "closing", "00000000000000a3", &stage).await;
+    let close = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    let close = close.unwrap().unwrap().unwrap();
+    assert!(close.is_close(), "{close:?}");
+    let r = send(a.addr, "POST", "/actor/t/closing/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let _ = ws.close(None).await;
+    drop(ws);
+    let ended = async || restore_ended(&store, &key).await.is_some();
+    super::removal::within("it ends", Duration::from_secs(30), ended).await;
+    let (outcome, why) = restore_ended(&store, &key).await.unwrap();
+    assert_eq!(outcome, "refused", "{why}");
+    assert_eq!(read(a.addr, "closing").await, "2");
 }
 
 /// A request is carried out, and nobody can say so; the client that filed it had no

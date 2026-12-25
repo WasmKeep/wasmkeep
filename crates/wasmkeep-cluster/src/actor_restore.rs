@@ -18,8 +18,9 @@ use crate::replication::SegmentId;
 /// nothing.
 pub const HEADER: &str = "wasmkeep-restore 3";
 
-/// The headers of requests written before 0.19 and before 0.18, still
-/// carried out: counted, and waited for.
+/// The headers of requests written before 0.19 and before 0.18. None is carried out:
+/// their command looks for the outcome where it is no longer written. It is told so in
+/// a key that it does read.
 pub const EARLIER_HEADERS: [&str; 2] = ["wasmkeep-restore 2", "wasmkeep-restore 1"];
 
 /// The capability words every node of the app must announce before a
@@ -103,6 +104,11 @@ impl Hold {
     }
 }
 impl Request {
+    /// Whether `bytes` are a request of a command before 0.19.
+    pub fn is_earlier(bytes: &[u8]) -> bool {
+        let header = bytes.split(|b| *b == b'\n').next();
+        EARLIER_HEADERS.iter().any(|h| Some(h.as_bytes()) == header)
+    }
     /// Stable, bounded text format.
     pub fn encode(&self) -> Vec<u8> {
         let hold = self.hold.as_ref().map(Hold::encode).unwrap_or_default();
@@ -126,7 +132,7 @@ impl Request {
         }
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
         let header = lines.next()?;
-        if header != HEADER && !EARLIER_HEADERS.contains(&header) {
+        if header != HEADER {
             return None;
         }
         let source = lines.next()?.to_owned();

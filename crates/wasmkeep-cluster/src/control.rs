@@ -64,6 +64,20 @@ pub const DELETE_TTL_MS: u64 = 60 * 60 * 1000;
 /// Shorter than default history retention, including clock and precision margins.
 pub const RESTORE_TTL_MS: u64 = 50 * 60 * 1000;
 
+/// When request `id` was made: by the bucket's clock, or by the milliseconds that the
+/// id begins with ([`new_ordered_request_id`]) if they are earlier. A command that
+/// stalled in the middle of its write files a request that is old already, and that
+/// another write of it may have had carried out. An id of before that form is random,
+/// and is taken for one only if it begins with a time since they exist.
+pub fn asked_at_ms(id: &str, written_at_ms: u64) -> u64 {
+    /// 2026-12-01.
+    const SINCE_MS: u64 = 1_796_083_200_000;
+    let made = id.get(..11).filter(|_| id.len() == 16);
+    let made = made.and_then(|ms| u64::from_str_radix(ms, 16).ok());
+    made.filter(|ms| (SINCE_MS..written_at_ms).contains(ms))
+        .unwrap_or(written_at_ms)
+}
+
 /// Whether a request written at `written_at_ms` may still be carried out at `now_ms`,
 /// `ttl_ms` being how long one of its kind lives. Asked with the actor held: what
 /// became of an older one may have been swept, and it looks as if nobody had ended it.
@@ -1492,6 +1506,21 @@ mod restore_regression {
         let (live, expired) = parse(&listed, 1001 + RESTORE_TTL_MS);
         assert!(live.restores.is_empty());
         assert!(expired.contains(&restore.to_owned()));
+    }
+
+    #[test]
+    fn a_request_is_as_old_as_its_id_says() {
+        let (made, late) = (1_798_000_000_123, 1_798_000_000_123 + RESTORE_TTL_MS + 1);
+        let id = format!("{made:011x}abcde");
+        assert_eq!(asked_at_ms(&id, late), made);
+        // The clock of the machine that asked is ahead of the bucket's.
+        assert_eq!(asked_at_ms(&id, made - 5_000), made - 5_000);
+        // Not of that form: 2004, a time to come, another length.
+        for id in ["0ff00000000abcde", "ffffffffffffffff", "0123", &id[..15]] {
+            assert_eq!(asked_at_ms(id, late), late, "{id}");
+        }
+        let now = new_ordered_request_id();
+        assert!(asked_at_ms(&now, u64::MAX) < u64::MAX, "{now}");
     }
 
     /// What became of a request stays as long as its key does: without it a request

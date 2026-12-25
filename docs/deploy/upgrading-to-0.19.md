@@ -143,8 +143,12 @@ not with a 0.18 command either.
   actor runs at once. A call it sent before the restore can still arrive.
 - **A request of a 0.18 command that waits is not taken back when the command ends.**
   Its `--wait` is only how long it looks. For an actor that a 0.19 node holds, the
-  request stays in the bucket for up to 50 minutes, and is carried out as soon as the
-  last node is upgraded. So ask for none in the 50 minutes before you finish.
+  request stays in the bucket for up to 50 minutes, and is refused as soon as the
+  last node is upgraded.
+- **Once every node runs 0.19, `actor restore` of a 0.18 command is refused,** and says
+  why. Upgrade the command with the nodes, on every machine that you run it from.
+- **Before you go back to 0.18, let every restore end.** 0.18 does not read what 0.19
+  writes about a request, and would carry one out again that had ended.
 
 **Once every node runs 0.19, a restored actor waits about 31 seconds** before it runs
 again. Until then it answers `503`, with the seconds left in `Retry-After`, and the

@@ -344,7 +344,7 @@ async fn a_restore_adds_one_to_the_count_of_what_it_replaces() {
         let now = incarnation(a.addr, "x").await;
         assert_eq!(now, format!("{}.{i}", scope(&first)));
     }
-    // A request of a node before 0.18 is carried out, and counted, too.
+    // One of a command before 0.19 is not carried out, and told so where it looks.
     let body = String::from_utf8(stage.1.encode()).unwrap();
     let v1 = body.replacen("wasmkeep-restore 3\n", "wasmkeep-restore 1\n", 1);
     assert_ne!(v1, body);
@@ -364,8 +364,15 @@ async fn a_restore_adds_one_to_the_count_of_what_it_replaces() {
         .await
         .unwrap();
     announce_intent(&store).await;
-    actor_restore_outcome(&store, &key, "done").await;
-    assert_eq!(count(&incarnation(a.addr, "x").await), 5);
+    eventually("the request goes", async || {
+        store.head(&Key::from(key.clone())).await.is_err()
+    })
+    .await;
+    let told = store.get(&Key::from(format!("{key}.refused"))).await;
+    let told = told.unwrap().bytes().await.unwrap();
+    assert!(String::from_utf8_lossy(&told).contains("older command"));
+    assert_eq!(super::restore::restore_ended(&store, &key).await, None);
+    assert_eq!(count(&incarnation(a.addr, "x").await), 4);
 }
 
 /// A node lost in the middle of a restore, before its reset landed or

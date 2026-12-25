@@ -981,23 +981,44 @@ object, every write of it conditional on what its writer has read:
 
 - **claimed**, with the generation and the node: written, and acknowledged, before the
   replacement is sent. No claim that is known to be there, no replacement;
-- **ended**, with the outcome and its text. `done` replaces the claim. Any other word is
-  created where nothing is, or replaces what the node has read.
+- **ended**, with the outcome and its text. `done` replaces the claim; a node that finds
+  the restore's marker in the database, and has fenced, also creates it where nothing is.
+  Any other word is created where nothing is, or replaces what the node has read.
 
 A word that was sent before a claim and lands after it is refused by the bucket. A node
 that finds a claim says that nothing was restored only once **its own generation** has a
 segment after what it read (step 5's fence): a replacement that lands later is of a lower
-generation, on no chain. (A hold whose replacement gets no answer is given up, also on the
+generation, on no chain. For a class with a witness the node waits until the **bucket**
+has that segment. (A hold whose replacement gets no answer is given up, also on the
 same node, and the next one has a new generation.) A request whose key is gone, with a
-claim beside it, is dropped the same way. Without a claim there
-is no fence, so that a refusal leaves the head alone. A conflict names the head as it is
-after that, to ask again with.
+claim beside it, ends the same way, as "refused". Without a claim there
+is no fence, so that a refusal leaves the head alone, but for one that comes after the
+node had fenced for the replacement (sockets that did not close). A conflict names the
+head as it is after that, to ask again with.
+
+Three rules more keep the words true:
+
+- **A restore is said to be done before another one replaces its marker**, which is the
+  only trace of it. If that cannot be written, the other one waits.
+- **A request is as old as its id says**, if that is older than the bucket's time of it.
+  An id begins with the milliseconds at which it was made. A command that stalled in the
+  middle of its write for longer than a request may live files one that may have been
+  carried out before, and whose state is gone. A machine whose clock is that far behind
+  can ask for no restore; the refusal says so.
+- **For `--at`, the history is looked at again after the sockets were closed**, for a
+  write of before that moment.
+
+**A request of a command before 0.19 is not carried out.** That command reads
+`<id>.done` and its siblings, which are no longer written: it would say that nothing is
+known, and an operator who asks again would restore twice. The node writes
+`<id>.refused`, which that command does read, with the reason, and deletes the request.
+Nothing else is written there, but for the outcome of one that a node of 0.18 had
+carried out.
 
 The command believes an outcome, and waits on a claim. A request that is gone with only a
 claim beside it is reported as not known. The object is deleted as old as a request may
 be. A node of 0.18 passes over it, and none may run while a restore is asked for: the
-command asks for the word `restore-state` of every node, stopped ones included. A command
-of 0.18 does not read it, and says that its request left no outcome.
+command asks for the word `restore-state` of every node, stopped ones included.
 
 Two requests that no later pass can carry out are refused at once, not tried
 until they expire: one whose staged database is not there (the request landed

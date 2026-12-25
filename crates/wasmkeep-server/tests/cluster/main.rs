@@ -1977,10 +1977,12 @@ impl ObjectStore for Flaky {
             at if at.contains("/snapshot/") => Some(&self.strand_snapshot_puts),
             _ => None,
         };
-        if !spared && strand.is_some_and(|left| {
-            left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-        }) {
+        if !spared
+            && strand.is_some_and(|left| {
+                left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            })
+        {
             let (inner, location) = (Arc::clone(&self.inner), location.clone());
             let mut land = self.land_stranded.subscribe();
             let landed = Arc::clone(&self.stranded_landed);
