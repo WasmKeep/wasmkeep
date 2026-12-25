@@ -24,7 +24,7 @@
 //! finds a claim, and a replay that goes by the request's time, with a request
 //! that is written over itself.
 //!
-//! Not modelled: clocks and leases (a hold ends before the next begins, as
+//! Not modelled: a second restore of the same actor, clocks and leases (a hold ends before the next begins, as
 //! `madsim_replication` checks), deletes, collection, expiry of the request.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_restore_request --target-dir target/madsim`
@@ -81,9 +81,9 @@ fn chance(percent: u64) -> bool {
 #[derive(Default)]
 struct World {
     start: Option<Instant>,
-    /// Body, version and time of each object.
-    objects: BTreeMap<String, (Vec<u8>, u64, u64)>,
-    versions: u64,
+    /// Body and time of each object. Its version is its body, as on a bucket that
+    /// makes it of the content: the same bytes written again have the same.
+    objects: BTreeMap<String, (Vec<u8>, u64)>,
     /// Of the last hold.
     generation: u64,
     in_flight: usize,
@@ -102,15 +102,19 @@ enum Op {
     Delete,
 }
 
+fn version(body: &[u8]) -> Version {
+    Version(String::from_utf8(body.to_vec()).unwrap())
+}
+
 impl World {
     fn now(&self) -> u64 {
         EPOCH_MS + u64::try_from(self.start.unwrap().elapsed().as_millis()).unwrap()
     }
     fn apply(&mut self, key: &str, op: Op) -> Result<Version, BucketError> {
-        let there = self.objects.get(key).map(|o| o.1);
+        let there = self.objects.get(key).map(|o| version(&o.0));
         let body = match op {
             Op::Create(_) if there.is_some() => return Err(BucketError::Conflict),
-            Op::Replace(_, seen) if there.map(|v| v.to_string()) != Some(seen.0.clone()) => {
+            Op::Replace(_, seen) if there.as_ref() != Some(&seen) => {
                 return Err(BucketError::Conflict);
             }
             Op::Delete => {
@@ -119,11 +123,11 @@ impl World {
             }
             Op::Create(body) | Op::Replace(body, _) | Op::Put(body) => body,
         };
-        self.versions += 1;
         self.requests += usize::from(key == REQUEST);
-        let object = (body, self.versions, self.now());
+        let written = version(&body);
+        let object = (body, self.now());
         self.objects.insert(key.to_owned(), object);
-        Ok(Version(self.versions.to_string()))
+        Ok(written)
     }
 }
 
@@ -148,7 +152,7 @@ impl Bucket {
             Err(_) => Err(BucketError::Unavailable("no answer".into())),
         }
     }
-    async fn read(&self, key: &str) -> Option<(Vec<u8>, u64, u64)> {
+    async fn read(&self, key: &str) -> Option<(Vec<u8>, u64)> {
         sleep(Duration::from_millis(random(20))).await;
         self.0.lock().unwrap().objects.get(key).cloned()
     }
@@ -157,7 +161,9 @@ impl Bucket {
 impl wasmkeep_cluster::lease::Bucket for Bucket {
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
         let read = self.read(key).await;
-        Ok(read.map(|(body, version, _)| (body, Version(version.to_string()))))
+        Ok(read
+            .map(|(body, _)| (version(&body), body))
+            .map(|(v, b)| (b, v)))
     }
     async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
         self.send(key, Op::Create(body)).await
@@ -290,7 +296,7 @@ impl Hold {
     /// One pass of the request, as the server's `restore_pass` and
     /// `finish_restore`.
     async fn pass(&mut self) -> Result<(), Again> {
-        let Some((asked, _, at)) = self.bucket.read(REQUEST).await else {
+        let Some((asked, at)) = self.bucket.read(REQUEST).await else {
             return Ok(());
         };
         if self.carried_out(at) {
@@ -421,7 +427,7 @@ fn simulate(seed: u64, rule: Rule) -> Outcome {
             sleep(Duration::from_millis(50)).await;
         }
         let world = bucket.0.lock().unwrap();
-        let resets = |(key, object): &(&String, &(Vec<u8>, u64, u64))| {
+        let resets = |(key, object): &(&String, &(Vec<u8>, u64))| {
             key.starts_with("wal/") && object.0.starts_with(b"reset ")
         };
         Outcome {
