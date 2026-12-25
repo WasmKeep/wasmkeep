@@ -1694,8 +1694,9 @@ async fn judging_a_record_leaves_an_idle_actor_to_expire_on_schedule() {
     })
     .await;
     assert_eq!(file_keys(&store).await.0.len(), 1);
-    // Expired by its own origin (about 4 s), not 4 s after the judging.
-    let deadline = idle_from + Duration::from_millis(5_500);
+    // Expired by its own origin (about 5 s: the limit, the skew and a
+    // second), not that long after the judging (7 s at least).
+    let deadline = idle_from + Duration::from_millis(6_500);
     loop {
         if file_keys(&store).await.0.is_empty() {
             break;

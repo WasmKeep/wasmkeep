@@ -1098,7 +1098,9 @@ rollback restores the limit the version had.
   that serves, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership
   record is written when it wakes and when it hibernates, so its
-  last-modified time says how long it has been idle), and a part of the
+  last-modified time says how long it has been idle; two seconds are added
+  to the limit, for clocks that differ and because a bucket tells whole
+  seconds), and a part of the
   app's alarm index (at most ten pages of 1,000 entries, going on from
   where the previous pass stopped). An actor with an entry in that part,
   or whose alarm this node's timer holds, is not a candidate; any other

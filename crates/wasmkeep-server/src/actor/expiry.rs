@@ -68,6 +68,7 @@ use super::*;
 use crate::cluster::RECORD_CHANGED;
 use wasmkeep_cluster::expiry::{
     Budget, Listed, PAGES_PER_PASS, PARALLEL, VISITS_PER_ROUND, deleted_at_head, due, next_cursor,
+    surely_idle_ms,
 };
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::replication::{Listing, SegmentId};
@@ -592,7 +593,7 @@ async fn pass(
                 continue;
             }
         };
-        let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+        let idle_ms = surely_idle(cluster, *idle);
         // ADR 0035: a record this node refused was rewritten by its refused
         // cycles; its carried `idle-since` is its idle origin.
         for l in &mut listed {
@@ -691,6 +692,12 @@ async fn pass(
             "idle expiry: a pass took longer than its period; idle actors it did not reach wait for a later pass"
         );
     }
+}
+
+/// [`surely_idle_ms`] of a class's limit, for this node's clock.
+fn surely_idle(cluster: &Cluster, limit: Duration) -> u64 {
+    let limit = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    surely_idle_ms(limit, cluster.lease_config.max_skew_ms())
 }
 
 /// Where this collector's first pass of `class` lists from (#599): a point

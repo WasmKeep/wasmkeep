@@ -517,10 +517,13 @@ async fn visits_to_deleted_actors_do_not_spend_the_expiry_budget() {
     tokio::time::sleep(limit * 4).await;
     write(b.addr, "live", 1).await;
     eventually("hibernated on b", async || b.service.resident() == 0).await;
-    // `b` collects from here on, and remembers none of them.
+    // `b` collects from here on, and remembers none of them. It starts once the live
+    // actor is due as well (two seconds past the limit): no pass before that counts.
+    b.service.set_expiry(&std::collections::BTreeMap::new());
     stop_listening(a).await;
-    tokio::time::sleep(PASS * 2).await;
+    tokio::time::sleep(limit + Duration::from_secs(3)).await;
     let passes = metric("wasmkeep_expiry_passes_total");
+    b.service.set_expiry(&[("t".to_owned(), limit.as_secs())].into());
     let started = std::time::Instant::now();
     while !deleted(&store, "live").await {
         assert!(
