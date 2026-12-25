@@ -142,12 +142,15 @@ async fn without_a_lock_on_its_directory_a_node_waits_as_before() {
     assert!(took > LAPSE - Duration::from_millis(2_500), "{took:?}");
 }
 
-/// A bucket whose writes of segments hang while `hang` is set, and which looks for what is
+/// A bucket whose writes of segments hang while `hang` is set, whose DELETEs of an actor's
+/// history hang while `hang_deletes` is (`hung` counts them), and which looks for what is
 /// read only `reads_after` ms after it was asked.
 #[derive(Debug)]
 struct Hangs {
     inner: Arc<dyn ObjectStore>,
     hang: std::sync::atomic::AtomicBool,
+    hang_deletes: Arc<std::sync::atomic::AtomicBool>,
+    hung: Arc<std::sync::atomic::AtomicU32>,
     reads_after: std::sync::atomic::AtomicU64,
 }
 
@@ -156,6 +159,8 @@ impl Hangs {
         Arc::new(Self {
             inner: Arc::clone(store),
             hang: false.into(),
+            hang_deletes: Arc::default(),
+            hung: Arc::default(),
             reads_after: 0.into(),
         })
     }
@@ -201,7 +206,21 @@ impl ObjectStore for Hangs {
         p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
-        self.inner.delete_stream(p)
+        use futures_util::StreamExt as _;
+        let (hang, hung) = (Arc::clone(&self.hang_deletes), Arc::clone(&self.hung));
+        let keys = p.then(move |key| {
+            let hangs = hang.load(std::sync::atomic::Ordering::SeqCst)
+                && key.as_ref().is_ok_and(|k| k.as_ref().contains("/actors/"));
+            let hung = Arc::clone(&hung);
+            async move {
+                if hangs {
+                    hung.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                key
+            }
+        });
+        self.inner.delete_stream(keys.boxed())
     }
     fn list(
         &self,
@@ -246,6 +265,63 @@ async fn a_stop_with_an_upload_under_way_does_not_say_it_was_complete() {
     let body = lease(&store, "a").await;
     assert!(body.starts_with("wasmkeep-node 3\nreleased "), "{body}");
     assert!(!body.contains("complete="), "{body}");
+}
+
+/// A clean-up of an actor's history whose DELETE never gets an answer costs a stop neither
+/// time nor the word: its keys are written by nobody again, and read by nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_does_not_wait_for_a_clean_up_and_is_complete_without_it() {
+    for idle_pass in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let hangs = Hangs::over(&store);
+        let bucket: Arc<dyn ObjectStore> = Arc::clone(&hangs) as _;
+        let dir = tempfile::tempdir().unwrap();
+        let idle = Duration::from_millis(if idle_pass { 200 } else { 60_000 });
+        let a = node_configured(
+            "a",
+            dir.path(),
+            &bucket,
+            idle,
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(5),
+            "",
+            |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.heartbeat = Duration::from_secs(2);
+                cluster.lease = LeaseConfig::new(6_000, 500, 500, 100).unwrap();
+                cluster.attempts = Some(wasmkeep_server::settle::Settle::new());
+                cluster.idle_compaction = idle_pass;
+                cluster.history_retention = Duration::from_millis(500);
+            },
+        )
+        .await;
+        a.service.node_id_checked().await.unwrap();
+        for _ in 0..3 {
+            let r = send_runnable(a.addr, "POST", "/actor/t/x/durable", "").await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+        hangs
+            .hang_deletes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if !idle_pass {
+            // The erase after a delete.
+            let r = send_runnable(a.addr, "POST", "/actor/t/x/delete", "").await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+        eventually("a clean-up hangs", async || {
+            hangs.hung.load(std::sync::atomic::Ordering::SeqCst) > 0
+        })
+        .await;
+        let began = std::time::Instant::now();
+        a.service.shutdown(Duration::from_secs(10)).await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(4), "{idle_pass}: {took:?}");
+        let body = lease(&store, "a").await;
+        assert!(body.starts_with("wasmkeep-node 3\nreleased "), "{body}");
+        assert!(body.contains(" complete="), "{idle_pass}: {body}");
+        stop_listening(a).await;
+    }
 }
 
 /// Another process under the id of a running node, on a directory of its own, whose first

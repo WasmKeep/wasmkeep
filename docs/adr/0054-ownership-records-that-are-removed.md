@@ -1643,7 +1643,7 @@ What the build found, and what it changed in the record above.
     | `owners/`: the mark of a removal | DELETE | It would, since the next owner creates the record at the same key. Sent once (`delete_once`), given up at the mark's deadline |
     | `owners/`, `nodes/` (the lease, which is the heartbeat too), `generation-floor`, `current` of the app and of the secrets | PUT | Each has a condition: a repeat that comes too late is refused. Its writer reads what is there before it judges a refusal |
     | `nodes/`: the mark of a removed lease | DELETE | Given up after 10 s; a node creates that lease again only 15 s after the mark at the earliest |
-    | `actors/`: history | DELETE | Never written again: a key names its generation and transaction. A restore of the whole app may write one again, and waits longer than such a request lives |
+    | `actors/`: history | DELETE | Never written again: a key names its generation and transaction. A restore of the whole app may write one again, and waits longer than such a request lives. Those of a clean-up (below a snapshot) are not waited for by a stop either: nobody reads such a key again ([a complete stop](../protocols/leases.md#a-complete-stop)) |
     | `actors/`: history | PUT | Create only, and under the lease |
     | `alarms/`: an entry | PUT, DELETE | Never written again: each has a tag of its own. The PUT writes the same empty body. The DELETE runs under the lease, for the restore of a whole app |
     | `ended/`: an entry | PUT, DELETE | Named by the generation of the hold that wrote it: the PUT writes the same empty body, and an entry that is missing or left over only delays a removal |

@@ -701,7 +701,9 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
     };
     assert_eq!(
         other
-            .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false)
+            .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false, &|| {
+                false
+            })
             .await
             .unwrap(),
         IdleCollected::NoSnapshot
@@ -711,7 +713,9 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
     // said.
     assert!(matches!(
         collector
-            .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| true)
+            .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| true, &|| {
+                false
+            })
             .await
             .unwrap(),
         IdleCollected::Collected {
@@ -724,7 +728,9 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
     // 249 segments and one snapshot below 250: three batches, of which the
     // first lapses the lease at its first answer.
     let done = collector
-        .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false)
+        .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false, &|| {
+            false
+        })
         .await
         .unwrap();
     assert_eq!(
@@ -744,7 +750,9 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
     assert!((1..COLLECT_BATCH).contains(&gone), "{gone} deleted");
     assert!(matches!(
         collector
-            .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false)
+            .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false, &|| {
+                false
+            })
             .await,
         Err(ReplicaError::Late)
     ));
@@ -757,9 +765,12 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
     };
     assert_eq!(
         valid
-            .collect_idle(std::time::Duration::from_secs(3600), COLLECT_BATCH, &|| {
-                false
-            })
+            .collect_idle(
+                std::time::Duration::from_secs(3600),
+                COLLECT_BATCH,
+                &|| false,
+                &|| false
+            )
             .await
             .unwrap(),
         IdleCollected::Collected {
@@ -774,7 +785,9 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
         }
     );
     valid
-        .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false)
+        .collect_idle(std::time::Duration::ZERO, COLLECT_BATCH, &|| false, &|| {
+            false
+        })
         .await
         .unwrap();
     let mut left: Vec<String> = {
