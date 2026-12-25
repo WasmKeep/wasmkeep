@@ -1,0 +1,35 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,back,ab,PASS,2,0,0,0,0,0
+1,gone,bc,PASS,3,3,67,7013,1895,39
+2,late,ca,PASS,4,4,30,13342,720,30
+3,gone,ba,PASS,3,3,101,3199,1840,48
+4,late,cb,PASS,4,4,108,16388,1879,64
+5,back,ac,PASS,4,0,0,0,0,0
+6,late,ab,PASS,3,3,63,2905,1318,49
+7,back,bc,PASS,2,0,0,0,0,0
+8,gone,ca,PASS,3,3,70,6193,1440,50
+9,back,ba,PASS,7,0,0,0,0,0
+10,gone,cb,PASS,5,5,78,15919,761,78
+11,late,ac,PASS,4,4,54,2473,840,52
+12,gone,ab,PASS,2,2,36,5156,840,34
+13,late,bc,PASS,4,4,140,4058,1920,80
+14,back,ca,PASS,3,0,0,0,0,0
+15,late,ba,VOID: no actor that lost both was being written to,0,0,0,0,0,0
+16,back,cb,PASS,4,0,0,0,0,0
+17,gone,ac,PASS,3,3,17,5297,480,17
+18,back,ab,PASS,6,0,0,0,0,0
+19,gone,bc,PASS,3,2,64,1285,1242,40
+20,late,ca,PASS,3,3,70,15907,1640,42
+21,gone,ba,PASS,4,4,128,2110,1944,61
+22,late,cb,PASS,6,6,121,15949,1118,103
+23,back,ac,VOID: no actor that lost both was being written to,3,0,0,0,0,0
+24,late,ab,PASS,6,6,126,15985,1522,99
+25,back,bc,PASS,4,0,0,0,0,0
+26,gone,ca,PASS,6,6,135,5402,1723,98
+27,back,ba,PASS,5,0,0,0,0,0
+28,gone,cb,PASS,4,4,76,14114,1520,54
+29,late,ac,PASS,5,5,158,5819,1841,97
+31,late,bc,PASS,3,3,68,10229,1722,41
+32,back,ca,PASS,6,0,0,0,0,0
+totals: both 124, lost 1710, actors_that_lost 77, numbers_given_twice 1176, waited_with_one 1, acknowledged 167642
+RESULT PASS: valid rounds {'back': 10, 'gone': 10, 'late': 10}, 20 of them lost an acknowledged write

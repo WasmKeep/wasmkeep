@@ -1,14 +1,15 @@
 # Kill test of 0.19.0
 
 Three nodes on three servers and a real bucket, on 2026-12-25, by [gates](gates.md)
-committed before each cell began.
+committed before each cell began. It is about 0.19.0 as
+published. 0.19.1 and later versions are not covered by it.
 
-**0.19.0 lost no acknowledged durable write by itself and doubled none**, in any cell that
-has ended. Writes were lost only where the loss was accepted with `wasmkeep actor
-accept-loss`, after a node and its witness had died together. Not every cell passed: one
-run of Starts failed its gate on how long a start waits, the other is void, one run of old
-tenures is void, and in one round of a node and its witness our own tool gave up three writes that it should
-not have. Every run is listed.
+**0.19.0 lost no acknowledged durable write by itself and doubled none**, in any cell.
+Writes were lost only where the loss was accepted with `wasmkeep actor accept-loss`, after a node and its witness had died together. Not every cell passed: one
+run of Starts failed its gate on how long a start waits and the other is void; the first run
+of old tenures as shipped is void and the second passed; and in one of the first rounds of a
+node and its witness our own tool gave up three writes that it should not have. Every run
+is listed.
 
 | Cell | Commit | SIGKILLs | Durable writes acknowledged | Lost | Verdict |
 | --- | --- | --- | --- | --- | --- |
@@ -18,8 +19,8 @@ not have. Every run is listed.
 | Old tenures, as shipped, 3 h | `276dacb2` | 3 | 1,424,173 | 0 | **VOID** ([verdict](verdict-shipped-1.txt)) |
 | A node and its witness, 30 rounds | `276dacb2` | 60 | 167,050 | within the contract, but for 3 that our tool gave up | **FAIL** ([verdict](verdict-pairs-1.txt)) |
 | Starts, a second time | `d9c63129` | 5 | 326,141 | 0 | **VOID** ([verdict](verdict-starts-2.txt)) |
-| A node and its witness, a second time | the published 0.19.0 | 60 | to come | | |
-| Old tenures, as shipped, a second time | the published 0.19.0 | 3 | to come | | |
+| A node and its witness, a second time | the published 0.19.0 | 64 | 167,642 | within the contract | **PASS** ([verdict](verdict-pairs-2.txt)) |
+| Old tenures, as shipped, a second time | the published 0.19.0 | 3 | 1,442,691 | 0 | **PASS** ([verdict](verdict-shipped-2.txt)) |
 
 ## What ran
 
@@ -38,7 +39,7 @@ not run again for it: neither changes how a write is made durable.
 
 ## What it shows
 
-- **Every actor answered again after every death.** The longest that a write waited was
+- **After every death of one node, every actor answered again.** The longest that a write waited was
   63.0 s, in Starts, where nodes die just after they started. In many deaths the first
   write after a kill was acknowledged after 17.6 s in the median, strict and batched, and
   16.9 s `peer-held`; 21.3 s at worst.
@@ -46,13 +47,13 @@ not run again for it: neither changes how a write is made durable.
   whose node had held it for longer than the history is kept could be refused by every
   node for good. In the cell with the short history, 25 to 36 such actors of that mode were
   on the node at each of the six kills. All answered.
-- **`peer-held` actors get their snapshots.** Of 9,750 restores in the cells
+- **`peer-held` actors get their snapshots.** Of 11,343 restores in the cells
   but the rounds, 3 replayed more than 64 segments, and none more than 66. On 0.18.4 it was
   up to 1,140.
-- **What a flush said was durable was durable**: 360,509 answers of `storage.flush`, with
-  1,965 flushes cut in the middle of their upload, 916 of them in a strict class.
+- **What a flush said was durable was durable**: 540,086 answers of `storage.flush`, with
+  2,919 flushes cut in the middle of their upload, 1,349 of them in a strict class.
 - **Nodes read early for a takeover**, and restores used what they had read.
-- **A node that says it is ready takes its peers' calls**: 0 of 671 sent just after that
+- **A node that says it is ready takes its peers' calls**: 0 of 780 sent just after that
   were refused.
 
 ## The run of Starts that failed
@@ -107,6 +108,9 @@ tenures. At the kills of a and b, and at the clean stop, there were 11 to 32. At
 batched and no `peer-held` ones: node c had lost its lease twice while the bucket was in trouble, and its
 actors had gone to the others.
 
+The second run, on the published file and with the bucket well, had 12 to 37 of each mode at
+all four, and passed.
+
 ## The rounds of a node and its witness that failed
 
 28 of 30 rounds passed, one was void, and one failed: three writes acknowledged after the
@@ -125,7 +129,7 @@ waits. Its exit code does not tell while the witness is up: it is 0 then. And
 **`accept-loss --node` can take more than you expect**: run `cluster verify` first and read
 which actors wait.
 
-**What is left on the witness stays there until somebody calls the actor.** Tried apart,
+**In 0.19.0, what is left on the witness stays there until somebody calls the actor.** Tried apart,
 on one workstation ([numbers](leftover.json)): six actors got 20 writes each just as the
 bucket began to answer a second late, and all three nodes were stopped cleanly. 17 writes of each were
 left. The nodes were started again and nobody called the actors: 12 minutes later the
@@ -134,6 +138,19 @@ the first of the six was asked. Until then they are on one disk.
 
 In the 19 valid rounds in which the loss was accepted, writes were lost every time, as the
 contract allows: the newest ones of an actor, 1.9 s of them at most.
+
+## The second rounds, passed
+
+On the published file and with the tool corrected: 30 valid rounds, 10 of each ending, and
+none failed. Two of the first 30 were void, since no actor that had lost both nodes was
+being written to when they died; the gates say to run such a round again, and rounds 31 and
+32 took their places. In all 20 rounds in which the loss was accepted writes were lost, 1,710 in
+all: the newest ones of an actor each time, over 1.94 s at most, where the contract allows 2 s.
+
+**An actor was down though its owner lived**, in one round. An upload to the bucket hung
+from 13 s before the kill, the write waited its 30 s, and the node gave the actor up. To
+take it back it needed the actor's witness, and that was one of the two nodes killed: 503 to all 37 requests, until the
+witness was back. Then every acknowledged write was there. It takes both faults at once.
 
 ## Not covered
 
