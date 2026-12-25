@@ -279,8 +279,8 @@ pub(crate) fn serve<E: Env, D: Dir>(
     let result = result.and_then(|r| super::auto::wake(env).map(|()| r));
     Some(match result {
         Ok(r) => r,
-        Err(Error::Forbidden) => reply(403, "forbidden"),
-        Err(Error::Conflict) => reply(409, "conflict: the map belongs to another actor"),
+        Err(Error::Forbidden(m)) => reply(403, &m),
+        Err(Error::Conflict(m)) => reply(409, &m),
         Err(Error::Invalid(m)) => reply(400, &m),
         Err(Error::Refused(m)) => reply(409, &format!("refused: {m}")),
         Err(e) => reply(500, &e.to_string()),
@@ -500,7 +500,11 @@ fn setup<E: Env, D: Dir>(
     }
     let map = match dir.create(&names.directory(), &names.shard(0)) {
         Ok(map) => map,
-        Err(directory::Error::Conflict(_)) => return Err(Error::Conflict),
+        Err(directory::Error::Conflict(_)) => {
+            return Err(Error::Conflict(
+                "conflict: the map belongs to another actor".into(),
+            ));
+        }
         Err(e) => return Err(e.into()),
     };
     if load(env)?.is_none() {
@@ -657,7 +661,7 @@ fn begin<E: Env, D: Dir>(
     let mark = r.u64().filter(|m| *m > 0);
     end(&r);
     if names.shard_number(caller).is_none() {
-        return Err(Error::Forbidden);
+        return Err(Error::Forbidden("forbidden".into()));
     }
     let mine = [Value::Text(caller.into()), i(request)];
     if let Some(g) = grant_where(env, "caller = ?1 AND request = ?2", &mine)? {

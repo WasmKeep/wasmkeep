@@ -128,8 +128,8 @@ fn every_error_has_its_kind_and_its_text() {
                 };
                 let kind = match e {
                     shard::Error::Invalid(_) => "invalid",
-                    shard::Error::Forbidden => "forbidden",
-                    shard::Error::Conflict => "conflict",
+                    shard::Error::Forbidden(_) => "forbidden",
+                    shard::Error::Conflict(_) => "conflict",
                     shard::Error::Busy(_) => "busy",
                     shard::Error::Refused(_) => "refused",
                     shard::Error::Call(_) => "call",

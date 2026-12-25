@@ -8,7 +8,6 @@
 #         workflow  status of `o1`, through workflow.Client("orders")
 #         aggregate read of the root of tree `t`, one leaf
 #         shard     summary() of the map `m` of the class `kv`: its keeper answers.
-#                   (Rust keeps no text of `forbidden` and `conflict`.)
 #         directory entries of `directory/d`; its errors have a status, and
 #                   the kind is that status, or `call`
 # answer: `<status> <body>`; `<status>? <body>` with the host's header
@@ -46,7 +45,9 @@ aggregate|500 why|call|aggregate answered 500: why
 aggregate|503? late|call|aggregate answered 503 of unknown outcome: late
 shard|400 invalid shard request or reply|invalid|invalid shard request or reply
 shard|403 |forbidden|forbidden
+shard|403 not a shard of this map|forbidden|not a shard of this map
 shard|409 conflict|conflict|conflict
+shard|409 conflict: the map belongs to another actor|conflict|conflict: the map belongs to another actor
 shard|409 busy: a change is in progress|busy|busy: a change is in progress
 shard|409 stale|refused|stale
 shard|503 held|call|answered 503: held

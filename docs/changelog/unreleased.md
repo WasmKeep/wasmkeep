@@ -4,6 +4,9 @@
 
 ### Breaking changes
 
+- **`shard::Error` in Rust keeps the shard's text of `Forbidden` and `Conflict`,** as the other SDKs do:
+  write `Forbidden(_)` and `Conflict(_)` where you match them. The enum is `#[non_exhaustive]` now: a
+  `match` on it needs a last arm (`e => ...`), and kinds to come break nothing.
 - **An expiry of 0 ms expires a key at once in Go, D and MoonBit too,** as in the other SDKs; it was
   dropped, and the key then never expired. In Go, `kv.PutOptions.TTLMs` is a pointer now: write
   `kv.TTL(60_000)`, or nothing for a key that stays.
