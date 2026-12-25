@@ -1561,10 +1561,8 @@ impl ActorService {
             if let Err(why) = crate::data_home::before_removal(&dir, "the app was deleted") {
                 tracing::warn!("{why}");
                 Ok(())
-            } else if dir.exists() {
-                std::fs::remove_dir_all(&dir)
             } else {
-                Ok(())
+                crate::data_home::remove(&dir)
             }
         })
         .await;

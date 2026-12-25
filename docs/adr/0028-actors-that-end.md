@@ -772,8 +772,9 @@ had used yet for a new one once its ended record was removed, or on another node
 anything there, and names it. Moving the data into a bucket would be a command of its own.
 
 - **How it is known.** Each start leaves one word in the folder (`.served`): with a cluster,
-  a deployed version alone, or alone. The last start decides, since what was written without a
-  cluster is only there. A folder with no actor's database or file in it is free for any
+  a deployed version alone, alone, or alone after a cluster. The last start decides, since what
+  was written without a cluster is only there. After a cluster the refusal gives other advice:
+  the bucket has all but that, so the folder is moved away and the node restores. A folder with no actor's database or file in it is free for any
   start.
 - **Without the word** (before 0.19) the folder is judged by what only a cluster's node leaves:
   the spool of its files, made at every start, a database's `.replica`, or a copy that a
@@ -782,11 +783,17 @@ anything there, and names it. Moving the data into a bucket would be a command o
 - **Nothing is removed from a folder served alone**, whatever a bucket says. A deployed version
   served alone is the exception: its app's own delete, `--recreate` or restore still
   removes its folder, but not data that was there before it.
+- **A removal is one rename**, to `.removing.<app>` beside the folder, then the files. One cut
+  short in the middle of the files would leave data without the word, the spool or a
+  `.replica`, and the next start would take it for the only copy. What a removal left goes at
+  the next start of that app there, under its lock.
 - **One process.** A start without a cluster takes the lock on the folder too (ADR 0020,
   amendment of 2026-12-24), so a cluster start tried by hand beside it is refused.
 
 **What is left.** A server that got its bucket with 0.18 or before cannot be told from one that
-always had it: actors it has not used since are still only on its disk, as they were.
+always had it: actors it has not used since are still only on its disk, as they were. And
+0.18 does not write the word: a folder served alone on 0.19, then with a cluster on 0.18, is
+refused when 0.19 comes back.
 
 **Tests:** `tests/cluster/data_home.rs` for both sides; with the binary and a bucket,
 `a_bucket_takes_no_data_that_a_project_left` in `crates/wasmkeep-cli/tests/serve_project.rs`.

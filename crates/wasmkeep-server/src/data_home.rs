@@ -15,10 +15,15 @@
 //! a cluster leaves: the spool of its files, made at each start; or beside a database the
 //! note of where in the bucket it is (`.replica`, versions before the spool too) or a copy
 //! that a restore from the bucket set aside. With one of them the node goes on as it always
-//! did. With none, and data, the folder counts as the only copy: a wrong guess costs a refused start, the other way round the data.
+//! did. With none, and data, the folder counts as the only copy: a wrong guess costs a
+//! refused start, the other way round the data.
+//!
+//! **A removal** takes the folder away in one step, under a name no app has, and only then
+//! its files ([`remove`]): one cut short would else leave data without what tells whose it
+//! was. The next start on the folder finishes it ([`finish_removal`]).
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The mark, in the app's folder.
 const FILE: &str = ".served";
@@ -33,6 +38,9 @@ pub(crate) enum Home {
     Deployed,
     /// Without a bucket: the data is only here, and nothing in a bucket is about it.
     Alone,
+    /// Without a cluster, by whatever command, after a node of one: the bucket has the
+    /// data as it was then, and what was written since is only here.
+    Left,
 }
 
 impl Home {
@@ -41,6 +49,7 @@ impl Home {
             Self::Cluster => "cluster\n",
             Self::Deployed => "deployed alone\n",
             Self::Alone => "alone\n",
+            Self::Left => "alone, after a cluster\n",
         }
     }
 }
@@ -50,7 +59,7 @@ impl Home {
 fn marked(app_dir: &Path) -> io::Result<Option<Home>> {
     match std::fs::read(app_dir.join(FILE)) {
         Ok(body) => Ok(Some(
-            [Home::Cluster, Home::Deployed]
+            [Home::Cluster, Home::Deployed, Home::Left]
                 .into_iter()
                 .find(|home| home.word().as_bytes() == body)
                 .unwrap_or(Home::Alone),
@@ -109,17 +118,24 @@ fn unread(app_dir: &Path, e: &io::Error) -> String {
     )
 }
 
-/// What to do with data that a start with a bucket does not take.
-const INSTEAD: &str = "Go on without a cluster, as before (`wasmkeep serve --project`), or \
-                       give another --data-dir: the app then begins with what the bucket has, \
-                       and an app that is new there begins empty";
-
-fn refusal(dir: &Path) -> String {
+/// What `dir` holds and what to do, for a start with a bucket that does not take it.
+fn refusal(dir: &Path, home: Home) -> String {
+    let dir = dir.display();
+    if home == Home::Left {
+        return format!(
+            "{dir} was a cluster node's and was served without its cluster since: what was \
+             written then is only there, and in no bucket. Nothing there was changed. Move that \
+             directory out of the data directory and start again, or give another --data-dir: \
+             the node then restores the app's actors from the bucket, as they were in the \
+             cluster. Keep the directory if you need what was written since"
+        );
+    }
     format!(
-        "{} holds data of an app that was served without a cluster, and that data is in no \
-         bucket: this start would not take it along. Nothing there was changed. {INSTEAD} \
-         (docs/deploy/single-node.md, step 5)",
-        dir.display()
+        "{dir} holds data of an app that was served without a cluster, and that data is in no \
+         bucket: this start would not take it along. Nothing there was changed. Go on without a \
+         cluster, as before (`wasmkeep serve --project`), or give another --data-dir: the app \
+         then begins with what the bucket has, and an app that is new there begins empty \
+         (docs/deploy/single-node.md, step 5)"
     )
 }
 
@@ -128,10 +144,10 @@ fn refusal(dir: &Path) -> String {
 /// # Errors
 /// It holds data that never was in a bucket, for the operator; or it cannot be read.
 pub fn before_a_cluster(app_dir: &Path) -> Result<(), String> {
-    let only_here = home(app_dir).and_then(|h| Ok(h != Home::Cluster && holds_data(app_dir)?));
-    match only_here {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(refusal(app_dir)),
+    let home = home(app_dir).map_err(|e| unread(app_dir, &e))?;
+    match holds_data(app_dir) {
+        Ok(true) if home != Home::Cluster => Err(refusal(app_dir, home)),
+        Ok(_) => Ok(()),
         Err(e) => Err(unread(app_dir, &e)),
     }
 }
@@ -147,7 +163,7 @@ pub(crate) fn bare_before_a_cluster(dir: &Path) -> Result<(), String> {
     }
     match any_file(dir, &of_a_cluster).and_then(|joined| Ok(!joined && any_file(dir, &|_| true)?)) {
         Ok(false) => Ok(()),
-        Ok(true) => Err(refusal(dir)),
+        Ok(true) => Err(refusal(dir, Home::Alone)),
         Err(e) => Err(unread(dir, &e)),
     }
 }
@@ -157,32 +173,81 @@ pub(crate) fn bare_before_a_cluster(dir: &Path) -> Result<(), String> {
 /// # Errors
 /// It holds data that this bucket's app never wrote; or it cannot be read.
 pub(crate) fn before_removal(app_dir: &Path, why: &str) -> Result<(), String> {
-    let kept = home(app_dir).and_then(|h| Ok(h == Home::Alone && holds_data(app_dir)?));
-    match kept {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(format!(
-            "{why}, and {} holds data of an app that was served without a bucket: nothing there \
-             was removed. {INSTEAD}. Data of the app in the bucket, served with --app and \
-             without --node-id by a version before 0.19, looks the same: remove the directory \
-             yourself if that is what it is",
-            app_dir.display()
+    let home = home(app_dir).map_err(|e| unread(app_dir, &e))?;
+    match holds_data(app_dir) {
+        Ok(true) if matches!(home, Home::Alone | Home::Left) => Err(format!(
+            "{why}, and nothing was removed: {}. Data of the app in the bucket, served with \
+             --app and without --node-id by a version before 0.19, looks the same: remove the \
+             directory yourself if that is what it is",
+            refusal(app_dir, home)
         )),
+        Ok(_) => Ok(()),
         Err(e) => Err(unread(app_dir, &e)),
+    }
+}
+
+/// Where the folder of an app waits for its removal: beside it, so that a rename takes it
+/// there. No app's folder begins with a dot (`encode_segment`).
+fn going(app_dir: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".removing.");
+    name.push(app_dir.file_name().unwrap_or_default());
+    app_dir.with_file_name(name)
+}
+
+/// Removes `app_dir`, if it is there. A process that ends in the middle leaves nothing in
+/// its place, and what is left goes with the next start.
+pub(crate) fn remove(app_dir: &Path) -> io::Result<()> {
+    clear(app_dir)?;
+    let going = going(app_dir);
+    match std::fs::rename(app_dir, &going) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        renamed => renamed?,
+    }
+    if let Some(parent) = app_dir.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    std::fs::remove_dir_all(going)
+}
+
+/// Removes what a removal of `app_dir` that was cut short left beside it. Not being able to
+/// keeps no app from starting.
+pub(crate) fn finish_removal(app_dir: &Path) {
+    if let Err(e) = clear(app_dir) {
+        tracing::warn!(
+            dir = %going(app_dir).display(),
+            error = %e,
+            "what is left of a folder this node had to remove stays: remove it yourself"
+        );
+    }
+}
+
+fn clear(app_dir: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(going(app_dir)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
     }
 }
 
 /// Leaves the mark of a start in `app_dir`, before it writes anything there. Data that was
 /// only there stays that: a deployed version served over it does not make it the bucket's.
+/// And a cluster's stays known as one.
 pub(crate) fn mark(app_dir: &Path, now: Home) -> io::Result<()> {
     let was = marked(app_dir)?;
-    let now = match now {
-        Home::Deployed if holds_data(app_dir)? && home(app_dir)? == Home::Alone => Home::Alone,
-        now => now,
+    if was == Some(now) {
+        return Ok(());
+    }
+    let before = home(app_dir)?;
+    let now = match (now, before) {
+        (Home::Cluster, _) => now,
+        _ if !holds_data(app_dir)? => now,
+        (_, Home::Cluster | Home::Left) => Home::Left,
+        (Home::Deployed, Home::Alone) => Home::Alone,
+        _ => now,
     };
     if was == Some(now) {
         return Ok(());
     }
-    if now != Home::Cluster && home(app_dir)? == Home::Cluster && holds_data(app_dir)? {
+    if now == Home::Left {
         tracing::warn!(
             dir = %app_dir.display(),
             "a node of a cluster kept this data, and this start has none: what is written from \
@@ -265,11 +330,19 @@ mod tests {
         mark(app, Home::Cluster).unwrap();
         write(app, DB);
         before_a_cluster(app).unwrap();
-        // Served without its cluster since: what was written then is only here.
-        mark(app, Home::Alone).unwrap();
-        assert!(before_a_cluster(app).is_err());
-        mark(app, Home::Deployed).unwrap();
-        assert!(before_removal(app, "deleted").is_err());
+        // Served without its cluster since, by whatever command: what was written then is
+        // only here, and the rest in the bucket.
+        for now in [Home::Alone, Home::Deployed, Home::Alone] {
+            mark(app, now).unwrap();
+            let why = before_a_cluster(app).unwrap_err();
+            assert!(why.contains("was a cluster node's"), "{why}");
+            assert!(before_removal(app, "deleted").is_err());
+        }
+        let alone = tempfile::tempdir().unwrap();
+        mark(alone.path(), Home::Alone).unwrap();
+        write(alone.path(), DB);
+        mark(alone.path(), Home::Deployed).unwrap();
+        assert!(before_removal(alone.path(), "deleted").is_err());
         // A word of a later version keeps the folder.
         std::fs::write(app.join(FILE), "elsewhere\n").unwrap();
         assert!(before_a_cluster(app).is_err());

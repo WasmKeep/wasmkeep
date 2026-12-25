@@ -601,7 +601,10 @@ cluster (`serve --project`, a component or `--actor` alone, `--app` without `--n
 its data is in no bucket, and a start with `--node-id` over that data directory is
 refused. It names the directory and changes nothing in it. Go on without the cluster, or
 give the node another `--data-dir`: the app then begins with what the bucket has
-([start with a bucket](deploy/single-node.md#5-start-with-a-bucket)). A node that joined
+([start with a bucket](deploy/single-node.md#5-start-with-a-bucket)). If a cluster's
+node was started once without its cluster, move the directory that the refusal names out of
+the data directory: the node restores its actors from the bucket, without what was written
+alone. A node that joined
 its cluster with such data before 0.19 goes on. There, the first node to touch an actor
 decides its history when the bucket has none of it, so let the node that holds the
 databases serve each actor once before you remove its disk. A database replaced by

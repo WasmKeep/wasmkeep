@@ -239,6 +239,12 @@ A server that runs with `--app` and no `--node-id` keeps its files when the app 
 created again or restored in the bucket, if they are from before 0.19: the start says so
 and names the directory. Remove it yourself.
 
+Two rare states of a node that is in its cluster are refused too. Move the directory that the
+start names out of the data directory, and the node restores its actors from the bucket:
+
+- It ran without `--node-id` on 0.19, went back to 0.18 with it, and came to 0.19 again.
+- Its bucket prefix is longer than 200 bytes, and no actor on its disk was ever uploaded.
+
 ## An app with a `peer-held` class
 
 - **Upgrade its nodes to 0.18.5 or later before 0.19.** A node of 0.18.4 or older can refuse

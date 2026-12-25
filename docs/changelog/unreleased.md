@@ -147,8 +147,9 @@
   another answers `503` until it is. Before, they opened with the last. A crashed node's
   wait for its earlier lease runs beside the compiling of its components.
 - `wasmkeep serve` and `wasmkeep dev` lock their app's part of the data directory
-  (`.locks/`) for as long as they run. A second process on the same directory and app is refused after 5 s,
-  with the directory named.
+  (`.locks/`) for as long as they run. A second process on the same directory and app is
+  refused after 5 s, with the directory named. Two servers of components without a project
+  file are one app, `default/default`: on one machine, give each its own `--data-dir`.
 - When every other node of the app stopped within a day, a starting node waits one
   heartbeat period (3 s) before it is ready.
 - `wasmkeep actor restore` keeps 31 s, not 30, from a split or a merge and from the deploy

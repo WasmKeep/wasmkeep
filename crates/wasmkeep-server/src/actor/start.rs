@@ -90,6 +90,7 @@ impl ActorService {
             .storage
             .data_dir
             .join(root.local_root(wasmkeep_storage::encode_segment));
+        crate::data_home::finish_removal(&app_dir);
         // Data that never was in a bucket stays as it is, and this start does not go on.
         if let Some(c) = &mut cluster_config {
             c.data_dir_held = held;

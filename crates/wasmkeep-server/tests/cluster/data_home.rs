@@ -190,8 +190,56 @@ async fn a_folder_that_left_its_cluster_does_not_come_back_by_itself() {
     let alone = node_of(data.path(), &store, true).await;
     assert_eq!(writes(&alone, 1).await, "2");
     ended(alone, data.path()).await;
-    let before = all(&folder(data.path()));
+    let local = folder(data.path());
+    let before = all(&local);
     let why = joins(data.path(), &store).unwrap_err();
-    assert!(why.contains("no bucket"), "{why}");
-    assert_eq!(all(&folder(data.path())), before);
+    // Not to go on without the cluster: the bucket has the rest.
+    for word in ["was a cluster node's", "from the bucket", "--data-dir"] {
+        assert!(why.contains(word), "{why}");
+    }
+    assert!(!why.contains("--project"), "{why}");
+    assert_eq!(all(&local), before);
+    // As it says: out of the way, and the node has what it had in its cluster.
+    std::fs::rename(&local, data.path().join("aside")).unwrap();
+    let a = node_of(data.path(), &store, false).await;
+    assert_eq!(writes(&a, 1).await, "2");
+}
+
+/// A node that ends in the middle of the removal of its folder: nothing of it is left
+/// where the next start looks, whatever went first, and what is left goes then.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_was_cut_short_is_finished_by_the_next_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let local = folder(data.path());
+    let a = node_of(data.path(), &store, false).await;
+    assert_eq!(writes(&a, 1).await, "1");
+    ended(a, data.path()).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "default");
+    put(&store, "restored").await;
+    // Where the databases are, nothing can be removed: it stops there.
+    let stuck = data.path().join(test_dir("t"));
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let cut = app.prepare_local(&local).await;
+    assert!(
+        !local.join("actors").exists(),
+        "{cut:?}: databases in place"
+    );
+    let beside = || -> Vec<_> {
+        let all = std::fs::read_dir(local.parent().unwrap()).unwrap();
+        all.map(|e| e.unwrap().path())
+            .filter(|p| *p != local)
+            .collect()
+    };
+    // (As root nothing stops it.)
+    for left in beside() {
+        let stuck = left.join("actors/t");
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    app.prepare_local(&local).await.unwrap();
+    assert_eq!(beside(), Vec::<std::path::PathBuf>::new());
+    let a = node_of(data.path(), &store, false).await;
+    assert_eq!(writes(&a, 1).await, "2");
 }
