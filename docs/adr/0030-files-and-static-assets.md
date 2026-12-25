@@ -2127,7 +2127,8 @@ Every request of a write now runs under the lease, as those of an actor's histor
 it**. That order is what makes it sound: another node writes only once it has the actor, which it gets
 after this one's lease ended or its hold was released. So if the hold is valid after the answer to
 the look, the version found there is not another owner's. At the end of the lease a write is given up
-as `unavailable`, a multipart upload is not completed, and neither is sent again.
+as `unavailable`, a multipart upload is not completed, and neither is sent again. So is a DELETE,
+which has nothing else to protect the next owner's file: the client repeats it as it does a write.
 
 - **No generation in the object's metadata.** It would say whose version was found, which the order
   above says already, and it could not refuse anything: the bucket compares `etag`s, not metadata, so

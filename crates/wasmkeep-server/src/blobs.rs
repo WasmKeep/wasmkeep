@@ -401,9 +401,14 @@ impl Blobs {
         r
     }
 
-    pub(crate) async fn delete(&self, ns: &Namespace, key: &str) -> Result<(), BlobError> {
+    pub(crate) async fn delete(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        gate: &host::Gate,
+    ) -> Result<(), BlobError> {
         let r = match &self.backend {
-            Backend::Bucket(b) => b.delete(ns, key).await,
+            Backend::Bucket(b) => b.delete(ns, key, gate).await,
             Backend::Disk(d) => d.delete(ns, key).await,
             Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
         };

@@ -441,10 +441,17 @@ impl Bucket {
         Ok(written(key, spooled.size, write, r))
     }
 
-    pub(super) async fn delete(&self, ns: &Namespace, key: &str) -> Result<(), BlobError> {
+    /// Deletes the file `key`, under `gate` ([`Gate::send`]): a DELETE takes no condition
+    /// that would refuse one that comes after the next owner's file.
+    pub(super) async fn delete(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        gate: &Gate,
+    ) -> Result<(), BlobError> {
         let path = self.path(ns, key)?;
         self.remember(&path, None);
-        match self.store.delete(&path).await {
+        match gate.send(self.store.delete(&path)).await? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(bucket_error(e)),
         }

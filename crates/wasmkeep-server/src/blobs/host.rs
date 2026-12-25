@@ -206,7 +206,7 @@ impl Caller {
         check_key(&key).map_err(invalid)?;
         let blobs = self.blobs()?;
         self.may_write()?;
-        let r = blobs.delete(&self.ns, &key).await;
+        let r = blobs.delete(&self.ns, &key, &self.gate).await;
         self.acknowledged(r)
     }
 
