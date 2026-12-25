@@ -170,8 +170,14 @@ fn answer(bucket: &Bucket, method: &str, target: &str, body: Vec<u8>) -> (&'stat
 }
 
 /// Starts the stand-in on a runtime of its own; it lives as long as the
-/// test process.
+/// test process. Its app is finalized: no request is written into one that holds
+/// nothing yet.
 fn stand_in(bucket: Arc<Bucket>) -> SocketAddr {
+    use wasmkeep_cluster::app_format::floor;
+    bucket.objects.lock().unwrap().insert(
+        "b/p/formats/acme/shop/floor".to_owned(),
+        floor::encode(floor::OLDEST),
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()

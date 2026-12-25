@@ -2520,6 +2520,10 @@ fn accept_loss_says_since_when_and_takes_one_actor_of_a_node() {
         ("other", record(None, "n4")),
     ];
     rt.block_on(async {
+        let floor = wasmkeep_cluster::app_format::floor::OLDEST;
+        let body = wasmkeep_cluster::app_format::floor::encode(floor);
+        let at = Path::from("wk/formats/acme/shop/floor");
+        store.put(&at, body.into()).await.unwrap();
         for (name, r) in &records {
             store.put(&key(name), r.encode().into()).await.unwrap();
         }

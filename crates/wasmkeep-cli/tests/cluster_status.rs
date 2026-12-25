@@ -247,6 +247,7 @@ fn drain_and_move_requests_reach_the_bucket() {
         }
         wasmkeep(&args)
     };
+    rt.block_on(finalized(&store, &prefix));
     // No heartbeat names node-b or node-c yet: a typo would sit in
     // control/ until an undrain with the same typo.
     refused(
@@ -278,7 +279,6 @@ fn drain_and_move_requests_reach_the_bucket() {
     // Live nodes: accepted (node-c serves and takes moved actors: no
     // warning; the warnings have unit tests in the binary).
     rt.block_on(async {
-        finalized(&store, &prefix).await;
         beat(&store, &prefix, "node-b", 0, false).await;
         beat(&store, &prefix, "node-c", 0, false).await;
     });
