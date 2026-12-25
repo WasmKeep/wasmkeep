@@ -9,7 +9,7 @@ upgrading page of the release you move to says
 [0.19](deploy/upgrading-to-0.19.md)):
 it is the rule for that release, and this page does not override it.
 
-- **From 0.18.6 to 0.19: one node at a time**, with each app finalized at 0.18 first.
+- **From 0.18.7 to 0.19: one node at a time**, with each app finalized at 0.18 first.
   [Upgrading to 0.19](deploy/upgrading-to-0.19.md) has the order, what to change before the
   first node, and how to go back. Until every node runs 0.19, stopped ones included, restore no
   single actor, with a 0.18 command either.

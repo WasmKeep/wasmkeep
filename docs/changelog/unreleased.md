@@ -27,6 +27,16 @@
   cluster already goes on
   ([what to do](../deploy/upgrading-to-0.19.md#a-server-without-a-cluster-that-gets-a-bucket)).
 
+### What the next version will ask
+
+- **0.19 is the last version that takes over an app from an older one.** 0.20 will refuse an app
+  that has actors in the bucket, or registered nodes, and is not finalized at 0.19: before you
+  install 0.20, start each app on 0.19 and run `wasmkeep cluster upgrade finalize`, also an app
+  that no node serves now. 0.20 also removes `wasmkeep cluster records backfill`, and takes
+  `--no-placement`, `--no-rebalance`, `--rebalance-by-load`, `--no-witness`,
+  `--no-idle-compaction`, `--no-idle-sweep` and `--no-lease-removal` in the
+  [node file](../reference/node-file.md) only, which has them already.
+
 ### Added
 
 - **One shard, the keeper or the directory of a sharded map can be put back**

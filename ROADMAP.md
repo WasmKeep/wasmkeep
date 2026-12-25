@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.18.6](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.6).
+published release is [0.18.7](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.7).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
@@ -17,7 +17,7 @@ a guarantee that every item will ship in the next version.
 **0.18 is the current line; 0.19 is being built.** 0.18.0 brought restores that
 check first and limits that hold, with no new storage format:
 [upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says what can stop a node or
-an app that worked on 0.17. Six patches followed, all worth having soon:
+an app that worked on 0.17. Seven patches followed, all worth having soon:
 
 - **[0.18.1](docs/changelog/0.18.1.md):** a write with `RETURNING` that answered an
   error could be there all the same, and a group of writes under a `SAVEPOINT`
@@ -40,6 +40,9 @@ an app that worked on 0.17. Six patches followed, all worth having soon:
   exact point: in deletes, files, alarms, idle limits, `actor restore`, backups beside a
   restore, and repairs of sharded maps. Upgrade soon, and build an app that calls
   `Admin::repair` again.
+- **[0.18.7](docs/changelog/0.18.7.md):** `flush` no longer says that everything is durable
+  when the writes of an event that was cut never reached the bucket, and an alarm set in the
+  first moments after a node started fires on time. Upgrade soon if you run a cluster.
 
 What 0.18.0 itself changed:
 
