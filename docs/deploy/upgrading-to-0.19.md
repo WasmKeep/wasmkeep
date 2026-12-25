@@ -50,6 +50,12 @@ Components need no rebuild, but for an app that calls `Admin::repair` of a shard
    wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
    ```
 
+   **An app that no node serves:** the last part of `wasmkeep cluster upgrade status` names every app
+   with actors or a deploy; with `--app TENANT/APP` it shows that app's floor. Start such an app once on
+   0.19, then finalize it. If 0.19 refuses because old nodes are still registered and the floor is below
+   0.18, go through each minor version in turn. Or, if those nodes will not come back, remove each
+   released lease with `wasmkeep cluster forget ID` and start again; a fenced one cannot be removed.
+
 **To go back before that,** the same way, one node at a time. First let every restore end, its wait of
 31 s included, and undo a deploy built with the Rust SDK of 0.19 that has a sharded map. After a crash of
 0.19 in the middle of a restore from the bucket, a node of 0.18 can refuse one actor on that disk
