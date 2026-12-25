@@ -407,3 +407,5 @@
   what became of it, and only one node at a time can change it.
 - `wasmkeep actor restore --at` of an actor with `writes = "peer-held"` is refused if a write from before
   that moment was not in the bucket yet: ask again. Before, that write was gone after the restore.
+- `wasmkeep deploy --recreate` removes the mark of a deleted app with one request. If the app was deleted
+  again at once, a repeated request could take the new mark away.
