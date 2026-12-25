@@ -289,6 +289,8 @@ impl Storage {
                 Err(e) => skipped.push(e),
             }
         }
+        #[cfg(feature = "fault-injection")]
+        crate::faults::pause("alarm_scan_read");
         Ok(PendingAlarms { found, skipped })
     }
 

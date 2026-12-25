@@ -786,3 +786,12 @@ witness (`an_entry_stays_while_a_witness_may_hold_what_the_bucket_lacks`). And b
 `sim/tests/madsim_alarm_index.rs`, where a first upload is applied up to 12 s
 after its hold ended, twice what one request lives: removing at once is caught,
 and so is waiting for one request's life.
+## Amendment of 2026-12-25: the start's scan gives way to events
+
+A node that starts reads the alarm of every actor database it has, then arms them all. It
+serves meanwhile. An event that ended between the read of its actor and the arming had its
+alarm replaced by the stored one: an earlier alarm waited until the old time, or until the
+actor's next event. In a cluster the sweep of the bucket's index found it when it was due;
+a single node has none. The timer now notes which actors an event told it of while the scan
+runs, and the scan arms only the others. So it does not wake an actor either whose alarm
+was cleared, or that was deleted, meanwhile.

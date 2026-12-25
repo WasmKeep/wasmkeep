@@ -631,7 +631,9 @@ impl ActorService {
             return Ok(service);
         }
         let known = Arc::clone(&service.inner.classes);
+        alarms.scan_begins();
         tokio::spawn(async move {
+            let mut stored = Vec::new();
             match tokio::task::spawn_blocking(move || storage.pending_alarms()).await {
                 Ok(Ok(pending)) => {
                     for e in &pending.skipped {
@@ -643,13 +645,14 @@ impl ActorService {
                             continue;
                         }
                         if let Ok(address) = ActorAddress::new(t, class, name) {
-                            alarms.set(address, at);
+                            stored.push((address, at));
                         }
                     }
                 }
                 Ok(Err(e)) => tracing::warn!(error = %e, "scanning for pending alarms failed"),
                 Err(e) => tracing::warn!(error = %e, "alarm scan task failed"),
             }
+            alarms.scanned(stored);
         });
 
         Ok(service)
