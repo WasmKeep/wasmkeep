@@ -8,7 +8,7 @@ impl Actor for TestDirectory {
 }
 fn check() -> Result<(), Error> {
     let c = Client::new("directory/map");
-    assert!(matches!(c.lookup(0), Err(Error::NotFound)));
+    assert!(matches!(c.lookup(0), Err(Error::NotFound(_))));
     let original = c.create("edge/a", b"left")?;
     assert_eq!(original.version, 1);
     assert_eq!(c.create("edge/ignored", b"")?, original);
@@ -130,7 +130,7 @@ fn check() -> Result<(), Error> {
     assert_eq!(c.named()?.map.entries, now.entries);
     assert!(matches!(c.delete(2), Err(Error::Conflict(4))));
     c.delete(4)?;
-    assert!(matches!(c.entries(), Err(Error::NotFound)));
+    assert!(matches!(c.entries(), Err(Error::NotFound(_))));
     Ok(())
 }
 /// One step on the map `t/map`, as its owner: what it answered, in words.

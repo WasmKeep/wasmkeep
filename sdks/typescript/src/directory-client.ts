@@ -1,5 +1,5 @@
 import { callKnown } from "./call";
-import { Reader, Writer, toBytes } from "./wire";
+import { Reader, Writer, lossy, toBytes } from "./wire";
 import { PREFIX, DirectoryError, decodeMap, encodeChange, readEntry, number, end, targetMeta, type Map, type Entry, type Change } from "./directory-state";
 /** Reaches one directory actor. No lookup cache. Retry the latest change
  * with the same op id before submitting another operation. */
@@ -11,7 +11,7 @@ export class Client {
             throw new Error(result.error);
         const { status, body: reply } = result.reply;
         if (status !== 200)
-            throw new DirectoryError(status, "directory refused request", status === 409 ? number(new Reader(reply)) : undefined);
+            throw new DirectoryError(status, (status !== 409 && lossy(reply)) || "directory refused request", status === 409 ? number(new Reader(reply)) : undefined);
         return reply;
     }
     create(target: string, meta: Uint8Array = new Uint8Array()): Map { targetMeta(target, meta); return decodeMap(this.call("create", new Writer().bytes(toBytes(target)).bytes(meta).finish())); }

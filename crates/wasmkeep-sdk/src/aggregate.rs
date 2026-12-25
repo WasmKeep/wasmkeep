@@ -102,10 +102,14 @@ pub enum Route {
 }
 /// Errors returned by the node or its client.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
-    Full,
-    Forbidden,
-    Conflict,
+    /// The node holds as many series as it can. The text of this one and of the
+    /// next two is the node's, or empty.
+    Full(String),
+    Forbidden(String),
+    /// A `setup` to fewer leaves than the tree has.
+    Conflict(String),
     Invalid(String),
     Storage(String),
     Call(String),
@@ -113,10 +117,15 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Full => f.write_str("full"),
-            Self::Forbidden => f.write_str("forbidden"),
-            Self::Conflict => f.write_str("conflict"),
-            Self::Invalid(m) | Self::Storage(m) | Self::Call(m) => f.write_str(m),
+            Self::Full(m) if m.is_empty() => f.write_str("full"),
+            Self::Forbidden(m) if m.is_empty() => f.write_str("forbidden"),
+            Self::Conflict(m) if m.is_empty() => f.write_str("conflict"),
+            Self::Full(m)
+            | Self::Forbidden(m)
+            | Self::Conflict(m)
+            | Self::Invalid(m)
+            | Self::Storage(m)
+            | Self::Call(m) => f.write_str(m),
         }
     }
 }
@@ -430,29 +439,29 @@ fn outcome(
             let overloaded = e == format!("call to {address} failed: callee overloaded");
             (Err(Error::Call(e)), overloaded)
         }
-        Ok((status, unknown, body)) => match status {
-            200 | 204 => (Ok(body), false),
-            503 if unknown => (
-                Err(Error::Call(format!(
-                    "aggregate answered 503 of unknown outcome: {}",
-                    String::from_utf8_lossy(&body)
-                ))),
-                false,
-            ),
-            400 => (Err(invalid()), false),
-            403 => (Err(Error::Forbidden), false),
-            409 => (Err(Error::Conflict), false),
-            503 => (Err(Error::Full), true),
-            _ => (
-                Err(Error::Call(format!(
-                    "aggregate answered {status}: {}",
-                    String::from_utf8_lossy(&body)
-                ))),
-                // 429: the queue of a leaf on another node was full; never
-                // when the host says the outcome is unknown.
-                status == 429 && !unknown,
-            ),
-        },
+        Ok((200 | 204, _, body)) => (Ok(body), false),
+        Ok((status, unknown, body)) => {
+            let text = String::from_utf8_lossy(&body).trim().to_owned();
+            match status {
+                503 if unknown => (
+                    Err(Error::Call(format!(
+                        "aggregate answered 503 of unknown outcome: {text}"
+                    ))),
+                    false,
+                ),
+                400 if text.is_empty() => (Err(invalid()), false),
+                400 => (Err(Error::Invalid(text)), false),
+                403 => (Err(Error::Forbidden(text)), false),
+                409 => (Err(Error::Conflict(text)), false),
+                503 => (Err(Error::Full(text)), true),
+                _ => (
+                    Err(Error::Call(format!("aggregate answered {status}: {text}"))),
+                    // 429: the queue of a leaf on another node was full; never
+                    // when the host says the outcome is unknown.
+                    status == 429 && !unknown,
+                ),
+            }
+        }
     }
 }
 fn leaf_for(point: u64, n: usize) -> Result<usize, Error> {
@@ -776,7 +785,7 @@ mod core {
                 .filter(|s| !self.pending.contains_key(**s))
                 .count();
             if others + self.pending.len() + fresh > MAX_SERIES {
-                return Err(Error::Full);
+                return Err(Error::Full(String::new()));
             }
             for (s, t) in touched {
                 self.pending.insert(s.to_owned(), t);
@@ -792,7 +801,7 @@ mod core {
                 return Ok(false);
             }
             if self.next_seq >= i64::MAX as u64 {
-                return Err(Error::Full);
+                return Err(Error::Full(String::new()));
             }
             // The next names after the cursor, wrapping to the first: from
             // the first name each time, the same names were sealed every
@@ -907,7 +916,7 @@ mod core {
                     merge(rows.entry(s).or_default(), t, &mut next.stats.saturations);
                 }
                 if !root && others + rows.len() > MAX_SERIES {
-                    return Err(Error::Full);
+                    return Err(Error::Full(String::new()));
                 }
                 ack.have = seq;
                 next.stats.batches_applied = next.stats.batches_applied.saturating_add(1);
@@ -1428,7 +1437,7 @@ pub mod node {
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), Error> {
         if op == "apply" && !role.accepts(c, tree, tenant, caller) {
-            return Err(Error::Forbidden);
+            return Err(Error::Forbidden(String::new()));
         }
         match op {
             "add" | "add-durable" if matches!(role, Role::Leaf(_)) => {
@@ -1493,7 +1502,7 @@ pub mod node {
                     return Err(invalid());
                 }
                 if n < s.stats.wanted.max(s.stats.reached) {
-                    return Err(Error::Conflict);
+                    return Err(Error::Conflict(String::new()));
                 }
                 s.stats.wanted = n;
                 alarms::set_alarm(crate::now_ms());
@@ -1558,7 +1567,7 @@ pub mod node {
             let (tree, role) = Role::parse(c, &a.class, &a.name)?;
             let caller = wire::caller(&request)
                 .filter(|s| !s.is_empty())
-                .ok_or(Error::Forbidden)?;
+                .ok_or_else(|| Error::Forbidden(String::new()))?;
             if !matches!(request.method(), crate::http::Method::Post) {
                 return Err(invalid());
             }
@@ -1571,12 +1580,12 @@ pub mod node {
             Ok(v) => v,
             Err(e) => {
                 let status = match e {
-                    Error::Full => {
+                    Error::Full(_) => {
                         alarms::set_alarm(crate::now_ms());
                         503
                     }
-                    Error::Forbidden => 403,
-                    Error::Conflict => 409,
+                    Error::Forbidden(_) => 403,
+                    Error::Conflict(_) => 409,
                     Error::Invalid(_) => 400,
                     _ => 500,
                 };
@@ -1592,7 +1601,7 @@ pub mod node {
         let directory = c.directory(tree);
         let map = match directory.entries() {
             Ok(m) => m,
-            Err(directory::Error::NotFound) => directory.create(&c.leaf(tree, 0), &[])?,
+            Err(directory::Error::NotFound(_)) => directory.create(&c.leaf(tree, 0), &[])?,
             Err(e) => return Err(e.into()),
         };
         s.stats.reached = map.entries.len() as u64;

@@ -377,10 +377,13 @@ fn bounds_and_atomic_refusals() {
             .insert(format!("s{i}"), Total { count: 1, sum: 1 });
     }
     let before = s.clone();
-    assert_eq!(s.add(&[("new".into(), 1)]), Err(Error::Full));
+    assert_eq!(s.add(&[("new".into(), 1)]), Err(Error::Full(String::new())));
     assert_eq!(s, before);
     let batches = BTreeMap::from([(1, batch(1))]);
-    assert_eq!(s.apply("child", &batches, false), Err(Error::Full));
+    assert_eq!(
+        s.apply("child", &batches, false),
+        Err(Error::Full(String::new()))
+    );
     assert_eq!(s, before);
     for _ in 0..4 {
         assert!(s.seal().unwrap());
@@ -401,7 +404,7 @@ fn bounds_and_atomic_refusals() {
     let mut part = State::default();
     assert_eq!(
         part.add_with(&[("new".into(), 1)], MAX_SERIES),
-        Err(Error::Full)
+        Err(Error::Full(String::new()))
     );
     assert_eq!(part, State::default());
     part.add_with(&[("new".into(), 1), ("new".into(), 2)], MAX_SERIES - 1)
@@ -410,7 +413,7 @@ fn bounds_and_atomic_refusals() {
     assert_eq!(part.pending["new"], Total { count: 3, sum: 4 });
     assert_eq!(
         State::default().apply_with("child", &batches, false, MAX_SERIES),
-        Err(Error::Full)
+        Err(Error::Full(String::new()))
     );
     State::default()
         .apply_with("child", &batches, false, MAX_SERIES - 1)
@@ -1143,9 +1146,9 @@ fn client_vectors() {
                 let kind = match result {
                     Ok(_) => "ok",
                     Err(Error::Invalid(_)) => "invalid",
-                    Err(Error::Forbidden) => "forbidden",
-                    Err(Error::Conflict) => "conflict",
-                    Err(Error::Full) => "full",
+                    Err(Error::Forbidden(_)) => "forbidden",
+                    Err(Error::Conflict(_)) => "conflict",
+                    Err(Error::Full(_)) => "full",
                     Err(Error::Call(_)) => "call",
                     Err(e) => panic!("{e}"),
                 };

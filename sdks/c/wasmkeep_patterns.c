@@ -318,12 +318,15 @@ static bool directory_do(const wk_directory *d, const char *op, const void *body
     return false;
   }
   if (r->status != 200) {
+    char said[512] = "";
     uint64_t version = 0;
     if (r->status == 409) {
       wk_reader rr = wk_reader_of(r->body.ptr, r->body.len);
       wk_read_u64(&rr, &version);
+    } else {
+      lossy(said, sizeof said, r->body.ptr, r->body.len);
     }
-    directory_fail(err, r->status, version, "directory refused request");
+    directory_fail(err, r->status, version, said[0] ? said : "directory refused request");
     wk_call_response_free(r);
     return false;
   }
@@ -374,7 +377,7 @@ static void agg_fail(wk_aggregate_error *err, wk_aggregate_error_kind kind, cons
   if (!err) return;
   static const char *const words[] = {"", "invalid aggregation request or reply", "forbidden", "conflict", "full"};
   err->kind = kind;
-  snprintf(err->message, sizeof err->message, "%s", kind == WK_AGGREGATE_CALL ? message : words[kind]);
+  snprintf(err->message, sizeof err->message, "%s", message && message[0] ? message : words[kind]);
 }
 
 static bool agg_invalid(wk_aggregate_error *err) {
@@ -519,17 +522,18 @@ static bool agg_attempt(const char *address, const char *op, const void *body, s
         snprintf(message, sizeof message, "aggregate answered 503 of unknown outcome: %s", text);
         agg_fail(err, WK_AGGREGATE_CALL, message);
       } else {
-        agg_fail(err, WK_AGGREGATE_FULL, NULL);
+        agg_fail(err, WK_AGGREGATE_FULL, text);
         *next = true;
       }
       return false;
     case 400:
-      return agg_invalid(err);
+      agg_fail(err, WK_AGGREGATE_INVALID, text);
+      return false;
     case 403:
-      agg_fail(err, WK_AGGREGATE_FORBIDDEN, NULL);
+      agg_fail(err, WK_AGGREGATE_FORBIDDEN, text);
       return false;
     case 409:
-      agg_fail(err, WK_AGGREGATE_CONFLICT, NULL);
+      agg_fail(err, WK_AGGREGATE_CONFLICT, text);
       return false;
   }
   /* 429: the queue of a leaf on another node was full. */

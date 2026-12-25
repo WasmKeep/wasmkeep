@@ -124,6 +124,8 @@ func (c *Client) do(op string, body []byte) ([]byte, error) {
 		if status == 409 {
 			v, _ := wire.NewReader(reply).U64()
 			e.Version = v
+		} else if said := wire.Lossy(reply); said != "" {
+			e.Message = said
 		}
 		return nil, e
 	}

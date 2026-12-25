@@ -38,9 +38,13 @@ workflow|503? late|call|call to orders/o1 answered 503 of unknown outcome: late
 workflow|call:too-large|call|call to orders/o1: body too large
 workflow|200 x|refused|refused (200): malformed status
 aggregate|400 |invalid|invalid aggregation request or reply
+aggregate|400 a name over 128 bytes|invalid|a name over 128 bytes
 aggregate|403 |forbidden|forbidden
+aggregate|403 not a node of this tree|forbidden|not a node of this tree
 aggregate|409 |conflict|conflict
+aggregate|409 the tree has more leaves|conflict|the tree has more leaves
 aggregate|503 |full|full
+aggregate|503 full: 4096 series|full|full: 4096 series
 aggregate|500 why|call|aggregate answered 500: why
 aggregate|503? late|call|aggregate answered 503 of unknown outcome: late
 shard|400 invalid shard request or reply|invalid|invalid shard request or reply
@@ -54,7 +58,10 @@ shard|503 held|call|answered 503: held
 shard|503? late|call|call to kv/m answered 503 of unknown outcome: late
 shard|call:timeout|call|call to kv/m timed out
 directory|403 |403|directory 403: directory refused request
+directory|403 not the owner|403|directory 403: not the owner
 directory|404 |404|directory 404: directory refused request
+directory|404 no such map|404|directory 404: no such map
 directory|400 |400|directory 400: directory refused request
+directory|400 invalid directory request or reply|400|directory 400: invalid directory request or reply
 directory|503? late|call|call to directory/d answered 503 of unknown outcome: late
 directory|call:timeout|call|call to directory/d timed out

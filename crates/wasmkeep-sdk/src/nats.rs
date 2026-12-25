@@ -181,6 +181,7 @@ pub(crate) enum Call {
 
 /// Why a call failed.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The server's permissions refused the message: `publishing to
     /// "orders" is refused by the server's permissions` (the node's text,

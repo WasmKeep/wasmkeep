@@ -1,6 +1,6 @@
 // Pure aggregation-tree state and v1 framing (ADR 0047), the same bytes and
 // the same decisions as the Rust SDK's `aggregate` module. No host imports.
-import { Reader, Writer, toBytes, compareBytes, outcomeUnknown } from "./wire";
+import { Reader, Writer, lossy, toBytes, compareBytes, outcomeUnknown } from "./wire";
 import { lookup as lookupEntry, type Map, type Change } from "./directory-state";
 
 export const PREFIX = "/wasmkeep-aggregate/v1/";
@@ -461,14 +461,14 @@ export function outcome(address: string, result: { reply: { status: number; body
         case 204: return { body, next: false };
         case 503:
             if (unknown)
-                return { error: new AggregateError("call", `aggregate answered 503 of unknown outcome: ${new TextDecoder().decode(body)}`), next: false };
-            return { error: new AggregateError("full"), next: true };
-        case 400: return { error: new AggregateError("invalid", "invalid aggregation request or reply"), next: false };
-        case 403: return { error: new AggregateError("forbidden"), next: false };
-        case 409: return { error: new AggregateError("conflict"), next: false };
+                return { error: new AggregateError("call", `aggregate answered 503 of unknown outcome: ${lossy(body)}`), next: false };
+            return { error: new AggregateError("full", lossy(body) || undefined), next: true };
+        case 400: return { error: new AggregateError("invalid", lossy(body) || "invalid aggregation request or reply"), next: false };
+        case 403: return { error: new AggregateError("forbidden", lossy(body) || undefined), next: false };
+        case 409: return { error: new AggregateError("conflict", lossy(body) || undefined), next: false };
         // 429: the queue of a leaf on another node was full; never when the
         // host says the outcome is unknown.
-        default: return { error: new AggregateError("call", `aggregate answered ${status}: ${new TextDecoder().decode(body)}`), next: status === 429 && !unknown };
+        default: return { error: new AggregateError("call", `aggregate answered ${status}: ${lossy(body)}`), next: status === 429 && !unknown };
     }
 }
 export function decodeAck(body: Uint8Array): Ack {

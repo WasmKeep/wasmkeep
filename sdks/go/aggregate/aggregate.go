@@ -60,7 +60,7 @@ const (
 // sentinels ([ErrInvalid], ...), or read it with errors.As.
 type Error struct {
 	Kind Kind
-	// Detail is the call's error or the node's answer, for Call.
+	// Detail is the call's error, or the node's answer (which can be empty).
 	Detail string
 }
 
@@ -74,6 +74,9 @@ var (
 )
 
 func (e *Error) Error() string {
+	if e.Detail != "" {
+		return e.Detail
+	}
 	switch e.Kind {
 	case Invalid:
 		return "invalid aggregation request or reply"
@@ -316,13 +319,13 @@ func outcome(address string, a call.Answer, err error) ([]byte, error, bool) {
 		if unknown {
 			return nil, &Error{Kind: Call, Detail: "aggregate answered 503 of unknown outcome: " + wire.Lossy(a.Body)}, false
 		}
-		return nil, &Error{Kind: Full}, true
+		return nil, &Error{Kind: Full, Detail: wire.Lossy(a.Body)}, true
 	case 400:
-		return nil, invalid(), false
+		return nil, &Error{Kind: Invalid, Detail: wire.Lossy(a.Body)}, false
 	case 403:
-		return nil, &Error{Kind: Forbidden}, false
+		return nil, &Error{Kind: Forbidden, Detail: wire.Lossy(a.Body)}, false
 	case 409:
-		return nil, &Error{Kind: Conflict}, false
+		return nil, &Error{Kind: Conflict, Detail: wire.Lossy(a.Body)}, false
 	}
 	// 429: the queue of a leaf on another node was full; never when the
 	// host says the outcome is unknown.

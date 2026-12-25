@@ -4,9 +4,15 @@
 
 ### Breaking changes
 
-- **`shard::Error` in Rust keeps the shard's text of `Forbidden` and `Conflict`,** as the other SDKs do:
-  write `Forbidden(_)` and `Conflict(_)` where you match them. The enum is `#[non_exhaustive]` now: a
-  `match` on it needs a last arm (`e => ...`), and kinds to come break nothing.
+- **Errors in Rust keep the text of the actor that refused:** `Forbidden` and `Conflict` of
+  `shard::Error`, `Full`, `Forbidden` and `Conflict` of `aggregate::Error`, `NotFound` and `Forbidden` of
+  `directory::Error`. Write `Forbidden(_)` where you match them. And every `Error` of the clients and
+  connectors (`kv`, `queue`, `workflow`, `db`, `directory`, `aggregate`, `shard`, `pg`, `mysql`, `redis`,
+  `nats`) is `#[non_exhaustive]` now: a `match` on it needs a last arm (`e => ...`), and kinds to come
+  break nothing.
+- **The errors of a directory and of a counting tree say why, in every SDK:** `directory 403: not the
+  owner`, where they said `directory 403: directory refused request`. The kinds and the statuses are the
+  same: match on those.
 - **An expiry of 0 ms expires a key at once in Go, D and MoonBit too,** as in the other SDKs; it was
   dropped, and the key then never expired. In Go, `kv.PutOptions.TTLMs` is a pointer now: write
   `kv.TTL(60_000)`, or nothing for a key that stays.

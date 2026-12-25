@@ -304,7 +304,7 @@ fn known<D: Dir>(
     directory: &str,
 ) -> Result<(Map, Note, Option<Option<String>>), directory::Error> {
     match dir.named(directory) {
-        Err(directory::Error::NotFound) => Ok((dir.entries(directory)?, Note::Older, None)),
+        Err(directory::Error::NotFound(_)) => Ok((dir.entries(directory)?, Note::Older, None)),
         r => r.map(|(map, note, life)| (map, note, Some(life))),
     }
 }
@@ -335,15 +335,18 @@ fn raise<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, 
         None => None,
         Some(read) => {
             let (map, note, life) = match dir.named(&k.directory) {
-                Err(directory::Error::NotFound)
-                    if matches!(dir.entries(&k.directory), Err(directory::Error::NotFound)) =>
+                Err(directory::Error::NotFound(_))
+                    if matches!(
+                        dir.entries(&k.directory),
+                        Err(directory::Error::NotFound(_))
+                    ) =>
                 {
                     return Ok(reply(
                         409,
                         "refused: the directory has no map: set the map up, then repair again",
                     ));
                 }
-                Err(directory::Error::NotFound) => {
+                Err(directory::Error::NotFound(_)) => {
                     return Ok(reply(
                         409,
                         "refused: the directory still runs the version before; repair again once the deploy has reached it",
@@ -449,7 +452,7 @@ fn abandon<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16
                 Ok(())
             } else {
                 match fence(env, dir, &k.directory, &g) {
-                    Err(directory::Error::NotFound) => Ok(()),
+                    Err(directory::Error::NotFound(_)) => Ok(()),
                     r => r.map(drop),
                 }
             };
@@ -1007,7 +1010,7 @@ fn fence<E: Env, D: Dir>(
 /// none, and says that it does not know the question.
 fn settle<D: Dir>(dir: &mut D, directory: &str, op: u64) -> Result<(), directory::Error> {
     match dir.settle(directory, op) {
-        Err(directory::Error::NotFound) => Ok(()),
+        Err(directory::Error::NotFound(_)) => Ok(()),
         r => r,
     }
 }
@@ -1043,7 +1046,7 @@ fn asked<D: Dir>(
         }))
     };
     let (map, note) = match dir.named(&k.directory) {
-        Err(directory::Error::NotFound) => {
+        Err(directory::Error::NotFound(_)) => {
             let map = dir.entries(&k.directory)?;
             // No change begins there; one that ran before is the keeper's to
             // tell, by the map.

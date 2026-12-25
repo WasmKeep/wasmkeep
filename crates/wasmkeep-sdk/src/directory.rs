@@ -111,9 +111,13 @@ impl Change {
 }
 /// A directory refusal. A conflict includes the current map version.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
-    NotFound,
-    Forbidden,
+    /// No map (or no such call in an SDK before it): the directory's text.
+    NotFound(String),
+    /// Not the owner of the map: the directory's text.
+    Forbidden(String),
+    /// Another version than the one asked for: the map's.
     Conflict(u64),
     Invalid(String),
     Storage(String),
@@ -124,20 +128,21 @@ impl Error {
     #[cfg(feature = "actor")]
     fn said(&self) -> &str {
         match self {
-            Self::NotFound => "no such map",
-            Self::Forbidden => "not the owner",
             Self::Conflict(_) => "version conflict",
-            Self::Invalid(m) | Self::Storage(m) | Self::Call(m) => m,
+            Self::NotFound(m)
+            | Self::Forbidden(m)
+            | Self::Invalid(m)
+            | Self::Storage(m)
+            | Self::Call(m) => m,
         }
     }
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let refused = "directory refused request";
         match self {
-            Self::NotFound => write!(f, "directory 404: {refused}"),
-            Self::Forbidden => write!(f, "directory 403: {refused}"),
-            Self::Conflict(_) => write!(f, "directory 409: {refused}"),
+            Self::NotFound(m) => write!(f, "directory 404: {m}"),
+            Self::Forbidden(m) => write!(f, "directory 403: {m}"),
+            Self::Conflict(_) => write!(f, "directory 409: {REFUSED}"),
             Self::Invalid(m) => write!(f, "directory 400: {m}"),
             Self::Storage(m) | Self::Call(m) => f.write_str(m),
         }
@@ -149,6 +154,16 @@ impl From<crate::SqlError> for Error {
     fn from(e: crate::SqlError) -> Self {
         Self::Storage(e.to_string())
     }
+}
+/// A refusal without a text.
+const REFUSED: &str = "directory refused request";
+#[cfg(any(feature = "actor", test))]
+pub(crate) fn not_found() -> Error {
+    Error::NotFound("no such map".into())
+}
+#[cfg(any(feature = "actor", test))]
+fn forbidden() -> Error {
+    Error::Forbidden("not the owner".into())
 }
 fn invalid() -> Error {
     Error::Invalid("invalid directory request or reply".into())
@@ -224,7 +239,7 @@ impl State {
         if caller == self.owner {
             Ok(())
         } else {
-            Err(Error::Forbidden)
+            Err(forbidden())
         }
     }
     /// What is noted of the last change. Its owner's to ask.
@@ -279,7 +294,7 @@ impl State {
     }
     pub(crate) fn change(&self, caller: &str, change: &Change) -> Result<Self, Error> {
         if caller != self.owner {
-            return Err(Error::Forbidden);
+            return Err(forbidden());
         }
         let (expect, op) = change.condition();
         if op.is_empty() || op.len() > 1024 {
@@ -605,11 +620,15 @@ pub struct Client {
 }
 /// A directory's answer: its body, or its refusal.
 pub(crate) fn answered(r: crate::actors::Response) -> Result<Vec<u8>, Error> {
+    let said = || match String::from_utf8_lossy(&r.body).trim() {
+        "" => REFUSED.to_owned(),
+        text => text.to_owned(),
+    };
     match r.status {
         200 => Ok(r.body),
-        400 => Err(Error::Invalid("directory refused request".into())),
-        403 => Err(Error::Forbidden),
-        404 => Err(Error::NotFound),
+        400 => Err(Error::Invalid(said())),
+        403 => Err(Error::Forbidden(said())),
+        404 => Err(Error::NotFound(said())),
         409 => Err(Error::Conflict(
             Reader::new(&r.body).u64().ok_or_else(invalid)?,
         )),
@@ -847,7 +866,7 @@ pub mod handler {
             &[],
         )?;
         if rows.is_empty() {
-            return Err(Error::NotFound);
+            return Err(not_found());
         }
         let corrupt = || Error::Storage("invalid directory state".into());
         let owner = rows
@@ -985,7 +1004,7 @@ pub mod handler {
                 transaction(|| match load() {
                     Ok(current) if current.owner == caller => Ok(encode_map(&current.map)),
                     Ok(current) => Err(Error::Conflict(current.map.version)),
-                    Err(Error::NotFound) => {
+                    Err(Error::NotFound(_)) => {
                         let next = State::create(caller, &target, meta)?;
                         save(None, &next)?;
                         Ok(encode_map(&next.map))
@@ -1018,7 +1037,7 @@ pub mod handler {
                     let state = load()?;
                     if state.owner != owner {
                         if state.owner != caller {
-                            return Err(Error::Forbidden);
+                            return Err(forbidden());
                         }
                         storage::exec(
                             "UPDATE wasmkeep_directory_map SET owner=?1 WHERE id=1",
@@ -1098,7 +1117,7 @@ pub mod handler {
                 }
                 let state = load()?;
                 if state.owner != caller {
-                    return Err(Error::Forbidden);
+                    return Err(forbidden());
                 }
                 if expect != state.map.version {
                     return Err(Error::Conflict(state.map.version));
@@ -1106,7 +1125,7 @@ pub mod handler {
                 storage::delete_self_durable()?;
                 Ok(vec![])
             }
-            _ => Err(Error::NotFound),
+            _ => Err(not_found()),
         }
     }
     /// Serves the v1 binary protocol. The trusted host caller header is
@@ -1115,12 +1134,12 @@ pub mod handler {
         let result = (|| {
             let caller = wire::caller(&request)
                 .filter(|c| !c.is_empty())
-                .ok_or(Error::Forbidden)?;
+                .ok_or_else(forbidden)?;
             if !matches!(request.method(), crate::http::Method::Post) {
                 return Err(invalid());
             }
             let path = request.path_with_query().unwrap_or_default();
-            let operation = path.strip_prefix(PREFIX).ok_or(Error::NotFound)?;
+            let operation = path.strip_prefix(PREFIX).ok_or_else(not_found)?;
             let body = crate::http::read_body(&request, MAX_BODY).ok_or_else(invalid)?;
             serve(&caller, operation, &body)
         })();
@@ -1133,8 +1152,8 @@ pub mod handler {
             }
             Err(e) => {
                 let status = match e {
-                    Error::Forbidden => 403,
-                    Error::NotFound => 404,
+                    Error::Forbidden(_) => 403,
+                    Error::NotFound(_) => 404,
                     Error::Invalid(_) => 400,
                     _ => 500,
                 };

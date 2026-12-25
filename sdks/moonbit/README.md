@@ -70,6 +70,8 @@ official installer does this, some distribution packages do not.
 
 ## API
 
+What it lacks: [the experimental SDKs](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#what-the-experimental-sdks-lack).
+
 | | |
 | --- | --- |
 | Hooks | `Actor::new(init?, fetch?, alarm?, open?, message?, close?)`, each optional: `init : () -> Unit raise`, `fetch : (Request) -> Response raise`, `alarm : () -> Unit raise`, `open : (UInt64, String) -> Bool raise` (false refuses), `message : (UInt64, Message) -> Unit raise`, `close : (UInt64, Int, String) -> Unit raise`. Without `open`, connections are accepted when `message` is given. An error raised by `init` or `alarm` fails the event (an alarm is retried); one raised by `fetch` answers 500 |
