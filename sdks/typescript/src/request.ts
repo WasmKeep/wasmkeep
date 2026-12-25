@@ -13,7 +13,8 @@ export { HeaderList, type HeadersInit } from "./headers";
 export interface ActorRequest {
   method: string;
   path: string;
-  /** Header names in lower case; of a repeated header, the last value. */
+  /** By name in lower case; of a repeated header, the first value.
+   * @deprecated Use `fields`: it finds a name in any case, and has every value. */
   headers: Record<string, string>;
   /** Every header in the order received, repeats included. */
   headerList?: [string, string][];

@@ -23,7 +23,7 @@ browsers block.
 import json as _json
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .headers import Headers, HeadersInit, last_values, pairs_of
+from .headers import Headers, HeadersInit, first_values, pairs_of
 
 # The bindings componentize-py generates exist only inside a component; see
 # the same guard in `wasmkeep/__init__.py`.
@@ -95,8 +95,9 @@ class Fetched:
         self.status = status
         # Every header in the order received, names in lower case.
         self.header_list = header_list
-        # By name; of a repeated header, the last value (as `CallResponse`).
-        self.headers: Dict[str, str] = last_values(header_list)
+        # By name; of a repeated header, the first value. Deprecated: use
+        # `fields`, which finds a name in any case and has every value.
+        self.headers: Dict[str, str] = first_values(header_list)
         # The same list, with `get`, `get_all` (every Set-Cookie), without case.
         self.fields = Headers(header_list)
         # The whole body, or its first `limit` bytes.

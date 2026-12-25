@@ -14,6 +14,10 @@
 - **An actor without a hook for WebSockets refuses the connection in TypeScript, Python, C and Zig,**
   with close code 1008. Such a connection stayed open, and nothing ever answered on it. An actor
   that only sends needs an open hook that accepts.
+- **A repeated header reads as its first value in TypeScript and Python too.** The `headers` record of
+  a request or of an actor's answer had the last one, and that of `http.fetch` had them joined with
+  commas (TypeScript) or the last (Python). `headers` is deprecated: `fields` finds a name in any case
+  and has every value (`getAll`, `get_all`).
 
 ### Added
 

@@ -14,7 +14,7 @@ import {
 import { poll, type Pollable } from "wasi:io/poll@0.2.12";
 import { Body, incomingSource, type BodySource } from "./body";
 import type { ActorRequest, ActorResponse } from "./request";
-import { HeaderList, fieldsToPairs, responsePairs } from "./headers";
+import { HeaderList, fieldsToPairs, firstValues, responsePairs } from "./headers";
 import { writeBody } from "./response-body";
 import { dispose } from "./stream-error";
 
@@ -64,7 +64,7 @@ export function toRequest(request: IncomingRequest): ActorRequest {
   const req: ActorRequest = {
     method: methodName(request.method()),
     path: request.pathWithQuery() ?? "/",
-    headers: Object.fromEntries(headerList),
+    headers: firstValues(headerList),
     headerList,
     fields: new HeaderList(headerList),
     // `none` is `null` on QuickJS.

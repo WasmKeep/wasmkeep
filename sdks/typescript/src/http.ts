@@ -29,7 +29,7 @@ import { poll, type Pollable } from "wasi:io/poll@0.2.12";
 import type { InputStream } from "wasi:io/streams@0.2.12";
 import { describe, describeStreamError as describeStreamErrorOf, dispose, streamErrorTag } from "./stream-error";
 import { FetchError, splitUrl } from "./url";
-import { HeaderList, fetchedRecord, fieldsToPairs, pairsOf, type HeadersInit } from "./headers";
+import { HeaderList, fieldsToPairs, firstValues, pairsOf, type HeadersInit } from "./headers";
 
 export { FetchError } from "./url";
 
@@ -60,8 +60,8 @@ export type FetchResult = { ok: true; response: Fetched } | { ok: false; error: 
 /** A response. */
 export interface Fetched {
   status: number;
-  /** By lower-case name; repeats are joined with `, ` except `set-cookie`,
-   * which is its first value. Use `fields` for every value. */
+  /** By name in lower case; of a repeated header, the first value.
+   * @deprecated Use `fields`: it finds a name in any case, and has every value. */
   headers: Record<string, string>;
   /** Every header in the order received, repeats included. */
   headerList: [string, string][];
@@ -421,7 +421,7 @@ function fetched(it: Item): Fetched {
   const decoder = new TextDecoder();
   return {
     status: it.status!,
-    headers: fetchedRecord(it.headers!),
+    headers: firstValues(it.headers!),
     headerList: it.headers!.map(([n, v]) => [n, v]),
     fields: new HeaderList(it.headers),
     body: bytes,

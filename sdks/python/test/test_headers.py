@@ -94,8 +94,9 @@ class Hosted(unittest.TestCase):
         self.assertEqual(r.header_list, COOKIES + [("Cookie", "x=1"), ("cookie", "y=2")])
         self.assertEqual(r.fields.get_all("COOKIE"), ["x=1", "y=2"])
         self.assertEqual(r.fields.get_all("set-cookie"), [COOKIE_A, "b=2"])
-        # The dict is as it was: the last value.
-        self.assertEqual(r.headers["Set-Cookie"], "b=2")
+        self.assertEqual(r.headers["Cookie"], "x=1")
+        repeated = wasmkeep.Request(FakeIncoming([("a", "1"), ("a", "2")]))
+        self.assertEqual(repeated.headers, {"a": "1"})
 
     def test_a_call_sends_every_header_and_its_response_keeps_every_header(self):
         sent = []

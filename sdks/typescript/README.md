@@ -111,8 +111,8 @@ Headers are ordered pairs and names compare without case. `req.fields`,
 `append`, `set` (replaces all) and `delete`. A response may add
 `headerList: [["set-cookie", "a=1"], ["set-cookie", "b=2"]]` (or give a
 list value in `headers`, for `actors.call` and `http.fetch`); `Set-Cookie`
-is never joined with a comma. The older `headers` records still hold one
-value per name.
+is never joined with a comma. The older `headers` records hold the first
+value of each name, and are deprecated: use `fields`.
 
 ## Typed actor clients
 

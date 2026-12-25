@@ -29,7 +29,7 @@ import json as _json
 import sys as _sys
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from .headers import Headers, HeadersInit, last_values, pairs_of, response_pairs
+from .headers import Headers, HeadersInit, first_values, pairs_of, response_pairs
 
 # componentize-py generates these two modules into the component: they exist
 # there and nowhere else. Under plain CPython (`python -m wasmkeep build`, an
@@ -226,7 +226,8 @@ class CallResponse:
 
     def __init__(self, status: int, headers: Dict[str, str], body: bytes, header_list: Optional[List[Tuple[str, str]]] = None):
         self.status = status
-        # By name as sent; of a repeated header, the last value.
+        # By name as sent; of a repeated header, the first value. Deprecated:
+        # use `fields`, which finds a name in any case and has every value.
         self.headers = headers
         # Every header in the order received, repeats included.
         self.header_list: List[Tuple[str, str]] = list(header_list) if header_list is not None else list(headers.items())
@@ -289,7 +290,7 @@ class _Actors:
             kind = _kebab(type(e.value).__name__)
             detail = getattr(e.value, "value", None) or ""
             raise CallError(kind, detail or kind, detail) from None
-        return CallResponse(r.status, last_values(r.headers), bytes(r.body), list(r.headers))
+        return CallResponse(r.status, first_values(r.headers), bytes(r.body), list(r.headers))
 
 
 actors = _Actors()
@@ -363,8 +364,9 @@ class Request:
             ]
         finally:
             fields.__exit__(None, None, None)
-        # By name; of a repeated header, the last value.
-        self.headers: Dict[str, str] = last_values(self.header_list)
+        # By name; of a repeated header, the first value. Deprecated: use
+        # `fields`, which finds a name in any case and has every value.
+        self.headers: Dict[str, str] = first_values(self.header_list)
         # The same list, with `get`, `get_all` (every Set-Cookie), without case.
         self.fields = Headers(self.header_list)
 

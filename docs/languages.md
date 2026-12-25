@@ -200,6 +200,8 @@ Among them:
 - A handler that fails answers `500` with `actor error`; what failed is in the log only.
 - A response has one content type, the app's own when it gives one. A header that the host refuses is
   left out and logged, and the others are sent.
+- A header that came more than once reads as its first value, in a request, in the answer of another
+  actor and in that of a server. Each SDK also has all of them.
 
 ## Component sizes
 

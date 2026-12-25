@@ -103,16 +103,10 @@ export function fieldsToPairs(entries: ReadonlyArray<readonly [string, Uint8Arra
   return entries.map(([n, v]) => [n, decoder.decode(v)]);
 }
 
-/** The record of `pairs` for the older `headers` properties: names in lower
- * case; repeats of a header are joined with `, ` (as `fetch` does), except
- * `set-cookie`, which stays its first value (read them all through the
- * list: a cookie's own commas make joining it ambiguous). */
-export function fetchedRecord(pairs: ReadonlyArray<readonly [string, string]>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [name, value] of pairs) {
-    const k = name.toLowerCase();
-    if (out[k] === undefined) out[k] = value;
-    else if (k !== "set-cookie") out[k] = `${out[k]}, ${value}`;
-  }
-  return out;
+/** The record of `pairs` for the older `headers` properties: of a repeated
+ * header, the first value, as {@link HeaderList.get} gives it. */
+export function firstValues(pairs: ReadonlyArray<readonly [string, string]>): Record<string, string> {
+  const first = new Map<string, string>();
+  for (const [name, value] of pairs) if (!first.has(name)) first.set(name, value);
+  return Object.fromEntries(first);
 }

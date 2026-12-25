@@ -565,7 +565,7 @@ const RUST: Sdk = Sdk {
 };
 const TYPESCRIPT: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["first", "zero"],
+    drifts: &["zero"],
     ..Sdk::new("typescript")
 };
 const STARLINGMONKEY: Sdk = Sdk {
@@ -574,7 +574,7 @@ const STARLINGMONKEY: Sdk = Sdk {
 };
 const PYTHON: Sdk = Sdk {
     lacks: &["int"],
-    drifts: &["gone", "first", "zero", "why"],
+    drifts: &["gone", "zero", "why"],
     ..Sdk::new("python")
 };
 const GO: Sdk = Sdk::new("go");
