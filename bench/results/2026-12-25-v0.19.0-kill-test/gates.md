@@ -1,0 +1,153 @@
+# Kill test of 0.19.0: the gates
+
+Written and committed before any run on the servers. They do not change once a run
+has started; a correction to the tools after that is listed in the results with its
+reason. What the test must contain is [the plan](../../kill/PLAN.md).
+
+## What runs
+
+- A build of `main` at `03d2f233` with the version set to 0.19.0 by
+  `scripts/release_bump.py` and nothing else changed, for x86_64 Linux, SHA-256
+  `98fe36613dd45eecccd57607a5e7a9aa825a5b0149616a945aea765975b753c4`. It is a
+  candidate and not the published file: if the release differs from it in the
+  product, this test does not speak for the release. The guests are built from the
+  same source.
+- Three OVH VPS-2 (4 vCPU, 8 GB, Debian 13) in Beauharnois, one node each, mutual
+  TLS between nodes, one bucket at OVHcloud Object Storage in the same region, a new
+  prefix for each cell. The machines also run another small service, which is not
+  touched.
+- Every node serves two apps in one process: `kill/main` (version 1 ownership
+  records) and `kill/held` (records with the recorded head).
+
+  | Class | App | Writes |
+  | --- | --- | --- |
+  | `t`, `ledger`, `room` | `kill/main` | strict |
+  | `ledgerb`, `tb` | `kill/main` | batched |
+  | `hledger` | `kill/held` | strict |
+  | `hledgerb` | `kill/held` | batched |
+  | `ledgerh` | `kill/held` | `peer-held` |
+
+## The cells
+
+The plan's four, and one more for what is new in the start of a node.
+
+| Cell | Load | What happens | Kills |
+| --- | --- | --- | --- |
+| **Many deaths** | the load of the [run on 0.18.2](../2026-12-24-v0.18.2-kill-test/gates.md), 7,200 s | a node killed every 180 s in turn, down for 75 s | 39 |
+| **Starts** | `tenures.py`, 2,640 s | clean stops, two in a row, a kill just after a start, all three nodes stopped at once: the list below | 5 |
+| **Old tenures, short history** | `tenures.py`, 6,900 s, `--history-retention-secs 300` | a, b, c, a, b, c killed, 930 s apart, down for 75 s; then a clean stop of a, 930 s later | 6 |
+| **A node and its witness** | `pairs.py`: 12 `peer-held` and 4 strict actors a round, 25 writes a second each | 30 rounds, 10 of each ending, as on [0.18.3](../2026-12-24-v0.18.3-two-nodes-lost/gates.md) | 60 |
+| **Old tenures, as shipped** | `tenures.py`, 10,800 s, no option set | nothing for 75 minutes; a, b, c killed, 600 s apart; after 75 more minutes a clean stop of a | 3 |
+
+`tenures.py` writes once a second to each of 144 ledgers, 48 of each write mode, 24
+of them in each class of the table (48 in `ledgerh`): each write has an id and is sent
+again with it until acknowledged. A third write steadily, a third pause for 30 s every
+3 minutes, a third pause once in the middle between two deaths. After an actor lost its
+node, half of its clients write again at once; the other half ask until a read is
+answered, and write ten seconds later. 12 more strict actors (`t`) and 12 batched
+ones (`tb`) answer after `storage.flush` with the number of plain writes before it. One
+event in 40 begins its flush at the very end of its 30 s, so that many are cut in it. The
+one after that writes nothing and flushes: its answer is about the cut one's write.
+
+Starts, seconds after the beginning. Unless it says otherwise, a node is started again
+at once:
+
+| At | What |
+| --- | --- |
+| 300 | clean stop of a |
+| 480 | clean stop of b, twice in a row |
+| 720 | clean stop of c, and SIGKILL one second after it was ready again |
+| 960 | clean stop of a, and SIGKILL as soon as it was ready again |
+| 1,200 | SIGKILL of b |
+| 1,440 | clean stop of all three together |
+| 1,740 | the same, and SIGKILL of c one second after it was ready |
+| 2,040 | clean stop of all three together |
+| 2,280 | SIGKILL of a, down for 75 s |
+
+## The end of a cell
+
+The load stops. The bucket is read at once: every actor exported from the bucket alone,
+the nodes still up. Every actor is read through each node, and every ledger takes one
+more write through each. The nodes stop cleanly, the bucket is read again, and
+`cluster verify --deep` runs. (In the cell of the witness each round reads and writes
+through every node itself; its end has the readings and `verify`.)
+
+## Pass: all of these, exactly
+
+One failed line fails the cell, and so the test. Nothing is run again until green: the
+cause is looked for, and the failure is published with the rest.
+
+1. **Every acknowledged durable write is there**, with the number it was acknowledged
+   with, through each node and in the bucket, in every class. In the reading at once a
+   `peer-held` write may still be on its witness: counted there, not judged.
+2. **Nothing is there twice**: no id, no number, no hole in the numbers, no id that was
+   never sent.
+3. **Every actor answers again.** Each write is acknowledged within 120 s of its first
+   attempt, whatever died meanwhile. At the end every actor is read, and every ledger
+   written to, through each node. Many deaths, with clients that never pause: no ledger
+   or room goes 120 s without an acknowledgement.
+4. **What a flush said is durable is durable:** no `t` or `tb` actor of
+   `tenures.py` holds less than the highest number it answered, in any reading, the
+   bucket at once included. Each answer is higher than the one before; after a flush that
+   wrote nothing, not lower.
+5. **No restore replays more than 128 segments**, in any mode. A snapshot is due every
+   64, and it is taken beside the writes, so a few more than 64 can be right. Every
+   restore over 64 is counted and reported with its actor.
+6. **A start right after a clean stop waits for nothing** (Starts): each is ready within
+   10 s. One that waited out a lease would need 15.
+7. `cluster verify --deep` finds nothing wrong, and whatever it calls whole answered.
+8. **No node stops by itself**, and each is ready within 120 s of any start.
+9. Many deaths: the soak harness's own checks too, as on 0.18.2 (no lost write, no value
+   told twice, no stale read in a takeover, every alarm within 120 s).
+10. A node and its witness: the eight lines of
+    [its own gates](../2026-12-24-v0.18.3-two-nodes-lost/gates.md), unchanged.
+
+Reported and not judged: how long a write waited, how long each start took and after
+what, how long the slowest restore took, how many objects were read early and used.
+
+## Void: not a result
+
+- Fewer SIGKILLs than the table says, one that did not end its node, or an action of
+  the list that did not run to its end.
+- A load generator that failed, a cell cut short by a guard, or a class with an actor
+  that was never written to.
+- **Old tenures that were not old.** Just before each kill and stop, the history of every
+  actor on that node is listed. At each kill, and at the clean stop, at least 10 actors of
+  each write mode must have been held for longer than the retention, with a snapshot
+  taken in that tenure and nothing left of its first minute.
+- No restore in one of the three modes; no object read early and used in a takeover; no
+  flush answered in `t` or in `tb`, or none cut with "not durable".
+- Many deaths, and a node and its witness: as in their earlier gates.
+
+A void cell is run again at most once, and both are listed.
+
+## Decided while preparing
+
+- **The cell "Starts" is new.** The plan has one clean stop in each cell of old tenures.
+  The start that waits for nothing is new in 0.19, and a wrong one would let two
+  processes of one node write: it gets its own list.
+- **128 and not 64** in line 5, for the reason given there.
+- **The kill test runs the candidate**, not a published file, so that a failure is found
+  before the release.
+- **As shipped, the clean stop costs 75 minutes more**, since after its kill a node holds
+  nothing old.
+- **The flushes are in both classes.** The fault that 0.19 fixes there was in a strict
+  one, and showed when a flush that wrote nothing itself answered for a write that a cut
+  one had lost.
+- **Two cells run side by side.** Many deaths runs alone, each node with 2.5 CPUs and
+  3 GB. After it, "old tenures, as shipped" runs beside the other three, one after the
+  other: own processes, ports and prefix, each node with 1.5 CPUs and 2 GB, both
+  together at most 3.5 CPUs and 5.5 GB of a machine. Most of the long cell is waiting,
+  and no gate is finer than 10 s. If one of the two fails, the other goes on, unless
+  that would spoil the evidence.
+- **Everything stops** if one of the other service's two pages does not answer for 30 s,
+  its process changes, a disk is 80 % full, a machine has less than 1,000 MB of memory
+  left for 30 s, or less than 5 % of its CPU idle over 5 minutes. What was cut is void.
+- Pauses are no part of line 3: it is measured from each write's first attempt.
+
+## Before the servers
+
+Tried on one workstation, with a bucket behind a delay of 15 ms: a short cell with a stop,
+two kills after a start, a stop of all three nodes and two kills. And the checkers can
+fail: `bench/test_tenures_check.py` breaks each line in turn, and
+`bench/test_pairs_check.py` does it for the rounds.

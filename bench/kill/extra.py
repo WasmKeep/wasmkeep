@@ -8,7 +8,10 @@ durably before they are broadcast.
     extra.py rooms  --target IP:PORT [--target ...] --host NAME
                     --rooms 4 --clients 3 --rate 1 --duration SECS --log FILE
 
-Both write the lines of `ledgerload` (bench/ledger/README.md):
+    extra.py last   --target IP:PORT [--target ...] --host NAME --class ledger
+                    --actors 10 --log FILE
+
+All write the lines of `ledgerload` (bench/ledger/README.md):
 `sent TIME ACTOR ID`, `ack TIME ACTOR ID SEQ`, `err TIME ACTOR ID REASON`.
 
 `tokens` sends `POST CLASS/ACTOR?t=N` to bench/ledger, a plain `exec`, once
@@ -19,14 +22,20 @@ each through another node, and says one message a period on each. A message is
 acknowledged when any socket receives it back with its number: the room
 stores it with `exec-durable` before it broadcasts. It is sent once and never
 again. A socket that closes, or that hears nothing for 5 s, is opened again
-through the next node (`err ... - socket-...`). Standard library only.
+through the next node (`err ... - socket-...`).
+
+`last` is the end of a cell: one more write with an id (`last-NODE-ACTOR`) to each
+ledger a0, a1, ... through each node, sent again for 120 s. Exit 1 if one was not
+acknowledged. Standard library only.
 """
 
 import argparse
 import asyncio
 import base64
 import os
+import pathlib
 import struct
+import sys
 import time
 
 
@@ -184,9 +193,34 @@ async def run(args):
     await asyncio.gather(*(c.run() for c in clients))
 
 
+async def last(args):
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from pairs import Client  # which imports from this folder too
+    log, places = Log(args.log), asyncio.Semaphore(16)
+
+    async def one(index, node, target):
+        actor, begun = f"a{index}", time.monotonic()
+        op = f"last-{node}-{actor}"
+        log.line("sent", actor, op)
+        while True:
+            async with places:
+                client = Client(target)
+                status, _, body = await client.ask("POST", args.class_, f"{actor}/op?id={op}", 30)
+                client.close()
+            if status == 200:
+                log.line("ack", actor, op, body.strip())
+                return True
+            log.line("err", actor, op, f"http-{status}" if status else body)
+            if time.monotonic() - begun > 120:
+                return False
+            await asyncio.sleep(0.5)
+
+    return all(await asyncio.gather(*(one(i, "abc"[n], t) for n, t in enumerate(args.target) for i in range(args.actors))))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("what", choices=("tokens", "rooms"))
+    parser.add_argument("what", choices=("tokens", "rooms", "last"))
     parser.add_argument("--target", action="append", required=True)
     parser.add_argument("--host", required=True)
     parser.add_argument("--class", dest="class_", default="ledger")
@@ -194,10 +228,14 @@ def main():
     parser.add_argument("--rooms", type=int, default=4)
     parser.add_argument("--clients", type=int, default=3)
     parser.add_argument("--rate", type=float, default=1.0)
-    parser.add_argument("--duration", type=float, required=True)
+    parser.add_argument("--duration", type=float, default=0)
     parser.add_argument("--log", required=True)
-    asyncio.run(run(parser.parse_args()))
+    args = parser.parse_args()
+    if args.what == "last":
+        return 0 if asyncio.run(last(args)) else 1
+    asyncio.run(run(args))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

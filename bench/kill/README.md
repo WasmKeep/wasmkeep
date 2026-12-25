@@ -22,6 +22,12 @@ run on 0.18.2, are in
 - `pairs.py` is another test on the same nodes: it kills an actor's node and its
   witness together, round after round, and `pairs_check.py` judges the rounds
   ([gates](../results/2026-12-24-v0.18.3-two-nodes-lost/gates.md)).
+- `tenures.sh` runs the cells in which nodes hold their actors for long, and the one
+  about starts: `tenures.py` makes the load, the deaths, the clean stops and the
+  starts, and `tenures_check.py` judges. `pairs.sh` runs the rounds of `pairs.py` as
+  a cell.
+- `end.sh` is the end that every cell has: every actor read from the bucket and
+  through each node, one more write through each, and `cluster verify --deep`.
 - `getprobe` (small GETs through the node's own bucket client), `sample.py` (its CPU
   limit and connections) and `reads.py` look for why a restore's reads get slower
   ([plan](../results/2026-12-24-v0.18.3-restore-reads/gates.md)).
@@ -36,13 +42,15 @@ run on 0.18.2, are in
    and the server's test actor) from the tag under test, so that they use its
    interface.
 2. On a new bucket prefix, before any node: `wasmkeep app format --enable
-   --app kill/held`; deploy `kill/main` with `t` (the test actor), `ledger`,
-   `ledgerb` (`--writes ledgerb=batched`) and `room`; deploy `kill/held` with
-   `ledgerh`.
+   --app kill/held`; deploy `kill/main` with `t` and `tb` (the test actor),
+   `ledger`, `ledgerb` and `room` (`--writes ledgerb=batched --writes tb=batched`);
+   deploy `kill/held` with `ledgerh`, `hledger` and `hledgerb`
+   (`--writes hledgerb=batched`).
 3. On each machine, `node.py` with `wasmkeep serve --node-file`: node ids `a`,
    `b`, `c` and hostname `t` for `kill/main`, `held-a`, `held-b`, `held-c` and
    hostname `held` for `kill/held`; `POST /start` to each.
 4. `wasmkeep cluster upgrade finalize --app kill/held --yes`, then deploy
-   `kill/held` with `--writes ledgerh=peer-held`.
+   `kill/held` again with `--writes ledgerh=peer-held` too.
 5. `run.sh`, then copy each node's events file beside its results as
-   `events-a.jsonl`, `events-b.jsonl`, `events-c.jsonl`, and run `check.py`.
+   `events-a.jsonl`, `events-b.jsonl`, `events-c.jsonl` and its log as `node-a.log`
+   and so on, and run `check.py`.

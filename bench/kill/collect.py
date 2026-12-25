@@ -29,8 +29,8 @@ import time
 
 # The two apps, their hostname and their classes.
 APPS = {
-    "kill/main": ("t", ["t", "ledger", "ledgerb", "room"]),
-    "kill/held": ("held", ["ledgerh"]),
+    "kill/main": ("t", ["t", "tb", "ledger", "ledgerb", "room"]),
+    "kill/held": ("held", ["ledgerh", "hledger", "hledgerb"]),
 }
 HOST = {c: host for host, classes in APPS.values() for c in classes}
 APP = {c: app for app, (_, classes) in APPS.items() for c in classes}
@@ -45,7 +45,7 @@ def rows(database, name, class_):
             raise ValueError(f"integrity_check: {bad[:3]}")
         if class_ == "room":
             return [f"{s} {b}" for s, b in con.execute("SELECT seq, body FROM messages ORDER BY seq")]
-        if class_ == "t":
+        if class_ in ("t", "tb"):
             held = dict(con.execute("SELECT key, value FROM config"))
             fired = con.execute("SELECT count(*) FROM fired").fetchone()[0]
             return [f"durable {held.get('durable', 0)}", f"plain {held.get('plain', 0)}", f"fired {fired}"]
@@ -137,7 +137,7 @@ def from_nodes(args):
 
     def one(out, class_, name, target):
         def read():
-            if class_ == "t":
+            if class_ in ("t", "tb"):
                 return [f"{k} {get(target, class_, f'{name}/{k}').strip()}" for k in ("durable", "plain", "fired")]
             if class_ == "room" or name.startswith("p"):
                 return get(target, class_, name).splitlines()
@@ -159,7 +159,7 @@ def owners(args):
         line = {"at_ms": time.time_ns() // 1_000_000}
         for app, (_, classes) in APPS.items():
             try:
-                wanted = [f"{c}/{n}" for c in classes if c != "t"
+                wanted = [f"{c}/{n}" for c in classes if c not in ("t", "tb")
                           for n in names(json.loads(tool(args, "actor", "list", app, c, "--json")), c)]
                 line[app] = json.loads(tool(args, "actor", "where", "--app", app, "--json", *wanted)) if wanted else []
             except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:

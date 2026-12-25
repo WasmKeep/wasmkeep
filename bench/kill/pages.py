@@ -27,7 +27,8 @@ import urllib.parse
 class Bucket:
     def __init__(self, name):
         self.where, self.name = urllib.parse.urlsplit(os.environ["AWS_ENDPOINT"]), name
-        self.con = http.client.HTTPSConnection(self.where.netloc, timeout=30)
+        kind = http.client.HTTPConnection if self.where.scheme == "http" else http.client.HTTPSConnection
+        self.con = kind(self.where.netloc, timeout=30)
 
     def page(self, **asked):
         """One LIST: (body, seconds)."""
