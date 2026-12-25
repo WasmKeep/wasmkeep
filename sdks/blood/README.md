@@ -82,7 +82,7 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
 | `exec(sql, params)` | Rows changed; fails with `Error` (`kind`, `message`) |
 | `exec_durable(sql, params)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Inside a transaction it takes only `COMMIT` |
 | `query(sql, params)` | `Rows`: `len()`, `columns()`, `is_null`, `int`, `real`, `text`, `blob`, each `(row, column)`. Valid until the event ends |
-| `query_int(sql, params)` | First column of the first row |
+| `query_int(sql, params)` | First column of the first row; fails also without a row |
 | `.Null`, `.Int(i)`, `.Real(f)`, `.Text(s)`, `.Blob(bytes)` | Parameters |
 | `set_alarm(ms)`, `alarm()`, `clear_alarm()` | The actor's single alarm, ms since the Unix epoch |
 | `self_address()` | `tenant`, `class_name`, `name` |

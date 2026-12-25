@@ -121,9 +121,12 @@ pub fn query(sql: str, params: [Value]) -> Rows needs { Host } fails { Error } {
     Rows { set: set.to_u32() }
 }
 
-// The first column of the first row; 0 without a row.
+// The first column of the first row. Without a row it fails, as a query that
+// failed does.
 pub fn query_int(sql: str, params: [Value]) -> i64 needs { Host } fails { Error } {
-    query(sql, params)?.int(0, 0)
+    let rows = query(sql, params)?
+    if rows.len() == 0 { fail Error { kind: "internal", message: "query returned no rows" } }
+    rows.int(0, 0)
 }
 
 pub fn Rows.len(r: Rows) -> u64 needs { Host } { Host.row_count(r.set).to_u64() }
