@@ -1040,11 +1040,13 @@ impl Admin {
             }
         }
     }
-    /// Cancels the change in progress, if the source has not seen its seal;
-    /// `false` if there is none.
+    /// Cancels the change `op` (what [`Admin::split`] or [`Admin::merge`]
+    /// answered, or [`Admin::status`] says), if the source has not seen its seal;
+    /// `false` if it is not in progress. After an error it is not known whether
+    /// the change is cancelled: call it again.
     #[cfg(feature = "actor")]
-    pub fn cancel(&self) -> Result<bool, Error> {
-        let Some(g) = self.keeper_status()?.current else {
+    pub fn cancel(&self, op: u64) -> Result<bool, Error> {
+        let Some(g) = self.keeper_status()?.current.filter(|g| g.op == op) else {
             return Ok(false);
         };
         let mut w = Writer::default();

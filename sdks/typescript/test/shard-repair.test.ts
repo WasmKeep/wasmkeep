@@ -402,6 +402,23 @@ test('repair: an incoming range no rule can open is kept aside, never dropped', 
         w.close();
     }
 });
+test('repair: a keeper put back on a map that is clean gives no number again', () => {
+    const f = frames(65, false), w = restored(65, f.at(-1)!, [[KEEPER, f[0]]]);
+    try {
+        w.hold = 'm';
+        assert(report(w).clean, `${report(w).lines.map(lineText)}`);
+        const [last, steps] = repairHeld(w, false);
+        assert(last.clean && steps.length === 1, `${steps}`);
+        const [op, shard] = w.env(KEEPER).query('SELECT next_op, next_shard FROM wasmkeep_shard_keeper')[0];
+        const seen = [0, 1].map(n => int(w.env(names.shard(n)).query('SELECT max(seen, ended) FROM wasmkeep_shard_meta')[0][0])!);
+        assert(seen.some(s => s > 0n) && seen.every(s => (op as bigint) > s), `${op} after ${seen}`);
+        assert.equal(shard, 2n);
+        lifted(w, 'keeper put back');
+    }
+    finally {
+        w.close();
+    }
+});
 test('repair: a grant with no source is ended', () => {
     const f = frames(64, false);
     const granted = f.find(fr => inRestored(64, fr, keeperBusy));

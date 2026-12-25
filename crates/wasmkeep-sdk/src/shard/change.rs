@@ -2261,7 +2261,6 @@ fn cancel<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
         Step::Asked => {
             row.cancel = true;
             save(env, &row)?;
-            let _ = flush(env)?;
         }
         // Closed, and the keeper not answering: the alarm asks again.
         Step::Copying | Step::Closed if row.step == Step::Copying || row.sealed != row.round => {
@@ -2269,12 +2268,16 @@ fn cancel<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
             row.retry_at = 0;
             save(env, &row)?;
             let _ = give_up(env, &mut row, now, "cancelled")?;
-            let _ = flush(env)?;
         }
         Step::Cancelling => {}
         _ => return text_answer(409, "sealed: the change can no longer be cancelled"),
     }
     env.set_alarm(Some(now));
+    // A shard that begins again from its bucket has it only then: not known until
+    // then, and asked again.
+    if !flush(env)? {
+        return text_answer(503, "not durable: still uploading");
+    }
     text_answer(200, "cancelling")
 }
 fn status<E: Env>(env: &mut E, config: &Config) -> Result<(u16, Vec<u8>), Error> {

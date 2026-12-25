@@ -295,9 +295,20 @@ export type Line =
  | {
     kind: 'not-held';
     shard: bigint;
+}
+/** At the end of a repair only: rows of `shard` in a range that the map gives
+ * `named`, and that were not compared, since an SDK before 0.19 or a class in
+ * TypeScript runs one of the two. Newer ones can be among them. Does not make the
+ * report unclean. */
+ | {
+    kind: 'not-compared';
+    shard: bigint;
+    named: bigint;
+    lo: bigint;
+    hi: bigint | undefined;
 };
 /** Whether the line makes the report unclean. */
-export function blocks(l: Line): boolean { return l.kind !== 'aside' && l.kind !== 'change' && l.kind !== 'not-held' && l.kind !== 'waits' && l.kind !== 'old-directory'; }
+export function blocks(l: Line): boolean { return l.kind !== 'aside' && l.kind !== 'change' && l.kind !== 'not-held' && l.kind !== 'waits' && l.kind !== 'old-directory' && l.kind !== 'not-compared'; }
 export const span = (lo: bigint, hi: bigint | undefined): string => `${lo.toString(16)}-${hi === undefined ? 'max' : hi.toString(16)}`;
 /** The line as `report-vectors.txt` writes it (the Rust SDK's `Display`). */
 export function lineText(l: Line): string {
@@ -324,6 +335,7 @@ export function lineText(l: Line): string {
         case 'aside': return `aside ${l.shard} ${span(l.lo, l.hi)}`;
         case 'change': return `change ${l.shard} ${l.op} ${l.step}`;
         case 'not-held': return `not-held ${l.shard}`;
+        case 'not-compared': return `not-compared ${l.shard} ${span(l.lo, l.hi)} ${l.named}`;
     }
 }
 /** Clean only when the highest shard number was given and no line makes it

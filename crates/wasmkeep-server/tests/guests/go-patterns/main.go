@@ -13,7 +13,7 @@
 //   - `GET /kv?prefix=P`: the keys, one per line.
 //   - `POST /admin/setup?n=N`, `POST /admin/split?lo=L&at=A`,
 //     `POST /admin/merge?lo=L&keep=left|right`,
-//     `POST /admin/move?lo=L&at=A`, `POST /admin/cancel`.
+//     `POST /admin/move?lo=L&at=A`, `POST /admin/cancel?op=N`.
 //   - `GET /admin/status`: `idle <entries>` or `busy <op>`, then a line per
 //     shard: `<shard> <rows>`.
 //   - `POST /admin/check?highest=H`, `POST /admin/repair?highest=H`: the
@@ -188,7 +188,8 @@ func adminRoute(op, query string) wasmkeep.Response {
 		}
 	case "cancel":
 		var any bool
-		if any, err = admin.Cancel(); err == nil {
+		o, _ := param(query, "op")
+		if any, err = admin.Cancel(o); err == nil {
 			return text(200, strconv.FormatBool(any)+"\n")
 		}
 	case "status":

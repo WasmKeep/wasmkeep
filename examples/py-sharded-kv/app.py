@@ -19,7 +19,7 @@ before exposing it):
 - `POST /admin/split?lo=L&at=A`, `POST /admin/merge?lo=L&keep=left|right`:
   start a change; answer its op.
 - `POST /admin/move?lo=L&at=A`: moves a boundary (a split, then a merge).
-- `POST /admin/cancel`: cancels the change in progress.
+- `POST /admin/cancel?op=N`: cancels that change, if it is in progress.
 - `GET /admin/status`: `idle <shards>` or `busy <op>`, then `<shard> <rows>`
   per shard.
 - `POST /admin/check?highest=H`: after a restore, the report's lines, then
@@ -79,7 +79,7 @@ def admin_route(op, query):
         admin.move_boundary(lo, at)
         return text(200, "ok\n")
     if op == "cancel":
-        return text(200, f"{str(admin.cancel()).lower()}\n")
+        return text(200, f"{str(admin.cancel(number(param(query, 'op')) or 0)).lower()}\n")
     if op == "status":
         s = admin.status()
         head = f"busy {s.keeper.current.op}" if s.keeper.current else f"idle {len(s.shards)}"

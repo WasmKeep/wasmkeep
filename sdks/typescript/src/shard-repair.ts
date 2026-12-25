@@ -10,7 +10,7 @@ import { Names, ShardError, putOpen, type OpenChange, invalid, corrupt as corrup
 import { heldIn, loadChange, saveChange, deleteChange, setEnded, outcome, coalesce, rangesIn, transaction, flush, int, pt, optPt, textReply, type Db, type Env } from './shard-node';
 import { cancelNow, holdsRange } from './shard-change';
 import { lineText, neverOpens, older, reportClean, type Line, type ShardView, type ChangeView } from './shard-restore';
-import { covered, NewerError, notCompared, type Newer } from './shard-newer';
+import { covered, linesNotCompared, NewerError, notCompared, type Newer } from './shard-newer';
 import { beforeARepair } from './shard-advice';
 
 /** How a repair takes over a change the keeper does not hold: `cancel`
@@ -775,7 +775,8 @@ export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>, acce
     // The one way out: however the rounds end, what the map leaves behind is told.
     const report = rounds(names, io, accepted, told);
     told(report, []);
-    return report;
+    // Nor does an empty list pass for one that says that nothing is newer.
+    return { ...report, lines: [...report.lines, ...linesNotCompared(names, report)] };
 }
 function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[], told: (report: R, steps: RepairStep[]) => void): R {
     let last: string | undefined, kept = !accepted.length;
@@ -814,8 +815,17 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
                     return report;
                 throw e;
             }
-            if (!acts(report, steps))
+            if (!acts(report, steps)) {
+                // Nothing else to do, but for the keeper's counters: one of an SDK before
+                // 0.19, or in TypeScript, does not notice that it was put back, and would give
+                // a number a second time. The counters alone, which change nothing if they
+                // are high enough.
+                told(report, steps);
+                for (const s of steps)
+                    if (last === undefined && s.kind === 'raise')
+                        io.apply({ kind: 'raise', op: s.op, shard: s.shard });
                 return report;
+            }
         }
         else
             steps = plan(report);

@@ -193,8 +193,9 @@ impl ShardView {
     }
 }
 
-/// One line of a [`Report`].
+/// One line of a [`Report`]. There can be more kinds in any version.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Line {
     /// No highest shard number was given: the inventory is unknown.
     NoNumber,
@@ -310,6 +311,15 @@ pub enum Line {
     /// A shard the hold does not name. Does not make the report unclean;
     /// `repair` refuses to run.
     NotHeld(u64),
+    /// At the end of a repair only: rows of `shard` in a range that the map gives
+    /// `named`, and that were not compared, since an SDK before 0.19 runs one of the
+    /// two. Newer ones can be among them. Does not make the report unclean.
+    NotCompared {
+        shard: u64,
+        named: u64,
+        lo: u64,
+        hi: Option<u64>,
+    },
 }
 impl Line {
     /// Whether the line makes the report unclean.
@@ -321,6 +331,7 @@ impl Line {
                 | Self::NotHeld(_)
                 | Self::Waits { .. }
                 | Self::OldDirectory
+                | Self::NotCompared { .. }
         )
     }
 }
@@ -377,6 +388,12 @@ impl std::fmt::Display for Line {
             Self::Aside { shard, lo, hi, .. } => write!(f, "aside {shard} {}", span(*lo, *hi)),
             Self::Change { shard, op, step } => write!(f, "change {shard} {op} {step}"),
             Self::NotHeld(n) => write!(f, "not-held {n}"),
+            Self::NotCompared {
+                shard,
+                named,
+                lo,
+                hi,
+            } => write!(f, "not-compared {shard} {} {named}", span(*lo, *hi)),
         }
     }
 }

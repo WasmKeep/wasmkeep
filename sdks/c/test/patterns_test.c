@@ -1618,7 +1618,12 @@ static void report_of(report_parts *p, char **f) {
         *colon = 0;
         wk_shard_range_view *rv = &p->ranges[i][k];
         rv->span = span_of(g[k]);
-        const char *state = colon + 1;
+        char *state = colon + 1;
+        /* "*": it has rows; "?": not counted; else none. */
+        char *last = state + strlen(state) - 1;
+        rv->has_rows = *last != '?';
+        rv->rows = *last == '*';
+        if (*last == '*' || *last == '?') *last = 0;
         rv->state = strcmp(state, "serving") == 0 ? "serving" : strcmp(state, "held") == 0 ? "serving"
                   : strcmp(state, "closed") == 0  ? "closed"
                   : strcmp(state, "incoming") == 0 ? "incoming"
@@ -1829,6 +1834,37 @@ static bool repair_loop(fake_repair *f, const char *const *specs, size_t count, 
   return wk_shard_repair_run(&M, &io, out, err);
 }
 
+/* A repair refuses before its first step what it cannot compare, clean or
+ * not. */
+static void test_repair_behind_vectors(void) {
+  lines v = vectors("shard/repair-behind-vectors.txt");
+  fake_repair *f = calloc(1, sizeof *f);
+  for (size_t i = 0; i < v.count; i++) {
+    const char *bar = strrchr(v.at[i], '|');
+    const char *two[] = {v.at[i], v.at[i]};
+    wk_shard_report out;
+    wk_shard_error err = {0};
+    bool ok = repair_loop(f, two, 2, &out, &err);
+    char got[128] = "goes on";
+    unsigned long long n, to;
+    char sp[48];
+    if (!ok) {
+      CHECK_LINE(err.kind == WK_SHARD_REFUSED && strstr(err.message, "does not compare them: run the repair of the Rust"),
+                 v.at[i]);
+      CHECK_LINE(sscanf(err.message, "shard %llu has rows in %47[^,], which the map gives to shard %llu", &n, sp, &to) == 3,
+                 v.at[i]);
+      snprintf(got, sizeof got, "%llu %s %llu", n, sp, to);
+      CHECK_STR(f->applied, "", v.at[i]);
+    } else {
+      wk_shard_report_free(&out);
+    }
+    CHECK_STR(got, bar + 1, v.at[i]);
+  }
+  CHECK(v.count == 11);
+  free(f);
+  lines_free(&v);
+}
+
 static bool report_empty(const wk_shard_report *r) {
   return !r->lines && !r->line_count && !r->shards && !r->keeper && !r->map && !r->mem_;
 }
@@ -1865,9 +1901,9 @@ static void test_repair_loop_on_a_clean_report(void) {
   CHECK_STR(f->applied, "raise op=6 shard=2;adopt 0 6 forget;aside 1 8000000000000000-max end 6", "acting");
   CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && out.line_count == f->parts[1].r.line_count);
   wk_shard_report_free(&out);
-  /* Raise only: returned, nothing applied. */
+  /* Raise only: applied once, and the report returned. */
   CHECK(repair_loop(f, &raise, 1, &out, &err));
-  CHECK_STR(f->applied, "", "raise only");
+  CHECK_STR(f->applied, "raise op=1 shard=2", "raise only");
   CHECK(out.shards == f->parts[0].ptrs);
   wk_shard_report_free(&out);
   /* A refused plan: returned, nothing applied. */
@@ -1915,7 +1951,7 @@ static void test_repair_loop_on_a_clean_report(void) {
   io = (wk_shard_repair_io){fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
   CHECK(wk_shard_repair_run(&M, &io, &out, &err));
   CHECK(f->waits == 1 && f->given == 2 && out.shards == f->parts[1].ptrs);
-  CHECK_STR(f->applied, "", "moving");
+  CHECK_STR(f->applied, "raise op=1 shard=2", "moving");
   wk_shard_report_free(&out);
   /* ... and its time out: not built, the report freed, *out empty. */
   memset(f, 0, sizeof *f);
@@ -2037,6 +2073,7 @@ static void admin_answer(int index, const call_seen *c, reply *r) {
   else if (strcmp(c->address, "kv/m.0") == 0 && strcmp(op, "inspect") == 0) from = &view_body;
   else if (strcmp(c->address, "kv/m.1") == 0 && strcmp(op, "inspect") == 0) r->status = 404, text_body(r, "not a shard path\n");
   else if (strcmp(op, "status") == 0) from = &status_body;
+  else if (strcmp(c->address, "kv/m.0") == 0 && strcmp(op, "cancel") == 0) text_body(r, "cancelling");
   else r->status = 500;
   if (from)
     for (size_t i = 0; i < from->len; i++) {
@@ -2092,6 +2129,13 @@ static void test_admin_summary_and_status(void) {
   CHECK(wk_shard_admin_source(&a, &st, &err) && st.has_source && fake.count == 2 &&
         strcmp(fake.calls[1].address, "kv/m.0") == 0);
   wk_shard_admin_status_free(&st);
+  /* A cancel is for the change that it names, and no other. */
+  bool cancelled = true;
+  fake_reset(admin_answer, NULL);
+  CHECK(wk_shard_admin_cancel(&a, 6, &cancelled, &err) && !cancelled && fake.count == 1);
+  fake_reset(admin_answer, NULL);
+  CHECK(wk_shard_admin_cancel(&a, 7, &cancelled, &err) && cancelled && fake.count == 2 &&
+        strcmp(fake.calls[1].address, "kv/m.0") == 0);
   fake_reset(admin_answer, NULL);
   CHECK(wk_shard_admin_sizes(&a, &st, &err) && st.shard_count == 2 && st.shards[0].rows == 3 && fake.count == 2);
   wk_shard_admin_status_free(&st);
@@ -2529,6 +2573,7 @@ int main(void) {
   test_report_vectors();
   test_a_keeper_put_back_is_told();
   test_repair_vectors();
+  test_repair_behind_vectors();
   test_repair_loop_on_a_clean_report();
   test_names_and_widest_cut();
   test_next_boundary_step();

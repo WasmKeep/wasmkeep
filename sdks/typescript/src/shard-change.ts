@@ -1,7 +1,7 @@
 /** Source-driven split/merge protocol. Calls leave the source only in drive(). */
 import { Reader, Writer } from './wire';
 import { point } from './directory-state';
-import { WALKED, PAGE_ROWS, U64_MAX, ShardError, askMoving, corrupt, invalid, eq, sat, contains, nextAction, pageGap, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, olderRound, parseCursor, walkCursor, num, bytes, text, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
+import { WALKED, PAGE_ROWS, U64_MAX, ShardError, askMoving, corrupt, invalid, eq, sat, contains, nextAction, pageGap, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, olderRound, parseCursor, walkCursor, num, bytes, text, putHi, getHi, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
 import { inspect } from './shard-restore';
 import { serveRepair } from './shard-repair';
 import { transaction, flush, heldIn, heldAnswer, HOLD_RECHECK_MS, releaseHeld, coalesce, loadChange, saveChange, deleteChange, meta, setEnded, outcome, setRange, namesOf, shardCaller, rangesIn, pt, optPt, int, blob, str, textReply, errorReply, callOrFail, type Db, type Env, type Store } from './shard-node';
@@ -253,8 +253,12 @@ function progress(env: Env, r: ChangeRow, now: bigint): Next {
     saveChange(env, r);
     return 'continue';
 }
-function send(env: Env, r: ChangeRow, page: Page): Progress | undefined {
+/** `'emptying'`: a cleanup began on the copy and did not end: what is left of it
+ * is not a copy of anything. */
+function send(env: Env, r: ChangeRow, page: Page): Progress | 'emptying' | undefined {
     const a = callOrFail(env, peer(r), 'page', encodePage(page));
+    if (a?.status === 409 && new TextDecoder().decode(a.body).startsWith('emptying:'))
+        return 'emptying';
     if (a?.status !== 200)
         return;
     try {
@@ -283,13 +287,18 @@ function walk(env: Env, store: Store, config: Config, r: ChangeRow, now: bigint)
     page.end = more && last ? walkCursor(last.point, last.key) : WALKED;
     page.rows = rows;
     const p = send(env, r, page);
+    if (p === 'emptying')
+        return resetTarget(env, r, now);
     if (!p)
         return failed(env, r, now);
     if (behind(r, p))
         return resetTarget(env, r, now, p.round);
     adopt(r, p, now);
     if (eq(p.lastId, page.id)) {
-        r.pages++;
+        // Its number, not one more: a page whose answer was lost and that
+        // `progress` confirmed is counted too, or the guard would miss a target
+        // put back to it (#920).
+        r.pages = page.seq;
         r.started = now;
     }
     succeeded(r);
@@ -328,13 +337,15 @@ function sendDelta(env: Env, r: ChangeRow, d: DeltaPage, last: bigint, seal: Uin
         return now + 50n;
     Object.assign(page, { after: WALKED, end: WALKED, rows: d.rows, absent: d.absent, last, seal });
     const p = send(env, r, page);
+    if (p === 'emptying')
+        return resetTarget(env, r, now);
     if (!p)
         return failed(env, r, now);
     if (behind(r, p))
         return resetTarget(env, r, now, p.round);
     adopt(r, p, now);
     if (eq(p.lastId, page.id)) {
-        r.pages++;
+        r.pages = page.seq; // As in `walk` (#920).
         transaction(env, false, db => { for (const k of d.keys)
             db.exec('DELETE FROM wasmkeep_shard_delta WHERE key = ?1', [k]); });
     }
@@ -416,18 +427,55 @@ function commit(env: Env, r: ChangeRow, now: bigint): Next {
     }
     return failed(env, r, now);
 }
-function open(env: Env, r: ChangeRow, now: bigint): Next {
-    const a = callOrFail(env, peer(r), 'open', u64s(opOf(r), r.round, r.version ?? corrupt()));
+/** `open`'s body: the op, the round and the map's version, then the copy it
+ * speaks of (from 0.19; a target before it ignores them): the range and the id
+ * of the copy's last page. */
+function openBody(r: ChangeRow): Uint8Array {
+    const w = new Writer().u64(opOf(r)).u64(r.round).u64(r.version ?? corrupt()).u64(r.lo);
+    return putHi(w, r.hi).bytes(sentOf(r)?.id ?? new Uint8Array()).finish();
+}
+/** What came of an `open`. */
+type Opens = 'opened' | 'aside' | 'again' | 'failed';
+/** Has the target open the copy, or say that it is open. **Only `200` says that
+ * it serves the copy this source sent**, and only that lets a row go. */
+function opens(env: Env, r: ChangeRow): Opens {
+    const a = callOrFail(env, peer(r), 'open', openBody(r));
+    if (a?.status === 200)
+        return 'opened';
     const said = a?.status === 409 ? new TextDecoder().decode(a.body) : '';
     // The target was put back before its seal, or before its first page:
     // section 9's guard.
     if (said.startsWith('not sealed') || said.startsWith('stale: no such change'))
-        return resetTarget(env, r, now);
-    // Ended at the target: it opened and its `done` came (a source put back
-    // before its `open`'s answer, section 9). A target ends a committed
-    // change no other way: it drops only a change cancelled before its commit.
-    if (a?.status !== 200 && !said.startsWith('stale: that change has ended here'))
-        return failed(env, r, now);
+        return 'again';
+    // Ended there: in a change that nobody put back, only this source's `done`
+    // ends it, once it has cleaned. Any other end can be a repair's, with the
+    // copy aside and rows missing in it. Or the target opened another copy, or
+    // the map names another shard (a Rust target says these two).
+    return ['stale: that change has ended here', 'other:', 'not named:'].some(w => said.startsWith(w)) ? 'aside' : 'failed';
+}
+/** The target does not hold the copy this source sent, and never will: the
+ * source's rows are kept, aside, and the change ends. */
+function setAside(env: Env, r: ChangeRow): Next {
+    transaction(env, false, db => {
+        // Cleaned, no row holds it: an empty range says what it had.
+        const version = r.version ?? 0n;
+        if (db.exec("UPDATE wasmkeep_shard_ranges SET state = 'aside', held = 0 WHERE lo = ?1", [pt(r.lo)]) === 0n)
+            db.exec("INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, ?2, 'aside', ?3)", [pt(r.lo), optPt(r.hi), version]);
+        db.exec('DELETE FROM wasmkeep_shard_delta');
+        db.exec('UPDATE wasmkeep_shard_meta SET version = max(version, ?1) WHERE id = 1', [version]);
+        r.step = 'finishing';
+        r.closedAt = undefined;
+        succeeded(r);
+        saveChange(db, r);
+    });
+    return 'continue';
+}
+function open(env: Env, r: ChangeRow, now: bigint): Next {
+    switch (opens(env, r)) {
+        case 'again': return resetTarget(env, r, now);
+        case 'aside': return setAside(env, r);
+        case 'failed': return failed(env, r, now);
+    }
     r.step = 'cleaning';
     r.closedMs += sat(now - (r.closedAt ?? now));
     r.closedAt = undefined;
@@ -439,12 +487,13 @@ function open(env: Env, r: ChangeRow, now: bigint): Next {
  * first sends `open` again, which a target that opened the range answers at
  * once: a target put back by a restore to before it opened (#786) would
  * leave these rows the only copy. One holding the copy sealed in this round
- * opens it; any other refuses, and the source keeps its rows and asks again
+ * opens it. One that has ended the change proves nothing: what is left is set
+ * aside. Any other refuses, and the source keeps its rows and asks again
  * (`check` reports the range `lost`). */
 function clean(env: Env, store: Store, c: Config, r: ChangeRow, now: bigint): Next {
-    const a = callOrFail(env, peer(r), 'open', u64s(opOf(r), r.round, r.version ?? corrupt()));
-    if (a?.status !== 200 && !(a?.status === 409 && new TextDecoder().decode(a.body).startsWith('stale: that change has ended here')))
-        return failed(env, r, now);
+    const can = opens(env, r);
+    if (can !== 'opened')
+        return can === 'aside' ? setAside(env, r) : failed(env, r, now);
     // A guard that passes ends the backoff of one that failed (a target
     // still uploading answers 503).
     if (r.backoff !== 0n) {
@@ -464,6 +513,7 @@ function clean(env: Env, store: Store, c: Config, r: ChangeRow, now: bigint): Ne
     });
     return 'continue';
 }
+const NOT_CLEANED = 'done: its own range set aside, not cleaned: the target does not hold the copy it sent';
 function finish(env: Env, r: ChangeRow, now: bigint): Next {
     if (!flush(env))
         return now + 50n;
@@ -473,11 +523,16 @@ function finish(env: Env, r: ChangeRow, now: bigint): Next {
     // `done` ends the change. Any other copy is refused as not sealed, and the
     // range is lost (`check`'s line `lost`): the source keeps asking, and
     // holds the keeper's grant, so that nothing more changes the map.
-    if (d?.status === 409 && new TextDecoder().decode(d.body).startsWith('not open'))
-        return callOrFail(env, peer(r), 'open', u64s(op, r.round, r.version ?? corrupt()))?.status === 200 ? 'continue' : failed(env, r, now);
-    if (d?.status !== 200 || callOrFail(env, keeper(env), 'end', u64s(op))?.status !== 200)
+    // One that set its range aside has nothing more to send, nor to delete:
+    // whatever the target holds of the change is `check`'s to name.
+    const aside = rangesIn(env)[0].some(g => g.lo === r.lo && g.state === 'aside');
+    if (!aside && d?.status === 409 && new TextDecoder().decode(d.body).startsWith('not open')) {
+        const can = opens(env, r);
+        return can === 'opened' ? 'continue' : can === 'aside' ? setAside(env, r) : failed(env, r, now);
+    }
+    if (d?.status !== 200 && !(aside && d?.status === 409) || callOrFail(env, keeper(env), 'end', u64s(op))?.status !== 200)
         return failed(env, r, now);
-    transaction(env, false, db => { deleteChange(db); setEnded(db, op); outcome(db, r.request, op, 'done', now); });
+    transaction(env, false, db => { deleteChange(db); setEnded(db, op); outcome(db, r.request, op, aside ? NOT_CLEANED : 'done', now); });
     flush(env);
     return 'continue';
 }
@@ -541,7 +596,6 @@ function cancel(env: Env, body: Uint8Array): Reply {
         case 'asked':
             r.cancel = true;
             saveChange(env, r);
-            flush(env);
             break;
         case 'copying':
             cancelNow(env, r, now);
@@ -555,7 +609,9 @@ function cancel(env: Env, body: Uint8Array): Reply {
         default: return textReply(409, 'sealed: the change can no longer be cancelled');
     }
     env.setAlarm(now);
-    return textReply(200, 'cancelling');
+    // A shard that begins again from its bucket has it only then: not known
+    // until then, and asked again.
+    return flush(env) ? textReply(200, 'cancelling') : textReply(503, 'not durable: still uploading');
 }
 function status(env: Env, c: Config): Reply {
     const now = env.nowMs(), delta = int(env.query('SELECT count(*) FROM wasmkeep_shard_delta')[0]?.[0]) ?? 0n, r = loadChange(env);
@@ -598,6 +654,10 @@ function page(env: Env, store: Store, caller: string, body: Uint8Array): Reply {
     }
     else if (r.side !== 'target' || r.op !== p.op || r.peer !== from || r.lo !== p.lo || r.hi !== p.hi)
         return textReply(409, 'busy: another change holds this shard');
+    // A cleanup has deleted rows of this copy: a page that came late could seal
+    // it with rows missing.
+    if (r.cancel)
+        return textReply(409, 'emptying: a cleanup of this copy has begun');
     // A page of a round older than one this target took (#686) is from a
     // source put back by a restore: nothing of it is applied, and the answer
     // names the newer round so that the source moves past it.
@@ -654,14 +714,21 @@ function targetProgress(env: Env, caller: string, body: Uint8Array): Reply {
     return stateAnswer(env, r, 'skip', rounds);
 }
 function targetOpen(env: Env, caller: string, body: Uint8Array): Reply {
-    const [op, round, version] = one(body, 3), r = targetRow(env, caller, op);
+    const rd = new Reader(body), op = num(rd), round = num(rd), version = num(rd), r = targetRow(env, caller, op);
+    // The copy it speaks of: a source before 0.19 names none.
+    const of = (lo: bigint) => ({ lo, hi: getHi(rd, lo), id: bytes(rd) }), copy = rd.isEmpty() ? undefined : of(num(rd));
     if (!r)
         return textReply(409, 'stale: that change has ended here');
     if ('status' in r)
         return r.status === 404 ? textReply(409, 'stale: no such change here') : r;
+    const thatCopy = !copy || r.sealed === round && r.lo === copy.lo && r.hi === copy.hi && eq(r.lastId, copy.id);
+    if (r.step === 'open' && !thatCopy)
+        return textReply(409, 'other: the range was opened from another copy');
     if (r.step === 'incoming') {
         if (r.sealed === 0n || r.sealed !== round || olderRound(r.round, round))
             return textReply(409, 'not sealed in that round');
+        if (!thatCopy)
+            return textReply(409, "not sealed by that copy's last page");
         transaction(env, false, db => {
             if (db.exec("UPDATE wasmkeep_shard_ranges SET state = 'serving', version = ?1, held = 0 WHERE lo = ?2 AND state = 'incoming'", [version, pt(r.lo)]) !== 1n)
                 corrupt();
@@ -678,8 +745,20 @@ function targetOpen(env: Env, caller: string, body: Uint8Array): Reply {
         env.setAlarm(now);
     return textReply(200, 'open');
 }
+/** Deletes a batch of an unopened copy; true once none is left. The first one
+ * marks the copy (a target's `cancel`) and takes its seal: with rows missing it
+ * takes no page and opens for nobody, a repair included, until it is emptied. */
+function deleteBatch(db: Db, store: Store, c: Config, r: ChangeRow): boolean {
+    const batch = Math.max(c.cleanRows, 1), n = store.deleteRange(db, r.lo, r.hi, batch);
+    if (n > 0n && !r.cancel) {
+        r.cancel = true;
+        r.sealed = 0n;
+        saveChange(db, r);
+    }
+    return n < BigInt(batch);
+}
 function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
-    const batch = Math.max(c.cleanRows, 1), op = one(body)[0];
+    const op = one(body)[0];
     let r = targetRow(env, caller, op);
     // Ended here: a retry answers once that end is in the bucket, as the first
     // call does, or the source would end a change a restored target still holds.
@@ -693,7 +772,8 @@ function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uin
     if (r) {
         if (r.step === 'open')
             return textReply(409, 'open: an opened range is never dropped');
-        if (store.deleteRange(env, r.lo, r.hi, batch) === BigInt(batch))
+        const row = r;
+        if (!transaction(env, false, db => deleteBatch(db, store, c, row)))
             return { status: 200, body: u64s(0n) };
     }
     const row = r;
@@ -708,7 +788,7 @@ function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uin
  * starts again; answers 1 once done. A target with no row for the change
  * has nothing to empty. Never an opened range. */
 function targetReset(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
-    const batch = Math.max(c.cleanRows, 1), rd = new Reader(body), op = num(rd);
+    const rd = new Reader(body), op = num(rd);
     // The source's new round, after the `op`, from 0.17 (#686).
     const round = rd.u64() ?? 0n;
     let r = targetRow(env, caller, op);
@@ -732,8 +812,9 @@ function targetReset(env: Env, store: Store, c: Config, caller: string, body: Ui
         // old copy, nor an empty range under the old round.
         const row = r;
         const emptied = transaction(env, false, db => {
-            if (store.deleteRange(db, row.lo, row.hi, batch) === BigInt(batch))
+            if (!deleteBatch(db, store, c, row))
                 return false;
+            row.cancel = false;
             row.have = 0n;
             row.cursor = new Uint8Array();
             row.lastId = new Uint8Array();
