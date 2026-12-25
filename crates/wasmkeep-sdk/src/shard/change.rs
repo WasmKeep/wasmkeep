@@ -389,9 +389,16 @@ pub(crate) fn load(db: &mut dyn Db) -> Result<Option<ChangeRow>, Error> {
         _ => return Err(corrupt()),
     };
     let request = blob(r.get(2)).unwrap_or_default();
-    let (request, copy) = match side {
-        Side::Source => (request, CopyMark::default()),
-        Side::Target => (Vec::new(), CopyMark::decode(&request)?),
+    let cancel = n(23).ok_or_else(corrupt)? != 0;
+    let (request, copy, cancel) = match side {
+        Side::Source => (request, CopyMark::default(), cancel),
+        Side::Target => {
+            // The TypeScript classes of 0.19.1 and later mark a copy that is
+            // being emptied in this column, which only a source uses here.
+            let mut copy = CopyMark::decode(&request)?;
+            copy.emptying |= cancel;
+            (Vec::new(), copy, false)
+        }
     };
     Ok(Some(ChangeRow {
         side,
@@ -419,7 +426,7 @@ pub(crate) fn load(db: &mut dyn Db) -> Result<Option<ChangeRow>, Error> {
         retry_at: n(20).ok_or_else(corrupt)?,
         backoff: n(21).ok_or_else(corrupt)?,
         version: n(22),
-        cancel: n(23).ok_or_else(corrupt)? != 0,
+        cancel,
         reopenings: n(24).ok_or_else(corrupt)?,
         pages: n(25).ok_or_else(corrupt)?,
         started: n(26).ok_or_else(corrupt)?,

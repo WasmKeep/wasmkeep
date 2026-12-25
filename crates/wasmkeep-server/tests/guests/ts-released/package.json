@@ -1,0 +1,17 @@
+{
+  "name": "wasmkeep-test-ts-released",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "sdk-0.18.7": "npm:@wasmkeep/sdk@0.18.7",
+    "sdk-0.19.0": "npm:@wasmkeep/sdk@0.19.0"
+  },
+  "overrides": {
+    "@bytecodealliance/jco-std": {
+      "minimatch": "11.0.10"
+    }
+  }
+}

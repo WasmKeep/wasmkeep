@@ -90,6 +90,9 @@ same with 64 KiB and with 1 MiB.
 | `wk_self_address()` | This actor's `wk_address` (`tenant`, `class_name`, `name`; NUL-terminated, kept for the instance's life) |
 | `wk_blobs_put`, `wk_blobs_get`, `wk_blobs_head`, `wk_blobs_delete`, `wk_blobs_list`, `wk_blobs_list_all`, `wk_blobs_link_download`, `wk_blobs_link_upload` | [Files](../../docs/files.md); on failure `wk_error_kind()` is `conflict`, `unavailable`, ... |
 | `wk_pg_query`, `wk_pg_exec`, `wk_pg_batch`, `wk_pg_begin` (`wk_pg_tx_query`, `wk_pg_tx_exec`, `wk_pg_commit`, `wk_pg_rollback`, `wk_pg_close`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app ([`wasmkeep_connect.h`](wasmkeep_connect.h)); on failure `wk_pg_last_error()` has the SQLSTATE and says if a retry is safe |
+| `wk_mysql_query`, `wk_mysql_exec`, `wk_mysql_batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk_mysql_last_error()` |
+| `wk_redis_command`, `wk_redis_pipeline`, `wk_redis_atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `wk_redis_reply`, a tree of values |
+| `wk_nats_publish`, `wk_nats_publish_to_stream`, `wk_nats_request` | [NATS](../../docs/connect-nats.md), the same way; `wk_nats_last_error()` |
 | `wk_flush()` | Returns once everything committed so far is durable; false on failure (then `wk_error_kind()`) |
 | `wk_delete_self()`, `wk_delete_self_durable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (false on failure) |
 | `wk_now_ms()` | |
@@ -179,10 +182,12 @@ It needs `wit-bindgen` to generate the C declarations.
 The callers of the aggregation tree
 ([ADR 0047](../../docs/adr/0047-aggregation-trees-on-the-directory.md)) and
 the sharded map ([ADR 0049](../../docs/adr/0049-sharding-on-the-directory.md)),
-whose node classes stay Rust or TypeScript: `wk_directory` (a map's
+whose classes are a release's components or Rust (maps), Rust or TypeScript (trees): `wk_directory` (a map's
 lookup), `wk_aggregate` (adds, reads, setup, list, stats), `wk_kv_map` (the
 key-value calls on a sharded map) and `wk_shard_admin` (setup, split,
-merge, boundary moves, status, check, repair and the keeper's policy). The
+merge, boundary moves, status, check, repair and the keeper's policy); and
+`wk_room` (`wk_room_publish`, `wk_room_history`, `wk_room_history_json`), the
+client of a [big room](../../docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream). The
 wire, routes, retries and errors are the Go SDK's; results that hold
 memory have a `_free` function.
 
@@ -198,7 +203,7 @@ if (!wk_kv_map_put(&users, wk_str("user:42"), wk_str("Ada"), &version, &err))
 The guide is [Key-value and queues](../../docs/kv-and-queues.md#c). Its
 `test/run.sh` runs the shared vector files
 ([`conformance/patterns`](../../conformance/patterns/README.md)) the
-callers use: `directory/point`, `aggregate/{client,shape,wire,batch}`
+callers use: `directory/point`, `broadcast/unicode`, `aggregate/{client,shape,wire,batch}`
 and `shard/{check,client,repair,report,shape,wire}`. It does not read the
 other files (the nodes' apply, flush, send, page, step and policy
 decisions), so the policy bounds, the report formatter's buffers, routing

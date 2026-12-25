@@ -32,6 +32,7 @@ node of the app carries transactions across calls.
 
 from typing import Optional, Sequence
 
+from ._connect import missing
 from .pg import Param, PgError, Rows, _host, _rows, _to_wire
 
 # As in wasmkeep/__init__.py: these exist only inside a component.
@@ -45,10 +46,7 @@ except ModuleNotFoundError as _missing:
 
     _pg = _tx = _Outside()
 except ImportError as _narrow:
-    raise ImportError(
-        "wasmkeep: this component was built without transactions: import wasmkeep.pg_transactions "
-        "by its name in the app's own modules, where `python -m wasmkeep build` sees it"
-    ) from _narrow
+    raise missing("pg_transactions", "transactions") from _narrow
 
 __all__ = ["Transaction", "begin"]
 

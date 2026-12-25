@@ -94,6 +94,9 @@ class Built(unittest.TestCase):
         self.assertEqual(self._imports_of("pass"), [])
         self.assertEqual(self._imports_of("from wasmkeep import blobs"), ["blobs"])
         self.assertEqual(self._imports_of("import wasmkeep.pg"), ["postgres", "types"])
+        self.assertEqual(self._imports_of("from wasmkeep import mysql"), ["mysql", "types"])
+        self.assertEqual(self._imports_of("from wasmkeep import redis"), ["redis", "types"])
+        self.assertEqual(self._imports_of("from wasmkeep import nats"), ["nats", "types"])
         self.assertEqual(
             self._imports_of("from wasmkeep import pg_transactions"), ["postgres", "postgres-transactions", "types"]
         )

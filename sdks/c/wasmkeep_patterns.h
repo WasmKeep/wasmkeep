@@ -1,6 +1,7 @@
 /* The scaling patterns' callers, for C: a directory's lookups (ADR 0040),
  * the aggregation tree's client (ADR 0047), the key-value API on a
- * sharded map and the map's admin (ADR 0049). wasmkeep.h includes this
+ * sharded map and the map's admin (ADR 0049), and a big room's client
+ * (ADR 0040). wasmkeep.h includes this
  * header; the code is in wasmkeep_patterns.c.
  *
  *   static wk_kv_map users;
@@ -107,6 +108,99 @@ bool wk_directory_entries(const wk_directory *d, wk_directory_map *out, wk_direc
 /* The entry p falls in, as a map of that one entry whose version is the
  * map's. Free *out. */
 bool wk_directory_lookup(const wk_directory *d, uint64_t p, wk_directory_map *out, wk_directory_error *err);
+
+/* ------------------------------------------------------------------- room */
+
+/* The client of a big room (ADR 0040): one ordered stream for more sockets than
+ * one actor holds. The room, its pusher, edges, relays and directory are classes
+ * in Rust or TypeScript; this publishes into a room and reads its history. A
+ * browser joins through a front, which is Rust or TypeScript.
+ *
+ *   wk_room lobby = wk_room_client("room/lobby");
+ *   // Keyed by the caller's request: published again after a failure, it is
+ *   // kept once.
+ *   wk_room_publish_message m = {.body = wk_str("hello"), .id = wk_str(key), .has_id = true};
+ *   wk_room_position at;
+ *   wk_room_error err;
+ *   if (!wk_room_publish(&lobby, &m, 1, &at, &err)) return wk_reply(503, "%s\n", err.message);
+ */
+
+/* A place in the ordered stream: its epoch and its number. */
+typedef struct wk_room_position {
+  uint64_t e, n;
+} wk_room_position;
+
+/* An epoch and the number before its first. */
+typedef struct wk_room_epoch {
+  uint64_t e, base;
+} wk_room_epoch;
+
+/* The room refused (`status`: 400 an invalid request, 503 it could not); with
+ * status 0 its answer cannot be read (`called`), or the call got no answer. */
+typedef struct wk_room_error {
+  uint16_t status;
+  bool called;
+  char message[512];
+} wk_room_error;
+
+/* Reaches one room (`class/name`, borrowed). `pusher` (borrowed) is its pusher's
+ * address; NULL: the class `pusher` with the room's name (`room/lobby` has
+ * `pusher/lobby`). Authorize what you publish first: the room takes it as it is.
+ * Never call it from an edge or a relay. */
+typedef struct wk_room {
+  const char *address, *pusher;
+} wk_room;
+wk_room wk_room_client(const char *address);
+
+/* A message to publish: UTF-8, at most 64 KiB, and an id of at most 64 bytes. A
+ * room that still holds a message with this id keeps that one, and answers its
+ * position. */
+typedef struct wk_room_publish_message {
+  wk_bytes body, id;
+  bool has_id;
+} wk_room_publish_message;
+
+/* Publishes 1 to 64 messages (at most 256 KiB in all), in order and together;
+ * out[i] is the position of messages[i]. After a failure they may be published:
+ * only messages with an id can be published again and be kept once. */
+bool wk_room_publish(const wk_room *room, const wk_room_publish_message *messages, size_t count, wk_room_position *out,
+                     wk_room_error *err);
+
+/* A message of the room; `at` is when it was published (ms since the Unix
+ * epoch). Its strings are NUL-terminated and live until the page is freed. */
+typedef struct wk_room_message {
+  wk_room_position position;
+  uint64_t at;
+  bool has_id;
+  wk_bytes id, body;
+} wk_room_message;
+
+/* A page of the room's messages. Free with wk_room_history_free. */
+typedef struct wk_room_history_page {
+  wk_room_position head; /* the room's last position */
+  bool has_lost;         /* numbers of the reader's epoch above lost.base were lost */
+  wk_room_epoch lost;
+  bool has_reset; /* the room no longer holds all after the reader's position: the page starts here, at the oldest */
+  wk_room_position reset;
+  bool more; /* there is more after this page */
+  wk_room_message *messages;
+  size_t count;
+  void *mem_; /* private */
+} wk_room_history_page;
+void wk_room_history_free(wk_room_history_page *h);
+
+/* The messages after `after` ({1, 0}: from the first), or the `last` ones (with
+ * `after` NULL; -1: none asked): at most `limit` (1 to 2,000) and 256 KiB. With
+ * neither, the room's head and no message. */
+bool wk_room_history(const wk_room *room, const wk_room_position *after, uint32_t limit, int64_t last,
+                     wk_room_history_page *out, wk_room_error *err);
+
+/* The page after a position (NULL: the head alone) as the JSON that
+ * `@wasmkeep/sdk/room-client` reads in a browser, in out->body, to answer unread:
+ * the room renders it, at most `limit` messages, 256, and about 64 KiB of bodies.
+ * Free with wk_call_response_free. */
+bool wk_room_history_json(const wk_room *room, const wk_room_position *after, uint32_t limit, wk_call_response *out,
+                          wk_room_error *err);
 
 /* -------------------------------------------------------------- aggregate */
 

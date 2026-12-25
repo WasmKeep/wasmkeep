@@ -120,6 +120,9 @@ plain values.
 | `storage.delete_self_durable()` | Deletes this actor now; returns once the delete is durable (raises `SqlError`) |
 | `wasmkeep.blobs` (imported by name) | [Files](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/files.md): `put` (`content_type=`, `if_absent=`, `if_match=`), `get`, `head`, `delete`, `list`, `list_all`, `link_download`, `link_upload`; they raise `BlobError` (`kind`, `detail`) |
 | `wasmkeep.pg`, `wasmkeep.pg_transactions` (imported by name) | [PostgreSQL](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/connect-postgres.md) through a connection of the app: `query`, `exec`, `batch`; `begin` (a `Transaction`, also a `with` block). They raise `PgError` (`kind`, `sqlstate`, `unknown_outcome`, `safe_to_retry`) |
+| `wasmkeep.mysql` (imported by name) | [MySQL and MariaDB](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/connect-mysql.md), the same way: `query`, `exec` (a `Changed`, with the `AUTO_INCREMENT` value), `batch`; `MysqlError` has `code` |
+| `wasmkeep.redis` (imported by name) | [Redis and Valkey](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/connect-redis.md), the same way: `command`, `pipeline`, `atomic`, `text`; they raise `RedisError` |
+| `wasmkeep.nats` (imported by name) | [NATS](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/connect-nats.md), the same way: `publish`, `publish_to_stream`, `request`; they raise `NatsError` |
 | `storage.flush()` | Returns once everything committed so far is durable (raises `SqlError`) |
 | `alarms.set(at_ms)`, `alarms.get()`, `alarms.clear()` | The actor's single alarm, in ms since the Unix epoch |
 | `env.get(name, default=None)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/reference/api.md#interface-env)), or `default` |
@@ -254,7 +257,7 @@ limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.19.0/e
 ## Aggregation trees and sharded maps
 
 The callers of the scaling patterns (ADR 0047, ADR 0049). The
-node classes stay Rust or TypeScript; these speak their frozen `v1` wire,
+classes are a release's components or Rust (maps), Rust or TypeScript (trees); these speak their frozen `v1` wire,
 and their tests read the shared vectors in
 [`conformance/patterns`](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/conformance/patterns/README.md)
 ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/kv-and-queues.md#python)).
@@ -265,6 +268,7 @@ and their tests read the shared vectors in
 | `aggregate` | `Client(tree, route=)`: `add`, `add_durable`, `read`, `list`, `setup`, `stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
 | `kv` | `MapClient(class, map, route=, retry_for_ms=)`: `get`, `put`, `put_with`, `compare_and_set`, `delete`, `delete_if`, `list`. A shard's refusal is followed (the hint once, then the map) for `retry_for_ms`, then `KvError` "closed"; a failed call is never resent |
 | `shard` | `Admin(class, map)`: `setup`, `split`, `merge`, `move_boundary`, `summary`, `source`, `sizes`, `status`, `cancel`, `check`, `repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
+| `room` | `Client(address)`: `publish`, `history`, `history_json`: the client of a [big room](https://github.com/WasmKeep/wasmkeep/blob/v0.19.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream) |
 
 See [`examples/py-sharded-kv`](https://github.com/WasmKeep/wasmkeep/tree/v0.19.0/examples/py-sharded-kv).
 

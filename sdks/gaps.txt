@@ -13,14 +13,12 @@
 # closed fails too: take it away with the change that closes it.
 
 gap file-streams #1073 TypeScript, Python, Go, C and Zig: files read and written as streams
-gap connectors #1070 Python, Go, C and Zig: MySQL, Redis and NATS
-gap rooms #1071 Python, Go, C and Zig: the client of a big room
 gap map-operator #1072 Python, Go, C and Zig: `advice`, `clear_aside` and the repair of 0.19 of a sharded map
 gap compares-rows not-planned a repair compares the rows that a map would leave behind, so it has no need to refuse them
-gap pattern-classes not-planned the classes that serve a pattern have one implementation, in Rust
+gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients
 
-vectors rooms go,python,c broadcast/history broadcast/pull broadcast/push broadcast/unicode broadcast/wake
 vectors map-operator go,python,c shard/advice shard/aside shard/older-map shard/repair-019
 vectors compares-rows rust,typescript shard/repair-behind
+vectors pattern-classes go,python,c broadcast/history broadcast/pull broadcast/push broadcast/wake
 vectors pattern-classes go,python,c aggregate/apply aggregate/flush aggregate/send directory/note shard/incarnation shard/page shard/policy shard/step
 vectors pattern-classes typescript directory/note shard/incarnation

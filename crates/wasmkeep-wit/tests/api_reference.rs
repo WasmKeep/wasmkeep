@@ -22,8 +22,7 @@ use wit_parser::{
 /// listed here (and implemented in the SDKs). `gap:NAME`: that SDK does not
 /// have it, for the reason of that gap in `sdks/gaps.txt`.
 const SDK_NAMES: &[(&str, [&str; 6])] = &[
-    // Connectors (ADR 0032): Rust and TypeScript first (`@wasmkeep/sdk/pg`,
-    // `@wasmkeep/sdk/redis`).
+    // Connectors (ADR 0032), each in a module of its own.
     (
         "connect/postgres.query",
         [
@@ -62,10 +61,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "redis::command",
             "redis.command",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "redis.command",
+            "redis.Command",
+            "wk_redis_command",
+            "wk.redis.command",
         ],
     ),
     (
@@ -73,10 +72,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "redis::pipeline",
             "redis.pipeline",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "redis.pipeline",
+            "redis.Pipeline",
+            "wk_redis_pipeline",
+            "wk.redis.pipeline",
         ],
     ),
     (
@@ -84,10 +83,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "redis::atomic",
             "redis.atomic",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "redis.atomic",
+            "redis.Atomic",
+            "wk_redis_atomic",
+            "wk.redis.atomic",
         ],
     ),
     // PostgreSQL transactions across calls (ADR 0032, section 6).
@@ -152,10 +151,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "mysql::query",
             "mysql.query",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "mysql.query",
+            "mysql.Query",
+            "wk_mysql_query",
+            "wk.mysql.query",
         ],
     ),
     (
@@ -163,10 +162,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "mysql::exec",
             "mysql.exec",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "mysql.exec",
+            "mysql.Exec",
+            "wk_mysql_exec",
+            "wk.mysql.exec",
         ],
     ),
     (
@@ -174,10 +173,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "mysql::batch",
             "mysql.batch",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "mysql.batch",
+            "mysql.Batch",
+            "wk_mysql_batch",
+            "wk.mysql.batch",
         ],
     ),
     (
@@ -185,10 +184,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "nats::publish",
             "nats.publish",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "nats.publish, nats.publish_to_stream",
+            "nats.Publish, nats.PublishToStream",
+            "wk_nats_publish, wk_nats_publish_to_stream",
+            "wk.nats.publish, wk.nats.publishToStream",
         ],
     ),
     (
@@ -196,10 +195,10 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
         [
             "nats::request",
             "nats.request",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
-            "gap:connectors",
+            "nats.request",
+            "nats.Request",
+            "wk_nats_request",
+            "wk.nats.request",
         ],
     ),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
@@ -986,7 +985,7 @@ fn every_name_is_in_its_sdk() {
         let mut text = String::new();
         source(&repository().join(directory), extension, &mut text);
         if *directory == "sdks/go/wasmkeep" {
-            for package in ["blobs", "pg"] {
+            for package in ["blobs", "pg", "mysql", "redis", "nats"] {
                 source(
                     &repository().join("sdks/go").join(package),
                     extension,

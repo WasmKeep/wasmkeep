@@ -1082,7 +1082,7 @@ One command: `["SET", "k", "v", "NX"]`.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::command` | `redis.command` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `redis::command` | `redis.command` | `redis.command` | `redis.Command` | `wk_redis_command` | `wk.redis.command` |
 
 ### `pipeline`
 
@@ -1097,7 +1097,7 @@ call before anything is sent.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::pipeline` | `redis.pipeline` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `redis::pipeline` | `redis.pipeline` | `redis.pipeline` | `redis.Pipeline` | `wk_redis_pipeline` | `wk.redis.pipeline` |
 
 ### `atomic`
 
@@ -1117,7 +1117,7 @@ the whole block ran or none of it did, never a part.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `redis::atomic` | `redis.atomic` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `redis::atomic` | `redis.atomic` | `redis.atomic` | `redis.Atomic` | `wk_redis_atomic` | `wk.redis.atomic` |
 
 ## Interface `connect/mysql`
 
@@ -1227,7 +1227,7 @@ One statement that returns rows, on a pooled connection.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::query` | `mysql.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `mysql::query` | `mysql.query` | `mysql.query` | `mysql.Query` | `wk_mysql_query` | `wk.mysql.query` |
 
 ### `exec`
 
@@ -1239,7 +1239,7 @@ One statement that returns no rows.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::exec` | `mysql.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `mysql::exec` | `mysql.exec` | `mysql.exec` | `mysql.Exec` | `wk_mysql_exec` | `wk.mysql.exec` |
 
 ### `batch`
 
@@ -1252,7 +1252,7 @@ between them: all kept, or none. One outcome per statement.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `mysql::batch` | `mysql.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `mysql::batch` | `mysql.batch` | `mysql.batch` | `mysql.Batch` | `wk_mysql_batch` | `wk.mysql.batch` |
 
 ## Interface `connect/nats`
 
@@ -1333,7 +1333,7 @@ payload is `too-large`, and not sent.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `nats::publish` | `nats.publish` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `nats::publish` | `nats.publish` | `nats.publish, nats.publish_to_stream` | `nats.Publish, nats.PublishToStream` | `wk_nats_publish, wk_nats_publish_to_stream` | `wk.nats.publish, wk.nats.publishToStream` |
 
 ### `request`
 
@@ -1346,7 +1346,7 @@ for the first reply under the timeout (`timeout` if none came).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `nats::request` | `nats.request` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1070) |
+| `nats::request` | `nats.request` | `nats.request` | `nats.Request` | `wk_nats_request` | `wk.nats.request` |
 
 ## Also available
 

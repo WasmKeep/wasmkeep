@@ -14,7 +14,12 @@
 //!   (`INSERT IGNORE`), sleeping SLEEP ms on the server between two
 //!   inserts of K's two halves; answers the outcomes
 //!
+//! - `GET /mysql/QUESTION?TABLE`: what every SDK's client must answer alike
+//!   ([`langs`])
+//!
 //! Every error answers `error: ` and its `Debug` form.
+
+mod langs;
 
 use wasmkeep_sdk::Actor;
 use wasmkeep_sdk::front::bindings::wasmkeep::connect::mysql::{
@@ -163,7 +168,10 @@ impl http::Guest for MysqlActor {
                     Err(e) => error(&e),
                 }
             }
-            _ => "unknown route".to_owned(),
+            _ => match path.strip_prefix("/mysql/") {
+                Some(question) => langs::answer(question, full.split_once('?').map_or("", |q| q.1)),
+                None => "unknown route".to_owned(),
+            },
         };
         http::respond(out, 200, "text/plain", format!("{answer}\n").as_bytes());
     }

@@ -12,7 +12,8 @@
  *
  * /sdk/... is the behaviour script of every SDK (script.c), and /files/...,
  * /info/..., /all, /page, /link/... and /upload-link/... are the files routes
- * of every SDK (files.c); /pg/... its PostgreSQL questions (pg.c). */
+ * of every SDK (files.c); /pg/..., /mysql/..., /redis/... and /nats/... the
+ * connectors' questions (pg.c, mysql.c, redis.c, nats.c); /room/... a big room's (room.c). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,6 +110,14 @@ static void line(text *t, wk_http_response *r) {
 wk_response script(wk_request *req, const char *route, const char *url);
 bool files(wk_request *req, const char *query, wk_response *out);
 wk_response pg(const char *question, const char *table);
+wk_response mysql(const char *question, const char *table);
+wk_response redis(const char *question, const char *key);
+wk_response nats(const char *question, const char *name);
+wk_response room(const char *question, const char *name);
+static const struct {
+  const char *route;
+  wk_response (*answer)(const char *question, const char *table);
+} connectors[] = {{"/pg/", pg}, {"/mysql/", mysql}, {"/redis/", redis}, {"/nats/", nats}, {"/room/", room}};
 
 wk_response wk_fetch(wk_request *req) {
   const char *q = strchr(req->path, '?');
@@ -120,9 +129,11 @@ wk_response wk_fetch(wk_request *req) {
     free(route);
     return r;
   }
-  if (strncmp(req->path, "/pg/", 4) == 0) {
-    char *question = decode(req->path + 4, path_len - 4);
-    wk_response r = pg(question, query);
+  for (size_t i = 0; i < sizeof connectors / sizeof *connectors; i++) {
+    size_t n = strlen(connectors[i].route);
+    if (strncmp(req->path, connectors[i].route, n) != 0) continue;
+    char *question = decode(req->path + n, path_len - n);
+    wk_response r = connectors[i].answer(question, query);
     free(question);
     return r;
   }

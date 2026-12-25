@@ -9,7 +9,12 @@
 //! - `POST /request`: answers `reply PAYLOAD` and one ` Name=Value` per
 //!   header of the reply
 //!
+//! - `GET /nats/QUESTION?NAME`: what every SDK's client must answer alike
+//!   ([`langs`])
+//!
 //! Every error answers `error: ` and its `Debug` form.
+
+mod langs;
 
 use wasmkeep_sdk::Actor;
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
@@ -103,7 +108,10 @@ impl http::Guest for NatsActor {
                     Err(e) => format!("error: {e:?}"),
                 }
             }
-            _ => "unknown route".to_owned(),
+            _ => match path.strip_prefix("/nats/") {
+                Some(question) => langs::answer(question, full.split_once('?').map_or("", |q| q.1)),
+                None => "unknown route".to_owned(),
+            },
         };
         http::respond(out, 200, "text/plain", format!("{answer}\n").as_bytes());
     }

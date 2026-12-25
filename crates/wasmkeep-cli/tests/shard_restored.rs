@@ -299,7 +299,9 @@ async fn a_split_whose_source_is_put_back_before_the_commit_ends_by_itself() {
 /// The shards and the keeper run the TypeScript SDK, which knows nothing of ADR
 /// 0058, and the operator's calls the Rust one. One shard is put back to before a
 /// split: the repair ends as before, the rows that the map gives another shard
-/// aside, and the operator is told that nobody compared them.
+/// aside, and the operator is told that nobody compared them. Then the class is
+/// deployed as the Rust component: it serves the same rows, keeps those aside,
+/// and changes the map.
 ///
 /// Needs the TypeScript guest built (crates/wasmkeep-server/tests/guests/ts-fetch,
 /// `npm ci && npm run build`); skipped otherwise, or failed with
@@ -317,7 +319,7 @@ async fn typescript_shards_are_repaired_as_before() {
         eprintln!("{} is not built; skipped", kv.display());
         return;
     }
-    let shop = Shop::deployed_with(kv).await;
+    let mut shop = Shop::deployed_with(kv).await;
     let mut a = shop.node("a");
     a.until("POST", "admin/setup", "").await;
     for n in 0..16 {
@@ -361,11 +363,42 @@ async fn typescript_shards_are_repaired_as_before() {
     shop.seen("kv/users.0", ranges, upper, 60).await;
     // The hold lifted; the half that the other shard serves was not put back.
     shop.deploy(false);
-    let mut new = 0;
+    let mut rows = Vec::new();
     for n in 0..16 {
         let value = b.until("GET", &format!("kv/key-{n}"), "").await;
-        new += u32::from(value == "new");
         assert!(["new", "old"].contains(&value.as_str()), "{value}");
+        rows.push(value);
     }
+    let new = rows.iter().filter(|value| *value == "new").count();
     assert!(new > 0 && new < 16, "{new}");
+
+    shop.kv = component("kv");
+    shop.deploy(false);
+    // A table that only the Rust class makes.
+    let own = "SELECT 'own: ' || own FROM wasmkeep_shard_life";
+    let begun = Instant::now();
+    while !shop.sql("kv/users.0", own).contains("own: ") {
+        b.until("GET", "kv/key-0", "").await;
+        b.until("GET", "kv?prefix=key", "").await;
+        assert!(
+            begun.elapsed().as_secs() < 90,
+            "the class is still the old one"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    for (n, value) in rows.iter().enumerate() {
+        assert_eq!(&b.until("GET", &format!("kv/key-{n}"), "").await, value);
+    }
+    shop.seen("kv/users.0", ranges, upper, 10).await;
+    let check = b.until("POST", "admin/check?highest=1", "").await;
+    assert!(check.contains("aside 0 8000000000000000-max"), "{check}");
+    b.until("POST", &format!("admin/split?lo=0&at={}", HALF / 2), "")
+        .await;
+    let entries = "SELECT 'entries: ' || count(*) FROM wasmkeep_directory_entries";
+    shop.seen("directory/shard:users", entries, "entries: 3", 60)
+        .await;
+    for (n, value) in rows.iter().enumerate() {
+        assert_eq!(&b.until("GET", &format!("kv/key-{n}"), "").await, value);
+    }
+    shop.seen("kv/users.0", ranges, upper, 10).await;
 }

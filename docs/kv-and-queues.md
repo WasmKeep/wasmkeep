@@ -107,7 +107,8 @@ use wasmkeep_sdk::directory::Directory;
 wasmkeep_sdk::export!(Directory);
 ```
 
-Then, from any other actor:
+No Rust toolchain is needed: from 0.20 a release carries both classes
+[as components](#the-map-without-a-rust-toolchain). Then, from any other actor:
 
 ```rust
 use wasmkeep_sdk::{directory::Keep, kv, shard::Admin};
@@ -150,19 +151,18 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   shards under one version.
 - **Lists** cover each serving range once, but are not a snapshot across
   shards.
-- **TypeScript** has the same store and client: `kv.defineMapped()` for
-  the class, `kv.Client.onMap("kv", "users")` and `new shard.Admin("kv",
-  "users")`, with versions and hash points as `bigint`
-  ([the TypeScript SDK](../sdks/typescript/README.md)).
+- **TypeScript** calls a map: `kv.Client.onMap("kv", "users")` and `new
+  shard.Admin("kv", "users")`, with versions and hash points as `bigint`
+  ([the TypeScript SDK](../sdks/typescript/README.md)). Its own class of the
+  store, `kv.defineMapped()`, is deprecated in 0.20 and goes in 0.21:
+  [use the components](#from-the-typescript-classes-to-the-components).
 - **Go** calls a map: `kv.NewMap("kv", "users", ...)` and
-  `shard.NewAdmin("kv", "users", ...)` ([Go](#go)). The classes stay Rust
-  or TypeScript.
+  `shard.NewAdmin("kv", "users", ...)` ([Go](#go)).
 - **Python** calls a map: `kv.MapClient("kv", "users")` and
-  `shard.Admin("kv", "users")` ([Python](#python)). The classes stay Rust
-  or TypeScript.
+  `shard.Admin("kv", "users")` ([Python](#python)).
 - **C and Zig** call a map: `wk_kv_map_client("kv", "users")`
   and `wk_shard_admin_of("kv", "users")` ([C](#c)), `wk.kv.MapClient` and
-  `wk.shard.Admin` ([Zig](#zig)). The classes stay Rust or TypeScript.
+  `wk.shard.Admin` ([Zig](#zig)).
 - **Versions**: from 0.16 the map's wire (`wasmkeep-shard/v1/`) is frozen,
   so shards and callers built from different SDK releases work together
   and can be rebuilt in any order
@@ -196,6 +196,116 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   not confirm a keeper of 0.19 that was put back, and says so.
 - **After restoring an app with a sharded store, hold the map and run `check`**
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+
+#### The map without a Rust toolchain
+
+From 0.20 a release carries the two classes, built from
+[`examples/sharded-kv`](../examples/sharded-kv): `sharded-kv.wasm` (the shards
+and their keeper) and `directory.wasm` (the published map). They are signed like
+its other files, and the notices of the libraries in them are in
+`THIRD_PARTY_NOTICES-components.txt`.
+
+```bash
+# $v: the version of your wasmkeep binary, 0.20.0 or later
+for f in sharded-kv.wasm directory.wasm; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
+done
+```
+
+Name them in the app's [`wasmkeep.toml`](project-file.md), beside your own class,
+in whatever language that is:
+
+```toml
+[classes.kv]
+component = "sharded-kv.wasm"
+access = "internal"
+
+[classes.directory]
+component = "directory.wasm"
+access = "internal"
+
+[classes.app]
+component = "app.wasm"
+access = "open"
+```
+
+Without the file, the same for one node is `wasmkeep serve --actor
+kv=sharded-kv.wasm --actor directory=directory.wasm --actor app=app.wasm --access
+kv=internal --access directory=internal`. **In TypeScript**
+([`examples/ts-sharded-kv`](../examples/ts-sharded-kv)):
+
+```ts
+import { defineActor, kv, shard } from "@wasmkeep/sdk";
+
+const users = kv.Client.onMap("kv", "users").route({ kind: "shape", count: 2 });
+const admin = new shard.Admin("kv", "users");
+
+export default defineActor({
+  fetch(req) {
+    if (req.path === "/setup") return `${admin.setup(2)} shards\n`; // once; again if it says that it is not built
+    const version = users.put("user:42", "Ada");                    // a bigint, once durable
+    users.compareAndSet("user:42", version, "Ada L.");
+    return new TextDecoder().decode(users.get("user:42")?.value);
+  },
+});
+```
+
+**In Go** ([`examples/go-sharded-kv`](../examples/go-sharded-kv)):
+
+```go
+var (
+	users = kv.NewMap("kv", "users", wasmkeep.Actors).Route(shard.Shape(2))
+	admin = shard.NewAdmin("kv", "users", wasmkeep.Caller)
+)
+
+func fetch(req *wasmkeep.Request) wasmkeep.Response {
+	if req.Path == "/setup" { // once; again if it says that it is not built
+		if _, err := admin.Setup(2); err != nil {
+			return wasmkeep.Text(503, err.Error())
+		}
+	}
+	if _, err := users.Put("user:42", []byte("Ada")); err != nil {
+		return wasmkeep.Text(503, err.Error())
+	}
+	return wasmkeep.Text(200, "saved\n")
+}
+```
+
+Both examples have the whole of it: keys, listings, splits, merges, the policy,
+`check` and `repair`. [Python](../examples/py-sharded-kv),
+[C](../examples/c-sharded-kv) and [Zig](../examples/zig-sharded-kv) have one too.
+
+What you choose, and where:
+
+| | |
+| --- | --- |
+| The classes' names | Any. The store's is the first argument of the client and of `Admin`; the directory's is `directory`, or what `with_directory_class` says (`directoryClass`, `withDirectoryClass` in TypeScript), in the client and in `Admin` alike |
+| Maps | Any number in one class: the map's name is the second argument |
+| Shards | `setup(n)`, then splits and merges, by hand or by the policy of `admin.auto`. A key's place is a hash of it, the same in every SDK; it cannot be chosen |
+| Who may call | `access = "internal"`: every actor of the app, nobody from outside. The components have no narrower rule |
+| Holding a map after a restore | `WASMKEEP_SHARD_HOLD=users` in the store class's configuration (`config`) |
+| Limits | Keys up to 1 KiB, values up to 16 MiB less 64 KiB, 4,096 ranges in a map |
+| Not to be chosen | How a change copies: pages of up to 4,096 rows and 1 MiB, and at most 5 s with the moving range closed before it opens again |
+
+A class of your own around the store (another rule for callers, other tables, other
+sizes of a change) is still written with the Rust SDK: `kv::mapped`.
+
+#### From the TypeScript classes to the components
+
+A map whose store and directory are the TypeScript SDK's `kv.defineMapped()` and
+`directory.define()` moves by one deploy: give the classes of the same names the
+components, both in the same deploy. The rows, their versions, the ranges set aside
+and the map stay as they are, and a split or a merge in progress goes on where it was.
+This is tested with maps written by 0.18.7 and 0.19.0, stopped at each step of a split
+and of a merge. Your app's calls do not change.
+
+- **Both classes, not one.** With the store alone in Rust, a change that has begun
+  ends, but a new one waits for a directory of 0.19 (`old-directory`).
+- **`allow` and `config` of `kv.defineMapped`** have no counterpart in the component
+  (the table above). A class that needs them is written with the Rust SDK.
+- **The way back is not tested.** Take a [backup](deploy/backup-and-restore.md) first.
+- **The directory of an aggregation tree or of a big room** (`directory.define()`) is
+  `directory.wasm` too; the tree's and the room's own classes stay in TypeScript.
 
 ## Queues
 
@@ -280,8 +390,9 @@ dead messages; `Client::dead_letters` lists the dead ones with the reason.
 For queues and a store with a fixed shard count, the TypeScript SDK
 (`@wasmkeep/sdk`) has the **client side** only: the
 `kv` client, the `queue` client and `queue.handleDelivery` for push
-consumers. (The class of a [store on a map](#a-store-on-a-map-preview) can be
-written in TypeScript.) The shard and queue classes stay Rust: deploy them as the
+consumers. For a [store on a
+map](#the-map-without-a-rust-toolchain) too, use the client and the components of a
+release. The shard and queue classes stay Rust: deploy them as the
 components from [`examples/jobs`](../examples/jobs), `kv`
 ([`examples/jobs/kv`](../examples/jobs/kv), the SDK's ready-made shard)
 and `queue` ([`examples/jobs/queue`](../examples/jobs/queue), or your own
@@ -413,8 +524,8 @@ with these differences:
   retries the whole batch with its backoff.
 
 The Python SDK also calls a [store on a map](#a-store-on-a-map-preview)
-and an aggregation tree, whose classes stay Rust or TypeScript: deploy
-those, and call them from Python. `kv.MapClient` is the mapped client,
+and an aggregation tree. Deploy the map's classes [from a release](#the-map-without-a-rust-toolchain)
+and the tree's in Rust or TypeScript, and call them from Python. `kv.MapClient` is the mapped client,
 `shard.Admin` the operator's calls, `directory.Client` reads a map, and
 `aggregate.Client` adds to a tree
 ([`examples/py-sharded-kv`](../examples/py-sharded-kv)):
@@ -520,8 +631,8 @@ The names and semantics follow the Rust ones (`GetFresh`,
   with plain `go test`.
 
 The Go SDK also calls a [store on a map](#a-store-on-a-map-preview)
-and an aggregation tree, whose classes stay Rust or TypeScript: deploy
-those, and call them from Go. `kv.NewMap` is the mapped client,
+and an aggregation tree. Deploy the map's classes [from a release](#the-map-without-a-rust-toolchain)
+and the tree's in Rust or TypeScript, and call them from Go. `kv.NewMap` is the mapped client,
 `shard.NewAdmin` the operator's calls, `directory.New` reads a map, and
 `aggregate.New` adds to a tree
 ([`examples/go-page-views`](../examples/go-page-views)):
@@ -631,8 +742,8 @@ differences:
 jobs app's `etag`).
 
 The C SDK also calls a [store on a map](#a-store-on-a-map-preview)
-and an aggregation tree (declared in `wasmkeep_patterns.h`), whose classes
-stay Rust or TypeScript: `wk_kv_map` is the mapped client, `wk_shard_admin`
+and an aggregation tree (declared in `wasmkeep_patterns.h`), deployed as
+[a release's components](#the-map-without-a-rust-toolchain) and Rust or TypeScript classes: `wk_kv_map` is the mapped client, `wk_shard_admin`
 the operator's calls, `wk_directory` reads a map, and `wk_aggregate` adds
 to a tree ([`examples/c-sharded-kv`](../examples/c-sharded-kv)):
 

@@ -3430,3 +3430,155 @@ bool wk_shard_admin_auto_off(const wk_shard_admin *a, wk_shard_auto_status *out,
   free(w.ptr);
   return ok;
 }
+
+/* ---------------------------------------------------------------- room */
+
+#define ROOM_PREFIX "/wasmkeep-room/v1/"
+
+wk_room wk_room_client(const char *address) {
+  wk_room r = {address, NULL};
+  return r;
+}
+
+static bool room_fail(wk_room_error *err, uint16_t status, bool called, const char *message) {
+  if (!err) return false;
+  err->status = status;
+  err->called = called;
+  if (status) snprintf(err->message, sizeof err->message, "room answered %u", (unsigned)status);
+  else snprintf(err->message, sizeof err->message, "%s", message);
+  return false;
+}
+
+/* The room's answer cannot be read. */
+static bool room_bad(wk_room_error *err) { return room_fail(err, 0, true, "invalid room protocol"); }
+
+/* One call to the room; its 200 body in *r (free it). Takes the request. */
+static bool room_do(const wk_room *room, const char *op, wk_writer *w, wk_call_response *r, wk_room_error *err) {
+  char path[64], failure[512];
+  snprintf(path, sizeof path, ROOM_PREFIX "%s", op);
+  bool ok = call(room->address, "POST", path, NULL, 0, w->ptr, w->len, r, failure, sizeof failure);
+  free(w->ptr);
+  if (!ok) return room_fail(err, 0, false, failure);
+  if (r->status == 200) return true;
+  room_fail(err, r->status, true, NULL);
+  wk_call_response_free(r);
+  return false;
+}
+
+/* A number of at most `most`. */
+static uint64_t rd_most(rd *r, uint64_t most) {
+  uint64_t v = rd_num(r);
+  if (v > most) r->bad = true;
+  return r->bad ? 0 : v;
+}
+
+static wk_room_position rd_position(rd *r) {
+  wk_room_position p;
+  p.e = rd_num(r);
+  p.n = rd_num(r);
+  return p;
+}
+
+static void put_after(wk_writer *w, const wk_room_position *after) {
+  wk_write_u64(w, after ? 1 : 0);
+  if (after) {
+    wk_write_u64(w, after->e);
+    wk_write_u64(w, after->n);
+  }
+}
+
+/* The pusher went idle and asks for a poke (ADR 0040, section 13). One that
+ * fails three times is ignored: its own alarm (at most 60 s) covers it. */
+static void room_poke(const wk_room *room) {
+  const char *slash = strchr(room->address, '/');
+  char *pusher = format("%s%s", room->pusher ? "" : "pusher/",
+                        room->pusher ? room->pusher : slash ? slash + 1 : room->address);
+  wk_writer w = {0};
+  wk_write_u64(&w, 1);
+  bool done = false;
+  for (int i = 0; i < 3 && !done; i++) {
+    char failure[512];
+    wk_call_response r;
+    if (!call(pusher, "POST", "/wasmkeep-pusher/v1/poke", NULL, 0, w.ptr, w.len, &r, failure, sizeof failure)) continue;
+    done = r.status == 200;
+    wk_call_response_free(&r);
+  }
+  free(w.ptr);
+  free(pusher);
+}
+
+bool wk_room_publish(const wk_room *room, const wk_room_publish_message *messages, size_t count, wk_room_position *out,
+                     wk_room_error *err) {
+  wk_writer w = {0};
+  wk_write_u64(&w, count);
+  for (size_t i = 0; i < count; i++) {
+    wk_write_u64(&w, messages[i].has_id ? 1 : 0);
+    if (messages[i].has_id) wk_write_bytes(&w, messages[i].id.ptr, messages[i].id.len);
+    wk_write_bytes(&w, messages[i].body.ptr, messages[i].body.len);
+  }
+  wk_call_response r;
+  if (!room_do(room, "publish", &w, &r, err)) return false;
+  rd b = rd_of(r.body.ptr, r.body.len, NULL);
+  /* The room answers one position per message. */
+  bool ok = rd_num(&b) == count;
+  for (size_t i = 0; ok && i < count; i++) out[i] = rd_position(&b);
+  /* A 0.6.0 room answers no poke field. */
+  bool poke = ok && !wk_reader_empty(&b.r) && rd_most(&b, 1) == 1;
+  ok = ok && !b.bad && wk_reader_empty(&b.r);
+  wk_call_response_free(&r);
+  if (!ok) return room_bad(err);
+  if (poke) room_poke(room);
+  return true;
+}
+
+void wk_room_history_free(wk_room_history_page *h) {
+  mem_free(&h->mem_);
+  memset(h, 0, sizeof *h);
+}
+
+bool wk_room_history(const wk_room *room, const wk_room_position *after, uint32_t limit, int64_t last,
+                     wk_room_history_page *out, wk_room_error *err) {
+  memset(out, 0, sizeof *out);
+  wk_writer w = {0};
+  put_after(&w, after);
+  wk_write_u64(&w, limit);
+  wk_write_u64(&w, last >= 0 ? 1 : 0);
+  if (last >= 0) wk_write_u64(&w, (uint64_t)last);
+  wk_call_response r;
+  if (!room_do(room, "history", &w, &r, err)) return false;
+  rd b = rd_of(r.body.ptr, r.body.len, &out->mem_);
+  out->head = rd_position(&b);
+  out->has_lost = rd_most(&b, 1) == 1;
+  if (out->has_lost) {
+    out->lost.e = rd_num(&b);
+    out->lost.base = rd_num(&b);
+  }
+  out->has_reset = rd_most(&b, 1) == 1;
+  if (out->has_reset) out->reset = rd_position(&b);
+  out->more = rd_most(&b, 1) == 1;
+  out->count = rd_most(&b, 2000);
+  out->messages = mem_alloc(&out->mem_, sizeof *out->messages * (out->count ? out->count : 1));
+  for (size_t i = 0; !b.bad && i < out->count; i++) {
+    wk_room_message *m = &out->messages[i];
+    m->position = rd_position(&b);
+    m->at = rd_num(&b);
+    m->has_id = rd_most(&b, 1) == 1;
+    if (m->has_id) m->id = rd_bytes(&b);
+    m->body = rd_bytes(&b);
+    if (!wk_utf8_valid(m->id.ptr, m->id.len) || !wk_utf8_valid(m->body.ptr, m->body.len)) b.bad = true;
+  }
+  bool ok = !b.bad && wk_reader_empty(&b.r);
+  wk_call_response_free(&r);
+  if (ok) return true;
+  wk_room_history_free(out);
+  return room_bad(err);
+}
+
+bool wk_room_history_json(const wk_room *room, const wk_room_position *after, uint32_t limit, wk_call_response *out,
+                          wk_room_error *err) {
+  memset(out, 0, sizeof *out);
+  wk_writer w = {0};
+  put_after(&w, after);
+  wk_write_u64(&w, limit);
+  return room_do(room, "history-json", &w, out, err);
+}

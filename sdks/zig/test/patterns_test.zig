@@ -84,12 +84,24 @@ test "a keeper without a policy route reads as off" {
     try std.testing.expectError(error.Refused, admin.autoOff());
 }
 
+test "a room that refuses gives its status" {
+    fake_calls = 0;
+    const lobby = wk.room.Client.init("room/lobby");
+    var out: [1]wk.room.Position = undefined;
+    try std.testing.expectError(error.Refused, lobby.publish(&.{.of("hello", null)}, &out));
+    try std.testing.expectEqualStrings("room answered 404", wk.room.lastError());
+    try std.testing.expectError(error.Refused, lobby.history(.{ .last = 1 }));
+    try std.testing.expectEqual(@as(u16, 404), wk.room.lastStatus());
+    try std.testing.expectEqualStrings("room/lobby", address());
+}
+
 test "every declaration compiles" {
     inline for (.{
-        wk.directory,     wk.directory.Entry, wk.directory.Map, wk.directory.Client,
-        wk.aggregate,     wk.aggregate.Page,  wk.aggregate.Client,
-        wk.shard,         wk.shard.AutoStatus, wk.shard.Status, wk.shard.Report, wk.shard.Admin,
-        wk.kv.MapClient,
+        wk.directory,        wk.directory.Entry, wk.directory.Map,    wk.directory.Client,
+        wk.aggregate,        wk.aggregate.Page,  wk.aggregate.Client, wk.shard,
+        wk.shard.AutoStatus, wk.shard.Status,    wk.shard.Report,     wk.shard.Admin,
+        wk.kv.MapClient,     wk.room,            wk.room.Client,      wk.room.History,
+        wk.room.Json,        wk.room.Publish,
     }) |T| std.testing.refAllDecls(T);
 }
 

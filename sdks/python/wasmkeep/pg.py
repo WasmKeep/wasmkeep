@@ -39,9 +39,10 @@ that does is deployed only once every node of the app carries connectors.
 import json as _json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, List, Optional, Sequence, Union
 
-from . import Err
+from ._connect import Rows, connect_error, describe, missing
+from ._connect import host as _call
 
 # As in wasmkeep/__init__.py: these exist only inside a component.
 try:
@@ -53,10 +54,7 @@ except ModuleNotFoundError as _missing:
 
     _pg = _Outside()
 except ImportError as _narrow:
-    raise ImportError(
-        "wasmkeep: this component was built without PostgreSQL: import wasmkeep.pg "
-        "by its name in the app's own modules, where `python -m wasmkeep build` sees it"
-    ) from _narrow
+    raise missing("pg", "PostgreSQL") from _narrow
 
 __all__ = [
     "PG_ERROR_KINDS",
@@ -112,45 +110,6 @@ class Column:
 
     name: str
     type_oid: int
-
-
-@dataclass(frozen=True)
-class Rows:
-    """The rows of a query: the columns, then one list of values per row, in
-    column order."""
-
-    columns: List[Column]
-    rows: List[List[PgValue]]
-
-    def __len__(self) -> int:
-        return len(self.rows)
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def column(self, name: str) -> Optional[int]:
-        """The index of the first column of this name, or None."""
-        for i, c in enumerate(self.columns):
-            if c.name == name:
-                return i
-        return None
-
-    def get(self, row: int, name: str) -> PgValue:
-        """The value at `row` in the first column named `name`; None too when
-        there is no such row or column."""
-        i = self.column(name)
-        return None if i is None or not 0 <= row < len(self.rows) else self.rows[row][i]
-
-    def objects(self) -> List[Dict[str, PgValue]]:
-        """The rows as dicts by column name (a repeated name keeps its first
-        value, as `get` does)."""
-        out = []
-        for row in self.rows:
-            o: Dict[str, PgValue] = {}
-            for c, v in zip(self.columns, row):
-                o.setdefault(c.name, v)
-            out.append(o)
-        return out
 
 
 @dataclass(frozen=True)
@@ -223,17 +182,7 @@ def _describe(kind, detail, kept, sqlstate, statement):
         return "timeout: the call may have run"
     if kind == "too-large":
         return "too large: the statement may have run" if kept else "too large: nothing of the batch was kept"
-    words = {"not-allowed": "not allowed", "unknown-outcome": "unknown outcome"}.get(kind, kind)
-    return f"{words}: {detail}" if detail else words
-
-
-_CONNECT_KINDS = {
-    "ConnectError_NotAllowed": "not-allowed",
-    "ConnectError_Unavailable": "unavailable",
-    "ConnectError_Timeout": "timeout",
-    "ConnectError_UnknownOutcome": "unknown-outcome",
-    "ConnectError_TooLarge": "too-large",
-}
+    return describe(kind, detail)
 
 
 def _lifted(e, call: str) -> PgError:
@@ -242,38 +191,13 @@ def _lifted(e, call: str) -> PgError:
     if type(e).__name__ == "Error_Sql":
         s = e.value
         return PgError("sql", s.message, sqlstate=s.sqlstate, statement=s.statement, sql_detail=s.detail)
-    c = e.value
-    kind = _CONNECT_KINDS.get(type(c).__name__, "unknown-outcome")
+    kind, detail = connect_error(e.value)
     unknown = kind in ("timeout", "unknown-outcome") or (kind == "too-large" and call in ("query", "exec"))
-    return PgError(kind, getattr(c, "value", ""), unknown)
+    return PgError(kind, detail, unknown)
 
 
 def _host(call: str, f, *args):
-    try:
-        return f(*args)
-    except Err as e:
-        raise _lifted(e.value, call) from None
-
-
-_CASES = {
-    "null": "Value_Null",
-    "boolean": "Value_Boolean",
-    "int16": "Value_Int16",
-    "int32": "Value_Int32",
-    "int64": "Value_Int64",
-    "float32": "Value_Float32",
-    "float64": "Value_Float64",
-    "text": "Value_Text",
-    "bytea": "Value_Bytea",
-    "numeric": "Value_Numeric",
-    "uuid": "Value_Uuid",
-    "json": "Value_Json",
-    "date": "Value_Date",
-    "time": "Value_Time",
-    "timestamp": "Value_Timestamp",
-    "timestamptz": "Value_Timestamptz",
-    "other": "Value_Other",
-}
+    return _call(_lifted, call, f, *args)
 
 
 def _typed(v: Param) -> Value:
@@ -298,7 +222,7 @@ def _typed(v: Param) -> Value:
 
 def _to_wire(v: Param):
     t = _typed(v)
-    case = getattr(_pg, _CASES[t.tag])
+    case = getattr(_pg, "Value_" + t.tag.capitalize())
     return case() if t.tag == "null" else case(t.val)
 
 

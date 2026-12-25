@@ -69,6 +69,9 @@ of 0.57 MB, measured with huge pages on).
 | `wk.setHeader(&response, name, value)` | Adds a header to a response |
 | `wk.blobs`: `put`, `get`, `head`, `delete`, `list`, `listAll`, `linkDownload`, `linkUpload` | [Files](../../docs/files.md); `error.Conflict`, `error.Unavailable`, ... |
 | `wk.pg`: `query`, `exec`, `batch`, `begin` (a `Transaction`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app; `error.Sql`, `error.Timeout`, ... and `wk.pg.lastFailure()`, with the SQLSTATE and if a retry is safe. Add the C SDK's `wasmkeep_connect.c` to the build |
+| `wk.mysql`: `query`, `exec`, `batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk.mysql.lastFailure()` has the error number |
+| `wk.redis`: `command`, `pipeline`, `atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `Reply`, whose `value()` has `text`, `int`, `at`, ... |
+| `wk.nats`: `publish`, `publishToStream`, `request` | [NATS](../../docs/connect-nats.md), the same way; `wk.nats.lastFailure()` |
 | `wk.flush()` | Returns once everything committed so far is durable; `error.Sql` |
 | `wk.deleteSelf()`, `wk.deleteSelfDurable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (`error.Sql`) |
 | `wk.nowMs()` | |
@@ -140,7 +143,7 @@ wrap the C SDK's callers of the aggregation tree
 ([ADR 0047](https://github.com/WasmKeep/wasmkeep/blob/main/docs/adr/0047-aggregation-trees-on-the-directory.md))
 and the sharded map
 ([ADR 0049](https://github.com/WasmKeep/wasmkeep/blob/main/docs/adr/0049-sharding-on-the-directory.md)),
-whose node classes stay Rust or TypeScript:
+whose classes are a release's components or Rust (maps), Rust or TypeScript (trees):
 
 ```zig
 const admin = wk.shard.Admin.init("kv", "users");
@@ -155,6 +158,9 @@ try views.add("10.0.0.7", &.{.{ .series = "total", .amount = 1 }});
 ```
 
 The guide is [Key-value and queues](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#zig).
+
+`wk.room.Client` publishes into a [big room](https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
+and reads its history: `publish`, `history`, `historyJson`.
 
 ## Workflows
 

@@ -306,9 +306,15 @@ fn a_drop_sent_before_a_restore_never_empties_a_copy_about_to_open() {
 /// where it knew of a sealed copy: the copy is opened with no row missing.
 #[test]
 fn a_source_put_back_to_before_half_a_drop_opens_no_copy_with_rows_missing() {
-    half_a_drop(true);
+    half_a_drop(true, false);
 }
-fn half_a_drop(said: bool) {
+/// The same, the target's class having been the TypeScript one until then, which
+/// marks such a copy in another column.
+#[test]
+fn half_a_drop_of_the_typescript_class_is_still_one() {
+    half_a_drop(true, true);
+}
+fn half_a_drop(said: bool, typescript: bool) {
     let config = Config {
         clean_rows: 1,
         ..Settings::Default.config()
@@ -351,6 +357,15 @@ fn half_a_drop(said: bool) {
     r.w.fire(&source);
     let held = r.w.held_by(&target).len();
     assert!(held > 0 && held < keys.len(), "half a drop: {held}");
+    if typescript {
+        let as_it_leaves_it = "UPDATE wasmkeep_shard_change SET request = x'', cancel = 1, sealed = 0 WHERE role = 'target'";
+        let mut ctx = r.w.ctx(&target, true);
+        assert_eq!(ctx.exec(as_it_leaves_it, &[]), Ok(1));
+        ctx.flush().unwrap();
+        drop(ctx);
+        let row = r.w.change_row(&target).unwrap();
+        assert!(row.copy.emptying && !row.cancel);
+    }
     r.w.put_back(&source, &before);
     r.w.faults(false);
     for _ in 0..200 {

@@ -149,6 +149,9 @@ line at the release's version; it fails while the line still names
 | `Self()` | This actor's `Address` (`Tenant`, `Class`, `Name`) |
 | `blobs` (package `sdks/go/blobs`) | [Files](../../docs/files.md): `Put` (`ContentType`, `IfAbsent`, `IfMatch`), `Get`, `Head`, `Delete`, `List`, `ListAll`, `LinkDownload`, `LinkUpload`; a `*blobs.Error`, or `errors.Is(err, blobs.ErrConflict)` |
 | `pg` (package `sdks/go/pg`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app: `Query`, `Exec`, `Batch`, `Begin` (a `*Transaction`), each with a `...With(Options)`; a `*pg.Error` with `SQLState`, `UnknownOutcome` and `SafeToRetry()` |
+| `mysql` (package `sdks/go/mysql`) | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way: `Query`, `Exec` (a `Changed`, with the `AUTO_INCREMENT` value), `Batch`; a `*mysql.Error` with `Code` |
+| `redis` (package `sdks/go/redis`) | [Redis and Valkey](../../docs/connect-redis.md), the same way: `Command`, `Pipeline`, `Atomic`, `Text`; a `*redis.Error` |
+| `nats` (package `sdks/go/nats`) | [NATS](../../docs/connect-nats.md), the same way: `Publish`, `PublishToStream`, `Request`; a `*nats.Error` |
 | `Flush()` | Returns once everything committed so far is durable, or a `*SQLError` |
 | `DeleteSelf()`, `DeleteSelfDurable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (a `*SQLError` if not) |
 | `NowMs()` | |
@@ -218,7 +221,7 @@ their tests run on the host against a fake one.
 ## Aggregation trees and sharded maps
 
 The callers of the scaling patterns (ADR 0047, ADR 0049). The
-node classes stay Rust or TypeScript; these speak their frozen `v1` wire,
+classes are a release's components or Rust (maps), Rust or TypeScript (trees); these speak their frozen `v1` wire,
 and their tests read the shared vectors in
 [`conformance/patterns`](../../conformance/patterns/README.md).
 
@@ -228,6 +231,7 @@ and their tests read the shared vectors in
 | `aggregate` | `aggregate.New(tree, headerCaller)`: `Add`, `AddDurable`, `Read`, `List`, `Setup`, `Stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
 | `kv` | `kv.NewMap(class, map, wasmkeep.Actors)`: `Get`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`; `Route`, `RetryFor`. A shard's refusal is followed (the hint once, then the map) for `RetryFor`, then `kv.ErrClosed`; a failed call is never resent |
 | `shard` | `shard.NewAdmin(class, map, caller)`: `Setup`, `Split`, `Merge`, `MoveBoundary`, `Summary`, `Source`, `Sizes`, `Status`, `Cancel`, `Check`, `Repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
+| `room` | `room.New(address, caller)`: `Publish`, `History`, `HistoryJSON`: the client of a [big room](../../docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream) |
 
 See [examples/go-page-views](../../examples/go-page-views).
 

@@ -1,31 +1,14 @@
 /* `GET /pg/<question>?<table>`: what every SDK's PostgreSQL client must answer
  * alike (../pg-actor/src/langs.rs is the Rust one;
  * crates/wasmkeep-server/tests/connect_langs.rs asks). */
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-#include "wasmkeep.h"
-
-typedef struct said {
-  char text[2048];
-  size_t len;
-} said;
-
-__attribute__((format(printf, 2, 3))) static void say(said *s, const char *fmt, ...) {
-  va_list args;
-  va_start(args, fmt);
-  int n = vsnprintf(s->text + s->len, sizeof s->text - s->len, fmt, args);
-  va_end(args);
-  if (n < 0 || (size_t)n >= sizeof s->text - s->len) abort();
-  s->len += (size_t)n;
-}
+#include "said.h"
 
 static void say_failed(said *s) {
   wk_pg_error e = wk_pg_last_error();
-  say(s, "%s %s %s %s: %s", wk_error_kind(), e.sqlstate[0] ? e.sqlstate : "-", e.unknown_outcome ? "yes" : "no",
-      e.safe_to_retry ? "yes" : "no", wk_error());
+  say(s, "%s %s %s %s: %s", wk_error_kind(), e.sqlstate[0] ? e.sqlstate : "-", yes(e.unknown_outcome),
+      yes(e.safe_to_retry), wk_error());
 }
 
 static void say_cell(said *s, wk_pg_value v) {
@@ -38,9 +21,7 @@ static void say_cell(said *s, wk_pg_value v) {
     case WK_PG_TIMESTAMPTZ: say(s, "%lld", (long long)v.as.integer); break;
     case WK_PG_FLOAT32:
     case WK_PG_FLOAT64: say(s, "%g", v.as.real); break;
-    case WK_PG_BYTEA:
-      for (size_t i = 0; i < v.as.text.len; i++) say(s, "%02x", (unsigned char)v.as.text.ptr[i]);
-      break;
+    case WK_PG_BYTEA: say_hex(s, v.as.text); break;
     default: say(s, "%.*s", (int)v.as.text.len, v.as.text.ptr); break;
   }
 }

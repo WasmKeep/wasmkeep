@@ -1,0 +1,41 @@
+# Sharded key-value, in Go
+
+A [key-value store on a map](../../docs/kv-and-queues.md#a-store-on-a-map-preview)
+whose app is written in Go, with
+the [Go SDK](../../sdks/go)'s `kv.NewMap` and `shard.NewAdmin`. The map's shards, their keeper
+and its directory are ready components that a release carries: you need no Rust
+toolchain. The app's routes are listed at the top of [`main.go`](main.go).
+
+Build the app, and fetch the two components (`$v` is the version of your
+`wasmkeep`, 0.20.0 or later):
+
+```bash
+cd examples/go-sharded-kv
+./build.sh   # writes app.wasm
+for f in sharded-kv.wasm directory.wasm; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
+done
+wasmkeep serve --project .   # wasmkeep.toml names the three classes
+```
+
+From a clone, build them instead: `cargo build --release --target wasm32-wasip2`
+in [`examples/sharded-kv/kv`](../sharded-kv/kv) and
+[`directory`](../sharded-kv/directory), then copy `sharded_kv_kv.wasm` here as
+`sharded-kv.wasm` and `sharded_kv_directory.wasm` as `directory.wasm`.
+
+In another terminal:
+
+```bash
+A=localhost:8080/actor/app/main
+curl -X POST "$A/admin/setup?n=2"                # 2: the map has two shards
+curl -X PUT $A/kv/user:42 -d Ada                 # the version
+curl $A/kv/user:42                               # Ada
+curl -X POST "$A/admin/split?lo=0&at=4611686018427387904"   # the change's number
+curl $A/admin/status                             # idle 3, then each shard's rows
+curl -X POST $A/admin/auto                       # from now on it splits and merges by size
+```
+
+A key request that a shard refuses (the key moved, or its range is moving) was not
+run: the client follows the map and sends it again, for up to 10 s. A failed call is
+never sent again. The admin routes are open here: put the app's own access check in
+front of them before exposing it.

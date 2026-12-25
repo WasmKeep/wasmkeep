@@ -287,15 +287,21 @@ export function handleWith(env: Env, dir: Dir, req: ActorRequest, config: Config
     }
     return { ...reply, headers };
 }
+/** @deprecated As `defineMapped`. */
 export interface MappedOptions {
     config?: Partial<Config>;
     allow?: (caller: string) => boolean;
 }
-/** Deploy the same internal class for <map> (keeper) and <map>.<n> (shards). */
+/** Deploy the same internal class for <map> (keeper) and <map>.<n> (shards).
+ *
+ * @deprecated Goes in 0.21: deploy the release's `sharded-kv.wasm` as this class
+ * and `directory.wasm` as the directory's, both in one deploy. They keep the map
+ * and its rows, and the clients stay as they are. */
 export function defineMapped(options: MappedOptions = {}): ActorDefinition {
     const config = { ...defaultConfig, ...options.config };
     return { init: () => initWith(host), alarm: () => onAlarmWith(host, config), fetch: req => handleWith(host, hostDir, req, config, options.allow) };
 }
+/** @deprecated As `defineMapped`. */
 export const mapped = { init: () => initWith(host), onAlarm: () => onAlarmWith(host, defaultConfig), handle: (req: ActorRequest) => handleWith(host, hostDir, req), initWith, onAlarmWith, handleWith, keyRequest, keyRequestWith, listRequest };
 function unhex(s: string): Uint8Array | undefined { if (s.length % 2 || /[^0-9a-fA-F]/.test(s))
     return; return Uint8Array.from(s.match(/../g) ?? [], b => parseInt(b, 16)); }

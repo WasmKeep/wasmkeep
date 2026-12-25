@@ -83,6 +83,38 @@ const ack = nats.publishToStream("events", "orders.created", JSON.stringify({ id
 const reply = nats.request("events", "pricing.quote", "sku-1");
 ```
 
+Python (`wasmkeep.nats`), Go (the package `sdks/go/nats`), C and Zig (with the C
+SDK's `wasmkeep_connect.c` in the build):
+
+```python
+from wasmkeep import nats
+
+nats.publish("events", "orders.created", b'{"id":42}')
+ack = nats.publish_to_stream("events", "orders.created", b'{"id":42}', headers={"Nats-Msg-Id": key})
+price = nats.request("events", "pricing.quote", "sku-1").text()
+```
+
+```go
+err := nats.Publish("events", "orders.created", body)
+ack, err := nats.PublishToStream("events", "orders.created", body, nats.Header{"Nats-Msg-Id", key})
+reply, err := nats.Request("events", "pricing.quote", []byte("sku-1"))
+```
+
+```c
+wk_nats_options once = {.headers = &(wk_header){"Nats-Msg-Id", key}, .header_count = 1};
+wk_nats_ack ack;
+if (!wk_nats_publish_to_stream(&ack, "events", "orders.created", body, len, &once)) return wk_reply(503, "%s\n", wk_error());
+wk_nats_ack_free(&ack);
+```
+
+```zig
+var reply = try wk.nats.request("events", "pricing.quote", "sku-1", .{});
+defer reply.deinit();
+```
+
+One contract test asks every SDK the same questions of a real `nats-server`, and
+holds each answer against Rust's.
+
 - **`publish`** sends the message and a `PING`, and returns at the
   server's `PONG`: the server has the message. That says nothing of a
   JetStream stream: the node does not ask the server whether a subject

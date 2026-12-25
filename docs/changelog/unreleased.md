@@ -51,10 +51,22 @@
 
 ### Added
 
-- **Python, Go, C and Zig reach PostgreSQL** through a connection of the app, as Rust and TypeScript do:
-  `wasmkeep.pg` and `wasmkeep.pg_transactions`, the package `sdks/go/pg`, `wk_pg_*`, `wk.pg`. Statements,
-  batches and transactions across calls, with the same values, error kinds and texts
-  ([PostgreSQL](../connect-postgres.md#call-it),
+- **A sharded map needs no Rust toolchain.** A release carries its two classes as components:
+  `sharded-kv.wasm` (the shards and their keeper) and `directory.wasm`, signed like the others. An app in
+  TypeScript, Go, Python, C or Zig names them in `wasmkeep.toml`
+  ([how](../kv-and-queues.md#the-map-without-a-rust-toolchain)); `examples/ts-sharded-kv` and
+  `examples/go-sharded-kv` are new.
+- **Python, Go, C and Zig are clients of a big room,** as Rust and TypeScript are: publish into it, read its
+  history, and get the page a browser reads (`wasmkeep.room`, `sdks/go/room`, `wk_room_*`, `wk.room`). The
+  room's classes and the front stay Rust or TypeScript
+  ([big rooms](../designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
+- **Python, Go, C and Zig reach PostgreSQL, MySQL, Redis and NATS** through a connection of the app, as
+  Rust and TypeScript do, with the same values, error kinds and texts: `wasmkeep.pg` (and
+  `wasmkeep.pg_transactions`), `wasmkeep.mysql`, `wasmkeep.redis`, `wasmkeep.nats`; the packages
+  `sdks/go/pg`, `mysql`, `redis`, `nats`; `wk_pg_*`, `wk_mysql_*`, `wk_redis_*`, `wk_nats_*`; `wk.pg`,
+  `wk.mysql`, `wk.redis`, `wk.nats`
+  ([PostgreSQL](../connect-postgres.md#call-it), [MySQL](../connect-mysql.md#call-it),
+  [Redis](../connect-redis.md#call-it), [NATS](../connect-nats.md#call-it),
   [#1070](https://github.com/WasmKeep/wasmkeep/issues/1070)). In C and Zig, add `wasmkeep_connect.c` to the
   build.
 - **Python, Go, C and Zig keep files** (`wasmkeep.blobs`, the package `sdks/go/blobs`, `wk_blobs_*`,
@@ -81,6 +93,12 @@
 
 ### Changed
 
+- **The server side of a sharded map is deprecated in TypeScript, and goes in 0.21:** `kv.defineMapped`,
+  `kv.mapped`, `directory.define`, `directory.init`, `directory.handle` and the functions of `shard` for a
+  shard class. Deploy `sharded-kv.wasm` and `directory.wasm` as classes of the same names, both in one
+  deploy: they keep the rows and the map, and go on with a split or a merge in progress. `kv.Client` and
+  `shard.Admin` stay
+  ([from the TypeScript classes](../kv-and-queues.md#from-the-typescript-classes-to-the-components)).
 ### Fixed
 
 - A Zig handler that returned an error sent its name to the caller and logged nothing. The answer is
