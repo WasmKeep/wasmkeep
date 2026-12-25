@@ -198,7 +198,7 @@ impl Caller {
         let write = write(options)?;
         let blobs = self.blobs()?;
         self.may_write()?;
-        let r = blobs.put(&self.ns, &key, body, write).await;
+        let r = blobs.put(&self.ns, &key, body, write, &self.gate).await;
         self.acknowledged(r)
     }
 
@@ -335,7 +335,7 @@ impl Caller {
             }
             let spooled = entry.spool.finish().await?;
             let r = blobs
-                .commit(&self.ns, &entry.key, spooled, entry.write)
+                .commit(&self.ns, &entry.key, spooled, entry.write, &self.gate)
                 .await;
             self.acknowledged(r)
         };

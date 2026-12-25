@@ -105,3 +105,7 @@ Two things about `wasmkeep actor restore` are not fixed in 0.18:
   by it for as long as it took. The limit is now read again right before each delete.
   An actor kept for this is counted in `wasmkeep_expiry_kept_total` under `limit`.
   Since 0.5.0.
+- **A write of an actor's file no longer goes over a newer one after the actor moved.**
+  After a 5xx, the bucket client sent the write again for up to three minutes, also once
+  another node had the actor, and could put the older content back. The write is now
+  given up at the end of the node's lease, and answers `unavailable`. Since 0.6.0.

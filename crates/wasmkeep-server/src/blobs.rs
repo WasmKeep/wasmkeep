@@ -372,6 +372,7 @@ impl Blobs {
         key: &str,
         body: Vec<u8>,
         write: Write,
+        gate: &host::Gate,
     ) -> Result<BlobInfo, BlobError> {
         let n = body.len() as u64;
         let r = if n > MAX_BUFFERED {
@@ -380,7 +381,7 @@ impl Blobs {
             Err(e)
         } else {
             match &self.backend {
-                Backend::Bucket(b) => b.put(ns, key, body.into(), &write).await,
+                Backend::Bucket(b) => b.put(ns, key, body.into(), &write, gate).await,
                 Backend::Disk(d) => d.put(ns, key, body, write).await,
                 Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
             }
@@ -487,12 +488,13 @@ impl Blobs {
         key: &str,
         spooled: streams::Spooled,
         write: Write,
+        gate: &host::Gate,
     ) -> Result<BlobInfo, BlobError> {
         let r = if let Err(e) = self.quota() {
             Err(e)
         } else {
             match &self.backend {
-                Backend::Bucket(b) => b.commit(ns, key, spooled, &write).await,
+                Backend::Bucket(b) => b.commit(ns, key, spooled, &write, gate).await,
                 Backend::Disk(d) => d.commit(ns, key, spooled, write).await,
                 Backend::Off(why) => Err(BlobError::Unavailable(why.clone())),
             }
