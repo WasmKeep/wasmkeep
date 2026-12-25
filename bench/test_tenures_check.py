@@ -21,6 +21,10 @@ def iso(at):
     return tenures_check.datetime.datetime.fromtimestamp(at, tenures_check.datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def lease(node, state, instance, written, seen, complete=False):
+    return {"node": node, "at_ms": seen, "before_ms": seen - 300, "state": state, "instance": instance, "written_at_ms": written, "complete": complete}
+
+
 def cell(run):
     """Every actor on node a, killed after 1,000 s; two writes before, one after."""
     for name in ("logs", "read/bucket1", "read/bucket2", "read/nodes/a", "read/nodes/b", "read/nodes/c"):
@@ -54,13 +58,24 @@ def cell(run):
             (run / "read" / folder / class_).mkdir()
             (run / "read" / folder / class_ / "f0.txt").write_text("durable 0\nplain 3\nfired 0\n")
     (run / "node-a.log").write_text("2027-01-15T08:00:00Z WARN replication failed; giving the actor up app=kill/main actor=t/f0 reason=an upload was interrupted\n")
+    # Node a is killed and follows itself 15.1 s after its last lease; b stops completely.
+    ms = KILL * 1000
+    leases = [lease("a", "live", "aaaa", ms, ms + 200), lease("a", "live", "cccc", ms + 15100, ms + 15300)]
+    for node in ("b", "held-b"):
+        leases += [lease(node, "released", "bbbb", ms + 3000, ms + 5000, True), lease(node, "live", "dddd", ms + 7000, ms + 7100)]
+    (run / "leases.jsonl").write_text("".join(json.dumps(x) + "\n" for x in leases))
+    with open(run / "node-a.log", "a") as log:
+        log.write(f"{iso(KILL + 0.076)} INFO no other process runs node id a: ready to take actors\n")
+        log.write(f"{iso(KILL + 2)} INFO checking that no other process runs node id a; ready in about 13 s wait_ms=13000\n")
+        log.write(f"{iso(KILL + 15.2)} INFO no other process runs node id a: ready to take actors\n")
+    restored.append(f"{iso(KILL + 6)} INFO checking that no other process runs node id b; ready in about 0 s wait_ms=0")
     (run / "node-b.log").write_text("\n".join(restored) + "\n")
     (run / "node-c.log").write_text("")
     for node in "abc":
         (run / f"events-{node}.jsonl").write_text('{"at_ms": 1, "event": "start", "pid": 1}\n')
     (run / "verify.log").write_text("fine\nverify-exit=0\n")
     actions = [("begin", {"action": "kill a"}), ("kill", {"node": "a"}), ("kill done", {"node": "a", "said": "kill 1, exit -9"}),
-               ("start", {"node": "a"}), ("ready", {"node": "a", "seconds": {"kill/main": 16.0}}), ("stop", {"node": "b"}), ("start", {"node": "b"}),
+               ("start", {"node": "a"}), ("ready", {"node": "a", "seconds": {"kill/main": 16.0}}), ("stop", {"node": "b"}), ("stop done", {"node": "b", "said": "stop 2, exit 0"}), ("start", {"node": "b"}),
                ("ready", {"node": "b", "seconds": {"kill/main": 4.0}}), ("end", {"action": "kill a"}),
                ("early", {"nodes": {"a": {"read": 0}, "b": {"read": 9, "used": 8}, "c": "TimeoutError"}})]
     (run / "actions.jsonl").write_text("".join(json.dumps({"at_ms": (KILL + n) * 1000, "what": w, **more}) + "\n" for n, (w, more) in enumerate(actions)))
@@ -134,19 +149,28 @@ class TenuresCheck(unittest.TestCase):
         failed, _ = self.judged(("node-b.log", "ledgerh/a5 generation=2 head=Some(3) segments=40", "ledgerh/a5 generation=2 head=Some(3) segments=129"))
         self.assertEqual(failed, ["peer-held, segments to replay"])
 
-    def test_a_start_that_waited(self):
-        failed, _ = self.judged(("actions.jsonl", "4.0", "15.2"))
+    def test_a_lease_taken_too_early(self):
+        gate = ["no lease taken before the one before it ran out"]
+        # By the bucket; and by what the node says, though its lease is dated later.
+        failed, _ = self.judged(("leases.jsonl", f'"written_at_ms": {KILL * 1000 + 15100}', f'"written_at_ms": {KILL * 1000 + 14900}'))
+        self.assertEqual(failed, gate)
+        failed, _ = self.judged(("node-a.log", iso(KILL + 15.2), iso(KILL + 9)))
+        self.assertEqual(failed, gate)
+        # A write of the killed process that lands late moves the date.
+        late = json.dumps(lease("a", "live", "aaaa", KILL * 1000 + 900, KILL * 1000 + 6000))
+        failed, _ = self.judged(("leases.jsonl", '{"node": "a", "at_ms": ' + str(KILL * 1000 + 15300), late + '\n{"node": "a", "at_ms": ' + str(KILL * 1000 + 15300)))
+        self.assertEqual(failed, gate)
+
+    def test_a_start_that_waited_for_nothing(self):
+        failed, _ = self.judged(("node-b.log", "wait_ms=0", "wait_ms=9000"))
         self.assertEqual(failed, ["a start after a complete stop waits for nothing"])
 
-    def test_a_stop_that_was_not_complete(self):
-        said = f'{iso(KILL + 5)} INFO the stop was not complete: a node started again waits\n'
-        failed, void = self.judged(("node-b.log", "INFO wasmkeep", said + "INFO wasmkeep"), ("actions.jsonl", "4.0", "15.2"))
-        self.assertEqual((failed, void), ([], ["starts right after a complete stop"]))
-        waits = ["a start at once after a kill, or a stop that was not complete, waits"]
-        failed, _ = self.judged(("node-b.log", "INFO wasmkeep", said + "INFO wasmkeep"))
-        self.assertEqual(failed, waits)
-        failed, _ = self.judged(("actions.jsonl", "16.0", "2.0"))
-        self.assertEqual(failed, waits)
+    def test_no_complete_stop_or_nobody_looking_makes_the_cell_void(self):
+        stop = json.dumps(lease("b", "released", "bbbb", KILL * 1000 + 3000, KILL * 1000 + 5000, True))
+        failed, void = self.judged(("leases.jsonl", stop, stop.replace("true", "false")))
+        self.assertEqual((failed, void), (["no lease taken before the one before it ran out"], ["complete stops"]))
+        _, void = self.judged(("leases.jsonl", f'"before_ms": {KILL * 1000 + 15000}', f'"before_ms": {KILL * 1000 + 9000}'))
+        self.assertEqual(void, ["the leases were read all the time"])
 
     def test_a_ready_node_that_refuses_a_call(self):
         failed, void = self.judged(("calls.jsonl", "200:2", "err:503 signature made before this node started"))

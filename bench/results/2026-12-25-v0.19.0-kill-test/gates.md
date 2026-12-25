@@ -3,7 +3,8 @@
 Written and committed before any run on the servers. They do not change once a run
 has started; a correction to the tools after that is listed in the results with its
 reason. One addition was made while the first cell ran, before any other had begun:
-[a second binary](#a-second-binary), and line 11. What the test must contain is [the plan](../../kill/PLAN.md).
+[a second binary](#a-second-binary), and line 11. And Starts, which failed, runs a
+[second time](#starts-a-second-time) by a corrected line 6; both runs count as listed. What the test must contain is [the plan](../../kill/PLAN.md).
 
 ## What runs
 
@@ -184,6 +185,43 @@ the earlier build said that they were ready after 0.3 and 0.9 s, and refused 158
 sent after that. The second build refused 249 before it said so and none of 1,482 after.
 With a bucket 15 ms away the earlier build took 1.6 s and refused none either, so on the
 servers a pass says that the fault did not show, not that this test would have found it.
+
+## Starts, a second time
+
+The first run of Starts **failed** line 6 and was void for its complete stops, and stays
+listed so. No acknowledged write was missing. What was wrong with the line:
+
+- It counted from the start command. A node waits from the last time its earlier process
+  renewed the lease. When all three nodes stopped together, two of them were down for 10
+  and 15 s before the third had stopped and all were started: they were ready after 5.4
+  and 5.7 s, and the line called that too early.
+- It took the time to ready for the wait. One start that waited for nothing took 11.7 s.
+
+And why only 2 of 14 stops were complete: 1,109 requests to delete old history had no
+answer within 30 s, and after such a request no stop is complete for 40 s. That is a
+finding about 0.19 on such a bucket, and stays in the results.
+
+The second run, decided on after the first and written down before it starts:
+
+- **The same list of stops, kills and starts, the same load, the final binary**, named here
+  before the run.
+- **The default retention**, an hour. The cell is shorter, so no history is deleted in it.
+- **Line 6 anew.** `tenures.py` reads the six node leases in the bucket several times a
+  second and writes down every change. A lease holds the time of its process's last write
+  as live, also after a release, and says whether the stop was complete; the lease of the
+  next process holds the time of its own first write. Both are of the same machine's clock.
+  - (a) After a kill, or a stop that was not complete, the next process takes the lease no
+    sooner than 15 s (ttl and grace) after the last write as live of the one before it.
+    What the node logs as "ready to take actors" counts too, if it is earlier. A write of
+    the dead process that lands late moves that date.
+  - (b) After a complete stop the node waits for nothing: the wait it logs is 0, or what is
+    left of the 2 s after that last write by which two clocks may differ. How long it takes
+    to be ready is reported and not judged.
+  - (c) Void with fewer than 8 of the 14 stops complete, in both apps of the node, or if
+    nobody read a lease for more than 2.5 s around a change of its process.
+- Every other line as before.
+
+The two cells of old tenures had begun with line 6 as it was, and are judged by it.
 
 ## Before the servers
 

@@ -27,7 +27,8 @@ What --do can do, SECONDS after the start:
 
 Just before each action on a node, actors.jsonl gets, for every actor it holds, what
 the bucket has of its history (the snapshots, the oldest and the newest segment, with
-their times). actions.jsonl gets the time of each step. While a node
+their times). actions.jsonl gets the time of each step. leases.jsonl
+gets every change of the six node leases in the bucket, read several times a second. While a node
 starts again, actors on the two others call one on it, until 3 s after it said that it
 is ready: calls.jsonl has what each call was told. (Not where the next step is a kill
 or stop, nor when all three start.) Bucket settings come from
@@ -37,10 +38,12 @@ AWS_*. Standard library only.
 import argparse
 import asyncio
 import concurrent.futures
+import http.client
 import json
 import pathlib
 import re
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -140,6 +143,37 @@ class Load:
 
     async def run(self):
         await asyncio.gather(*(self.ledger(c, i) for c, many in LEDGERS for i in range(many)), *(self.flusher(c, i) for c in FLUSHERS for i in range(FLUSH)))
+
+
+class Leases(threading.Thread):
+    """Follows one node's lease in the bucket: each body that differs from the one
+    before, when it was seen and when the read before that ended."""
+
+    def __init__(self, args, node, writing):
+        super().__init__(daemon=True)
+        self.args, self.node, self.writing = args, node, writing
+
+    def run(self):
+        bucket, _, prefix = self.args.bucket.removeprefix("s3://").partition("/")
+        store, last, before = None, None, None
+        while True:
+            try:
+                store = store or pages.Bucket(bucket)
+                status, body = store.get("/".join([prefix, "nodes", self.node]))
+                now = time.time_ns() // 1_000_000
+                if status == 200 and body != last:
+                    lines = body.splitlines()
+                    state, instance = lines[1].split()
+                    line = {"node": self.node, "at_ms": now, "before_ms": before, "state": state, "instance": instance, "written_at_ms": int(lines[2]),
+                            "complete": f"complete={instance}" in body.split()}
+                    with self.writing, open(self.args.out / "leases.jsonl", "a", encoding="utf-8") as out:
+                        out.write(json.dumps(line) + "\n")
+                    last = body
+                if status in (200, 404):
+                    before = now
+            except (OSError, http.client.HTTPException, ValueError, IndexError):
+                store = None
+            time.sleep(0.25)
 
 
 class Deaths:
@@ -356,6 +390,9 @@ async def main():
     args = parser.parse_args()
     args.nodes = dict(n.split("=") for n in args.node)
     (args.out / "logs").mkdir(parents=True, exist_ok=True)
+    writing = threading.Lock()
+    for node in ("a", "b", "c", "held-a", "held-b", "held-c"):
+        Leases(args, node, writing).start()
     load = Load(args, args.out / "logs")
     deaths = asyncio.create_task(Deaths(args, load.begun).run())
     writing = asyncio.create_task(load.run())

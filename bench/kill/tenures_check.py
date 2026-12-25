@@ -7,7 +7,7 @@ RUN_DIR holds what tenures.sh leaves, and each node's events-[abc].jsonl and
 node-[abc].log. --retention judges whether the tenures were old: at each kill, and
 at the clean stop, at least 10 actors of each write mode held for longer than that,
 with a snapshot taken in the tenure and nothing left of its first minute.
---quick-starts asks for at least N starts right after a clean stop that was complete. Prints a line per gate, validity condition and number, as
+--quick-starts asks for at least N clean stops that were complete. Prints a line per gate, validity condition and number, as
 check.py does. Exit 0: every gate passed and the cell is valid; 1: a gate failed;
 3: no gate failed, but the cell is void. Standard library only.
 """
@@ -28,6 +28,8 @@ ACTORS = {"ledger": 24, "hledger": 24, "ledgerb": 24, "hledgerb": 24, "ledgerh":
 AGAIN = 120  # seconds until an actor must acknowledge a write again
 BEFORE = "before this node started"  # why a node refuses a call signed before its start
 WAITED = 10  # seconds: a start that waited out a lease took longer than this
+LEASE = 15_000  # ms: a lease's ttl plus grace
+SKEW = 1_000  # ms: how far two clocks may be apart
 
 
 def rows(path):
@@ -122,6 +124,111 @@ def old_tenures(run, retention):
     return out
 
 
+def judge_starts_by_the_clock(verdict, run, actions, quick):
+    """Line 6 as it was for the cells that began before the leases were read: from the
+    start command, which is not the moment a wait counts from. Kept for those runs."""
+    # Each start: after what, and whether the node had to wait out its earlier lease.
+    unfinished = [(node, moment(line.split()[0])) for node, line in check.logged(run, "the stop was not complete")]
+    after, starts = {}, []
+    for a in actions:
+        at = a["at_ms"] / 1000
+        if a["what"] in ("stop", "kill"):
+            after[a["node"]] = (a["what"], at)
+        elif a["what"] == "start" and a["node"] in after:
+            how, down = after[a["node"]]
+            if how == "stop" and any(n == a["node"] and down - 2 < t < at + 2 for n, t in unfinished):
+                how = "stop that was not complete"
+            elif at - down > 5 and how == "kill":
+                how = "kill, a while later"
+            after[a["node"]] = (how, at)
+        elif a["what"] == "ready" and a["node"] in after:
+            starts.append((a["node"], after[a["node"]][0], max(a["seconds"].values())))
+    for how in sorted({h for _, h, _ in starts}):
+        print(f"starts after a {how}: ready after {', '.join(f'{s:.1f}' for _, h, s in starts if h == how)} s")
+    clean = [s for _, h, s in starts if h == "stop"]
+    slow = [s for s in clean if s > WAITED]
+    verdict.gate("a start after a complete stop waits for nothing", not slow, f"over {WAITED} s: {slow}" if slow else f"{len(clean)} starts, all ready within {WAITED} s")
+    owed = [(n, h, s) for n, h, s in starts if h in ("kill", "stop that was not complete")]
+    early = [x for x in owed if x[2] <= WAITED]
+    verdict.gate("a start at once after a kill, or a stop that was not complete, waits", not early, str(early) if early else f"{len(owed)} starts, none ready within {WAITED} s")
+    if quick:
+        verdict.valid("starts right after a complete stop", len(clean) >= quick, f"{len(clean)}, {quick} wanted")
+    if clean:
+        metric("tenures/start_after_stop_max", round(max(clean) * 1e9), "ns")
+
+
+def successions(run):
+    """For each process that followed another under a node id, by the lease in the
+    bucket alone: when the earlier one last wrote it as live, whether its stop said
+    that it was complete, when the next one first wrote it, and for how long at most
+    nobody looked in between. Both times are of the machine's own clock."""
+    out, last = [], {}
+    for seen in rows(run / "leases.jsonl"):
+        old = last.get(seen["node"])
+        if old and old["instance"] != seen["instance"]:
+            out.append({"node": seen["node"], "old_ms": old["written"], "complete": old["complete"], "ended": old["state"],
+                        "new_ms": seen["written_at_ms"], "blind_ms": seen["at_ms"] - (seen["before_ms"] or 0)})
+            old = None
+        # A write of the earlier process that lands late counts: the newest date does.
+        last[seen["node"]] = {"instance": seen["instance"], "state": seen["state"], "complete": seen["complete"],
+                              "written": max(seen["written_at_ms"], old["written"] if old else 0)}
+    return out
+
+
+def judge_starts(verdict, run, actions, quick):
+    """Line 6 of the gates: a start waits when it must, by the lease in the bucket;
+    and only then, by the wait that the node logs."""
+    checks, ready = collections.defaultdict(list), collections.defaultdict(list)
+    for _, line in check.logged(run, "checking that no other process runs node id"):
+        words = line.split()
+        checks[words[words.index("id") + 1].rstrip(";")].append((moment(words[0]) * 1000, int(line.rpartition("wait_ms=")[2])))
+    for _, line in check.logged(run, "ready to take actors"):
+        words = line.split()
+        ready[words[words.index("id") + 1].rstrip(":")].append(moment(words[0]) * 1000)
+    early, waited, blind, owed, free, waits = [], [], [], 0, 0, []
+    for s in successions(run):
+        node, old, new = s["node"], s["old_ms"], s["new_ms"]
+        # The earlier process said so of itself too, right after its first write: only what
+        # comes after the next one's own check is the next one's.
+        began = min((at for at, _ in checks[node] if at > old), default=new)
+        took = min([new, *(t for t in ready[node] if began <= t <= new + 5000)])
+        if s["complete"]:
+            free += 1
+            for at, wait in checks[node]:
+                # Up to 2 s after the earlier one's last write the clocks may differ.
+                if old < at <= new + 1000 and wait > max(0, old + 2 * SKEW - at) + 50:
+                    waited.append((node, wait))
+        else:
+            owed += 1
+            waits.append(round((took - old) / 1000, 1))
+            if took - old < LEASE:
+                early.append((node, took - old))
+        if s["blind_ms"] > 2500:
+            blind.append((node, s["blind_ms"]))
+    verdict.gate("no lease taken before the one before it ran out", not early,
+                 f"node and ms: {early}" if early else f"{owed} starts after a kill or an incomplete stop, the soonest {min(waits, default=0)} s after its last write (15 s wanted)")
+    verdict.gate("a start after a complete stop waits for nothing", not waited, f"node and ms: {waited}" if waited else f"{free} starts, none waited")
+    verdict.valid("the leases were read all the time", not blind and owed + free > 0, f"nobody looked for (ms): {blind}" if blind else f"{owed + free} successions seen")
+
+    # Of the machine's stops, both apps' leases must say so.
+    stops = whole = 0
+    seen = rows(run / "leases.jsonl")
+    for a in actions:
+        if a["what"] == "stop done":
+            stops += 1
+            last = {}
+            for s in seen:
+                if s["node"] in (a["node"], f"held-{a['node']}") and s["at_ms"] <= a["at_ms"] + 1500 and s["state"] == "released":
+                    last[s["node"]] = s
+            whole += len(last) == 2 and all(s["complete"] for s in last.values())
+    if quick:
+        verdict.valid("complete stops", whole >= quick, f"{whole} of {stops}, {quick} wanted")
+    took = [max(a["seconds"].values()) for a in actions if a["what"] == "ready"]
+    print(f"from the start command to ready, s: {', '.join(map(str, took))}")
+    metric("tenures/start_to_ready_max", round(max(took, default=0) * 1e9), "ns")
+    metric("tenures/complete_stops", whole)
+
+
 def judge(run, retention, deaths, quick):
     verdict = check.Verdict()
     read = run / "read"
@@ -184,34 +291,8 @@ def judge(run, retention, deaths, quick):
     verdict.gate("every start ready within 120 s", not late, str(late) if late else "all")
     verdict.valid("run not cut short", not (run / "stopped").exists(), "whole" if not (run / "stopped").exists() else (run / "stopped").read_text(encoding="utf-8").strip())
 
-    # Each start: after what, and whether the node had to wait out its earlier lease.
-    unfinished = [(node, moment(line.split()[0])) for node, line in check.logged(run, "the stop was not complete")]
-    after, starts = {}, []
-    for a in actions:
-        at = a["at_ms"] / 1000
-        if a["what"] in ("stop", "kill"):
-            after[a["node"]] = (a["what"], at)
-        elif a["what"] == "start" and a["node"] in after:
-            how, down = after[a["node"]]
-            if how == "stop" and any(n == a["node"] and down - 2 < t < at + 2 for n, t in unfinished):
-                how = "stop that was not complete"
-            elif at - down > 5 and how == "kill":
-                how = "kill, a while later"
-            after[a["node"]] = (how, at)
-        elif a["what"] == "ready" and a["node"] in after:
-            starts.append((a["node"], after[a["node"]][0], max(a["seconds"].values())))
-    for how in sorted({h for _, h, _ in starts}):
-        print(f"starts after a {how}: ready after {', '.join(f'{s:.1f}' for _, h, s in starts if h == how)} s")
-    clean = [s for _, h, s in starts if h == "stop"]
-    slow = [s for s in clean if s > WAITED]
-    verdict.gate("a start after a complete stop waits for nothing", not slow, f"over {WAITED} s: {slow}" if slow else f"{len(clean)} starts, all ready within {WAITED} s")
-    owed = [(n, h, s) for n, h, s in starts if h in ("kill", "stop that was not complete")]
-    early = [x for x in owed if x[2] <= WAITED]
-    verdict.gate("a start at once after a kill, or a stop that was not complete, waits", not early, str(early) if early else f"{len(owed)} starts, none ready within {WAITED} s")
-    if quick:
-        verdict.valid("starts right after a complete stop", len(clean) >= quick, f"{len(clean)}, {quick} wanted")
-    if clean:
-        metric("tenures/start_after_stop_max", round(max(clean) * 1e9), "ns")
+    starts = judge_starts if (run / "leases.jsonl").exists() else judge_starts_by_the_clock
+    starts(verdict, run, actions, quick)
 
     calls = rows(run / "calls.jsonl") if (run / "calls.jsonl").exists() else []
     before = sum(BEFORE in c["body"] for c in calls if not c["after"])
