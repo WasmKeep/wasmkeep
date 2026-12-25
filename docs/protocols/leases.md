@@ -125,7 +125,7 @@ node-a 5f0c1d2e3a4b5c6d
 
 Line 2 names the node and its instance, or `- -` for nobody. Line 3 is the
 generation. A released record keeps its generation. Versions 2 and 3 of the
-record add lines for [the recorded head](../adr/0035-a-recorded-head-on-hand-over.md)
+record add lines for [the recorded head](hand-over.md)
 and [the witness](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md).
 The rules on this page are the same for all three.
 
@@ -160,7 +160,9 @@ stops the start. When the floor is written is in
 
 No command removes the floor: not `app delete`, not `deploy --recreate`, not a
 restore. It only rises, by conditional writes. A node that already serves when
-the floor rises above its version goes on until it stops.
+the floor rises above its version goes on until it stops. A starting node cannot
+notice every rise by itself. So `wasmkeep cluster upgrade finalize` lists the live
+nodes again 25 s after it raised the floor, and names those that are too old.
 
 ## Starting a node
 

@@ -83,6 +83,7 @@
 # How it works inside
 
 - [Node leases and ownership records](protocols/leases.md)
+- [Hand-over: the recorded head](protocols/hand-over.md)
 
 # Changelog
 
