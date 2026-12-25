@@ -100,3 +100,8 @@ Two things about `wasmkeep actor restore` are not fixed in 0.18:
   compared its own clock with the bucket's time, which is in whole seconds. An actor
   used a moment before its limit ended could be deleted up to two seconds early. The
   limit is now never cut short. Since 0.5.0.
+- **A deploy that lengthens or removes `expire-after-idle` counts at once.** A pass that
+  was under way kept to the limit that it had begun with, and could still delete actors
+  by it for as long as it took. The limit is now read again right before each delete.
+  An actor kept for this is counted in `wasmkeep_expiry_kept_total` under `limit`.
+  Since 0.5.0.

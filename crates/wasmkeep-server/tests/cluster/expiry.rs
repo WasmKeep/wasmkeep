@@ -222,6 +222,101 @@ async fn a_wake_during_the_expiry_wins() {
     }
 }
 
+/// A deploy that makes a class's limit longer while a pass waits for the bucket: the
+/// pass does not delete by the limit it began with. Nor does it remember the actor: once
+/// a limit is short enough again, it goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_that_changes_during_a_pass_counts_at_once() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Duration::from_secs(3);
+    let a = expiring("a", dir.path(), &store, Duration::from_millis(200), limit).await;
+    settle().await;
+    write(a.addr, "w", 2).await;
+    eventually("released", async || {
+        a.service.resident() == 0 && holder(&shared, "t", "w").await.is_none()
+    })
+    .await;
+    flaky.delay_owner_lists_ms.store(4_000, Ordering::SeqCst);
+    // The first pass that finds it due: two seconds past the limit when its listing is
+    // answered, and still waiting for that.
+    let record = object_store::path::Path::from(test_key(Family::Owners, "t/w"));
+    let written = shared.head(&record).await.unwrap().last_modified;
+    let written = u64::try_from(written.timestamp_millis()).unwrap();
+    let due = written + 5_000;
+    eventually("a pass that finds it due", async || {
+        let taken = flaky.owner_lists_taken.lock().unwrap();
+        taken.last().is_some_and(|at| at + 4_000 > due)
+    })
+    .await;
+    a.service.set_expiry(&[("t".to_owned(), 86_400)].into());
+    flaky.delay_owner_lists_ms.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(
+        !deleted(&shared, "w").await,
+        "deleted by the limit of before"
+    );
+    a.service.set_expiry(&[("t".to_owned(), 1)].into());
+    eventually("the limit in force is applied", async || {
+        deleted(&shared, "w").await
+    })
+    .await;
+}
+
+/// The limit changes while the job already holds the actor and restores it: read once
+/// more right before the delete, it keeps the actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_that_changes_during_the_job_keeps_the_actor() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Duration::from_secs(1);
+    let a = expiring("a", dir.path(), &store, Duration::from_millis(200), limit).await;
+    settle().await;
+    write(a.addr, "w", 2).await;
+    eventually("released", async || {
+        a.service.resident() == 0 && holder(&shared, "t", "w").await.is_none()
+    })
+    .await;
+    // The job's listing of the history, the actor its own.
+    let history = object_store::path::Path::from(test_key(Family::History, "t/w"));
+    let release = loop {
+        let (entered, held) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *flaky.hold_next_list_of.lock().unwrap() = Some(HeldListing {
+            prefix: history.to_string(),
+            entered,
+            release: released,
+        });
+        let held = tokio::time::timeout(Duration::from_secs(20), held).await;
+        held.expect("no job").unwrap();
+        if holder(&shared, "t", "w").await.as_deref() == Some("a") {
+            break release;
+        }
+        let _ = release.send(());
+    };
+    a.service.set_expiry(&[("t".to_owned(), 86_400)].into());
+    release.send(()).unwrap();
+    eventually("the job is over", async || {
+        holder(&shared, "t", "w").await.is_none()
+    })
+    .await;
+    assert!(
+        !deleted(&shared, "w").await,
+        "deleted by the limit of before"
+    );
+}
+
 /// An expiry job that finds an alarm the listing missed (its index entry
 /// gone) keeps the actor and arms the alarm on the node that collects: no
 /// other node's timer has it, and no sweep would find it.
@@ -523,7 +618,8 @@ async fn visits_to_deleted_actors_do_not_spend_the_expiry_budget() {
     stop_listening(a).await;
     tokio::time::sleep(limit + Duration::from_secs(3)).await;
     let passes = metric("wasmkeep_expiry_passes_total");
-    b.service.set_expiry(&[("t".to_owned(), limit.as_secs())].into());
+    b.service
+        .set_expiry(&[("t".to_owned(), limit.as_secs())].into());
     let started = std::time::Instant::now();
     while !deleted(&store, "live").await {
         assert!(
