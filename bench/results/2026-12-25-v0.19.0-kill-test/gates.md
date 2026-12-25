@@ -203,8 +203,15 @@ finding about 0.19 on such a bucket, and stays in the results.
 
 The second run, decided on after the first and written down before it starts:
 
-- **The same list of stops, kills and starts, the same load, the final binary**, named here
-  before the run.
+- **The same list of stops, kills and starts and the same load.** It runs alone, after the
+  other cells.
+- **A third binary, the final one:** a build of `main` at `d9c63129`, made as the two
+  before, its version set to 0.19.0, SHA-256
+  `544786ab523abbfed0fa9de0686fa6759a2ccd0737e7ff512075c9fc2777e378`, with guests from its
+  source. To the second it adds that a node whose lease was replaced or deleted releases
+  nothing any more and never says that it is drained, and a stricter `check` of sharded
+  maps ([#1059](https://github.com/WasmKeep/wasmkeep/pull/1059)). The two cells of old
+  tenures and the one of a node and its witness ran on the second.
 - **The default retention**, an hour. The cell is shorter, so no history is deleted in it.
 - **Line 6 anew.** `tenures.py` reads the six node leases in the bucket several times a
   second and writes down every change. A lease holds the time of its process's last write
