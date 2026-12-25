@@ -36,7 +36,9 @@ connection is refused, as by a stopped node, so a balancer or a client
 tries another node at once. An app that takes longer holds the others up for
 10 s after the first of them started, at most; from then on, and while an app's runtime
 is started again later, its hostnames answer `503` with `Retry-After`. The cluster port and
-the metrics page open with the first app that has started.
+the metrics page open with the first app that has started. A node of one app
+(`serve --app` with `--node-id`) likewise listens on its public port once it has looked whether the
+app was deleted, or 10 s after its start.
 
 A node that stops for good says why in the same words in that reason and
 at the start of `serve`'s exit line, followed there by the details:

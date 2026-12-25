@@ -20,6 +20,23 @@ async fn supervised(
     Node,
     tokio::task::JoinHandle<Result<Option<String>, wasmkeep_server::Error>>,
 ) {
+    let limits = wasmkeep_server::ServeLimits::default();
+    supervised_with(id, data, store, app, true, limits).await
+}
+
+/// [`supervised`]; without its follower if not `follows`, so that nothing ever looks for the
+/// app's tombstone.
+async fn supervised_with(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    app: bool,
+    follows: bool,
+    limits: wasmkeep_server::ServeLimits,
+) -> (
+    Node,
+    tokio::task::JoinHandle<Result<Option<String>, wasmkeep_server::Error>>,
+) {
     let listener = wasmkeep_server::bind_port(([127, 0, 0, 1], 0).into()).unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
@@ -63,7 +80,9 @@ async fn supervised(
     let service = ActorService::new(runtime, config, classes).unwrap();
     if let Some((app, seq)) = follow {
         service.set_deploy_seq(seq);
-        tokio::spawn(app.follow(service.clone(), Duration::from_millis(200)));
+        if follows {
+            tokio::spawn(app.follow(service.clone(), Duration::from_millis(200)));
+        }
     }
     let (stop, stopped) = oneshot::channel::<()>();
     let stopped = Arc::new(tokio::sync::Mutex::new(Some(stopped)));
@@ -91,7 +110,7 @@ async fn supervised(
                         }
                     }
                 },
-                wasmkeep_server::ServeLimits::default(),
+                limits,
             )
             .await
     });
@@ -122,6 +141,63 @@ async fn nodes_served_through_a_supervisor_answer_as_before() {
     let r = send_reachable(b.addr, "POST", "/actor/counter/alice", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"));
     assert_eq!(r.node.as_deref(), Some(owner.as_str()));
+}
+
+/// `default/shop`, deployed with the test actor as class `t`.
+async fn shop_deployed(store: &Arc<dyn ObjectStore>) {
+    AppRef::new(Arc::clone(store), "", "default", "shop")
+        .deploy(
+            &deploy_runtime(),
+            vec![("t".to_owned(), test_actor_wasm().to_vec())],
+        )
+        .await
+        .unwrap();
+}
+
+/// The answer to the first request that `addr` takes.
+async fn first_answer(addr: SocketAddr) -> Reply {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect(addr).await.is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{addr} never listens"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    send(addr, "POST", "/actor/t/x/durable", "").await
+}
+
+/// `serve --app`: the public port listens once the node has looked for the app's tombstone,
+/// so the first client is served (here each read of the bucket takes 0.1 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_client_of_one_deployed_app_is_served() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shop_deployed(&store).await;
+    let slow = super::restart_at_once::Hangs::over(&store);
+    slow.reads_after
+        .store(100, std::sync::atomic::Ordering::SeqCst);
+    let slow: Arc<dyn ObjectStore> = slow;
+    let d = tempfile::tempdir().unwrap();
+    let (a, _) = supervised("a", d.path(), &slow, true).await;
+    let r = first_answer(a.addr).await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
+/// A look that does not end keeps the port closed for the bound only: then it answers as
+/// before, that the actor cannot run yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_for_the_tombstone_that_does_not_end_is_waited_for_no_longer_than_the_bound() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shop_deployed(&store).await;
+    let d = tempfile::tempdir().unwrap();
+    let limits = wasmkeep_server::ServeLimits {
+        start_together: Duration::from_secs(3),
+        ..wasmkeep_server::ServeLimits::default()
+    };
+    let (a, _) = supervised_with("a", d.path(), &store, true, false, limits).await;
+    let r = first_answer(a.addr).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(r.retry_after.as_deref(), Some("1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

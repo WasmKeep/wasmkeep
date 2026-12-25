@@ -178,6 +178,29 @@ impl Duo {
         .await
     }
 
+    /// Waits until b keeps `n` requests now.
+    async fn keeps(&self, n: usize) {
+        let started = std::time::Instant::now();
+        while self.b.service.kept_requests_for_tests() != n {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "b keeps {} requests, not {n}; how the others ended: {:?}",
+                self.b.service.kept_requests_for_tests(),
+                self.ended().await
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// How the waits so far ended: the series of the metric that are not 0.
+    async fn ended(&self) -> Vec<String> {
+        let (_, page) = get_raw(self.metrics, "/metrics").await;
+        page.lines()
+            .filter(|l| l.starts_with("wasmkeep_failover_waits_total{") && !l.ends_with(" 0"))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Requests kept so far, however their wait ended.
     async fn kept(&self) -> u64 {
         let (_, page) = get_raw(self.metrics, "/metrics").await;
@@ -701,17 +724,22 @@ async fn held_upgrade_does_not_reserve_a_socket_session() {
 /// went on until that read is given up would go to the mailbox next, and get
 /// another answer. The time is not the proof (`Ticket::route`'s unit test has
 /// it): the limit below only stops a test that hangs.
-async fn a_kept_try_ends_with_the_node(upgrade: bool) {
+///
+/// `remembered`: another request asked b for the actor right before, so this one is
+/// kept by what b remembers of the owner, and reads the record for the first time when it
+/// asks again.
+async fn a_kept_try_ends_with_the_node(upgrade: bool, remembered: bool) {
     // A read is given up after 1.5 s.
     let lease = LeaseConfig::new(5_000, 500, 500, 100).unwrap();
     let wait = Duration::from_secs(25);
     let mut d = duo_leased(wait, 100, "t", test_actor_wasm(), false, lease).await;
     let r = send(d.a(), "GET", "/actor/t/x/visit", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"));
+    // Nothing frees x, so no kept request asks for it again, until the read is held.
+    d.b_can_fence_a(false);
     d.kill_a().await;
     d.a_left_the_view("/actor/t/x/durable").await;
 
-    let before = d.fb.lease_gets.load(Ordering::SeqCst);
     let head = if upgrade {
         "GET /actor/t/x HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
@@ -720,28 +748,34 @@ async fn a_kept_try_ends_with_the_node(upgrade: bool) {
         "GET /actor/t/x/visit HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
     };
     let b = d.b.addr;
-    let kept = tokio::spawn(async move { exchange(b, head).await });
-    let started = std::time::Instant::now();
-    // It found that a still holds the actor, by one read or two, and waits:
-    // the next read begins its next try.
-    let (mut seen, mut quiet) = (before, 0);
-    while seen == before || quiet < 10 {
-        assert!(started.elapsed() < Duration::from_secs(20), "never kept");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let now = d.fb.lease_gets.load(Ordering::SeqCst);
-        quiet = if now == seen { quiet + 1 } else { 0 };
-        seen = now;
+    let ask = || tokio::spawn(async move { exchange(b, head).await });
+    if remembered {
+        let first = ask();
+        d.keeps(1).await;
+        first.abort();
+        d.keeps(0).await;
     }
+    let mut kept = ask();
+    d.keeps(1).await;
+    let (entered, asked_again) = oneshot::channel();
     let (release, held) = oneshot::channel();
-    *d.fb.lease_get_release.lock().unwrap() = Some(held);
-    d.fb.hold_lease_get_at.store(seen + 1, Ordering::SeqCst);
-    while !d.fb.lease_held.load(Ordering::SeqCst) {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "never asked for again"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    *d.fb.hold_next_get_of.lock().unwrap() = Some(HeldRequest {
+        key: test_key(Family::Owners, "t/x"),
+        entered,
+        release: held,
+    });
+    d.b_can_fence_a(true);
+    tokio::select! {
+        asked = asked_again => asked.unwrap(),
+        r = &mut kept => {
+            let r = r.unwrap();
+            let how = d.ended().await;
+            panic!("ended before it asked again: {} {} {how:?}", r.status, r.body.trim());
+        }
+        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("never asked for again"),
     }
+    let kind = if upgrade { "websocket" } else { "request" };
+    assert_eq!(d.waits(kind, "shutdown").await, 0);
     let stopped = std::time::Instant::now();
     drop(d.b._stop.stop.take());
     let r = kept.await.unwrap();
@@ -752,7 +786,6 @@ async fn a_kept_try_ends_with_the_node(upgrade: bool) {
         "after {took:?}"
     );
     assert!(took < Duration::from_secs(5), "after {took:?}");
-    let kind = if upgrade { "websocket" } else { "request" };
     assert_eq!(d.waits(kind, "shutdown").await, 1);
     assert_eq!(
         lease_holder(&d.shared, "x").await.as_deref(),
@@ -764,12 +797,17 @@ async fn a_kept_try_ends_with_the_node(upgrade: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_requests_try_ends_with_the_node() {
-    a_kept_try_ends_with_the_node(false).await;
+    a_kept_try_ends_with_the_node(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_try_of_a_request_kept_by_a_remembered_owner_ends_with_the_node() {
+    a_kept_try_ends_with_the_node(false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_upgrades_try_ends_with_the_node() {
-    a_kept_try_ends_with_the_node(true).await;
+    a_kept_try_ends_with_the_node(true, false).await;
 }
 
 /// `wasmkeep_early_objects_total` for `outcome`, all nodes of this process.

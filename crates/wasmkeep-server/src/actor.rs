@@ -1027,6 +1027,13 @@ impl ActorService {
         matches!(self.take_here(&address).await, moving::Taken::Held)
     }
 
+    /// Tests: how many requests this node keeps now for a takeover.
+    #[cfg(feature = "test-hooks")]
+    pub fn kept_requests_for_tests(&self) -> usize {
+        let cluster = self.inner.cluster.as_ref();
+        cluster.map_or(0, |c| c.failover.kept())
+    }
+
     /// Tests: the nodes of this app the rebalance pass reads as away
     /// (listed, not live), as its next pass would.
     #[cfg(feature = "test-hooks")]
