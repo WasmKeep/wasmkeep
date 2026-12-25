@@ -3533,6 +3533,28 @@ fn a_commit_inside_a_statement_leaves_its_limits() {
 #[test]
 fn a_read_is_stopped_for_what_it_adds_to_the_wal() {
     let dir = tempfile::tempdir().unwrap();
+    // Filled before any capture, when the log has no cap. An event starts with
+    // what the last one left there, and a cap as low as the one below would
+    // refuse some of these inserts.
+    let mut db = storage(&dir).open("c", "a").unwrap();
+    for n in 0..8 {
+        db.exec(&format!("CREATE VIRTUAL TABLE ft{n} USING fts4(w)"), &[])
+            .unwrap();
+        for i in 0..4 {
+            // Words in no order, the same each time.
+            db.exec(
+                &format!(
+                    "INSERT INTO ft{n} WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
+                     FROM c WHERE x < 4000) \
+                     SELECT printf('%010d%030d', x * 7919 % 1000003, x) || ' {i}' FROM c"
+                ),
+                &[],
+            )
+            .unwrap();
+            db.end_event().unwrap();
+        }
+    }
+    drop(db);
     let mut db = rooted(StorageConfig {
         max_wal_bytes: 1024 * 1024,
         ..StorageConfig::new(dir.path())
@@ -3540,25 +3562,10 @@ fn a_read_is_stopped_for_what_it_adds_to_the_wal() {
     .open("c", "a")
     .unwrap();
     db.start_capture().unwrap();
-    for n in 0..8 {
-        db.exec(&format!("CREATE VIRTUAL TABLE ft{n} USING fts4(w)"), &[])
-            .unwrap();
-        for i in 0..4 {
-            db.exec(
-                &format!(
-                    "INSERT INTO ft{n} WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
-                     FROM c WHERE x < 4000) SELECT hex(randomblob(20)) || ' {i}' FROM c"
-                ),
-                &[],
-            )
-            .unwrap();
-            db.end_event().unwrap();
-            db.take_changes().unwrap();
-        }
-    }
     let mut wal = db.path().as_os_str().to_owned();
     wal.push("-wal");
-    let len = || std::fs::metadata(&wal).unwrap().len();
+    let len = || std::fs::metadata(&wal).map_or(0, |m| m.len());
+    assert!(len() < 1 << 16, "the log starts with {} bytes", len());
     let sql: Vec<String> = (0..8)
         .map(|n| format!("(SELECT optimize(ft{n}) FROM ft{n} LIMIT 1)"))
         .collect();
