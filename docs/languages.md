@@ -297,13 +297,15 @@ it once and stays:
 | The todo app's front | CPU for each request, answered alone | CPU, signed in, with a call to an actor | Component |
 | --- | --- | --- | --- |
 | Rust | 0.02 ms | 0.02 ms | 0.1 MB |
-| TypeScript (QuickJS, the default) | 0.3 ms | 0.3 ms | 1.8 MB |
-| Go (standard) | 0.5 ms | 0.4 ms | 4.9 MB |
+| C | 0.02 ms | 0.03 ms | 0.1 MB |
+| Zig | 0.04 ms | 0.04 ms | 0.2 MB |
+| TypeScript (QuickJS, the default) | 0.3 ms | 0.4 ms | 1.8 MB |
+| Go (standard) | 0.6 ms | 0.5 ms | 4.9 MB |
 | TypeScript (StarlingMonkey) | 0.7 ms | 1.1 ms | 13.3 MB |
-| Python | 1.5 ms | 2.2 ms | 18.7 MB |
+| Python | 1.5 ms | 1.9 ms | 18.7 MB |
 
 Means of 3,000 requests, one after another, on an AMD Ryzen 9 7950X that did other
-work too ([the file](../bench/results/2026-12-26-461118d0-fronts.csv),
+work too ([the file](../bench/results/2026-12-26-0b0d24d2-fronts.csv),
 [how to run it](../bench/README.md)). A second run was within a third of these.
 TinyGo is not measured yet.
 

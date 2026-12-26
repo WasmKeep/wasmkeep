@@ -42,6 +42,8 @@ TODOS = f'examples/todo-front/todos/{TARGET}/todo_todos.wasm'
 TOKEN = '0123456789abcdef0123456789abcdef'
 # As the results name them: a path there would pass for one of this machine.
 REQUESTS = {'alone': '/api', 'with a call': '/api/todos'}
+# As the results name them: a path there would pass for one of this machine.
+REQUESTS = {'alone': '/api', 'with a call': '/api/todos'}
 
 
 def listening(log, node):
