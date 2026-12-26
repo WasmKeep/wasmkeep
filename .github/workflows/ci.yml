@@ -1302,6 +1302,15 @@ jobs:
         run: cargo nextest run -p wasmkeep-server --test big_room --locked
       - name: the todo front, in Rust and in TypeScript, with its actor
         run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'not test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
+      # The test kit as a developer has it: its tests start the command, build the app and
+      # kill its node. The TypeScript one skips itself where WASMKEEP_BIN is not set.
+      - name: apps whose node dies at every write, from Rust and from TypeScript
+        env:
+          WASMKEEP_BIN: ${{ github.workspace }}/target/debug/wasmkeep
+        run: |
+          cargo build -p wasmkeep-cli --locked
+          for dir in examples/orders examples/todo-front/deaths; do (cd "$dir" && cargo test --locked); done
+          (cd sdks/typescript && npm test -- test-kit)
       - name: a sharded map whose shards are TypeScript, repaired by the released operator, then moved to the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
       - name: big rooms that are put back, and an app that moves from TypeScript's classes to the released ones
