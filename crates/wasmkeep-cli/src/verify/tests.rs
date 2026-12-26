@@ -1251,8 +1251,9 @@ async fn retired_heartbeats_are_reported_as_unreadable() {
 
 /// An actor whose node and witness are gone: the bucket's own objects are whole,
 /// but nobody serves the actor before an operator acts: neither is called whole
-/// without a word of it, and the exit code is 1. With its witness live, the actor
-/// is served at its next event: 0.
+/// without a word of it, and the exit code is 1. With its witness live, the writes
+/// are on that node's disk only until it brings them home: 3, so that nobody takes
+/// its data directory for spare. Once the record names nobody: 0.
 #[tokio::test]
 async fn an_actor_that_waits_for_its_witness_is_not_called_whole() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
@@ -1301,12 +1302,95 @@ async fn an_actor_that_waits_for_its_witness_is_not_called_whole() {
     let one = verify(Arc::clone(&store), PREFIX, &options).await;
     for report in [&all, &one] {
         let text = report.to_text();
-        assert_eq!((report.exit_code(), report.waiting_total), (0, 1), "{text}");
-        assert_eq!(report.waiting_down, 0);
+        assert_eq!((report.exit_code(), report.waiting_total), (3, 1), "{text}");
+        assert_eq!((report.waiting_down, report.waiting_live()), (0, 1));
         assert!(!text.contains("exit code 1"), "{text}");
+        assert!(text.contains("exit code 3. Keep the data"), "{text}");
+        assert!(!text.contains("accept-loss"), "{text}");
+        // This lease names no version: nothing is promised.
+        assert!(text.contains("send the actor one request"), "{text}");
+        let json = report.to_json();
+        assert_eq!(
+            (&json["whole"], &json["exit_code"]),
+            (&false.into(), &3.into())
+        );
+        assert_eq!(json["waiting"][0]["comes_home"], false);
     }
-    assert_eq!(all.to_json()["whole"], true);
-    assert_eq!(one.to_json()["whole"], false);
+    // A witness that brings them home by itself, and one that does not.
+    for (version, comes) in [("0.19.0", false), ("0.19.1", true), ("0.20.0-dev", true)] {
+        let lease = format!(
+            "wasmkeep-node 3\nlive i1\n{}\nn1\nhttp://n1\n{version}\nacme/shop\n\n\nserving\n\ntake\n",
+            unix_ms()
+        );
+        put(&store, "p/q/nodes/n1", lease.into_bytes()).await;
+        let one = verify(Arc::clone(&store), PREFIX, &options).await;
+        let text = one.to_text();
+        assert_eq!(one.exit_code(), 3, "{version}: {text}");
+        assert_eq!(
+            text.contains("by itself: about a minute"),
+            comes,
+            "{version}: {text}"
+        );
+        assert_eq!(
+            one.to_json()["waiting"][0]["comes_home"],
+            comes,
+            "{version}"
+        );
+    }
+    // Held by a live node: nobody waits, and the writes of its last seconds
+    // are counted, for they may be on the two nodes only.
+    let held = |at_ms| {
+        let lease = NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("o1".into()),
+            written_at_ms: at_ms,
+        };
+        put(&store, "p/q/nodes/n2", lease.encode())
+    };
+    let record = OwnerRecord {
+        holder: Some(("n2".into(), "o1".into())),
+        generation: 2,
+        ..match OwnerObject::decode(&tail(1)) {
+            Some(OwnerObject::Record(record)) => record,
+            other => panic!("{other:?}"),
+        }
+    };
+    put(&store, &owner, record.encode()).await;
+    held(unix_ms()).await;
+    let one = verify(Arc::clone(&store), PREFIX, &options).await;
+    let text = one.to_text();
+    assert_eq!((one.exit_code(), one.waiting_total), (0, 0), "{text}");
+    assert_eq!(one.apps[0].held_with_witness, 1);
+    assert!(
+        text.contains("note: 1 actor is held by a live node"),
+        "{text}"
+    );
+    // That node's lease is not given: nothing is known, whole or not.
+    let shut = faulty(
+        Arc::clone(&store),
+        "p/q/nodes/n2",
+        Fault::Refuses(usize::MAX),
+    );
+    let one = verify(shut, PREFIX, &options).await;
+    assert_eq!(one.exit_code(), 2, "{}", one.to_text());
+    // Its lease ended: the actor waits.
+    held(unix_ms() - 60_000).await;
+    let one = verify(Arc::clone(&store), PREFIX, &options).await;
+    assert_eq!((one.exit_code(), one.waiting_total), (3, 1));
+    // Something was not read as well: no verdict.
+    let mut unread = check(&store, true).await;
+    unread.unread_total = 1;
+    assert_eq!(unread.exit_code(), 2);
+    // The writes came home: nothing is awaited.
+    put(&store, &owner, released(Some(RecordedHead::UNKNOWN))).await;
+    let home = check(&store, true).await;
+    assert_eq!(
+        (home.exit_code(), home.waiting_total),
+        (0, 0),
+        "{}",
+        home.to_text()
+    );
+    put(&store, &owner, tail(1)).await;
     // Its lease does not read: no verdict on the actor.
     let lease = "p/q/nodes/n1";
     put(&store, lease, b"junk".to_vec()).await;
@@ -1357,13 +1441,13 @@ async fn a_recorded_head_is_judged_as_a_node_would() {
         put(&store, &owner, released(Some(recorded(1, tail)))).await;
         let report = check(&store, true).await;
         let text = report.to_text();
-        assert_eq!(report.exit_code(), 0, "{text}");
+        assert_eq!(report.exit_code(), if tail { 3 } else { 0 }, "{text}");
         assert!(text.contains("0.18.5 or later serves this actor"), "{text}");
     }
     put(&store, &owner, released(Some(recorded(9, true)))).await;
     let report = check(&store, true).await;
     let text = report.to_text();
-    assert_eq!(report.exit_code(), 0, "{text}");
+    assert_eq!(report.exit_code(), 3, "{text}");
     assert!(text.contains("before its witness has given"), "{text}");
     // With that witness gone, nobody will: down.
     witness_says(&store, NodeState::Released).await;

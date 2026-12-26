@@ -44,6 +44,12 @@
   place of `markers`, whose per-actor markers no app of 0.19 has.
 - **`wasmkeep_node_lease_removals_total` has no `outcome="blocked"` any more:** nothing blocks the
   removal of a released lease now. Take it out of a dashboard or an alert that names it.
+- **`cluster verify` ends with 3, not 0, while writes that a `peer-held` actor acknowledged may be on the
+  disk of a live witness only,** and `whole` is false in `--json`. With 0, a script could take the data
+  directories for spare and lose them. Each line says whether the witness brings the writes into the bucket
+  by itself (from 0.19.1, within some minutes) or needs a request. A job that alerts on any code but 0
+  should run again some minutes later before it does so for a 3
+  ([exit codes](../deploy/operating.md#2-a-cluster-verify)).
 - **An expiry of 0 ms expires a key at once in Go, D and MoonBit too,** as in the other SDKs; it was
   dropped, and the key then never expired. In Go, `kv.PutOptions.TTLMs` is a pointer now: write
   `kv.TTL(60_000)`, or nothing for a key that stays.

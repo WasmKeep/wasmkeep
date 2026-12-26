@@ -268,13 +268,21 @@ line then says that what the bucket holds is whole, and how many actors wait; an
 actor asked for with `--actor` is not called whole. The exit code depends on the
 witness:
 
-- its node is live: the actor's next request ends the wait, or from 0.19.1 the node
-  itself within some minutes, and the code stays 0. The bucket does not show
+- its node is live: the code is 3 (0 before 0.20). The actor's next request ends the
+  wait, or from 0.19.1 the node itself within some minutes. Until the code is 0, keep
+  the data directory of every node. The bucket does not show
   whether that node just started or fails again and again: watch
-  `wasmkeep_witness_owed_oldest_seconds` for that;
+  `wasmkeep_witness_owed_oldest_seconds` for that. `waiting_live` counts these, and
+  `comes_home` says of each whether its witness needs no request;
 - its node is gone, or came back without its data directory: nobody serves the
   actor before you act, and the code is 1. `waiting_down` counts these;
 - its lease could not be read: no verdict, 2.
+
+An actor that a live node holds waits for nobody, and leaves the code at 0, though
+the writes of its last seconds may be on two nodes only. A `note:` line and
+`held_with_witness` count them. So a 0 lets you remove a data directory only once the nodes
+are stopped, and for 15 s at least
+([the exit codes](deploy/operating.md#2-a-cluster-verify)).
 
 At most 20 are printed and 1,000 are in `--json`; all are
 counted. With `--sample`, only the actors sampled are looked at.

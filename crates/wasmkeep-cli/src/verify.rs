@@ -225,6 +225,9 @@ pub struct AppReport {
     /// Those whose listed head is past a complete recorded head: writes
     /// that reached the bucket and were not acknowledged before a release.
     pub past_recorded_head: u64,
+    /// Those that a live node holds and whose record names a witness: writes
+    /// acknowledged just now may be on those two nodes only, as is normal.
+    pub held_with_witness: u64,
     /// History objects listed, and their bytes.
     pub history_objects: u64,
     /// See [`Self::history_objects`].
@@ -292,8 +295,8 @@ pub struct Report {
     pub notes: Vec<String>,
     /// The actors that wait for a witness, or will at their next event: the
     /// bucket may lack writes they acknowledged. At most 1,000. One whose
-    /// witness is live is served at its next event and changes nothing; one whose
-    /// witness is gone is down ([`Self::waiting_down`]).
+    /// witness is live is served at its next event ([`Self::waiting_live`]);
+    /// one whose witness is gone is down ([`Self::waiting_down`]).
     pub waiting: Vec<Waiting>,
     /// How many there are in all.
     pub waiting_total: u64,
@@ -343,17 +346,28 @@ impl Report {
             && self.apps.iter().all(|a| a.stopped.is_none())
     }
 
+    /// How many actors wait for a witness that is live: writes they
+    /// acknowledged may be on its disk only, so a data directory is still
+    /// needed. Exit code 3.
+    pub fn waiting_live(&self) -> u64 {
+        self.waiting_total
+            .saturating_sub(self.waiting_down + self.waiting_unknown)
+    }
+
     /// The process's exit code: 0 whole; 1 a problem was found, or an actor
     /// that is down for want of its witness (whether or not the run was
     /// complete); 2 neither, but the run was not complete, so there is no
-    /// verdict.
+    /// verdict; 3 none of these, but acknowledged writes may be on the disk of
+    /// a live witness only.
     pub fn exit_code(&self) -> i32 {
         if self.problems_total > 0 || self.waiting_down > 0 {
             1
-        } else if self.complete() && self.waiting_unknown == 0 {
-            0
-        } else {
+        } else if !self.complete() || self.waiting_unknown > 0 {
             2
+        } else if self.waiting_live() > 0 {
+            3
+        } else {
+            0
         }
     }
 
@@ -383,6 +397,7 @@ impl Report {
                     "without_record": a.without_record,
                     "deep_checked": a.deep_checked,
                     "past_recorded_head": a.past_recorded_head,
+                    "held_with_witness": a.held_with_witness,
                     "history_objects": a.history_objects,
                     "history_bytes": a.history_bytes,
                     "ownership_records": a.records,
@@ -414,10 +429,8 @@ impl Report {
         let (problems, unread) = (listed(&self.problems), listed(&self.unread));
         json!({
             "bucket": self.bucket,
-            // Of one actor: not if writes it acknowledged may be elsewhere.
-            "whole": self.whole()
-                && self.exit_code() == 0
-                && (self.actor.is_none() || self.waiting_total == 0),
+            // Not if acknowledged writes may be elsewhere.
+            "whole": self.whole() && self.exit_code() == 0,
             "complete": self.complete(),
             "exit_code": self.exit_code(),
             "deep": self.deep,
@@ -429,6 +442,7 @@ impl Report {
             "waiting": self.waiting.iter().map(Waiting::to_json).collect::<Vec<_>>(),
             "waiting_total": self.waiting_total,
             "waiting_down": self.waiting_down,
+            "waiting_live": self.waiting_live(),
             "problems": problems,
             "problems_total": self.problems_total,
             "unread": unread,
@@ -600,6 +614,18 @@ impl Report {
         for note in &self.notes {
             let _ = writeln!(out, "note: {note}");
         }
+        let held: u64 = self.apps.iter().map(|a| a.held_with_witness).sum();
+        if held > 0 {
+            let _ = writeln!(
+                out,
+                "note: {held} actor{} held by a live node, or one that wrote its lease in the \
+                 last seconds, and {} a witness: what was acknowledged just now may be on those \
+                 two nodes only. Before you remove data directories, stop the nodes and run this \
+                 again 15 s after the last has stopped",
+                if held == 1 { " is" } else { "s are" },
+                if held == 1 { "has" } else { "have" },
+            );
+        }
         for p in &self.problems {
             let _ = writeln!(out, "problem: {}: {} ({})", p.key, p.detail, p.check);
         }
@@ -688,6 +714,23 @@ impl Report {
                     }
                 );
             }
+            if self.exit_code() == 3 {
+                let _ = writeln!(
+                    out,
+                    "{} live, and those writes may be on {} only: exit code 3. Keep the data \
+                     directories of all nodes, and run this again until it exits with 0.",
+                    if self.waiting_total == 1 {
+                        "The witness is"
+                    } else {
+                        "The witnesses are"
+                    },
+                    if self.waiting_total == 1 {
+                        "its disk"
+                    } else {
+                        "their disks"
+                    },
+                );
+            }
             if self.waiting_down > 0 {
                 let _ = writeln!(
                     out,
@@ -741,7 +784,8 @@ fn size(bytes: u64) -> String {
 
 /// `wasmkeep cluster verify`: prints the report, whole or partial, and
 /// returns the exit code: 0 whole, 1 problems found, 2 no verdict (the
-/// run could not start, or something could not be read or listed).
+/// run could not start, or something could not be read or listed), 3
+/// acknowledged writes may be on a live witness only.
 pub fn command(args: &VerifyArgs) -> i32 {
     let run = || -> anyhow::Result<Report> {
         let actor = match (&args.actor, &args.app) {
@@ -914,6 +958,8 @@ struct Actor {
     /// A restore plan exists (its head is not the empty database).
     planned: bool,
     record_read: bool,
+    /// See [`AppReport::held_with_witness`].
+    held_with_witness: bool,
     record_absent: bool,
     deep: bool,
     /// `--deep`, and nothing opens its app's history.
@@ -1954,6 +2000,7 @@ impl Run {
         .buffer_unordered(CONCURRENCY);
         while let Some(actor) = sampled.next().await {
             report.records_read += u64::from(actor.record_read);
+            report.held_with_witness += u64::from(actor.held_with_witness);
             report.without_record += u64::from(actor.record_absent);
             report.deep_checked += u64::from(actor.deep);
             report.past_recorded_head += u64::from(actor.past_recorded_head);
@@ -2110,9 +2157,18 @@ impl Run {
     }
 
     /// Notes the witness that the actor of `record` waits for, if it does. A
-    /// lease the bucket does not give is not a finding: it is said not to be
-    /// known, and a holder's, that nothing is.
-    async fn waits(&self, view: &AppView, class: &str, encoded: &str, record: &OwnerRecord) {
+    /// witness's lease that the bucket does not give is not a finding: it is
+    /// said not to be known.
+    ///
+    /// Whether instead a live node holds it and names a witness. The error: the
+    /// holder's lease was not read, so nothing is known.
+    async fn waits(
+        &self,
+        view: &AppView,
+        class: &str,
+        encoded: &str,
+        record: &OwnerRecord,
+    ) -> Result<bool, Problem> {
         let name = wasmkeep_storage::decode_segment(encoded).unwrap_or_else(|| encoded.to_owned());
         let key = (
             format!("{}/{}", view.root.tenant(), view.root.app()),
@@ -2122,18 +2178,28 @@ impl Run {
         // Of an earlier attempt.
         found().waiting.remove(&key);
         if !record.carries() {
-            return;
+            return Ok(false);
         }
         let holder = match &record.holder {
             None => None,
             Some((node, _)) => match self.lease(node).await {
                 Ok(body) => body,
-                Err(()) => return,
+                Err(()) => {
+                    return Err(unread(
+                        format!("{}nodes/{node}", self.prefix),
+                        "node",
+                        format!(
+                            "the lease of the node that holds {}: whether the actor waits for \
+                             its witness is not known",
+                            key.1
+                        ),
+                    ));
+                }
             },
         };
         let live = waiting::holder_live(record, holder.as_deref(), unix_ms());
         let Some(awaited) = wasmkeep_cluster::takeover::awaited(record, live) else {
-            return;
+            return Ok(live);
         };
         let witness = match self.lease(awaited.node.as_str()).await {
             Ok(body) => Heard::of(body.as_deref(), &awaited, unix_ms()),
@@ -2151,9 +2217,10 @@ impl Run {
             found.waiting_more += 1;
             found.waiting_more_down += u64::from(waiting.down() == Some(true));
             found.waiting_more_unknown += u64::from(waiting.down().is_none());
-            return;
+            return Ok(false);
         }
         found.waiting.insert(key, waiting);
+        Ok(false)
     }
 
     /// The part of an actor's check that reads: its record, with `--deep`
@@ -2180,7 +2247,10 @@ impl Run {
                 actor.record_read = true;
                 match OwnerObject::decode(&body) {
                     Some(OwnerObject::Record(record)) => {
-                        self.waits(view, class, encoded, &record).await;
+                        match self.waits(view, class, encoded, &record).await {
+                            Ok(held) => actor.held_with_witness = held,
+                            Err(unread) => actor.problems.push(unread),
+                        }
                         Some(record)
                     }
                     // A removal under way (ADR 0054): not a record, and not
@@ -2507,6 +2577,7 @@ impl Run {
         while let Some(actor) = checks.try_next().await? {
             let Some(actor) = actor else { continue };
             report.records_read += u64::from(actor.record_read);
+            report.held_with_witness += u64::from(actor.held_with_witness);
             report.deep_checked += u64::from(actor.deep);
             self.add(actor.problems);
         }
@@ -2778,6 +2849,7 @@ fn tally(report: &mut AppReport, actor: &Actor) {
                 .all(|p| p.unread && p.check != "history"),
     );
     report.records_read += u64::from(actor.record_read);
+    report.held_with_witness += u64::from(actor.held_with_witness);
     report.without_record += u64::from(actor.record_absent);
     report.deep_checked += u64::from(actor.deep);
     report.past_recorded_head += u64::from(actor.past_recorded_head);

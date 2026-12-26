@@ -902,7 +902,7 @@ impl Leases {
         let name = node.as_str().to_owned();
         let body = self.read(bucket, &name).await.ok()?;
         match Heard::of(body.as_deref(), &awaited, now) {
-            Heard::Live => Some(format!(
+            Heard::Live { .. } => Some(format!(
                 "{name} is LIVE, with the store that has these writes: do not give them up. The \
                  next request for an actor brings them back, and a node of 0.19.1 does so by \
                  itself within some minutes."
