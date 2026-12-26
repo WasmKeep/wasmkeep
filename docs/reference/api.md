@@ -1607,7 +1607,7 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the client of a database kept by one actor |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
-| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients |
+| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map and of a counting tree ready to deploy |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |

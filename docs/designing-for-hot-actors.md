@@ -262,6 +262,64 @@ loopback, node data on tmpfs and the load on the same machine. It is
 not a real-bucket or fleet result. Combining socket frames also saves
 fan-out work; batching SQL alone does not provide that saving.
 
+## Add into an aggregation tree
+
+A total that many callers add to (page views, likes, a quota's use) is one hot actor. An
+**aggregation tree** (a preview) splits it: each add goes to one of a few **leaf** actors, which gathers
+for two seconds and sends one sum up to the root, the **sum** actor. The total at the root is a few
+seconds late. A total has a count and a sum, and a tree holds many of them under names (`total`,
+`page:42`).
+
+The classes run no code of yours: from 0.21 a release carries them, `tree.wasm` for the leaves and the
+sums, and `directory.wasm` for the tree's map, which is the one of a
+[map](kv-and-queues.md#the-map-without-a-rust-toolchain). Name them beside your own class, in whatever
+language that is:
+
+```toml
+[classes.leaf]
+component = "tree.wasm"
+access = "internal"
+writes = "batched"
+
+[classes.sum]
+component = "tree.wasm"
+access = "internal"
+writes = "batched"
+
+[classes.directory]
+component = "directory.wasm"
+access = "internal"
+```
+
+The app adds and reads with its SDK's client, `aggregate` in Rust, TypeScript, Python, Go and Zig,
+`wk_aggregate` in C:
+
+```ts
+const views = new aggregate.Client("views", { route: { leaves: 8 } });
+views.setup(8);                                       // once, or to grow
+views.add(visitor, [["total", 1n], ["page:42", 1n]]); // any key that spreads the callers
+const [total] = views.read(["total"]);                // { count, sum }, or undefined
+```
+
+| Configuration of `leaf` and `sum` | |
+| --- | --- |
+| `FLUSH_EVERY_MS` | How long a node gathers before it sends up: 200 to 60000, 2000 if not set |
+| `LEAF_CLASS`, `SUM_CLASS`, `DIRECTORY_CLASS` | The classes' names, if they are others than here. The client is told the same ones |
+
+Give both classes the same values. One that is wrong is named in the answer of every request (`500`) and
+in the log.
+
+- **A plain `add` can be lost** with its leaf's node, about the last second of it. `add_durable` is
+  answered once the leaf has it in the bucket.
+- **An add that is sent twice counts twice.** The client never sends one again that may have run.
+- Runnable: [in TypeScript](../examples/ts-page-views), [in Go](../examples/go-page-views). How it works:
+  [ADR 0047](adr/0047-aggregation-trees-on-the-directory.md).
+
+**From TypeScript's own classes.** `aggregate.define()` is deprecated in 0.21 and goes in 0.22. Give the
+leaf and the sum class `tree.wasm`, both in one deploy, and move `flushEveryMs` to `FLUSH_EVERY_MS`. The
+totals stay, and a batch that is under way arrives once: tested with a leaf stopped before its batches
+went out, and with one that had not heard that they arrived. The way back works too.
+
 ## Refuse excess work in the front
 
 Authenticate and choose the actor name in the app's front before

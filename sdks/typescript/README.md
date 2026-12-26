@@ -683,15 +683,14 @@ Broadcast groups and rooms are in `broadcast` (below), not in this module.
 A total that many callers add to is one hot actor. `aggregate` splits it:
 many **leaf** actors each take a share of the adds, keep a small sum and pass
 it up every couple of seconds to a **sum** actor, the root, which holds the
-total a little late. Export the same node as two internal classes, beside a
-directory class, all batched:
+total a little late. Deploy a release's `tree.wasm` as both classes and its
+`directory.wasm` as the directory's
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
+`aggregate.define()`, the same node in TypeScript, is deprecated and goes in 0.22.
 
 ```ts
-// leaf.ts and sum.ts
 import { aggregate } from "@wasmkeep/sdk";
-export default aggregate.define({ flushEveryMs: 2000 });
 
-// a front or an actor
 const views = new aggregate.Client("views", { route: { leaves: 64 } });
 views.setup(64);                                          // once, or to grow
 views.add(userId, [["total", 1n], ["page:42", 1n]]);      // amounts are bigint

@@ -544,8 +544,8 @@ the same path, as the directory's and the room's are:
 | `wire-vectors.txt` | a message, its body in hex, then what a `v1` decoder reads from it, or `invalid` | the bytes of every request and answer, trailing bytes ignored, short bodies refused (from 0.16) |
 | `client-vectors.txt` | a call's outcome, then the client's error and whether an add tries the next leaf; a route and a point, then the next leaf | the client's errors, its one retry (from 0.16) |
 
-**The example**, `examples/ts-page-views`: the three classes, a front
-with root-relative routes `POST hit/<page>` (an `add` of `total` and `page:<page>` keyed by
+**The example**, `examples/ts-page-views`: the three classes (a release's
+components from 0.21), a front with root-relative routes `POST hit/<page>` (an `add` of `total` and `page:<page>` keyed by
 the client's address), `GET counts` (a `read`, with `Cache-Control:
 max-age=1`), `POST setup`, and one static page that shows the counts
 and refreshes them. Icons, if any, are inline SVG. Its README gives the
@@ -1023,3 +1023,18 @@ more.
   twice. What the middle had confirmed to them and not yet sent up is lost.
 - An older child under a new parent loses adds as before. The parent cannot tell a
   child that was put back from one that repeats itself.
+
+## Amendment of 2026-12-26: the node is a component of the release
+
+A node runs no code of the app, so there is one of it, in Rust, for every language:
+`tree.wasm` (`examples/patterns/tree`), deployed as the leaf class and as the sum
+class. Its settings are configuration, read at each event: a deploy that changes only
+configuration does not run `on-init` again. TypeScript's `aggregate.define` is
+deprecated in 0.21 and goes in 0.22.
+
+The tables, the batches and their numbers are the same in both SDKs, so the component
+takes the place of TypeScript's class on its database. `tests/aggregate.rs` does it at
+the two cuts of a flush: batches sealed and not sent
+(`typescript_leaf_stopped_in_a_flush_is_ended_by_the_released_node`, which also goes
+back to TypeScript), and batches that the root has and the leaf does not know of
+(`typescript_root_skips_what_the_released_node_sends_again`).

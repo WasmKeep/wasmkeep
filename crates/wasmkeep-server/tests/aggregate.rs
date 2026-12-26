@@ -42,6 +42,16 @@ async fn start_on(
     cap: usize,
     cpu_budget: Duration,
 ) -> Server {
+    start_configured(data, guests, cap, cpu_budget, "").await
+}
+/// [`start_on`], with this configuration of the leaf and sum classes.
+async fn start_configured(
+    data: &std::path::Path,
+    guests: [&[u8]; 4],
+    cap: usize,
+    cpu_budget: Duration,
+    vars: &str,
+) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 128,
         cpu_budget,
@@ -62,6 +72,10 @@ async fn start_on(
     let mut config = ActorConfig::new(data);
     config.storage.max_result_bytes = cap;
     config.batched.extend(["leaf".into(), "sum".into()]);
+    for class in ["leaf", "sum"] {
+        let vars = wasmkeep_server::env::parse(vars).unwrap();
+        config.config.insert(class.into(), vars);
+    }
     // Leaf controls are exposed only in this guest. Sum/directory remain internal.
     config
         .access
@@ -485,40 +499,42 @@ async fn across_releases(which: &str, releases: [Release; 4]) {
 
 // ------------------------------------------------- QuickJS nodes, real budget
 //
-// #728: the TypeScript nodes of examples/ts-page-views (QuickJS) under the
+// #728: the TypeScript nodes (tests/guests/ts-fetch/src/tree.ts, QuickJS) under the
 // default 50 ms CPU budget. The budget is guest CPU time, which depends on
 // the machine's speed, so each test also bounds the fuel of every event of
 // a class: fuel is counted, not timed. The ceilings are histogram bounds
-// (support/fuel.rs). Needs the example built (`npm run build` in
-// examples/ts-page-views); skipped otherwise, or failed with
+// (support/fuel.rs). Needs that guest built (`npm run build` in
+// tests/guests/ts-fetch); skipped otherwise, or failed with
 // `WASMKEEP_REQUIRE_LANGS=1` (CI).
 
-/// A prebuilt component of examples/ts-page-views, or `None` to skip.
-fn page_views(file: &str) -> Option<Vec<u8>> {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/ts-page-views")
-        .join(file);
-    skips::built(&path)
+/// The TypeScript node, deprecated, or `None` to skip.
+fn typescript_node() -> Option<Vec<u8>> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/guests/ts-fetch/tree.wasm"
+    );
+    skips::built(path.as_ref())
 }
-/// A release's directory component, which the example uses.
+/// The node that a release has.
+fn released_node() -> Vec<u8> {
+    guests::build_guest("../../examples/patterns/tree", "patterns_tree")
+}
+/// The directory component that a release has.
 fn directory() -> Vec<u8> {
     guests::build_guest(
         "../../examples/sharded-kv/directory",
         "sharded_kv_directory",
     )
 }
-/// The leaf, sum and directory components of the example.
+/// The leaf and the sum in TypeScript, and the directory of a release.
 fn typescript_nodes() -> Option<[Vec<u8>; 3]> {
     assert_eq!(
         RuntimeConfig::default().cpu_budget,
         Duration::from_millis(50),
         "these tests hold the default budget"
     );
-    Some([
-        page_views("leaf.wasm")?,
-        page_views("sum.wasm")?,
-        directory(),
-    ])
+    let node = typescript_node()?;
+    Some([node.clone(), node, directory()])
 }
 /// `class`'s `kind` events so far: (count, fuel, seconds).
 fn spent(class: &str, kind: &str) -> (u64, u64, f64) {
@@ -750,10 +766,10 @@ async fn typescript_tree_ships_total_beside_many_pages() {
 
 // ------------------------------------------------ a QuickJS root's read (#734)
 
-/// The sum class of examples/ts-page-views, or another `sum.wasm` named by
+/// The sum class in TypeScript, or another `sum.wasm` named by
 /// `WASMKEEP_AGGREGATE_SUM_WASM` (another release's, to measure it).
 fn typescript_sum() -> Option<Vec<u8>> {
-    let sum = page_views("sum.wasm")?;
+    let sum = typescript_node()?;
     Some(std::env::var_os("WASMKEEP_AGGREGATE_SUM_WASM").map_or(sum, |p| std::fs::read(p).unwrap()))
 }
 /// The fuel ceiling of the read below: the SDK before #734 spent about
@@ -842,5 +858,176 @@ async fn typescript_root_read_by_names() {
         let ms = runs.iter().map(|r| r.1).fold(f64::MAX, f64::min);
         eprintln!("root read of {n:4} long names: {fuel:>11} fuel, {ms:6.2} ms (least of 3)");
     }
+    server.stop().await;
+}
+
+// ------------------------------------------- the node that a release has
+//
+// `tree.wasm` (examples/patterns/tree) takes the place of the TypeScript classes, on
+// the databases that they wrote: the same tables, batches and numbers.
+
+fn db(data: &std::path::Path, actor: &str) -> std::path::PathBuf {
+    data.join(format!("state/default/default/actors/{actor}.db"))
+}
+/// How many batches a stopped node has sealed and not had confirmed, and how many
+/// series wait to be sealed.
+fn unsent(data: &std::path::Path, leaf: &str) -> (i64, i64) {
+    let open = rusqlite::Connection::open(db(data, leaf)).unwrap();
+    let count = |table: &str| {
+        let sql = format!("SELECT count(*) FROM wasmkeep_aggregate_{table}");
+        open.query_row(&sql, [], |r| r.get(0)).unwrap()
+    };
+    (count("outbox"), count("pending"))
+}
+/// The root's gaps: batches that it saw were missing.
+async fn gaps(addr: SocketAddr) -> String {
+    let stats = command(addr, "stats/tree").await;
+    stats.split(',').nth(3).unwrap().to_owned()
+}
+
+/// A TypeScript leaf stopped in the middle of a flush, its root unreachable: sealed
+/// batches that nobody confirmed, and series not sealed yet. The release's node in its
+/// place sends both, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_leaf_stopped_in_a_flush_is_ended_by_the_released_node() {
+    let Some([leaf, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let node = released_node();
+    let driver = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    // The root counts something first, so that its tables are TypeScript's too.
+    let server = start_classes(data.path(), [&leaf, &sum, &directory, &driver], 16 << 20).await;
+    assert_eq!(command(server.addr, "setup/tree/3").await, "ok");
+    shape(server.addr, 3).await;
+    assert_eq!(command(server.addr, "add/tree/100/3").await, "ok");
+    until(server.addr, "read/tree", "100,100,0,0").await;
+    server.stop().await;
+    // The root held: the sum class runs the directory's code, which refuses.
+    let held: [&[u8]; 4] = [&leaf, &directory, &directory, &driver];
+    let server = start_classes(data.path(), held, 16 << 20).await;
+    assert_eq!(command(server.addr, "spread/tree/1000/8").await, "ok");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    server.stop().await;
+    let (sealed, pending) = unsent(data.path(), "leaf/tree.0");
+    assert!(
+        sealed > 0 && pending > 0,
+        "{sealed} sealed, {pending} pending"
+    );
+
+    let server = start_classes(data.path(), [&node, &node, &directory, &driver], 16 << 20).await;
+    until(server.addr, "spread-check/tree/1000", "1000,1000").await;
+    until(server.addr, "read/tree", "100,100,0,0").await;
+    assert_eq!(gaps(server.addr).await, "0");
+    // And the tree goes on, and grows.
+    assert_eq!(command(server.addr, "setup/tree/8").await, "ok");
+    shape(server.addr, 8).await;
+    assert_eq!(command(server.addr, "add/tree/100/8").await, "ok");
+    until(server.addr, "read/tree", "200,200,0,0").await;
+    server.stop().await;
+
+    // The way back: TypeScript's class reads what the released node wrote.
+    let server = start_classes(data.path(), [&leaf, &sum, &directory, &driver], 16 << 20).await;
+    assert_eq!(command(server.addr, "add/tree/100/8").await, "ok");
+    until(server.addr, "read/tree", "300,300,0,0").await;
+    until(server.addr, "spread-check/tree/1000", "1000,1000").await;
+    assert_eq!(gaps(server.addr).await, "0");
+    server.stop().await;
+}
+
+/// The other cut of a flush: the root has the batches, and the leaf does not know. The
+/// leaf's released node sends them again, byte for byte under the same numbers, and
+/// the root's knows them for repeats from the rows that TypeScript wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_root_skips_what_the_released_node_sends_again() {
+    let Some([leaf, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let node = released_node();
+    let driver = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let held: [&[u8]; 4] = [&leaf, &directory, &directory, &driver];
+    let server = start_classes(data.path(), held, 16 << 20).await;
+    // Two batches, so that nothing is left to seal under a new number.
+    assert_eq!(command(server.addr, "spread/tree/250/8").await, "ok");
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    server.stop().await;
+    let (sealed, pending) = unsent(data.path(), "leaf/tree.0");
+    assert!(
+        sealed >= 2 && pending == 0,
+        "{sealed} sealed, {pending} pending"
+    );
+    let file = db(data.path(), "leaf/tree.0");
+    let before = std::fs::read(&file).unwrap();
+
+    let server = start_classes(data.path(), [&leaf, &sum, &directory, &driver], 16 << 20).await;
+    until(server.addr, "spread-check/tree/250", "250,250").await;
+    server.stop().await;
+    // The answers to the leaf's calls are lost.
+    std::fs::write(&file, before).unwrap();
+    for end in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+    }
+
+    let server = start_classes(data.path(), [&node, &node, &directory, &driver], 16 << 20).await;
+    assert_eq!(command(server.addr, "add/tree/10/1").await, "ok");
+    until(server.addr, "read/tree", "10,10,0,0").await;
+    assert_eq!(
+        command(server.addr, "spread-check/tree/250").await,
+        "250,250"
+    );
+    let stats = command(server.addr, "stats/tree").await;
+    let field = |n: usize| stats.split(',').nth(n).unwrap().parse::<u64>().unwrap();
+    assert!(field(2) >= 2, "sent again and skipped: {stats}");
+    assert_eq!(field(3), 0, "no gaps: {stats}");
+    // A flush of the root, then one of the leaf, which hears that all is durable.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    server.stop().await;
+    assert_eq!(unsent(data.path(), "leaf/tree.0").0, 0);
+}
+
+/// The settings are configuration. One that is wrong is named in the answer, and
+/// nothing is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_released_node_is_told_by_configuration() {
+    let (node, directory) = (released_node(), directory());
+    let driver = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let classes: [&[u8]; 4] = [&node, &node, &directory, &driver];
+    let data = tempfile::tempdir().unwrap();
+    let start = |vars: &'static str| {
+        let budget = RuntimeConfig::default().cpu_budget;
+        start_configured(data.path(), classes, 16 << 20, budget, vars)
+    };
+    for (vars, named) in [
+        (
+            "FLUSH_EVERY_MS=2s",
+            "FLUSH_EVERY_MS must be a number from 200 to 60000",
+        ),
+        (
+            "FLUSH_EVERY_MS=100",
+            "FLUSH_EVERY_MS must be a number from 200 to 60000",
+        ),
+        (
+            "LEAF_CLASS=hits",
+            "this class is leaf, and the tree's are hits and sum",
+        ),
+        ("SUM_CLASS=directory", "must be three classes"),
+    ] {
+        let server = start(vars).await;
+        let (status, body) = request(server.addr, "/actor/leaf/tree.0/").await;
+        assert_eq!(status, 500, "{vars}: {body}");
+        assert!(body.contains(named), "{vars}: {body}");
+        server.stop().await;
+    }
+    // A minute between flushes: the add waits at the leaf.
+    let server = start("FLUSH_EVERY_MS=60000").await;
+    assert_eq!(command(server.addr, "add/tree/10/1").await, "ok");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(command(server.addr, "read/tree").await, "0,0,0,0");
+    server.stop().await;
+    // Another deploy of the configuration alone: it goes up at the next add.
+    let server = start("FLUSH_EVERY_MS=200").await;
+    assert_eq!(command(server.addr, "add/tree/10/1").await, "ok");
+    until(server.addr, "read/tree", "20,20,0,0").await;
     server.stop().await;
 }

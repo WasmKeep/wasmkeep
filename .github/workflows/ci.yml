@@ -1293,8 +1293,8 @@ jobs:
       - name: the big room against the default CPU budget, alone
         run: cargo nextest run -p wasmkeep-server --test big_room --locked
       # The same for the TypeScript aggregation tree (#728): a root or a
-      # leaf of examples/ts-page-views on QuickJS, with a fuel ceiling per
-      # event beside the budget.
+      # leaf of tests/guests/ts-fetch on QuickJS, with a fuel ceiling per
+      # event beside the budget; and the released node on their databases.
       - name: the TypeScript aggregation tree against the default CPU budget, alone
         run: cargo nextest run -p wasmkeep-server --test aggregate --locked -E 'test(/^typescript_/)'
       # Nightly and by hand only: its heaviest alarm takes about 20 ms of
@@ -1369,6 +1369,7 @@ jobs:
             examples/sharded-kv/kv
             examples/sharded-kv/directory
             examples/sharded-kv/operator
+            examples/patterns/tree
             examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger

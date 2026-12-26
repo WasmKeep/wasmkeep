@@ -1,6 +1,6 @@
-/** Aggregation trees (ADR 0047), preview in 0.11. Export `define()` as the
- * app's internal `leaf` class and again as its internal `sum` class, beside
- * a directory class. Deploy both batched. Only alarms call upward; request
+/** Aggregation trees (ADR 0047), preview in 0.11. Deploy the release's
+ * `tree.wasm` as the app's internal `leaf` class and again as its internal
+ * `sum` class, beside `directory.wasm`. Deploy both batched. Only alarms call upward; request
  * handlers never call another actor.
  *
  * Reads are eventual. Plain adds can be lost with unreplicated writes;
@@ -62,7 +62,8 @@ const u64 = (v: Value | undefined) => BigInt.asUintN(64, value(v, "integer").val
 
 /** The tables of one node (every role has all of them; a role uses its
  * own). Throws when they are in a form this SDK does not read
- * (`wasmkeep_schema`). */
+ * (`wasmkeep_schema`).
+ * @deprecated As `define`. */
 export function init(): void {
     sql(() => {
         ensure(fromStorage(storage), AGGREGATE);
@@ -295,7 +296,8 @@ function serveRoot(role: Role, op: string, body: Uint8Array): { status: number; 
     }
 }
 
-/** Serves only local database operations. Requires a trusted inside caller. */
+/** Serves only local database operations. Requires a trusted inside caller.
+ * @deprecated As `define`. */
 export function handle(c: Config, req: ActorRequest): ActorResponse {
     let status: number, body: Uint8Array | string;
     try {
@@ -373,7 +375,8 @@ function warnIfStalled(c: Config, parent: string, s: State, now: number): void {
 /** Establishes durability before any upward send. A timed-out durable point
  * retries in 50 ms; other storage errors propagate to the host's alarm retry.
  * `afterDurable` is for tests: it runs right after a successful durable
- * point, before any child is confirmed or anything is sent. */
+ * point, before any child is confirmed or anything is sent.
+ * @deprecated As `define`. */
 export function alarm(c: Config, afterDurable?: () => void): void {
     const a = wkActors.selfAddress();
     const { tree, role } = parseRole(c, a.class, a.name);
@@ -433,9 +436,14 @@ export function alarm(c: Config, afterDurable?: () => void): void {
     persist(beforeSend, s, false);
 }
 
+/** @deprecated As `define`. */
 export interface DefineOptions extends ConfigOptions {
 }
-/** One node of a tree; deploy it as the leaf class and as the sum class. */
+/** One node of a tree; deploy it as the leaf class and as the sum class.
+ *
+ * @deprecated Goes in 0.22: deploy the release's `tree.wasm` as both classes. It goes
+ * on with what their databases hold, and `Client` stays as it is. `flushEveryMs` is
+ * `FLUSH_EVERY_MS` in the configuration of both. */
 export function define(options: DefineOptions = {}): ActorDefinition {
     const c = makeConfig(options);
     return { init, fetch: req => handle(c, req), alarm: () => alarm(c) };

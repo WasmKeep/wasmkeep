@@ -17,25 +17,24 @@ and these routes:
 | `POST /paid` | adds one to `paid` with a durable add: answered once the leaf has stored it |
 | `POST /setup` | grows the tree to `LEAVES` leaves (once, or to grow it) |
 
-From the repository root:
+The three classes behind the front are ready components of a release
+([an aggregation tree](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)): you
+write the front alone. Build it, and fetch them (`$v` is the version of your `wasmkeep`, 0.21.0 or
+later):
 
 ```bash
-(cd sdks/typescript && npm ci)
-(cd examples/ts-page-views && npm ci && npm run build)
-(cd examples/ts-page-views && curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/directory.wasm")
-cargo run -p wasmkeep-cli -- serve examples/ts-page-views/front.wasm \
-  --actor leaf=examples/ts-page-views/leaf.wasm \
-  --actor sum=examples/ts-page-views/sum.wasm \
-  --actor directory=examples/ts-page-views/directory.wasm \
-  --access leaf=internal --access sum=internal --access directory=internal \
-  --writes leaf=batched --writes sum=batched
+cd examples/ts-page-views
+(cd ../../sdks/typescript && npm ci) && npm ci && npm run build   # writes front.wasm
+for f in tree.wasm directory.wasm; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
+done
+wasmkeep serve --project .   # wasmkeep.toml names the classes
 ```
 
-`directory.wasm` is a component of the release, the same for every language: `$v` is
-the version of your `wasmkeep`, 0.20.0 or later. From a clone, build it instead with
-`cargo build --release --target wasm32-wasip2` in
-[`examples/sharded-kv/directory`](../sharded-kv/directory), and copy
-`sharded_kv_directory.wasm` here under that name.
+From a clone, build them instead: `cargo build --release --target wasm32-wasip2` in
+[`examples/patterns/tree`](../patterns/tree) and
+[`examples/sharded-kv/directory`](../sharded-kv/directory), then copy `patterns_tree.wasm` here as
+`tree.wasm` and `sharded_kv_directory.wasm` as `directory.wasm`.
 
 Open <http://localhost:8080>, then create the leaves once:
 
@@ -48,13 +47,12 @@ setup only gives the directory its map. The number of leaves is `LEAVES` in the
 front's environment (8 by default; a power of two spreads best). It is not
 authenticated here: put authorization in the front before exposing it.
 
-`npm run build:starlingmonkey` builds the same three components with the
-`-starlingmonkey.wasm` suffix.
+`npm run build:starlingmonkey` builds the front as `front-starlingmonkey.wasm`.
 
 What to expect:
 
 - **The counts are late.** A view reaches the root after up to
-  `flushEveryMs` (2 s) plus one flush, so a click shows a few seconds later.
+  `FLUSH_EVERY_MS` (2 s) plus one flush, so a click shows a few seconds later.
 - **Plain adds can be lost** when a node dies, as with any batched write:
   the views of roughly the last second of that leaf. What a leaf has sealed
   is never lost or counted twice.
