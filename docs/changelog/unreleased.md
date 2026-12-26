@@ -27,3 +27,7 @@
   repair`. Deploy this version's `map-operator.wasm` for it.
 
 ### Fixed
+
+- **A `repair` of a sharded map that cancels a change past its commit,** since the map was put back, first has the directory
+  shut out a commit that was made again and is still on its way (Rust SDK). It could arrive after the target had dropped its
+  copy, and nobody served the range then. Build the shards' class with this version.
