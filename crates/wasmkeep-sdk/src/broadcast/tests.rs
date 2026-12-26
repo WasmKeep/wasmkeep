@@ -81,19 +81,19 @@ fn message(body: &str, id: Option<&str>) -> Publish {
         id: id.map(str::to_owned),
     }
 }
-struct Db {
+pub(in crate::broadcast) struct Db {
     conn: rusqlite::Connection,
     flushes: usize,
     flush_error: Option<String>,
     /// Queries run and rows they returned.
     read: std::cell::Cell<usize>,
-    rows: std::cell::Cell<usize>,
+    pub(in crate::broadcast) rows: std::cell::Cell<usize>,
     /// The incarnation, and the clock.
     own: Option<String>,
     now: u64,
 }
 impl Db {
-    fn new() -> Self {
+    pub(in crate::broadcast) fn new() -> Self {
         Self {
             conn: rusqlite::Connection::open_in_memory().unwrap(),
             flushes: 0,

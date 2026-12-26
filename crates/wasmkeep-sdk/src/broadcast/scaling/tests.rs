@@ -420,3 +420,110 @@ fn r4_every_step_replays_after_lost_checkpoint() {
         }
     }
 }
+
+/// The tables of [`ScaleHost`], which fail at one statement of a save.
+struct Tables {
+    db: super::super::core::tests::Db,
+    fail_at: Option<&'static str>,
+}
+impl super::super::Store for Tables {
+    fn exec(&mut self, sql: &str, p: &[crate::Value], durable: bool) -> Result<(), String> {
+        if self.fail_at.is_some_and(|start| sql.starts_with(start)) {
+            return Err("crash".into());
+        }
+        assert_eq!(durable, sql == "COMMIT", "{sql}");
+        self.db.exec(sql, p, durable)
+    }
+    fn query(&self, sql: &str, p: &[crate::Value]) -> Result<Vec<Vec<crate::Value>>, String> {
+        self.db.query(sql, p)
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+impl ScaleIo for Tables {
+    fn load(&self) -> Result<ScaleState, String> {
+        let bytes = |sql| -> Result<Option<Vec<u8>>, String> {
+            let rows = super::super::Store::query(self, sql, &[])?;
+            Ok(rows.first().map(|r| r[0].as_bytes().unwrap().to_vec()))
+        };
+        let state = bytes("SELECT data FROM wasmkeep_room_scale")?;
+        let op = bytes("SELECT args FROM wasmkeep_room_ops")?;
+        let mut state = state.map_or(Ok(ScaleState::default()), |b| decode_state(&b))?;
+        state.op = op.map(|b| decode_op(&b)).transpose()?;
+        Ok(state)
+    }
+    fn save(&mut self, s: &ScaleState) -> Result<(), String> {
+        write(self, s, false)
+    }
+    fn execute(&mut self, _: ScaleCommand) -> Result<(), String> {
+        Ok(())
+    }
+}
+/// The group and the change under way are one: a save that fails at any statement leaves
+/// both as they were, and the change goes on from there to its end.
+#[test]
+fn r4_the_group_and_its_change_are_saved_together_or_not() {
+    for merge in [false, true] {
+        for cut in 0..if merge { 4 } else { 3 } {
+            for fail_at in [
+                "INSERT INTO wasmkeep_room_scale",
+                "DELETE FROM wasmkeep_room_ops",
+                "INSERT INTO wasmkeep_room_ops",
+                "COMMIT",
+            ] {
+                let last = cut + 1 == if merge { 4 } else { 3 };
+                if last && fail_at.ends_with("INTO wasmkeep_room_ops") {
+                    continue; // The last step leaves no change to save.
+                }
+                let what = format!("merge {merge}, step {cut}, {fail_at}");
+                let child = |name: &str, lo, hi, sockets| ScaleChild {
+                    name: name.into(),
+                    lo,
+                    hi,
+                    sockets: Some(sockets),
+                };
+                let mut s = ScaleState {
+                    next: 3,
+                    version: 1,
+                    children: if merge {
+                        let half = 1 << 63;
+                        vec![
+                            child("edge/a", 0, Some(half), 0),
+                            child("edge/b", half, None, 2),
+                        ]
+                    } else {
+                        vec![child("edge/a", 0, None, 8)]
+                    },
+                    ..ScaleState::default()
+                };
+                let mut tables = Tables {
+                    db: super::super::core::tests::Db::new(),
+                    fail_at: None,
+                };
+                for t in &PATTERN.tables[..2] {
+                    super::super::Store::exec(&mut tables, t.ddl, &[], false).unwrap();
+                }
+                let mut scale = Scaling::new(tables, "edge/r", 10).unwrap();
+                assert!(scale.begin(&mut s, 60000).unwrap(), "{what}");
+                for _ in 0..cut {
+                    scale.step(&mut s, 60000).unwrap();
+                }
+                let before = format!("{:?}", scale.state().unwrap());
+                scale.io.fail_at = Some(fail_at);
+                assert_eq!(scale.step(&mut s, 60000), Err("crash".into()), "{what}");
+                scale.io.fail_at = None;
+                // As an instance that starts again reads it.
+                let mut s = scale.state().unwrap();
+                assert_eq!(format!("{s:?}"), before, "{what}");
+                assert_eq!(s.op.as_ref().unwrap().step, cut, "{what}");
+                while s.op.is_some() {
+                    scale.step(&mut s, 60000).unwrap();
+                }
+                let s = scale.state().unwrap();
+                assert!(s.op.is_none(), "{what}");
+                assert_eq!(s.children.len(), if merge { 1 } else { 2 }, "{what}");
+            }
+        }
+    }
+}

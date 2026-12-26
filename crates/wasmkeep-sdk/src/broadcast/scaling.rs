@@ -897,41 +897,48 @@ pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
         },
     ],
 };
+/// [`ScaleHost::write`] over any [`super::Store`].
+fn write(db: &mut impl super::Store, s: &ScaleState, adopted: bool) -> Result<(), String> {
+    db.exec("BEGIN", &[], false)?;
+    let result = (|| {
+        if adopted {
+            db.exec(
+                "INSERT INTO wasmkeep_pusher_migration(id,step) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET step=1",
+                &[],
+                false,
+            )?;
+        }
+        db.exec(
+            "INSERT INTO wasmkeep_room_scale(id,data) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            &[encode_state(s).into()],
+            false,
+        )?;
+        db.exec("DELETE FROM wasmkeep_room_ops", &[], false)?;
+        if let Some(o) = &s.op {
+            db.exec(
+                "INSERT INTO wasmkeep_room_ops(id,kind,step,args) VALUES(?1,?2,?3,?4)",
+                &[
+                    o.id.clone().into(),
+                    format!("{:?}", o.kind).into(),
+                    (o.step as i64).into(),
+                    encode_op(o).into(),
+                ],
+                false,
+            )?;
+        }
+        db.exec("COMMIT", &[], true)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = db.exec("ROLLBACK", &[], false);
+    }
+    result
+}
 impl ScaleHost {
     /// The state and its operation row, durably; with `adopted`, the
     /// migration row of section 13 in the same transaction.
     fn write(&self, s: &ScaleState, adopted: bool) -> Result<(), String> {
-        storage::exec("BEGIN", &[]).map_err(|e| e.to_string())?;
-        let result = (|| {
-            if adopted {
-                storage::exec(
-                    "INSERT INTO wasmkeep_pusher_migration(id,step) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET step=1",
-                    &[],
-                )?;
-            }
-            storage::exec(
-                "INSERT INTO wasmkeep_room_scale(id,data) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-                &[encode_state(s).into()],
-            )?;
-            storage::exec("DELETE FROM wasmkeep_room_ops", &[])?;
-            if let Some(o) = &s.op {
-                storage::exec(
-                    "INSERT INTO wasmkeep_room_ops(id,kind,step,args) VALUES(?1,?2,?3,?4)",
-                    &[
-                        o.id.clone().into(),
-                        format!("{:?}", o.kind).into(),
-                        (o.step as i64).into(),
-                        encode_op(o).into(),
-                    ],
-                )?;
-            }
-            storage::exec_durable("COMMIT", &[])?;
-            Ok::<(), crate::SqlError>(())
-        })();
-        if result.is_err() {
-            let _ = storage::exec("ROLLBACK", &[]);
-        }
-        result.map_err(|e| e.to_string())
+        write(&mut super::Host, s, adopted)
     }
     /// Creates the tables (but the migration row's, created by `migrate`).
     /// Runs before each round; the schema check runs once an instance.

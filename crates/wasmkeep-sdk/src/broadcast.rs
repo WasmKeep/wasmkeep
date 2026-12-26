@@ -54,6 +54,9 @@ mod edge;
 #[cfg(all(test, feature = "actor"))]
 #[path = "broadcast/edge_tests.rs"]
 mod edge_tests;
+#[cfg(all(test, feature = "actor"))]
+#[path = "broadcast/round_tests.rs"]
+mod round_tests;
 #[cfg(feature = "actor")]
 pub use edge::{Ack, Edge, HostSockets, Item, Push, SendResult, SocketIo};
 #[cfg(feature = "actor")]
