@@ -228,10 +228,10 @@ async fn python_front_writes_under_a_split() {
     .unwrap();
     let data = tempfile::tempdir().unwrap();
     let mut config = ActorConfig::new(data.path());
-    for class in ["kv", "directory"] {
+    for class in ["kv", "directory", "operator"] {
         config.access.set(class, wasmkeep_server::Access::Internal);
     }
-    let mut classes: Vec<_> = ["kv", "directory"]
+    let mut classes: Vec<_> = ["kv", "directory", "operator"]
         .into_iter()
         .map(|class| {
             let wasm = guests::build_guest(
