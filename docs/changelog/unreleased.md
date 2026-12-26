@@ -181,6 +181,14 @@
   an older version: before the update, stop the workers and drop the ids that your consumers recorded since that
   moment. A queue that was put back with the whole app by an older version does not notice that: one `wasmkeep actor
   restore` of it, to now, closes the gap. Nothing tells whether it has happened to you.
+- **An open page misses no message of a room that was put back.** This concerns you if you restore a broadcast room
+  (`broadcast`, `RoomClient`) with `wasmkeep actor restore`, or with the whole app. A room gives each of its lives an
+  epoch, and one that was put back gave an epoch again that open pages had positions in. Where the room had started
+  anew between the restored moment and the restore, a page that had message 57 ignored the new 51 to 57, with no error.
+  Nothing was lost in the room: a reload showed them. So it has been since rooms came (0.6.0), in Rust and TypeScript.
+  Now the epoch after a restore is taken from the clock: pages take away what the room no longer has (`onLost`), and
+  show what is written since. **Epochs of such a room jump to about 1,770,000,000,000,000,** which a browser reads
+  exactly. What to do: rebuild the room's class with this SDK. Browsers, edges and pushers stay as they are.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not

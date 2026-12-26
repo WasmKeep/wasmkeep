@@ -3,6 +3,7 @@ import type { Value, Rows } from "wasmkeep:actor/types@0.2.0";
 import { byteLength, fits } from "./room-utf8";
 import { ensure, fromStorage } from "./schema";
 import { ROOM } from "./forms";
+import * as life from "./life";
 export interface Position {
     e: bigint;
     n: bigint;
@@ -123,7 +124,8 @@ export class Core {
      * assumes so. Memory only. */
     private idle = true;
     private pulled?: number;
-    constructor(private db: Store, private confirm = false) {
+    /** `own` answers the incarnation that the room runs as, where the node says it. */
+    constructor(private db: Store, private confirm = false, private own: () => string | undefined = () => undefined, private now: () => number = Date.now) {
     }
     /** Creates the tables. Throws when they are in a form this SDK does
      * not read (`wasmkeep_schema`). */
@@ -131,6 +133,7 @@ export class Core {
         ensure(fromStorage(this.db), ROOM);
         for (const t of ROOM.tables)
             this.db.exec(t.ddl, []);
+        life.init(fromStorage(this.db));
     }
     /** The whole window, oldest first. Not used on any per-event path. */
     messages(): Message[] {
@@ -167,10 +170,17 @@ export class Core {
     wake(): Epoch {
         if (this.epoch)
             return this.epoch;
-        const e = (this.epochs().at(-1)?.e ?? 0n) + 1n, base = this.last() ?? 0n;
+        let e = (this.epochs().at(-1)?.e ?? 0n) + 1n;
+        const base = this.last() ?? 0n, own = this.own();
         this.transaction(true, () => {
+            // A room that was put back opened epochs since that it no longer knows of,
+            // and browsers and edges hold positions in them. One past the clock is none
+            // of those, so what they have after its base is void.
+            life.countsOn(fromStorage(this.db), ROOM.name, own, this.now(), clock => {
+                e = clock > e ? clock : e;
+            });
             this.db.exec("INSERT INTO wasmkeep_room_epochs(e,base) VALUES(?1,?2)", [integer(e), integer(base)]);
-            this.db.exec("DELETE FROM wasmkeep_room_epochs WHERE e <= ?1", [integer(e > 64n ? e - 64n : 0n)]);
+            this.db.exec("DELETE FROM wasmkeep_room_epochs WHERE e <= (SELECT e FROM wasmkeep_room_epochs ORDER BY e DESC LIMIT 1 OFFSET 64)", []);
         });
         return this.epoch = { e, base };
     }

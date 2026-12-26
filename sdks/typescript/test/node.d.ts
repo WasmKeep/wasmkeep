@@ -60,4 +60,5 @@ declare const process: {
   execPath: string;
   env: Record<string, string | undefined>;
   kill(pid: number, signal?: string): void;
+  on(event: "exit", then: () => void): unknown;
 };

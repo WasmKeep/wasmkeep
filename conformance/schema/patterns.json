@@ -39,7 +39,7 @@
       ]
     },
     {
-      "pattern": "life", "version": 1, "sdks": ["rust"],
+      "pattern": "life", "version": 1, "sdks": ["rust", "typescript"],
       "tables": [
         { "table": "wasmkeep_life", "columns": [["pattern", "TEXT"], ["own", "TEXT"]] }
       ]

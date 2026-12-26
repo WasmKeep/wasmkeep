@@ -9,6 +9,7 @@
 mod support;
 
 mod queues;
+mod rooms;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};

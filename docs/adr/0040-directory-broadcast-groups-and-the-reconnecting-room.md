@@ -242,7 +242,13 @@ is one durable write per wake of an idle room.
   the epoch's `base`, so whoever holds a number above `base` from an
   older epoch knows it is void (section 6).
 
-`epochs` keeps the rows of the last 64 epochs.
+`epochs` keeps the rows of the last 64 epochs. (Amended 2026-12-26: an epoch
+is the one before plus one, unless the room was put back by a restore. Epochs
+it had opened since that moment are in positions that browsers and edges hold,
+and would be given again. The first epoch after a restore is the clock's, in
+microseconds, below 2^53 until 2255; the room knows by its incarnation. The
+numbers `n` stay without gaps, and no client changes: a later epoch with a
+lower base is what they already know.)
 A retained row validates its exact `(epoch, number)` cursor even after that epoch leaves the 64-entry ledger, allowing reset recovery to paginate without changing the wire format. The browser bounds pending live work to 64 frames and 1 MiB of conservatively accounted string storage, cancels obsolete recovery on overflow, and reconnects from the last applied position; each history request has a 30-second deadline (amended 2026-11-20: the waits between retries no longer count, see section 6).
 
 **How much can be lost.** With `confirm = false` (the default) a push
