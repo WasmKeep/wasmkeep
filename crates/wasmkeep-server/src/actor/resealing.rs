@@ -47,13 +47,15 @@
 //!   it would count as living, and never be removed (ADR 0054). Its removal counts from
 //!   then on.
 //!
-//! **An actor without an ownership record** is taken as any wake takes it: after a restore
-//! of the whole app none has one. But a few objects that no database can be made of, below
-//! the app's generation floor, are what landed late of an actor that was removed (ADR
-//! 0054). Nobody can ever read them, and whoever uses that name again could not begin
-//! beside them: they are deleted a day later ([`remove_left_over`]).
+//! **An actor without an ownership record** ([`unowned`]) is taken as any wake takes it if the
+//! last restore of the whole app brought it, which leaves none a record. Otherwise, at or
+//! below the app's generation floor, it is what an actor that was removed left (ADR 0054),
+//! and this must not bring it back. A few objects that no database can be made of landed
+//! late: nobody can ever read them, and whoever uses that name again could not begin
+//! beside them. They are deleted a day later ([`remove_left_over`]).
 //!
-//! **What it cannot do** is counted as `stuck`: an actor that does not restore. Such a one
+//! **What it cannot do** is counted as `stuck`: an actor that does not restore, and a removed
+//! one with a history that still has a beginning. Such a one
 //! is remembered, and not taken again for a day while its history is what it was
 //! ([`Resealing::stuck`]): each time costs a rewrite of its record.
 //!
@@ -285,10 +287,35 @@ async fn is_old(
     Ok(form.map(|form| goal.refuses(form.as_ref().map_err(String::as_str))))
 }
 
-/// Whether no database can be made of any of it: there is no snapshot, and no segment of an
-/// empty database.
-pub(crate) fn no_beginning(listing: &Listing) -> bool {
-    listing.snapshots.is_empty() && listing.segments.iter().all(|s| s.parent().txid > 0)
+/// What the history of an actor without an ownership record is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unowned {
+    /// Gone.
+    Nothing,
+    /// An actor's, as the last restore of the whole app brought it, or of one that has not
+    /// got its first record yet.
+    Takes,
+    /// Of an actor that was removed since: a database can still be made of it.
+    Removed,
+    /// Of such a one, objects that landed late: no database can be made of any of them.
+    LandedLate,
+}
+
+/// See [`Unowned`]. `floor`: the app's generation floor, which every removal raises to its
+/// actor's generation before it deletes anything; `restored`: the highest generation that the
+/// last restore of the whole app brought, which raised the floor above it.
+pub(crate) fn unowned(listing: &Listing, floor: u64, restored: Option<u64>) -> Unowned {
+    let highest = listing.highest_generation();
+    let first = |s: &wasmkeep_cluster::replication::Segment| s.parent().txid == 0;
+    if listing.segments.is_empty() && listing.snapshots.is_empty() {
+        Unowned::Nothing
+    } else if highest > floor || restored.is_some_and(|restored| highest <= restored) {
+        Unowned::Takes
+    } else if listing.snapshots.is_empty() && !listing.segments.iter().any(first) {
+        Unowned::LandedLate
+    } else {
+        Unowned::Removed
+    }
 }
 
 /// Deletes `objects`, all there is of an actor without an ownership record, of which no
@@ -310,6 +337,19 @@ async fn remove_left_over(
     }
     let epoch = cluster.lease_epoch();
     let folder = cluster.history_key(address);
+    // Once more, right before: another object there may be what these belong to.
+    let limit = Some(cluster.lease_attempt);
+    let now = crate::replica::list_listed(&cluster.store, &format!("{folder}/"), limit).await;
+    let now = match now {
+        Ok(now) => now,
+        Err(e) => return Resealed::Failed(e.to_string()),
+    };
+    if !now
+        .iter()
+        .all(|(key, _)| !is_history(key) || objects.iter().any(|o| o.key == *key))
+    {
+        return Resealed::Failed("its history changed meanwhile".into());
+    }
     for object in objects {
         let at = object_store::path::Path::from(format!("{folder}/{}", object.key));
         if let Err(why) = cluster.delete_object(epoch, &at).await {
@@ -1261,16 +1301,22 @@ async fn one(
     let take = match record {
         None => {
             let listing = Listing::from_keys(objects.iter().map(|o| o.key.as_str()));
-            match cluster.reclaim_floor().await {
-                Ok((_, floor))
-                    if no_beginning(&listing) && listing.highest_generation() <= floor =>
-                {
-                    return remove_left_over(cluster, address, &objects).await;
+            let floor = match cluster.reclaim_floor().await {
+                Ok((_, floor)) => floor,
+                Err(e) => return Resealed::Failed(e),
+            };
+            let restored = cluster.restored_to.get().map(|to| to.generation);
+            match unowned(&listing, floor, restored) {
+                Unowned::Nothing => return Resealed::Clean,
+                Unowned::LandedLate => return remove_left_over(cluster, address, &objects).await,
+                Unowned::Removed => {
+                    let why = "it was removed, and a history that opens is left of it: move its \
+                               folder away, or send it a request to have it back";
+                    return Resealed::Stuck(why.into());
                 }
-                Ok(_) => Take::Woken {
+                Unowned::Takes => Take::Woken {
                     idle_since_ms: None,
                 },
-                Err(e) => return Resealed::Failed(e),
             }
         }
         // A removal under way, or nothing that this version reads.

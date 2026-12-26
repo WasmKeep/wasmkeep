@@ -219,6 +219,11 @@ async fn what_is_in_the_way_is_named_with_its_remedy() {
     let refused = app.finish(Finish::Conversion).await.unwrap_err();
     assert!(!refused.to_string().contains("accept-loss"), "{refused}");
 
+    // The others were never removed: each has its record.
+    for name in ["a", "c"] {
+        app.record(name, &held(None, None)).await;
+    }
+
     // What a removed actor left: no first segment, no record, and below the floor.
     app.puts("e", &object(4), None).await;
     let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
@@ -228,6 +233,10 @@ async fn what_is_in_the_way_is_named_with_its_remedy() {
     let at = wasmkeep_cluster::generation_floor::key(&StateRoot::new("", "acme", "shop"));
     put_at(&app.app, &format!("prod/{at}"), &floor.encode()).await;
     alone(&["1 actor(s) that were removed", "cart/e"]).await;
+
+    // A removed one of which a history that opens is left, or an older restore's.
+    app.puts("f", &object(0), None).await;
+    alone(&["1 actor(s) without an ownership record", "cart/f"]).await;
 
     // Of no actor, or of no form.
     let staged = root().bucket_key(Family::Restores, "cart/66/0123456789abcdef.ltx");
@@ -239,7 +248,7 @@ async fn what_is_in_the_way_is_named_with_its_remedy() {
         "1 staged database(s)",
         "1 object(s) that are neither plain nor encrypted",
         &format!("{at} ("),
-        "8 object(s) of the history",
+        "9 object(s) of the history",
     ])
     .await;
 }
@@ -276,8 +285,9 @@ async fn a_restore_asked_for_meanwhile_is_seen() {
     let request = root().bucket_key(Family::Restores, "cart/78/0123456789abcdef");
     let refused = app
         .finish_beside(|line| {
-            line.contains("Looking")
-                .then(|| (request.clone(), b"x".to_vec()))
+            let asks = line.contains("Looking");
+            let asks = asks.then(|| (request.clone(), b"x".to_vec()));
+            asks.into_iter().collect()
         })
         .await;
     assert!(matches!(refused, Err(OperateError::RestoresPending(_))));
@@ -289,10 +299,10 @@ impl App {
     /// that the command prints.
     async fn finish_beside(
         &self,
-        then: impl Fn(&str) -> Option<(String, Vec<u8>)> + Send + Sync,
+        then: impl Fn(&str) -> Vec<(String, Vec<u8>)> + Send + Sync,
     ) -> Result<Finished, OperateError> {
         let say = |line: &str| {
-            if let Some((key, body)) = then(line) {
+            for (key, body) in then(line) {
                 let put = put_at(&self.app, &key, &body);
                 futures_util::FutureExt::now_or_never(put).unwrap();
             }
@@ -391,11 +401,12 @@ async fn a_node_that_begins_meanwhile_has_it_read_again() {
             said.push(line.to_owned());
             let looks = said.iter().filter(|line| line.contains("Looking")).count();
             if line.contains("Looking") && looks <= times {
-                return Some(app.node(&format!("n{looks}"), &first));
+                return vec![app.node(&format!("n{looks}"), &first)];
             }
             // Then it says so, as every node does once it has read the line.
-            line.contains("once more")
-                .then(|| app.node(&format!("n{looks}"), says))
+            let again = line.contains("once more");
+            let again = again.then(|| app.node(&format!("n{looks}"), says));
+            again.into_iter().collect()
         })
     };
     let keep = begins(9, &unsaid).await.unwrap_err();
@@ -421,8 +432,9 @@ async fn nodes_are_asked_before_and_after() {
     let (key, body) = app.node("n1", &refuses);
     let meanwhile = app
         .finish_beside(|line| {
-            line.contains("Looking")
-                .then(|| (key.clone(), body.clone()))
+            let comes = line.contains("Looking");
+            let comes = comes.then(|| (key.clone(), body.clone()));
+            comes.into_iter().collect()
         })
         .await;
     assert!(matches!(meanwhile, Err(OperateError::NodesNotReady(_))));
@@ -438,5 +450,32 @@ async fn nodes_are_asked_before_and_after() {
     live_node_saying(&app.app, "n1", &format!("{NEXT}.0"), "take sealed-state").await;
     app.refused(Finish::Conversion, &["n1 does not say which"])
         .await;
+    assert_eq!(app.line().await, SEALED);
+}
+
+/// The whole app is restored, from begin to end, while its history is read, and what it
+/// brings lies behind where the reading is. It is all read once more, and the end is
+/// refused for what is in the clear.
+#[tokio::test]
+async fn a_whole_app_restore_that_ends_meanwhile_is_seen() {
+    let app = sealed().await;
+    app.puts("z", &object(0), Some(&app.first)).await;
+    let brought = root().bucket_key(Family::History, &format!("cart/a/{}", object(0)));
+    let restored = wasmkeep_cluster::restored_to::RestoredTo {
+        generation: 1,
+        at_ms: 5,
+        id: "a".into(),
+    };
+    let at = wasmkeep_cluster::restored_to::key(&StateRoot::new("", "acme", "shop"));
+    let ended = app
+        .finish_beside(|line| {
+            if !line.contains("1 so far") {
+                return Vec::new();
+            }
+            let restored = (format!("prod/{at}"), restored.encode());
+            vec![(brought.clone(), b"LTX1".to_vec()), restored]
+        })
+        .await;
+    assert!(matches!(ended, Err(OperateError::Left(_))), "{ended:?}");
     assert_eq!(app.line().await, SEALED);
 }

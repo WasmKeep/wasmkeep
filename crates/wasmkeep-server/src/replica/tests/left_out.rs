@@ -213,6 +213,31 @@ async fn a_late_object_past_a_recorded_head_is_left_out() {
     app.store.head(&late).await.unwrap();
 }
 
+/// One that nobody would have read, since no plan can be made with it: a segment whose
+/// parent never landed, or one of a hold in between that hides the recorded head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_spoils_the_plan_is_left_out() {
+    let app = App::new(true).await;
+    app.ends().await;
+    // Holds that only read: each records the same head as its own.
+    for _ in 0..3 {
+        app.opens().await.unwrap();
+    }
+    let alone = app.segment(app.generation, 4);
+    let between = app.segment(app.generation + 1, 1);
+    for (n, late) in [alone, between].iter().enumerate() {
+        app.lands(late).await;
+        let started = std::time::Instant::now();
+        assert_eq!(app.opens().await.unwrap(), (2, 1), "{late}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "nothing to wait for"
+        );
+        assert_eq!(left_out(&app.node), n as u64 + 1, "{late}");
+        app.store.delete(late).await.unwrap();
+    }
+}
+
 /// The same under an older data key than the app takes, the actor's own bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_under_an_older_data_key_is_left_out_too() {
@@ -271,6 +296,40 @@ async fn the_last_object_of_a_history_without_a_recorded_end_is_needed() {
     assert_eq!(app.opens().await.unwrap(), (2, 1));
 }
 
+/// A listing that is behind, beside an object that is in nobody's way: later, not damage.
+/// It opens once the head is listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_that_is_not_listed_yet_is_waited_for_beside_one() {
+    let app = App::new(true).await;
+    app.ends().await;
+    let head = app.segment(app.generation, 2);
+    let good = app.store.get(&head).await.unwrap().bytes().await.unwrap();
+    for stray in [app.snapshot(2), app.segment(app.generation, 3)] {
+        app.store.delete(&head).await.unwrap();
+        app.lands(&stray).await;
+        let behind = app.opens().await;
+        let Err(ReplicaError::Visibility(why)) = behind else {
+            panic!("{stray}: {behind:?}");
+        };
+        assert!(why.contains(stray.as_ref()), "{why}");
+        app.store.put(&head, good.clone().into()).await.unwrap();
+        // The node waits a little before it tries such an actor again.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(app.opens().await.unwrap(), (2, 1), "{stray}");
+        app.store.delete(&stray).await.unwrap();
+    }
+}
+
+/// A gap that every listing shows is one, with a recorded head too: not "later" for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gap_that_stays_is_damage() {
+    let app = App::new(true).await;
+    app.ends().await;
+    let first = app.snapshot(1);
+    app.lands(&first).await;
+    app.stays_closed("missing", &first).await;
+}
+
 /// The rest has a gap where it was, or is nothing: closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rest_must_be_whole() {
@@ -320,7 +379,9 @@ fn only_a_complete_record_says_that_the_last_object_is_not_needed() {
     for (left, floor, needed) in [
         (without(1, 3), Some(&complete), false),
         (without(1, 3), Some(&crashed), true),
+        // Of a later hold, whatever its transaction.
         (without(2, 1), Some(&crashed), true),
+        (without(2, 1), None, true),
         (without(1, 3), None, true),
         (without(1, 1), Some(&crashed), false),
         (without(1, 1), None, false),

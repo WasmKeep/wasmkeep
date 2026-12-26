@@ -558,9 +558,8 @@ pub(super) fn log_restore_end(
 /// - and what is left out is not past its end, unless the last holder recorded where its
 ///   acknowledged writes ended. After a crash the recorded head is the one of before, and
 ///   the last object there may hold a write that a client was told is kept.
+#[derive(Default)]
 pub(super) struct Without {
-    /// What the first plan said of the object that it met.
-    why: String,
     /// All of them that the last listing showed, relative to the actor's folder.
     keys: Vec<String>,
 }
@@ -568,8 +567,7 @@ pub(super) struct Without {
 impl Without {
     #[cfg(test)]
     pub(super) fn of(key: String) -> Self {
-        let (why, keys) = (String::new(), vec![key]);
-        Self { why, keys }
+        Self { keys: vec![key] }
     }
 
     /// Takes them out of `listed`, each object looked at by its first bytes.
@@ -623,12 +621,14 @@ impl Without {
         segments.chain(left.snapshots.iter().copied()).collect()
     }
 
-    /// Whether what is left out is the object at `floor` itself.
+    /// Whether the segment at `floor` itself is left out. Not of a snapshot there: the
+    /// segment may only not be listed yet.
     fn has(&self, floor: Option<&Requirement>) -> bool {
+        let left = Listing::from_keys(self.keys.iter().map(String::as_str));
         floor.is_some_and(|floor| {
-            self.positions().iter().any(|id| {
+            left.segments.iter().any(|s| {
                 matches!(floor.head, Position::Known { generation, txid, .. }
-                    if (generation, txid) == (id.generation, id.txid))
+                    if (generation, txid) == (s.id.generation, s.id.txid))
             })
         })
     }
@@ -643,30 +643,39 @@ impl Without {
         let labels = cluster.sealing().labels();
         let (app, actor) = (crate::logging::app(address), crate::logging::actor(address));
         let left_out = &self.keys;
+        if left_out.is_empty() {
+            // Looked for in vain: something else is wrong.
+            return restored;
+        }
+        let named = |key: &String| format!("{}/{key}", cluster.history_key(address));
+        let mut objects: Vec<String> = left_out.iter().take(3).map(named).collect();
+        if left_out.len() > objects.len() {
+            objects.push(format!("{} more", left_out.len() - objects.len()));
+        }
+        let objects = objects.join(", ");
         match restored {
             Ok(replica) => {
                 crate::metrics::left_out(labels, left_out.len() as u64);
                 tracing::warn!(app = %app, actor = %actor, ?left_out, head = ?replica.head, "objects that the app takes no more were left out of an actor's restore: the rest is whole and has every acknowledged write. They stay where they are until a collection removes them; `wasmkeep cluster verify` names them");
                 Ok(replica)
             }
+            // What is missing may only not be listed yet: later, and no damage.
+            Err(ReplicaError::Visibility(why)) => Err(ReplicaError::Visibility(format!(
+                "{why}. Left out, since the app takes them no more: {objects}. If this lasts, one \
+                 of them is needed: copy each to a safe place; a backup of the app has the actor \
+                 as it was before"
+            ))),
             Err(
                 ReplicaError::Restore(why)
-                | ReplicaError::Visibility(why)
                 | ReplicaError::MissingLink(why)
                 | ReplicaError::TakenNoMore(why),
             ) => {
                 tracing::error!(app = %app, actor = %actor, ?left_out, "an actor stays closed: an object that the app takes no more may hold an acknowledged write");
-                let named = |key: &String| format!("{}/{key}", cluster.history_key(address));
-                let mut objects: Vec<String> = left_out.iter().take(3).map(named).collect();
-                if left_out.len() > objects.len() {
-                    objects.push(format!("{} more", left_out.len() - objects.len()));
-                }
                 Err(ReplicaError::Restore(format!(
-                    "{}. What the app takes no more may hold an acknowledged write, so the actor \
-                     stays closed. Without {}: {why}. First copy each to a safe place. A backup of \
-                     the app has the actor as it was before",
-                    self.why,
-                    objects.join(", ")
+                    "the app takes these objects no more, in the clear or under a retired data \
+                     key, and one may hold an acknowledged write, so the actor stays closed: \
+                     {objects}. Without them: {why}. First copy each to a safe place. A backup of \
+                     the app has the actor as it was before"
                 )))
             }
             Err(e) => Err(e),
@@ -1180,8 +1189,8 @@ impl Replica {
         // Whether every listing so far showed a link missing: only all ten
         // listings the bound allows, each so, make it a corruption.
         let mut all_missing = true;
-        // Once the plan met an object that the app takes no more: why, and what is left
-        // out of the plan since.
+        // Once the plan met an object that the app takes no more, or could not be made:
+        // what is left out of it since.
         let mut without: Option<Without> = None;
         let restored = loop {
             let tried = Self::restore_within(
@@ -1198,11 +1207,15 @@ impl Replica {
             .await;
             all_missing &= matches!(tried, Err(ReplicaError::MissingLink(_)));
             match tried {
-                Err(ReplicaError::TakenNoMore(why)) if without.is_none() => {
-                    without = Some(Without {
-                        why,
-                        keys: Vec::new(),
-                    });
+                // One was met; or such a one, which nobody read yet, may be why the plan
+                // fails: a segment has no parent, or one of a hold in between hides the head.
+                Err(
+                    ReplicaError::TakenNoMore(_)
+                    | ReplicaError::Visibility(_)
+                    | ReplicaError::MissingLink(_),
+                ) if without.is_none() && cluster.sealing().looks_first() => {
+                    without = Some(Without::default());
+                    all_missing = true;
                 }
                 Err(ReplicaError::Visibility(why) | ReplicaError::MissingLink(why))
                     if attempt < RELIST_MS.len() =>
@@ -1294,6 +1307,12 @@ impl Replica {
             // one, as before.
             wasmkeep_cluster::replication::PlanError::Missing { .. }
                 if floor.is_some_and(|f| matches!(f.head, Position::Known { .. })) =>
+            {
+                ReplicaError::MissingLink(e.to_string())
+            }
+            // Once more without what the app takes no more ([`Without`]).
+            wasmkeep_cluster::replication::PlanError::Missing { .. }
+                if without.is_none() && cluster.sealing().looks_first() =>
             {
                 ReplicaError::MissingLink(e.to_string())
             }

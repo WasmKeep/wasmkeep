@@ -10,8 +10,9 @@
 //!    clear, and the whole app is not being restored or deleted;
 //! 4. the first bytes of every object of the history are read: the line to write must
 //!    refuse none. This takes from seconds to hours;
-//! 5. so 1 and 3 are asked again, and whether a node began since, or took back what it
-//!    said: then all begins again at 2;
+//! 5. so 1 and 3 are asked again, whether a node began since, or took back what it said,
+//!    and whether the whole app was restored since, from begin to end: what that brought may
+//!    lie behind where the reading was. Then all begins again at 2;
 //! 6. the line, on the condition that it is still the one of 1.
 //!
 //! It deletes nothing, and no data key. What a witness holds under an older key is sealed
@@ -33,12 +34,13 @@ use wasmkeep_cluster::lease::Bucket as _;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::object_store::{AppLeases, ObjectStoreBucket};
 use wasmkeep_cluster::replication::Listing;
+use wasmkeep_cluster::restored_to::{self, RestoredTo};
 use wasmkeep_cluster::sealed_state::Quiet;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 
 use super::estimate::span;
 use super::{OperateError, Operator, Wait};
-use crate::actor::resealing::{is_history, no_beginning, only_collects};
+use crate::actor::resealing::{Unowned, is_history, only_collects, unowned};
 use crate::cluster::sealing::Goal;
 use crate::secrets::SecretsKey;
 use crate::state_keys::{Current, History, Use, bucket, form_of};
@@ -55,7 +57,7 @@ const AT_ONCE: usize = 16;
 /// Actors or objects named for each reason.
 const NAMED: usize = 3;
 /// How often a long reading says how far it is.
-const SAY_EVERY: Duration = Duration::from_secs(10);
+pub(super) const SAY_EVERY: Duration = Duration::from_secs(10);
 /// How long a node keeps old history unless it is told otherwise.
 const WINDOW: Duration = Duration::from_secs(3_600);
 
@@ -109,7 +111,9 @@ enum Kind {
     PassOff(String),
     /// Acknowledged writes of it are with this node, which is gone.
     Witness(String),
-    /// Of an actor that was removed.
+    /// Of an actor that was removed: what landed late.
+    LandedLate,
+    /// Of such a one, or of one that an older `wasmkeep` restored: a history that opens.
     Removed,
     /// A staged database.
     Staged,
@@ -183,6 +187,12 @@ impl fmt::Display for Left {
                      accept-loss`"
                 ),
                 Kind::Removed => write!(
+                    f,
+                    "{count} actor(s) without an ownership record ({names}): removed, with a \
+                     history left that opens, or brought by an older version's restore. To have \
+                     one back, send it a request; otherwise move its folder away"
+                ),
+                Kind::LandedLate => write!(
                     f,
                     "{count} actor(s) that were removed, of which an object landed late \
                      ({names}): the nodes delete it once it is a day old"
@@ -258,6 +268,8 @@ impl Operator {
         let mut began = BTreeSet::new();
         for _ in 0..TIMES {
             let quiet = self.wait_quiet(line.number, wait).await?;
+            // Before the look for one that is under way.
+            let restored = self.restored().await?;
             self.check_no_restore().await?;
             let mut read = self.read_all(to, wait).await?;
             if read.left.objects > 0 {
@@ -281,6 +293,11 @@ impl Operator {
                 continue;
             }
             self.check_no_restore().await?;
+            if self.restored().await? != restored {
+                (wait.say)("The whole app was restored meanwhile: once more");
+                began = BTreeSet::from(["a restore of the whole app".to_owned()]);
+                continue;
+            }
             self.keys.advance(secrets, line, to).await?;
             return Ok(Finished {
                 current: to,
@@ -306,6 +323,13 @@ impl Operator {
 
     fn root(&self) -> StateRoot {
         StateRoot::new("", &self.tenant, &self.app)
+    }
+
+    /// The last restore of the whole app.
+    async fn restored(&self) -> Result<Option<RestoredTo>, OperateError> {
+        let key = restored_to::key(&self.root());
+        let read = restored_to::read(&self.bucket(), &key).await;
+        read.map_err(|e| OperateError::App(e.to_string()))
     }
 
     async fn leases(&self) -> Result<AppLeases, OperateError> {
@@ -418,7 +442,7 @@ impl Operator {
                 }
             }
             read.history.add(key, form);
-            if said.elapsed() >= SAY_EVERY {
+            if said.elapsed() >= self.say_every {
                 said = Instant::now();
                 let (seen, left) = (read.history.total(), read.left.objects);
                 (wait.say)(&format!("  {seen} so far, {left} of them in the way"));
@@ -450,13 +474,14 @@ impl Operator {
         let floor = generation_floor::read(&self.bucket(), &key).await;
         let floor = floor.map_err(|e| OperateError::App(e.to_string()))?;
         let floor = floor.0.generation;
+        let restored = self.restored().await?.map(|to| to.generation);
 
         let goal = Goal::of(to);
         let live = &live;
         let looks: Vec<_> = std::mem::take(&mut read.actors)
             .into_iter()
             .map(|actor| async move {
-                let kind = self.kind_of(goal, &actor, live, floor).await?;
+                let kind = self.kind_of(goal, &actor, live, (floor, restored)).await?;
                 Ok::<_, OperateError>((actor, kind))
             })
             .collect();
@@ -481,7 +506,7 @@ impl Operator {
         goal: Goal,
         actor: &str,
         live: &BTreeMap<String, bool>,
-        floor: u64,
+        (floor, restored): (u64, Option<u64>),
     ) -> Result<(Kind, Option<u64>), OperateError> {
         let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
         let record = self.root().key(Family::Owners, actor);
@@ -524,8 +549,12 @@ impl Operator {
             objects.push((key.to_owned(), modified, old));
         }
         let names = Listing::from_keys(objects.iter().map(|(key, ..)| key.as_str()));
-        if record.is_none() && no_beginning(&names) && names.highest_generation() <= floor {
-            return Ok((Kind::Removed, None));
+        if record.is_none() {
+            match unowned(&names, floor, restored) {
+                Unowned::Removed => return Ok((Kind::Removed, None)),
+                Unowned::LandedLate => return Ok((Kind::LandedLate, None)),
+                Unowned::Takes | Unowned::Nothing => {}
+            }
         }
         let newest_ms = only_collects(&objects);
         let kind = newest_ms.map_or(Kind::NotYet, |_| Kind::Window);
