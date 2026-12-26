@@ -36,6 +36,7 @@ struct Shared {
     attempts: Arc<wasmkeep_server::settle::Settle>,
     /// The same bucket, by a client that repeats no request.
     store_once: Arc<dyn object_store::ObjectStore>,
+    files: wasmkeep_server::blobs::FileRequests,
     prefix: String,
     bucket: String,
     /// Presigns downloads when the start proof passed, once per process
@@ -74,6 +75,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     let wasmkeep_cli::WatchedBucket {
         store,
         once,
+        files,
         prefix,
         attempts,
     } = crate::open_bucket_watched(&bucket)?;
@@ -151,6 +153,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         store,
         attempts,
         store_once: once,
+        files,
         prefix,
         bucket: bucket.clone(),
         egress_limits: wasmkeep_server::egress::NodeLimits::shared_by(file.apps.len()),
@@ -420,6 +423,7 @@ async fn start_runtime(
         Arc::clone(&shared.store_once),
     );
     cluster.prefix = shared.prefix.clone();
+    cluster.file_requests = Some(shared.files.clone());
     cluster.first_read = first_read.await.ok().flatten();
     cluster.attempts = Some(Arc::clone(&shared.attempts));
     cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);

@@ -113,6 +113,15 @@ fn the_test_store_is_safe_and_left_as_found() {
             "{name}: {shown}"
         );
     }
+    // Where only files use a condition, a store without it is no worse than a warning.
+    for name in ["delete-if-match", "complete-if-match"] {
+        let line = stdout.lines().find(|l| l.contains(name)).expect(&shown);
+        assert!(
+            line.starts_with("pass") || line.starts_with("warn"),
+            "{line}"
+        );
+        assert!(line.contains("for another version is"), "{line}");
+    }
     assert!(stdout.contains("is empty again"), "{shown}");
     assert!(
         stdout
