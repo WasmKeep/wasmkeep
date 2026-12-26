@@ -40,6 +40,12 @@ Run `./scripts/check.sh` before committing:
   `sdks/zig/test/run.sh` runs its clients over the C SDK natively (with
   Zig 0.17, on a change to either).
 
+A test that needs a guest of this repository asks for it with
+`guests::build_guest` or `prebuilt::guest` (both in
+`crates/wasmkeep-server/tests/support/`), with its folder and its name written
+out: CI then builds it before the tests (`scripts/test-guests.py` finds the
+calls), and not inside the test's time limit.
+
 A test that needs what may not be there (a component that it does not build, a
 server, a program) asks for it with `skips::built`, `skips::var` or
 `skips::need` (`crates/wasmkeep-server/tests/support/skips.rs`) and returns
@@ -144,7 +150,7 @@ repository rules, not elapsed time:
 - **On a pull request**: format, clippy, MSRV, the simulations, the
   examples, dependency and licence checks, the docs site, the
   publication backstop described below, the LTX conformance, the workspace
-  tests on Linux x86_64 in ten shards (`test (ubuntu-latest)` passes when
+  tests on Linux x86_64, in shards (`test (ubuntu-latest)` passes when
   every shard did), and the cluster suites built as the next minor release.
   A test that fails once is run again and reported as flaky. The
   dependency check reads the security advisories only when the pull
@@ -163,9 +169,9 @@ repository rules, not elapsed time:
   an almost-finished code entry when that avoids a redundant broad run. Merge
   when required checks pass; optional jobs do not hold the merge.
 - **On a push to `main` or to a `release/**` branch**: the full suite but
-  macOS. That adds the tests on Linux arm64 (six shards, with no retry on
-  either platform), the advisories, every language, the S3 suites and the
-  PostgreSQL suites. The job `full suite` passes when every one of them
+  macOS. That adds the tests on Linux arm64 (with no retry on either
+  platform), the advisories, every language, the longer TypeScript tests, the
+  S3 suites and the PostgreSQL suites. The job `full suite` passes when every one of them
   did; a release needs it on its commit ([releasing](docs/releasing.md)).
   Only the latest commit runs: a newer push replaces the run in progress,
   except for a release commit's. A failure there is fixed forward.

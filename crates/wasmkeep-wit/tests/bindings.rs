@@ -6,8 +6,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
-use std::path::PathBuf;
-use std::process::Command;
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_wit::ActorCorePre;
@@ -18,26 +18,6 @@ use wasmkeep_wit::wasmkeep::actor::{actors, alarms, calls, env, storage, types, 
 use wasmtime::component::{HasSelf, Linker, Resource, ResourceTable};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
-
-fn build(dir: &str, name: &str) -> Vec<u8> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "-j",
-            "4",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building {dir} failed");
-    std::fs::read(root.join(format!("target/wasm32-wasip2/release/{name}.wasm"))).unwrap()
-}
 
 /// Links `actor-core` interface by interface: the world's `add_to_linker`
 /// would define `wasi:io` again, which `blobs` uses and WASI links.
@@ -64,21 +44,7 @@ fn linker(runtime: &Runtime) -> Linker<State> {
 }
 
 fn counter_wasm() -> Vec<u8> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building examples/counter failed");
-    std::fs::read(root.join("target/wasm32-wasip2/release/counter.wasm")).unwrap()
+    std::fs::read(prebuilt::guest("examples/counter", "counter")).unwrap()
 }
 
 /// Records every storage call; alarms kept in a field.
@@ -388,21 +354,7 @@ async fn counter_on_init_reaches_the_host() {
 #[test]
 fn hello_is_not_an_actor() {
     // A plain wasi:http component lacks the actor exports.
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let wasm = std::fs::read(root.join("target/wasm32-wasip2/release/hello.wasm")).unwrap();
+    let wasm = std::fs::read(prebuilt::guest("examples/hello", "hello")).unwrap();
 
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 2,
@@ -430,20 +382,26 @@ fn components_using_files_link_in_both_worlds() {
             .any(|(name, _)| name == "wasmkeep:actor/blobs@0.2.0")
     };
     let actor = runtime
-        .compile(&build(
-            "../wasmkeep-server/tests/guests/blob-actor",
-            "blob_actor",
-        ))
+        .compile(
+            &std::fs::read(prebuilt::guest(
+                "crates/wasmkeep-server/tests/guests/blob-actor",
+                "blob_actor",
+            ))
+            .unwrap(),
+        )
         .unwrap();
     assert!(blobs_import(&actor));
     let pre = runtime.instantiate_pre(&linker(&runtime), &actor).unwrap();
     ActorCorePre::new(pre).unwrap();
 
     let front = runtime
-        .compile(&build(
-            "../wasmkeep-server/tests/guests/test-front",
-            "test_front",
-        ))
+        .compile(
+            &std::fs::read(prebuilt::guest(
+                "crates/wasmkeep-server/tests/guests/test-front",
+                "test_front",
+            ))
+            .unwrap(),
+        )
         .unwrap();
     assert!(blobs_import(&front));
     let mut linker = Linker::<State>::new(runtime.engine());

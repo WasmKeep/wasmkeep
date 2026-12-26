@@ -25,7 +25,7 @@ every SDK manifest carries (`scripts/check-versions.py`).
 ## What CI must pass
 
 Every push to `main` or to a `release/**` branch runs the full suite but
-macOS: the tests on Linux x86_64 (ten shards) and arm64 (six shards), the
+macOS: the tests on Linux x86_64 and arm64, both in shards, the
 cluster suites as the next minor release, the simulations, the advisories,
 every language, the S3 suites and the PostgreSQL suites. The
 CI job `full suite` passes when every one of those jobs passed (a skipped
@@ -75,6 +75,10 @@ the maintainer who makes it runs them once, on an idle workstation, after the
 release pull request is merged and before `release.sh tag`:
 `./scripts/check.sh --full` does it. The result goes in a comment on that pull
 request.
+
+A job's time limit is about twice what the job takes. One that used more than
+two thirds of it is named in the summary of `full suite`, with a warning: divide
+it, or raise the limit, before a slow runner stops it.
 
 The tests on macOS run nightly and when CI is started by hand. They are
 not part of `full suite` and do not gate a release: macOS is no release

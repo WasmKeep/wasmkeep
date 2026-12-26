@@ -8,7 +8,7 @@ struct Jobs(App);
 impl Jobs {
     async fn start() -> Self {
         let class = |class: &'static str| {
-            let wasm = built(&format!("examples/jobs/{class}"), &format!("jobs_{class}"));
+            let wasm = prebuilt::guest(&format!("examples/jobs/{class}"), &format!("jobs_{class}"));
             (class, wasm)
         };
         Self(App::start(&["app", "kv", "queue"].map(class), None).await)

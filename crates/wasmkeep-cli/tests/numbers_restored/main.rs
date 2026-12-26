@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 #[path = "../../../wasmkeep-server/tests/support/skips.rs"]
 mod skips;
 #[path = "../support/mod.rs"]
@@ -44,19 +46,6 @@ fn repository(path: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(path)
-}
-
-/// The Rust actor in `dir`, built.
-fn built(dir: &str, name: &str) -> PathBuf {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(repository(dir))
-        .args(["build", "--release", "--locked"])
-        .args(["--target", "wasm32-wasip2"])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building {dir}");
-    repository(dir).join(format!("target/wasm32-wasip2/release/{name}.wasm"))
 }
 
 /// An app on one node.

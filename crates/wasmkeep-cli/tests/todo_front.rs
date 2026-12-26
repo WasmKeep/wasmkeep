@@ -8,6 +8,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 #[path = "../../wasmkeep-server/tests/support/skips.rs"]
 mod skips;
 mod support;
@@ -20,29 +22,6 @@ use std::time::{Duration, Instant};
 
 const ALICE: &str = "0123456789abcdef0123456789abcdef";
 const BOB: &str = "fedcba9876543210fedcba9876543210";
-
-fn build(dir: &str, name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/todo-front")
-        .join(dir);
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "building examples/todo-front/{dir} failed"
-    );
-    root.join(format!("target/wasm32-wasip2/release/{name}.wasm"))
-}
 
 struct Server {
     child: Child,
@@ -78,11 +57,14 @@ fn ts_built(file: &str) -> Option<PathBuf> {
 }
 
 fn start(tokens: Option<&str>) -> Server {
-    start_front(build("front", "todo_front"), tokens)
+    start_front(
+        prebuilt::guest("examples/todo-front/front", "todo_front"),
+        tokens,
+    )
 }
 
 fn start_front(front: PathBuf, tokens: Option<&str>) -> Server {
-    let todos = build("todos", "todo_todos");
+    let todos = prebuilt::guest("examples/todo-front/todos", "todo_todos");
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
     cmd.arg("serve")

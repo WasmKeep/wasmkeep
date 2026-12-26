@@ -88,13 +88,13 @@ impl Tree {
 }
 
 fn tree_of_this_sdk() -> PathBuf {
-    built(
+    prebuilt::guest(
         "crates/wasmkeep-sdk/tests/aggregate-guest",
         "aggregate_guest",
     )
 }
 fn tree_of_a_released_sdk() -> PathBuf {
-    built(
+    prebuilt::guest(
         "crates/wasmkeep-sdk/tests/aggregate-guest-v0150",
         "aggregate_guest_v0150",
     )

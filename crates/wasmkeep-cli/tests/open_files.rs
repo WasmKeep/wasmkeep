@@ -4,11 +4,12 @@
 //! resident actor holds three).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
+mod prebuilt;
 mod support;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,26 +27,6 @@ impl Drop for Node {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn guest_wasm(example: &str, artifact: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples")
-        .join(example);
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building examples/counter failed");
-    root.join(format!("target/wasm32-wasip2/release/{artifact}.wasm"))
 }
 
 #[derive(Debug)]
@@ -174,8 +155,8 @@ impl Drop for DescriptorSampler {
 
 #[test]
 fn a_low_open_files_limit_caps_residents_instead_of_failing() {
-    let wasm = guest_wasm("counter", "counter");
-    let chat = guest_wasm("chat-room", "chat_room");
+    let wasm = prebuilt::guest("examples/counter", "counter");
+    let chat = prebuilt::guest("examples/chat-room", "chat_room");
     let metrics_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let metrics_addr = metrics_listener.local_addr().unwrap();
     drop(metrics_listener);
@@ -340,21 +321,8 @@ fn a_low_open_files_limit_caps_residents_instead_of_failing() {
 
 #[test]
 fn an_eight_instance_cli_node_can_run_an_actor_call() {
-    let guest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../wasmkeep-server/tests/guests/test-actor");
-    let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .current_dir(&guest)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let wasm = guest.join("target/wasm32-wasip2/release/test_actor.wasm");
+    let dir = "crates/wasmkeep-server/tests/guests/test-actor";
+    let wasm = prebuilt::guest(dir, "test_actor");
     let dir = tempfile::tempdir().unwrap();
     let node = Node(
         Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
@@ -401,7 +369,7 @@ fn an_eight_instance_cli_node_can_run_an_actor_call() {
 
 #[test]
 fn a_256_open_files_limit_still_serves_an_actor() {
-    let wasm = guest_wasm("counter", "counter");
+    let wasm = prebuilt::guest("examples/counter", "counter");
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("node.log");
     let mut node = Node(
