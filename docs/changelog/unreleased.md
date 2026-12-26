@@ -10,8 +10,21 @@
   own to deploy: which maps there are, their highest shard numbers, and what the operator of each says and advises
   ([after a restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)). It needs a node of this
   version, and `map-operator.wasm` deployed with the app. It changes no map.
+- **`wasmkeep map repair TENANT/APP` repairs the sharded maps of an app after a restore, in one command:** it holds them,
+  waits until no node runs anything from before the hold, has the operator repair each, opens those that are clean, and
+  checks them once more. It stops at rows that a map would leave behind, writes their list to a file, and goes on with
+  `--accept FILE`. Without `--yes` it says what it would do. A map answers `503` while it is held
+  ([how](../deploy/backup-and-restore.md#with-the-rust-classes-of-019)). Every node must run this version.
+- **A version says which holds of sharded maps it lifted,** in its folder in the bucket (`lifted-holds`): for whoever looks
+  later why a map was opened.
 
 ### Changed
+
+- **A node's own `--env`, or a secret, no longer takes a deployed `WASMKEEP_SHARD_HOLD` away:** it can only hold more maps.
+  One node without the hold served what the others did not, also in the middle of a repair. The new server is enough.
+- **The operator of a map says what to add when `OPERATOR_CALLERS` leaves its caller out:** the name of the class, `_front`
+  for the front, or `_command` for `wasmkeep map check` and `map repair`. It said `only actors of the app that may
+  repair`. Deploy this version's `map-operator.wasm` for it.
 
 ### Fixed
 

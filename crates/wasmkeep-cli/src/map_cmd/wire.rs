@@ -14,17 +14,43 @@ pub(super) fn check(class: &str, map: &str, directory: &str, highest: Option<u64
     out
 }
 
-/// What an operator answers to `check`; what follows is a repair's.
+/// The body of `repair`: `accept` and `again` as an answer gave them, or empty.
+pub(super) fn repair(
+    (class, map, directory): (&str, &str, &str),
+    highest: u64,
+    accept: &[u8],
+    again: &[u8],
+) -> Vec<u8> {
+    let mut out = check(class, map, directory, None);
+    out.truncate(out.len() - 8);
+    out.extend(highest.to_be_bytes());
+    for bytes in [accept, again] {
+        out.extend(u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
+        out.extend(bytes);
+    }
+    out
+}
+
+/// What an operator answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Answer {
     pub(super) clean: bool,
     /// Each with whether the map is not clean because of it.
     pub(super) lines: Vec<(bool, String)>,
     pub(super) advice: Vec<String>,
+    /// `repair` stopped, and did nothing more: rows that the map leaves behind, in
+    /// words, a text for each range.
+    pub(super) newer: Vec<String>,
+    /// Exactly those rows, as `repair` takes them.
+    pub(super) accept: Vec<u8>,
+    /// Not empty: `repair` has more to do than one call has time for.
+    pub(super) again: Vec<u8>,
+    /// What it waits for then.
+    pub(super) waits: String,
 }
 
 impl Answer {
-    /// `None`: it is not one. Bytes after what is read are of a repair, or a later version.
+    /// `None`: it is not one. Bytes after the known fields are of a later version.
     pub(super) fn decode(body: &[u8]) -> Option<Self> {
         let mut r = Reader(body);
         let clean = r.number()? == 1;
@@ -33,14 +59,21 @@ impl Answer {
         for _ in 0..r.number()? {
             lines.push((r.number()? == 1, r.text()?));
         }
-        let mut advice = Vec::new();
-        for _ in 0..r.number()? {
-            advice.push(r.text()?);
+        let mut texts = [Vec::new(), Vec::new()];
+        for list in &mut texts {
+            for _ in 0..r.number()? {
+                list.push(r.text()?);
+            }
         }
+        let [advice, newer] = texts;
         Some(Self {
             clean,
             lines,
             advice,
+            newer,
+            accept: r.bytes()?.to_vec(),
+            again: r.bytes()?.to_vec(),
+            waits: r.text()?,
         })
     }
 }
@@ -55,9 +88,12 @@ impl Reader<'_> {
     fn number(&mut self) -> Option<u64> {
         Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
     }
-    fn text(&mut self) -> Option<String> {
+    fn bytes(&mut self) -> Option<&[u8]> {
         let len = u32::from_be_bytes(self.take(4)?.try_into().ok()?);
-        String::from_utf8(self.take(usize::try_from(len).ok()?)?.to_vec()).ok()
+        self.take(usize::try_from(len).ok()?)
+    }
+    fn text(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?.to_vec()).ok()
     }
 }
 
@@ -75,7 +111,8 @@ mod tests {
             let all = s.split(';').filter(|t| *t != "-");
             all.map(str::to_owned).collect()
         };
-        let (mut checks, mut answers) = (0, 0);
+        let some = |s: &str| if s == "-" { Vec::new() } else { hex(s) };
+        let (mut checks, mut repairs, mut answers) = (0, 0, 0);
         let vectors = include_str!("../../../wasmkeep-sdk/src/shard/operator-vectors.txt");
         for line in vectors.lines().filter(|l| !l.starts_with('#')) {
             let f: Vec<&str> = line.split('|').collect();
@@ -84,6 +121,14 @@ mod tests {
                     checks += 1;
                     let ask: Vec<&str> = f[1].split(',').collect();
                     let got = check(ask[0], ask[1], ask[2], ask[3].parse().ok());
+                    assert_eq!(got, hex(f[2]), "{line}");
+                }
+                "repair" => {
+                    repairs += 1;
+                    let ask: Vec<&str> = f[1].split(',').collect();
+                    let highest = ask[3].parse().unwrap();
+                    let map = (ask[0], ask[1], ask[2]);
+                    let got = repair(map, highest, &some(ask[4]), &some(ask[5]));
                     assert_eq!(got, hex(f[2]), "{line}");
                 }
                 "answer" => {
@@ -96,6 +141,10 @@ mod tests {
                         clean: f[1] == "clean",
                         lines: list(f[2]).into_iter().map(blocks).collect(),
                         advice: list(f[3]),
+                        newer: list(f[4]),
+                        accept: some(f[5]),
+                        again: some(f[6]),
+                        waits: list(f[7]).concat(),
                     };
                     let body = hex(f[8]);
                     assert_eq!(Answer::decode(&body), Some(want), "{line}");
@@ -104,7 +153,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(checks >= 3 && answers >= 5, "{checks} {answers}");
+        assert!(checks >= 3 && repairs >= 2 && answers >= 5);
         // A count that nothing follows.
         let long = [&1u64.to_be_bytes()[..], &u64::MAX.to_be_bytes()].concat();
         assert_eq!(Answer::decode(&long), None);

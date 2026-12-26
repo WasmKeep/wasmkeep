@@ -43,7 +43,7 @@ curl --fail-with-body "$A/kv/greeting"
 curl --fail-with-body "$A/kv?prefix=g"
 ```
 
-`PUT /kv/<key>` returns the new version; `GET /kv/<key>` returns the value,
+`PUT /kv/<key>` returns the new version; `DELETE` says whether the key was there; `GET /kv/<key>` returns the value,
 or `404` when absent. Values are limited to 1 MiB. Keys in these URLs are
 literal path text (the app does not percent-decode). `GET /kv?prefix=P&after=K`
 returns at most 1,000 keys, one per line, sorted; use the last key as `after`
@@ -97,7 +97,7 @@ retry PUT with the same value and inspect status before retrying an operator
 command whose answer was lost.
 
 The app uses `Route::Shape(n)`, deliberately stale after splitting, with `n`
-from `SHARDS` in the app's environment (1 when unset): `admin/setup` makes
+from `SHARDS` in the app's environment (1 when unset; `MAP` names the map, `users` when unset): `admin/setup` makes
 that many shards, and the route assumes them. A refusal
 makes the SDK read the map and retry. `Route::Directory` is also available,
 but puts every request through one directory actor. PUT is durable by default;

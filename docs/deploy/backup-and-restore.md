@@ -914,6 +914,45 @@ keeper says: its `check` can be clean although a part was put back, and its `rep
 
 #### With the Rust classes of 0.19
 
+**From 0.21, one command does all of it once the restore is done,** for every map of the app or those that you name:
+
+```bash
+wasmkeep map repair acme/shop --bucket s3://live/prod          # what it would do
+wasmkeep map repair acme/shop --bucket s3://live/prod --yes
+```
+
+First it asks each map's operator: **a map that is clean and open is left alone,** and with none left nothing is
+deployed. It deploys the hold for the others (nothing else of the app changes), waits until every node says that
+nothing from before the hold runs there, and 31 s more: so a call from before cannot arrive in the middle of a repair, nor a
+change that the repair has cancelled. Then it has the operator of each map repair it, lifts the hold
+of those that are clean with one more deploy, and checks them again. **A held map answers `503` to its clients** from
+the first deploy to the last, about a minute if nothing is wrong. Its last lines say how each map came out and which
+are still held. Exit code 0: all are clean and open; 2: one is not.
+
+- **It stops at rows that a map would leave behind,** does nothing to them, and writes the list to a file. The other
+  maps go on. Compare those rows ([how](#when-a-repair-stops-with-a-list)), then run it again with `--accept FILE`: it
+  goes on with exactly that list. It never deletes rows set aside, and puts no part back or forward: its last lines
+  say what to run.
+- **It lifts only the hold that it set.** If you set the hold yourself, for example before `actor restore`, it repairs the
+  map and leaves the lift to you. One case it cannot tell: you lift its hold by hand after it stopped, and hold the same
+  map yourself before it runs again. It takes that hold for its own, and lifts it once the map is clean.
+- **It needs** the map's operator deployed with the app, and every node at 0.21 or later. With `OPERATOR_CALLERS` set, add
+  `_command` to it. A node that is silent, and not known to have stopped, keeps it waiting: it could still run an actor
+  without the hold. Its first lines name that node, and the command to type once you know that the node is gone
+  (`wasmkeep cluster fence NODE`). Or start it again.
+- **After a restore of the whole app** run it before you start the nodes. It holds the maps, says when to start them, and
+  goes on by itself.
+- **You can stop it at any time (Ctrl-C).** What is held stays held, and its last lines say which maps and what to do:
+  mostly to run it again. The next run repairs them and lifts the hold that the one before had set. After a run that
+  was killed, `--take-over`.
+- **Deploy nothing meanwhile,** and put nothing back. It stops at another deploy, with the maps held. A map that is not
+  clean once it is open, for example since a part was put back just then, is held again and repaired once more; if
+  that does not help it stays held.
+- Maps with classes in TypeScript, or of an SDK before 0.19, it names and leaves alone:
+  [the older procedure](#with-classes-in-typescript-or-an-sdk-before-019).
+
+The same by hand, or with 0.20:
+
 1. **Hold the map.** Deploy the shard class with the configuration value
    `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
    `*` for every map of the class), in the deployed configuration
@@ -997,7 +1036,9 @@ that is a fault in WasmKeep:** keep the map held and report it, with the output 
 | a shard on a node, or with an SDK, from before 0.19 | `unnamed N RANGE`, `change ...` | it does not know that it was put back, and serves. `repair` sets those rows aside, once you have accepted the list |
 | a shard that was in a split or a merge then | `waits N RANGE`, `change ...`, `blocked ...` | the change ends by itself after the lift, or once the rows aside are cleared |
 
-**If `repair` stops with a list** (`newer` of its answer), it has changed nothing. Those
+##### When a repair stops with a list
+
+It has changed nothing (`newer` of the operator's answer has the list). Those
 shards have rows that the map leaves behind: newer ones, or keys that a client has deleted since. Read its text
 first: it says so if putting the directory forward loses nothing. Otherwise export the shards that it names
 (`wasmkeep actor export`), and go on with that very list: give the answer's `accept` to the next `repair`.

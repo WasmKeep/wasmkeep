@@ -219,7 +219,7 @@ What it checks:
 What it does not check:
 
 - Secrets (`apps/<tenant>/<app>/secrets/`), the cluster secret, and the
-  requests under `moves/`, `deletes/`, `restores/` and `control/` (from 0.21 also `control/asks/`, only when somebody asks).
+  requests under `moves/`, `deletes/`, `restores/` and `control/` (from 0.21 also `control/asks/` and `control/map-repair/`, only during `wasmkeep map check` and `map repair`).
 - The bodies of files (`blobs/`). They are listed and counted, never
   read, with or without `--deep`: nothing in the bucket says what a
   file should hold.

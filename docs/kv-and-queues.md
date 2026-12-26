@@ -349,6 +349,8 @@ The advice names Rust's calls: `Admin::repair(7)` is `operator.repair(7, ...)`.
   [`admin/repair-all`](../examples/sharded-kv/README.md#after-a-restore).
 - Every actor of the app may call it, and its front; nobody from outside, whatever the
   class's `access`. `OPERATOR_CALLERS=admin` in its configuration allows those classes only.
+  **Add `_command` to it for `wasmkeep map check` and `map repair`** (`OPERATOR_CALLERS=admin,_command`): by that name a
+  command calls. `_front` is the app's front.
   From 0.21 the shards take the steps of a repair from the operator alone.
 - **The class is named `operator`,** and its `access` is `internal`: `wasmkeep deploy` warns
   otherwise. An outside request is refused in any case, but would create an actor.
