@@ -208,6 +208,13 @@
   and the nodes. The second `actor restore`, to now, that the notes of 0.19.3 ask for is then not needed.
   Still not noticed: an actor that was created, or deleted and used again, after the backup was taken. It starts anew
   after the restore, and gives its first numbers again.
+  - **If the app has sharded maps** and the backup is from before their classes ran 0.19: each such map now serves
+    nothing until it is repaired, where before it served at once, right or not. A map of a later backup waited for the
+    repair already. Hold it, start the nodes, and repair
+    ([the steps](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **`backup restore` names the sharded maps of the app at its end,** says which of them serve nothing until they are
+  repaired (those of the Rust classes; one in TypeScript serves at once, unprotected), and links to the steps. It finds
+  them in the restored actors themselves. Before, nothing told you.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not

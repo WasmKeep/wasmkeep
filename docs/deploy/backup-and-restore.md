@@ -896,7 +896,8 @@ way. An alarm a request on that node sets is also left pending.
 
 A sharded map (`kv::Client::on_map`, preview) is several actors: its shards, its keeper and its
 directory. A restore puts each back at its own moment, and a split or a merge moves rows between them.
-So after a restore, of one of them or of the whole app, an operator brings them together again. **What to do
+So after a restore, of one of them or of the whole app, an operator brings them together again. After a restore of the whole
+app every map needs it, also if no change was under way (one of the Rust classes says `unconfirmed`), and from 0.20 `backup restore` names the maps at its end. **What to do
 depends on the classes that the map's shards and directory are built with:**
 
 | The map's classes | |

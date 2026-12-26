@@ -94,6 +94,8 @@ struct Shop {
     kv: PathBuf,
     /// A class `driver` besides: what an operator does that the example does not.
     driver: Option<PathBuf>,
+    /// How many shards `admin/setup` begins with.
+    shards: u32,
 }
 impl Shop {
     async fn deployed() -> Self {
@@ -106,6 +108,7 @@ impl Shop {
             dir: tempfile::tempdir().unwrap(),
             kv,
             driver: None,
+            shards: 1,
         };
         shop.deploy(false);
         shop
@@ -117,7 +120,10 @@ impl Shop {
             std::fs::write(&path, line).unwrap();
             path.display().to_string()
         };
-        let env = file("app.env", &format!("ADMIN_TOKEN={TOKEN}\n"));
+        let env = file(
+            "app.env",
+            &format!("ADMIN_TOKEN={TOKEN}\nSHARDS={}\n", self.shards),
+        );
         // A deploy without a class's file keeps what the one before gave it.
         let hold = if held {
             "WASMKEEP_SHARD_HOLD=users\n"
@@ -702,4 +708,60 @@ async fn the_store_of_one_actor_gives_no_version_again_after_a_restore() {
     // Its own version holds.
     let next = put(&node, &format!("key/mine/{second}"));
     assert_eq!(next, (second + 1).to_string());
+}
+
+/// The whole app put back from a backup: the command names the map, and says that it
+/// serves nothing until it is repaired. So it is, though no change was under way: held
+/// and repaired, it serves every row of the backup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_of_the_whole_app_names_its_map_which_waits_for_the_repair() {
+    let mut shop = Shop::deployed().await;
+    shop.shards = 3;
+    shop.deploy(false);
+    let mut a = shop.node("a");
+    a.until("POST", "admin/setup", "").await;
+    for n in 0..8 {
+        a.until("PUT", &format!("kv/key-{n}"), "old").await;
+    }
+    let backup = |args: &[&str]| {
+        let app = ["--app", "acme/shop"];
+        wasmkeep(&shop.live, &[&["backup"], args, &app].concat())
+    };
+    let made = backup(&["create", "--to", "s3://live/archive"]);
+    assert!(made.status.success(), "{}", text(&made));
+    a.until("PUT", "kv/key-0", "new").await;
+    a.kill();
+
+    // Until the killed node's lease has run out.
+    let from = ["restore", "--from", "s3://live/archive"];
+    let restore = [&from[..], &["--in-place", "--deploy", "keep"]].concat();
+    let begun = Instant::now();
+    let restored = loop {
+        let restored = backup(&restore);
+        if restored.status.success() {
+            break text(&restored);
+        }
+        assert!(begun.elapsed().as_secs() < 90, "{}", text(&restored));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let named: Vec<&str> = restored.lines().filter(|l| l.starts_with("  ")).collect();
+    assert_eq!(named, ["  kv/users, highest shard number 2"], "{restored}");
+    assert!(!restored.contains("Could not tell"), "{restored}");
+
+    let b = shop.node("b");
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(5) {
+        for n in 0..8 {
+            let answer = b.ask("GET", &format!("kv/key-{n}"), "");
+            assert!(!matches!(answer, Some((200, _))), "{answer:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    shop.deploy(true);
+    let repaired = b.until("POST", "admin/repair?highest=2", "").await;
+    assert!(repaired.contains("clean"), "{repaired}");
+    shop.deploy(false);
+    for n in 0..8 {
+        assert_eq!(b.until("GET", &format!("kv/key-{n}"), "").await, "old");
+    }
 }
