@@ -1904,10 +1904,13 @@ directory (section 14).
 
 **TypeScript's pusher refuses those tables afterwards,** as it refuses any form that it does not know. Both forms
 have the same table names, so they never stand beside each other; the text form comes back only with a restore,
-which the host reports. A node that has the old version still, and gets the pusher in that moment, answers its
-events with an error until it has read the new version (one poll, 3 s). The room takes messages all the
-while, the edges keep their clients and admit others. A poke that failed is not repeated: what was published
-meanwhile arrives with the next message, or with the pusher's idle round, 60 s at most, as after a node's death.
+which the host reports. **While a deploy rolls this is never seen:** the host runs no older code on a database that
+newer code has run (ADR 0008), so a node that is behind answers 503 and reads the new version. After a rollback it
+is: the pusher answers its events with an error. The room takes messages all the while, and the edges keep their
+clients and admit others. A poke that failed is not repeated: what was published meanwhile arrives, once the new
+class is back, with the next message or with the pusher's idle round, 60 s at most, as after a node's death. A
+pusher that is deleted goes by the directory. Two nodes with both versions are run in `numbers_restored/rolled.rs`,
+with a room, a tree and a database.
 Run in `numbers_restored/groups.rs`, by a deploy forward, back and forward again.
 
 ## Consequences
