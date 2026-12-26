@@ -84,6 +84,12 @@ It refuses, before anything is encrypted, beside a node that could not serve the
 and names the node and what it lacks. If it stops half way, run it again: it goes on from
 there.
 
+**Do that before you restart the nodes.** The error says if it was so far that the app may be
+encrypted by now. A node that starts then, and finds no other that runs the app, does not
+serve it (`503`, and its log says why): a bucket in which somebody put an older state back
+looks the same, and the node would write in the clear into an encrypted app. Once the command
+has ended the node goes on by itself.
+
 ## 3. What was there before
 
 The nodes write each actor once more, encrypted, and delete its old objects once those are
