@@ -1680,7 +1680,7 @@ pub(crate) const DELETE_HOWS: [&str; 4] = ["self", "self_durable", "operator", "
 /// `outcome` of `wasmkeep_blob_sweeps_total` (ADR 0030, section 7): a
 /// namespace removed after a judgement (`swept`), a record dropped because
 /// the actor is at its incarnation (`not_deleted`) or after its last
-/// listing (`final`), one nobody could judge for 25 hours (`aged_out`),
+/// listing (`final`), one with files nobody could judge for 25 hours (`aged_out`),
 /// and a step that failed (`failed`).
 /// `old_epoch` counts an earlier epoch's files removed by the hourly pass.
 pub(crate) const BLOB_SWEEP_OUTCOMES: [&str; 6] = [

@@ -42,9 +42,16 @@ async fn kept_on(b: SocketAddr, name: &str) -> i64 {
     }
 }
 
-/// Uploads after an answer have landed, or failed for good.
-async fn landed() {
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
+/// Waits until `n` segment uploads of this process have ended: landed, or given
+/// up. A refused one is sent again half a second and a second and a half later:
+/// until it is given up, it lands as soon as the bucket takes segments again.
+async fn uploads_ended(n: u64) {
+    use super::snapshots::counter;
+    eventually(&format!("{n} uploads ended"), async || {
+        let landed = counter("wasmkeep_segment_upload_seconds_count").await;
+        landed + counter("wasmkeep_segment_upload_failures_total").await >= n
+    })
+    .await;
 }
 
 async fn saved(wasm: &[u8]) {
@@ -64,7 +71,9 @@ async fn saved(wasm: &[u8]) {
     let [plain, flushed, deleted, failed, kept, cut] = &names[..] else {
         unreachable!()
     };
-    landed().await;
+    // One upload for each `keep`, those that b answered included.
+    let mut ended = n;
+    uploads_ended(ended).await;
 
     // An event cut by its wall clock inside the flush says nothing: its
     // write is kept or gone, and what a later flush says is true either way.
@@ -73,7 +82,9 @@ async fn saved(wasm: &[u8]) {
     let r = ask(a, cut, "flush").await;
     assert_ne!(r.status, 200, "the event was not cut: {}", r.body);
     let read: i64 = told(a, cut, "keep").await.parse().unwrap();
-    landed().await;
+    // Of the event that was cut, nothing was sent.
+    ended += 1;
+    uploads_ended(ended).await;
 
     // Nothing of these lands. A plain write is answered all the same; a
     // flush and a durable delete say that they did not save.
@@ -90,7 +101,8 @@ async fn saved(wasm: &[u8]) {
     let answers: Vec<&str> = delete.split(" | ").collect();
     assert_eq!(answers[0], REFUSED_DELETE);
     assert!(answers[1].starts_with("internal: "), "{delete}");
-    landed().await;
+    ended += 3;
+    uploads_ended(ended).await;
 
     // One segment lands: the flush's, with the write before it. The write
     // after it is answered too, and its upload fails.
@@ -98,7 +110,8 @@ async fn saved(wasm: &[u8]) {
         p.flaky.wal_left.store(1, Ordering::SeqCst);
         let flush = told(a, name, "flush").await;
         assert_eq!(flush, format!("ran | {REFUSED_FLUSH}"), "{name}");
-        landed().await;
+        ended += 2;
+        uploads_ended(ended).await;
     }
 
     // The delete is the last answer of a: it is cut off from the bucket and
