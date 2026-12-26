@@ -33,6 +33,9 @@ pub(crate) const MAX_DELIVERIES_IN_FLIGHT: usize = 256;
 /// that late.
 const MAX_SLEEP: Duration = Duration::from_secs(30);
 
+/// Within how long a deploy brings the alarms that could not run before it, spread by actor.
+const SOON_MS: u64 = 1_000;
+
 /// One of the [`MAX_DELIVERIES_IN_FLIGHT`] places: held by a delivery until
 /// it ends.
 pub(crate) type DeliverySlot = tokio::sync::OwnedSemaphorePermit;
@@ -46,6 +49,11 @@ enum Cmd {
     /// Like `Set`, unless `address` is already registered for an earlier
     /// time.
     SetIfEarlier(ActorAddress, u64),
+    /// Like `Set`, for an alarm that could not run, under the classes of this
+    /// deploy sequence: another deploy brings it forward.
+    BackOff(ActorAddress, u64, u64),
+    /// This deploy's classes are the node's now.
+    Deployed(u64),
     /// From the bucket's index: like `SetIfEarlier`, but a registration due
     /// within `horizon` ms (a retry this node is backing off) keeps its time.
     Sweep(ActorAddress, u64, u64),
@@ -92,6 +100,20 @@ impl AlarmHandle {
     /// registered since, it is delivered again ([`complete`](Self::complete)).
     pub(crate) fn sync(&self, address: ActorAddress, at: u64) {
         let _ = self.tx.send(Cmd::Sync(address, at));
+    }
+
+    /// Fire `address` at `at`, as [`set`](Self::set) does: its alarm came due and could not
+    /// run, under the classes of deploy `seq`. Another deploy may have mended that, so
+    /// [`deployed`](Self::deployed) brings it forward.
+    pub(crate) fn back_off(&self, address: ActorAddress, at: u64, seq: u64) {
+        let _ = self.tx.send(Cmd::BackOff(address, at, seq));
+    }
+
+    /// The node runs the classes of deploy `seq` from now on, or has new secrets for them: every
+    /// alarm that waits since it could not run is due within [`SOON_MS`]. Sent before an event
+    /// can take one of these classes.
+    pub(crate) fn deployed(&self, seq: u64) {
+        let _ = self.tx.send(Cmd::Deployed(seq));
     }
 
     /// Fire `address` at `at`, unless an earlier time is registered for it.
@@ -229,10 +251,14 @@ struct Registration {
     covered: bool,
     /// Drops by the mailbox redelivered in a row (`MAX_DROPPED_REDELIVERIES`).
     drops: u32,
+    /// It waits since it could not run ([`AlarmHandle::back_off`]).
+    backs_off: bool,
 }
 
 #[derive(Default)]
 struct Timer {
+    /// The latest deploy that this timer was told of.
+    deployed: Option<u64>,
     due: BTreeSet<(u64, ActorAddress)>,
     by_address: HashMap<ActorAddress, Registration>,
     generation: u64,
@@ -276,9 +302,15 @@ impl Timer {
                 refusals: 0,
                 covered: false,
                 drops: 0,
+                backs_off: false,
             },
         );
         self.due.insert((at, address));
+    }
+
+    /// When a deploy brings `address`'s waiting alarm.
+    fn soon(&self, address: &ActorAddress, now: u64) -> u64 {
+        now.saturating_add(self.jitter.hash_one(address) % SOON_MS)
     }
 
     /// Whether a sweep of `address` at `at` leaves its registration as is.
@@ -297,7 +329,11 @@ impl Timer {
 
     fn apply(&mut self, cmd: Cmd, now: u64) {
         if let Some(told) = &mut self.told
-            && let Cmd::Set(a, _) | Cmd::Sync(a, _) | Cmd::SetIfEarlier(a, _) | Cmd::Clear(a) = &cmd
+            && let Cmd::Set(a, _)
+            | Cmd::Sync(a, _)
+            | Cmd::SetIfEarlier(a, _)
+            | Cmd::BackOff(a, ..)
+            | Cmd::Clear(a) = &cmd
         {
             told.insert(a.clone());
         }
@@ -334,6 +370,34 @@ impl Timer {
                     .is_some_and(|old| old.wake.is_some_and(|wake| wake <= at))
                 {
                     self.set(address, at);
+                }
+            }
+            Cmd::BackOff(address, at, seq) => {
+                // The deploy landed while the event ran on the classes before it.
+                let overtaken = self.deployed.is_some_and(|deployed| deployed != seq);
+                let at = if overtaken {
+                    at.min(self.soon(&address, now))
+                } else {
+                    at
+                };
+                self.set(address.clone(), at);
+                if let Some(r) = self.by_address.get_mut(&address) {
+                    r.backs_off = true;
+                }
+            }
+            Cmd::Deployed(seq) => {
+                self.deployed = Some(seq);
+                let waiting: Vec<_> = self
+                    .by_address
+                    .iter()
+                    .filter(|(_, r)| r.backs_off)
+                    .filter_map(|(address, r)| Some((address.clone(), r.wake?)))
+                    .collect();
+                for (address, wake) in waiting {
+                    let soon = self.soon(&address, now);
+                    if soon < wake {
+                        self.set(address, soon);
+                    }
                 }
             }
             Cmd::Sweep(address, at, horizon) => {
@@ -383,6 +447,7 @@ impl Timer {
                         refusals: old.refusals.saturating_add(1),
                         covered: false,
                         drops: old.drops.saturating_add(u32::from(dropped)),
+                        backs_off: false,
                     },
                 );
                 self.due.insert((wake, address));

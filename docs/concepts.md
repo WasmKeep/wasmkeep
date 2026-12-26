@@ -349,7 +349,9 @@ due, `on-alarm` runs as an event.
 - They fire **at least once**. A failed or trapped `on-alarm` is retried
   after 1 s, doubling up to 5 minutes, so make handlers idempotent (record
   what you did in the database, in the same event). While it is being
-  retried, `get-alarm` returns the next attempt's time.
+  retried, `get-alarm` returns the next attempt's time. If the actor cannot
+  start (`on-init` fails), its alarm is tried again with the same pauses, and
+  within a second or so of the next deploy or change of a secret.
 - Inside `on-alarm` the delivered alarm is consumed: `get-alarm` returns
   none until the handler sets or clears the alarm, then what it set. What
   it sets stands, even the delivered time again (it runs again at once);

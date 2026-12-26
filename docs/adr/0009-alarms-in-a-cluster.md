@@ -10,6 +10,7 @@
 - Amended 2026-12-18: an alarm moved later by less than a window, the sweep period or the overdue age (a lease period plus grace) if that is shorter, keeps its earlier entry; a delivery that finds its alarm not yet due writes the true entry. An entry is never kept later than its alarm. See "Amendment of 2026-12-18" below.
 - Amended 2026-12-23: a strict actor no longer waits for the DELETE of the entry an event replaced; it runs behind the actor once the replacing segment is in the bucket, at most 64 at once for an app on a node. See "Amendment of 2026-12-23" below.
 - Amended 2026-12-23 (2): a swept entry of an actor with nothing in the bucket no longer writes its ownership record at every try, and is removed once no upload that names it can still land. See "Second amendment of 2026-12-23" below.
+- Amended 2026-12-26: an alarm whose actor cannot start waits its pause, one failure counts once, and a deploy or a new secret brings it forward. See "Amendment of 2026-12-26" below.
 - Date: 2026-11-03
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -796,3 +797,35 @@ actor's next event. In a cluster the sweep of the bucket's index found it when i
 a single node has none. The timer now notes which actors an event told it of while the scan
 runs, and the scan arms only the others. So it does not wake an actor either whose alarm
 was cleared, or that was deleted, meanwhile.
+
+## Amendment of 2026-12-26: an alarm whose actor cannot start
+
+An alarm that comes due for an actor whose `on-init` fails is tried again by this node's timer alone, after 1 s,
+doubling up to 5 minutes: the handler did not run, so nothing is committed. Two things were wrong.
+
+**The pause was not kept.** The failed `on-init` is an event, and an event's end tells the timer of the committed
+alarm, which is due. The retry was registered only after that event was replicated; the timer mostly fired in
+between. Each such delivery failed in the same way and counted, so the node tried without a pause (63,608 times in
+about 3 s, with 0.20.1 on a local bucket) until one registration won, by then with the longest pause. Now the event
+of a failed start does not register an alarm that is being delivered; its retry follows. If a request or a message
+finds the actor broken while its alarm waits, the pause stands, as under a sweep.
+
+**A mended class did not help.** After the deploy that mends the class the alarm still waited for the rest of its
+pause: 268 s in the same run. The timer now marks what waits because it could not run, and a deploy makes it due
+within a second, spread by actor. The timer learns of the deploy under the class lock, before an event takes a new
+class; a failure that is reported later, by an event which began on the classes before, finds the deploy recorded and
+is due soon as well. Every deploy does this, whichever class it changed. The count of failures stays, so what is
+still broken costs one more try and then has its long pause again: many broken actors in an app that is deployed often
+do not fill the 256 deliveries that a node has under way at once, which healthy alarms share. A delivery that goes
+well ends the count.
+
+New secrets do the same, for an `on-init` that failed without one, and for a class whose required value is missing
+(ADR 0016), which is not run and waited 5 minutes. They have no sequence in the timer: a delivery that is failing in
+the very moment they arrive waits its pause.
+
+A handler that ran and failed is not concerned: its retry is the committed alarm (R4 and the index see it), and a
+deploy does not move it.
+
+Tests: `cluster/alarms.rs` (`an_alarm_of_an_actor_that_cannot_start_waits_its_pause`,
+`a_deploy_that_mends_a_class_delivers_its_waiting_alarms_soon`,
+`a_new_secret_delivers_the_alarms_that_waited_for_it`), and the timer's own.

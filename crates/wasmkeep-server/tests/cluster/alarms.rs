@@ -2140,3 +2140,153 @@ async fn an_alarm_whose_first_upload_lands_after_several_tries_fires() {
     assert_eq!((r.node.as_deref(), r.body.trim()), (Some("b"), "1"));
     drop(a);
 }
+
+/// The class `t` for a deploy: the test actor, or other bytes of it, for which `on-init` runs
+/// again. Compiled before the alarm is set, which on a busy machine is due sooner than that.
+fn test_actor_class(
+    node: &Node,
+    other: bool,
+) -> [(String, wasmtime::component::Component, Vec<u8>); 1] {
+    let mut wasm = test_actor_wasm().to_vec();
+    if other {
+        // A custom section, `x`.
+        wasm.extend([0, 2, 1, b'x']);
+    }
+    let component = node.service.runtime().compile(&wasm).unwrap();
+    [("t".into(), component, wasm)]
+}
+
+/// Deploys the test actor as `seq`; `fails`: other bytes of it, whose `on-init` fails.
+fn deploy_test_actor(node: &Node, seq: u64, fails: bool) {
+    deploy_class(node, seq, &test_actor_class(node, fails), fails);
+}
+
+fn deploy_class(
+    node: &Node,
+    seq: u64,
+    class: &[(String, wasmtime::component::Component, Vec<u8>)],
+    fails: bool,
+) {
+    let values = if fails { "INIT_FAILS=1" } else { "" };
+    let values = wasmkeep_server::env::parse(values).unwrap();
+    node.service
+        .apply_version(
+            seq,
+            class,
+            &wasmkeep_server::AccessRules::default(),
+            &std::collections::BTreeMap::from([("t".to_owned(), values)]),
+        )
+        .unwrap();
+}
+
+/// A node with an actor `x` whose alarm is due 300 ms later, and a class deployed over it that
+/// cannot start. Each upload takes 50 ms: so long is the failed start's event under way after
+/// it has told the timer of the alarm.
+async fn an_alarm_of_a_class_that_cannot_start(
+    dir: &Path,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> Node {
+    let flaky = Arc::new(Flaky::new(
+        Arc::new(InMemory::new()),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let long = Duration::from_secs(30);
+    let wasm = test_actor_wasm();
+    let a = node_configured("a", dir, &store, long, &["t"], wasm, long, "", adjust).await;
+    settle().await;
+    flaky.delay_wal_ms.store(50, Ordering::SeqCst);
+    let broken = test_actor_class(&a, true);
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=300", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    deploy_class(&a, 2, &broken, true);
+    a
+}
+
+/// How often `on-init` ran for `x`, once its class starts again.
+async fn inits(node: &Node) -> u32 {
+    let r = send(node.addr, "GET", "/actor/t/x/inits", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.body.trim().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_of_an_actor_that_cannot_start_waits_its_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = an_alarm_of_a_class_that_cannot_start(dir.path(), |_| {}).await;
+    // Due at 0.3 s, then after 1 s, 2 s and 4 s: three tries.
+    tokio::time::sleep(Duration::from_millis(5_000)).await;
+    // A deploy that mends nothing: one try within a second, then the next pause, of 8 s.
+    deploy_test_actor(&a, 3, true);
+    tokio::time::sleep(Duration::from_millis(4_600)).await;
+    deploy_test_actor(&a, 4, false);
+    // And the first start. The mended class has the bytes of that one, for which `on-init` ran
+    // already.
+    let n = inits(&a).await;
+    assert!((4..=5).contains(&n), "on-init ran {n} times");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_mends_a_class_delivers_its_waiting_alarms_soon() {
+    let dir = tempfile::tempdir().unwrap();
+    let minute = |config: &mut ActorConfig| config.alarm_retry_initial = Duration::from_secs(60);
+    let a = an_alarm_of_a_class_that_cannot_start(dir.path(), minute).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A request finds the class broken too, and does not bring the alarm forward.
+    let r = send(a.addr, "GET", "/actor/t/x/inits", "").await;
+    assert_eq!(r.status, 500, "{}", r.body);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Other code alone, as `wasmkeep dev` puts it in: tried soon, and broken still.
+    let mut wasm = test_actor_wasm().to_vec();
+    wasm.extend([0, 2, 1, b'y']);
+    let component = a.service.runtime().compile(&wasm).unwrap();
+    a.service.replace_class("t", &component, &wasm).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    deploy_test_actor(&a, 3, false);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Read before anything that this request does could deliver it.
+    let r = send(a.addr, "GET", "/actor/t/x/fired", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "not delivered");
+    // The first start, a try of the alarm, the request, and a try with the other code.
+    assert_eq!(inits(&a).await, 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_secret_delivers_the_alarms_that_waited_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = node_with(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_secs(30),
+        "t",
+        test_actor_wasm(),
+    )
+    .await;
+    settle().await;
+    let class = test_actor_class(&a, false);
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=300", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // The class needs a value that nobody has set: not run, and tried again after 5 minutes.
+    let needs = std::collections::BTreeSet::from(["TOKEN".to_owned()]);
+    a.service
+        .apply_version_with(
+            2,
+            &class,
+            &wasmkeep_server::AccessRules::default(),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::from([("t".to_owned(), needs)]),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let r = send(a.addr, "GET", "/actor/t/x/fired", "").await;
+    assert_ne!(r.status, 200, "the class ran without its value");
+    let mut secrets = wasmkeep_server::secrets::SecretSet::default();
+    secrets.set("t", "TOKEN", "x").unwrap();
+    a.service.apply_secrets(secrets);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Read before anything that this request does could deliver it.
+    let r = send(a.addr, "GET", "/actor/t/x/fired", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "not delivered");
+}

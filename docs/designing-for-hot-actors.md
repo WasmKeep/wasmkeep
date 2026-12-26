@@ -485,7 +485,7 @@ connected, the room keeps its history and its edges, and a split under way goes 
   cannot read what the new one wrote: until you delete it, messages are saved, clients stay connected and can
   join, and nobody hears anything new. A new pusher goes by the directory. The room and the edges need
   nothing. If you go forward again instead, what was published meanwhile arrives at once with the next message.
-  A quiet room, to which nobody publishes, goes on by itself, but that can take up to five minutes.
+  A quiet room, to which nobody publishes, goes on by itself within a minute.
 
 ### When some clients cannot join, or hear nothing
 

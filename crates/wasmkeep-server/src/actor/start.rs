@@ -286,6 +286,7 @@ impl ActorService {
                         limits,
                         alarms,
                         alarm_failures: 0,
+                        starting: None,
                         delivered_alarm: None,
                         service,
                         sockets,
