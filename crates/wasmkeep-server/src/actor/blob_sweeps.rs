@@ -59,11 +59,10 @@ impl ActorState {
                 // Removed since it ended (ADR 0054), a day after its last
                 // write: nothing of an earlier hold can land any more. No
                 // actor is there, and the next one draws an incarnation of
-                // its own (`blob_sweep::begins`).
-                return cluster
-                    .no_history(&self.address)
-                    .await
-                    .then_some(Answer::Judged(Judged::Deleted));
+                // its own (`blob_sweep::begins`). Without a hold, the
+                // node's lease stands for it, read last.
+                let removed = cluster.no_history(&self.address).await && cluster.lease_valid_now();
+                return removed.then_some(Answer::Judged(Judged::Deleted));
             };
             if !take {
                 return None;
@@ -405,6 +404,10 @@ pub(super) async fn pass(
             }
         };
         if let Err(e) = done {
+            // The bucket refused: not again every minute.
+            if let Some(kept) = bodies.get_mut(&l.key()) {
+                kept.waits_until = now.saturating_add(ages.quiet);
+            }
             not_done(inner, &l, &e);
         }
     }
@@ -412,7 +415,7 @@ pub(super) async fn pass(
 
 fn not_done(inner: &ServiceInner, l: &crate::blobs::sweep::Listed, e: &str) {
     crate::metrics::blob_sweep(inner.blobs.labels(), "failed");
-    tracing::warn!(class = %l.class, error = %e, "blob sweep: a record was not acted on; the next pass tries again");
+    tracing::warn!(class = %l.class, error = %e, "blob sweep: a record was not acted on; it is tried again within about half an hour");
 }
 
 /// A record's judging job, in the actor's mailbox.

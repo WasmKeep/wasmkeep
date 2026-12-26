@@ -1435,6 +1435,12 @@ struct Faulty {
     fail_leases: AtomicBool,
     fail_files: AtomicBool,
     fail_setting: AtomicBool,
+    /// Deletes of files fail, each counted.
+    fail_removals: AtomicBool,
+    removals: std::sync::atomic::AtomicUsize,
+    /// A read of the ownership record of `ghost` waits, each counted.
+    hold_ghost: AtomicBool,
+    ghost_reads: std::sync::atomic::AtomicUsize,
     setting_reads: std::sync::atomic::AtomicUsize,
     passes: std::sync::atomic::AtomicUsize,
 }
@@ -1490,6 +1496,12 @@ impl ObjectStore for Faulty {
                 });
             }
         }
+        if location.as_ref().ends_with("/owners/blob/ghost") {
+            self.ghost_reads.fetch_add(1, Ordering::SeqCst);
+            while self.hold_ghost.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         self.inner.get_opts(location, options).await
     }
     fn delete_stream(
@@ -1500,7 +1512,20 @@ impl ObjectStore for Faulty {
         >,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
-        self.inner.delete_stream(locations)
+        use futures_util::StreamExt as _;
+        if !self.fail_removals.load(Ordering::SeqCst) {
+            return self.inner.delete_stream(locations);
+        }
+        // Only files are deleted while this is on, in the tests that use it.
+        self.removals.fetch_add(1, Ordering::SeqCst);
+        locations
+            .map(|_| {
+                Err(object_store::Error::Generic {
+                    store: "Faulty",
+                    source: "refused".into(),
+                })
+            })
+            .boxed()
     }
     fn list(
         &self,
@@ -3196,4 +3221,68 @@ async fn a_delete_that_left_nothing_is_checked_without_taking_the_actor() {
     let log = std::fs::read_to_string(log.path()).unwrap();
     let told: Vec<_> = log.lines().filter(|l| l.contains("blob sweep")).collect();
     assert!(told.is_empty(), "{told:#?}");
+}
+
+/// An actor with no ownership record and no history is judged deleted by a
+/// node whose lease is valid, and by no other: here it runs out while the
+/// record is read. `ghost` is such an actor, removed since it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_lease_ran_out_judges_no_removed_actor() {
+    leases_run_out();
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = faulty.clone();
+    let d = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(200);
+    let _a = idle_sweeping_node("a", d.path(), &store, idle, 60_000).await;
+    settle().await;
+    let old = "0123456789abcdef";
+    faulty.hold_ghost.store(true, Ordering::SeqCst);
+    put_file(&store, "ghost", old, "late").await;
+    let swept = wasmkeep_cluster::blob_sweep::State::Swept;
+    put_record_at(&store, "ghost", old, swept).await;
+    eventually("the sweep reads its ownership record", async || {
+        faulty.ghost_reads.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // Longer than its lease, of a second.
+    faulty.fail_leases.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    faulty.hold_ghost.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (files, records) = file_keys(&store).await;
+    assert_eq!((files.len(), records.len()), (1, 1), "without a lease");
+    faulty.fail_leases.store(false, Ordering::SeqCst);
+    eventually("the file goes", async || {
+        file_keys(&store).await.0.is_empty()
+    })
+    .await;
+}
+
+/// A removal the bucket refuses is tried again after the quiet time (half an
+/// hour), not at each pass. An idle actor that was taken waits that long in
+/// any case, for its last hold (`blob_sweep::settled`); one removed since,
+/// as here, or held on this node, has nothing else to wait for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_failed_is_not_tried_again_at_once() {
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = faulty.clone();
+    let d = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(200);
+    let _a = idle_sweeping_node_quiet("a", d.path(), &store, idle, 60_000, 4_000).await;
+    settle().await;
+    let old = "0123456789abcdef";
+    faulty.fail_removals.store(true, Ordering::SeqCst);
+    put_file(&store, "ghost", old, "late").await;
+    let swept = wasmkeep_cluster::blob_sweep::State::Swept;
+    put_record_at(&store, "ghost", old, swept).await;
+    let tries = || faulty.removals.load(Ordering::SeqCst);
+    eventually("the sweep tries", async || tries() > 0).await;
+    more_passes(&faulty, 15).await;
+    assert_eq!(tries(), 1, "tried again at once");
+    assert_eq!(file_keys(&store).await.0.len(), 1);
+    faulty.fail_removals.store(false, Ordering::SeqCst);
+    eventually("the file goes once it is tried again", async || {
+        file_keys(&store).await.0.is_empty()
+    })
+    .await;
 }
