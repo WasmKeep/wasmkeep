@@ -128,6 +128,17 @@ def judge(out):
     return problems, void, numbers
 
 
+def judge_end(run):
+    """The end of the cell (end.sh): every actor read everywhere, and `verify`."""
+    problems = [f"could not be read: {path.relative_to(run)}" for path in sorted((run / "read").rglob("*.error"))]
+    for folder in ("bucket1", "bucket2", "nodes/a", "nodes/b", "nodes/c"):
+        if not any((run / "read" / folder).rglob("*.txt")):
+            problems.append(f"no reading: {folder}")
+    if not (run / "verify.log").read_text(encoding="utf-8").rstrip().endswith("verify-exit=0"):
+        problems.append("cluster verify --deep")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("dir", type=pathlib.Path)
@@ -153,9 +164,16 @@ def main():
         total.update({k: v for k, v in n.items() if not k.endswith("_ms")})
         total["acknowledged"] += sum(1 for o in out["ops"] if o["acked"])
     print("totals:", ", ".join(f"{k} {v}" for k, v in total.items()))
-    if failed:
-        print(f"RESULT FAIL: {failed} rounds")
+    # Rounds run by pairs.sh have the end that every cell has.
+    ended = judge_end(args.dir) if (args.dir / "read").is_dir() else []
+    for problem in ended[:12]:
+        print(f"  end: {problem}")
+    if failed or ended:
+        print(f"RESULT FAIL: {failed} rounds, {len(ended)} problems at the end")
         return 1
+    if (args.dir / "stopped").exists():
+        print(f"RESULT VOID: {(args.dir / 'stopped').read_text(encoding='utf-8').strip()}")
+        return 3
     short = [e for e in ("back", "gone", "late") if valid[e] < getattr(args, e)]
     wanted = (args.gone + args.late) * 3 // 4
     if not valid or short or hard < wanted:

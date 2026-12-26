@@ -3,7 +3,7 @@
 //! listing, the cluster secret or `control/`.
 
 use wasmkeep_cluster::lease::Version;
-use wasmkeep_cluster::node_lease::{NodeLease, NodeLeaseError, Renewals};
+use wasmkeep_cluster::node_lease::{NodeLease, NodeLeaseError, NotNewer, Renewals};
 
 use super::*;
 
@@ -112,6 +112,8 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
     // the node stays checking (no acquisition waits less), its lease
     // renewed each period, and the floor is read again after each renewal.
     let mut floor_read = false;
+    // Whether the write before this one brought no newer date.
+    let mut failed_before = false;
     loop {
         if !floor_read {
             let Some(c) = cluster.upgrade() else {
@@ -223,6 +225,15 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
         ));
         match attempt {
             Ok(Ok(())) => {
+                failed_before = false;
+                if lease.adopted() {
+                    count_conflict("landed");
+                    tracing::info!(
+                        written_at_ms = lease.written_at_ms(),
+                        "an earlier write of the node lease had landed without its answer; the \
+                         lease counts from that write's date"
+                    );
+                }
                 c.node_lease_written(&lease);
                 // The claims this write carried are on the lease.
                 c.claims_acked.send_if_modified(|n| {
@@ -237,7 +248,24 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
                 c.node_lease_lost(cause);
                 return;
             }
-            Ok(Err(NodeLeaseError::Unavailable(e))) => {
+            // Refused, and nothing newer to be seen: the lease lasts no
+            // longer than before, and the next write tells more. One such
+            // refusal over an unchanged object costs a retry and nothing
+            // else: a failure only when the write before it failed too.
+            Ok(Err(e @ NodeLeaseError::NotNewer(found))) => {
+                c.publish_validity(&lease);
+                let unchanged = found == NotNewer::Unchanged;
+                count_conflict(if unchanged { "unchanged" } else { "older" });
+                if unchanged && !failed_before {
+                    tracing::info!(reason = %e, "a write of the node lease was refused; retrying");
+                } else {
+                    crate::metrics::inc(&crate::metrics::METRICS.node_lease_failures);
+                    tracing::warn!(error = %e, "writing the node lease failed; retrying");
+                }
+                failed_before = true;
+            }
+            Ok(Err(e @ NodeLeaseError::Unavailable(_))) => {
+                failed_before = true;
                 crate::metrics::inc(&crate::metrics::METRICS.node_lease_failures);
                 c.publish_validity(&lease);
                 tracing::warn!(error = %e, "writing the node lease failed; retrying");
@@ -245,12 +273,23 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
             // Cancelled in flight: it may still land. The next write's
             // condition then fails, and its re-read adopts it.
             Err(_) => {
+                failed_before = true;
                 crate::metrics::inc(&crate::metrics::METRICS.node_lease_failures);
                 c.publish_validity(&lease);
                 tracing::warn!("writing the node lease timed out; retrying");
             }
         }
     }
+}
+
+/// A lease write whose condition failed over this process's own lease, by
+/// what the re-read found.
+fn count_conflict(found: &'static str) {
+    crate::metrics::inc(
+        &crate::metrics::METRICS
+            .node_lease_conflicts
+            .get(&[("found", found)]),
+    );
 }
 
 impl Cluster {
@@ -436,7 +475,7 @@ impl Cluster {
                 Ok(Err(NodeLeaseError::Lost(cause))) => {
                     return Err(unanswered.then_some(cause));
                 }
-                Ok(Err(NodeLeaseError::Unavailable(e))) => {
+                Ok(Err(e @ (NodeLeaseError::Unavailable(_) | NodeLeaseError::NotNewer(_)))) => {
                     unanswered = true;
                     crate::metrics::inc(&crate::metrics::METRICS.node_lease_failures);
                     tracing::warn!(error = %e, "writing the node lease failed; retrying before starting");

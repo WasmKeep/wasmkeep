@@ -246,8 +246,9 @@ export class Admin {
         }
     }
     entries(): Map { this.names.validate(); return directoryCall(() => new Directory(this.names.directory()).entries()); }
-    /** The body asks a keeper of 0.19 for all that it says; one before it reads none. */
-    private keeperStatus(): KeeperStatus { return decodeKeeperStatus(this.call(this.names.keeper(), 'status', new Writer().u64(19).finish())); }
+    /** The body asks a keeper of 0.19 for all that it says, which reads the first
+     * number alone, and one of 0.20 for what it says besides. */
+    private keeperStatus(): KeeperStatus { return decodeKeeperStatus(this.call(this.names.keeper(), 'status', new Writer().u64(19).u64(20).finish())); }
     private shardStatus(address: string): ShardStatus { return decodeShardStatus(this.call(address, 'status')); }
     private inspect(address: string): ShardView { return decodeShardView(this.call(address, 'inspect')); }
     /** What the keeper and the directory hold: the change in progress and
@@ -400,10 +401,10 @@ export class Admin {
                     this.call(names.shard(stepShard(step) ?? invalid()), 'repair', encodeStep(step, of) ?? invalid());
             },
             wait: () => { pause(50); return Date.now() < deadline; },
-            newer: (report, steps) => newerList(names, report, steps, (to, op, body) => this.callUntil(deadline, to, op, body)),
+            newer: (report, steps, known) => newerList(names, report, steps, known, BigInt(Date.now()), (to, op, body) => this.callUntil(deadline, to, op, body)),
             accept: list => {
-                const r = this.ask(names.keeper(), 'accept', encodeAccepted(list));
-                // A keeper before 0.19 keeps no list: the next repair shows it again.
+                const r = this.ask(names.keeper(), 'accept-exactly', encodeAccepted(list));
+                // A keeper before 0.20 keeps no list: the next repair shows it again.
                 if (r.status !== 200 && r.status !== 404)
                     throw answerError(r.status, r.body);
             },

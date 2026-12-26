@@ -4,7 +4,7 @@
     check.py RUN_DIR --kills N
 
 RUN_DIR holds soak.log and soak/samples.csv (the soak harness), events-[abc].jsonl
-(node.py), owners.jsonl, logs/*.log (the generators) and read/{bucket1,nodes,
+and node-[abc].log (node.py), owners.jsonl, logs/*.log (the generators) and read/{bucket1,nodes,
 bucket2}/ (collect.py). Prints a line per gate, per validity condition and per
 number (`soak_metric NAME VALUE UNIT`). Exit 0: every gate passed and the run
 is valid; 1: a gate failed; 3: no gate failed, but the run is void. Standard
@@ -23,7 +23,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import ledger_check  # noqa: E402
 
 LEDGERS = ("ledger", "ledgerb", "ledgerh")
-MODE = {"ledger": "strict", "ledgerb": "batched", "ledgerh": "peer-held", "room": "room"}
+MODE = {"ledger": "strict", "ledgerb": "batched", "ledgerh": "peer-held", "room": "room", "t": "strict", "tb": "batched",
+        "hledger": "strict", "hledgerb": "batched"}
+EVERY = 64  # segments between two snapshots
+MOST = 2 * EVERY  # more to replay than this fails; more than EVERY is reported
 
 
 def percentile(values, p):
@@ -107,6 +110,13 @@ def check_ids(folder, class_, sent, acked):
     return (*ledger_check.check(sent, acked, exports), silent)
 
 
+def with_last(run, class_, sent, acked):
+    """The class's ids with those of the last writes (extra.py last), and the last
+    ones that nobody acknowledged."""
+    more, got, _ = ledger_check.read_logs([run / "logs" / f"last-{class_}.log"])
+    return {**sent, **more}, {**acked, **got}, sorted(set(more) - set(got))
+
+
 def longest_silence(log):
     """For each actor, the longest it went without an acknowledgement, in seconds,
     from the first write sent to it to the last attempt made on it."""
@@ -168,6 +178,47 @@ def owned_at(owners, at_ms, app, class_, node):
             if f"{class_}/" in row["actor"] and (row["owner"] or "").rpartition("-")[2] == node]
 
 
+def seconds(text):
+    """The seconds in a Rust duration: 1.5s, 320ms, 90µs."""
+    number, unit = re.fullmatch(r"([\d.]+)(s|ms|µs|ns)", text).groups()
+    return float(number) * {"s": 1, "ms": 1e-3, "µs": 1e-6, "ns": 1e-9}[unit]
+
+
+def logged(run, what):
+    """(node, line) for every line of the nodes' logs with these words in it."""
+    for node in "abc":
+        with open(run / f"node-{node}.log", encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if what in line:
+                    yield node, re.sub(r"\x1b\[[\d;]*m", "", line)
+
+
+def restores(run):
+    """Every restore of an acquired actor that the nodes logged."""
+    out = []
+    for node, line in logged(run, "restored the acquired actor"):
+        found = dict(re.findall(r"(\w+)=\"?([^\s\"]+)", line))
+        out.append({"node": node, "actor": found["actor"].removeprefix("default/"), "segments": int(found["segments"]),
+                    "seconds": seconds(found["elapsed"])})
+    return out
+
+
+def judge_restores(verdict, run):
+    """How much each restore of an acquired actor had to replay (node-[abc].log)."""
+    by_mode = collections.defaultdict(list)
+    for r in restores(run):
+        by_mode[MODE[r["actor"].partition("/")[0]]].append(r)
+    for mode, rs in sorted(by_mode.items()):
+        most = max(rs, key=lambda r: r["segments"])
+        over = [r for r in rs if r["segments"] > EVERY]
+        verdict.gate(f"{mode}, segments to replay", most["segments"] <= MOST,
+                     f"{len(rs)} restores, {len(over)} over {EVERY}, at most {most['segments']} ({most['actor']} on {most['node']})")
+        metric(f"restores/{mode}/count", len(rs))
+        metric(f"restores/{mode}/over_{EVERY}", len(over))
+        metric(f"restores/{mode}/slowest", round(max(r["seconds"] for r in rs) * 1e9), "ns")
+    verdict.valid("restores in every mode", {"strict", "batched", "peer-held"} <= set(by_mode), str({m: len(r) for m, r in by_mode.items()}))
+
+
 def judge(run, wanted_kills):
     verdict = Verdict()
     read = run / "read"
@@ -196,8 +247,14 @@ def judge(run, wanted_kills):
             where = {"bucket at once": read / "bucket1", **where}
         if class_ == "room":
             where = {k: v for k, v in where.items() if not k.startswith("nodes")}
+        everything = (sent, acked)
+        if class_ != "room":
+            *everything, missed = with_last(run, class_, sent, acked)
+            more = len(everything[0]) - len(sent)
+            verdict.gate(f"{class_}, one more write through every node", more == 30 and not missed, f"{more - len(missed)} of 30 acknowledged")
         for name, folder in where.items():
-            summary, problems, silent = check_ids(folder, class_, sent, acked)
+            after = everything if name == "bucket after the stop" else (sent, acked)
+            summary, problems, silent = check_ids(folder, class_, *after)
             verdict.gate(f"{class_} answers, {name}", not silent, f"not readable: {', '.join(silent)}" if silent else "every actor")
             detail = (f"{summary['acknowledged']} acknowledged, {summary['acknowledged_missing']} missing, "
                       f"{summary['duplicates']} duplicates, {summary['acknowledged_wrong_seq']} with another number, "
@@ -255,6 +312,7 @@ def judge(run, wanted_kills):
     for name in ("writes_acked", "plain_writes_acked", "failover_actors", "alarms_fired", "takeover_reads_ok"):
         verdict.valid(name, numbers.get(name, 0) > 0, str(numbers.get(name)))
 
+    judge_restores(verdict, run)
     owners = [json.loads(line) for line in open(run / "owners.jsonl", encoding="utf-8")]
     for class_ in (*LEDGERS, "room"):
         mode = MODE[class_]

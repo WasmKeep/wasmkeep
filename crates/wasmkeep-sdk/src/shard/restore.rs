@@ -58,6 +58,28 @@ pub struct ShardView {
     /// The incarnation that answered (0.19): what is decided from this view is
     /// for that one alone.
     pub incarnation: Option<String>,
+    /// The release of its SDK: 20 for 0.20, 1002 for 1.2. 0: before 0.20.
+    pub sdk: u64,
+}
+/// This SDK's release, as a shard and a keeper say it.
+pub(crate) fn sdk() -> u64 {
+    let n = |s: &str| s.parse::<u64>().unwrap_or(0);
+    n(env!("CARGO_PKG_VERSION_MAJOR")) * 1_000 + n(env!("CARGO_PKG_VERSION_MINOR"))
+}
+/// Why this SDK may not repair the map, if a part of it runs a later one: its steps
+/// could mean something else there.
+pub(crate) fn newer_sdk(names: &Names, report: &Report) -> Option<String> {
+    let shards = (0u64..).zip(&report.shards);
+    let shards = shards.filter_map(|(n, v)| Some((names.shard(n), v.as_ref()?.sdk)));
+    let keeper = report.keeper.iter().map(|k| (names.keeper(), k.sdk));
+    let (who, theirs) = shards.chain(keeper).find(|(_, v)| *v > sdk())?;
+    let name = |v: u64| format!("{}.{}", v / 1_000, v % 1_000);
+    Some(format!(
+        "{who} runs the SDK of {}, and this repair is of {}: deploy the map's operator of that \
+         release (map-operator.wasm), or build the app that repairs with it",
+        name(theirs),
+        name(sdk())
+    ))
 }
 fn put_hi(w: &mut Writer, hi: Option<u64>) {
     w.u64(u64::from(hi.is_some())).u64(hi.unwrap_or(0));
@@ -113,8 +135,12 @@ impl ShardView {
             for r in &self.ranges {
                 w.u64(opt(r.latest));
             }
-            if let Some(own) = &self.incarnation {
-                w.bytes(own.as_bytes());
+            let own = self.incarnation.as_deref();
+            if own.is_some() || self.sdk > 0 {
+                w.bytes(own.unwrap_or_default().as_bytes());
+            }
+            if self.sdk > 0 {
+                w.u64(self.sdk);
             }
         }
         w.finish()
@@ -174,7 +200,10 @@ impl ShardView {
             }
         }
         let incarnation = marks.then(|| text(&mut r)).flatten();
+        let incarnation = incarnation.filter(|i| !i.is_empty());
+        let sdk = marks.then(|| r.u64()).flatten().unwrap_or(0);
         Some(Self {
+            sdk,
             incarnation,
             held,
             version,
@@ -1008,6 +1037,7 @@ mod node_side {
             change,
             marks: true,
             incarnation: env.incarnation(),
+            sdk: super::sdk(),
         };
         Ok((200, view.encode()))
     }

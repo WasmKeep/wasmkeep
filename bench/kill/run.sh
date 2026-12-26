@@ -53,13 +53,6 @@ for p in "${load[@]}"; do wait "$p" || bad=1; done
 kill "$owners"
 [ $bad = 0 ] || { say "a load generator failed"; echo "a load generator failed" > stopped; }
 
-say "reading the bucket at once"
-python3 -I "$here/collect.py" bucket --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --out read/bucket1 2>> run.log || say "bucket1: some actors not read"
-say "reading the nodes"
-python3 -I "$here/collect.py" nodes "${t[@]}" --actors read/bucket1/actors.json --out read/nodes 2>> run.log || say "nodes: some actors not read"
-for n in "$KILL_A" "$KILL_B" "$KILL_C"; do say "$(ctl "$n" stop)"; done
-say "reading the bucket with every node stopped"
-python3 -I "$here/collect.py" bucket --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --out read/bucket2 2>> run.log || say "bucket2: some actors not read"
-"$KILL_BIN" cluster verify --deep --bucket "$KILL_BUCKET" > verify.log 2>&1
-echo "verify-exit=$?" >> verify.log
+. "$here/end.sh"
+ending ledger=10 ledgerb=10 ledgerh=10
 say "done: check.py needs events-a.jsonl, events-b.jsonl and events-c.jsonl here (--kills $wanted)"

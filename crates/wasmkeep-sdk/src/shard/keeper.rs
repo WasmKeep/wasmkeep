@@ -265,12 +265,19 @@ pub(crate) fn serve<E: Env, D: Dir>(
         // All of it only to a caller that asks for it: one from before 0.16 refuses
         // any byte after the fields that it knows.
         "status" => status_with(env, dir).map(|s| {
-            let more = Reader::new(body).u64() == Some(STATUS_MORE);
-            (200, if more { s.encode() } else { s.encode_v1() })
+            let mut asks = Reader::new(body);
+            let body = match (asks.u64(), asks.u64()) {
+                (Some(STATUS_MORE), None) => s.encode(),
+                (Some(STATUS_MORE), _) => s.encode_with_accepted(),
+                _ => s.encode_v1(),
+            };
+            (200, body)
         }),
         "raise" => held(env, &map).and_then(|()| raise(env, dir, body)),
         "abandon" => held(env, &map).and_then(|()| abandon(env, dir, body)),
-        "accept" => held(env, &map).and_then(|()| accept(env, body)),
+        // `accept` is that of 0.19, which did not say which rows: not known here,
+        // so that it is asked for again.
+        "accept-exactly" => held(env, &map).and_then(|()| accept(env, body)),
         "auto" => super::auto::auto(env, dir, body),
         "policy" => super::auto::policy(env),
         _ => return None,
@@ -403,13 +410,13 @@ fn raise<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, 
     })?;
     flushed(env, reply(200, "raised"))
 }
-/// What an operator accepted of a list of newer rows: kept until one of the two
-/// shards is another incarnation, which nothing here has to look at: a list that
-/// names another one does not match.
+/// What an operator accepted of a list of newer rows, as the repair has just read
+/// them. Nothing here looks at whether it still holds: a list of other rows, or of
+/// another incarnation, does not match ([`super::newer::not_accepted`]).
 fn accept<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let new = super::newer::get(&mut Reader::new(body)).ok_or_else(invalid)?;
     let mut all = accepted(env)?;
-    all.retain(|a| !super::newer::covered(&new, a));
+    all.retain(|a| !new.iter().any(|n| super::newer::touches(n, a)));
     all.extend(new);
     let from = all.len().saturating_sub(200);
     let mut w = Writer::default();
@@ -1409,8 +1416,11 @@ pub struct KeeperStatus {
     pub directory: Option<String>,
     /// The keeper's own.
     pub incarnation: Option<String>,
-    /// The lists of newer rows that an operator has accepted.
+    /// The lists of newer rows that an operator has accepted. Empty from a keeper
+    /// before 0.20.
     pub accepted: Vec<super::newer::Newer>,
+    /// The release of its SDK, as [`super::restore::ShardView::sdk`].
+    pub sdk: u64,
     /// Put back, or its directory was: a repair confirms it.
     pub unconfirmed: bool,
     /// What the map notes of its last change.
@@ -1440,6 +1450,11 @@ fn get_granted(r: &mut Reader<'_>) -> Result<Granted, Error> {
 /// The body of a `status` that asks a keeper for all that 0.19 says. One before it
 /// reads no body there.
 pub(crate) const STATUS_MORE: u64 = 19;
+/// The body of one that asks for what 0.20 says too: a keeper of 0.19 reads the
+/// first number alone.
+pub(crate) fn asks_all() -> Vec<u8> {
+    [STATUS_MORE, 20].map(u64::to_be_bytes).concat()
+}
 impl KeeperStatus {
     /// Whether a keeper of 0.19 goes by a directory that knows no note.
     pub(crate) fn old_directory(&self) -> bool {
@@ -1492,8 +1507,16 @@ impl KeeperStatus {
         };
         w.bytes(self.directory.as_deref().unwrap_or_default().as_bytes());
         w.bytes(self.incarnation.as_deref().unwrap_or_default().as_bytes());
-        super::newer::put(&mut w, &self.accepted);
+        // Here a keeper of 0.19 says what was accepted, but not of which rows.
+        w.u64(0);
         [self.encode_v1(), w.finish()].concat()
+    }
+    /// And what one of 0.20 says besides, if it is asked.
+    pub(crate) fn encode_with_accepted(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        super::newer::put(&mut w, &self.accepted);
+        w.u64(self.sdk);
+        [self.encode(), w.finish()].concat()
     }
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
@@ -1530,7 +1553,10 @@ impl KeeperStatus {
                 .bytes()
                 .and_then(|b| String::from_utf8(b.to_vec()).ok())
                 .filter(|d| !d.is_empty()),
-            accepted: super::newer::get(&mut r).unwrap_or_default(),
+            accepted: super::newer::skip_0_19(&mut r)
+                .and_then(|()| super::newer::get(&mut r))
+                .unwrap_or_default(),
+            sdk: r.u64().unwrap_or(0),
         })
     }
 }
@@ -1557,6 +1583,7 @@ impl Open {
 pub(crate) fn status_with<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<KeeperStatus, Error> {
     let mut s = status_of(env)?;
     s.incarnation = env.incarnation();
+    s.sdk = super::restore::sdk();
     let Some(k) = load(env)? else {
         // No map here ([`KeeperStatus::no_map`]). One that was put back to before
         // it had one is not confirmed; a new one has nothing to confirm.
@@ -1622,6 +1649,7 @@ pub(crate) fn status_of(env: &mut dyn Db) -> Result<KeeperStatus, Error> {
         directory: None,
         incarnation: None,
         accepted: Vec::new(),
+        sdk: 0,
         note: Note::Older,
     })
 }

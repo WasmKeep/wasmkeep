@@ -53,10 +53,38 @@ pub struct Newer {
     /// The shard that the map names, and its incarnation.
     pub named: u64,
     pub named_of: Option<String>,
+    /// Over every key that differs, with both versions, listed in `keys` or not:
+    /// another set of them has another number. `None` from a shard of 0.19.
+    pub digest: Option<(u64, u64)>,
+    /// The map's version as it was read with it. A repair's own steps move it, so what
+    /// was accepted does not depend on it.
+    pub map: u64,
+    /// The incarnations of the keeper and of the directory.
+    pub keeper_of: Option<String>,
+    pub directory_of: Option<String>,
+    /// The moment for which a row counted as expired or not, in ms since the epoch.
+    /// What was accepted is compared for the same moment again: a session that has
+    /// expired since makes no other list.
+    pub at: u64,
+    /// The shard serves this range, by another map than the one that is there now, and
+    /// the keeper is not confirmed yet: the repair takes the range from it, also if no
+    /// row differs. Mostly the directory was put back.
+    pub serves: bool,
 }
 impl std::fmt::Display for Newer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let hi = self.hi.map_or("max".into(), |h| format!("{h:x}"));
+        if self.serves {
+            write!(
+                f,
+                "shard {} serves {:x}-{hi} now, and the map names shard {} for it: a repair takes \
+                 it from the one that serves. ",
+                self.shard, self.lo, self.named
+            )?;
+            if self.of.is_none() {
+                return f.write_str("Their rows cannot be compared");
+            }
+        }
         write!(
             f,
             "shard {} beside shard {}, which the map names for {:x}-{hi}: {} keys with an older version \
@@ -70,6 +98,23 @@ impl std::fmt::Display for Newer {
 pub const KEYS: usize = 100;
 const PAGE: usize = 200;
 const BYTES: usize = 256 * 1024;
+/// One key's part of [`Newer::digest`]. The parts are added up, so that neither the
+/// pages nor the ranges that a comparison is cut into change the sum.
+fn mark(key: &[u8], how: u64, here: u64, there: u64) -> (u64, u64) {
+    let lane = |basis: u64| {
+        let numbers = [how, here, there].into_iter().flat_map(u64::to_be_bytes);
+        let mut h = numbers.chain(key.iter().copied()).fold(basis, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    };
+    (lane(0xcbf2_9ce4_8422_2325), lane(0x9e37_79b9_7f4a_7c15))
+}
+fn add(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    (a.0.wrapping_add(b.0), a.1.wrapping_add(b.1))
+}
 fn bad() -> Error {
     Error::Invalid("a malformed comparison".into())
 }
@@ -118,10 +163,12 @@ pub(crate) fn beside<E: Env, S: Store>(
         Some(k) if !k.is_empty() => Some((r.u64().ok_or_else(bad)?, k.to_vec())),
         _ => None,
     };
+    // From 0.20: the moment that is asked for.
+    let at = r.u64();
     let from = after.as_ref().map(|(p, k)| (*p, k.as_slice()));
     let (rows, more) = store.rows_after(env, lo, hi, from, PAGE, BYTES)?;
     let last = rows.last().map(|l| (l.key.clone(), l.point));
-    let now = env.now_ms();
+    let now = at.unwrap_or_else(|| env.now_ms());
     let rows: Vec<_> = rows
         .into_iter()
         .filter(|r| !store.expired(r, now))
@@ -137,6 +184,7 @@ pub(crate) fn beside<E: Env, S: Store>(
     };
     let mut said = Reader::new(&said);
     let (mut counts, mut latest, mut keys) = ([0u64; 3], 0u64, Vec::new());
+    let mut digest = (0, 0);
     for r in &rows {
         let here = version(r);
         let (how, there) = (said.u64().ok_or_else(bad)?, said.u64().ok_or_else(bad)?);
@@ -148,6 +196,7 @@ pub(crate) fn beside<E: Env, S: Store>(
         };
         counts[how as usize] += 1;
         latest = latest.max(here);
+        digest = add(digest, mark(&r.key, how, here, there));
         keys.push((r.key.as_slice(), how, here, there));
     }
     // Those that a client's delete cannot explain first.
@@ -163,6 +212,8 @@ pub(crate) fn beside<E: Env, S: Store>(
     if let Some((key, point)) = last.filter(|_| more) {
         w.bytes(&key).u64(point);
     }
+    // From 0.20. A reader of 0.19 stops before it.
+    w.u64(digest.0).u64(digest.1);
     Ok((200, w.finish()))
 }
 fn meet(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> Option<(u64, Option<u64>)> {
@@ -181,10 +232,13 @@ struct Pair {
     named: u64,
     lo: u64,
     hi: Option<u64>,
+    serves: bool,
 }
 /// Every such range but those whose rows the plan brings to the named shard, or a
-/// running change does.
-fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
+/// running change does. `None`: every one. Before the keeper is confirmed nothing
+/// brings rows, whatever a change or a plan says: what will become of it is not known,
+/// and under the hold no row moves until then.
+fn pairs(names: &Names, report: &Report, steps: Option<&[RepairStep]>) -> Vec<Pair> {
     let mut out = Vec::new();
     let Some(map) = &report.map else {
         return out;
@@ -200,10 +254,12 @@ fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
                 continue;
             };
             let stopped = |shard: u64| {
-                steps.iter().any(|s| {
-                    matches!(s, RepairStep::Aside { shard: n, .. } if *n == shard)
-                        || matches!(s, RepairStep::Adopt { shard: n, how, .. }
+                steps.is_none_or(|all| {
+                    all.iter().any(|s| {
+                        matches!(s, RepairStep::Aside { shard: n, .. } if *n == shard)
+                            || matches!(s, RepairStep::Adopt { shard: n, how, .. }
                             if *n == shard && !matches!(how, Adopt::Commit))
+                    })
                 })
             };
             // The map's shard is sending them this very copy: they came from it.
@@ -223,7 +279,9 @@ fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
                 let copies = c.kind == "move" && c.step == "copying";
                 c.source && c.peer == e.target && (step || copies) && !stops
             };
-            for r in v.ranges.iter().filter(|r| r.rows != Some(0)) {
+            let serves =
+                |r: &super::restore::RangeView| steps.is_none() && r.state == State::Serving;
+            for r in v.ranges.iter().filter(|r| r.rows != Some(0) || serves(r)) {
                 let Some(part) = meet((r.lo, r.hi), (e.lo, e.hi)) else {
                     continue;
                 };
@@ -231,7 +289,7 @@ fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
                     .change
                     .as_ref()
                     .is_some_and(|c| brings(c) && meet((c.lo, c.hi), part).is_some())
-                    || steps.iter().any(|s| {
+                    || steps.unwrap_or_default().iter().any(|s| {
                         matches!(s, RepairStep::Move { shard, lo, hi }
                             if *shard == n && meet((*lo, *hi), part).is_some())
                     });
@@ -243,11 +301,19 @@ fn pairs(names: &Names, report: &Report, steps: &[RepairStep]) -> Vec<Pair> {
                     named,
                     lo: part.0,
                     hi: part.1,
+                    serves: serves(r),
                 });
             }
         }
     }
     out
+}
+#[cfg(test)]
+pub(crate) fn pairs_text(names: &Names, report: &Report, steps: Option<&[RepairStep]>) -> String {
+    let hi = |h: Option<u64>| h.map_or("max".into(), |h| format!("{h:x}"));
+    let text = |p: Pair| format!("{} {:x}-{} {}", p.shard, p.lo, hi(p.hi), p.named);
+    let all = pairs(names, report, steps).into_iter().map(text);
+    all.collect::<Vec<_>>().join(";")
 }
 /// Whether both sides of a pair can be asked: an SDK before 0.19 knows no
 /// `beside`, and no `have`.
@@ -261,7 +327,7 @@ fn asked(report: &Report, p: &Pair) -> bool {
 /// before 0.19 runs one of the two shards. Not said, a short list would read as
 /// "nothing newer".
 pub(crate) fn not_compared(names: &Names, report: &Report) -> Vec<String> {
-    let pairs = pairs(names, report, &[]);
+    let pairs = pairs(names, report, Some(&[]));
     let not = pairs.iter().filter(|p| !asked(report, p));
     not.map(|p| {
         let hi = p.hi.map_or("max".into(), |h| format!("{h:x}"));
@@ -288,7 +354,7 @@ pub(crate) fn not_compared(names: &Names, report: &Report) -> Vec<String> {
 }
 /// The same, as lines of the report that a repair ends with.
 pub(crate) fn lines_not_compared(names: &Names, report: &Report) -> Vec<Line> {
-    let pairs = pairs(names, report, &[]).into_iter();
+    let pairs = pairs(names, report, Some(&[])).into_iter();
     let line = |p: Pair| Line::NotCompared {
         shard: p.shard,
         named: p.named,
@@ -300,10 +366,14 @@ pub(crate) fn lines_not_compared(names: &Names, report: &Report) -> Vec<Line> {
 /// The list, by the calls of `call` (a shard, an op, a body). Rows that the plan
 /// brings to the named shard, or that a running change does, are not on it, nor
 /// are those of a shard that an older SDK runs ([`not_compared`]).
+///
+/// Each range is compared for the moment of what `known` has accepted of it, or for
+/// `now`.
 pub(crate) fn list(
     names: &Names,
     report: &Report,
-    steps: &[RepairStep],
+    steps: Option<&[RepairStep]>,
+    (known, now): (&[Newer], u64),
     call: Call<'_>,
 ) -> Result<Vec<Newer>, Error> {
     let of = |n: u64| {
@@ -312,7 +382,8 @@ pub(crate) fn list(
     };
     let mut out = Vec::new();
     for p in pairs(names, report, steps) {
-        if !asked(report, &p) {
+        let compares = asked(report, &p);
+        if !compares && !p.serves {
             continue;
         }
         let (lo, hi) = (p.lo, p.hi);
@@ -328,16 +399,33 @@ pub(crate) fn list(
             keys: Vec::new(),
             named: p.named,
             named_of: of(p.named),
+            digest: Some((0, 0)),
+            map: report.map.as_ref().map_or(0, |m| m.version),
+            keeper_of: report.keeper.as_ref().and_then(|k| k.incarnation.clone()),
+            directory_of: report.keeper.as_ref().and_then(|k| k.directory.clone()),
+            at: now,
+            serves: p.serves,
         };
+        if !compares {
+            (found.of, found.named_of, found.digest) = (None, None, None);
+            out.push(found);
+            continue;
+        }
+        found.at = known
+            .iter()
+            .find(|a| within(a, &found))
+            .map_or(now, |a| a.at);
         let mut after: Option<(Vec<u8>, u64)> = None;
         loop {
             let mut w = Writer::default();
             w.u64(lo)
                 .u64(hi.unwrap_or(0))
                 .bytes(names.shard(p.named).as_bytes());
-            if let Some((k, p)) = &after {
-                w.bytes(k).u64(*p);
-            }
+            match &after {
+                Some((k, p)) => w.bytes(k).u64(*p),
+                None => w.bytes(b""),
+            };
+            w.u64(found.at);
             let answer = call(&names.shard(p.shard), "beside", w.finish())?;
             let mut a = Reader::new(&answer);
             let next = |a: &mut Reader<'_>| a.u64().ok_or_else(bad);
@@ -362,63 +450,139 @@ pub(crate) fn list(
             }
             found.keys.sort_by_key(|k| k.how == How::Gone);
             found.keys.truncate(KEYS);
-            if next(&mut a)? == 0 {
+            after = if next(&mut a)? == 0 {
+                None
+            } else {
+                let k = a.bytes().ok_or_else(bad)?.to_vec();
+                Some((k, a.u64().ok_or_else(bad)?))
+            };
+            let part = a.u64().zip(a.u64());
+            found.digest = found.digest.zip(part).map(|(sum, part)| add(sum, part));
+            if after.is_none() {
                 break;
             }
-            let k = a.bytes().ok_or_else(bad)?.to_vec();
-            after = Some((k, a.u64().ok_or_else(bad)?));
         }
-        if found.gone + found.older + found.other > 0 {
+        if found.gone + found.older + found.other > 0 || found.serves {
             out.push(found);
         }
     }
     Ok(out)
 }
-/// Whether what was accepted speaks of this too: the same two shards, the same
-/// incarnation of both, and all of the range. While neither is put back, the rows
-/// that nobody serves stay as they are.
-pub(crate) fn covered(accepted: &[Newer], n: &Newer) -> bool {
-    accepted.iter().any(|a| {
-        a.shard == n.shard
-            && a.of == n.of
-            && a.named == n.named
-            && a.named_of == n.named_of
-            && a.lo <= n.lo
-            && a.hi.is_none_or(|h| n.hi.is_some_and(|x| x <= h))
-    })
+/// Whether `n` is a part of what `a` says: the same two shards, under the same keeper
+/// and directory.
+fn within(a: &Newer, n: &Newer) -> bool {
+    let same = (a.shard, &a.of, a.named, &a.named_of) == (n.shard, &n.of, n.named, &n.named_of)
+        && (&a.keeper_of, &a.directory_of) == (&n.keeper_of, &n.directory_of);
+    same && a.lo <= n.lo && a.hi.is_none_or(|h| n.hi.is_some_and(|x| x <= h))
 }
+/// What of a fresh comparison nobody has accepted: neither the operator of this call,
+/// nor one before, as the keeper has it. What was accepted holds for exactly those
+/// rows, on the same two shards. A row written since, by a client between two holds,
+/// makes it another list.
+///
+/// A repair can cut a range in two, so what is there now is summed up over the range
+/// that was accepted. A shard of 0.19 gives no digest, and judges by its own clock which
+/// rows have expired: there the two shards and the range count, as in 0.19, or a session
+/// that expires while the operator reads would ask for ever.
+///
+/// That a shard serves the range is accepted with it: a list from when it did not says
+/// nothing of that.
+pub(crate) fn not_accepted(fresh: &[Newer], accepted: &[Newer], kept: &[Newer]) -> Vec<Newer> {
+    let holds = |a: &Newer| {
+        let Some(digest) = a.digest else {
+            return true;
+        };
+        let mut now = (0, 0, 0, 0);
+        let mut sum = Some((0, 0));
+        for n in fresh.iter().filter(|n| within(a, n)) {
+            now = (
+                now.0 + n.gone,
+                now.1 + n.older,
+                now.2 + n.other,
+                n.latest.max(now.3),
+            );
+            sum = sum.zip(n.digest).map(|(a, b)| add(a, b));
+        }
+        now == (a.gone, a.older, a.other, a.latest) && sum == Some(digest)
+    };
+    let kept = kept.iter().filter(|a| a.digest.is_some());
+    let good: Vec<_> = accepted.iter().chain(kept).filter(|a| holds(a)).collect();
+    let new = |n: &&Newer| {
+        let speaks = |a: &&Newer| {
+            // What was not compared then, and is now, is another list.
+            let compared = a.digest.is_some() || n.digest.is_none();
+            within(a, n) && compared && (a.serves || !n.serves)
+        };
+        !good.iter().copied().any(|a| speaks(&a))
+    };
+    fresh.iter().filter(new).cloned().collect()
+}
+/// Whether two lists speak of the same rows, wholly or in part.
+pub(crate) fn touches(a: &Newer, b: &Newer) -> bool {
+    (a.shard, a.named) == (b.shard, b.named) && meet((a.lo, a.hi), (b.lo, b.hi)).is_some()
+}
+/// The tag of a list as 0.20 writes it. A keeper of 0.19 wrote one without, which
+/// says of which shards but not of which rows: nobody reads it any more.
+const TAG: &[u8] = b"wk-accepted:2";
 /// What an operator accepted, as the keeper stores it and `status` gives it: the
-/// next `repair` does not stop for the same rows of the same shards again.
+/// next `repair` does not stop for the same rows of the same shards again. Without
+/// the keys, which the digest speaks for; what has none is not kept.
 pub(crate) fn put(w: &mut Writer, all: &[Newer]) {
-    w.u64(all.len() as u64);
+    let all: Vec<_> = all.iter().filter(|n| n.digest.is_some()).collect();
+    w.bytes(TAG).u64(all.len() as u64);
     for n in all {
-        w.u64(n.shard)
-            .bytes(n.of.as_deref().unwrap_or_default().as_bytes());
-        w.u64(n.lo).u64(n.hi.unwrap_or(0)).u64(n.named);
-        w.bytes(n.named_of.as_deref().unwrap_or_default().as_bytes());
+        put_one(w, n);
     }
 }
+fn put_one(w: &mut Writer, n: &Newer) {
+    let text = |t: &Option<String>| t.clone().unwrap_or_default();
+    let digest = n.digest.unwrap_or_default();
+    w.u64(n.shard).bytes(text(&n.of).as_bytes());
+    w.u64(n.lo).u64(n.hi.unwrap_or(0)).u64(n.named);
+    w.bytes(text(&n.named_of).as_bytes());
+    w.u64(n.gone).u64(n.older).u64(n.other).u64(n.latest);
+    w.u64(digest.0).u64(digest.1).u64(n.map);
+    w.bytes(text(&n.keeper_of).as_bytes());
+    w.bytes(text(&n.directory_of).as_bytes()).u64(n.at);
+    w.u64(u64::from(n.serves));
+}
 pub(crate) fn get(r: &mut Reader<'_>) -> Option<Vec<Newer>> {
+    r.bytes().filter(|tag| *tag == TAG)?;
     let n = r.u64()?;
+    (0..n.min(1_000)).map(|_| get_one(r)).collect()
+}
+fn get_one(r: &mut Reader<'_>) -> Option<Newer> {
     let text = |r: &mut Reader<'_>| {
         let t = String::from_utf8(r.bytes()?.to_vec()).ok()?;
         Some(Some(t).filter(|t| !t.is_empty()))
     };
-    let mut all = Vec::new();
-    for _ in 0..n.min(1_000) {
-        all.push(Newer {
-            shard: r.u64()?,
-            of: text(r)?,
-            lo: r.u64()?,
-            hi: r.u64().map(|h| (h > 0).then_some(h))?,
-            named: r.u64()?,
-            named_of: text(r)?,
-            gone: 0,
-            older: 0,
-            other: 0,
-            latest: 0,
-            keys: Vec::new(),
-        });
+    Some(Newer {
+        shard: r.u64()?,
+        of: text(r)?,
+        lo: r.u64()?,
+        hi: r.u64().map(|h| (h > 0).then_some(h))?,
+        named: r.u64()?,
+        named_of: text(r)?,
+        gone: r.u64()?,
+        older: r.u64()?,
+        other: r.u64()?,
+        latest: r.u64()?,
+        digest: Some((r.u64()?, r.u64()?)),
+        map: r.u64()?,
+        keeper_of: text(r)?,
+        directory_of: text(r)?,
+        at: r.u64()?,
+        serves: r.u64()? == 1,
+        keys: Vec::new(),
+    })
+}
+/// The list as a keeper of 0.19 gives it, read over.
+pub(crate) fn skip_0_19(r: &mut Reader<'_>) -> Option<()> {
+    for _ in 0..r.u64()?.min(1_000) {
+        r.u64()?;
+        r.bytes()?;
+        r.u64().zip(r.u64()).zip(r.u64())?;
+        r.bytes()?;
     }
-    Some(all)
+    Some(())
 }

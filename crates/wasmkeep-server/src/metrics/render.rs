@@ -622,6 +622,12 @@ pub(super) fn render_page(
         "Node lease (heartbeat) writes that failed or timed out.",
         m.node_lease_failures.load(Ordering::Relaxed),
     );
+    family(
+        &mut out,
+        "wasmkeep_node_lease_conflicts_total",
+        "Node lease writes the bucket refused although the lease is still this process's, by what a read then found.",
+        &m.node_lease_conflicts,
+    );
     counter(
         &mut out,
         "wasmkeep_lease_reads_behind_total",

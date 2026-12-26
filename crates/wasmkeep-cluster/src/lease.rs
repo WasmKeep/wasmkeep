@@ -175,6 +175,9 @@ pub(crate) mod tests {
         /// The next create or replace is not applied and reported as
         /// unavailable (no answer, and it did not land).
         pub(crate) refuse_next_write: Cell<bool>,
+        /// The next replace is not applied and reported as a conflict,
+        /// though its condition holds.
+        pub(crate) refuse_unchanged: Cell<bool>,
         /// After this many more successful reads, one read fails.
         pub(crate) fail_get_after: Cell<Option<u32>>,
         /// The next `n` reads of `key` return `body` (an earlier version
@@ -261,6 +264,9 @@ pub(crate) mod tests {
             }
             if self.refuse_next_write.replace(false) {
                 return Err(BucketError::Unavailable("no answer".into()));
+            }
+            if self.refuse_unchanged.replace(false) {
+                return Err(BucketError::Conflict);
             }
             let current = self.objects.borrow().get(key).map(|(_, v)| v.to_string());
             if current.as_deref() != Some(expected.0.as_str()) {

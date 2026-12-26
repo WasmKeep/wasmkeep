@@ -2606,6 +2606,50 @@ fn a_repair_over_shards_of_an_older_sdk_ends_as_it_did() {
     assert!(told > 0 && ends.contains_key("clean"), "{ends:?}");
 }
 
+/// A repair whose calls have time for one step each, or two, ends as one that has all
+/// the time: the same report, the same ranges, no row more or less. And it ends.
+#[test]
+fn a_repair_in_several_calls_ends_as_one_in_a_single_call() {
+    let stories = stories();
+    let (parts, part) = part_of(397);
+    let (mut n, mut ends) = (0, BTreeMap::<bool, u64>::new());
+    for (i, story) in stories.iter().enumerate() {
+        let f: Vec<_> = story.frames.iter().step_by(3).collect();
+        for l in 1..f.len() {
+            for (a, b) in (0..=l).flat_map(|a| (0..=l).map(move |b| (a, b))) {
+                n += 1;
+                if n % parts != part {
+                    continue;
+                }
+                let end = |call: usize| {
+                    let back = [(&*shard(story.source), f[a]), (&*shard(story.target), f[b])];
+                    let w = super::repairs::restored(5, f[l], &back);
+                    CALL.with(|c| c.set(call));
+                    let end = super::repairs::repair_once(&w);
+                    CALL.with(|c| c.set(0));
+                    let said = match end {
+                        Ok(r) => (r.clean(), r.lines.iter().map(ToString::to_string).collect()),
+                        Err(e) => (false, vec![e.to_string()]),
+                    };
+                    let ranges: Vec<_> = (0..SHARDS)
+                        .map(|n| node::ranges_in(&mut w.ctx(&shard(n), true)).unwrap().0)
+                        .collect();
+                    (said, ranges, w.rows())
+                };
+                let whole = end(0);
+                *ends.entry(whole.0.0).or_default() += 1;
+                for call in [1, 2] {
+                    let context =
+                        format!("story {i}, map at {l}, back to {a} and {b}, {call} a call");
+                    assert_eq!(end(call), whole, "{context}");
+                }
+            }
+        }
+    }
+    eprintln!("IN CALLS {ends:?}");
+    assert_eq!(ends.len(), 2, "{ends:?}");
+}
+
 /// A repair is cut off after each of its steps, and the operator lifts the hold at
 /// once: no row goes that would have stayed without that repair. The source and the
 /// target are put back to any two moments of a change, on a map at any later one; the

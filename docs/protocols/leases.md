@@ -270,8 +270,11 @@ with its answer lost. The node reads the object once:
 
 - It is `live`, names this instance, and is newer than what the node holds: it is
   the node's own write. The node takes its version and its date.
-- It is the node's own, but not newer: the next write is conditional on it. The
-  lease lasts no longer, and the write counts as failed.
+- It is the node's own, but not newer: the bucket refused the write without cause,
+  the read was behind, or the node's clock went back. The lease lasts no longer.
+  The next write is conditional on what was read, and settles it: it lands, or
+  finds the node's own later write, or a fence. If the read showed the very version
+  the write named, it counts as failed only when the write before it failed too.
 - Anything else: the lease is lost.
 
 **A lost lease.** The node ends every hold without releasing any. It sends no
@@ -707,7 +710,8 @@ another broken promise. This shows that it can see the fault.
 | Case | What happens | Test |
 | --- | --- | --- |
 | A lease write times out, and the next one is slow | The lease is kept | `a_timeout_then_a_slow_retry_keeps_the_lease`, `a_slow_first_write_then_a_timeout_keeps_the_lease` |
-| A write landed, its answer was lost | The node takes it as its own | `a_timeout_then_a_conflict_that_adopts_keeps_the_lease`, `an_adopted_write_that_is_not_newer_is_a_failure` |
+| A write landed, its answer was lost | The node takes it as its own | `a_timeout_then_a_conflict_that_adopts_keeps_the_lease`, `a_renewal_without_its_answer_counts_from_its_own_date` |
+| A write is refused, and the node's own lease is read, no newer than before | The lease lasts no longer; the next write settles it | `a_refused_renewal_never_extends_the_lease_on_a_guess`, `an_adopted_write_that_is_not_newer_is_a_failure` |
 | The bucket is away for more than 8 s | Every hold ends; no node restarts | `a_lapsed_lease_ends_every_hold_for_good`, `an_event_stops_when_the_lease_runs_out` |
 | The bucket comes back | Every node renews before it judges another | `after_a_bucket_outage_no_node_fences_another_before_renewing` |
 | Only the lease's own writes fail | The actors move once the lease ran out | `a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_out`, sim `a_release_after_a_lapse_hands_the_actor_over_safely` |

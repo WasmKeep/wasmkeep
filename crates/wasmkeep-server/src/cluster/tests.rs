@@ -3853,6 +3853,65 @@ async fn wait_lease_valid(node: &Cluster) {
     }
 }
 
+/// A renewal lands and its answer is lost: the next one takes it as this
+/// node's own, counted as that and not as a second failure, and the lease
+/// counts from the date of the write that landed, not from the retry. One
+/// renewal refused over an unchanged object is counted, but is no failure
+/// yet; a second in a row is.
+#[tokio::test]
+async fn a_renewal_without_its_answer_counts_from_its_own_date() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use wasmkeep_cluster::node_lease::NodeLeaseObject;
+    let metrics = &crate::metrics::METRICS;
+    let found = |found| {
+        metrics
+            .node_lease_conflicts
+            .get(&[("found", found)])
+            .load(SeqCst)
+    };
+    let failures = || metrics.node_lease_failures.load(SeqCst);
+    let slow = Arc::new(SlowNodeReads::default());
+    // Renewed every 0.9 s: what the retry found stays there to be read.
+    let mut config = ClusterConfig::over_one_client(
+        "a",
+        "http://a".to_owned(),
+        Arc::clone(&slow) as Arc<dyn ObjectStore>,
+    );
+    config.heartbeat = Duration::from_secs(1);
+    config.lease = LeaseConfig::new(4_000, 200, 200, 100).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let stored = async || {
+        let got = slow.inner.get(&StorePath::from("nodes/a")).await.unwrap();
+        NodeLeaseObject::decode(&got.bytes().await.unwrap())
+            .unwrap()
+            .written_at_ms
+    };
+    let valid_for = a.lease_config.ttl_ms() - a.lease_config.safety_ms();
+    *slow.lose_put_reply.lock().unwrap() = Some("nodes/a".to_owned());
+    until("the lost write is found", async || found("landed") == 1).await;
+    // Read before the next renewal, which is due a spacing after the date.
+    assert_eq!(a.validity.until(), Some(stored().await + valid_for));
+    assert_eq!(failures(), 1, "the lost answer alone");
+
+    let renewed = async || {
+        let before = stored().await;
+        until("renewed", async || stored().await > before).await;
+    };
+    renewed().await;
+    *slow.refuse_put.lock().unwrap() = Some(("nodes/a".to_owned(), 1));
+    until("refused once", async || found("unchanged") == 1).await;
+    renewed().await;
+    assert_eq!(failures(), 1, "one refusal");
+    *slow.refuse_put.lock().unwrap() = Some(("nodes/a".to_owned(), 2));
+    until("refused twice", async || found("unchanged") == 3).await;
+    assert_eq!(failures(), 2, "two in a row");
+    renewed().await;
+    assert_eq!((found("landed"), found("older")), (1, 0));
+    assert!(a.node_lease_valid());
+}
+
 /// ADR 0020, section 3: an acquire with no answer may have landed. The
 /// resolver releases what it wrote when no hold of the actor lives here,
 /// and leaves alone a later acquisition that landed at the very
@@ -7869,6 +7928,9 @@ struct SlowNodeReads {
     list_nodes_delay_ms: std::sync::atomic::AtomicU64,
     /// The next write of this key lands, and its answer is lost (once).
     lose_put_reply: std::sync::Mutex<Option<String>>,
+    /// The next writes of this key are refused, though their condition
+    /// holds (so many times).
+    refuse_put: std::sync::Mutex<Option<(String, u32)>>,
 }
 
 impl std::fmt::Display for SlowNodeReads {
@@ -7885,6 +7947,16 @@ impl ObjectStore for SlowNodeReads {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        if let Some((key, n)) = self.refuse_put.lock().unwrap().as_mut()
+            && key == location.as_ref()
+            && *n > 0
+        {
+            *n -= 1;
+            return Err(object_store::Error::Precondition {
+                path: key.clone(),
+                source: "refused".into(),
+            });
+        }
         let put = self.inner.put_opts(location, payload, opts).await;
         let mut lose = self.lose_put_reply.lock().unwrap();
         if put.is_ok() && lose.as_deref() == Some(location.as_ref()) {

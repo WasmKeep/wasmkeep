@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.19.1](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.1).
+published release is [0.19.2](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.2).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.19.md)
@@ -32,6 +32,10 @@ process itself are lost at the wrong moment.
 itself, and makes the quick restart work more often on a bucket that is slow to delete. Upgrade soon if a class has
 `writes = "peer-held"`.
 
+**[0.19.2](docs/changelog/0.19.2.md)** mends two things in the Rust SDK: a `repair` of a sharded map after a restore shows
+the rows that it would leave behind before it does anything, and a file reader kept for a later event no longer tells
+the end of a file that it did not read to the end.
+
 Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
 upgrade can meet.
 
@@ -50,7 +54,7 @@ WasmKeep is alpha since 2026-12-24. Each step is earned by what is on its line, 
 
 | Step | What it tells you | What has to be true first |
 | --- | --- | --- |
-| **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published: **reached with 0.18.2** ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)) |
+| **Alpha** | Side projects and internal tools are a good fit | Servers killed under load on the current release, no acknowledged durable write lost, and the result published: **reached with 0.18.2** ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)), and [tried again on 0.19.0](bench/results/2026-12-25-v0.19.0-kill-test/README.md) |
 | **Beta** | Real applications, with backups | The known ways to lose writes in a [restore of a part of a sharded map](docs/limitations.md) are closed (0.19: with classes in Rust); SQL limits hold inside one row and one sort (0.19); the kill test passes on each minor release, and once on AWS S3; applications have run for weeks |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 

@@ -141,12 +141,7 @@ impl World {
             shards.push(view);
         }
         let keeper = self
-            .deliver(
-                DRIVER,
-                KEEPER,
-                "status",
-                &crate::shard::keeper::STATUS_MORE.to_be_bytes(),
-            )
+            .deliver(DRIVER, KEEPER, "status", &crate::shard::keeper::asks_all())
             .ok()
             .map(|r| KeeperStatus::decode(&r.1).unwrap());
         let map = Some(self.map());

@@ -1,0 +1,79 @@
+# Which rows of a `repair`'s list an operator has accepted: Rust, and an SDK with
+# the whole repair.
+#
+# A range: shard, its incarnation, the range, the shard that the map names and its
+# incarnation, the keys gone, older and other, the newest version, the digest (`-`:
+# a shard of 0.19 gave none), the map's version, the keeper's incarnation and the
+# directory's, the moment for which rows were expired or not, and `serves` if the shard
+# serves the range while the keeper is not confirmed. Several with `;`, none is `-`.
+#
+# accepted|fresh|accepted|kept|left: what is there now, what the operator of this
+# call accepted, what the keeper has kept; and what is left to accept.
+# bytes|ranges|hex: as the body of `accept-exactly` and `status` have them.
+# first|highest|shards|map|keeper|steps: the first steps of a repair.
+# left|highest|shards|map|keeper|ranges: what a repair compares before its first step.
+#   Highest, shards and map as in advice-vectors.txt; the keeper confirmed or not. Each
+#   range as "shard range named", `;` between two.
+
+# before the keeper is confirmed: a shard that serves beside the map stops, first of all
+first|1|held 0.20 0-8000000000000000:serving:2:5:40;held 0.20 8000000000000000-max:serving:2:4:41|0-max:0|unconfirmed|aside 1 8000000000000000-max
+# then a change that is left over is ended at its source, which waits for the map's word,
+# and its target's copy goes aside: nothing is cancelled, which would delete the copy
+first|1|held 0.20 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 closed?:2:8000000000000000-max:1;held 0.20 8000000000000000-max:incoming:0:4:41 incoming:2:8000000000000000-max:0|0-max:0|unconfirmed|adopt 0 2 forget;aside 1 8000000000000000-max end 2
+first|1|held 0.20 0-8000000000000000:serving:2:5:40,8000000000000000-max:serving:2:4:41 copying?:2:8000000000000000-max:1;held 0.20 8000000000000000-max:incoming:0:4:41 incoming:2:8000000000000000-max:0|0-max:0|unconfirmed|adopt 0 2 forget;aside 1 8000000000000000-max end 2
+# a shard of 0.19 would ask the keeper for that word: once it is confirmed, then
+first|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 closed?:2:8000000000000000-max:1;held 0.19 8000000000000000-max:incoming:0:4:41 incoming:2:8000000000000000-max:0|0-max:0|unconfirmed|raise op=3 shard=2
+# not one past its commit, nor one whose target the map names: that one has to serve
+first|1|held 0.20 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 committed?:2:8000000000000000-max:1;held 0.20 8000000000000000-max:incoming:0:4:41 incoming:2:8000000000000000-max:0|0-8000000000000000:0,8000000000000000-max:1|unconfirmed|raise op=3 shard=2
+first|1|held 0.20 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 closed?:2:8000000000000000-max:1;held 0.20 8000000000000000-max:incoming:0:4:41 incoming:2:8000000000000000-max:0|0-8000000000000000:0,8000000000000000-max:1|unconfirmed|raise op=3 shard=2
+
+# the map's shard brings nothing: the target of a split, put back beside an older map
+left|1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:serving:2:4:41|0-max:0|unconfirmed|1 8000000000000000-max 0
+# a change that goes on brings its rows
+left|1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:closed:2:4:41 sealed:2:8000000000000000-max:0|0-max:0|confirmed|-
+# one that the keeper does not know, and that is forgotten once the keeper is confirmed:
+# its rows are told before that, not after
+left|1|held 0.19 0-8000000000000000:closed:1:5:40,8000000000000000-max:closed:1:9:40;held 0.19 8000000000000000-max:closed:2:4:41 closed?:2:8000000000000000-max:0|0-max:0|unconfirmed|1 8000000000000000-max 0
+# a range that is moved to the map's shard, which has nothing of it
+left|1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:serving:2:4:41|0-max:0|confirmed|-
+
+# nobody accepted anything
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900
+# the same rows, accepted now or before
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|-
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-
+# a row written since: one more, a newer one, or the same counts and another key
+accepted|1 a.0 8-max 0 b.0 2 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 2 2 0 41 5,6 3 k.0 d.0 900
+accepted|1 a.0 8-max 0 b.0 1 2 0 42 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 42 5,6 3 k.0 d.0 900
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,7 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 5,7 3 k.0 d.0 900
+# fewer than were accepted: another list too
+accepted|1 a.0 8-max 0 b.0 0 2 0 41 4,4 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 0 2 0 41 4,4 3 k.0 d.0 900
+# one of the shards, the keeper or the directory put back
+accepted|1 a.1 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.1 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900
+accepted|1 a.0 8-max 0 b.1 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.1 1 2 0 41 5,6 3 k.0 d.0 900
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.1 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.1 d.0 900
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.1 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.1 900
+# the map's version moves by the repair's own steps, and says nothing of the rows
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 4 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|-
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 - 4 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|-|-
+# the repair has cut the range in two: together they are what was accepted
+accepted|1 a.0 8-10 0 b.0 1 0 0 41 ffffffffffffffff,2 3 k.0 d.0 900;1 a.0 10-max 0 b.0 0 2 0 40 6,4 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|-
+# and one of them has another row
+accepted|1 a.0 8-10 0 b.0 1 0 0 41 ffffffffffffffff,2 3 k.0 d.0 900;1 a.0 10-max 0 b.0 0 2 0 40 6,5 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-10 0 b.0 1 0 0 41 ffffffffffffffff,2 3 k.0 d.0 900;1 a.0 10-max 0 b.0 0 2 0 40 6,5 3 k.0 d.0 900
+# more of the range than was accepted
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-10 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900
+# two shards, one accepted
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900;2 c.0 8-max 0 b.0 1 0 0 9 7,7 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|-|2 c.0 8-max 0 b.0 1 0 0 9 7,7 3 k.0 d.0 900
+# a shard of 0.19 gives no digest: the same shards and range, whatever has expired since,
+# with the list in hand, and never from what a keeper kept
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|-|-
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 42 - 3 k.0 d.0 900|-|-
+accepted|1 a.1 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|-|1 a.1 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900
+# the shard serves the range: accepted with the list that says so, for the time after it too
+accepted|1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900 serves|1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900 serves|-|-
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900 serves|-|-
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900 serves|-|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900 serves
+accepted|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900|-|1 a.0 8-max 0 b.0 1 2 0 41 0,0 3 k.0 d.0 900|1 a.0 8-max 0 b.0 1 2 0 41 - 3 k.0 d.0 900
+bytes|1 a.0 8-max 0 b.0 1 2 0 41 5,6 3 k.0 d.0 900;2 c.4 8-10 0 b.0 0 0 3 9 ffffffffffffffff,7 3 k.0 d.0 901 serves|0000000d776b2d61636365707465643a320000000000000002000000000000000100000003612e3000000000000000080000000000000000000000000000000000000003622e300000000000000001000000000000000200000000000000000000000000000029000000000000000500000000000000060000000000000003000000036b2e3000000003642e3000000000000003840000000000000000000000000000000200000003632e3400000000000000080000000000000010000000000000000000000003622e300000000000000000000000000000000000000000000000030000000000000009ffffffffffffffff00000000000000070000000000000003000000036b2e3000000003642e3000000000000003850000000000000001
+bytes|-|0000000d776b2d61636365707465643a320000000000000000

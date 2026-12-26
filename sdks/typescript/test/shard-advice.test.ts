@@ -7,10 +7,10 @@ import { readFileSync } from 'node:fs';
 import { Names, ShardError, decodeKeeperStatus, type Granted, type KeeperStatus, type State } from '../src/shard-state';
 import type { Map } from '../src/directory-state';
 import { analyze, decodeShardView, encodeShardView, lineText, reportClean, type ShardView } from '../src/shard-restore';
-import { decodeStep, encodeRaise, encodeStep, repairRun, stepText, type Checked, type RepairIo, type RepairStep } from '../src/shard-repair';
+import { decodeStep, encodeRaise, encodeStep, repairPlan, repairRun, stepText, type Checked, type RepairIo, type RepairStep } from '../src/shard-repair';
 import { advice, beforeARepair } from '../src/shard-advice';
 import { asideDecision, encodeAside, type AsideHow } from '../src/shard-aside';
-import { NewerError, covered, encodeAccepted, newerList, type Newer } from '../src/shard-newer';
+import { NewerError, encodeAccepted, notAccepted, newerList, pairs, type Newer } from '../src/shard-newer';
 import { Reader, Writer, toBytes } from '../src/wire';
 const lines = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/shard/${name}-vectors.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
 const names = new Names('kv', 'm');
@@ -29,7 +29,7 @@ function view(text: string): ShardView | undefined {
         change = { source: f[0] !== 'open' && f[0] !== 'incoming', op: /^[0-9]+$/.test(f[1]) ? BigInt(f[1]) : undefined, step: f[0], kind: taken ? 'move' : '', lo, hi, peer: names.shard(BigInt(f[3])), round: 1n, sealed: 0n };
     }
     // Through the wire, as `check` reads it.
-    return decodeShardView(encodeShardView({ held: held === 'held', version: 2n, seen: 3n, ended: 0n, ranges, change, marks: sdk === '0.19', incarnation: times === undefined ? undefined : `00000000000000aa.${times}` }));
+    return decodeShardView(encodeShardView({ held: held === 'held', version: 2n, seen: 3n, ended: 0n, ranges, change, marks: sdk === '0.19' || sdk === '0.20', incarnation: times === undefined ? undefined : `00000000000000aa.${times}`, ...(sdk === '0.20' && { sdk: 20n }) }));
 }
 function reportOf(highest: string, shardSpec: string, mapSpec: string, keeper?: KeeperStatus): Checked {
     const shards = shardSpec.split(';').map(view);
@@ -138,35 +138,44 @@ const KEEPER: KeeperStatus = { lastEnded: 1n, unconfirmed: true, note: { kind: '
 /** `beside`'s answers: two pages, the first with a key that is only gone. */
 const pages = () => {
     const bytes = (s: string) => toBytes(s);
-    const first = new Writer().u64(1).u64(0).u64(0).u64(41).u64(1).bytes(bytes('a')).u64(0).u64(41).u64(0).u64(1).bytes(bytes('a')).u64(9).finish();
-    const second = new Writer().u64(0).u64(1).u64(1).u64(40).u64(2).bytes(bytes('b')).u64(1).u64(40).u64(7).bytes(bytes('c')).u64(2).u64(12).u64(12).u64(0).finish();
+    const first = new Writer().u64(1).u64(0).u64(0).u64(41).u64(1).bytes(bytes('a')).u64(0).u64(41).u64(0).u64(1).bytes(bytes('a')).u64(9).u64((1n << 64n) - 1n).u64(2).finish();
+    const second = new Writer().u64(0).u64(1).u64(1).u64(40).u64(2).bytes(bytes('b')).u64(1).u64(40).u64(7).bytes(bytes('c')).u64(2).u64(12).u64(12).u64(0).u64(5).u64(7).finish();
     return [first, second];
 };
 test('the list: every page, the keys that say most first', () => {
     const report = reportOf(...OLDER, KEEPER), asked: string[] = [], answers = pages();
-    const list = newerList(names, report, [], (to, op, body) => {
+    const after = (r: Reader) => { const k = r.bytes()!, p = k.length ? `${r.u64()} ` : ''; return `${new TextDecoder().decode(k)} ${p}at ${r.u64()}`; };
+    const list = newerList(names, report, [], [], 900n, (to, op, body) => {
         const r = new Reader(body);
-        asked.push(`${op} ${to} ${r.u64()!.toString(16)}-${r.u64()} ${new TextDecoder().decode(r.bytes())} after ${new TextDecoder().decode(r.bytes() ?? new Uint8Array())}`);
+        asked.push(`${op} ${to} ${r.u64()!.toString(16)}-${r.u64()} ${new TextDecoder().decode(r.bytes())} after ${after(r)}`);
         return answers.shift()!;
     });
-    assert.deepEqual(asked, ['beside kv/m.1 8000000000000000-0 kv/m.0 after ', 'beside kv/m.1 8000000000000000-0 kv/m.0 after a']);
+    assert.deepEqual(asked, ['beside kv/m.1 8000000000000000-0 kv/m.0 after  at 900', 'beside kv/m.1 8000000000000000-0 kv/m.0 after a 9 at 900']);
     assert.equal(list.length, 1);
     const [n] = list;
     assert.deepEqual([n.shard, n.named, n.of, n.namedOf, n.gone, n.older, n.other, n.latest], [1n, 0n, '00000000000000aa.0', '00000000000000aa.0', 1n, 1n, 1n, 41n]);
+    assert.deepEqual([n.digest, n.map, n.keeperOf, n.directoryOf], [[4n, 9n], 1n, 'k.0', 'd.1']);
     assert.deepEqual(n.keys.map(k => [new TextDecoder().decode(k.key), k.how, k.here, k.there]), [['b', 'older', 40n, 7n], ['c', 'other', 12n, 12n], ['a', 'gone', 41n, undefined]]);
     // Its bytes, as the keeper keeps it and `status` gives it back.
-    const status = new Writer().u64(0).u64(0).u64(0).u64(0).u64(1).bytes(new Uint8Array()).bytes(new Uint8Array()).finish();
+    const status = new Writer().u64(0).u64(0).u64(0).u64(0).u64(1).bytes(new Uint8Array()).bytes(new Uint8Array()).u64(0).finish();
     const back = decodeKeeperStatus(Uint8Array.from([...status, ...encodeAccepted(list)])).accepted!;
-    assert(covered(back, n) && covered(back, { ...n, lo: n.lo + 1n }) && !covered(back, { ...n, of: 'x.1' }) && !covered(back, { ...n, lo: 0n }));
+    assert.deepEqual([notAccepted([n], [], back), notAccepted([{ ...n, latest: 42n }], [], back).length], [[], 1]);
+    // What a keeper of 0.19 kept says of which shards alone: read over.
+    const old = new Writer().u64(1).u64(1).bytes(toBytes(n.of!)).u64(n.lo).u64(0).u64(0).bytes(toBytes(n.namedOf!)).finish();
+    assert.deepEqual(decodeKeeperStatus(Uint8Array.from([...status.slice(0, -8), ...old])).accepted, []);
 });
 test('a shard before 0.19 is not asked for the list', () => {
     const ask = () => { throw new Error('asked'); };
     for (const spec of ['held 0.19 0-8000000000000000:serving:2:5:40 @0;held 0.18 8000000000000000-max:aside:2:4:-', 'held 0.18 0-8000000000000000:serving:2:5:-;held 0.19 8000000000000000-max:aside:2:4:41 @0'])
-        assert.deepEqual(newerList(names, reportOf('1', spec, '0-max:0'), [], ask), []);
+        assert.deepEqual(newerList(names, reportOf('1', spec, '0-max:0'), [], [], 900n, ask), []);
+    // What was accepted is compared for the moment that it was read at.
+    const known = [{ shard: 1n, of: '00000000000000aa.0', lo: 0n, hi: undefined, named: 0n, namedOf: '00000000000000aa.0', keeperOf: 'k.0', directoryOf: 'd.1', at: 700n }] as unknown as Newer[];
+    const answers = pages();
+    assert.equal(newerList(names, reportOf(...OLDER, KEEPER), [], known, 900n, () => answers.shift()!)[0].at, 700n);
 });
 test('a repair stops at the list before its first step, and goes on with it', () => {
     const applied: string[] = [], kept: Newer[][] = [];
-    const found = (): Newer[] => [{ shard: 1n, of: '00000000000000aa.0', named: 0n, namedOf: '00000000000000aa.0', lo: 1n << 63n, hi: undefined, gone: 3n, older: 0n, other: 0n, latest: 41n, keys: [] }];
+    const found = (): Newer[] => [{ shard: 1n, of: '00000000000000aa.0', named: 0n, namedOf: '00000000000000aa.0', lo: 1n << 63n, hi: undefined, gone: 3n, older: 0n, other: 0n, latest: 41n, digest: [5n, 6n], map: 1n, keeperOf: 'k.0', directoryOf: 'd.1', at: 900n, serves: false, keys: [] }];
     const after = reportOf('1', 'held 0.19 0-8000000000000000:serving:2:5:40 @0;held 0.19 8000000000000000-max:aside:2:4:41 @0', '0-max:0', { ...KEEPER, unconfirmed: false });
     const io = (reports: Checked[]): RepairIo<Checked> => ({
         report: () => reports.shift() ?? after, wait: () => false, newer: found, accept: l => { kept.push(l); },
@@ -212,7 +221,7 @@ test('rows of a change that is forgotten once the keeper is confirmed are told b
         const page = new Writer().u64(4).u64(0).u64(0).u64(41).u64(0).u64(0).finish();
         const io: RepairIo<Checked> = {
             report: () => report, wait: () => false, apply: s => { applied.push(stepText(s)); },
-            newer: (r, steps) => newerList(names, r, steps, () => page),
+            newer: (r, steps, known) => newerList(names, r, steps, known, 900n, () => page),
         };
         assert.throws(() => repairRun(names, io), e => {
             assert(e instanceof NewerError, `${step}: ${e}`);
@@ -230,11 +239,11 @@ test('the last list of a repair is of what is there, not of a plan to come', () 
     const asked: number[] = [], last = { ...report, keeper: { ...report.keeper!, unconfirmed: true } };
     const io: RepairIo<Checked> = {
         report: () => last, wait: () => false, apply: () => assert(false, 'a step'),
-        newer: (_, steps) => { asked.push(steps.length); return []; }, plan: () => { throw new ShardError('refused', 'not held'); },
+        newer: (_, steps) => { asked.push(steps?.length ?? -1); return []; }, plan: () => { throw new ShardError('refused', 'not held'); },
     };
     last.lines = last.lines.filter(l => l.kind === 'not-held' || l.kind === 'change');
     assert.deepEqual(repairRun(names, io), last);
-    assert.deepEqual(asked, [0]);
+    assert.deepEqual(asked, [-1], 'nothing brings rows');
 });
 test('a shard put back during a repair has it plan again', () => {
     let asked = 0, refused = 0;
@@ -245,4 +254,31 @@ test('a shard put back during a repair has it plan again', () => {
             return; refused++; throw new ShardError('refused', 'refused: this shard was put back since it was read'); },
     });
     assert.deepEqual([refused, reportClean(last)], [2, true]);
+});
+test('shared accepted vectors: which rows an operator has accepted', () => {
+    const ranges = (text: string): Newer[] => text === '-' ? [] : text.split(';').map(t => {
+        const f = t.split(' '), [lo, hi] = spanOf(f[2]), n = (i: number) => BigInt(f[i]);
+        return { shard: n(0), of: f[1], lo, hi, named: n(3), namedOf: f[4], gone: n(5), older: n(6), other: n(7), latest: n(8), digest: f[9] === '-' ? undefined : f[9].split(',').map(h => BigInt(`0x${h}`)) as [bigint, bigint], map: n(10), keeperOf: f[11], directoryOf: f[12], at: n(13), serves: f[14] === 'serves', keys: [] };
+    });
+    let seen = 0;
+    for (const line of lines('accepted')) {
+        const p = line.split('|'), first = p[0] === 'left' || p[0] === 'first' ? [] : ranges(p[1]);
+        if (p[0] === 'left' || p[0] === 'first') {
+            const keeper: KeeperStatus = { ...reportOf(p[1], p[2], p[3]).keeper!, unconfirmed: p[4] === 'unconfirmed', note: { kind: 'ended' } };
+            const report = reportOf(p[1], p[2], p[3], keeper), steps = repairPlan(names, report);
+            if (p[0] === 'first') {
+                assert.equal(steps.map(stepText).join(';'), p[5], line);
+                seen++;
+                continue;
+            }
+            const got = pairs(names, report, keeper.unconfirmed ? undefined : steps).map(r => `${r.shard} ${r.lo.toString(16)}-${r.hi === undefined ? 'max' : r.hi.toString(16)} ${r.named}`);
+            assert.equal(got.join(';') || '-', p[5], line);
+        }
+        else if (p[0] === 'bytes')
+            assert.equal([...encodeAccepted(first)].map(b => b.toString(16).padStart(2, '0')).join(''), p[2], line);
+        else
+            assert.deepEqual(notAccepted(first, ranges(p[2]), ranges(p[3])), ranges(p[4]), line);
+        seen++;
+    }
+    assert.equal(seen, 37);
 });

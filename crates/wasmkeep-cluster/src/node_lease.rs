@@ -1448,6 +1448,47 @@ pub enum NodeLeaseError {
     Lost(LostCause),
     /// No answer: the lease stays valid until it runs out; keep writing.
     Unavailable(String),
+    /// The write's condition failed, and the re-read shows this process
+    /// live, but not at a newer date than held: no progress. The lease
+    /// stays valid as long as before; keep writing.
+    NotNewer(NotNewer),
+}
+
+/// What a re-read showed after a failed condition, when it was this
+/// process's own lease and not newer than the one held. One read cannot
+/// tell why; the next write settles it: it lands, or its condition fails
+/// again and the re-read shows this process's landed write, or a fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotNewer {
+    /// The very version the write named: the bucket refused the write
+    /// without cause, or this read is behind.
+    Unchanged,
+    /// Another version, dated no later than the one held: the read is
+    /// behind, or this node's clock went back.
+    Older {
+        /// The date read (ms).
+        found_ms: u64,
+        /// The date held (ms).
+        held_ms: u64,
+    },
+}
+
+impl std::fmt::Display for NodeLeaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lost(cause) => write!(f, "replaced by another writer ({cause:?})"),
+            Self::Unavailable(e) => f.write_str(e),
+            Self::NotNewer(NotNewer::Unchanged) => f.write_str(
+                "the bucket refused the write, and a read shows the version the write named",
+            ),
+            Self::NotNewer(NotNewer::Older { found_ms, held_ms }) => write!(
+                f,
+                "the bucket refused the write, and a read shows this process's lease dated \
+                 {found_ms}, not after the one held, dated {held_ms}: the read is behind, or \
+                 this node's clock went back"
+            ),
+        }
+    }
 }
 
 /// What a node found over its lease when a write's condition failed and
@@ -1504,6 +1545,8 @@ pub struct NodeLease<B, C> {
     /// The version and `written_at` of the last acknowledged (or adopted)
     /// `live` write.
     last: Option<(Version, u64)>,
+    /// See [`NodeLease::adopted`].
+    adopted: bool,
     /// Written after the three lease lines (see [`tail`]).
     payload: Vec<u8>,
 }
@@ -1524,6 +1567,7 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
             instance: instance.into(),
             config,
             last: None,
+            adopted: false,
             payload: Vec::new(),
         }
     }
@@ -1557,6 +1601,13 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
     /// which its validity counts from; `None` before the first.
     pub fn written_at_ms(&self) -> Option<u64> {
         self.last.as_ref().map(|(_, at)| *at)
+    }
+
+    /// Whether the last write that returned `Ok` was refused, and the
+    /// object found to be a write of this process that had landed without
+    /// its answer: the validity counts from that write's own date.
+    pub fn adopted(&self) -> bool {
+        self.adopted
     }
 
     /// Whether it may act as owner now.
@@ -1608,6 +1659,7 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
         sent: u64,
         written: Result<Version, BucketError>,
     ) -> Result<(), NodeLeaseError> {
+        self.adopted = false;
         match written {
             Ok(version) => {
                 self.last = Some((version, sent));
@@ -1629,11 +1681,18 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
                             && (version == *held || o.written_at_ms <= *at)
                         {
                             let at = *at;
+                            let found = if version == *held {
+                                NotNewer::Unchanged
+                            } else {
+                                NotNewer::Older {
+                                    found_ms: o.written_at_ms,
+                                    held_ms: at,
+                                }
+                            };
                             self.last = Some((version, at));
-                            return Err(NodeLeaseError::Unavailable(
-                                "the write found was not newer than the one held".into(),
-                            ));
+                            return Err(NodeLeaseError::NotNewer(found));
                         }
+                        self.adopted = true;
                         self.last = Some((version, o.written_at_ms));
                         Ok(())
                     }
@@ -1687,9 +1746,9 @@ impl<B: Bucket, C: Clock> NodeLease<B, C> {
                         // held: its version was taken, so the release is
                         // tried again over it (no progress matters only to
                         // a renewal's validity).
-                        Err(NodeLeaseError::Unavailable(_))
+                        Err(NodeLeaseError::NotNewer(_))
                             if self.last.as_ref().is_some_and(|(v, _)| *v != version) => {}
-                        Err(e @ NodeLeaseError::Unavailable(_)) => return Err(e),
+                        Err(e) => return Err(e),
                     }
                 }
             }

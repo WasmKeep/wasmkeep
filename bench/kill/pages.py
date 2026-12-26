@@ -27,18 +27,27 @@ import urllib.parse
 class Bucket:
     def __init__(self, name):
         self.where, self.name = urllib.parse.urlsplit(os.environ["AWS_ENDPOINT"]), name
-        self.con = http.client.HTTPSConnection(self.where.netloc, timeout=30)
+        kind = http.client.HTTPConnection if self.where.scheme == "http" else http.client.HTTPSConnection
+        self.con = kind(self.where.netloc, timeout=30)
 
     def page(self, **asked):
         """One LIST: (body, seconds)."""
+        begun = time.monotonic()
+        status, body = self.get("", {"list-type": "2", **asked})
+        if status != 200:
+            raise RuntimeError(f"http {status}: {body[:200]}")
+        return body, time.monotonic() - begun
+
+    def get(self, key, asked=None):
+        """One signed GET of the bucket, or of an object in it: (status, body)."""
         env = os.environ
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         scope = "/".join([now[:8], env["AWS_REGION"], "s3", "aws4_request"])
-        query = urllib.parse.urlencode(sorted({"list-type": "2", **asked}.items()), quote_via=urllib.parse.quote, safe="")
+        query = urllib.parse.urlencode(sorted((asked or {}).items()), quote_via=urllib.parse.quote, safe="")
         empty = hashlib.sha256(b"").hexdigest()
         head = {"host": self.where.netloc, "x-amz-content-sha256": empty, "x-amz-date": now}
         names = ";".join(head)
-        path = "/".join(["", self.name])
+        path = "/".join(["", self.name, *([urllib.parse.quote(key)] if key else [])])
         text = "\n".join(["GET", path, query, *(f"{k}:{v}" for k, v in head.items()), "", names, empty])
         text = "\n".join(["AWS4-HMAC-SHA256", now, scope, hashlib.sha256(text.encode()).hexdigest()])
         key = ("AWS4" + env["AWS_SECRET_ACCESS_KEY"]).encode()
@@ -46,13 +55,9 @@ class Bucket:
             key = hmac.new(key, part.encode(), hashlib.sha256).digest()
         who = "/".join([env["AWS_ACCESS_KEY_ID"], scope])
         head["authorization"] = f"AWS4-HMAC-SHA256 Credential={who}, SignedHeaders={names}, Signature={key.hex()}"
-        begun = time.monotonic()
-        self.con.request("GET", "?".join([path, query]), headers=head)
+        self.con.request("GET", "?".join([path, query]) if query else path, headers=head)
         answer = self.con.getresponse()
-        body = answer.read().decode()
-        if answer.status != 200:
-            raise RuntimeError(f"http {answer.status}: {body[:200]}")
-        return body, time.monotonic() - begun
+        return answer.status, answer.read().decode()
 
 
 def tags(body, name):

@@ -8,6 +8,13 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/unreleased.md)
 
+## 0.19.2 (2026-12-25)
+
+- Sharded maps (preview): after you put the directory and a shard back, `repair` could take its first step before it showed which newer rows it would leave behind. Build the app that calls `repair` again; the notes say how to look at a map that was repaired so.
+- Rust, files: a `blobs::Reader` kept for a later event told the end of the file where the host had only closed it, so a cut file could be taken for a whole one. It is an error now. Build apps that keep one again.
+
+[Full notes](docs/changelog/0.19.2.md)
+
 ## 0.19.1 (2026-12-25)
 
 - Upgrade soon if a class has `writes = "peer-held"`: after a stop of all nodes with a slow bucket, acknowledged writes could stay on one node's disk until somebody called the actor. The node now brings them into the bucket by itself.
@@ -165,15 +172,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.16.0.md)
 
-## 0.15.1 (2026-12-15)
-
-- What a deleted actor leaves in the bucket no longer stays for good when a second node had taken the actor. Delete again an actor left that way.
-- A NATS request that nobody answers no longer leaves a subscription behind.
-
-[Full notes](docs/changelog/0.15.1.md)
-
 ## Older versions
 
+- [0.15.1](docs/changelog/0.15.1.md) (2026-12-15): What a deleted actor leaves in the bucket no longer stays for good when a second node had taken the actor. Delete again an actor left that way.
 - [0.15.0](docs/changelog/0.15.0.md) (2026-12-13, breaking): `wasmkeep cluster markers clean` is gone. Before you upgrade, run it with 0.14 for every app that is not clean. Apps can connect to MySQL, MariaDB, NATS and Redis clusters, and use PostgreSQL transactions across calls.
 - [0.14.1](docs/changelog/0.14.1.md) (2026-12-11): Restoring an app, or deploying a deleted one again, no longer conflicts with the removal of its old versions, once every `wasmkeep` command you use is 0.14.1 or later.
 - [0.14.0](docs/changelog/0.14.0.md) (2026-12-11, breaking): The Go SDK needs Go 1.27.1 or newer, and TinyGo 0.43 or newer. Apps can connect to Redis and Valkey.

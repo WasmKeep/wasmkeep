@@ -16,7 +16,7 @@ gap map-operator #1072 Python, Go, C and Zig: `advice`, `clear_aside` and the re
 gap compares-rows not-planned a repair compares the rows that a map would leave behind, so it has no need to refuse them
 gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients
 
-vectors map-operator go,python,c shard/advice shard/aside shard/older-map shard/repair-019
+vectors map-operator go,python,c shard/accepted shard/advice shard/aside shard/older-map shard/repair-019
 vectors compares-rows rust,typescript shard/repair-behind
 vectors pattern-classes go,python,c broadcast/history broadcast/pull broadcast/push broadcast/wake
 vectors pattern-classes go,python,c aggregate/apply aggregate/flush aggregate/send directory/note shard/incarnation shard/page shard/policy shard/step

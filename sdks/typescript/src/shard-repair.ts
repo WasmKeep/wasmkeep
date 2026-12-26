@@ -6,11 +6,11 @@
 import type { Map } from './directory-state';
 import { Reader, Writer } from './wire';
 import { toBytes } from './wire';
-import { Names, ShardError, putOpen, type OpenChange, invalid, corrupt as corruptState, newChange, num, getHi, putHi, parseRole, end, type ChangeRow, type State, type KeeperStatus, type Reply } from './shard-state';
+import { Names, ShardError, putOpen, type OpenChange, invalid, corrupt as corruptState, newChange, num, getHi, putHi, parseRole, end, type ChangeRow, type State, type KeeperStatus, type Accepted, type Reply } from './shard-state';
 import { heldIn, loadChange, saveChange, deleteChange, setEnded, outcome, coalesce, rangesIn, transaction, flush, int, pt, optPt, textReply, type Db, type Env } from './shard-node';
 import { cancelNow, holdsRange } from './shard-change';
-import { analyze, lineText, neverOpens, older, reportClean, type Line, type ShardView, type RangeView, type ChangeView } from './shard-restore';
-import { covered, linesNotCompared, NewerError, notCompared, type Newer } from './shard-newer';
+import { lineText, neverOpens, older, reportClean, type Line, type ShardView, type ChangeView } from './shard-restore';
+import { linesNotCompared, notAccepted, NewerError, notCompared, type Newer } from './shard-newer';
 import { beforeARepair } from './shard-advice';
 
 /** How a repair takes over a change the keeper does not hold: `cancel`
@@ -130,6 +130,34 @@ const refused = (m: string): never => { throw new ShardError('refused', m); };
 /** The first line saying that `check` did not see the whole map, if any: a
  * copy such a report does not show may still exist. */
 export function incomplete(report: Checked): Line | undefined { return report.lines.find(l => l.kind === 'no-number' || l.kind === 'no-map' || l.kind === 'no-keeper' || l.kind === 'silent' || l.kind === 'beyond'); }
+/** The changes that are left over while the keeper is not confirmed, ended at their
+ * source, and then their target's copy set aside. This only takes away, and deletes
+ * nothing: no cancel, whose `drop` deletes the copy. Not one past its commit, nor one
+ * whose target the map names or has opened the range: that is for the confirmed keeper,
+ * or the shard that has to serve would lose it. */
+function ends(names: Names, report: Checked): RepairStep[] {
+    const view = (n: bigint | undefined) => n === undefined ? undefined : report.shards[Number(n)];
+    // The changes that stay: their target's copy stays too.
+    const stay: bigint[] = [], out: RepairStep[] = [];
+    for (const step of repairPlan(names, { ...report, keeper: { ...report.keeper!, unconfirmed: false } })) {
+        if (step.kind === 'aside' && !(step.op > 0n && stay.includes(step.op)))
+            out.push(step);
+        const v = step.kind === 'adopt' ? view(step.shard) : undefined, c = v?.change;
+        if (step.kind !== 'adopt' || !v || !c)
+            continue;
+        const span: Span = [c.lo, c.hi], named = (who: string) => report.map!.entries.some(e => overlaps([e.lo, e.hi], span) && e.target === who);
+        const t = view(names.shardNumber(c.peer))?.change, opened = !!t && !t.source && t.op === c.op && t.step === 'open';
+        const how = step.how !== 'cancel' ? step.how : named(names.shard(step.shard)) ? 'forget' : 'forget-aside';
+        // An SDK before 0.20 asks the keeper before it leaves a range that is closed, or
+        // serves it at once: later, then.
+        const asks = how === 'forget' && !v.sdk && v.ranges.some(r => (r.state === 'closed' || r.held) && overlaps([r.lo, r.hi], span));
+        if (!['asked', 'copying', 'closed', 'sealed'].includes(c.step) || opened || asks || named(c.peer) || how === 'commit')
+            stay.push(step.op);
+        else
+            out.push({ ...step, how });
+    }
+    return out;
+}
 /** The plan of a repair (ADR 0049, section 9) from a complete report of
  * `check` with every shard held: a pure function, specified by
  * `repair-vectors.txt`. Refused (`refused`) when the report is incomplete
@@ -208,6 +236,8 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                         first.push(step);
                 }
         });
+        if (!first.length)
+            first.push(...ends(names, report));
         return first.length ? first : steps;
     }
     for (const l of report.lines)
@@ -739,7 +769,7 @@ export interface RepairIo<R extends Checked> {
     /** The plan of a report: `repairPlan` when absent (a test sets it). */
     plan?(names: Names, report: R): RepairStep[];
     /** The rows that the map leaves behind, as the shards say now. */
-    newer?(report: R, steps: RepairStep[]): Newer[];
+    newer?(report: R, steps: RepairStep[] | undefined, known: Accepted[]): Newer[];
     /** The keeper keeps what the operator accepted. */
     accept?(list: Newer[]): void;
 }
@@ -765,12 +795,23 @@ export function acts(r: Checked, steps: RepairStep[]): boolean {
  * rows the map leaves behind (ADR 0058, section 5): what `accepted` does not
  * speak of ends it, with a `NewerError`. */
 export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[] = []): R {
-    const told = (report: R, steps: RepairStep[]) => {
-        const known = [...accepted, ...(report.keeper?.accepted ?? [])];
-        const list = (io.newer?.(report, steps) ?? []).filter(n => !covered(known, n));
+    // Ends it with what nobody has accepted yet, if anything; else the whole list.
+    const told = (report: R, planned: RepairStep[]): Newer[] => {
+        // The steps that can bring rows to the shard that the map names. Not before the
+        // keeper is confirmed: nothing is planned for what comes after that.
+        const steps = report.keeper?.unconfirmed ? undefined : planned;
+        const kept = report.keeper?.accepted ?? [];
+        const all = io.newer?.(report, steps, [...accepted, ...kept]) ?? [];
+        let list = notAccepted(all, accepted, kept);
+        // Shown as they are now, not as of the moment of an earlier list.
+        if (list.length && accepted.length + kept.length) {
+            const left = list;
+            list = (io.newer?.(report, steps, []) ?? []).filter(n => left.some(o => o.shard === n.shard && o.named === n.named && o.lo === n.lo && o.hi === n.hi));
+        }
         const first = beforeARepair(names, report), said = [...(first === undefined ? [] : [first]), ...notCompared(names, report)];
         if (list.length)
             throw new NewerError(list, said.length ? said.join(' ') : undefined);
+        return all;
     };
     // The one way out: however the rounds end, what the map leaves behind is told.
     const report = rounds(names, io, accepted, told);
@@ -778,67 +819,31 @@ export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>, acce
     // Nor does an empty list pass for one that says that nothing is newer.
     return { ...report, lines: [...report.lines, ...linesNotCompared(names, report)] };
 }
-/** Gives a part of a shard's ranges another state, as a step does. */
-function setState(v: ShardView, part: Span, state: State): void {
-    v.ranges = v.ranges.flatMap(r => {
-        const m = meet([r.lo, r.hi], part);
-        if (!m)
-            return [r];
-        const out: RangeView[] = [];
-        if (r.lo < m[0])
-            out.push({ ...r, hi: m[0] });
-        out.push({ ...r, lo: m[0], hi: m[1], state });
-        if (m[1] !== undefined && (r.hi === undefined || m[1] < r.hi))
-            out.push({ ...r, lo: m[1] });
-        return out;
+/** A change is taken on from its commit only if its two shards were found to have the
+ * same rows: the commit has the source delete its own, or send them over what its target
+ * has. Where an operator has accepted a difference, one of the two goes aside: the copy
+ * if it is that which the map does not name, else the source's rows. Not if the target
+ * has no row there: then the commit brings it all of them, and nothing is written over. */
+function keptApart(names: Names, report: Checked, steps: RepairStep[], accepted: Accepted[]): RepairStep[] {
+    const all = [...accepted, ...(report.keeper?.accepted ?? [])], view = (n: bigint | undefined) => n === undefined ? undefined : report.shards[Number(n)];
+    return steps.map((step): RepairStep => {
+        if (step.kind !== 'adopt' || step.how !== 'commit')
+            return step;
+        const v = view(step.shard), c = v?.change;
+        if (!v || !c)
+            return step;
+        const peer = names.shardNumber(c.peer), t = view(peer), span: Span = [c.lo, c.hi];
+        if (t && t.ranges.every(r => r.rows === 0n || !overlaps([r.lo, r.hi], span)))
+            return step;
+        const found = all.filter(a => a.gone + a.older + a.other > 0n && a.of === view(a.shard)?.incarnation && a.namedOf === view(a.named)?.incarnation && overlaps([a.lo, a.hi], span))
+            .find(a => a.shard === peer && a.named === step.shard || a.shard === step.shard && a.named === peer);
+        if (found && found.shard === peer)
+            return { kind: 'aside', shard: found.shard, lo: c.lo, hi: c.hi, op: step.op };
+        // An SDK before 0.19 forgets no change that late.
+        return found && v.marks ? { ...step, how: 'forget-aside' } : step;
     });
 }
-/** What a plan does once the keeper is confirmed, which it is not yet: until then
- * it has no step but that one, and a source's change seems to go on that will not.
- * Rows that such a change does not bring are told before the first step. */
-export function onceConfirmed(names: Names, report: Checked, steps: RepairStep[]): RepairStep[] {
-    const { keeper, map } = report;
-    if (!keeper?.unconfirmed || !map)
-        return [];
-    const shards = report.shards.map(v => v && { ...v });
-    for (const s of steps) {
-        const n = stepShard(s), v = n === undefined ? undefined : shards[Number(n)];
-        if (!v)
-            continue;
-        if (s.kind === 'aside')
-            setState(v, [s.lo, s.hi], 'aside');
-        else if (s.kind === 'end-target')
-            v.change = undefined;
-        else if (s.kind === 'adopt' && s.how !== 'commit' && v.change) {
-            setState(v, [v.change.lo, v.change.hi], s.how === 'forget-aside' ? 'aside' : 'serving');
-            v.change = undefined;
-        }
-    }
-    shards.forEach((v, i) => {
-        // A range that waits for the map's word has it then, for each part of it.
-        const c = v?.change, waits = (v?.ranges ?? []).filter(r => r.state === 'closed' && !(c && overlaps([c.lo, c.hi], [r.lo, r.hi])));
-        for (const e of map.entries)
-            for (const r of waits) {
-                const part = meet([e.lo, e.hi], [r.lo, r.hi]);
-                if (part)
-                    setState(v!, part, e.target === names.shard(BigInt(i)) ? 'serving' : 'aside');
-            }
-    });
-    const sure: KeeperStatus = { ...keeper, unconfirmed: false, note: { kind: 'ended' } };
-    try {
-        // What it would move is told all the same: rows are left out only for what
-        // surely brings them. So nothing is told later that was not told now.
-        return repairPlan(names, { ...report, shards, keeper: sure, lines: analyze(names, report.highest, shards, sure, map) }).filter(s => s.kind !== 'move');
-    }
-    catch (e) {
-        if (!(e instanceof ShardError))
-            throw e;
-        // Refused then: the repair ends there, with the keeper confirmed. So nothing
-        // brings any rows: all of them are told.
-        return report.shards.flatMap((v, i): RepairStep[] => v?.change?.source ? [{ kind: 'adopt', shard: BigInt(i), op: v.change.op ?? 0n, how: 'forget-aside', version: 0n }] : []);
-    }
-}
-function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[], told: (report: R, steps: RepairStep[]) => void): R {
+function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[], told: (report: R, steps: RepairStep[]) => Newer[]): R {
     let last: string | undefined, kept = !accepted.length;
     for (;;) {
         const report = io.report();
@@ -884,7 +889,7 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
                 // and the answer, with its list, is from after the last step.
                 if (last !== undefined)
                     return report;
-                told(report, [...steps, ...onceConfirmed(names, report, steps)]);
+                told(report, steps);
                 for (const s of steps)
                     if (s.kind === 'raise')
                         io.apply({ kind: 'raise', op: s.op, shard: s.shard });
@@ -894,9 +899,13 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
         }
         else
             steps = plan(report);
-        told(report, [...steps, ...onceConfirmed(names, report, steps)]);
+        steps = keptApart(names, report, steps, accepted);
+        // Before the first step, and before each plan: the one that confirms the keeper
+        // too, with nothing between the two.
+        const list = told(report, steps);
         if (!kept) {
-            io.accept?.(accepted);
+            // As they were read just now, which is what was accepted.
+            io.accept?.(list);
             kept = true;
         }
         // What `raise` read is a part of the plan: another map, another plan.

@@ -1815,10 +1815,13 @@ fn an_adopted_write_that_is_not_newer_is_a_failure() {
     .encode();
     *mem.steal_next.borrow_mut() = Some(("nodes/a".into(), same));
     t.set(3_000);
-    assert!(matches!(
+    assert_eq!(
         run(lease.renew()),
-        Err(NodeLeaseError::Unavailable(_))
-    ));
+        Err(NodeLeaseError::NotNewer(NotNewer::Older {
+            found_ms: 1_000,
+            held_ms: 1_000
+        }))
+    );
     assert_eq!(lease.valid_until_ms(), valid);
     assert_eq!(lease.written_at_ms(), Some(1_000));
     // Progress again: the next write lands on the stored version.
@@ -1832,6 +1835,131 @@ fn an_adopted_write_that_is_not_newer_is_a_failure() {
     t.set(6_000);
     assert_eq!(run(lease.renew()), Ok(()));
     assert_eq!(lease.written_at_ms(), Some(5_000));
+}
+
+/// Every way a renewal's condition fails over this process's own lease,
+/// each forced. No order extends the lease beyond the date of a write
+/// that landed, and none hides a fence for more than one write.
+#[test]
+fn a_refused_renewal_never_extends_the_lease_on_a_guess() {
+    use crate::lease::tests::{At, Mem, run};
+    let valid_for = cfg().ttl_ms() - cfg().safety_ms();
+    let live = |at| {
+        NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("i1".into()),
+            written_at_ms: at,
+        }
+        .encode()
+    };
+    let t = std::cell::Cell::new(1_000);
+    let started = |mem| {
+        t.set(1_000);
+        let mut lease = NodeLease::new(mem, At(&t), "nodes/a", "i1", cfg());
+        assert_eq!(run(lease.start(None)), Ok(()));
+        assert!(!lease.adopted());
+        lease
+    };
+    let older = |found_ms| {
+        Err(NodeLeaseError::NotNewer(NotNewer::Older {
+            found_ms,
+            held_ms: 1_000,
+        }))
+    };
+
+    // The answer of the first try is lost; the retry finds it.
+    let mem = Mem::default();
+    let mut lease = started(&mem);
+    mem.lose_next_reply.set(true);
+    t.set(3_000);
+    assert!(matches!(
+        run(lease.renew()),
+        Err(NodeLeaseError::Unavailable(_))
+    ));
+    assert_eq!(lease.valid_until_ms(), Some(1_000 + valid_for));
+    t.set(5_000);
+    assert_eq!(run(lease.renew()), Ok(()));
+    assert!(lease.adopted());
+    assert_eq!(lease.valid_until_ms(), Some(3_000 + valid_for));
+    t.set(5_100);
+    assert_eq!(run(lease.renew()), Ok(()));
+    assert!(!lease.adopted());
+
+    // Refused though nothing changed: the next write lands.
+    let mem = Mem::default();
+    let mut lease = started(&mem);
+    mem.refuse_unchanged.set(true);
+    t.set(3_000);
+    assert_eq!(
+        run(lease.renew()),
+        Err(NodeLeaseError::NotNewer(NotNewer::Unchanged))
+    );
+    assert_eq!(lease.valid_until_ms(), Some(1_000 + valid_for));
+    t.set(3_500);
+    assert_eq!(run(lease.renew()), Ok(()));
+    assert_eq!(lease.valid_until_ms(), Some(3_500 + valid_for));
+
+    // It landed, was reported as a conflict, and the re-read is behind.
+    let mem = Mem::default();
+    let mut lease = started(&mem);
+    mem.conflict_after_landing.set(true);
+    *mem.serve_stale.borrow_mut() = Some(("nodes/a".into(), live(1_000), 1));
+    t.set(3_000);
+    assert_eq!(run(lease.renew()), older(1_000));
+    assert_eq!(lease.valid_until_ms(), Some(1_000 + valid_for));
+    t.set(3_500);
+    assert_eq!(run(lease.renew()), Ok(()));
+    assert!(lease.adopted());
+    assert_eq!(lease.valid_until_ms(), Some(3_000 + valid_for));
+
+    // A fence behind such a read: the lease lasts no longer for it, and
+    // the next write finds the fence.
+    let mem = Mem::default();
+    let mut lease = started(&mem);
+    let fenced = NodeLeaseObject {
+        state: NodeState::Fenced,
+        instance: Some("i1".into()),
+        written_at_ms: 1_000,
+    };
+    mem.overwrite("nodes/a", Some(&fenced.encode()));
+    *mem.serve_stale.borrow_mut() = Some(("nodes/a".into(), live(1_000), 1));
+    t.set(3_000);
+    assert_eq!(run(lease.renew()), older(1_000));
+    assert_eq!(lease.valid_until_ms(), Some(1_000 + valid_for));
+    t.set(3_500);
+    assert_eq!(
+        run(lease.renew()),
+        Err(NodeLeaseError::Lost(LostCause::Fenced))
+    );
+    assert_eq!(lease.valid_until_ms(), None);
+
+    // The clock went back before a write that landed without its answer.
+    let mem = Mem::default();
+    let mut lease = started(&mem);
+    mem.lose_next_reply.set(true);
+    t.set(400);
+    assert!(run(lease.renew()).is_err());
+    t.set(900);
+    assert_eq!(run(lease.renew()), older(400));
+    assert_eq!(lease.valid_until_ms(), Some(1_000 + valid_for));
+    t.set(950);
+    assert_eq!(run(lease.renew()), Ok(()));
+    assert_eq!(lease.valid_until_ms(), Some(950 + valid_for));
+
+    // A second process with this id is never taken for this one.
+    let mem = Mem::default();
+    let mut lease = started(&mem);
+    let twin = NodeLeaseObject {
+        state: NodeState::Live,
+        instance: Some("i2".into()),
+        written_at_ms: 900,
+    };
+    mem.overwrite("nodes/a", Some(&twin.encode()));
+    t.set(3_000);
+    assert_eq!(
+        run(lease.renew()),
+        Err(NodeLeaseError::Lost(LostCause::OtherProcess))
+    );
 }
 
 /// ADR 0020, amendment of 2026-11-27: a lease answering absent between

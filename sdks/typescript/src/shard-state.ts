@@ -548,7 +548,7 @@ export type Note = {
 export function putOpen(w: Writer, o: OpenChange): Writer { return w.u64(o.op).u64(o.lo).u64(o.hi ?? 0n).bytes(toBytes(o.source)).bytes(toBytes(o.target)); }
 function getOpen(r: Reader): OpenChange { const op = num(r), lo = num(r), hi = num(r); return { op, lo, hi: hi > 0n ? hi : undefined, source: text(r), target: text(r) }; }
 /** Rows of a shard that an operator has accepted to leave behind: which
- * shard, beside which, and the incarnation of both. */
+ * shard, beside which, the incarnation of both, and exactly which rows. */
 export interface Accepted {
     shard: bigint;
     of: string | undefined;
@@ -556,7 +556,32 @@ export interface Accepted {
     hi: bigint | undefined;
     named: bigint;
     namedOf: string | undefined;
+    /** How many keys the named shard does not have, has under a lower version, or
+     * under the same with another value. */
+    gone: bigint;
+    older: bigint;
+    other: bigint;
+    /** The highest version among them. */
+    latest: bigint;
+    /** Over every key that differs, with both versions: another set of them has
+     * another number. Absent from a shard of 0.19. */
+    digest: [bigint, bigint] | undefined;
+    /** The map's version as it was read with it. A repair's own steps move it, so
+     * what was accepted does not depend on it. */
+    map: bigint;
+    /** The incarnations of the keeper and of the directory. */
+    keeperOf: string | undefined;
+    directoryOf: string | undefined;
+    /** The moment for which a row counted as expired or not, in ms since the epoch.
+     * What was accepted is compared for the same moment again. */
+    at: bigint;
+    /** The shard serves this range, by another map than the one that is there now, and
+     * the keeper is not confirmed yet: the repair takes the range from it, also if no
+     * row differs. Mostly the directory was put back. */
+    serves: boolean;
 }
+/** The tag of a list as a keeper of 0.20 has it. */
+export const ACCEPTED_TAG = 'wk-accepted:2';
 export interface KeeperStatus {
     current?: Granted;
     lastEnded: bigint;
@@ -591,13 +616,20 @@ export function decodeKeeperStatus(body: Uint8Array): KeeperStatus {
     status.directory = said();
     status.incarnation = said();
     status.accepted = [];
-    const kept = r.u64() ?? 0n;
-    for (let i = 0n; i < kept && i < 1000n; i++) {
-        const shard = r.u64(), of = said(), lo = r.u64(), hi = r.u64(), named = r.u64(), namedOf = said();
-        if (shard === undefined || lo === undefined || hi === undefined || named === undefined)
-            break;
-        status.accepted.push({ shard, of, lo, hi: hi > 0n ? hi : undefined, named, namedOf });
-    }
+    // What a keeper of 0.19 says of it does not say which rows: read over.
+    const before = r.u64() ?? 0n;
+    for (let i = 0n; i < before && i < 1000n; i++)
+        void [r.u64(), r.bytes(), r.u64(), r.u64(), r.u64(), r.bytes()];
+    // And what one of 0.20 says besides.
+    if (said() !== ACCEPTED_TAG)
+        return status;
+    const kept = num(r), some = () => text(r) || undefined;
+    for (let i = 0n; i < kept && i < 1000n; i++)
+        status.accepted.push({
+            shard: num(r), of: some(), lo: num(r), hi: num(r) || undefined, named: num(r), namedOf: some(),
+            gone: num(r), older: num(r), other: num(r), latest: num(r), digest: [num(r), num(r)],
+            map: num(r), keeperOf: some(), directoryOf: some(), at: num(r), serves: num(r) === 1n,
+        });
     end(r);
     return status;
 }

@@ -5,6 +5,7 @@ and each way to break it is reported under its own line of the gates."""
 import json
 import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "kill"))
@@ -121,6 +122,21 @@ class PairsCheck(unittest.TestCase):
         out = round_()
         out["records"][BOTH] = record("held-a", "held-c")
         self.assertIsNotNone(pairs_check.judge(out)[1])
+
+
+class TheEnd(unittest.TestCase):
+    def test_an_actor_unread_and_a_verify_that_found_something(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = pathlib.Path(folder)
+            for name in ("bucket1", "bucket2", "nodes/a", "nodes/b", "nodes/c"):
+                (run / "read" / name / "ledgerh").mkdir(parents=True)
+                (run / "read" / name / "ledgerh/r0-0.txt").write_text("1 w0-0-1\n")
+            (run / "verify.log").write_text("fine\nverify-exit=0\n")
+            self.assertEqual(pairs_check.judge_end(run), [])
+            (run / "read/nodes/b/ledgerh/r0-0.txt").rename(run / "read/nodes/b/ledgerh/r0-0.error")
+            (run / "verify.log").write_text("problem\nverify-exit=1\n")
+            self.assertEqual(pairs_check.judge_end(run), [
+                "could not be read: read/nodes/b/ledgerh/r0-0.error", "no reading: nodes/b", "cluster verify --deep"])
 
 
 if __name__ == "__main__":
