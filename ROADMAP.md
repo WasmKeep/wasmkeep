@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.19.1](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.1).
+published release is [0.19.2](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.2).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.19.md)
@@ -31,6 +31,10 @@ process itself are lost at the wrong moment.
 **[0.19.1](docs/changelog/0.19.1.md)** brings acknowledged writes that only one node's disk holds into the bucket by
 itself, and makes the quick restart work more often on a bucket that is slow to delete. Upgrade soon if a class has
 `writes = "peer-held"`.
+
+**[0.19.2](docs/changelog/0.19.2.md)** mends two things in the Rust SDK: a `repair` of a sharded map after a restore shows
+the rows that it would leave behind before it does anything, and a file reader kept for a later event no longer tells
+the end of a file that it did not read to the end.
 
 Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
 upgrade can meet.
