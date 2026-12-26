@@ -9,8 +9,8 @@
 
 use super::*;
 
-/// What such an object holds.
-const TRIED: &[u8] = b"wasmkeep-key-copy-tried 1\n";
+/// What such an object holds, for a person: nothing reads it.
+const TRIED: &[u8] = b"tried\n";
 
 /// What a copy of a secrets key opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
