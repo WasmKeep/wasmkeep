@@ -6,6 +6,7 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **C and Zig, security:** the value of a request's header could turn into another text once the next header was read, since 0.1.0, so a check of a token could come out wrong. Build your C and Zig components again and deploy them.
 - **Rust, big rooms (preview):** a room that broadcasts only what is durable (`handler::init(true)`) did so only until it hibernated, moved or restarted, since 0.6.0. Build its class again and deploy it.
 - **Sharded maps (preview):** a `repair` less than 31 s after the hold could leave a range that no shard serves. No row was lost. Build the shards' class again, or take this version's `sharded-kv.wasm`.
 - `deploy --recreate` warns of nodes that are too old for the new app.
