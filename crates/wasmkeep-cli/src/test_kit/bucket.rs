@@ -19,6 +19,7 @@ use super::{BUCKET, REGION, asked_for_proof, proof};
 /// A page of a listing, as S3 has it.
 const PAGE: usize = 1_000;
 
+#[derive(Debug, Clone)]
 struct Object {
     body: Bytes,
     /// Of the content, as S3's is: the same bytes written again have the same.
@@ -41,11 +42,17 @@ struct Upload {
     parts: BTreeMap<u32, Bytes>,
 }
 
-/// At which write the node is to die: the next segment of this actor's history.
+/// What the bucket held at a moment ([`Server::contents`]).
+#[derive(Debug, Clone)]
+pub struct Contents(BTreeMap<String, Object>);
+
+/// At which write the node is to die: a segment of an actor's history.
 #[derive(Debug, Clone)]
 pub struct Trap {
-    /// The folder of the history, ending in `/`.
+    /// The folder of the actor's history, or of all actors', ending in `/`.
     pub folder: String,
+    /// How many such writes go by first.
+    pub skip: u64,
     /// Once the write is in the bucket, or before.
     pub landed: bool,
 }
@@ -54,6 +61,8 @@ pub struct Trap {
 /// stores it or not, whatever becomes of the sender: `dead` says that the node is.
 #[derive(Debug)]
 pub struct Sprung {
+    /// The key of the write.
+    pub key: String,
     pub dead: oneshot::Sender<()>,
 }
 
@@ -63,6 +72,8 @@ pub struct Server {
     addr: SocketAddr,
     objects: Mutex<Objects>,
     trap: Mutex<Option<Trap>>,
+    /// The keys of the segments that were sent, in order ([`Self::saves`]).
+    saves: Mutex<Vec<String>>,
     sprung: mpsc::UnboundedSender<Sprung>,
 }
 
@@ -102,6 +113,7 @@ impl Server {
             addr: listener.local_addr()?,
             objects: Mutex::default(),
             trap: Mutex::default(),
+            saves: Mutex::default(),
             sprung,
         });
         let serving = Arc::clone(&server);
@@ -154,19 +166,46 @@ impl Server {
         std::mem::replace(&mut *lock(&self.trap), trap)
     }
 
+    /// The keys of the segments that were sent since this was asked last, those that
+    /// sprang a trap too.
+    pub fn saves(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.saves))
+    }
+
+    /// What it holds now: to go back to.
+    pub fn contents(&self) -> Contents {
+        Contents(lock(&self.objects).by_key.clone())
+    }
+
+    /// Holds that again, and nothing else. No node may run.
+    pub fn go_back(&self, to: &Contents) {
+        let mut objects = lock(&self.objects);
+        objects.by_key.clone_from(&to.0);
+        objects.uploads.clear();
+    }
+
     /// The trap, if this write springs it. Once.
     fn springs(&self, key: &str) -> Option<Trap> {
-        let segment = |trap: &mut Trap| {
-            key.strip_prefix(&trap.folder)
-                .is_some_and(|rest| rest.starts_with("wal/"))
+        let segment = |rest: &str| rest.starts_with("wal/") || rest.contains("/wal/");
+        if segment(key) {
+            lock(&self.saves).push(key.to_owned());
+        }
+        let here = |trap: &mut Trap| {
+            let mine = key.strip_prefix(&trap.folder).is_some_and(segment);
+            let now = mine && trap.skip == 0;
+            trap.skip -= u64::from(mine && !now);
+            now
         };
-        lock(&self.trap).take_if(segment)
+        lock(&self.trap).take_if(here)
     }
 
     /// Reports the write and waits until its node is dead.
-    async fn dies(&self) -> Unanswered {
+    async fn dies(&self, key: &str) -> Unanswered {
         let (dead, died) = oneshot::channel();
-        let _ = self.sprung.send(Sprung { dead });
+        let _ = self.sprung.send(Sprung {
+            key: key.to_owned(),
+            dead,
+        });
         let _ = died.await;
         Unanswered
     }
@@ -241,11 +280,11 @@ impl Server {
                 }
                 let trap = self.springs(key);
                 if trap.as_ref().is_some_and(|trap| !trap.landed) {
-                    return Err(self.dies().await);
+                    return Err(self.dies(key).await);
                 }
                 let answer = self.put(key, body, stored_headers(&head.headers), &conditions);
                 if trap.is_some() {
-                    return Err(self.dies().await);
+                    return Err(self.dies(key).await);
                 }
                 answer
             }
@@ -832,7 +871,15 @@ mod tests {
         for landed in [false, true] {
             let (server, mut springs, store) = opened().await;
             let folder = "state/h/x/".to_owned();
-            assert!(server.trap(Some(Trap { folder, landed })).is_none());
+            assert!(
+                server
+                    .trap(Some(Trap {
+                        folder,
+                        skip: 0,
+                        landed
+                    }))
+                    .is_none()
+            );
             for other in ["state/h/x/snapshot/1", "state/h/y/wal/1", "state/h/x"] {
                 store.put(&Path::from(other), "1".into()).await.unwrap();
             }
@@ -848,7 +895,38 @@ mod tests {
             assert!(sending.await.unwrap().is_err());
             assert_eq!(store.head(&key).await.is_ok(), landed);
             assert!(server.trap(None).is_none(), "it springs once");
+            assert_eq!(sprung.key, key.as_ref());
             store.put(&key, "2".into()).await.unwrap();
         }
+    }
+
+    /// The third write of any actor; then the bucket as it was before them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trap_counts_and_the_bucket_goes_back() {
+        let (server, mut springs, store) = opened().await;
+        store.put(&Path::from("a"), "1".into()).await.unwrap();
+        let before = server.contents();
+        server.trap(Some(Trap {
+            folder: "state/h/".into(),
+            skip: 2,
+            landed: true,
+        }));
+        for key in ["state/h/x/wal/1", "state/h/y/wal/1", "state/h/y/snapshot/1"] {
+            store.put(&Path::from(key), "1".into()).await.unwrap();
+        }
+        let sending = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move { store.put(&"state/h/x/wal/2".into(), "1".into()).await })
+        };
+        let sprung = springs.recv().await.unwrap();
+        assert_eq!(sprung.key, "state/h/x/wal/2");
+        sprung.dead.send(()).unwrap();
+        assert!(sending.await.unwrap().is_err());
+        let saves = ["state/h/x/wal/1", "state/h/y/wal/1", "state/h/x/wal/2"];
+        assert_eq!(server.saves(), saves);
+        assert!(server.saves().is_empty());
+        server.go_back(&before);
+        let left: Vec<_> = store.list(None).try_collect().await.unwrap();
+        assert_eq!(left.len(), 1);
     }
 }

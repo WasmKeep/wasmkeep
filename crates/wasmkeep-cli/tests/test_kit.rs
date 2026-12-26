@@ -340,6 +340,27 @@ impl App {
         said["ok"].take()
     }
 
+    /// Stops the node for two seconds, and waits until it noticed.
+    #[cfg(unix)]
+    fn stand_still(&mut self) {
+        let before = self.ok(r#"{"do":"status"}"#)["stalls"].take();
+        let kit = self.process.id().to_string();
+        let node = Command::new("pgrep").args(["-P", &kit]).output().unwrap();
+        let node = String::from_utf8(node.stdout).unwrap();
+        let signal = |name: &str| {
+            let done = Command::new("kill").args([name, node.trim()]).status();
+            assert!(done.unwrap().success(), "{name} {node:?}");
+        };
+        signal("-STOP");
+        std::thread::sleep(Duration::from_secs(2));
+        signal("-CONT");
+        let started = Instant::now();
+        while self.ok(r#"{"do":"status"}"#)["stalls"] == before {
+            assert!(started.elapsed().as_secs() < 10, "it was not noticed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn post(&self) -> Option<(u16, String)> {
         let answer = support::request(self.addr, "POST", PATH, "", "");
         answer.map(|(status, body)| (status, body.trim().to_owned()))
@@ -421,24 +442,81 @@ fn a_stall_is_counted() {
     let mut app = App::start();
     assert_eq!(app.post(), Some((200, "1".into())));
     assert_eq!(app.ok(r#"{"do":"status"}"#)["stalls"], 0);
-    let kit = app.process.id().to_string();
-    let node = Command::new("pgrep").args(["-P", &kit]).output().unwrap();
-    let node = String::from_utf8(node.stdout).unwrap();
-    let signal = |name: &str| {
-        let done = Command::new("kill").args([name, node.trim()]).status();
-        assert!(done.unwrap().success(), "{name} {node:?}");
-    };
-    signal("-STOP");
-    std::thread::sleep(Duration::from_secs(2));
-    signal("-CONT");
+    app.stand_still();
     let started = Instant::now();
-    while app.ok(r#"{"do":"status"}"#)["stalls"] == 0 {
-        assert!(started.elapsed().as_secs() < 10, "it was not noticed");
-        std::thread::sleep(Duration::from_millis(50));
-    }
     // It goes on by itself.
     while app.post().is_none_or(|(status, _)| status != 200) {
         assert!(started.elapsed().as_secs() < 20);
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A test that is run for each death that can come: each case begins with the app as it
+/// was deployed; one that fails says where the node died; one that the machine spoiled is
+/// run again.
+#[cfg(unix)]
+#[test]
+fn a_test_is_run_for_each_death() {
+    let mut app = App::start();
+    let run = |app: &App| {
+        // Sent until it is answered: a write that was kept is counted twice.
+        while app.post().is_none() {}
+        app.has()
+    };
+    assert_eq!(
+        app.post(),
+        Some((200, "1".into())),
+        "not there any more later"
+    );
+    let first = app.ok(r#"{"do":"case"}"#);
+    assert_eq!(first["case"]["number"], 0);
+    assert_eq!(run(&app), "1");
+    let mut seen = Vec::new();
+    let end = loop {
+        let said = app.ok(r#"{"do":"case"}"#);
+        if said["case"].is_null() {
+            break said;
+        }
+        let case = &said["case"];
+        assert_eq!(case["actor"], "t/x", "{said}");
+        let at = case["at"].as_str().unwrap().to_owned();
+        seen.push((at, case["save"].as_u64().unwrap(), run(&app)));
+    };
+    // Its tables, and the write; or both in one.
+    let writes = end["deaths"].as_u64().unwrap() / 2;
+    assert_eq!(seen.len() as u64, 2 * writes, "{seen:?}");
+    assert_eq!(end["missed"], 0, "{seen:?}");
+    let kept = |at: &str| {
+        (
+            at.to_owned(),
+            writes,
+            if at == "after-save" { "2" } else { "1" }.into(),
+        )
+    };
+    assert_eq!(
+        seen[seen.len() - 2..],
+        [kept("before-save"), kept("after-save")]
+    );
+
+    // One that fails.
+    app.ok(r#"{"do":"case"}"#);
+    run(&app);
+    app.ok(r#"{"do":"case"}"#);
+    run(&app);
+    let said = app.ok(r#"{"do":"case","failed":true}"#);
+    let why = said["failed"].as_str().unwrap();
+    assert!(why.starts_with("the node died before save 1 of "), "{why}");
+    assert!(why.ends_with(" was in the bucket, one of t/x"), "{why}");
+
+    // One that fails while the machine stood still: the same again, and at last it says so.
+    let case = app.ok(r#"{"do":"case"}"#);
+    assert_eq!(case["case"]["number"], 0);
+    let mut said = case;
+    for again in [true, true, false] {
+        app.stand_still();
+        said = app.ok(r#"{"do":"case","failed":true}"#);
+        assert_eq!(said["case"]["again"] == true, again, "{said}");
+    }
+    let why = said["stalled"].as_str().unwrap();
+    assert!(why.starts_with("this machine stalled"), "{why}");
 }

@@ -2,7 +2,8 @@
 //! write, for a developer's own tests. The library of a language starts it, and speaks to
 //! it in lines of JSON: one request on standard input, one answer on standard output.
 //!
-//! - First it says `{"ready":{"url":...,"app":...}}`. The URL stays: a request that comes
+//! - First it says `{"ready":{"url":...,"form":1,...}}`, `form` being that of these lines.
+//!   The URL stays: a request that comes
 //!   while a node is dead waits for the next one.
 //! - `{"do":"die","at":"before-save","actor":"orders/main"}` kills the node at that actor's
 //!   next durable write, before it is in the bucket; `after-save`, once it is; `now`, at
@@ -10,6 +11,13 @@
 //! - `{"do":"disarm"}` takes a death back that has not come.
 //! - `{"do":"status"}` says what is armed, the deaths so far, and how often this machine
 //!   stood still for longer than a lease (`stalls`). It answers once the node is there.
+//! - `{"do":"case"}` is a step of a test that is run once for each death that can come. The
+//!   first answer is `{"case":{"number":0}}`: the app is as it was deployed, and no death is
+//!   armed. The test runs, and asks again: the next cases arm one, before the first write
+//!   that an actor saved in the first run, after it, before the second, and so on, each
+//!   with the app as it was deployed. `{"case":null,...}` is the end. With `"failed":true`,
+//!   the test did: the answer has the same case `again` if this machine stood still
+//!   meanwhile, and otherwise `failed`, which says where the node died.
 //! - `{"do":"stop"}`, or the end of the input, ends it.
 //!
 //! An answer is `{"ok":...}` or `{"error":"..."}`.
@@ -27,7 +35,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, watch};
-use wasmkeep_cli::test_kit::bucket::{Server, Sprung, Trap};
+use wasmkeep_cli::test_kit::bucket::{Contents, Server, Sprung, Trap};
 use wasmkeep_cli::test_kit::{BUCKET_URL, handoff};
 
 use crate::project::{self, Project};
@@ -42,6 +50,8 @@ pub(crate) struct Args {
     serve: Vec<OsString>,
 }
 
+/// The form of the lines: a library that knows another says so.
+const FORM: u32 = 1;
 /// How long a node may take until it is ready.
 const START: Duration = Duration::from_secs(60);
 /// What the node logs when its lease ran out. The kit's own nodes release theirs never:
@@ -104,6 +114,23 @@ impl Death {
     }
 }
 
+/// How often a case is run again where this machine stood still.
+const TRIES: u32 = 3;
+
+/// A test that is run once for each death that can come.
+struct Cases {
+    /// The actors of the writes that the first run saved, in order; `None` during it.
+    saves: Option<Vec<String>>,
+    /// The case that runs: 0 is the first run, then two for each write.
+    number: usize,
+    /// Which try of it.
+    tries: u32,
+    /// The stalls that were counted before it.
+    stalls: u64,
+    /// Cases whose death did not come.
+    missed: u32,
+}
+
 struct Kit {
     project: Project,
     serve: Vec<OsString>,
@@ -121,6 +148,9 @@ struct Kit {
     url: String,
     armed: Option<Death>,
     deaths: Vec<Death>,
+    /// The bucket right after the deploy.
+    deployed: Contents,
+    cases: Option<Cases>,
     heard: Arc<Heard>,
 }
 
@@ -138,6 +168,7 @@ impl Kit {
         let secret: String = secret.iter().map(|b| format!("{b:02x}")).collect();
         let (bucket, springs) = Server::start(secret.clone()).await?;
         deploy(&project, &bucket).await?;
+        let deployed = bucket.contents();
         let cache = project.dir.join(".wasmkeep/test-kit-cache");
         std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
         let cache = cache.canonicalize()?;
@@ -171,6 +202,8 @@ impl Kit {
             url,
             armed: None,
             deaths: Vec::new(),
+            deployed,
+            cases: None,
             heard,
         })
     }
@@ -178,14 +211,17 @@ impl Kit {
     /// Answers a line for each line, and kills the node when a write springs the trap.
     async fn serve_lines(&mut self) -> anyhow::Result<()> {
         let app = format!("{}/{}", self.project.tenant, self.project.name);
-        say(&json!({"ready": {"url": self.url, "app": app}})).await?;
+        say(&json!({"ready": {"url": self.url, "app": app, "form": FORM, "version": wasmkeep_server::VERSION}})).await?;
         let mut lines = lines_of_stdin();
         loop {
             tokio::select! {
                 // First: what follows a death asks about it.
                 biased;
                 Some(sprung) = self.springs.recv() => {
-                    let Some(death) = self.armed.take() else { continue };
+                    let Some(mut death) = self.armed.take() else { continue };
+                    if death.actor.is_empty() {
+                        death.actor = self.actor_of(&sprung.key);
+                    }
                     self.die(death, Some(sprung)).await?;
                 }
                 status = self.node.wait() => {
@@ -234,9 +270,10 @@ impl Kit {
                 Ok(self.status())
             }
             Some("status") => Ok(self.status()),
+            Some("case") => self.case(asked["failed"] == true).await?,
             Some("stop") => Ok(Value::Null),
             other => Err(format!(
-                "no such request: {} (die, disarm, status, stop)",
+                "no such request: {} (die, disarm, status, case, stop)",
                 other.unwrap_or("nothing in `do`")
             )),
         })
@@ -277,12 +314,105 @@ impl Kit {
         })
     }
 
+    fn root(&self) -> wasmkeep_server::StateRoot {
+        wasmkeep_server::StateRoot::new("", &self.project.tenant, &self.project.name)
+    }
+
+    fn histories(&self) -> String {
+        let history = wasmkeep_cluster::state_root::Family::History;
+        format!("{}/", self.root().base(history))
+    }
+
+    /// `class/name` of the actor whose history has this key, its name encoded as there.
+    fn actor_of(&self, key: &str) -> String {
+        let of = |histories: &str| {
+            let (actor, _) = key.strip_prefix(histories)?.split_once("/wal/")?;
+            Some(actor.to_owned())
+        };
+        of(&self.histories()).unwrap_or_else(|| key.to_owned())
+    }
+
+    /// The outer error ends the kit; the inner one is the test's.
+    async fn case(&mut self, failed: bool) -> anyhow::Result<Result<Value, String>> {
+        let stalls = self.heard.stalls.load(Ordering::Relaxed);
+        let mut again = false;
+        let mut cases = match self.cases.take() {
+            None if failed => return Ok(Err("no case runs".into())),
+            None => Cases {
+                saves: None,
+                number: 0,
+                tries: 1,
+                stalls,
+                missed: 0,
+            },
+            Some(mut cases) if failed => {
+                let why = cases.place();
+                if stalls == cases.stalls {
+                    return Ok(Ok(json!({"failed": why})));
+                }
+                if cases.tries == TRIES {
+                    return Ok(Ok(json!({"stalled": format!(
+                        "this machine stalled: it stood still for longer than a node's lease in \
+                         each of {TRIES} tries ({why}), so this says nothing of the app"
+                    )})));
+                }
+                cases.tries += 1;
+                again = true;
+                cases
+            }
+            Some(mut cases) => {
+                cases.missed += u32::from(self.armed.is_some());
+                if cases.saves.is_none() {
+                    let saves = self.bucket.saves();
+                    cases.saves = Some(saves.iter().map(|key| self.actor_of(key)).collect());
+                }
+                cases.number += 1;
+                cases.tries = 1;
+                cases
+            }
+        };
+        self.armed = None;
+        self.bucket.trap(None);
+        let total = cases.saves.as_ref().map(|saves| 2 * saves.len());
+        if total.is_some_and(|total| cases.number > total) {
+            let deaths = total.unwrap_or(0);
+            return Ok(Ok(
+                json!({"case": null, "deaths": deaths, "missed": cases.missed}),
+            ));
+        }
+        // As it was deployed: no actor has anything, and no node was ever there.
+        self.kill().await;
+        self.bucket.go_back(&self.deployed);
+        self.empty_disk()?;
+        self.next_node().await?;
+        self.bucket.saves();
+        cases.stalls = self.heard.stalls.load(Ordering::Relaxed);
+        let mut said = json!({"number": cases.number, "of": total, "again": again});
+        if let Some((save, at)) = cases.death() {
+            let actor = cases.saves.as_ref().and_then(|saves| saves.get(save));
+            said["at"] = at.as_str().into();
+            said["save"] = (save + 1).into();
+            said["actor"] = actor.cloned().into();
+            self.bucket.trap(Some(Trap {
+                folder: self.histories(),
+                skip: save as u64,
+                landed: at == At::AfterSave,
+            }));
+            self.armed = Some(Death {
+                at,
+                actor: String::new(),
+                keep_disk: false,
+            });
+        }
+        self.cases = Some(cases);
+        Ok(Ok(json!({"case": said})))
+    }
+
     fn arm(&mut self, death: Death) {
         let (class, name) = death.actor.split_once('/').unwrap_or_default();
-        let app = (&self.project.tenant, &self.project.name);
-        let root = wasmkeep_server::StateRoot::new("", app.0, app.1);
         self.bucket.trap(Some(Trap {
-            folder: wasmkeep_server::history_folder(&root, class, name),
+            folder: wasmkeep_server::history_folder(&self.root(), class, name),
+            skip: 0,
             landed: death.at == At::AfterSave,
         }));
         self.armed = Some(death);
@@ -308,11 +438,27 @@ impl Kit {
         if let Some(sprung) = sprung {
             let _ = sprung.dead.send(());
         }
-        let data = self.dir.path().join("data");
-        if !death.keep_disk && data.exists() {
-            std::fs::remove_dir_all(&data).context("emptying the dead node's disk")?;
+        if !death.keep_disk {
+            self.empty_disk()?;
         }
         self.deaths.push(death);
+        self.next_node().await
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn empty_disk(&self) -> anyhow::Result<()> {
+        let data = self.data();
+        if data.exists() {
+            std::fs::remove_dir_all(data).context("emptying the dead node's disk")?;
+        }
+        Ok(())
+    }
+
+    async fn next_node(&mut self) -> anyhow::Result<()> {
+        let data = self.data();
         let spec = Spec {
             project: &self.project,
             serve: &self.serve,
@@ -326,6 +472,38 @@ impl Kit {
         self.node_input = input;
         self.target.send_replace(Some(addr));
         Ok(())
+    }
+}
+
+impl Cases {
+    /// The write at which the node dies in this case, from 0.
+    fn death(&self) -> Option<(usize, At)> {
+        let n = self.number.checked_sub(1)?;
+        let at = if n % 2 == 0 {
+            At::BeforeSave
+        } else {
+            At::AfterSave
+        };
+        Some((n / 2, at))
+    }
+
+    /// The same in words.
+    fn place(&self) -> String {
+        let Some((save, at)) = self.death() else {
+            return "no node died: the test fails by itself".to_owned();
+        };
+        let saves = self.saves.as_deref().unwrap_or_default();
+        let actor = saves.get(save).map_or("an actor", String::as_str);
+        let when = if at == At::BeforeSave {
+            "before"
+        } else {
+            "after"
+        };
+        format!(
+            "the node died {when} save {} of {} was in the bucket, one of {actor}",
+            save + 1,
+            saves.len()
+        )
     }
 }
 
