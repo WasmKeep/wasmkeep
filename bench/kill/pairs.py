@@ -154,7 +154,8 @@ class Round:
         its uploads go, and at the backlog's bound it stops being answered."""
         client = Client(self.target(first or "abc"[index % 3]))
         n = 0
-        due = time.monotonic()
+        # Not all in step: with hundreds of actors that would be one burst a period.
+        due = time.monotonic() + self.args.every * index / len(self.actors)
         while not stop.is_set():
             await asyncio.sleep(max(0, due - time.monotonic()))
             due = max(due + self.args.every, time.monotonic())
