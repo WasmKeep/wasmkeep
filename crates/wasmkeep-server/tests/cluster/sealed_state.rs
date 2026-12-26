@@ -10,11 +10,14 @@ use super::*;
 use futures_util::TryStreamExt as _;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
+use wasmkeep_cluster::app_format::floor;
 use wasmkeep_cluster::membership::NodeInfo;
+use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::sealed_state::SealedState;
+use wasmkeep_cluster::upgrade::this_minor;
 use wasmkeep_server::sealed::{ObjectName, seal};
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{StateKeys, Use};
+use wasmkeep_server::state_keys::{Operator, StateKeys, Use, Wait};
 use wasmkeep_server::{ClusterConfig, SealingConfig};
 
 const STALE: Duration = Duration::from_millis(600);
@@ -989,6 +992,128 @@ async fn a_running_node_follows_the_line_and_its_marker() {
     says(&store, "a", None).await;
     let r = send_runnable(node.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
+/// The app's floor is marked, as `state seal` does it before it writes the line.
+async fn mark(store: &Arc<dyn ObjectStore>) {
+    let bucket = ObjectStoreBucket::new(whole(store), PREFIX);
+    let floor = floor::relative_key("default", "shop");
+    let this = this_minor().unwrap();
+    floor::raise(&bucket, &floor, this).await.unwrap();
+    assert!(floor::mark(&bucket, &floor).await.unwrap());
+}
+
+/// The node opened the first data key of an app that is not encrypted yet.
+async fn opened(store: &Arc<dyn ObjectStore>, id: &str) {
+    eventually("it opened the key", async || {
+        said(store, id).await.is_some_and(|s| s.keys == [0])
+    })
+    .await;
+}
+
+/// For some looks at the bucket each of these nodes refuses the app.
+async fn stays_shut(nodes: &[&Node]) {
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < until {
+        for node in nodes {
+            let r = send(node.addr, "POST", "/actor/t/x/durable", "").await;
+            assert_eq!(r.status, 503, "{}", r.body);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `state seal` was stopped between the mark in the app's floor and the line, and every node
+/// starts again, on its old disk, which knows that line. None of them runs the app, so none
+/// bears the line out for another: all refuse it, for as long as it takes. The command goes
+/// on beside them, and they serve the app again by themselves. So does one that is alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_that_begin_half_way_do_not_bear_each_other_out() {
+    for ids in [&["a"][..], &["a", "b"]] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        deploy(&store).await.unwrap();
+        let key = SecretsKey::generate().unwrap();
+        let keys = std::slice::from_ref(&key);
+        let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+        app.first(keys).await.unwrap();
+        let format = StorePath::from("formats/default/shop/recorded-head");
+        let recorded = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+        store.put(&format, recorded.into()).await.unwrap();
+        let data: Vec<_> = ids.iter().map(|_| tempfile::tempdir().unwrap()).collect();
+        let start = async || {
+            let mut nodes = Vec::new();
+            for (id, data) in ids.iter().zip(&data) {
+                let node = app_node_adjusted(id, data.path(), &store, seals(keys)).await;
+                nodes.push(node.unwrap());
+            }
+            nodes
+        };
+        // Each runs the app in the clear, and keeps the line that it checked.
+        let ran = start().await;
+        for id in ids {
+            opened(&store, id).await;
+        }
+        let r = send_runnable(ran[0].0.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+        drop(ran);
+        mark(&store).await;
+
+        let nodes = start().await;
+        for id in ids {
+            says(&store, id, Some("half-way")).await;
+        }
+        stays_shut(&nodes.iter().map(|(node, _)| node).collect::<Vec<_>>()).await;
+
+        let operator = Operator::new(whole(&store), PREFIX, "default", "shop");
+        let wait = Wait {
+            most: Duration::from_secs(30),
+            say: &|_| {},
+        };
+        let sealed = operator.beside_this_version().seal(keys, &key, wait).await;
+        assert_eq!(sealed.unwrap().waiting, Vec::<String>::new());
+        for (node, _) in &nodes {
+            let r = send_runnable(node.addr, "GET", "/actor/t/x/durable", "").await;
+            assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+        }
+    }
+}
+
+/// The nodes are started again one after the other, the app half way: each is let in by one
+/// that serves it, which may have been let in so itself. Once none serves it, none does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_begins_half_way_is_let_in_by_one_that_serves_the_app() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    app.first(keys).await.unwrap();
+    let [on_a, on_b] = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let start = async |id: &str, data: &tempfile::TempDir| {
+        let node = app_node_adjusted(id, data.path(), &store, seals(keys)).await;
+        node.unwrap()
+    };
+    let write = async |node: &Node, nth: &str| {
+        let r = send_runnable(node.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, nth), "{}", r.body);
+    };
+    let first = start("a", &on_a).await;
+    opened(&store, "a").await;
+    mark(&store).await;
+    let b = start("b", &on_b).await;
+    opened(&store, "b").await;
+    says(&store, "b", None).await;
+    write(&b.0, "1").await;
+    drop(first);
+    let a = start("a", &on_a).await;
+    opened(&store, "a").await;
+    says(&store, "a", None).await;
+    write(&a.0, "2").await;
+    drop((a, b));
+    // At once: the last heartbeat of `b`, which served the app, is still there.
+    let a = start("a", &on_a).await;
+    says(&store, "a", Some("half-way")).await;
+    stays_shut(&[&a.0]).await;
 }
 
 /// What `state seal` and `state rotate-key` wait for, as a running node says it: it

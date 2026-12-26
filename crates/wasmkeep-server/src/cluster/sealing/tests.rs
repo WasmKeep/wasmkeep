@@ -28,6 +28,14 @@ enum Fault {
 /// The record of the app's upgrade floor.
 const FLOOR: &str = "p/formats/acme/shop/floor";
 
+/// What live nodes saw, of which none serves the app by it.
+fn saw(seen: Vec<(Current, String)>) -> PeersSaid {
+    PeersSaid {
+        seen,
+        ..PeersSaid::default()
+    }
+}
+
 /// The bucket, what a node asked of it, and the faults it is given.
 #[derive(Debug)]
 struct Bucket {
@@ -795,6 +803,30 @@ async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
     assert!(!nodes[0].blocked());
 }
 
+/// A node that refuses the app half way says that it opened the key, which `state seal` waits
+/// for, and is no witness of the line for another. Nor is one that starts and has only what
+/// its disk kept. One that serves the app is.
+#[tokio::test]
+async fn a_node_bears_a_line_out_only_while_it_serves_the_app_by_it() {
+    let unused = line(0, 0, Use::Unused);
+    let app = App::sealed(Use::Unused).await;
+    let runs = app.node();
+    runs.gate(1).await.unwrap();
+    let word = |node: &Sealing| node.said().1.unwrap();
+    assert_eq!(word(&runs).serves_by(), Some(unused));
+
+    app.keys.mark_for_tests().await;
+    // On the same disk, which kept the line.
+    let begins = app.node();
+    begins.marked_in_floor();
+    begins.read_seen().await.unwrap();
+    assert_eq!(Current::seen(&word(&begins).seen.unwrap()), Some(unused));
+    assert_eq!(word(&begins).serves_by(), None);
+    refused(begins.gate(1).await);
+    assert_eq!(word(&begins).keys, [0]);
+    assert_eq!(word(&begins).serves_by(), None);
+}
+
 /// Encrypting the app was given up: a node that refused it for the mark in its floor serves
 /// it again, by itself. One that is told by more than that mark does not.
 #[tokio::test]
@@ -887,7 +919,10 @@ async fn an_app_that_is_half_way_is_not_begun() {
         let beside = app.node();
         beside.marked_in_floor();
         let same = line(0, 0, Use::Unused);
-        beside.ask_peers(Box::new(move || vec![(same, "runs".to_owned())]));
+        beside.ask_peers(Box::new(move || PeersSaid {
+            seen: vec![(same, "runs".to_owned())],
+            serving: vec![same],
+        }));
         beside.gate(1).await.unwrap();
         assert_eq!(beside.encrypts(), Some(false));
 
@@ -1039,7 +1074,7 @@ async fn a_new_node_does_not_believe_less_than_a_live_one_saw() {
         app.put("current", lower).await;
         let node = app.node();
         std::fs::remove_dir_all(app.dir.path().join(SEEN_FOLDER)).ok();
-        node.ask_peers(Box::new(move || vec![(seen, "node-b".into())]));
+        node.ask_peers(Box::new(move || saw(vec![(seen, "node-b".into())])));
         let why = refused(node.gate(1).await);
         for named in [
             "live node node-b saw",
@@ -1058,7 +1093,7 @@ async fn a_new_node_does_not_believe_less_than_a_live_one_saw() {
     let further = line(1, 0, Use::Sealed);
     let all = [(seen, "c"), (further, "b"), (seen, "a")];
     let all = all.map(|(line, node)| (line, node.to_owned())).to_vec();
-    node.ask_peers(Box::new(move || all.clone()));
+    node.ask_peers(Box::new(move || saw(all.clone())));
     let why = refused(node.gate(1).await);
     assert!(why.contains("(a, b, c)"), "{why}");
     assert!(why.contains(&further.shown()), "{why}");
@@ -1066,7 +1101,7 @@ async fn a_new_node_does_not_believe_less_than_a_live_one_saw() {
     app.put("current", sealed).await;
     app.keys.rotate(app.secrets(), 0).await.unwrap();
     let node = app.node();
-    node.ask_peers(Box::new(move || vec![(seen, "node-b".into())]));
+    node.ask_peers(Box::new(move || saw(vec![(seen, "node-b".into())])));
     node.gate(1).await.unwrap();
 
     // And a floor that lost its mark does not outweigh them, for a node that may
@@ -1075,7 +1110,7 @@ async fn a_new_node_does_not_believe_less_than_a_live_one_saw() {
     app.unmark().await;
     app.fault(Some(Fault::NoRights));
     let node = app.node();
-    node.ask_peers(Box::new(move || vec![(seen, "node-b".into())]));
+    node.ask_peers(Box::new(move || saw(vec![(seen, "node-b".into())])));
     refused(node.gate(1).await);
     app.node().gate(1).await.unwrap();
 }

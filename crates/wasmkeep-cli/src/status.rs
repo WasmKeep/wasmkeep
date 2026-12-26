@@ -829,6 +829,15 @@ impl Report {
                 }
                 continue;
             };
+            if why == wasmkeep_cluster::sealed_state::HALF_WAY {
+                out.push(format!(
+                    "{} refuses {}: `wasmkeep state seal` was stopped before it had encrypted the \
+                     app, and no other node serves it. Run it again, or `wasmkeep state \
+                     give-up-sealing`. If it had ended, somebody put an older {folder}current back",
+                    n.info.id, n.info.app
+                ));
+                continue;
+            }
             let what = if sealed.unread.is_some() {
                 format!("its credentials need GET and LIST on {folder}")
             } else if sealed.lacks.is_empty() {

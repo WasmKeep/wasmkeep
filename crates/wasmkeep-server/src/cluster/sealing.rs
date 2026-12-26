@@ -331,7 +331,16 @@ async fn open_aside(
 }
 
 /// See [`Cluster::seen_by_peers`].
-type PeersSeen = Box<dyn Fn() -> Vec<(Current, String)> + Send + Sync>;
+type PeersSeen = Box<dyn Fn() -> PeersSaid + Send + Sync>;
+
+/// What live nodes say of the line.
+#[derive(Default)]
+pub(super) struct PeersSaid {
+    /// The furthest that each saw, and its id.
+    pub(super) seen: Vec<(Current, String)>,
+    /// Those by which nodes serve the app ([`SealedState::serves_by`]).
+    pub(super) serving: Vec<Current>,
+}
 
 /// See the module documentation.
 pub(crate) struct Sealing {
@@ -794,7 +803,10 @@ impl Sealing {
         }
         // Before the bucket is asked: a line that another node had seen by then
         // is not ahead of the one that the bucket has now.
-        let peers = self.peers.get().map_or_else(Vec::new, |peers| peers());
+        let peers = self
+            .peers
+            .get()
+            .map_or_else(PeersSaid::default, |peers| peers());
         let asked = tokio::time::timeout(self.attempt * ATTEMPTS, self.ask(whole, met, peers));
         let (answer, key) = match asked.await {
             Ok(Ok(answers)) => answers,
@@ -811,14 +823,21 @@ impl Sealing {
             self.warn_of_denied(&known, &verdict, denied);
             verdict
         };
+        let half_way = verdict.is_half_way();
+        let key = key.map(Arc::new);
         if let Some(line) = verdict.checked() {
             self.write_seen(line).await;
-            if let Some(key) = key {
+            if let Some(key) = &key {
                 let mut known = self.known();
-                known.held.insert(line.number, Arc::new(key));
+                known.held.insert(line.number, Arc::clone(key));
             }
         }
         self.settle(epoch, began, whole, verdict);
+        // `state seal` waits for a node to say that it opened the first key, one that refuses
+        // the app half way too. Not before it is known that it refuses.
+        if let Some(key) = key.filter(|_| half_way) {
+            self.known().held.insert(key.number(), key);
+        }
         Ok(self.known().standing.learned())
     }
 
@@ -846,7 +865,7 @@ impl Sealing {
         &self,
         whole: bool,
         met: Option<String>,
-        peers: Vec<(Current, String)>,
+        peers: PeersSaid,
     ) -> Result<Answers, String> {
         let found = self
             .keys
@@ -895,7 +914,8 @@ impl Sealing {
         let answer = Answer {
             line,
             floor,
-            peers,
+            peers: peers.seen,
+            serving: peers.serving,
             there,
         };
         Ok((answer, key))
@@ -1534,17 +1554,24 @@ impl Cluster {
     /// heartbeats read last: what a node that never saw the app has to judge a line
     /// by whose MAC it cannot check, or that is gone. It asks for nothing, and is
     /// worth what the heartbeats are.
-    pub(super) fn seen_by_peers(&self) -> Vec<(Current, String)> {
+    pub(super) fn seen_by_peers(&self) -> PeersSaid {
         let now = now_ms();
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
         let live = peers
             .iter()
             .filter(|(_, peer)| peer.app == self.serves && peer.believed_until_ms > now);
-        let seen = live.filter_map(|(id, peer)| {
-            let line = Current::seen(peer.sealed_state.as_ref()?.seen.as_ref()?)?;
-            Some((line, id.clone()))
-        });
-        seen.collect()
+        let mut said = PeersSaid::default();
+        for (id, peer) in live {
+            let Some(state) = &peer.sealed_state else {
+                continue;
+            };
+            // What it said after this process started, and so while it lived.
+            said.serving
+                .extend(state.serves_by().filter(|_| peer.renewed));
+            let line = state.seen.as_ref().and_then(Current::seen);
+            said.seen.extend(line.map(|line| (line, id.clone())));
+        }
+        said
     }
 
     /// How this app's state is encrypted.

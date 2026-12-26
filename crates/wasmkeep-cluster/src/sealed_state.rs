@@ -64,6 +64,18 @@ impl Pass {
     }
 }
 
+impl SealedState {
+    /// The line by which the node serves the app: one that it checked since it started, which
+    /// the data key says that it holds, and not one that it only kept on its disk. `None` if it
+    /// refuses the app, or may not read the line any more.
+    #[must_use]
+    pub fn serves_by(&self) -> Option<Current> {
+        let line = Current::seen(self.seen.as_ref()?)?;
+        let serves = self.refused.is_none() && self.unread.is_none();
+        (serves && self.keys.contains(&line.number)).then_some(line)
+    }
+}
+
 /// What a node says that refuses the app since its floor says that it is encrypted, or was
 /// about to be, and its line that it is not ([`standing::Reason::HalfWay`]).
 pub const HALF_WAY: &str = "half-way";

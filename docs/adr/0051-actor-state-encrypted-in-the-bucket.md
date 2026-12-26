@@ -1587,13 +1587,28 @@ and have it refused once the right line is back. So it is believed only with a w
 - **a node that serves the app in the clear already** goes on. It did so before the
   floor was marked, or began beside one that did;
 - **a node that begins** (it reads the floor before the line) serves it if a live node
-  says that it checked that very line. Had one seen a later, that is rule 2 of section 8;
+  *serves the app by that very line*: its heartbeat says that it refuses nothing, and that it
+  holds the key of that line, which it does only once it has read and checked the line since it
+  started. What a node saw before is no such word. It announces that too, from its disk, and a
+  node that was away for the whole conversion would bear out an old line with it. Nor does one
+  heartbeat count alone, since it outlives its process: the next one of the same process must
+  have been seen. A later line that anybody saw is above all this (rule 2 of section 8);
 - **otherwise it refuses the app**, `refused=half-way` in its heartbeat, and says both
   causes. That is all nodes of an app that started again half way: it stands still until
   `state seal` is run again. This is the price, and it is paid only after a command that
   ended with an error that says so.
 
-`state seal` does not take such a refusal for a node that cannot serve the app. Before it
+**A node that was let in so bears the line out for the next,** and that goes in no circle. Whoever
+is let in saw a heartbeat that was written after it started itself, by a process that served the
+app at that moment. So that one was let in earlier, and the chain leads back in time to a process
+that ran the app before the floor was marked, with no moment in which none did. `state seal`
+ends such a chain: it waits until each live node follows the line that says `sealed`, and one
+that followed knows a later line from then on. What stays is a process that stood still for all
+of that (below). If the last node that serves the app stops before the next is let in, all refuse it,
+and `cluster status` and the node's log say what to do.
+
+`state seal` does not take such a refusal for a node that cannot serve the app: a node that
+refuses it so says all the same that it opened the first data key. Before it
 goes on beside a marked floor it reads the first bytes of all of the history, and stops at
 the first sealed object: then the line was put back, and `--rewrite-current` writes the
 later one. `map check` and `map repair` ask nothing of such an app.

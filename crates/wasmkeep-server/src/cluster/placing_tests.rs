@@ -31,6 +31,7 @@ fn load(actors: u64, room: u64) -> Load {
 fn peer(place: bool, seen: Option<Load>, written_at: u64) -> Peer {
     Peer {
         sealed_state: None,
+        renewed: false,
         plain: Some("http://peer".into()),
         tls: None,
         app: "t/default".into(),

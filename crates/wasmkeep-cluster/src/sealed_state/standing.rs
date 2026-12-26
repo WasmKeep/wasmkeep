@@ -80,6 +80,9 @@ pub struct Answer<W> {
     /// The lines that live nodes say they checked, from before the bucket was asked, each
     /// with the node's id.
     pub peers: Vec<(Current, String)>,
+    /// The lines by which live nodes serve the app now: each read and checked in the node's
+    /// own process, and not one that it only kept on its disk.
+    pub serving: Vec<Current>,
     /// Whether the object that was [met](Standing::meets) is still there. `None`: none had
     /// been met when the bucket was asked.
     pub there: Option<bool>,
@@ -102,7 +105,8 @@ pub enum Reason<W> {
     /// The floor says so, and the line says that it is not. Either the command that encrypts
     /// the app was stopped between the two, or an older line was put back. Nothing tells them
     /// apart to a node that has not run the app in the clear in this process, and hears of no
-    /// live one that sees the same line: it would write in the clear into an encrypted app.
+    /// live one that serves it by the same line: it would write in the clear into an encrypted
+    /// app.
     HalfWay,
     /// The line may not be read.
     Denied {
@@ -219,6 +223,12 @@ impl<W> Verdict<W> {
             Kind::Fine(_, checked) => checked,
             _ => None,
         }
+    }
+
+    /// The app is refused since its floor and its line say two things.
+    #[must_use]
+    pub fn is_half_way(&self) -> bool {
+        matches!(self.kind, Kind::Refuse(Reason::HalfWay))
     }
 
     /// The bucket denied the read, and the node goes on in the clear until its next epoch.
@@ -430,6 +440,7 @@ impl<W: Clone + PartialEq> Standing<W> {
             line,
             floor,
             peers,
+            serving,
             there,
         } = answer;
         let denied = matches!(line, Found::Denied(_));
@@ -451,7 +462,10 @@ impl<W: Clone + PartialEq> Standing<W> {
             },
             Found::Denied(why) => self.denies(epoch, floor, why, &peers),
             Found::Broken(why) => Kind::Refuse(Reason::Broken(why)),
-            Found::Line(line, key) => self.reads(line, key, floor, peers),
+            Found::Line(line, key) => {
+                let alike = serving.contains(&line);
+                self.reads(line, key, floor, peers, alike)
+            }
         };
         Verdict {
             kind,
@@ -525,6 +539,8 @@ impl<W: Clone + PartialEq> Standing<W> {
         Kind::IfItLasts(Reason::Denied { why, by })
     }
 
+    /// `alike`: a live node serves the app by that very line.
+    ///
     /// Checked or not, a line does not go back: whoever lacks its key cannot tell a real one
     /// from another.
     fn reads(
@@ -533,8 +549,8 @@ impl<W: Clone + PartialEq> Standing<W> {
         key: Result<(), KeyFault<W>>,
         floor: Option<Marked>,
         mut peers: Vec<(Current, String)>,
+        alike: bool,
     ) -> Kind<W> {
-        let alike = peers.iter().any(|(seen, _)| *seen == line);
         if let Some(seen) = self.furthest.filter(|seen| line.is_behind(seen)) {
             return Kind::Refuse(went_back(Some(line), seen, &[]));
         }
@@ -687,6 +703,7 @@ mod tests {
             line,
             floor: None,
             peers: Vec::new(),
+            serving: Vec::new(),
             there: None,
         }
     }
@@ -769,11 +786,30 @@ mod tests {
         }
         let witness = |line| vec![(line, "b".to_owned())];
         let mut fresh = Standing::new(NODE);
+        // That one saw the line, once, is no word for it: it may stand here as this one does.
         told(
             &mut fresh,
             half(Found::Line(unused, Ok(())), witness(unused)),
         );
+        assert_eq!(fresh.reason(), Some(&Reason::HalfWay));
+        let served = Answer {
+            serving: vec![unused],
+            ..half(Found::Line(unused, Ok(())), Vec::new())
+        };
+        told(&mut fresh, served);
         assert_eq!(fresh.writes(), Writes::Plain);
+        // A later line that another saw, or that this one kept, is above every word.
+        let served = |peers| Answer {
+            serving: vec![unused],
+            ..half(Found::Line(unused, Ok(())), peers)
+        };
+        let mut fresh = Standing::new(NODE);
+        told(&mut fresh, served(witness(line(0, Use::Sealed))));
+        assert!(matches!(fresh.reason(), Some(Reason::WentBack { .. })));
+        let mut kept = Standing::new(NODE);
+        kept.saw_before(Some(line(0, Use::Sealed)));
+        told(&mut kept, served(Vec::new()));
+        assert!(matches!(kept.reason(), Some(Reason::WentBack { .. })));
         let mut fresh = Standing::new(NODE);
         let later = witness(line(0, Use::Sealed));
         told(&mut fresh, half(Found::Line(unused, Ok(())), later));

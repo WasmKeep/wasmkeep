@@ -8,6 +8,8 @@
 //! checked, and the sealed objects that a restore meets. A read takes time: the bucket is
 //! asked, things happen, then the answer is settled.
 //!
+//! - Once the app is encrypted, and every process of then has followed, no object in the clear
+//!   is written: judged by the bucket alone.
 //! - Once the app is encrypted, no node that was told so makes anything in the clear: by a
 //!   line that it read, by the app's floor where the line is absent or denied or says that the
 //!   app is not encrypted, by what it
@@ -44,6 +46,7 @@ const RUN: u64 = 4_000;
 const STALE: u64 = 30;
 
 const CLEAR: &str = "a node that was told makes objects in the clear";
+const PLAIN: &str = "an object in the clear is written after the app was encrypted";
 const BEHIND: &str = "the app is served beside a line that went back";
 const OLD: &str = "a node writes under an older number than its epoch began with";
 const DENIED: &str = "a denied read refuses an app that never was encrypted";
@@ -64,6 +67,8 @@ enum Mutation {
     ObjectForgotten,
     /// The bucket is asked once for each process, not for each lease epoch.
     AskedOnce,
+    /// A live node that once saw the line bears it out, whether it serves the app or not.
+    DiskBelieved,
     /// A line that says "not encrypted" is believed, whatever the floor said.
     LineBelieved,
 }
@@ -90,14 +95,19 @@ struct Reading {
     told: bool,
     /// What the live nodes had checked, asked or not.
     peers: Vec<(Current, String)>,
+    /// The lines by which another node served the app in the clear just then, and rightly.
+    vouched: Vec<Current>,
 }
 
 struct Process {
     standing: Standing<&'static str>,
     /// The app's floor was marked when it began: it read that before anything else.
     marked: bool,
+    /// It checked a line itself, and holds its key.
+    checked: bool,
     /// And nobody told it since how the app stands: a line that says "encrypted", or a live
-    /// node that checked the same line as it read.
+    /// node that serves the app in the clear by the line that it read. One that only says
+    /// that it saw that line, on its old disk, tells nothing.
     blind: bool,
     epoch: u64,
     /// The line when that epoch began, if the bucket had it.
@@ -140,6 +150,12 @@ struct World {
     stray: bool,
     /// This run never encrypts the app.
     never: bool,
+    /// Somebody took the mark off the floor of an encrypted app, with an older line put back:
+    /// what stays open. A node that never saw the app then serves it in the clear, until it
+    /// meets a sealed object.
+    robbed: bool,
+    /// The app is encrypted, and every process that ran then has followed: `state seal` ended.
+    converted: bool,
     violation: Option<&'static str>,
     seen: Seen,
 }
@@ -157,6 +173,7 @@ struct Seen {
     healed: usize,
     half_way: usize,
     given_up: usize,
+    robbed: usize,
 }
 
 fn is_sealed(line: &Current) -> bool {
@@ -203,6 +220,8 @@ impl World {
             objects: BTreeSet::new(),
             stray: false,
             never,
+            robbed: false,
+            converted: false,
             violation: None,
             seen: Seen::default(),
         }
@@ -258,10 +277,23 @@ impl World {
             Mutation::NoPeers => Vec::new(),
             _ => self.peers(node),
         };
+        // As a heartbeat says it: what the process checked itself, and only while it serves.
+        let others = self.machines.iter().enumerate().filter(|(n, _)| *n != node);
+        let serving = others.filter_map(|(_, machine)| {
+            let process = machine.runs.as_ref()?;
+            let standing = &process.standing;
+            let serves = standing.reason().is_none() && standing.denied().is_none();
+            let word = match mutation {
+                Mutation::DiskBelieved => true,
+                _ => serves && process.checked,
+            };
+            word.then(|| standing.furthest()).flatten()
+        });
         Answer {
             line,
             floor,
             peers,
+            serving: serving.collect(),
             there,
         }
     }
@@ -298,6 +330,13 @@ impl World {
         let right = self.answer(node, Mutation::None);
         // The mark is gone: nobody encrypts the app any more, and the node forgets it.
         let marked = self.marked;
+        let others = self.machines.iter().enumerate().filter(|(n, _)| *n != node);
+        let vouched = others.filter_map(|(_, machine)| {
+            let process = machine.runs.as_ref()?;
+            let serves = !process.blind && process.standing.writes() == Writes::Plain;
+            serves.then(|| process.standing.furthest()).flatten()
+        });
+        let vouched = vouched.collect();
         let takes = self.rng.below(4);
         let now = self.now;
         let process = self.machines[node].runs.as_mut().unwrap();
@@ -310,6 +349,7 @@ impl World {
             answer,
             told: tells(&right),
             peers: right.peers,
+            vouched,
         });
     }
 
@@ -328,11 +368,12 @@ impl World {
             answer,
             told,
             peers,
+            vouched,
             ..
         } = reading;
         process.told = told;
         if let Found::Line(line, key) = &answer.line {
-            let alike = answer.peers.iter().any(|(seen, _)| seen == line);
+            let alike = vouched.contains(line);
             let sealed = is_sealed(line) && !matches!(key, Err(KeyFault::Forged(_)));
             process.blind &= !(alike || sealed);
         }
@@ -358,6 +399,7 @@ impl World {
             && process.standing.waiting().is_none();
         let verdict: Verdict<&'static str> = process.standing.judge(epoch, answer);
         if let Some(line) = verdict.checked() {
+            process.checked = true;
             self.seen.kept += usize::from(machine.kept != Some(line));
             machine.kept = Some(line);
         }
@@ -426,6 +468,10 @@ impl World {
         let told = process.told || met || saw.is_some_and(|line| is_sealed(&line)) || process.blind;
         match process.standing.writes() {
             Writes::Plain => {
+                // By what is in the bucket alone, whatever anybody knew.
+                if self.converted {
+                    self.violate(PLAIN);
+                }
                 if self.is_sealed() && told {
                     self.violate(CLEAR);
                 }
@@ -455,6 +501,7 @@ impl World {
             standing,
             marked: self.marked,
             blind: self.marked,
+            checked: false,
             epoch: 0,
             began_with: None,
             told: false,
@@ -547,6 +594,11 @@ impl World {
             }),
             _ => Shown::True,
         };
+        if matches!(self.shown, Shown::Back(_)) && self.is_sealed() && self.rng.chance(30) {
+            (self.robbed, self.marked) = (true, false);
+            self.seen.robbed += 1;
+        }
+        self.gives_back();
         if self.shown != Shown::True {
             // What a node may read now is not what its epoch began with.
             for machine in &mut self.machines {
@@ -554,6 +606,13 @@ impl World {
                     process.began_with = None;
                 }
             }
+        }
+    }
+
+    /// Whoever puts the true line back puts the mark back too.
+    fn gives_back(&mut self) {
+        if self.shown == Shown::True && std::mem::take(&mut self.robbed) {
+            self.marked = true;
         }
     }
 
@@ -585,11 +644,20 @@ impl World {
                 _ => {}
             }
         }
+        let follows = |machine: &Machine| {
+            let under = |p: &Process| matches!(p.standing.writes(), Writes::Under(_));
+            machine.runs.as_ref().is_none_or(under)
+        };
+        let follow = self.is_sealed() && self.machines.iter().all(follows);
+        self.converted = !self.robbed && (self.converted || follow);
         let node = self.rng.below(3) as usize;
         match self.rng.below(1_000) {
             0..=9 => self.operator(),
             10..=13 => self.bucket(),
-            14..=30 => self.shown = Shown::True,
+            14..=30 => {
+                self.shown = Shown::True;
+                self.gives_back();
+            }
             31..=33 => self.machines[node].denied = true,
             34..=43 => self.machines[node].denied = false,
             44..=46 => self.machines[node].floor_denied = true,
@@ -608,6 +676,7 @@ impl World {
     /// Everything is put right, and each node asks once: as whoever repairs it sees.
     fn heals(&mut self) {
         self.shown = Shown::True;
+        self.gives_back();
         (self.key_missing, self.stray) = (false, false);
         // Whoever was stopped between the mark and the line goes on.
         if self.marked && !self.is_sealed() {
@@ -674,6 +743,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.healed += seen.healed;
         all.half_way += seen.half_way;
         all.given_up += seen.given_up;
+        all.robbed += seen.robbed;
     }
     let reached = [
         all.sealed,
@@ -687,6 +757,7 @@ fn a_node_that_was_told_makes_nothing_in_the_clear_and_serves_nothing_that_went_
         all.healed,
         all.half_way,
         all.given_up,
+        all.robbed,
     ];
     assert!(reached.iter().all(|n| *n > 0), "{all:?}");
 }
@@ -704,7 +775,7 @@ fn caught_within(seeds: u64, mutation: Mutation, violation: &str) {
 
 #[test]
 fn a_node_that_takes_denied_for_absent_is_caught() {
-    caught(Mutation::DeniedIsAbsent, OLD);
+    caught(Mutation::DeniedIsAbsent, PLAIN);
 }
 
 #[test]
@@ -726,6 +797,11 @@ fn a_node_that_forgets_what_it_saw_is_caught() {
 fn a_node_that_forgets_the_object_it_met_is_caught() {
     // Rare: 22 of the first 20,000 seeds show it, the first of them 1754.
     caught_within(seeds().max(3_000), Mutation::ObjectForgotten, CLEAR);
+}
+
+#[test]
+fn a_node_that_takes_what_another_kept_for_its_word_is_caught() {
+    caught(Mutation::DiskBelieved, CLEAR);
 }
 
 #[test]
