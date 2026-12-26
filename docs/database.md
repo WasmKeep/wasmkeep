@@ -142,9 +142,10 @@ wasmkeep_sdk::export!(Db);
 
 ### From a class of your own to the component
 
-TypeScript's `db.define`, `db.handle` and `db.migrate` are deprecated in 0.21 and go in 0.22; the client stays.
+TypeScript's `db.define`, `db.handle` and `db.migrate` went in 0.22; the client stays. A class that is deployed runs on.
 
-1. Build with the 0.21 SDK, give every client the same list as the class (`migrations`), and deploy.
+1. With the SDK of 0.21, the last that has the class, give every client the same list as the class (`migrations`), and
+   deploy both.
 2. Give the class `db.wasm`, move `limits` and `allow` to its configuration, and deploy. **Add no migration in
    this deploy:** after a rollback across it the old class would meet a longer list than its own, and the
    database would be shut for as long as you are rolled back.
@@ -152,8 +153,8 @@ TypeScript's `db.define`, `db.handle` and `db.migrate` are deprecated in 0.21 an
 The tables and what is applied stay as they are. In one step it works too, but while nodes change over
 (they ask for a new version every 3 s), a request from the new client to a class of before
 0.21 is refused, `400`, and runs nothing. The way back is the same two deploys the other way round.
-**What a component cannot do:** your own code beside `db.handle` in one transaction. In TypeScript, keep such
-tables in the storage of an actor of your own.
+**What a component cannot do:** your own code beside `db.handle` in one transaction. Write such a class in Rust, or
+keep those tables in the storage of an actor of your own.
 
 ## The client
 
