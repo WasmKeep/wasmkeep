@@ -1101,13 +1101,18 @@ mod node_side {
     use super::super::node::{
         Db, Env, coalesce, corrupt, flush, held_in, i, int, opt_pt, pt, ranges_in, sql, transaction,
     };
-    use super::super::serve::{Says, To, ask, ask_ending, lay};
+    use super::super::serve::{Says, To, ask, ask_for_repair, lay};
     use super::*;
     use crate::Value;
 
     const NO_KEEPER: &str = "the keeper does not say whom the map names";
     fn reply(status: u16, s: &str) -> Result<(u16, Vec<u8>), Error> {
         Ok((status, format!("{s}\n").into_bytes()))
+    }
+    /// Whether the change `op` that a step ends was made since the repair read the map, at
+    /// version `read`: the next plan takes it on.
+    fn made_since(says: &Says, op: u64, read: u64) -> bool {
+        matches!(says, Says::Pending { change, mine: false, .. } if change.0 == op && change.1 != read)
     }
     /// Answers once the bucket holds what the step wrote.
     fn flushed(env: &mut impl Env, s: &str) -> Result<(u16, Vec<u8>), Error> {
@@ -1331,6 +1336,7 @@ mod node_side {
             RepairStep::Adopt {
                 op,
                 how: how @ (Adopt::Forget | Adopt::ForgetAside),
+                version,
                 ..
             } => {
                 let ok = row.as_ref().is_some_and(|c| {
@@ -1358,10 +1364,17 @@ mod node_side {
                 let closed = |r: &Range| r.lo == c.lo && (r.state == State::Closed || r.held);
                 let says = match how {
                     Adopt::Forget if ranges.iter().any(closed) => {
-                        Some(ask_ending(env, (c.lo, c.hi), c.op)?)
+                        Some(ask_for_repair(env, (c.lo, c.hi), c.op)?)
                     }
                     _ => None,
                 };
+                let unsure = |(s, unconfirmed): &(Says, bool)| {
+                    matches!(s, Says::Unknown) && !unconfirmed || made_since(s, op, version)
+                };
+                if says.as_ref().is_some_and(unsure) {
+                    return reply(503, NO_KEEPER);
+                }
+                let says = says.map(|s| s.0);
                 // Nobody can say yet, before the keeper is confirmed: the range is closed,
                 // and waits for the map's word as after a restore.
                 let waits = matches!(says, Some(Says::Unknown | Says::Pending { .. }));
@@ -1425,7 +1438,19 @@ mod node_side {
                         // (the guard) never reopens the range.
                         c.sealed = c.round;
                     }
-                    Adopt::Cancel => cancel_closed(env, &mut c, now, "repair")?,
+                    // Its commit can be on its way still. Shut out before the target
+                    // drops its copy: made after that, nobody would serve the range.
+                    Adopt::Cancel => {
+                        let fenced = matches!(c.step, Phase::Closed | Phase::Sealed);
+                        if fenced && c.kind != Some(Kind::Move) {
+                            let (says, unconfirmed) = ask_for_repair(env, (c.lo, c.hi), c.op)?;
+                            let silent = matches!(says, Says::Unknown) && !unconfirmed;
+                            if silent || made_since(&says, op, version) {
+                                return reply(503, NO_KEEPER);
+                            }
+                        }
+                        cancel_closed(env, &mut c, now, "repair")?;
+                    }
                     _ => return reply(409, "refused: that change cannot be taken over so"),
                 }
                 c.kind = Some(Kind::Move);

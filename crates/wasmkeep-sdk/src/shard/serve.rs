@@ -9,8 +9,7 @@
 //! Every such start goes through [`lay`], the one place that writes
 //! `serving`, and it takes a [`Word`] or [`Shares`]: only [`ask`] and
 //! [`operator`] make them.
-use super::keeper::Named;
-use super::keeper::Pending;
+use super::keeper::{Named, Pending, UNCONFIRMED};
 use super::node::{Db, Env, corrupt, i, opt_pt, pt, ranges_in, sql};
 use super::restore::ShardView;
 use super::*;
@@ -46,11 +45,13 @@ pub(crate) enum Says {
     Unknown,
     /// Some of it was given by a change that has not ended, and
     /// this shard is not the one that opens its copy: `[lo, hi)` of it stays
-    /// closed. `mine`: it was given to this shard.
+    /// closed. `mine`: it was given to this shard. `change`: its number, and the map's
+    /// version now.
     Pending {
         lo: u64,
         hi: Option<u64>,
         mine: bool,
+        change: (u64, u64),
     },
 }
 /// What the first shard is born to.
@@ -83,28 +84,53 @@ pub(crate) fn born<E: Env>(env: &mut E) -> Result<Born, Error> {
 }
 /// Asks the keeper whom the map names for `[lo, hi)`, now.
 pub(crate) fn ask<E: Env>(env: &mut E, lo: u64, hi: Option<u64>) -> Result<Says, Error> {
-    says(env, lo, hi, Named::ask(lo, hi))
+    Ok(says(env, lo, hi, Named::ask(lo, hi))?.0)
 }
 /// The same, by the source of change `op` that serves the range again if it is its own:
 /// the keeper has the directory shut that change out before it answers. Its commit can be
 /// on its way still, and would give the range away once this shard has taken writes for it.
 pub(crate) fn ask_ending<E: Env>(
     env: &mut E,
-    (lo, hi): (u64, Option<u64>),
+    range: (u64, Option<u64>),
     op: Option<u64>,
 ) -> Result<Says, Error> {
+    Ok(ask_for_repair(env, range, op)?.0)
+}
+/// The same, and whether it is the keeper that nobody has confirmed yet, which answers for
+/// nothing. It or its directory was put back then, and waited longer before it ran again
+/// than a call from before can take: no commit is on its way.
+pub(crate) fn ask_for_repair<E: Env>(
+    env: &mut E,
+    (lo, hi): (u64, Option<u64>),
+    op: Option<u64>,
+) -> Result<(Says, bool), Error> {
     says(env, lo, hi, Named::ask_ending(lo, hi, op))
 }
-fn says<E: Env>(env: &mut E, lo: u64, hi: Option<u64>, body: Vec<u8>) -> Result<Says, Error> {
+fn says<E: Env>(
+    env: &mut E,
+    lo: u64,
+    hi: Option<u64>,
+    body: Vec<u8>,
+) -> Result<(Says, bool), Error> {
     let (names, me) = change::names_of(env)?;
-    let Ok((200, body)) = env.call(&names.keeper(), "named", body) else {
-        return Ok(Says::Unknown);
+    let body = match env.call(&names.keeper(), "named", body) {
+        Ok((200, body)) => body,
+        Ok((_, why)) => return Ok((Says::Unknown, why.starts_with(UNCONFIRMED.as_bytes()))),
+        Err(_) => return Ok((Says::Unknown, false)),
     };
+    Ok((read(env, (&names, &me), (lo, hi), &body)?, false))
+}
+fn read<E: Env>(
+    env: &mut E,
+    (names, me): (&Names, &str),
+    (lo, hi): (u64, Option<u64>),
+    body: &[u8],
+) -> Result<Says, Error> {
     let known = |m: &Named| {
         let ours = |e: &(u64, Option<u64>, String)| names.shard_number(&e.2).is_some();
         !m.entries.is_empty() && m.entries.iter().all(ours) && covers(&m.entries, lo, hi)
     };
-    let Some(map) = Named::decode(&body).filter(known) else {
+    let Some(map) = Named::decode(body).filter(known) else {
         return Ok(Says::Unknown);
     };
     // Not known whether a change runs: closed, as if one did.
@@ -129,14 +155,24 @@ fn says<E: Env>(env: &mut E, lo: u64, hi: Option<u64>, body: Vec<u8>) -> Result<
             },
         );
         let mine = map.entries.iter().any(own);
-        return Ok(Says::Pending { lo, hi, mine });
+        return Ok(Says::Pending {
+            lo,
+            hi,
+            mine,
+            change: (op, map.version),
+        });
     }
     let mine = map.entries.iter().filter(|e| e.2 == me).count();
     if mine == map.entries.len() {
         let version = map.version;
         return Ok(Says::Mine(Word { lo, hi, version }));
     }
-    let shares = Shares { lo, hi, me, map };
+    let shares = Shares {
+        lo,
+        hi,
+        me: me.to_owned(),
+        map,
+    };
     Ok(if mine == 0 {
         Says::Others(shares)
     } else {
