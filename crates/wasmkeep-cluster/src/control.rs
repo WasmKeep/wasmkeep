@@ -31,10 +31,8 @@
 //! 0.4.0 (`control/move/<tenant>/...`) are not read.
 //!
 //! A move request carries an id of its own too from 0.14
-//! (`<target>.<id>`, ADR 0017, amendment of 2026-12-10), written only
-//! once the app's floor is at 0.14 ([`crate::upgrade::MOVE_REQUEST_IDS`]):
-//! a node of 0.13 or before skips that key, since `.` is no node id's
-//! character. Both shapes are read.
+//! (`<target>.<id>`, ADR 0017, amendment of 2026-12-10). Both shapes are
+//! read.
 
 use std::collections::BTreeSet;
 
@@ -379,9 +377,7 @@ pub fn checked_move_key(
 
 /// The key of move request `id` ([`new_request_id`]) for actor
 /// `class/name` of `root` to `target`, with the same checks as
-/// [`checked_move_key`]: `<target>.<id>` in place of `<target>`. Written
-/// only once [`crate::upgrade::MOVE_REQUEST_IDS`]'s gate is open: nodes
-/// before 0.14 skip it.
+/// [`checked_move_key`]: `<target>.<id>` in place of `<target>`.
 pub fn checked_move_key_with_id(
     root: &StateRoot,
     class: &str,

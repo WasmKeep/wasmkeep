@@ -413,95 +413,93 @@ fn placement_lines_are_refused_where_they_do_not_belong() {
     }
 }
 
-/// A live heartbeat of a node of `version` serving `default/shop` with
-/// these words.
-pub(super) async fn heartbeat_of(
-    store: &Arc<dyn ObjectStore>,
-    id: &str,
-    version: &str,
-    words: &str,
-) {
-    let body = format!(
-        "wasmkeep-node 3\nlive test\n{}\n{id}\nhttp://10.0.0.9:8080\n{version}\ndefault/shop\n\n\nserving\nsecrets\n{words}\n",
-        crate::alarm::now_ms_i64()
-    );
+/// The app's upgrade floor, at the oldest one this version takes over.
+pub(super) async fn finalized(store: &Arc<dyn ObjectStore>) {
+    use wasmkeep_cluster::app_format::floor;
     store
         .put(
-            &format!("nodes/{id}").as_str().into(),
-            body.into_bytes().into(),
+            &"formats/default/shop/floor".into(),
+            floor::encode(floor::OLDEST).into(),
         )
         .await
         .unwrap();
 }
 
-/// Format 8 goes through the one gate (ADR 0043, section 2), both halves:
-/// the app's floor at 0.9 or above, and every live node at 0.9 or later
-/// announcing `apart`. The writer is a `wasmkeep` of 0.9, whatever this
-/// build's version.
+/// Format 8 goes through the one gate (ADR 0043, section 2): every live node
+/// announcing `apart`.
 #[tokio::test]
-async fn format_8_needs_the_floor_and_apart_on_every_live_node() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let nine = Minor { major: 0, minor: 9 };
+async fn format_8_needs_apart_on_every_live_node() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(nine);
+    finalized(&store).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let mut m = two_classes();
     m.placing.apart.insert("chat".into(), "counter".into());
     let every = "take front handoff ends flush rate_limits assets blobs";
     let with = format!("{every} apart");
-    let set_floor = async |at: Minor| {
-        store
-            .put(
-                &"formats/default/shop/floor".into(),
-                floor::encode(at).into(),
-            )
-            .await
-            .unwrap();
-    };
-
-    // No floor (what 0.8 means), then a floor at 0.8: the upgrade is not
-    // finalized, whatever the nodes announce.
-    heartbeat_of(&store, "n", "0.9.0", &with).await;
-    for floor in [None, Some(Minor { major: 0, minor: 8 })] {
-        if let Some(at) = floor {
-            set_floor(at).await;
-        }
-        let e = app.check_readers(&m).await.unwrap_err().to_string();
-        assert!(
-            e.contains("wasmkeep-manifest 8 needs every node at 0.9")
-                && e.contains("cluster upgrade finalize"),
-            "{e}"
-        );
-    }
-    set_floor(nine).await;
+    heartbeat(&store, "n", &with).await;
     app.check_readers(&m).await.unwrap();
-    // A live node of 0.8.1 that started while the floor was written.
-    heartbeat_of(&store, "old", "0.8.1", every).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(e.contains("old (0.8.1)"), "{e}");
-    // A node of 0.9 that does not announce the word.
-    heartbeat_of(&store, "old", "0.9.0", every).await;
+    heartbeat(&store, "old", every).await;
     let e = app.check_readers(&m).await.unwrap_err();
     assert!(
         matches!(&e, DeployError::NodesWithoutApart { nodes, .. } if nodes == "old"),
         "{e}"
     );
     assert!(e.to_string().contains("manifest format 8"), "{e}");
-    // Every live node announces it: written.
-    heartbeat_of(&store, "old", "0.9.0", &with).await;
-    app.check_readers(&m).await.unwrap();
     // Without the keys the version is not format 8, and the wordless node
     // reads it as before.
-    heartbeat_of(&store, "old", "0.9.0", every).await;
     app.check_readers(&two_classes()).await.unwrap();
-    // This build's own `wasmkeep`: accepted exactly when it is 0.9 or
-    // later, the version that introduced the format. The live nodes run
-    // this build's version too, so the writer is within one minor version
-    // of each (ADR 0043) whatever this build's minor version is.
-    heartbeat_of(&store, "n", crate::VERSION, &with).await;
-    heartbeat_of(&store, "old", crate::VERSION, &with).await;
-    let own = AppRef::new(Arc::clone(&store), "", "default", "shop");
-    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
-    assert_eq!(own.check_readers(&m).await.is_ok(), this >= nine);
+    heartbeat(&store, "old", &with).await;
+    app.check_readers(&m).await.unwrap();
+}
+
+/// ADR 0043, section 5: every deploy, and a rollback with it, is refused in an
+/// app below 0.19 with state or a registered node; one of an app that holds
+/// nothing else than a deploy is judged on the floor it is about to give it. What
+/// writes under the state of such an app waits for that deploy: a request to move
+/// an actor would make it look like an old one. Its secrets do not.
+#[tokio::test]
+async fn a_deploy_into_an_app_below_the_oldest_floor_is_refused() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let mut m = two_classes();
+    m.connections
+        .insert("main".into(), connection("postgres", &["counter"]));
+    for left in [None, Some(18)] {
+        for (key, refused) in [
+            ("state/default/shop/owners/c/x", true),
+            ("nodes/junk", true),
+            ("apps/default/shop/current", false),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            store.put(&key.into(), b"x".to_vec().into()).await.unwrap();
+            if let Some(minor) = left {
+                let floor = floor::encode(Minor { major: 0, minor });
+                let at = "formats/default/shop/floor".into();
+                store.put(&at, floor.into()).await.unwrap();
+            }
+            let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+            let this = app.this_minor().unwrap();
+            let early = app.readers().await.unwrap().writer(this).unwrap_err();
+            let says = if refused {
+                "from 0.19 on"
+            } else {
+                "deploy it first"
+            };
+            assert!(early.contains(says), "{key} {left:?}: {early}");
+            for done in [
+                app.check_readers(&m).await,
+                app.check_age().await,
+                app.check_writer().await,
+                app.born_finalized().await,
+            ] {
+                assert_eq!(done.is_err(), refused, "{key} {left:?}: {done:?}");
+                if let Err(e) = done {
+                    assert!(e.to_string().contains("from 0.19 on"), "{e}");
+                }
+            }
+            let after = app.readers().await.unwrap().writer(this);
+            assert_eq!(after.is_err(), refused, "{key} {left:?}: {after:?}");
+        }
+    }
 }
 
 /// A live heartbeat of a node serving `default/shop` with these words,
@@ -527,6 +525,7 @@ pub(super) async fn heartbeat(store: &Arc<dyn ObjectStore>, id: &str, words: &st
 #[tokio::test]
 async fn format_5_needs_flush_and_every_word_below_it() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    finalized(&store).await;
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let mut m = two_classes();
     m.batched.insert("chat".into());
@@ -576,6 +575,7 @@ fn rate_limits_manifest_identity_and_legacy_bytes() {
 #[tokio::test]
 async fn rate_limits_require_capable_readers() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    finalized(&store).await;
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let mut m = two_classes();
     m.limits.insert(
@@ -661,63 +661,27 @@ fn peer_held_lines_are_refused_where_they_do_not_belong() {
     }
 }
 
-/// ADR 0046: a deploy of a `peer-held` class is refused beside a live
-/// node without `witness` (named, a 0.11 node and a 0.12 node that does
-/// not announce it alike), then below the floor at 0.12, then on an app
-/// that writes version 1 ownership records, each naming what to do; it
-/// is accepted once all three hold. The writer is a `wasmkeep` of 0.12.
+/// ADR 0046: a deploy of a `peer-held` class is refused beside a live node
+/// without `witness`, then on an app that writes version 1 ownership records,
+/// each naming what to do; it is accepted once both hold.
 #[tokio::test]
-async fn format_9_names_the_node_the_floor_and_the_format() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let twelve = Minor {
-        major: 0,
-        minor: 12,
-    };
+async fn format_9_names_the_node_and_the_format() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(twelve);
+    finalized(&store).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let mut m = two_classes();
     m.peer_held.insert("counter".into());
     let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
     let with = format!("{every} witness");
-    let set_floor = async |at: Minor| {
-        store
-            .put(
-                &"formats/default/shop/floor".into(),
-                floor::encode(at).into(),
-            )
-            .await
-            .unwrap();
-    };
-    set_floor(Minor {
-        major: 0,
-        minor: 11,
-    })
-    .await;
-    heartbeat_of(&store, "n", "0.12.0", &with).await;
-    // Beside a node of 0.11: named, though the floor blocks too.
-    heartbeat_of(&store, "old", "0.11.0", every).await;
+    heartbeat(&store, "n", &with).await;
+    heartbeat(&store, "old", every).await;
     let e = app.check_readers(&m).await.unwrap_err().to_string();
     assert!(
-        e.contains("old (0.11.0)") && e.contains("Upgrade each to 0.12") && e.contains("witness"),
+        e.contains("old (") && e.contains("cluster listener") && e.contains("--no-witness"),
         "{e}"
     );
-    // A node of 0.12 without the word.
-    heartbeat_of(&store, "old", "0.12.0", every).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("old (0.12.0)") && e.contains("cluster listener") && e.contains("--no-witness"),
-        "{e}"
-    );
-    // Every node new: the floor and the finalize.
-    heartbeat_of(&store, "old", "0.12.0", &with).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("upgrade floor at 0.12, and it is 0.11")
-            && e.contains("cluster upgrade finalize"),
-        "{e}"
-    );
-    // Finalized, version 1 records: `app format --enable`.
-    set_floor(twelve).await;
+    // Version 1 records: `app format --enable`.
+    heartbeat(&store, "old", &with).await;
     let e = app.check_readers(&m).await.unwrap_err().to_string();
     assert!(e.contains("wasmkeep app format --enable"), "{e}");
     // Unreadable setting: refused.
@@ -740,7 +704,7 @@ async fn format_9_names_the_node_the_floor_and_the_format() {
     app.check_readers(&m).await.unwrap();
     // Without the line the version is not format 9: the wordless node
     // reads it as before.
-    heartbeat_of(&store, "old", "0.12.0", every).await;
+    heartbeat(&store, "old", every).await;
     app.check_readers(&two_classes()).await.unwrap();
 }
 
@@ -1138,15 +1102,13 @@ fn a_connection_of_a_kind_the_reader_does_not_carry_is_refused() {
 /// ADR 0032, section 3, from 0.15: `read-only` and `pooler=transaction`
 /// follow the classes, once each and in that order, on a postgres line
 /// only; a line without them keeps its bytes. A reader that does not know
-/// a trailing token (a node of 0.14 knows none) refuses the manifest
-/// whole, which is why a version with one is gated
-/// (`upgrade::CONNECTION_KEYS`).
+/// a trailing token (a node of 0.14 knows none) refuses the manifest whole.
 #[test]
 fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
     let head = "wasmkeep-manifest 10\nclass chat 11\n";
     let plain = format!("{head}connection main postgres 5 10000 8388608 chat\n");
     let parsed = Manifest::parse(&plain).unwrap();
-    assert!(!parsed.connections["main"].has_keys());
+    assert!(!parsed.connections["main"].read_only);
     assert_eq!(parsed.format(), plain);
     for (keys, read_only, pooler) in [
         (" read-only", true, None),
@@ -1161,7 +1123,6 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
         let parsed = Manifest::parse(&text).unwrap_or_else(|| panic!("{keys}"));
         let c = &parsed.connections["main"];
         assert_eq!((c.read_only, c.pooler), (read_only, pooler), "{keys}");
-        assert!(c.has_keys());
         assert_eq!(parsed.format(), text, "{keys}");
         assert_ne!(parsed.format(), Manifest::parse(&plain).unwrap().format());
     }
@@ -1183,7 +1144,6 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
     let cluster = format!("{head}connection main redis 5 10000 8388608 chat mode=cluster\n");
     let parsed = Manifest::parse(&cluster).unwrap();
     assert_eq!(parsed.connections["main"].mode, Some(RedisMode::Cluster));
-    assert!(parsed.connections["main"].has_keys());
     assert_eq!(parsed.format(), cluster);
     // `mode=sentinel master=<name>`: the name of the primary the
     // sentinels are asked for, always with it.
@@ -1197,7 +1157,6 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
             master: "my-primary.1".into()
         })
     );
-    assert!(parsed.connections["main"].has_keys());
     assert_eq!(parsed.format(), sentinel);
     for line in [
         "connection main postgres 5 10000 8388608 chat mode=cluster",
@@ -1225,7 +1184,6 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
         c.transaction_timeout(),
         std::time::Duration::from_millis(2500)
     );
-    assert!(c.has_keys());
     assert_eq!(parsed.format(), timed);
     assert_eq!(
         Manifest::parse(&plain).unwrap().connections["main"].transaction_timeout(),
@@ -1313,697 +1271,15 @@ fn connection_lines_are_refused_where_they_do_not_belong() {
     assert!(Manifest::parse(&eight).is_some());
 }
 
-/// ADR 0032, section 15: a deploy of a version with a connection is
-/// refused beside a live node without `connect` (named, a 0.12 node and a
-/// 0.13 node built without the connector alike), then below the floor at
-/// 0.13, naming `finalize`; accepted after it. A node run without the
-/// witness capability does not block it, unless the version also has a
-/// `peer-held` class. The writer is a `wasmkeep` of 0.13 that carries the
-/// connector.
-#[tokio::test]
-async fn format_10_names_the_node_the_floor_and_the_finalize() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let thirteen = Minor {
-        major: 0,
-        minor: 13,
-    };
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(thirteen)
-        .with_connections_built(true);
-    let mut m = two_classes();
-    m.connections
-        .insert("main".into(), connection("postgres", &["counter"]));
-    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
-    let with = format!("{every} witness connect");
-    let set_floor = async |at: Minor| {
-        store
-            .put(
-                &"formats/default/shop/floor".into(),
-                floor::encode(at).into(),
-            )
-            .await
-            .unwrap();
-    };
-    set_floor(Minor {
-        major: 0,
-        minor: 12,
-    })
-    .await;
-    heartbeat_of(&store, "n", "0.13.0", &with).await;
-    // Beside a node of 0.12: named, though the floor blocks too.
-    heartbeat_of(&store, "old", "0.12.1", &format!("{every} witness")).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("old (0.12.1)") && e.contains("Upgrade each to 0.13") && e.contains("connect"),
-        "{e}"
-    );
-    // A node of 0.13 without the word: built without the connector.
-    heartbeat_of(&store, "old", "0.13.0", &format!("{every} witness")).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("old (0.13.0)") && e.contains("does not carry connections"),
-        "{e}"
-    );
-    // Every node announces it: the floor and the finalize.
-    heartbeat_of(&store, "old", "0.13.0", &with).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("upgrade floor at 0.13, and it is 0.12")
-            && e.contains("cluster upgrade finalize"),
-        "{e}"
-    );
-    // Finalized: accepted, beside a node run with `--no-witness` too.
-    set_floor(thirteen).await;
-    app.check_readers(&m).await.unwrap();
-    heartbeat_of(&store, "old", "0.13.0", &format!("{every} connect")).await;
-    app.check_readers(&m).await.unwrap();
-    // With a `peer-held` class as well, that node blocks: `witness`.
-    let mut both = m.clone();
-    both.peer_held.insert("chat".into());
-    assert_eq!(both.format_number(), 10);
-    let e = app.check_readers(&both).await.unwrap_err().to_string();
-    assert!(e.contains("old (0.13.0)") && e.contains("witness"), "{e}");
-    // Each feature its own word, not the manifest's highest number: beside
-    // a 0.12 node that announces `witness`, a version with both a
-    // `peer-held` class and a connection is refused, naming it.
-    heartbeat_of(&store, "old", "0.12.1", &format!("{every} witness")).await;
-    let e = app.check_readers(&both).await.unwrap_err().to_string();
-    assert!(e.contains("old (0.12.1)") && e.contains("`connect`"), "{e}");
-    heartbeat_of(&store, "old", "0.13.0", &format!("{every} connect")).await;
-    // A word of manifest 8 missing.
-    heartbeat_of(
-        &store,
-        "old",
-        "0.13.0",
-        "take front handoff ends flush connect",
-    )
-    .await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("wasmkeep-manifest 10") && e.contains("`apart`"),
-        "{e}"
-    );
-    // Without the line the version is not format 10: the node without the
-    // word reads it as before.
-    heartbeat_of(&store, "old", "0.13.0", every).await;
-    app.check_readers(&two_classes()).await.unwrap();
-}
-
-/// ADR 0032, section 15: a `wasmkeep` without the connector refuses a
-/// version with a connection, naming the release that carries it, even
-/// on an app finalized at 0.13 whose nodes all announce `connect`; this
-/// build is such a `wasmkeep` until the connector lands. Its nodes refuse
-/// it too: none announces the word.
-#[tokio::test]
-async fn a_build_without_the_connector_refuses_a_connection_naming_the_release() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    use wasmkeep_cluster::upgrade::{CONNECTIONS_BUILT, CONNECTIONS_RELEASE};
-    let thirteen = Minor {
-        major: 0,
-        minor: 13,
-    };
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    store
-        .put(
-            &"formats/default/shop/floor".into(),
-            floor::encode(thirteen).into(),
-        )
-        .await
-        .unwrap();
-    let every =
-        "take front handoff ends flush rate_limits assets blobs apart recorded-head witness";
-    heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
-    let mut m = two_classes();
-    m.connections
-        .insert("main".into(), connection("postgres", &["counter"]));
-    let release = format!("arrive with WasmKeep {CONNECTIONS_RELEASE}");
-    let without = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(thirteen)
-        .with_connections_built(false);
-    let e = without.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("does not carry connections") && e.contains(&release),
-        "{e}"
-    );
-    // A node of 0.13 built without the connector announces no `connect`:
-    // named, with the release.
-    heartbeat_of(&store, "n", "0.13.0", every).await;
-    let e = without.check_readers(&m).await.unwrap_err().to_string();
-    assert!(e.contains("n (0.13.0)") && e.contains(&release), "{e}");
-    // This build's own writer, as every command builds it.
-    let own = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(thirteen);
-    if !CONNECTIONS_BUILT {
-        let e = own.check_readers(&m).await.unwrap_err().to_string();
-        assert!(e.contains(&release), "{e}");
-    } else {
-        // This build carries the connector: once its node announces the
-        // word, the version is accepted.
-        heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
-        own.check_readers(&m).await.unwrap();
-    }
-}
-
-/// ADR 0032, section 15: a component that imports `wasmkeep:connect` is
-/// refused at deploy while a live node lacks `connect`, whether or not the
-/// version declares a connection; one that imports nothing of it is not.
-#[tokio::test]
-async fn an_import_of_the_connect_package_is_gated() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let thirteen = Minor {
-        major: 0,
-        minor: 13,
-    };
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    store
-        .put(
-            &"formats/default/shop/floor".into(),
-            floor::encode(thirteen).into(),
-        )
-        .await
-        .unwrap();
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(thirteen)
-        .with_connections_built(true);
-    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
-    heartbeat_of(&store, "n", "0.13.0", every).await;
-    let importing = StorageImports {
-        connect: true,
-        ..StorageImports::default()
-    };
-    let given = [("counter".to_owned(), importing)];
-    let e = app
-        .check_imports(None, &given, &[])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("class counter")
-            && e.contains("imports `wasmkeep:connect`")
-            && e.contains("n (0.13.0)"),
-        "{e}"
-    );
-    let plain = [("counter".to_owned(), StorageImports::default())];
-    app.check_imports(None, &plain, &[]).await.unwrap();
-    heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
-    app.check_imports(None, &given, &[]).await.unwrap();
-}
-
-/// ADR 0032, section 15: a real component importing `wasmkeep:connect`,
-/// given to a deploy, is refused by the gate, naming what blocks it, and
-/// never reaches the link check, which a build without the connector
-/// fails.
-#[tokio::test]
-async fn a_deploy_of_a_component_importing_connect_names_the_gate() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
-    let runtime = crate::test_runtime();
-    let wasm =
-        wat::parse_str(r#"(component (import "wasmkeep:connect/postgres@0.1.0" (instance)))"#)
-            .unwrap();
-    let component = runtime.compile(&wasm).unwrap();
-    assert!(StorageImports::of(&runtime, &component).connect);
-    let changes = Changes {
-        classes: Some(vec![("counter".into(), wasm)]),
-        ..Changes::default()
-    };
-    let e = app
-        .deploy_changes(&runtime, changes)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("class counter") && e.contains("imports `wasmkeep:connect`"),
-        "{e}"
-    );
-    if !wasmkeep_cluster::upgrade::CONNECTIONS_BUILT {
-        assert!(e.contains("does not carry connections"), "{e}");
-    }
-}
-
-/// ADR 0032, section 4: a version with a Redis connection, and a component
-/// importing `wasmkeep:connect/redis`, are refused beside a node of 0.13
-/// (which reads `redis` as a kind it does not carry, and cannot link the
-/// interface) and before the finalize at 0.14; accepted once every live
-/// node announces `connect-redis` on an app finalized at 0.14. A
-/// PostgreSQL connection beside the same node is not held back.
-#[tokio::test]
-async fn a_redis_connection_and_its_import_are_gated() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let (thirteen, fourteen) = (
-        Minor {
-            major: 0,
-            minor: 13,
-        },
-        Minor {
-            major: 0,
-            minor: 14,
-        },
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let floor_at = |m: Minor| {
-        let store = Arc::clone(&store);
-        async move {
-            store
-                .put(
-                    &"formats/default/shop/floor".into(),
-                    floor::encode(m).into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    floor_at(thirteen).await;
-    let every =
-        "take front handoff ends flush rate_limits assets blobs apart recorded-head connect";
-    heartbeat_of(&store, "old", "0.13.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fourteen)
-        .with_connections_built(true);
-    let mut pg = two_classes();
-    pg.connections
-        .insert("main".into(), connection("postgres", &["counter"]));
-    app.check_readers(&pg).await.unwrap();
-    let mut redis = two_classes();
-    redis
-        .connections
-        .insert("cache".into(), connection("redis", &["counter"]));
-    let e = app.check_readers(&redis).await.unwrap_err().to_string();
-    assert!(
-        e.contains("connection cache (redis)") && e.contains("old (0.13.1)"),
-        "{e}"
-    );
-    let importing = StorageImports {
-        connect: true,
-        connect_redis: true,
-        ..StorageImports::default()
-    };
-    let given = [("counter".to_owned(), importing)];
-    let e = app
-        .check_imports(None, &given, &[])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("class counter imports `wasmkeep:connect/redis`"),
-        "{e}"
-    );
-    // Every node at 0.14, the floor still at 0.13: the floor, and the
-    // finalize.
-    heartbeat_of(&store, "old", "0.14.0", &format!("{every} connect-redis")).await;
-    let e = app.check_readers(&redis).await.unwrap_err().to_string();
-    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
-    floor_at(fourteen).await;
-    // A node of 0.14 without the word: named with it.
-    heartbeat_of(&store, "old", "0.14.0", every).await;
-    let e = app.check_readers(&redis).await.unwrap_err().to_string();
-    assert!(e.contains("`connect-redis`") && e.contains("old"), "{e}");
-    let e = app
-        .check_imports(None, &given, &[])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("`connect-redis`"), "{e}");
-    heartbeat_of(&store, "old", "0.14.0", &format!("{every} connect-redis")).await;
-    app.check_readers(&redis).await.unwrap();
-    app.check_imports(None, &given, &[]).await.unwrap();
-}
-
-/// ADR 0032, section 4: a version with a MySQL connection, and a component
-/// importing `wasmkeep:connect/mysql`, are refused beside a node of 0.14
-/// (which reads `mysql` as a kind it does not carry, and cannot link the
-/// interface) and before the finalize at 0.15; accepted once every live
-/// node announces `connect-mysql` on an app finalized at 0.15.
-#[tokio::test]
-async fn a_mysql_connection_and_its_import_are_gated() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let (fourteen, fifteen) = (
-        Minor {
-            major: 0,
-            minor: 14,
-        },
-        Minor {
-            major: 0,
-            minor: 15,
-        },
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let floor_at = |m: Minor| {
-        let store = Arc::clone(&store);
-        async move {
-            store
-                .put(
-                    &"formats/default/shop/floor".into(),
-                    floor::encode(m).into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    floor_at(fourteen).await;
-    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis";
-    heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
-    let mut mysql = two_classes();
-    mysql
-        .connections
-        .insert("main".into(), connection("mysql", &["counter"]));
-    let e = app.check_readers(&mysql).await.unwrap_err().to_string();
-    assert!(
-        e.contains("connection main (mysql)") && e.contains("old (0.14.1)"),
-        "{e}"
-    );
-    let importing = StorageImports {
-        connect: true,
-        connect_mysql: true,
-        ..StorageImports::default()
-    };
-    let given = [("counter".to_owned(), importing)];
-    let e = app
-        .check_imports(None, &given, &[])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("class counter imports `wasmkeep:connect/mysql`"),
-        "{e}"
-    );
-    // Every node at 0.15, the floor still at 0.14: the floor, and the
-    // finalize.
-    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-mysql")).await;
-    let e = app.check_readers(&mysql).await.unwrap_err().to_string();
-    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
-    floor_at(fifteen).await;
-    // A node of 0.15 without the word: named with it.
-    heartbeat_of(&store, "old", "0.15.0", every).await;
-    let e = app.check_readers(&mysql).await.unwrap_err().to_string();
-    assert!(e.contains("`connect-mysql`") && e.contains("old"), "{e}");
-    let e = app
-        .check_imports(None, &given, &[])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("`connect-mysql`"), "{e}");
-    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-mysql")).await;
-    app.check_readers(&mysql).await.unwrap();
-    app.check_imports(None, &given, &[]).await.unwrap();
-}
-
-/// #631: at the server's deploy check, a component importing
-/// `wasmkeep:connect/postgres-transactions` is refused beside a node of
-/// 0.14 (which cannot link the interface), before the finalize at 0.15,
-/// and beside a node of 0.15 that does not announce
-/// `connect-postgres-transactions`; accepted once every live node does on
-/// an app finalized at 0.15. A plain `wasmkeep:connect/postgres` import is
-/// not held back by it.
-#[tokio::test]
-async fn a_postgres_transactions_import_is_refused_before_the_finalize() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let (fourteen, fifteen) = (
-        Minor {
-            major: 0,
-            minor: 14,
-        },
-        Minor {
-            major: 0,
-            minor: 15,
-        },
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let floor_at = |m: Minor| {
-        let store = Arc::clone(&store);
-        async move {
-            store
-                .put(
-                    &"formats/default/shop/floor".into(),
-                    floor::encode(m).into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    floor_at(fourteen).await;
-    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis";
-    heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
-    let plain = [(
-        "counter".to_owned(),
-        StorageImports {
-            connect: true,
-            ..StorageImports::default()
-        },
-    )];
-    let importing = StorageImports {
-        connect: true,
-        connect_postgres_transactions: true,
-        ..StorageImports::default()
-    };
-    let given = [("counter".to_owned(), importing)];
-    let refused = |e: String| {
-        assert!(
-            e.contains("class counter imports `wasmkeep:connect/postgres-transactions`"),
-            "{e}"
-        );
-        e
-    };
-    // A node of 0.14: named.
-    let e = refused(
-        app.check_imports(None, &given, &[])
-            .await
-            .unwrap_err()
-            .to_string(),
-    );
-    assert!(e.contains("old (0.14.1)"), "{e}");
-    app.check_imports(None, &plain, &[]).await.unwrap();
-    // Every node at 0.15 with the word, the floor still at 0.14: the
-    // finalize.
-    let words = format!("{every} connect-mysql connect-nats connect-postgres-transactions");
-    heartbeat_of(&store, "old", "0.15.0", &words).await;
-    let e = refused(
-        app.check_imports(None, &given, &[])
-            .await
-            .unwrap_err()
-            .to_string(),
-    );
-    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
-    floor_at(fifteen).await;
-    // A node of 0.15 without the word: named with it.
-    heartbeat_of(&store, "old", "0.15.0", every).await;
-    let e = refused(
-        app.check_imports(None, &given, &[])
-            .await
-            .unwrap_err()
-            .to_string(),
-    );
-    assert!(e.contains("`connect-postgres-transactions`"), "{e}");
-    heartbeat_of(&store, "old", "0.15.0", &words).await;
-    app.check_imports(None, &given, &[]).await.unwrap();
-}
-
-/// A real component importing `wasmkeep:connect/mysql` is read as such.
-#[test]
-fn a_component_importing_mysql_is_read_as_such() {
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
-    let wasm = wat::parse_str(r#"(component (import "wasmkeep:connect/mysql@0.1.0" (instance)))"#)
-        .unwrap();
-    let component = runtime.compile(&wasm).unwrap();
-    let found = StorageImports::of(&runtime, &component);
-    assert!(found.connect && found.connect_mysql && !found.connect_redis);
-}
-
-/// ADR 0032, section 4: a version with a NATS connection, and a component
-/// importing `wasmkeep:connect/nats`, are refused beside a node of 0.14
-/// (which reads `nats` as a kind it does not carry, and cannot link the
-/// interface) and before the finalize at 0.15; accepted once every live
-/// node announces `connect-nats` on an app finalized at 0.15.
-#[tokio::test]
-async fn a_nats_connection_and_its_import_are_gated() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let (fourteen, fifteen) = (
-        Minor {
-            major: 0,
-            minor: 14,
-        },
-        Minor {
-            major: 0,
-            minor: 15,
-        },
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let floor_at = |m: Minor| {
-        let store = Arc::clone(&store);
-        async move {
-            store
-                .put(
-                    &"formats/default/shop/floor".into(),
-                    floor::encode(m).into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    floor_at(fourteen).await;
-    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis connect-mysql";
-    heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
-    let mut nats = two_classes();
-    nats.connections
-        .insert("main".into(), connection("nats", &["counter"]));
-    let e = app.check_readers(&nats).await.unwrap_err().to_string();
-    assert!(
-        e.contains("connection main (nats)") && e.contains("old (0.14.1)"),
-        "{e}"
-    );
-    let importing = StorageImports {
-        connect: true,
-        connect_nats: true,
-        ..StorageImports::default()
-    };
-    let given = [("counter".to_owned(), importing)];
-    let e = app
-        .check_imports(None, &given, &[])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("class counter imports `wasmkeep:connect/nats`"),
-        "{e}"
-    );
-    // Every node at 0.15, the floor still at 0.14: the floor, and the
-    // finalize.
-    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-nats")).await;
-    let e = app.check_readers(&nats).await.unwrap_err().to_string();
-    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
-    floor_at(fifteen).await;
-    // A node of 0.15 without the word: named with it.
-    heartbeat_of(&store, "old", "0.15.0", every).await;
-    let e = app.check_readers(&nats).await.unwrap_err().to_string();
-    assert!(e.contains("`connect-nats`") && e.contains("old"), "{e}");
-    let e = app
-        .check_imports(None, &given, &[])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("`connect-nats`"), "{e}");
-    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-nats")).await;
-    app.check_readers(&nats).await.unwrap();
-    app.check_imports(None, &given, &[]).await.unwrap();
-}
-
-/// A real component importing `wasmkeep:connect/nats` is read as such.
-#[test]
-fn a_component_importing_nats_is_read_as_such() {
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
-    let wasm =
-        wat::parse_str(r#"(component (import "wasmkeep:connect/nats@0.1.0" (instance)))"#).unwrap();
-    let component = runtime.compile(&wasm).unwrap();
-    let found = StorageImports::of(&runtime, &component);
-    assert!(found.connect && found.connect_nats && !found.connect_mysql);
-}
-
-/// ADR 0032, section 3 (0.15): a version whose postgres connection says
-/// `read-only` or `pooler` is refused beside a node of 0.14 (which refuses
-/// the manifest whole) and before the finalize at 0.15; the same binding
-/// without them is not held back.
-#[tokio::test]
-async fn connection_keys_are_gated_on_the_floor_at_0_15() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let (fourteen, fifteen) = (
-        Minor {
-            major: 0,
-            minor: 14,
-        },
-        Minor {
-            major: 0,
-            minor: 15,
-        },
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let floor_at = |m: Minor| {
-        let store = Arc::clone(&store);
-        async move {
-            store
-                .put(
-                    &"formats/default/shop/floor".into(),
-                    floor::encode(m).into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    floor_at(fourteen).await;
-    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
-                 connect connect-redis";
-    heartbeat_of(&store, "old", "0.14.1", every).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(fifteen)
-        .with_connections_built(true);
-    let mut plain = two_classes();
-    plain
-        .connections
-        .insert("main".into(), connection("postgres", &["counter"]));
-    app.check_readers(&plain).await.unwrap();
-    for keyed in [
-        Connection {
-            read_only: true,
-            ..connection("postgres", &["counter"])
-        },
-        Connection {
-            pooler: Some(Pooler::Transaction),
-            ..connection("postgres", &["counter"])
-        },
-        Connection {
-            mode: Some(RedisMode::Cluster),
-            ..connection("redis", &["counter"])
-        },
-        Connection {
-            mode: Some(RedisMode::Sentinel {
-                master: "mymaster".into(),
-            }),
-            ..connection("redis", &["counter"])
-        },
-    ] {
-        let mut m = two_classes();
-        m.connections.insert("main".into(), keyed);
-        let e = app.check_readers(&m).await.unwrap_err().to_string();
-        assert!(
-            e.contains("connection main") && e.contains("old (0.14.1)"),
-            "{e}"
-        );
-    }
-    let mut m = two_classes();
-    m.connections.insert(
-        "main".into(),
-        Connection {
-            read_only: true,
-            ..connection("postgres", &["counter"])
-        },
-    );
-    heartbeat_of(&store, "old", "0.15.0", every).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
-    floor_at(fifteen).await;
-    app.check_readers(&m).await.unwrap();
-}
-
 /// ADR 0055, section 1: `pool-total=<n>` is the line's last token, only
 /// when set; a line without it keeps its bytes. A node of 0.15 knows no
-/// such token and refuses the manifest whole, which is why a version with
-/// one is gated (`upgrade::CONNECTION_TOTAL`).
+/// such token and refuses the manifest whole.
 #[test]
 fn a_connection_line_with_a_total_an_older_reader_does_not_know_is_refused() {
     let head = "wasmkeep-manifest 10\nclass chat 11\nclass feed 12\n";
     let plain = format!("{head}connection main postgres 5 10000 8388608 chat\n");
     let parsed = Manifest::parse(&plain).unwrap();
-    assert!(!parsed.connections["main"].has_total());
+    assert!(!parsed.connections["main"].pool_total.is_some());
     assert_eq!(parsed.format(), plain);
     for (line, total) in [
         (
@@ -2028,7 +1304,7 @@ fn a_connection_line_with_a_total_an_older_reader_does_not_know_is_refused() {
         let parsed = Manifest::parse(&text).unwrap_or_else(|| panic!("{line}"));
         let c = parsed.connections.values().next().unwrap();
         assert_eq!(c.pool_total, Some(total), "{line}");
-        assert!(c.has_total());
+        assert!(c.pool_total.is_some());
         assert_eq!(parsed.format(), text, "{line}");
     }
     for bad in [
@@ -2048,76 +1324,16 @@ fn a_connection_line_with_a_total_an_older_reader_does_not_know_is_refused() {
     }
 }
 
-/// ADR 0055, section 10: a version with `pool-total` is refused beside a
-/// node of 0.15 (which refuses the manifest whole and keeps no claim) and
-/// before the finalize at 0.16; the same binding without it is not held
-/// back.
+/// ADR 0055, section 8: a total below what the live nodes need is refused.
 #[tokio::test]
-async fn a_pool_total_is_gated_on_the_floor_at_0_16() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let (fifteen, sixteen) = (
-        Minor {
-            major: 0,
-            minor: 15,
-        },
-        Minor {
-            major: 0,
-            minor: 16,
-        },
-    );
+async fn a_pool_total_below_what_the_live_nodes_need_is_refused() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let floor_at = |m: Minor| {
-        let store = Arc::clone(&store);
-        async move {
-            store
-                .put(
-                    &"formats/default/shop/floor".into(),
-                    floor::encode(m).into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    floor_at(fifteen).await;
-    let old_words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
-                     connect connect-redis";
-    let new_words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
-                     connect connect-redis pool-total";
-    heartbeat_of(&store, "old", "0.15.1", old_words).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(sixteen)
-        .with_connections_built(true);
-    let mut plain = two_classes();
-    plain
-        .connections
-        .insert("main".into(), connection("postgres", &["counter"]));
-    app.check_readers(&plain).await.unwrap();
+    finalized(&store).await;
+    let words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
+                 connect pool-total";
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let mut m = two_classes();
     m.connections.insert(
-        "main".into(),
-        Connection {
-            pool_total: Some(12),
-            ..connection("postgres", &["counter"])
-        },
-    );
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("connection main")
-            && e.contains("old (0.15.1)")
-            && e.contains("connection total"),
-        "{e}"
-    );
-    // Every node of 0.16, the floor still 0.15: the finalize is named.
-    heartbeat_of(&store, "old", "0.16.0", new_words).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
-    floor_at(sixteen).await;
-    app.check_readers(&m).await.unwrap();
-    // ADR 0055, section 8: a total below what the live nodes need.
-    heartbeat_of(&store, "b", "0.16.0", new_words).await;
-    heartbeat_of(&store, "c", "0.16.0", new_words).await;
-    let mut small = two_classes();
-    small.connections.insert(
         "main".into(),
         Connection {
             pool: 2,
@@ -2125,7 +1341,12 @@ async fn a_pool_total_is_gated_on_the_floor_at_0_16() {
             ..connection("postgres", &["counter"])
         },
     );
-    let e = app.check_readers(&small).await.unwrap_err().to_string();
+    for id in ["a", "b"] {
+        heartbeat(&store, id, words).await;
+    }
+    app.check_readers(&m).await.unwrap();
+    heartbeat(&store, "c", words).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
     assert!(e.contains("below 1 x the 3 live nodes"), "{e}");
 }
 
@@ -2133,14 +1354,13 @@ async fn a_pool_total_is_gated_on_the_floor_at_0_16() {
 /// `pool-total`, only when set, each entry in its one spelling, in name
 /// order, each once; a line without it keeps its bytes. Anything else
 /// refuses the line, and with it the manifest (fail closed). A node of
-/// 0.15 knows no such token and refuses the manifest whole, which is why
-/// a version with one is gated (`upgrade::CONNECTION_ALLOW`).
+/// 0.15 knows no such token and refuses the manifest whole.
 #[test]
 fn a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refused() {
     let head = "wasmkeep-manifest 10\nclass chat 11\n";
     let plain = format!("{head}connection main postgres 5 10000 8388608 chat\n");
     let parsed = Manifest::parse(&plain).unwrap();
-    assert!(!parsed.connections["main"].has_allow_connection());
+    assert!(parsed.connections["main"].allow_connection.is_empty());
     assert_eq!(parsed.format(), plain);
     for (line, entries) in [
         (
@@ -2161,7 +1381,6 @@ fn a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refu
         let text = format!("{head}{line}\n");
         let parsed = Manifest::parse(&text).unwrap_or_else(|| panic!("{line}"));
         let c = parsed.connections.values().next().unwrap();
-        assert!(c.has_allow_connection(), "{line}");
         let shown: Vec<String> = c.allow_connection.iter().map(ToString::to_string).collect();
         assert_eq!(shown, entries, "{line}");
         assert_eq!(parsed.format(), text, "{line}");
@@ -2202,106 +1421,4 @@ fn a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refu
         seventeen_sorted[..16].join(",")
     );
     assert_eq!(Manifest::parse(&sixteen).unwrap().format(), sixteen);
-}
-
-/// #627: a version with `allow-connection` is refused beside a node of
-/// 0.15 (which refuses the manifest whole) and before the finalize at
-/// 0.16, naming the binding and the key; the same binding without it is
-/// not held back.
-#[tokio::test]
-async fn allow_connection_is_gated_on_the_floor_at_0_16() {
-    use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let (fifteen, sixteen) = (
-        Minor {
-            major: 0,
-            minor: 15,
-        },
-        Minor {
-            major: 0,
-            minor: 16,
-        },
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let floor_at = |m: Minor| {
-        let store = Arc::clone(&store);
-        async move {
-            store
-                .put(
-                    &"formats/default/shop/floor".into(),
-                    floor::encode(m).into(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    floor_at(fifteen).await;
-    let words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
-                 connect connect-redis";
-    heartbeat_of(&store, "old", "0.15.1", words).await;
-    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
-        .as_version(sixteen)
-        .with_connections_built(true);
-    let mut plain = two_classes();
-    plain
-        .connections
-        .insert("main".into(), connection("postgres", &["counter"]));
-    app.check_readers(&plain).await.unwrap();
-    let mut m = two_classes();
-    m.connections.insert(
-        "main".into(),
-        Connection {
-            allow_connection: vec!["10.0.0.0/24".parse().unwrap()],
-            ..connection("postgres", &["counter"])
-        },
-    );
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(
-        e.contains("connection main (allow-connection)")
-            && e.contains("old (0.15.1)")
-            && e.contains("connection allow"),
-        "{e}"
-    );
-    // Every node of 0.16, the floor still 0.15: the finalize is named.
-    heartbeat_of(&store, "old", "0.16.0", words).await;
-    let e = app.check_readers(&m).await.unwrap_err().to_string();
-    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
-    floor_at(sixteen).await;
-    app.check_readers(&m).await.unwrap();
-}
-
-/// A real component importing `wasmkeep:connect/redis` is read as such.
-#[test]
-fn an_import_of_the_redis_interface_is_read_from_the_component() {
-    let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
-    let redis = wat::parse_str(r#"(component (import "wasmkeep:connect/redis@0.1.0" (instance)))"#)
-        .unwrap();
-    let found = StorageImports::of(&runtime, &runtime.compile(&redis).unwrap());
-    assert!(found.connect && found.connect_redis);
-    let pg = wat::parse_str(r#"(component (import "wasmkeep:connect/postgres@0.1.0" (instance)))"#)
-        .unwrap();
-    let found = StorageImports::of(&runtime, &runtime.compile(&pg).unwrap());
-    assert!(found.connect && !found.connect_redis);
-}
-
-/// The follower's read of the upgrade floor (what the marker hook of the
-/// cluster tests bypasses): absent is `Some(None)`; a record, its floor;
-/// what this version cannot read, or no answer, `None` (proves nothing).
-#[tokio::test]
-async fn the_followers_floor_read_tells_absent_from_unreadable() {
-    use wasmkeep_cluster::app_format::floor;
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(Arc::clone(&store), "pre", "acme", "shop");
-    assert_eq!(app.upgrade_floor().await, Some(None));
-    let key = StorePath::from(floor::key("pre/", "acme", "shop"));
-    let v17 = wasmkeep_cluster::app_changed::SINCE;
-    store
-        .put(&key, PutPayload::from(floor::encode(v17)))
-        .await
-        .unwrap();
-    assert_eq!(app.upgrade_floor().await, Some(Some(v17)));
-    store
-        .put(&key, PutPayload::from(b"not a floor".to_vec()))
-        .await
-        .unwrap();
-    assert_eq!(app.upgrade_floor().await, None);
 }

@@ -1,5 +1,5 @@
 //! The removal of ended actors' records, the node's side ([ADR 0054],
-//! sections 3 to 5 and 7): the gate, the fence every request of a removal
+//! sections 3 to 5): the fence every request of a removal
 //! or a finish is sent under, the finish of a stale mark an acquisition
 //! meets, and the ended index's entries written after a release landed.
 //! The protocol itself is `wasmkeep_cluster::removal`; the removal job and
@@ -12,9 +12,6 @@ use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::removal::{self, Keys, Mark, Removed};
 
 use super::*;
-
-/// How long the gate of `records-removed`, as last read, stands.
-const GATE_TTL: Duration = Duration::from_secs(60);
 
 /// Entries queued for writing at most; past it a new one is dropped (a
 /// hint: its actor is found by the expiry or the backfill instead, unless
@@ -78,12 +75,6 @@ pub(crate) struct Removals {
     /// node starts its removal tasks: the pass's raise and a job's removal
     /// are refused once the app was recreated or restored since.
     epoch: std::sync::OnceLock<String>,
-    /// The gate as last read: when, and open or not.
-    gate: Mutex<Option<(tokio::time::Instant, bool)>>,
-    /// The app's upgrade floor was read at 0.15 or later: an empty
-    /// history adopts no local database (ADR 0054, section 4). A floor
-    /// never goes down, so once read there it stays.
-    floor_read: std::sync::atomic::AtomicBool,
     /// Holds whose release, if it lands as it is, leaves an ended-shaped
     /// actor: by record key, the hold's generation and the position its
     /// delete's reset reached (ADR 0054, section 3).
@@ -124,101 +115,16 @@ impl Cluster {
         self.ended_record_age
     }
 
-    /// Whether the removal may write for this app now (ADR 0054, section
-    /// 7): its upgrade floor at 0.15 and every live node of it at 0.15 or
-    /// later announcing `records-removed`
-    /// ([`wasmkeep_cluster::upgrade::records_removed`]). Read at most every
-    /// [`GATE_TTL`] unless `again`; a read without an answer is closed.
-    pub(crate) async fn records_removed_gate(&self, again: bool) -> bool {
-        let cached = *self.removals.gate.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, open)) = cached
-            && !again
-            && at.elapsed() < GATE_TTL
-        {
-            return open;
-        }
-        // No answer: what was last read stands (closed if never read),
-        // and the next call reads again.
-        let Some(open) = self.read_records_removed_gate().await else {
-            return cached.is_some_and(|(_, open)| open);
-        };
-        *self.removals.gate.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((tokio::time::Instant::now(), open));
-        open
-    }
-
-    async fn read_records_removed_gate(&self) -> Option<bool> {
-        let floor = match self.read_floor().await {
-            FloorRead::Allowed(floor) => floor,
-            FloorRead::Refused(_) => return Some(false),
-            FloorRead::NoAnswer(_) => return None,
-        };
-        if wasmkeep_cluster::app_format::floor::in_force(floor) >= removal::SINCE {
-            self.removals
-                .floor_read
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let listed = tokio::time::timeout(
-            self.lease_attempt,
-            wasmkeep_cluster::upgrade::list_nodes(&self.control_keys),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let now = now_ms();
-        let live = listed.nodes.iter().filter(|n| {
-            wasmkeep_cluster::membership::serves(n, &self.serves)
-                && wasmkeep_cluster::membership::is_live(n, now, self.heartbeat_horizon_ms)
-        });
-        Some(wasmkeep_cluster::upgrade::records_removed(Ok(floor), live).is_ok())
-    }
-
     /// Whether a removal may have run in this app, so an empty history
     /// adopts no local database (ADR 0054, section 4, "Local files on
-    /// other nodes"): the app's upgrade floor at 0.15 or later (read from
-    /// the bucket until once found there; it never goes down), and its
-    /// generation floor, read now, above 0. A removal raises the
-    /// generation floor to its generation before it deletes anything, so
-    /// a removed actor's empty history is never seen beside a floor of 0;
-    /// an app no removal ever ran in (a new bucket under an existing
-    /// node's data) keeps adopting its local databases. `Err`: no answer,
-    /// or a floor this node refuses; nothing is adopted or set aside.
-    pub(crate) async fn removals_floor(&self) -> Result<bool, String> {
-        Ok(self.floors().await?.is_some_and(|(removals, _)| removals))
-    }
-
-    /// [`Self::removals_floor`], and the generation floor read now (ADR
-    /// 0054, amendment 25): `None` below the upgrade floor of 0.15 (the
-    /// generation floor then not read); otherwise whether a removal may
-    /// have run (the generation floor above 0), and that floor, which the
-    /// reclaim of removed actors' local files keeps.
-    pub(crate) async fn reclaim_floor(&self) -> Result<Option<(bool, u64)>, String> {
-        self.floors().await
-    }
-
-    /// The two floors: `None` below the upgrade floor of 0.15 (the
-    /// generation floor then not read).
-    async fn floors(&self) -> Result<Option<(bool, u64)>, String> {
-        let mut at_since = self
-            .removals
-            .floor_read
-            .load(std::sync::atomic::Ordering::SeqCst);
-        if !at_since {
-            match self.read_floor().await {
-                FloorRead::Allowed(floor) => {
-                    at_since =
-                        wasmkeep_cluster::app_format::floor::in_force(floor) >= removal::SINCE;
-                    if at_since {
-                        self.removals
-                            .floor_read
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                FloorRead::Refused(why) | FloorRead::NoAnswer(why) => return Err(why),
-            }
-        }
+    /// other nodes"): its generation floor, read now, above 0; and that
+    /// floor, which the reclaim of removed actors' local files keeps
+    /// (amendment 25). A removal raises the generation floor to its
+    /// generation before it deletes anything, so a removed actor's empty
+    /// history is never seen beside a floor of 0; an app no removal ever ran
+    /// in (a new bucket under an existing node's data) keeps adopting its
+    /// local databases. `Err`: no answer; nothing is adopted or set aside.
+    pub(crate) async fn reclaim_floor(&self) -> Result<(bool, u64), String> {
         let key = wasmkeep_cluster::generation_floor::key(&self.root);
         let read = tokio::time::timeout(
             self.lease_attempt,
@@ -228,10 +134,7 @@ impl Cluster {
         .map_err(|_| "reading the generation floor: no answer".to_owned())?
         .map_err(|e| e.to_string())?;
         let generation = read.0.generation;
-        Ok(Some((
-            !removal::adopts_local(at_since, generation),
-            generation,
-        )))
+        Ok((!removal::adopts_local(generation), generation))
     }
 
     /// Where a removal of `address` reads and writes.
@@ -294,9 +197,6 @@ impl Cluster {
         mark: Mark,
         version: &wasmkeep_cluster::lease::Version,
     ) -> bool {
-        if !self.records_removed_gate(false).await {
-            return false;
-        }
         // The app deleted or restoring: nothing is finished now.
         if self.fresh_app_epoch_ok().await.is_err() {
             return false;
@@ -860,10 +760,7 @@ impl Cluster {
             .is_ok()
     }
 
-    /// Writes the queued entries, then the queued clears, once the gate
-    /// reads open; a gate read closed drops both (nothing gated is written
-    /// before the finalize, and no entry exists before it), and one not
-    /// read (no answer) puts both back for the next round. Entries first:
+    /// Writes the queued entries, then the queued clears. Entries first:
     /// one this node queued for an earlier hold of an actor is then
     /// cleared by a later hold's clear queued here meanwhile. An entry
     /// whose write fails is put back, unless a clear of this round covers
@@ -888,19 +785,6 @@ impl Cluster {
                 .unwrap_or_else(|p| p.into_inner()),
         );
         if queued.is_empty() && clears.is_empty() {
-            return;
-        }
-        if !self.records_removed_gate(false).await {
-            // Read closed (within its TTL): dropped. Not read: kept.
-            let read = self
-                .removals
-                .gate
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some_and(|(at, open)| !open && at.elapsed() < GATE_TTL);
-            if !read {
-                self.put_back(queued, clears);
-            }
             return;
         }
         let mut again = Vec::new();
@@ -1253,7 +1137,6 @@ mod tests {
         });
         let config = ClusterConfig::over_one_client("n1", "http://n1", Arc::clone(&store) as _);
         let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
-        *c.removals.gate.lock().unwrap() = Some((tokio::time::Instant::now(), true));
         let named = removal::ended_key(&c.root, "c", "long~0123", 7);
         let empty = removal::ended_key(&c.root, "c", "short", 7);
         c.removals.queued.lock().unwrap().extend([

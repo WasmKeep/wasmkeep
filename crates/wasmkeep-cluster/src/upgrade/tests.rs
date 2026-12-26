@@ -47,36 +47,18 @@ fn this_build_has_a_minor_version() {
 }
 
 /// ADR 0046: a version with a `peer-held` class (manifest 9) is refused
-/// beside a live node without `witness` (named, whatever the floor), then
-/// below the floor, then on an app that writes version 1 records, each
-/// naming what to do; accepted once all three hold.
+/// beside a live node without `witness` (named), then on an app that writes
+/// version 1 records, each naming what to do; accepted once both hold.
 #[test]
 fn a_peer_held_deploy_names_what_blocks_it() {
     use crate::app_format::AppFormat;
     let nine = manifest_format(9).unwrap();
-    assert_eq!(nine.since, PEER_HELD_SINCE);
     assert_eq!(nine.since, v(0, 12));
     let every = "take front ends flush rate_limits assets apart recorded-head";
     let new = node("new", "0.12.0", "live", &format!("{every} witness"));
-    let old = node("old", "0.11.0", "live", every);
     let quiet = node("quiet", "0.12.0", "live", every);
     let rh = Ok(AppFormat::RecordedHead);
-    // Beside a 0.11 node: named before the floor, which cannot be 0.12.
-    let e = peer_held(Ok(Some(v(0, 11))), [&new, &old], rh.clone()).unwrap_err();
-    assert_eq!(
-        e,
-        PeerHeldBlocked::Nodes {
-            older: vec!["old (0.11.0)".into()],
-            quiet: vec![],
-        }
-    );
-    let text = e.to_string();
-    assert!(
-        text.contains("old (0.11.0)") && text.contains("Upgrade each to 0.12"),
-        "{text}"
-    );
-    // A node of this version without the word: no cluster listener, or
-    // the word withheld.
+    // A node without the word: no cluster listener, or the word withheld.
     let e = peer_held(Ok(Some(v(0, 12))), [&new, &quiet], rh.clone()).unwrap_err();
     let text = e.to_string();
     assert!(
@@ -85,16 +67,7 @@ fn a_peer_held_deploy_names_what_blocks_it() {
             && text.contains("--no-witness"),
         "{text}"
     );
-    // Every node new, not finalized: the floor and the finalize.
-    for floor in [None, Some(v(0, 11))] {
-        let e = peer_held(Ok(floor), [&new], rh.clone()).unwrap_err();
-        assert!(
-            matches!(e, PeerHeldBlocked::Floor { needs, .. } if needs == v(0, 12)),
-            "{e}"
-        );
-        assert!(e.to_string().contains("cluster upgrade finalize"), "{e}");
-    }
-    // Finalized, version 1 records: `app format --enable`.
+    // Version 1 records: `app format --enable`.
     let e = peer_held(Ok(Some(v(0, 12))), [&new], Ok(AppFormat::Version1)).unwrap_err();
     assert_eq!(e, PeerHeldBlocked::Version1);
     assert!(
@@ -127,39 +100,6 @@ fn a_peer_held_deploy_names_what_blocks_it() {
     assert_eq!(peer_held(Ok(Some(v(0, 13))), [&new], rh), Ok(()));
 }
 
-/// ADR 0032, section 15: manifest 10 has its row, since the version of
-/// the word `connect`, gated on it and the words of manifest 8, never on
-/// `witness`; the `_connection` scope has its own row on the same word.
-#[test]
-fn manifest_10_and_the_connection_scope_have_their_rows() {
-    let ten = manifest_format(10).unwrap();
-    assert_eq!(ten.since, CONNECT_SINCE);
-    assert_eq!(ten.since, v(0, 13));
-    let Rule::Gate(words) = ten.rule else {
-        panic!("manifest 10 is gated");
-    };
-    assert_eq!(words[0], "connect");
-    assert!(!words.contains(&"witness"), "{words:?}");
-    let Rule::Gate(eight) = manifest_format(8).unwrap().rule else {
-        panic!("manifest 8 is gated");
-    };
-    assert_eq!(&words[1..], eight);
-    let scope = format("secrets scope _connection").unwrap();
-    assert_eq!(*scope, CONNECTION_SECRETS);
-    assert_eq!(scope.since, CONNECT_SINCE);
-    assert_eq!(scope.rule, Rule::Gate(&["connect"]));
-}
-
-/// A build without the connector names a release that is still to come,
-/// so a build of that release without it fails here until the name moves.
-#[test]
-fn a_build_without_the_connector_names_a_later_release() {
-    if !CONNECTIONS_BUILT {
-        assert!(CONNECTIONS_RELEASE > this_minor().unwrap());
-    }
-    assert!(CONNECTIONS_RELEASE >= CONNECT_SINCE);
-}
-
 /// ADR 0051, section 9: a build that does not seal state names a release that
 /// is still to come, the one both forms are gated on. Held against the
 /// workspace's version, not `this_minor()`: these tests run as the next minor
@@ -174,161 +114,6 @@ fn a_build_that_does_not_seal_state_names_a_later_release() {
     for form in ["wasmkeep-sealed 1", "wasmkeep-state-key 1"] {
         assert_eq!(format(form).unwrap().since, STATE_SEALING_RELEASE);
     }
-}
-
-/// ADR 0032, section 15: a version with a connection, a set's first
-/// `_connection` entry and an import of the package are refused beside a
-/// live node without `connect` (named, a node of 0.12 and one of 0.13
-/// built without the connector alike, whatever the floor), then by a
-/// `wasmkeep` without the connector (naming the release that carries it),
-/// then below the floor, then on the rest of manifest 10's gate; accepted
-/// once all hold. A node without `witness` does not block.
-#[test]
-fn a_connections_write_names_what_blocks_it() {
-    let every = "take front ends flush rate_limits assets apart recorded-head";
-    let new = node("new", "0.13.0", "live", &format!("{every} witness connect"));
-    let unwitnessed = node("nowit", "0.13.0", "live", &format!("{every} connect"));
-    let old = node("old", "0.12.1", "live", &format!("{every} witness"));
-    let quiet = node("quiet", "0.13.0", "live", &format!("{every} witness"));
-    for what in [
-        ConnectionUse::Deploy,
-        ConnectionUse::Secrets,
-        ConnectionUse::Import,
-    ] {
-        // Beside a 0.12 node: named before the floor, which cannot be 0.13.
-        let e = connections(what, true, "0.13.0", Ok(Some(v(0, 12))), [&new, &old]).unwrap_err();
-        assert_eq!(
-            e,
-            ConnectionsBlocked::Nodes {
-                what,
-                older: vec!["old (0.12.1)".into()],
-                quiet: vec![],
-            }
-        );
-        let text = e.to_string();
-        assert!(
-            text.contains("old (0.12.1)")
-                && text.contains("Upgrade each to 0.13")
-                && text.contains("`connect`"),
-            "{text}"
-        );
-        // A node of 0.13 built without the connector: named, with the
-        // release that carries it.
-        let e = connections(what, true, "0.13.0", Ok(Some(v(0, 13))), [&new, &quiet]).unwrap_err();
-        let text = e.to_string();
-        assert!(
-            text.contains("quiet (0.13.0)")
-                && text.contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
-            "{text}"
-        );
-        // Every node announces it, and this `wasmkeep` lacks the connector.
-        let e = connections(what, false, "0.13.0", Ok(Some(v(0, 13))), [&new]).unwrap_err();
-        assert_eq!(
-            e,
-            ConnectionsBlocked::NotBuilt {
-                what,
-                this: "0.13.0",
-                release: CONNECTIONS_RELEASE,
-            }
-        );
-        assert!(
-            e.to_string()
-                .contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
-            "{e}"
-        );
-        // Every node new, not finalized: the floor and the finalize.
-        for floor in [None, Some(v(0, 12))] {
-            let e = connections(what, true, "0.13.0", Ok(floor), [&new]).unwrap_err();
-            assert!(
-                matches!(e, ConnectionsBlocked::Floor { needs, .. } if needs == v(0, 13)),
-                "{e}"
-            );
-            assert!(e.to_string().contains("cluster upgrade finalize"), "{e}");
-        }
-        assert!(matches!(
-            connections(what, true, "0.13.0", Err(Unknown { len: 2 }), [&new]),
-            Err(ConnectionsBlocked::Gate(Blocked::FloorUnreadable {
-                len: 2
-            }))
-        ));
-        // Finalized: accepted, a node without `witness` included.
-        assert_eq!(
-            connections(
-                what,
-                true,
-                "0.13.0",
-                Ok(Some(v(0, 13))),
-                [&new, &unwitnessed]
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            connections(what, true, "0.14.0", Ok(Some(v(0, 14))), [&new]),
-            Ok(())
-        );
-    }
-    // The rest of the deploy's gate: a word of manifest 8.
-    let apartless = node(
-        "apartless",
-        "0.13.0",
-        "live",
-        "take front ends flush rate_limits assets connect",
-    );
-    assert!(matches!(
-        connections(
-            ConnectionUse::Deploy,
-            true,
-            "0.13.0",
-            Ok(Some(v(0, 13))),
-            [&new, &apartless]
-        ),
-        Err(ConnectionsBlocked::Gate(Blocked::Nodes {
-            word: "apart",
-            ..
-        }))
-    ));
-    // The scope needs `connect` alone.
-    assert_eq!(
-        connections(
-            ConnectionUse::Secrets,
-            true,
-            "0.13.0",
-            Ok(Some(v(0, 13))),
-            [&new, &apartless]
-        ),
-        Ok(())
-    );
-}
-
-/// ADR 0032, section 15: a secrets write is refused only when the set
-/// gains its first `_connection` entry; a set that had one, and a set
-/// without one, are written as before.
-#[test]
-fn only_a_sets_first_connection_entry_is_gated() {
-    let old = node("old", "0.12.1", "live", "take front");
-    let floor = Ok(Some(v(0, 12)));
-    assert_eq!(
-        connection_secrets(false, false, false, "0.13.0", floor.clone(), [&old]),
-        Ok(())
-    );
-    assert_eq!(
-        connection_secrets(true, true, false, "0.13.0", floor.clone(), [&old]),
-        Ok(())
-    );
-    assert!(matches!(
-        connection_secrets(false, true, true, "0.13.0", floor, [&old]),
-        Err(ConnectionsBlocked::Nodes {
-            what: ConnectionUse::Secrets,
-            ..
-        })
-    ));
-    assert!(matches!(
-        connection_secrets(false, true, false, "0.13.0", Ok(Some(v(0, 13))), []),
-        Err(ConnectionsBlocked::NotBuilt {
-            what: ConnectionUse::Secrets,
-            ..
-        })
-    ));
 }
 
 /// ADR 0043, section 5: a node of N beside N-2, N-1, N, N+1 and N+2,
@@ -423,97 +208,6 @@ fn a_refusal_beside_a_live_node_of_this_version_names_finalize() {
     // Where the start passes, it still passes.
     assert!(floor_from_below(Some(v(0, 9)), v(0, 10), true, &["a"]).is_ok());
     assert!(floor_from_below(None, v(0, 10), false, &["a"]).is_ok());
-}
-
-/// Section 5, "A skipped minor version": with no floor record, the
-/// registered leases say what last ran the app. A node of N starts when
-/// one of them names N-1 or later, and its own earlier lease does not
-/// name less; a stopped node's stale lease beside those is no skip.
-#[test]
-fn a_skipped_minor_version_is_refused_by_the_leases_left() {
-    let stopped = |id: &str, version: &str| node(id, version, "released", "take");
-    let check = |this: Minor, id: &str, nodes: &[NodeInfo]| skipped_minor(None, this, id, nodes);
-    let nine = v(0, 9);
-
-    // Every node stopped on 0.7, one fenced: refused, naming the newest.
-    let old = [
-        stopped("a", "0.7.4"),
-        node("b", "0.7.5", "fenced", "take"),
-        stopped("c", "0.6.0"),
-    ];
-    let why = check(nine, "d", &old).unwrap_err();
-    assert!(
-        why.contains("node `b` last ran `0.7.5`")
-            && why.contains("no registered node of this app ran 0.8")
-            && why.contains("this binary is 0.9")
-            && why.contains("install the last release of 0.8 on every node")
-            && !why.contains("cluster forget"),
-        "{why}"
-    );
-    // Restarted in place under one of their ids: refused too.
-    assert!(check(nine, "a", &old).is_err());
-    assert!(check(nine, "b", &old).is_err());
-
-    // Stopped on 0.8, any patch, or already on 0.9 or later: allowed.
-    for version in ["0.8.0", "0.8.1", "0.9.0", "0.10.0"] {
-        let nodes = [stopped("a", version), stopped("b", version)];
-        assert!(check(nine, "a", &nodes).is_ok(), "{version}");
-        assert!(check(nine, "c", &nodes).is_ok(), "{version}");
-    }
-    // A fresh app, and one whose leases were all forgotten.
-    assert!(check(nine, "a", &[]).is_ok());
-
-    // A lease a retired node left on 0.7 beside nodes that ran 0.8.
-    let mixed = [stopped("gone", "0.7.4"), stopped("b", "0.8.1")];
-    assert!(check(nine, "a", &mixed).is_ok());
-    assert!(check(nine, "b", &mixed).is_ok());
-    // This node's own earlier lease, released on 0.7: stopped, and
-    // restarted over a minor. The ways out are this node's, not "every
-    // node", and `cluster forget` removes a released lease.
-    let why = check(nine, "gone", &mixed).unwrap_err();
-    assert!(
-        why.contains("node `gone` last ran `0.7.4`")
-            && why.contains("this node did not run 0.8")
-            && why.contains("Install the last release of 0.8 on this node and start it once")
-            && why.contains("under a new node id")
-            && why.contains("`wasmkeep cluster forget gone`")
-            && !why.contains("every node"),
-        "{why}"
-    );
-    // Fenced on 0.7 (it crashed; no command removes a fenced lease) and
-    // replaced under its id once the others ran 0.8: it starts. With no
-    // node that ran 0.8, the app is what is refused.
-    let crashed = [
-        node("gone", "0.7.4", "fenced", "take"),
-        stopped("b", "0.9.0"),
-    ];
-    assert!(check(nine, "gone", &crashed).is_ok());
-    assert_eq!(
-        ran_below_previous(nine, &crashed)
-            .iter()
-            .map(|n| n.id.as_str())
-            .collect::<Vec<_>>(),
-        ["gone"]
-    );
-    assert!(ran_below_previous(nine, &crashed[1..]).is_empty());
-    let why = check(nine, "gone", &crashed[..1]).unwrap_err();
-    assert!(
-        why.contains("no registered node of this app ran 0.8"),
-        "{why}"
-    );
-
-    // A version line that does not parse is older than any version.
-    let why = check(nine, "a", &[stopped("x", "nine")]).unwrap_err();
-    assert!(why.contains("cannot read (`nine`"), "{why}");
-    // With a floor record, the floor answers; and so it does above 0.9,
-    // where no record already refuses (`floor_from_below`).
-    assert!(skipped_minor(Some(nine), nine, "d", &old).is_ok());
-    assert!(skipped_minor(Some(v(0, 8)), nine, "d", &old).is_ok());
-    assert!(floor_from_below(None, v(0, 10), true, &[]).is_err());
-    // The first minor of a major version has none before it here.
-    assert!(check(v(1, 0), "d", &old).is_ok());
-    // Another major version below.
-    assert!(check(v(1, 1), "d", &[stopped("a", "0.12.0")]).is_err());
 }
 
 /// Section 2: a gated format needs both halves, the floor and every live
@@ -1313,113 +1007,167 @@ mod bucket {
     }
 
     /// Section 3: an app that never ran is born finalized at its first
-    /// node's version; a second writer finds the floor.
+    /// writer's version, whatever floor below 0.19 an older version left it;
+    /// a second writer finds the floor.
     #[tokio::test]
     async fn a_fresh_app_is_born_finalized() {
-        let b = bucket();
-        // Another app's node, deploy and state do not make this one old
-        // (a live older node of it would hold the floor down: below).
-        b.put_body(
-            "nodes/x",
-            node_body_of("acme/blog", "x", "0.8.1", "released", "take"),
-        )
-        .await
-        .unwrap();
-        b.put_body("apps/acme/shop2/current", b"v 1 3\n".to_vec())
-            .await
-            .unwrap();
-        // Secrets set before the first deploy, the uploads of a deploy
-        // that never finished, and for a node the deploy itself: with
-        // `serve --app` a node always starts after one.
-        for key in [
-            "apps/acme/shop/secrets/current",
-            "apps/acme/shop/0123456789abcdef/manifest",
-            "apps/acme/shop/current",
-        ] {
-            b.put_body(key, b"x".to_vec()).await.unwrap();
-        }
-        b.put_body("state/acme/blog/owners/c/n", b"x".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(
-            born(&b, FirstWriter::Node("a"), v(0, 9)).await,
-            Ok(Born::Created(v(0, 9)))
-        );
-        assert_eq!(floor_of(&b).await, Some(v(0, 9)));
-        assert_eq!(
-            born(&b, FirstWriter::Node("b"), v(0, 10)).await,
-            Ok(Born::HasFloor)
-        );
-        assert_eq!(floor_of(&b).await, Some(v(0, 9)), "never raised here");
-    }
-
-    /// ADR 0043, "Not settled" 8, as decided: "no node registered" is not
-    /// proof of a fresh app. One whose node leases were all removed with
-    /// `cluster forget` still has its state, and gets no floor: its way
-    /// back ends only with a `finalize`. Nor is a node restarted in place
-    /// on a newer binary the first node of a new app.
-    #[tokio::test]
-    async fn a_forgotten_app_is_not_born_finalized() {
-        for (key, why) in [
-            ("apps/acme/shop/deleted", "it was deleted"),
-            ("state/acme/shop/owners/room/lobby", "it has state"),
-            (
-                "state/acme/shop/actors/room/lobby/wal/0000000000000001",
-                "it has state",
-            ),
-        ] {
-            for by in [FirstWriter::Node("a"), FirstWriter::Deploy] {
+        for by in [FirstWriter::Node("a"), FirstWriter::Deploy] {
+            for left in [None, Some(v(0, 9)), Some(v(0, 18))] {
                 let b = bucket();
-                b.put_body(key, b"x".to_vec()).await.unwrap();
+                if let Some(left) = left {
+                    b.put_body("formats/acme/shop/floor", floor::encode(left))
+                        .await
+                        .unwrap();
+                }
+                // Another app's node, deploy and state do not make this one
+                // old (a live older node of it would hold the floor down:
+                // below). Nor do secrets set before the first deploy, the
+                // uploads of a deploy that never finished, and a deploy.
+                b.put_body(
+                    "nodes/x",
+                    node_body_of("acme/blog", "x", "0.18.1", "released", "take"),
+                )
+                .await
+                .unwrap();
+                for key in [
+                    "apps/acme/shop2/current",
+                    "state/acme/blog/owners/c/n",
+                    "apps/acme/shop/secrets/current",
+                    "apps/acme/shop/0123456789abcdef/manifest",
+                    "apps/acme/shop/current",
+                ] {
+                    b.put_body(key, b"x".to_vec()).await.unwrap();
+                }
                 assert_eq!(
-                    born(&b, by, v(0, 9)).await,
-                    Ok(Born::NotFresh(why)),
-                    "{key} {by:?}"
+                    born(&b, by, v(0, 20)).await,
+                    Ok(Born::Created(v(0, 20))),
+                    "{by:?} {left:?}"
                 );
-                assert_eq!(floor_of(&b).await, None, "{key}");
+                assert_eq!(floor_of(&b).await, Some(v(0, 20)));
+                assert_eq!(
+                    born(&b, FirstWriter::Node("b"), v(0, 21)).await,
+                    Ok(Born::HasFloor)
+                );
+                assert_eq!(floor_of(&b).await, Some(v(0, 20)), "never raised here");
             }
         }
-        // A deploy: the app ran, for a deploy; a node ignores it.
+        // A record this version cannot read is left to its reader; one that
+        // says that the app was encrypted goes on saying it.
         let b = bucket();
-        b.put_body("apps/acme/shop/current", b"x".to_vec())
+        let key = "formats/acme/shop/floor";
+        b.put_body(key, b"9\n".to_vec()).await.unwrap();
+        let junk = born(&b, FirstWriter::Deploy, v(0, 20)).await;
+        assert_eq!(junk, Ok(Born::HasFloor));
+        let record = |floor| floor::Record {
+            floor,
+            sealed: true,
+        };
+        b.put_body(key, floor::encode_record(record(v(0, 18))))
             .await
             .unwrap();
+        born(&b, FirstWriter::Deploy, v(0, 20)).await.unwrap();
+        let (body, _) = b.get(key).await.unwrap().unwrap();
         assert_eq!(
-            born(&b, FirstWriter::Deploy, v(0, 9)).await,
-            Ok(Born::NotFresh("it has a deploy"))
+            floor::decode_record(Some(&body)),
+            Ok(Some(record(v(0, 20))))
         );
-        // A registered node, live or not.
-        let b = bucket();
-        put(&b, "a", "0.8.1", "released").await;
-        for by in [FirstWriter::Node("b"), FirstWriter::Deploy] {
-            assert_eq!(
-                born(&b, by, v(0, 9)).await,
-                Ok(Born::NotFresh("a node is registered for it"))
-            );
+    }
+
+    /// Section 5: an app below 0.19 with state or a registered node is not
+    /// taken over, by nobody; and nothing is written. "No node registered" is
+    /// no proof of a fresh app ("Not settled" 8): one whose node leases were
+    /// all removed with `cluster forget` still has its state. Nor is a node
+    /// restarted in place on a newer binary the first node of a new app.
+    #[tokio::test]
+    async fn an_app_below_the_oldest_floor_is_not_taken_over() {
+        const FENCED: &str = "wasmkeep-node 3\nfenced beef\n1\na\nhttp://a\n0.17.0\nacme/shop\n\n\nserving\n\ntake\n";
+        for left in [None, Some(v(0, 9)), Some(v(0, 17)), Some(v(0, 18))] {
+            for (key, body, says) in [
+                (
+                    "state/acme/shop/owners/room/lobby",
+                    "x",
+                    "actors in the bucket",
+                ),
+                (
+                    "state/acme/shop/actors/room/lobby/wal/0000000000000001",
+                    "x",
+                    "actors in the bucket",
+                ),
+                // A registered node, live or not; its own earlier lease at an
+                // older version; an object that does not decode, which cannot
+                // be shown to belong to another app.
+                ("nodes/a", FENCED, "registered nodes (a;"),
+                ("nodes/z", "wasmkeep-node 4\n", "cannot read (nodes/z)"),
+            ] {
+                for by in [
+                    FirstWriter::Node("a"),
+                    FirstWriter::Node("b"),
+                    FirstWriter::Deploy,
+                ] {
+                    let b = bucket();
+                    b.put_body(key, body.into()).await.unwrap();
+                    if let Some(left) = left {
+                        b.put_body("formats/acme/shop/floor", floor::encode(left))
+                            .await
+                            .unwrap();
+                    }
+                    let Ok(Born::TooOld(why)) = born(&b, by, v(0, 20)).await else {
+                        panic!("{key} {by:?} {left:?}");
+                    };
+                    let at = left.map_or("not set".into(), |f| f.to_string());
+                    // 0.19 refuses a floor below 0.18 beside a registered node.
+                    let how = if key == "nodes/a" && left != Some(v(0, 18)) {
+                        "Go through each minor version in turn, up to 0.19"
+                    } else {
+                        "Start it once on 0.19"
+                    };
+                    assert!(
+                        why.contains(says)
+                            && why.contains(&format!("upgrade floor is {at} "))
+                            && why.contains(how)
+                            && why.contains("cluster upgrade finalize"),
+                        "{why}"
+                    );
+                    assert_eq!(floor_of(&b).await, left, "{key}");
+                    // At 0.19 the same app is any app.
+                    let old = too_old(&b, "acme", "shop", Some(v(0, 19))).await;
+                    assert_eq!(old.unwrap().too_old, None);
+                }
+            }
         }
-        // Its own earlier lease at an older version: restarted in place
-        // from 0.8.1 to 0.9, it creates no floor.
-        assert_eq!(
-            born(&b, FirstWriter::Node("a"), v(0, 9)).await,
-            Ok(Born::NotFresh("a node is registered for it"))
-        );
-        assert_eq!(floor_of(&b).await, None);
-        // At its own version, its earlier lease is only its own.
+        // Served by 0.19 and never finalized: finalize alone is left to do.
         let b = bucket();
-        put(&b, "a", "0.9.1", "released").await;
-        assert_eq!(
-            born(&b, FirstWriter::Node("a"), v(0, 9)).await,
-            Ok(Born::Created(v(0, 9)))
-        );
-        // An object under nodes/ that does not decode: it cannot be shown
-        // to belong to another app.
+        b.put_body("nodes/a", FENCED.replace("0.17.0", "0.19.1").into())
+            .await
+            .unwrap();
+        let old = too_old(&b, "acme", "shop", Some(v(0, 9))).await.unwrap();
+        let why = old.too_old.unwrap();
+        assert!(why.contains("A node of 0.19 has served it: run"), "{why}");
+        // A deleted app: its tombstone answers.
         let b = bucket();
-        b.put_body("nodes/z", b"wasmkeep-node 4\n".to_vec())
+        b.put_body("apps/acme/shop/deleted", b"x".to_vec())
             .await
             .unwrap();
         assert_eq!(
-            born(&b, FirstWriter::Node("a"), v(0, 9)).await,
-            Ok(Born::NotFresh("a node is registered for it"))
+            born(&b, FirstWriter::Deploy, v(0, 20)).await,
+            Ok(Born::Deleted)
+        );
+        // What is under a node's own id and does not decode is its start
+        // check's to watch.
+        let b = bucket();
+        b.put_body("nodes/a", b"wasmkeep-node 4\n".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            born(&b, FirstWriter::Node("a"), v(0, 20)).await,
+            Ok(Born::Created(v(0, 20)))
+        );
+        // At its own version, a node's earlier lease is only its own.
+        let b = bucket();
+        put(&b, "a", "0.20.1", "released").await;
+        assert_eq!(
+            born(&b, FirstWriter::Node("a"), v(0, 20)).await,
+            Ok(Born::Created(v(0, 20)))
         );
         // An operator's fence over no object names no node.
         let b = bucket();
@@ -1430,227 +1178,129 @@ mod bucket {
         };
         b.put_body("nodes/f", fence.encode()).await.unwrap();
         assert_eq!(
-            born(&b, FirstWriter::Node("a"), v(0, 9)).await,
-            Ok(Born::Created(v(0, 9)))
+            born(&b, FirstWriter::Node("a"), v(0, 20)).await,
+            Ok(Born::Created(v(0, 20)))
         );
     }
 
-    /// Section 3: the first deploy of a fresh app must not shut the
-    /// prefix's live nodes out of it. It creates the lower of its own
-    /// version and the lowest live version under the prefix (of every
-    /// app: the new app has no node yet), and nothing when that is not
-    /// above what no record means or a live version does not parse. A
-    /// node that starts later creates the floor the deploy left out.
+    /// The floor is read before the nodes and the state: an app whose first node
+    /// raised it in between, then wrote its lease and an actor, is not taken for
+    /// an old one.
     #[tokio::test]
-    async fn a_first_deploy_never_shuts_out_the_live_nodes() {
-        let lower = async |cli: Minor, versions: &[&str]| {
+    async fn an_app_born_while_it_is_looked_at_is_not_too_old() {
+        let b = bucket();
+        put(&b, "first", "0.20.0", "live").await;
+        b.put_body("state/acme/shop/owners/room/lobby", b"x".to_vec())
+            .await
+            .unwrap();
+        let listed = list_nodes(&b).await.unwrap();
+        let looked = async || holds(&b, "acme/shop", None, &listed, None).await.unwrap();
+        assert!(looked().await.too_old.is_some());
+        b.put_body("formats/acme/shop/floor", floor::encode(v(0, 20)))
+            .await
+            .unwrap();
+        let born = Age {
+            floor: Some(v(0, 20)),
+            too_old: None,
+        };
+        assert_eq!(looked().await, born, "with the floor it has now");
+    }
+
+    /// Section 3: the first writer of a fresh app must not shut the prefix's
+    /// live nodes out of it. It gives the app the lower of its own version and
+    /// the lowest live version under the prefix (of every app: the new app has
+    /// no node yet), and never one below the oldest floor.
+    #[tokio::test]
+    async fn a_first_writer_shuts_out_no_live_node_this_version_runs_beside() {
+        for (own, versions, want) in [
+            // No node live under the prefix: the writer's own version.
+            (v(0, 21), &[][..], v(0, 21)),
+            // Nodes one minor version behind it: their version.
+            (v(0, 21), &["0.20.0", "0.21.0", "0.20.3"], v(0, 20)),
+            // Nodes ahead of it: its own.
+            (v(0, 20), &["0.21.0"], v(0, 20)),
+            // Below the oldest floor, or not to be compared: the oldest.
+            (v(0, 20), &["0.18.6", "0.20.0"], v(0, 19)),
+            (v(0, 20), &["nine"], v(0, 19)),
+        ] {
             let b = bucket();
             for (i, version) in versions.iter().enumerate() {
+                let id = format!("n{i}");
                 b.put_body(
-                    &format!("nodes/n{i}"),
-                    node_body_of("acme/blog", &format!("n{i}"), version, "live", "take"),
+                    &format!("nodes/{id}"),
+                    node_body_of("acme/blog", &id, version, "live", "take"),
                 )
                 .await
                 .unwrap();
             }
-            let got = born(&b, FirstWriter::Deploy, cli).await.unwrap();
-            (got, floor_of(&b).await, b)
-        };
-        // No node live under the prefix: the CLI's own version.
-        let (got, floor, _) = lower(v(0, 9), &[]).await;
-        assert_eq!((got, floor), (Born::Created(v(0, 9)), Some(v(0, 9))));
-        // Nodes one minor version behind the CLI: their version.
-        let (got, floor, _) = lower(v(0, 10), &["0.9.0", "0.10.0", "0.9.3"]).await;
-        assert_eq!((got, floor), (Born::Created(v(0, 9)), Some(v(0, 9))));
-        // Nodes ahead of the CLI: the CLI's.
-        let (got, floor, _) = lower(v(0, 9), &["0.10.0"]).await;
-        assert_eq!((got, floor), (Born::Created(v(0, 9)), Some(v(0, 9))));
-        // Nodes of 0.8.1 under a 0.9 CLI: 0.8 is what no record means,
-        // so nothing is written, and those nodes start into the new app.
-        let (got, floor, b) = lower(v(0, 9), &["0.9.0", "0.8.1"]).await;
-        assert!(matches!(got, Born::NotFresh(_)), "{got:?}");
-        assert_eq!(floor, None);
-        // The deploy lands. Once the 0.8.1 node is gone, the first node
-        // of the app, of 0.9, creates the floor the deploy left out,
-        // whatever the deploy.
-        b.put_body("apps/acme/shop/current", b"x".to_vec())
+            // A stopped node of an old version is not live: it does not count.
+            b.put_body(
+                "nodes/gone",
+                node_body_of("acme/blog", "gone", "0.18.1", "released", "take"),
+            )
             .await
             .unwrap();
-        b.put_body(
-            "nodes/n1",
-            node_body_of("acme/blog", "n1", "0.9.0", "live", "take"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            born(&b, FirstWriter::Node("s1"), v(0, 9)).await,
-            Ok(Born::Created(v(0, 9)))
-        );
-        // The scenario of the review, whole: nodes of 0.8.1 serve another
-        // app; a 0.9 `wasmkeep` deploys a new app (no floor, rightly);
-        // the first node restarted for it runs 0.9. It must not create a
-        // floor above the lowest live version, or the 0.8.1 nodes still
-        // to be moved to the new app would be shut out for good.
-        let (got, floor, b) = lower(v(0, 9), &["0.8.1", "0.8.1"]).await;
-        assert!(matches!(got, Born::NotFresh(_)), "{got:?}");
-        assert_eq!(floor, None);
-        b.put_body("apps/acme/shop/current", b"x".to_vec())
-            .await
-            .unwrap();
-        let first = born(&b, FirstWriter::Node("s1"), v(0, 9)).await.unwrap();
-        assert!(matches!(first, Born::NotFresh(_)), "{first:?}");
-        assert_eq!(floor_of(&b).await, None, "no floor above 0.8");
-        // Its own live lease (a restart within the horizon) is not
-        // another node; the 0.8.1 nodes still are.
-        put(&b, "s1", "0.9.0", "live").await;
-        let again = born(&b, FirstWriter::Node("s1"), v(0, 9)).await.unwrap();
-        assert!(matches!(again, Born::NotFresh(_)), "{again:?}");
-        // One version later, beside nodes of 0.9: the floor is 0.9, not
-        // the starting node's 0.10.
-        let (_, _, b) = lower(v(0, 10), &["0.8.1"]).await;
-        b.put_body(
-            "nodes/n0",
-            node_body_of("acme/blog", "n0", "0.9.0", "live", "take"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            born(&b, FirstWriter::Node("s1"), v(0, 10)).await,
-            Ok(Born::Created(v(0, 9)))
-        );
-        assert_eq!(floor_of(&b).await, Some(v(0, 9)));
-        // A live version that does not parse: nothing.
-        let (got, floor, _) = lower(v(0, 10), &["0.9.0", "nine"]).await;
-        assert!(matches!(got, Born::NotFresh(_)), "{got:?}");
-        assert_eq!(floor, None);
-        // A stopped node of an old version is not live: it does not count.
-        let b = bucket();
-        b.put_body(
-            "nodes/gone",
-            node_body_of("acme/blog", "gone", "0.8.1", "released", "take"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            born(&b, FirstWriter::Deploy, v(0, 9)).await,
-            Ok(Born::Created(v(0, 9)))
-        );
-
-        // The rule alone.
-        let at = |version: &str| live("n", version);
-        assert_eq!(deploy_floor(v(0, 8), []), Some(v(0, 8)));
-        assert_eq!(deploy_floor(v(0, 8), [&at("0.8.1")]), None);
-        assert_eq!(deploy_floor(v(0, 9), [&at("0.8.1")]), None);
-        assert_eq!(
-            deploy_floor(v(0, 11), [&at("0.10.0"), &at("0.9.0")]),
-            Some(v(0, 9))
-        );
-        assert_eq!(deploy_floor(v(0, 9), [&at("0.10.0")]), Some(v(0, 9)));
-        assert_eq!(deploy_floor(v(0, 10), [&at("0.10.0"), &at("")]), None);
+            for by in [FirstWriter::Deploy, FirstWriter::Node("s1")] {
+                assert_eq!(born(&b, by, own).await, Ok(Born::Created(want)));
+                assert_eq!(floor_of(&b).await, Some(want), "{versions:?}");
+                b.delete("formats/acme/shop/floor").await.unwrap();
+            }
+        }
     }
 
-    /// Section 3, "A restore": the target ends on the higher of its floor
-    /// and the backup's, whatever the nodes of other apps under the
-    /// prefix run, and never from a `wasmkeep` older than the backup's
-    /// floor; a backup without a floor writes one only for a manifest
-    /// that needs it, as a first deploy would.
+    /// Section 3, "A restore": the target ends on the higher of its floor and
+    /// the backup's, whatever the nodes of other apps under the prefix run,
+    /// never from a `wasmkeep` older than the backup's floor, and never below
+    /// the oldest floor.
     #[test]
-    fn a_restore_keeps_the_higher_floor_and_is_never_below_the_backups() {
-        use RestoreFloor::{CreateIfNew, Keep, Raise};
-        let at = |version: &str| live("n", version);
-        let eight = manifest_format(8).unwrap();
+    fn a_restore_ends_on_the_higher_floor_and_on_the_oldest_at_least() {
         let none: [&NodeInfo; 0] = [];
-        let plan = |this, existing, archived, needs, live: &[&NodeInfo]| {
-            restore_floor(this, Ok(existing), archived, needs, live.iter().copied())
+        let at = |version: &str| live("n", version);
+        let plan = |existing, archived, live: &[&NodeInfo]| {
+            restore_floor(v(0, 21), Ok(existing), archived, live.iter().copied())
         };
-        // No floor anywhere, nothing that needs one: as before 0.9.
-        assert_eq!(plan(v(0, 9), None, None, None, &none), Ok(Keep));
-        assert_eq!(
-            plan(
-                v(0, 9),
-                None,
-                None,
-                Some(manifest_format(7).unwrap()),
-                &none
-            ),
-            Ok(Keep)
-        );
-        assert_eq!(plan(v(0, 9), None, None, None, &[&at("0.8.1")]), Ok(Keep));
-        // The backup's floor, whatever the restoring version above it.
-        for this in [v(0, 9), v(0, 10)] {
-            assert_eq!(
-                plan(this, None, Some(v(0, 9)), Some(eight), &none),
-                Ok(Raise(v(0, 9)))
-            );
+        let old = [None, Some(v(0, 9)), Some(v(0, 18))];
+        for archived in old {
+            for existing in old {
+                // Both too low: the floor of a first deploy.
+                let to = |live: &[&NodeInfo]| plan(existing, archived, live);
+                assert_eq!(to(&none), Ok(Some(v(0, 21))));
+                assert_eq!(to(&[&at("0.20.1")]), Ok(Some(v(0, 20))));
+                assert_eq!(to(&[&at("0.18.6")]), Ok(Some(v(0, 19))));
+                assert_eq!(to(&[&at("junk")]), Ok(Some(v(0, 19))));
+            }
+            // The target's is enough: nothing to write.
+            assert_eq!(plan(Some(v(0, 19)), archived, &none), Ok(None));
+        }
+        // The backup's, not this version's, whatever nodes are live.
+        for existing in old {
+            let to = plan(existing, Some(v(0, 20)), &[&at("0.18.6")]);
+            assert_eq!(to, Ok(Some(v(0, 20))));
         }
         assert_eq!(
-            plan(v(0, 9), Some(v(0, 8)), Some(v(0, 9)), None, &[&at("0.9.3")]),
-            Ok(Raise(v(0, 9)))
+            plan(Some(v(0, 19)), Some(v(0, 20)), &none),
+            Ok(Some(v(0, 20)))
         );
-        // The higher of the two: the target's is kept when it is.
-        for existing in [v(0, 9), v(0, 10)] {
-            assert_eq!(
-                plan(
-                    v(0, 10),
-                    Some(existing),
-                    Some(v(0, 9)),
-                    Some(eight),
-                    &[&at("0.8.1")]
-                ),
-                Ok(Keep),
-                "nothing to write, so no live node is asked"
-            );
-        }
-        // The floor is the app's: raised whatever the nodes of other apps
-        // under the prefix run. Those it keeps out of the app are named.
-        let blog =
-            NodeInfo::decode(&node_body_of("acme/blog", "x", "0.8.1", "live", "take")).unwrap();
-        let junk =
-            NodeInfo::decode(&node_body_of("acme/blog", "y", "junk", "live", "take")).unwrap();
-        let own = at("0.8.1");
-        let new =
-            NodeInfo::decode(&node_body_of("acme/blog", "z", "0.9.0", "live", "take")).unwrap();
-        assert_eq!(
-            plan(v(0, 9), None, Some(v(0, 9)), None, &[&blog, &junk]),
-            Ok(Raise(v(0, 9)))
-        );
-        assert_eq!(
-            shut_out(v(0, 9), "acme/shop", [&blog, &junk, &own, &new]),
-            ["x (acme/blog, 0.8.1)", "y (acme/blog, junk)"]
-        );
+        assert_eq!(plan(Some(v(0, 21)), Some(v(0, 20)), &none), Ok(None));
         // Never above the `wasmkeep` that restores.
-        let e = plan(v(0, 8), None, Some(v(0, 9)), None, &none).unwrap_err();
+        let e = plan(None, Some(v(0, 22)), &none).unwrap_err();
         assert!(e.contains("older than the app in the backup"), "{e}");
-        // No floor in the backup, and a manifest that needs one.
-        assert_eq!(
-            plan(v(0, 9), None, None, Some(eight), &none),
-            Ok(CreateIfNew(v(0, 9)))
-        );
-        assert_eq!(
-            plan(v(0, 10), None, None, Some(eight), &[&at("0.9.0")]),
-            Ok(CreateIfNew(v(0, 9)))
-        );
-        assert_eq!(
-            plan(v(0, 9), Some(v(0, 9)), None, Some(eight), &none),
-            Ok(Keep)
-        );
-        let e = plan(v(0, 9), None, None, Some(eight), &[&at("0.8.1")]).unwrap_err();
-        assert!(e.contains("n (acme/shop, 0.8.1)"), "{e}");
-        let e = plan(v(0, 8), None, None, Some(eight), &none).unwrap_err();
-        assert!(e.contains("this `wasmkeep` is 0.8"), "{e}");
-        // A floor that exists and is too low is not the restore's to raise.
-        let e = plan(v(0, 9), Some(v(0, 8)), None, Some(eight), &none).unwrap_err();
-        assert!(e.contains("cluster upgrade finalize"), "{e}");
         // Unreadable: nothing is planned.
-        let e = restore_floor(
-            v(0, 9),
-            Err(floor::Unknown { len: 3 }),
-            Some(v(0, 9)),
-            None,
-            none,
-        )
-        .unwrap_err();
+        let e = restore_floor(v(0, 21), Err(floor::Unknown { len: 3 }), None, none).unwrap_err();
         assert!(e.contains("unreadable (3 bytes)"), "{e}");
+        // The nodes that the floor keeps out of the app are named.
+        let other = |id: &str, version: &str| {
+            NodeInfo::decode(&node_body_of("acme/blog", id, version, "live", "take")).unwrap()
+        };
+        let (blog, junk, new) = (
+            other("x", "0.18.6"),
+            other("y", "junk"),
+            other("z", "0.19.0"),
+        );
+        assert_eq!(
+            shut_out(v(0, 19), "acme/shop", [&blog, &junk, &at("0.18.6"), &new]),
+            ["x (acme/blog, 0.18.6)", "y (acme/blog, junk)"]
+        );
     }
 
     /// The restore's write: conditional and only upward. Its listing,
@@ -1952,7 +1602,7 @@ fn a_later_header_is_never_read_as_a_known_one() {
         moment: None,
     };
     type Reads = fn(&[u8]) -> bool;
-    let cases: [(&str, Vec<u8>, Reads); 13] = [
+    let cases: [(&str, Vec<u8>, Reads); 11] = [
         (
             "wasmkeep-node-forgotten 1",
             crate::node_lease::encode_forgotten(42),
@@ -1987,12 +1637,6 @@ fn a_later_header_is_never_read_as_a_known_one() {
             b"wasmkeep-blob-sweep 1\npending\n6e340b9cffb37a98\nn\n".to_vec(),
             |b| crate::blob_sweep::Record::decode(b).is_some(),
         ),
-        ("wasmkeep-restore 1", renumbered(&request.encode(), "1"), |b| {
-            Request::is_earlier(b)
-        }),
-        ("wasmkeep-restore 2", renumbered(&request.encode(), "2"), |b| {
-            Request::is_earlier(b)
-        }),
         ("wasmkeep-restore 3", request.encode(), |b| {
             Request::decode(b).is_some()
         }),
@@ -2102,103 +1746,6 @@ mod forgotten {
         b.delete("nodes/a").await.unwrap();
         assert!(!list_nodes(&b).await.unwrap().registered("acme/blog", "n"));
     }
-
-    /// The mark is written only where every node that can start knows it:
-    /// the app's floor at 0.9 or later, and no live node of the app
-    /// older. Before the finalize, `forget` deletes as it did.
-    #[tokio::test]
-    async fn the_forgotten_mark_waits_for_the_finalize() {
-        let b = bucket();
-        put(&b, "nodes/a", node_body("a", "0.9.0", "live", "take")).await;
-        put(
-            &b,
-            "nodes/gone",
-            node_body("gone", "0.9.0", "released", "take"),
-        )
-        .await;
-        let gate = async || forget_gate(&b, "acme/shop", NOW, HORIZON).await.unwrap();
-        // No floor record: 0.8, a node of 0.8.1 may still start.
-        let blocked = gate().await.unwrap_err();
-        assert_eq!(
-            blocked,
-            Blocked::Floor {
-                format: "wasmkeep-node-forgotten 1",
-                needs: v(0, 9),
-                floor: v(0, 8),
-            }
-        );
-        assert!(blocked.to_string().contains("cluster upgrade finalize"));
-        // Finalized at 0.9: allowed.
-        floor::raise(&b, "formats/acme/shop/floor", v(0, 9))
-            .await
-            .unwrap();
-        assert_eq!(gate().await, Ok(()));
-        // A live node of the app that passed its floor read before the
-        // finalize: not while it is live.
-        put(&b, "nodes/old", node_body("old", "0.8.1", "live", "take")).await;
-        assert!(matches!(
-            gate().await,
-            Err(Blocked::OlderNodes { nodes, .. }) if nodes == ["old (0.8.1)"]
-        ));
-        // Stopped, it no longer blocks; another app's older node never did.
-        put(
-            &b,
-            "nodes/old",
-            node_body("old", "0.8.1", "released", "take"),
-        )
-        .await;
-        put(
-            &b,
-            "nodes/other",
-            node_body_of("acme/blog", "other", "0.8.1", "live", "take"),
-        )
-        .await;
-        assert_eq!(gate().await, Ok(()));
-        // An unreadable floor: no mark.
-        put(&b, "formats/acme/shop/floor", b"junk".to_vec()).await;
-        assert_eq!(gate().await, Err(Blocked::FloorUnreadable { len: 4 }));
-        // An app nobody finalized, on the same prefix: its own floor.
-        assert!(matches!(
-            forget_gate(&b, "acme/blog", NOW, HORIZON).await.unwrap(),
-            Err(Blocked::Floor { .. })
-        ));
-    }
-}
-
-/// ADR 0045, section 5: the generation floor is written only at the floor
-/// 0.10, with every live node at 0.10 or later announcing `genfloor`.
-#[test]
-fn the_generation_floor_is_gated_on_the_floor_and_genfloor() {
-    let row = format("wasmkeep-generation-floor 1").unwrap();
-    assert_eq!(*row, GENERATION_FLOOR);
-    let new = node("a", "0.10.0", "live", "take genfloor");
-    let blind = node("b", "0.10.0", "live", "take");
-    let old = node("c", "0.9.0", "live", "take genfloor");
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 9))), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        gate(row, Ok(None), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 10))), [&new, &blind]),
-        Err(Blocked::Nodes { word: "genfloor", ref nodes, .. }) if nodes == &["b".to_owned()]
-    ));
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 10))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    assert!(matches!(
-        gate(row, Err(Unknown { len: 3 }), [&new]),
-        Err(Blocked::FloorUnreadable { len: 3 })
-    ));
-    assert_eq!(gate(row, Ok(Some(v(0, 10))), [&new]), Ok(()));
-    assert_eq!(
-        gate(row, Ok(Some(v(0, 10))), std::iter::empty::<&NodeInfo>()),
-        Ok(())
-    );
 }
 
 /// Ownership record version 3 (ADR 0046): written only once the app's
@@ -2255,461 +1802,4 @@ fn witness_calls_require_the_floor_and_every_live_nodes_word() {
     let local = format("wasmkeep-witness-store 1").unwrap();
     assert_eq!(local.rule, Rule::Local);
     assert_eq!(local.since, v(0, 12));
-}
-
-/// A restore's refusal names what the gated manifest carries.
-#[test]
-fn a_restore_refusal_names_what_its_manifest_carries() {
-    for (number, carries) in [
-        (8, "apart-from or spread"),
-        (9, "`peer-held` class"),
-        (10, "a connection"),
-    ] {
-        let needs = FORMATS
-            .iter()
-            .find(|f| f.name == format!("wasmkeep-manifest {number}"))
-            .unwrap();
-        let e = restore_floor(
-            v(0, 13),
-            Ok(Some(v(0, 7))),
-            None,
-            Some(needs),
-            std::iter::empty::<&NodeInfo>(),
-        )
-        .unwrap_err();
-        assert!(
-            e.contains(&format!("wasmkeep-manifest {number} (")) && e.contains(carries),
-            "{e}"
-        );
-    }
-}
-
-/// ADR 0032, section 4: a Redis connection, or a component importing
-/// `wasmkeep:connect/redis`, needs the floor at 0.14 and every live node
-/// at 0.14 announcing `connect-redis`; a node of 0.13 (which refuses the
-/// kind) or one without the word blocks it, as does a floor of 0.13.
-#[test]
-fn a_redis_connection_needs_the_floor_and_the_word() {
-    let full = "take front ends flush rate_limits assets apart connect connect-redis";
-    let new = node("new", "0.14.0", "live", full);
-    let old = node(
-        "old",
-        "0.13.1",
-        "live",
-        "take front ends flush rate_limits assets apart connect",
-    );
-    let quiet = node(
-        "quiet",
-        "0.14.0",
-        "live",
-        "take front ends flush rate_limits assets apart connect",
-    );
-    assert_eq!(connect_redis(Ok(Some(v(0, 14))), [&new]), Ok(()));
-    assert!(matches!(
-        connect_redis(Ok(Some(v(0, 13))), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        connect_redis(Ok(Some(v(0, 14))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    // Beside an older node, the node is named before the floor.
-    assert!(matches!(
-        connect_redis(Ok(Some(v(0, 13))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    assert!(matches!(
-        connect_redis(Ok(Some(v(0, 14))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "connect-redis",
-            ..
-        })
-    ));
-    let e = connect_redis(Ok(Some(v(0, 13))), [&new])
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("finalize"), "{e}");
-}
-
-/// ADR 0032, section 9 as amended for 0.15: a secrets write that gives a
-/// connection a URL with several hosts needs the floor at 0.15 and every
-/// live node at 0.15 announcing `connect`. A node of 0.14 (whose parser
-/// refuses the URL) is named before the floor; a write that adds no such
-/// URL is never asked.
-#[test]
-fn a_url_with_several_hosts_needs_the_floor_at_0_15() {
-    let words = "take front ends flush rate_limits assets apart connect connect-redis";
-    let new = node("new", "0.15.0", "live", words);
-    let old = node("old", "0.14.1", "live", words);
-    let quiet = node(
-        "quiet",
-        "0.15.0",
-        "live",
-        "take front ends flush rate_limits assets apart",
-    );
-    assert_eq!(connection_hosts(true, Ok(Some(v(0, 15))), [&new]), Ok(()));
-    let e = connection_hosts(true, Ok(Some(v(0, 14))), [&new]).unwrap_err();
-    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
-    let e = e.to_string();
-    assert!(
-        e.contains("connection url hosts") && e.contains("0.15") && e.contains("finalize"),
-        "{e}"
-    );
-    // Beside an older node, the node is named before the floor.
-    for floor in [v(0, 14), v(0, 15)] {
-        let e = connection_hosts(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
-        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
-        assert!(e.to_string().contains("old (0.14.1)"), "{e}");
-    }
-    assert!(matches!(
-        connection_hosts(true, Ok(Some(v(0, 15))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "connect",
-            ..
-        })
-    ));
-    assert!(matches!(
-        connection_hosts(true, Err(Unknown { len: 3 }), [&new]),
-        Err(Blocked::FloorUnreadable { .. })
-    ));
-    // Nothing is asked of a write without such a URL.
-    for floor in [Ok(Some(v(0, 13))), Err(Unknown { len: 3 })] {
-        assert_eq!(connection_hosts(false, floor, [&old]), Ok(()));
-    }
-    assert_eq!(
-        format("connection url hosts").map(|r| r.since),
-        Some(CONNECTION_HOSTS_SINCE)
-    );
-}
-
-/// ADR 0032, section 3 (0.15): a version whose connection line carries
-/// `read-only` or `pooler` needs the floor at 0.15 and every live node at
-/// 0.15 announcing `connect`; a node of 0.14 (which refuses the manifest
-/// whole) is named before the floor; a version without them is never
-/// asked.
-#[test]
-fn connection_keys_need_the_floor_at_0_15() {
-    let words = "take front ends flush rate_limits assets apart connect connect-redis";
-    let new = node("new", "0.15.0", "live", words);
-    let old = node("old", "0.14.1", "live", words);
-    let quiet = node(
-        "quiet",
-        "0.15.0",
-        "live",
-        "take front ends flush rate_limits assets apart",
-    );
-    assert_eq!(connection_keys(true, Ok(Some(v(0, 15))), [&new]), Ok(()));
-    let e = connection_keys(true, Ok(Some(v(0, 14))), [&new]).unwrap_err();
-    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
-    assert!(e.to_string().contains("connection keys"), "{e}");
-    for floor in [v(0, 14), v(0, 15)] {
-        let e = connection_keys(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
-        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
-        assert!(e.to_string().contains("old (0.14.1)"), "{e}");
-    }
-    assert!(matches!(
-        connection_keys(true, Ok(Some(v(0, 15))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "connect",
-            ..
-        })
-    ));
-    for floor in [Ok(Some(v(0, 13))), Err(Unknown { len: 3 })] {
-        assert_eq!(connection_keys(false, floor, [&old]), Ok(()));
-    }
-    assert_eq!(
-        format("connection keys").map(|r| r.since),
-        Some(CONNECTION_KEYS_SINCE)
-    );
-}
-
-/// ADR 0055, section 10: a binding with `pool-total` needs the floor at
-/// 0.16 and every live node at 0.16 announcing `pool-total`; a node of
-/// 0.15 is named before the floor; a version without one is never asked.
-#[test]
-fn a_pool_total_needs_the_floor_at_0_16_and_every_node_keeping_claims() {
-    let words = "take front ends flush rate_limits assets apart connect pool-total";
-    let new = node("new", "0.16.0", "live", words);
-    let old = node(
-        "old",
-        "0.15.1",
-        "live",
-        "take front ends flush rate_limits assets apart connect",
-    );
-    let quiet = node(
-        "quiet",
-        "0.16.0",
-        "live",
-        "take front ends flush rate_limits assets apart connect",
-    );
-    assert_eq!(connection_total(true, Ok(Some(v(0, 16))), [&new]), Ok(()));
-    let e = connection_total(true, Ok(Some(v(0, 15))), [&new]).unwrap_err();
-    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
-    assert!(e.to_string().contains("connection total"), "{e}");
-    for floor in [v(0, 15), v(0, 16)] {
-        let e = connection_total(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
-        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
-        assert!(e.to_string().contains("old (0.15.1)"), "{e}");
-    }
-    assert!(matches!(
-        connection_total(true, Ok(Some(v(0, 16))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "pool-total",
-            ..
-        })
-    ));
-    for floor in [Ok(Some(v(0, 15))), Err(Unknown { len: 3 })] {
-        assert_eq!(connection_total(false, floor, [&old]), Ok(()));
-    }
-    assert_eq!(
-        format("connection total").map(|r| r.since),
-        Some(CONNECTION_TOTAL_SINCE)
-    );
-}
-
-/// #627: a binding with `allow-connection` needs the floor at 0.16 and
-/// every live node at 0.16 announcing `connect`; a node of 0.15 is named
-/// before the floor; a version without one is never asked.
-#[test]
-fn allow_connection_needs_the_floor_at_0_16() {
-    let words = "take front ends flush rate_limits assets apart connect";
-    let new = node("new", "0.16.0", "live", words);
-    let old = node("old", "0.15.1", "live", words);
-    let quiet = node(
-        "quiet",
-        "0.16.0",
-        "live",
-        "take front ends flush rate_limits assets apart",
-    );
-    assert_eq!(connection_allow(true, Ok(Some(v(0, 16))), [&new]), Ok(()));
-    let e = connection_allow(true, Ok(Some(v(0, 15))), [&new]).unwrap_err();
-    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
-    assert!(e.to_string().contains("connection allow"), "{e}");
-    for floor in [v(0, 15), v(0, 16)] {
-        let e = connection_allow(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
-        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
-        assert!(e.to_string().contains("old (0.15.1)"), "{e}");
-    }
-    assert!(matches!(
-        connection_allow(true, Ok(Some(v(0, 16))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "connect",
-            ..
-        })
-    ));
-    for floor in [Ok(Some(v(0, 15))), Err(Unknown { len: 3 })] {
-        assert_eq!(connection_allow(false, floor, [&old]), Ok(()));
-    }
-    assert_eq!(
-        format("connection allow").map(|r| r.since),
-        Some(CONNECTION_ALLOW_SINCE)
-    );
-}
-
-/// ADR 0032, section 4: a MySQL connection, or a component importing
-/// `wasmkeep:connect/mysql`, needs the floor at 0.15 and every live node
-/// at 0.15 announcing `connect-mysql`; a node of 0.14 (which refuses the
-/// kind) or one without the word blocks it, as does a floor of 0.14.
-#[test]
-fn a_mysql_connection_needs_the_floor_and_the_word() {
-    let full = "take front ends flush rate_limits assets apart connect connect-redis connect-mysql";
-    let new = node("new", "0.15.0", "live", full);
-    let old = node(
-        "old",
-        "0.14.1",
-        "live",
-        "take front ends flush rate_limits assets apart connect connect-redis",
-    );
-    let quiet = node(
-        "quiet",
-        "0.15.0",
-        "live",
-        "take front ends flush rate_limits assets apart connect connect-redis",
-    );
-    assert_eq!(connect_mysql(Ok(Some(v(0, 15))), [&new]), Ok(()));
-    assert!(matches!(
-        connect_mysql(Ok(Some(v(0, 14))), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        connect_mysql(Ok(Some(v(0, 15))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    assert!(matches!(
-        connect_mysql(Ok(Some(v(0, 14))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    assert!(matches!(
-        connect_mysql(Ok(Some(v(0, 15))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "connect-mysql",
-            ..
-        })
-    ));
-    let e = connect_mysql(Ok(Some(v(0, 14))), [&new])
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("finalize"), "{e}");
-}
-
-/// ADR 0032, section 4: a NATS connection, or a component importing
-/// `wasmkeep:connect/nats`, needs the floor at 0.15 and every live node at
-/// 0.15 announcing `connect-nats`; a node of 0.14 (which refuses the kind)
-/// or one without the word blocks it, as does a floor of 0.14.
-#[test]
-fn a_nats_connection_needs_the_floor_and_the_word() {
-    let full = "take front ends flush rate_limits assets apart connect connect-redis connect-mysql connect-nats";
-    let new = node("new", "0.15.0", "live", full);
-    let old = node(
-        "old",
-        "0.14.1",
-        "live",
-        "take front ends flush rate_limits assets apart connect connect-redis",
-    );
-    let quiet = node(
-        "quiet",
-        "0.15.0",
-        "live",
-        "take front ends flush rate_limits assets apart connect connect-redis connect-mysql",
-    );
-    assert_eq!(connect_nats(Ok(Some(v(0, 15))), [&new]), Ok(()));
-    assert!(matches!(
-        connect_nats(Ok(Some(v(0, 14))), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        connect_nats(Ok(Some(v(0, 15))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    assert!(matches!(
-        connect_nats(Ok(Some(v(0, 15))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "connect-nats",
-            ..
-        })
-    ));
-    let e = connect_nats(Ok(Some(v(0, 14))), [&new])
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("finalize"), "{e}");
-}
-
-/// ADR 0032, section 6: a component importing
-/// `wasmkeep:connect/postgres-transactions` needs the floor at 0.15 and
-/// every live node at 0.15 announcing `connect-postgres-transactions`; a
-/// node of 0.14 (which cannot link it) or one without the word blocks it,
-/// as does a floor of 0.14.
-#[test]
-fn a_postgres_transactions_import_needs_the_floor_and_the_word() {
-    let full = "take front ends flush rate_limits assets apart connect connect-redis connect-mysql connect-nats connect-postgres-transactions";
-    let new = node("new", "0.15.0", "live", full);
-    let old = node(
-        "old",
-        "0.14.1",
-        "live",
-        "take front ends flush rate_limits assets apart connect connect-redis",
-    );
-    let quiet = node(
-        "quiet",
-        "0.15.0",
-        "live",
-        "take front ends flush rate_limits assets apart connect connect-redis connect-mysql connect-nats",
-    );
-    assert_eq!(
-        connect_postgres_transactions(Ok(Some(v(0, 15))), [&new]),
-        Ok(())
-    );
-    assert!(matches!(
-        connect_postgres_transactions(Ok(Some(v(0, 14))), [&new]),
-        Err(Blocked::Floor { .. })
-    ));
-    assert!(matches!(
-        connect_postgres_transactions(Ok(Some(v(0, 15))), [&new, &old]),
-        Err(Blocked::OlderNodes { .. })
-    ));
-    assert!(matches!(
-        connect_postgres_transactions(Ok(Some(v(0, 15))), [&new, &quiet]),
-        Err(Blocked::Nodes {
-            word: "connect-postgres-transactions",
-            ..
-        })
-    ));
-    let e = connect_postgres_transactions(Ok(Some(v(0, 14))), [&new])
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("finalize"), "{e}");
-}
-
-/// A move request with an id (ADR 0017, amendment of 2026-12-10) is
-/// written only once the app's floor is at 0.14 and no live node is
-/// older: a node of 0.13 skips its key and never expires it.
-#[test]
-fn move_request_ids_are_gated_on_the_floor_at_0_14() {
-    let row = format("keys: move request ids").unwrap();
-    assert_eq!(*row, MOVE_REQUEST_IDS);
-    let new = node("a", "0.14.0", "live", "take");
-    let old = node("b", "0.13.1", "live", "take");
-    for floor in [Ok(None), Ok(Some(v(0, 13)))] {
-        assert!(matches!(
-            gate(row, floor, [&new]),
-            Err(Blocked::Floor { .. })
-        ));
-    }
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 14))), [&new, &old]),
-        Err(Blocked::OlderNodes { ref nodes, .. }) if nodes.len() == 1
-    ));
-    assert!(matches!(
-        gate(row, Err(Unknown { len: 3 }), [&new]),
-        Err(Blocked::FloorUnreadable { len: 3 })
-    ));
-    assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
-}
-
-/// An assets index with `protected` lines (#487) is written only once the
-/// app's floor is at 0.14 and no live node is older: a node of 0.13
-/// refuses the index, and the version with it.
-#[test]
-fn protected_asset_names_are_gated_on_the_floor_at_0_14() {
-    let row = format("wasmkeep-assets 2").unwrap();
-    assert_eq!(*row, ASSETS_PROTECTED);
-    let new = node("a", "0.14.0", "live", "assets");
-    let old = node("b", "0.13.1", "live", "assets");
-    let wordless = node("c", "0.14.0", "live", "take");
-    for floor in [Ok(None), Ok(Some(v(0, 13)))] {
-        assert!(matches!(
-            gate(row, floor, [&new]),
-            Err(Blocked::Floor { .. })
-        ));
-    }
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 14))), [&new, &old]),
-        Err(Blocked::OlderNodes { ref nodes, .. }) if nodes.len() == 1
-    ));
-    assert!(matches!(
-        gate(row, Ok(Some(v(0, 14))), [&new, &wordless]),
-        Err(Blocked::Nodes { word: "assets", .. })
-    ));
-    assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
-}
-
-/// The change marker's row: new in 0.17, behind the floor, no word. A
-/// node relies on it only from the floor 0.17, which no writer older than
-/// 0.17 may write under: below it (no record, 0.16), a node reads the six
-/// keys every period, so a 0.16 CLI's delete is seen as before.
-#[test]
-fn a_node_relies_on_the_change_marker_only_from_its_floor() {
-    let row = format("keys: app change marker").expect("the marker has a row");
-    assert_eq!(*row, APP_CHANGE_MARKER);
-    assert_eq!(row.rule, Rule::Gate(&[]));
-    assert_eq!(row.since, v(0, 17));
-    assert_eq!(row.since, crate::app_changed::SINCE);
-    for floor in [None, Some(v(0, 8)), Some(v(0, 16))] {
-        assert!(!crate::app_changed::in_force(floor), "{floor:?}");
-    }
-    assert!(crate::app_changed::in_force(Some(v(0, 17))));
-    // The floor 0.17 shuts out a writer of 0.16: what the reader relies on.
-    let none = std::iter::empty::<&NodeInfo>;
-    assert!(writer(v(0, 16), Ok(Some(v(0, 17))), none()).is_err());
-    assert!(writer(v(0, 17), Ok(Some(v(0, 17))), none()).is_ok());
 }

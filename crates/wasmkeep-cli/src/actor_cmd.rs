@@ -167,28 +167,15 @@ pub(super) fn actor_move(args: &MoveArgs) -> anyhow::Result<()> {
 
 /// `actor move`'s exit code for a request written whose outcome the nodes
 /// decide (ADR 0017, amendment of 2026-11-28): another writer's request
-/// stood beside it, or the listing after the write failed. Not to be
-/// retried blindly before the app's floor is at 0.14; from it, asking
-/// again is safe (amendment of 2026-12-10: [`undecided_advice`]).
+/// stood beside it, or the listing after the write failed. Asking again is
+/// safe ([`ASK_AGAIN`]).
 pub(super) const MOVE_UNDECIDED_EXIT: i32 = 3;
 
-/// What to say after a request whose outcome the nodes decide.
-const WAIT_AND_CHECK: &str = "Wait a few seconds and check where the actor is held before asking \
-     again: a node may still delete a request it listed beside another, a new one to the same \
-     target included";
-
-/// What to say after a request with an id whose outcome the nodes decide
-/// (ADR 0017, amendment of 2026-12-10).
+/// What to say after a request whose outcome the nodes decide (ADR 0017,
+/// amendment of 2026-12-10).
 const ASK_AGAIN: &str = "Check where the actor is held in a few seconds: the nodes may keep \
      another writer's request, or, rarely, none. Asking again is safe: each request has a key of \
      its own, so no node deletes a new one by a listing taken before it";
-
-/// The advice after a request whose outcome the nodes decide: wait and
-/// check, or, for a request with an id (`ids`), check and ask again if
-/// need be.
-pub(super) fn undecided_advice(ids: bool) -> &'static str {
-    if ids { ASK_AGAIN } else { WAIT_AND_CHECK }
-}
 
 /// A move request written, whose outcome the nodes decide
 /// ([`MOVE_UNDECIDED_EXIT`]).
@@ -262,7 +249,8 @@ pub(super) fn actor_move_on(
     }
     let (tenant, class, name) = (&tenant, &class, &name);
     let root = wasmkeep_cluster::state_root::StateRoot::new("", tenant.as_str(), app.as_str());
-    let legacy_key = control::checked_move_key(&root, class, name, &args.to)?;
+    let id = control::new_request_id();
+    let key = control::checked_move_key_with_id(&root, class, name, &args.to, &id)?;
     let (store, prefix) = open()?;
     let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
         std::sync::Arc::clone(&store),
@@ -281,22 +269,6 @@ pub(super) fn actor_move_on(
         wasmkeep_cluster::upgrade::this_minor()
             .and_then(|this| readers.writer(this))
             .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
-        // A request with an id of its own once no node before 0.14 can
-        // run beside it (ADR 0017, amendment of 2026-12-10).
-        let ids = readers
-            .gate(&wasmkeep_cluster::upgrade::MOVE_REQUEST_IDS)
-            .is_ok();
-        let key = if ids {
-            control::checked_move_key_with_id(
-                &root,
-                class,
-                name,
-                &args.to,
-                &control::new_request_id(),
-            )?
-        } else {
-            legacy_key
-        };
         match live_node(&keys, to).await? {
             None if !args.force => anyhow::bail!(
                 "no live node has the id {to} (see `wasmkeep cluster status`). Pass --force to \
@@ -320,7 +292,6 @@ pub(super) fn actor_move_on(
         }
         announce_intent_async(&keys).await;
         let actor = format!("{tenant}/{class}/{name}");
-        let advice = undecided_advice(ids);
         match written {
             Err(e) => Err(anyhow::anyhow!(
                 "the move request was not written: {e}. An earlier request for {actor} to \
@@ -330,7 +301,7 @@ pub(super) fn actor_move_on(
             Ok(control::MoveWrite::Unverified(e)) => Err(MoveUndecided(format!(
                 "the move request for {actor} to {to} was written, but the listing after it \
                  failed ({e}): whether another request stands beside it is not known. \
-                 {advice}"
+                 {ASK_AGAIN}"
             ))
             .into()),
             Ok(control::MoveWrite::Concurrent(listed)) => {
@@ -338,7 +309,7 @@ pub(super) fn actor_move_on(
                     let outcome = settle_move(&keys, &key, to, listed, settle).await;
                     return Err(MoveUndecided(format!(
                         "the move request for {actor} to {to} was written but is no longer listed: \
-                         {outcome}. {advice}"
+                         {outcome}. {ASK_AGAIN}"
                     ))
                     .into());
                 }
@@ -351,7 +322,7 @@ pub(super) fn actor_move_on(
                 let outcome = settle_move(&keys, &key, to, listed, settle).await;
                 Err(MoveUndecided(format!(
                     "another move request for {actor} was written at the same time (to \
-                     {others}), and the nodes decide which counts: {outcome}. {advice}"
+                     {others}), and the nodes decide which counts: {outcome}. {ASK_AGAIN}"
                 ))
                 .into())
             }

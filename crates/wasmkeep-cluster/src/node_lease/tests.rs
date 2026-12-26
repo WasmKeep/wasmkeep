@@ -3817,48 +3817,30 @@ mod peers {
         let a = Owners::new(mem, At(t), "a", "i1", "nodes/", cfg());
         a.set_recorded_head(true);
         a.set_witness_format(true);
-        a.set_floor(Some(crate::takeover::REWRITE_SINCE));
         a
     }
 
-    /// Below the floor of the release that adds it, a hold never
-    /// writes its record twice: it behaves as the release before.
+    /// A second write that names a witness needs the gate of version 3 open;
+    /// any needs the recorded head.
     #[test]
-    fn nothing_is_rewritten_below_the_floor() {
-        use crate::app_format::floor::Minor;
+    fn nothing_is_rewritten_while_the_gate_is_closed() {
         use crate::hold_cell::NoRewrite;
         let mem = Mem::default();
         let t = Cell::new(1_000);
-        let mut lease = NodeLease::new(&mem, At(&t), "nodes/b", "i2", cfg());
-        run(lease.start(None)).unwrap();
-        let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
-        a.set_recorded_head(true);
-        a.set_witness_format(true);
+        let a = setup(&mem, &t);
         let cell = held(&a);
         let before = bytes(&mem);
-        for floor in [
-            None,
-            Some(Minor {
-                major: 0,
-                minor: 12,
-            }),
-        ] {
-            a.set_floor(floor);
-            for to in [Some(other()), None] {
-                assert_eq!(a.rewriting(&cell, || true, to), Err(NoRewrite::Gate));
-            }
-            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::NotSent);
+        a.set_witness_format(false);
+        let named = a.rewriting(&cell, || true, Some(other()));
+        assert_eq!(named, Err(NoRewrite::Gate));
+        a.set_recorded_head(false);
+        a.set_witness_format(true);
+        for to in [Some(other()), None] {
+            assert_eq!(a.rewriting(&cell, || true, to), Err(NoRewrite::Gate));
         }
+        assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::NotSent);
         assert_eq!(bytes(&mem), before);
-        assert!(!crate::takeover::may_rewrite(None, true));
-        assert!(!crate::takeover::may_rewrite(
-            Some(crate::takeover::REWRITE_SINCE),
-            false
-        ));
-        // At the floor: it may. A floor read lower later changes
-        // nothing: a floor never goes down.
-        a.set_floor(Some(crate::takeover::REWRITE_SINCE));
-        a.set_floor(None);
+        a.set_recorded_head(true);
         a.rewriting(&cell, || true, Some(other())).unwrap();
         assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
     }

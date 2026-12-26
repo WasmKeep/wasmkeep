@@ -228,27 +228,20 @@ async fn start_snapshot(
             return Ok(());
         }
     };
-    snapshots.clone().upload(job, None);
+    snapshots.clone().upload(job);
     Ok(())
 }
 
 impl Snapshots {
     /// Runs `job` in a task of its own, and collects below its position once it
-    /// landed. With `beside`, only if no node older than 0.18.5 is live then: one
-    /// that joined since the copy refuses an actor whose recorded head went. What
-    /// is left goes with a later snapshot's collection.
-    pub(super) fn upload(
-        self,
-        job: crate::replica::PeriodicSnapshot,
-        beside: Option<Arc<crate::cluster::Cluster>>,
-    ) {
+    /// landed.
+    pub(super) fn upload(self, job: crate::replica::PeriodicSnapshot) {
         let snapshots = self;
         tokio::spawn(async move {
             let (position, collector) = (job.position(), job.collector());
             // Collection only once it is created and acknowledged, and below
             // the head it is labelled at, not the head it lands at.
             if job.run().await == crate::replica::PeriodicOutcome::Created
-                && beside.is_none_or(|cluster| cluster.peers_prove_collected_heads())
                 && let Some(retention) = snapshots.retention
             {
                 spawn_collection(

@@ -400,13 +400,11 @@ const SENTINEL_PARTS: &[&str] = &["zq7user", "Zq7Secret", "zq7host", "zq7db", "%
 /// ADR 0032, section 15: a set with a `_connection` entry cannot be opened
 /// by a reader from before the scope, as any underscore scope it does not
 /// know makes the whole set unreadable (here `_other` stands for it); this
-/// version reads the scope, and the gate keeps the entry from an older
-/// reader.
+/// version reads the scope.
 #[test]
 fn a_connection_entry_is_refused_by_a_reader_without_the_scope() {
     assert!(SecretSet::decode(b"_other main 3\nabc\n").is_err());
     let back = SecretSet::decode(b"_connection main 3\nabc\napi KEY 1\nx\n").unwrap();
-    assert!(back.has_connection());
     assert_eq!(back.connection("main"), Some("abc"));
     assert_eq!(back.class("api").unwrap()["KEY"], "x");
     // The name is a binding name: no `-`, lowercase, at most 32 bytes.
@@ -447,7 +445,7 @@ fn a_connection_url_is_never_a_class_value() {
     }
     // The last entry removed: no scope left.
     assert!(s.unset(CONNECTION_SCOPE, "main"));
-    assert!(!s.has_connection());
+    assert!(s.connection("main").is_none());
     // Copied whole by `set_all`.
     let mut one = SecretSet::default();
     one.set(CONNECTION_SCOPE, "main", SENTINEL).unwrap();
@@ -638,25 +636,17 @@ fn a_url_may_list_several_hosts_each_with_its_port() {
             at("10.0.0.5", 5432)
         ]
     );
-    assert!(url.has_several_hosts());
     let url = parse_connection_url("cache", "rediss://:p@r1,r2:6380,[::1]/2").unwrap();
     assert_eq!(url.hosts, [at("r1", 6379), at("r2", 6380), at("::1", 6379)]);
     assert_eq!(url.database, "2");
     // One host is one endpoint, as before.
     let one = parse_connection_url("main", SENTINEL).unwrap();
     assert_eq!(one.hosts.len(), 1);
-    assert!(!one.has_several_hosts());
     // The same name on two ports is two hosts; eight is the most.
     let eight: Vec<String> = (1..=MAX_HOSTS).map(|i| format!("db:{i}")).collect();
     let url =
         parse_connection_url("main", &format!("postgres://u:p@{}/app", eight.join(","))).unwrap();
     assert_eq!(url.hosts.len(), MAX_HOSTS);
-    // A set knows whether it holds such a URL, for the gate.
-    let mut s = set();
-    s.set(CONNECTION_SCOPE, "main", SENTINEL).unwrap();
-    assert!(!s.has_several_hosts());
-    s.set(CONNECTION_SCOPE, "cache", "redis://r1,r2").unwrap();
-    assert!(s.has_several_hosts());
     // Neither type shows a host in its `Debug`.
     let shown = format!("{url:?} {:?}", url.hosts);
     assert!(!shown.contains("db"), "{shown}");

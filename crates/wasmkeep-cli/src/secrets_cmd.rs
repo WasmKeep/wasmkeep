@@ -279,7 +279,7 @@ fn readers(
 fn check_writer(bucket: &str, tenant: &str, app: &str) -> anyhow::Result<()> {
     let readers = readers(bucket, tenant, app)?;
     wasmkeep_cluster::upgrade::this_minor()
-        .and_then(|this| readers.writer(this))
+        .and_then(|this| readers.settings_writer(this))
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))
 }
 
@@ -312,52 +312,6 @@ fn refuse_front(
         lacking.join(", ")
     );
     Ok(())
-}
-
-/// Refuses a set that gains its first `_connection` entry (`had`: the set
-/// before had one) unless the app's floor is at the version that
-/// introduced the scope, every live node of the app announces `connect`
-/// (one run without the app's secrets too: it still reads the manifest)
-/// and this `wasmkeep` carries the connector (ADR 0032, section 15). No
-/// `--force`: one entry an older node cannot check makes it fail to open
-/// the whole set, refuse every event and drain.
-fn refuse_connection(
-    had: bool,
-    set: &SecretSet,
-    readers: &wasmkeep_server::apps::Readers,
-    tenant: &str,
-    app: &str,
-) -> anyhow::Result<()> {
-    wasmkeep_cluster::upgrade::connection_secrets(
-        had,
-        set.has_connection(),
-        wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
-        wasmkeep_cluster::VERSION,
-        readers.floor().clone(),
-        readers.live(),
-    )
-    .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e} (this check has no --force)"))
-}
-
-/// Refuses a write that gives a connection a URL with several hosts
-/// (`adds`) unless the app's floor is at 0.15 and every live node of the
-/// app runs 0.15 or later and announces `connect`: an older node refuses
-/// such a URL, and would fail that connection's calls while newer nodes
-/// serve them. No `--force`.
-fn refuse_hosts(
-    adds: bool,
-    readers: &wasmkeep_server::apps::Readers,
-    tenant: &str,
-    app: &str,
-) -> anyhow::Result<()> {
-    wasmkeep_cluster::upgrade::connection_hosts(adds, readers.floor().clone(), readers.live())
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "{tenant}/{app}: a connection URL with several hosts: {e}. A node before \
-                 0.15 cannot read such a URL and would fail that connection's calls; nothing \
-                 was written (this check has no --force)"
-            )
-        })
 }
 
 /// Refuses a change while a node of the app would not see it, unless
@@ -661,7 +615,7 @@ async fn finish_one(
     let readers =
         wasmkeep_server::apps::Readers::read(Arc::clone(store), prefix, tenant, app).await?;
     wasmkeep_cluster::upgrade::this_minor()
-        .and_then(|this| readers.writer(this))
+        .and_then(|this| readers.settings_writer(this))
         .map_err(|why| anyhow::anyhow!("{why}; nothing deleted"))?;
     let keys = StateKeys::new(Arc::clone(store), prefix, tenant, app);
     if one.data_keys {
@@ -859,18 +813,14 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             let keys = load_keys(&args.app.common.keys)?;
             let (tenant, app) = &args.app.common.app;
             let lacking = nodes_without_front(&args.app.common.bucket, tenant, app)?;
-            let readers = readers(&args.app.common.bucket, tenant, app)?;
-            refuse_hosts(changes.has_several_hosts(), &readers, tenant, app)?;
             let store = store_for(&args.app.common.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
                 let seq = store
                     .change(&keys, &keys[0], |set| {
                         let had = set.has_front();
-                        let had_connection = set.has_connection();
                         set.set_all(&changes)?;
-                        refuse_front(had, set, &lacking, tenant, app)?;
-                        refuse_connection(had_connection, set, &readers, tenant, app)
+                        refuse_front(had, set, &lacking, tenant, app)
                     })
                     .await??;
                 tidy(&store).await;
@@ -1017,9 +967,6 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 tenant,
                 app,
             )?;
-            let readers = readers(&args.bucket, tenant, app)?;
-            refuse_connection(false, &set, &readers, tenant, app)?;
-            refuse_hosts(set.has_several_hosts(), &readers, tenant, app)?;
             let store = store_for(&args.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 let seq = store.reset(&new, &set).await?;

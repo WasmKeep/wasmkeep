@@ -437,8 +437,8 @@ async fn a_node_that_cannot_apply_the_deployed_version_is_not_ready() {
     )
     .await;
     put("apps/default/shop/current".into(), format!("{bad} 2\n")).await;
-    // Then the app's change marker, as every writer of `current` does: from
-    // the floor 0.17 nodes read `current` when it changed.
+    // Then the app's change marker, as every writer of `current` does:
+    // nodes read `current` when it changed.
     app.announce_change().await.unwrap();
     wait_for(Some("cannot apply the deployed version")).await;
     // A version it can apply: ready again.

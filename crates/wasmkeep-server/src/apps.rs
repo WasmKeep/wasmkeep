@@ -53,9 +53,7 @@ pub use collect::KEEP_PREVIOUS;
 pub use delete::fence_app_nodes;
 pub use delete::{DeleteApp, LATE_WRITES, delete_app};
 pub use diff::Diff;
-pub use follow::{
-    AppReads, change_marker_fallback, change_marker_in_force, slow_follower_compiles,
-};
+pub use follow::{AppReads, change_marker_fallback, slow_follower_compiles};
 pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
     DEFAULT_TRANSACTION_TIMEOUT_MS, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES, MAX_CONNECTIONS,
@@ -337,10 +335,6 @@ pub struct AppRef {
     /// The minor version this writer acts as, when it is not this build's
     /// ([`AppRef::as_version`]).
     writer: Option<wasmkeep_cluster::app_format::floor::Minor>,
-    /// Whether this writer carries the connector (ADR 0032, section 15):
-    /// this build's [`wasmkeep_cluster::upgrade::CONNECTIONS_BUILT`], which
-    /// only this crate's tests change.
-    connections_built: bool,
     /// What a collection and [`AppRef::recreate`] send their deletes through
     /// ([`AppRef::with_collector_store`]): `store` unless set.
     deletes: Arc<dyn ObjectStore>,
@@ -353,7 +347,7 @@ pub const TOMBSTONE: &str = "deleted";
 /// `prefix` (`apps/<t>/<a>/changed`, [`wasmkeep_cluster::app_changed`])
 /// with a new body. Every writer of `current`, the tombstone, a restore's
 /// fence, `recreated`, `restored` or `secrets/current` calls it right
-/// after its object, and fails if it fails: from the app's floor 0.17 a
+/// after its object, and fails if it fails: a
 /// node reads those six only when the marker changed, or once a minute.
 ///
 /// # Errors
@@ -432,7 +426,6 @@ impl AppRef {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
             writer: None,
-            connections_built: wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
         }
     }
 
@@ -446,22 +439,6 @@ impl AppRef {
     pub fn with_collector_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
         self.deletes = crate::counted_store::counted(store);
         self
-    }
-
-    /// The same app, written to by a `wasmkeep` that carries the connector
-    /// or not, whatever this build is: for this crate's tests only, so no
-    /// command can write a connection a build without the connector
-    /// cannot serve.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_connections_built(mut self, built: bool) -> Self {
-        self.connections_built = built;
-        self
-    }
-
-    /// Whether this writer carries the connector ([`Self::connections_built`]).
-    pub(crate) fn connections_built(&self) -> bool {
-        self.connections_built
     }
 
     /// The same app, written to as a `wasmkeep` of minor version `minor`
@@ -690,7 +667,7 @@ impl AppRef {
         // anything is removed (ADR 0043, section 3).
         let readers = self.readers().await?;
         self.this_minor()
-            .and_then(|this| readers.writer(this))
+            .and_then(|this| readers.remover(this))
             .map_err(|why| {
                 DeployError::Refused(format!("{}: {why}; the tombstone is kept", self.name()))
             })?;
@@ -734,6 +711,19 @@ impl AppRef {
                  finish removing it, then --recreate",
             ));
         }
+        // The old life's floor, or none, stays under `formats/`, and leases of
+        // its nodes may too: the new app is not to be taken for an old one that
+        // no node of this version starts on (ADR 0043, section 5). Stopped after
+        // this, a floor was raised and nothing else.
+        use wasmkeep_cluster::app_format::floor;
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        let floor = floor::relative_key(&self.tenant, &self.app);
+        floor::raise(&keys, &floor, floor::OLDEST)
+            .await
+            .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
         // The tombstone the wait was timed from is still the one there:
         // another `app delete` since would have to be waited out anew.
         match self.store.head(&self.path(TOMBSTONE)).await {
@@ -950,20 +940,6 @@ impl AppRef {
             .get(wasmkeep_cluster::app_changed::MARKER)
             .await?
             .map(|(body, _)| body))
-    }
-
-    /// The app's upgrade floor as read now: `None` when it does not
-    /// answer or holds what this version cannot read (which proves
-    /// nothing), for the deploy follower.
-    async fn upgrade_floor(&self) -> Option<Option<wasmkeep_cluster::app_format::floor::Minor>> {
-        use wasmkeep_cluster::app_format::floor;
-        let key = StorePath::from(floor::key(&self.prefix, &self.tenant, &self.app));
-        let body = match self.store.get(&key).await {
-            Ok(r) => bounded_bytes(r, MAX_RECORD).await.ok()??,
-            Err(object_store::Error::NotFound { .. }) => return Some(None),
-            Err(_) => return None,
-        };
-        floor::decode(Some(&body)).ok()
     }
 
     /// The app's [`RECREATED`] marker: `None` for an app that was never
@@ -1271,22 +1247,6 @@ pub struct StorageImports {
     /// `wasmkeep:actor/blobs`, any function of it: a node announcing
     /// `blobs` (ADR 0030, section 11).
     pub blobs: bool,
-    /// Any interface of `wasmkeep:connect`: a node announcing `connect`,
-    /// on an app finalized at its version (ADR 0032, section 15).
-    pub connect: bool,
-    /// `wasmkeep:connect/redis`: a node announcing `connect-redis`, on an
-    /// app finalized at 0.14 (ADR 0032, section 4).
-    pub connect_redis: bool,
-    /// `wasmkeep:connect/mysql`: a node announcing `connect-mysql`, on an
-    /// app finalized at 0.15 (ADR 0032, section 4).
-    pub connect_mysql: bool,
-    /// `wasmkeep:connect/nats`: a node announcing `connect-nats`, on an
-    /// app finalized at 0.15 (ADR 0032, section 4).
-    pub connect_nats: bool,
-    /// `wasmkeep:connect/postgres-transactions`: a node announcing
-    /// `connect-postgres-transactions`, on an app finalized at 0.15 (ADR
-    /// 0032, section 6).
-    pub connect_postgres_transactions: bool,
     /// Any `wasi:*@0.3.*` import or export: a component built for WASI
     /// 0.3, linked only by a node announcing `wasi3` (ADR 0048, amendment
     /// of 2026-12-05, section 6).
@@ -1313,15 +1273,6 @@ impl StorageImports {
             };
             if name.starts_with("wasmkeep:actor/blobs@") {
                 found.blobs = true;
-                continue;
-            }
-            if name.starts_with("wasmkeep:connect/") {
-                found.connect = true;
-                found.connect_redis |= name.starts_with("wasmkeep:connect/redis@");
-                found.connect_mysql |= name.starts_with("wasmkeep:connect/mysql@");
-                found.connect_nats |= name.starts_with("wasmkeep:connect/nats@");
-                found.connect_postgres_transactions |=
-                    name.starts_with("wasmkeep:connect/postgres-transactions@");
                 continue;
             }
             if !name.starts_with("wasmkeep:actor/storage@") {

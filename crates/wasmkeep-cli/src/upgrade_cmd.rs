@@ -2,8 +2,8 @@
 //! itself, one node at a time ([ADR 0043], section 4).
 //!
 //! `status` reads each app's upgrade floor and its nodes' versions and
-//! names one state, then each app's per-actor markers (ADR 0045): the
-//! check to run before nodes of 0.11 start. `finalize` is the operator's "the upgrade is done":
+//! names one state, then the apps too old for this version, dormant ones
+//! included: the check to run before its nodes start. `finalize` is the operator's "the upgrade is done":
 //! refused while a live node of the app is older (or, with no node of the
 //! app live, unless every lease of the app is stopped and names this
 //! version or a later one), it raises the floor to this `wasmkeep`'s
@@ -19,7 +19,7 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use wasmkeep_cluster::app_changed;
-use wasmkeep_cluster::app_format::floor::Minor;
+use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::generation_floor as gf;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::upgrade::{self, AppUpgrade, Finalize, State};
@@ -31,14 +31,13 @@ pub(crate) enum UpgradeCommand {
     /// floor (the lowest version allowed to serve it), one state (`one
     /// version`, `mixed`, `finalize pending`, `no live node`, `node below
     /// the floor`, `refused`) and the nodes that block a finalize. Then
-    /// each app's per-actor markers (ADR 0045), dormant apps included
-    /// (every app with state or a deploy under the prefix): whether a node
-    /// of this version would start on it, or refuse it until `wasmkeep cluster
-    /// markers clean` runs (with a `wasmkeep` of 0.14: removed in 0.15). Exits with 0 for `one version`, 3 while an
-    /// upgrade is under way (`mixed`, `finalize pending`) or no node is
-    /// live, 1 for a state that needs attention or an unreadable floor,
-    /// and 1 when an app's markers are not cleaned (whatever version this
-    /// `wasmkeep` reports): run it before upgrading the nodes.
+    /// every app that this version does not take over, dormant ones included
+    /// (every app with state or a deploy under the prefix): its floor is below
+    /// 0.19, and it has actors in the bucket or registered nodes. Exits with 0
+    /// for `one version`, 3 while an upgrade is under way (`mixed`, `finalize
+    /// pending`) or no node is live, 1 for a state that needs attention or an
+    /// unreadable floor, and 1 when an app is too old: run it before upgrading
+    /// the nodes.
     Status(StatusArgs),
     /// End an upgrade: raise each app's upgrade floor to this `wasmkeep`'s
     /// minor version, so that no node of an older version starts again
@@ -64,7 +63,7 @@ pub(crate) struct StatusArgs {
     bucket: String,
 
     /// One app, TENANT/APP, instead of every app with registered nodes
-    /// (and, for the markers, every app with state or a deploy).
+    /// (and, for those too old, every app with state or a deploy).
     #[arg(long, value_parser = crate::parse_app)]
     app: Option<(String, String)>,
 
@@ -124,21 +123,24 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
                     horizon_ms(),
                 ))
                 .map_err(|e| anyhow::anyhow!("reading the cluster: {e}"))?;
-            let markers = rt
-                .block_on(read_markers(&bucket, named(&args.app).as_deref(), &apps))
-                .map_err(|e| anyhow::anyhow!("reading the generation floors: {e}"))?;
-            let code = if markers_exit(&markers) == 1 {
-                1
-            } else {
+            let old = rt
+                .block_on(read_too_old(&bucket, named(&args.app).as_deref(), &apps))
+                .map_err(|e| anyhow::anyhow!("reading the apps' upgrade floors: {e}"))?;
+            let code = if old.is_empty() {
                 status_exit(&apps)
+            } else {
+                1
             };
             let out = if args.json {
                 let mut json = status_json(&apps, this);
-                json["markers"] = markers_json(&args.bucket, &markers);
+                json["too_old"] = old
+                    .iter()
+                    .map(|(app, why)| json!({ "app": app, "detail": why }))
+                    .collect();
                 json["exit_code"] = json!(code);
                 format!("{json:#}\n")
             } else {
-                status_text(&args.bucket, &apps, this) + &markers_text(&args.bucket, &markers, this)
+                status_text(&args.bucket, &apps, this) + &too_old_text(&old)
             };
             (out, code)
         }
@@ -181,19 +183,20 @@ pub(crate) fn status_exit(apps: &[AppUpgrade]) -> u8 {
     }
 }
 
-/// The generation floor of each app `upgrade status` covers (ADR 0045,
-/// section 6, as built in 0.11): `only`, or every app with registered
-/// nodes (`apps`) and every app with state or a deploy folder under the
-/// prefix, dormant apps included.
+/// The apps that this version does not take over ([`upgrade::too_old`]), each
+/// with why: `only`, or among every app with registered nodes (`apps`) and
+/// every app with state or a deploy folder under the prefix, dormant apps
+/// included. One whose floor cannot be read is named by its state.
 ///
 /// # Errors
 /// The bucket did not answer.
-pub(crate) async fn read_markers(
+pub(crate) async fn read_too_old(
     bucket: &ObjectStoreBucket,
     only: Option<&str>,
     apps: &[AppUpgrade],
-) -> anyhow::Result<Vec<gf::AppMarkers>> {
+) -> anyhow::Result<Vec<(String, String)>> {
     use futures_util::{StreamExt as _, TryStreamExt as _};
+    use wasmkeep_cluster::lease::Bucket as _;
     let mut names: Vec<String> = match only {
         Some(app) => vec![app.to_owned()],
         None => {
@@ -204,81 +207,38 @@ pub(crate) async fn read_markers(
     };
     names.sort();
     names.dedup();
-    let registered = |name: &str| apps.iter().any(|a| a.app == name && !a.nodes.is_empty());
-    let mut read: Vec<gf::AppMarkers> = futures_util::stream::iter(names)
-        .map(|app| {
-            let registered = registered(&app);
-            async move { gf::read_app_markers(bucket, &app, registered).await }
+    let mut old: Vec<(String, String)> = futures_util::stream::iter(names)
+        .map(|app| async move {
+            let (tenant, name) = app.split_once('/').unwrap_or((&app, ""));
+            let read = bucket.get(&floor::relative_key(tenant, name)).await?;
+            let why = match floor::decode(read.as_ref().map(|(body, _)| body.as_slice())) {
+                Ok(found) => {
+                    let age = upgrade::too_old(bucket, tenant, name, found).await?;
+                    age.too_old
+                }
+                Err(_) => None,
+            };
+            anyhow::Ok(why.map(|why| (app, why)))
         })
         .buffer_unordered(crate::status::STATUS_READS_AT_ONCE)
+        .try_filter_map(async |old| Ok(old))
         .try_collect()
         .await?;
-    read.sort_by(|a, b| a.app.cmp(&b.app));
-    Ok(read)
+    old.sort();
+    Ok(old)
 }
 
-/// 1 when an app is found that a node of this version would refuse (its
-/// markers not cleaned, or its generation floor unreadable), else 0: the
-/// check before upgrading the nodes. It does not depend on the version
-/// this `wasmkeep` reports: its nodes read no marker, whatever they report
-/// (ADR 0045, as built in 0.11).
-pub(crate) fn markers_exit(markers: &[gf::AppMarkers]) -> u8 {
-    u8::from(markers.iter().any(|m| !m.ready()))
-}
-
-/// The generation floors as text: one line per app, then what a node of
-/// this version needs.
-pub(crate) fn markers_text(bucket: &str, markers: &[gf::AppMarkers], this: Minor) -> String {
+/// What [`read_too_old`] found, as text: nothing without one.
+pub(crate) fn too_old_text(old: &[(String, String)]) -> String {
     let mut out = String::new();
-    if markers.is_empty() {
-        return out;
+    if !old.is_empty() {
+        let oldest = floor::OLDEST;
+        let _ = writeln!(out, "Too old for this version, which starts from {oldest}:");
     }
-    let _ = writeln!(
-        out,
-        "Per-actor markers (nodes of this version, {this}, start only on an app whose markers \
-         are cleaned)"
-    );
-    let rows: Vec<[String; 3]> = markers
-        .iter()
-        .map(|m| {
-            [
-                format!("  {}", m.app),
-                m.state().to_owned(),
-                m.detail(bucket),
-            ]
-        })
-        .collect();
-    crate::status::table(&mut out, ["  APP", "MARKERS", "DETAIL"], &rows);
-    let left = markers.iter().filter(|m| !m.ready()).count();
-    if left > 0 {
-        let _ = writeln!(
-            out,
-            "{left} of {} apps would be refused by a node of this version: clean them with a \
-             `wasmkeep` of {} before upgrading any node to 0.15",
-            markers.len(),
-            gf::CLEANED_BY
-        );
+    for (app, why) in old {
+        let _ = writeln!(out, "  {app}: {why}");
     }
     out
-}
-
-/// The generation floors as JSON, under `markers` in `upgrade status
-/// --json`.
-pub(crate) fn markers_json(bucket: &str, markers: &[gf::AppMarkers]) -> Value {
-    json!(
-        markers
-            .iter()
-            .map(|m| json!({
-                "app": m.app,
-                // `cleaned`, `empty`, `deleted`, `not cleaned`, `unreadable`.
-                "state": m.state(),
-                // Whether a node of this version starts on it.
-                "ready": m.ready(),
-                "generation_floor": m.floor.as_ref().ok().and_then(|f| f.map(|f| f.generation)),
-                "detail": m.detail(bucket),
-            }))
-            .collect::<Vec<_>>()
-    )
 }
 
 /// A read-only command warns and goes on when a live node is outside
@@ -400,21 +360,16 @@ pub(crate) fn status_json(apps: &[AppUpgrade], this: Minor) -> Value {
     })
 }
 
-/// From the floor [`app_changed::SINCE`] on, an app's nodes read its
-/// change marker each period: a finalize at or above it writes the
-/// marker, so it exists before any other writer's (a node then reads
+/// An app's nodes read its change marker each period: a finalize writes
+/// it, so it exists before any other writer's (a node then reads
 /// one key, never a missing one). `false` if the write failed, said.
 async fn write_marker(
     bucket: &ObjectStoreBucket,
     tenant: &str,
     app: &str,
-    floor: Minor,
     say: &mut (dyn FnMut(String) + Send),
 ) -> bool {
     use wasmkeep_cluster::control::Keys as _;
-    if !app_changed::in_force(Some(floor)) {
-        return true;
-    }
     let body = app_changed::body(&wasmkeep_cluster::control::new_request_id());
     match bucket
         .put_body(&app_changed::key("", tenant, app), body)
@@ -488,7 +443,7 @@ pub(crate) async fn finalize(
         match upgrade::finalize_write(bucket, tenant, name, target, now(), horizon).await {
             Ok(Finalize::Already(floor)) => {
                 say(format!("{}: already finalized at {floor}", app.app));
-                failed |= !write_marker(bucket, tenant, name, floor, say).await;
+                failed |= !write_marker(bucket, tenant, name, say).await;
                 settled.push((tenant, name, app, false));
             }
             Ok(Finalize::Raise(from, to)) => {
@@ -498,7 +453,7 @@ pub(crate) async fn finalize(
                     app.app,
                     from.map_or_else(|| app.floor_text(), |f| f.to_string())
                 ));
-                failed |= !write_marker(bucket, tenant, name, to, say).await;
+                failed |= !write_marker(bucket, tenant, name, say).await;
                 written.push((tenant, name, app, true));
             }
             Err(why) => {

@@ -570,7 +570,6 @@ impl ObjectStore for NoRights {
 /// minute, and two reads when the change marker moves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_without_the_rights_asks_nothing_at_rest() {
-    let _on = wasmkeep_server::apps::change_marker_in_force("default/shop");
     let _often =
         wasmkeep_server::apps::change_marker_fallback("default/shop", Duration::from_millis(300));
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -931,7 +930,6 @@ async fn a_node_without_the_key_leaves_a_restore_to_another() {
 /// marker, and within the fallback when the marker was lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_node_follows_the_line_and_its_marker() {
-    let _on = wasmkeep_server::apps::change_marker_in_force("default/shop");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
     let key = SecretsKey::generate().unwrap();
@@ -982,7 +980,6 @@ async fn a_running_node_follows_the_line_and_its_marker() {
 /// marker moved, and not again at rest, whatever the fallback.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_that_is_not_sealed_is_not_asked_about_at_rest() {
-    let _on = wasmkeep_server::apps::change_marker_in_force("default/shop");
     let _often =
         wasmkeep_server::apps::change_marker_fallback("default/shop", Duration::from_millis(300));
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

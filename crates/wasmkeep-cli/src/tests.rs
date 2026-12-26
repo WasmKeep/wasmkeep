@@ -262,8 +262,8 @@ fn actor_move_refuses_an_unmigrated_tenant() {
 }
 
 /// The writer gate precedes both deleting an earlier move and writing its own,
-/// even with --force, for a higher or unreadable floor. A missing/current floor
-/// remains writable.
+/// even with --force, for a higher or unreadable floor, and for a missing one of an
+/// app with state. A current floor remains writable.
 #[test]
 fn actor_move_checks_the_app_floor_before_any_mutation() {
     use clap::Parser as _;
@@ -283,7 +283,8 @@ fn actor_move_checks_the_app_floor_before_any_mutation() {
         ),
         (Some(b"unreadable floor".to_vec()), true),
         (Some(floor::encode(this)), false),
-        (None, false),
+        (Some(floor::encode(floor::OLDEST)), false),
+        (None, true),
     ] {
         let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -322,7 +323,9 @@ fn actor_move_checks_the_app_floor_before_any_mutation() {
         if refused {
             let error = result.unwrap_err().to_string();
             assert!(
-                error.contains("older than the cluster") || error.contains("unreadable"),
+                error.contains("older than the cluster")
+                    || error.contains("unreadable")
+                    || error.contains("from 0.19 on"),
                 "{error}"
             );
             rt.block_on(async {
@@ -350,6 +353,7 @@ fn actor_move_replaces_the_actors_earlier_request() {
     use object_store::{ObjectStore, memory::InMemory};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let mv = |actor: &str, to: &str| {
         let super::Cli {
             command: super::Command::Actor(super::ActorCommand::Move(args)),
@@ -391,6 +395,8 @@ fn actor_move_replaces_the_actors_earlier_request() {
             .into_iter()
             .map(|m| m.location.to_string())
             .filter(|k| k.contains("/moves/"))
+            // Each with an id of its own.
+            .map(|k| k.rsplit_once('.').unwrap().0.to_owned())
             .collect()
     });
     listed.sort();
@@ -590,8 +596,9 @@ fn actor_delete_writes_its_request_and_waits_for_it() {
     // No such actor, by the node's look.
     let e = run_with(".absent").unwrap_err();
     assert!(e.contains("no such actor"), "{e}");
-    // One node found nothing, another then carried it out.
-    run_with(".absent .done").unwrap();
+    // One node carried it out, another that came later found nothing. In that
+    // order: a look between the two writes sees the first alone.
+    run_with(".done .absent").unwrap();
     // Carried out: done; outcomes remain readable for resumed waiters.
     run_with(".done").unwrap();
     assert!(requests(&store).iter().any(|key| key.ends_with(".done")));
@@ -1347,24 +1354,26 @@ fn a_node_following_an_app_takes_its_rules_from_the_deploy() {
     deployed.apply("monitor", "existing").unwrap();
     let flags = vec![("monitor".to_owned(), "internal".to_owned())];
     let served = ["hub", "monitor"];
-    // Rules deployed (marker): --access refused, with the command to run.
-    let e = super::serve_app_rules(&flags, &served, true, deployed.clone(), "t", "a")
+    // --access refused, with the command to run.
+    let e = super::serve_app_rules(&flags, &served, deployed.clone(), "t", "a")
         .unwrap_err()
         .to_string();
     assert!(
         e.contains("wasmkeep deploy --app t/a --bucket ... --access monitor=internal"),
         "{e}"
     );
-    let rules = super::serve_app_rules(&[], &served, true, deployed.clone(), "t", "a").unwrap();
+    let rules = super::serve_app_rules(&[], &served, deployed, "t", "a").unwrap();
     assert_eq!(rules.of("monitor"), wasmkeep_server::Access::Existing);
-    // Never deployed: the flags, during the migration; else nothing.
-    let rules =
-        super::serve_app_rules(&flags, &served, false, Default::default(), "t", "a").unwrap();
-    assert_eq!(rules.of("monitor"), wasmkeep_server::Access::Internal);
-    let rules = super::serve_app_rules(&[], &served, false, Default::default(), "t", "a").unwrap();
-    assert_eq!(rules.of("monitor"), wasmkeep_server::Access::Open);
-    let typo = vec![("monitr".to_owned(), "existing".to_owned())];
-    assert!(super::serve_app_rules(&typo, &served, false, Default::default(), "t", "a").is_err());
+}
+
+/// The upgrade floor of `acme/shop` under `wk/`, at the oldest one this version
+/// takes over.
+fn finalized(rt: &tokio::runtime::Runtime, store: &std::sync::Arc<dyn object_store::ObjectStore>) {
+    use object_store::{ObjectStoreExt as _, path::Path};
+    use wasmkeep_cluster::app_format::floor;
+    let body = floor::encode(floor::OLDEST);
+    let at = Path::from("wk/formats/acme/shop/floor");
+    rt.block_on(store.put(&at, body.into())).unwrap();
 }
 
 /// `wasmkeep serve` with the cluster flags and `extra`.
@@ -2257,6 +2266,7 @@ fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail, Witness};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let witness = |node: &str| Witness {
         node: NodeName::new(node).unwrap(),
@@ -2384,6 +2394,7 @@ fn an_actor_that_waits_for_a_lost_witness_is_said_to() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let key = Path::from("wk/state/acme/shop/owners/c/a");
     let record = OwnerRecord {
         holder: None,
@@ -2510,6 +2521,10 @@ fn accept_loss_says_since_when_and_takes_one_actor_of_a_node() {
         ("other", record(None, "n4")),
     ];
     rt.block_on(async {
+        let floor = wasmkeep_cluster::app_format::floor::OLDEST;
+        let body = wasmkeep_cluster::app_format::floor::encode(floor);
+        let at = Path::from("wk/formats/acme/shop/floor");
+        store.put(&at, body.into()).await.unwrap();
         for (name, r) in &records {
             store.put(&key(name), r.encode().into()).await.unwrap();
         }
@@ -2597,6 +2612,7 @@ fn accept_loss_gives_up_only_what_it_showed() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &inner);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let record = OwnerRecord {
         holder: None,
@@ -2904,6 +2920,7 @@ fn accept_loss_reports_each_change_before_a_later_error() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &inner);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let record = OwnerRecord {
         holder: None,
@@ -2973,6 +2990,7 @@ fn accept_loss_stops_at_a_failing_output() {
     use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
     let rt = tokio::runtime::Runtime::new().unwrap();
+    finalized(&rt, &store);
     let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
     let record = OwnerRecord {
         holder: None,
@@ -3033,14 +3051,4 @@ fn accept_loss_stops_at_a_failing_output() {
     };
     assert_ne!(read("a"), record, "a's loss was accepted");
     assert_eq!(read("b"), record, "b was not reached");
-}
-
-/// Once the app's floor is at 0.14, a request with an id whose outcome the
-/// nodes decide still exits 3, but the advice says asking again is safe
-/// (ADR 0017, amendment of 2026-12-10); before it, it says to wait.
-#[test]
-fn an_undecided_move_with_an_id_says_asking_again_is_safe() {
-    assert!(super::undecided_advice(true).contains("Asking again is safe"));
-    assert!(super::undecided_advice(false).contains("before asking again"));
-    assert!(!super::undecided_advice(false).contains("safe"));
 }

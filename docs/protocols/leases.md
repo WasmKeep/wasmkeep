@@ -180,7 +180,8 @@ The steps, in this order:
    keeps two processes off one disk. It never proves who owns an actor.
 2. **Test the bucket's conditional writes** on an object under `probe/`.
 3. **Read the upgrade floor.** A floor above this version stops the start, and so
-   does an unreadable one. Then read the app's generation floor
+   does an unreadable one. So does a floor below 0.19, or none, in an app that has
+   actors in the bucket or another registered node. Then read the app's generation floor
    ([ADR 0045](../adr/0045-the-generation-floor-of-a-restored-app.md)).
 4. **Check the versions of the other nodes**
    ([ADR 0043](../adr/0043-rolling-upgrades.md)). Beside it, **check that nobody
@@ -638,8 +639,6 @@ start a new id leaves old ones behind. The live nodes remove them.
   any app of the prefix: the lease is what frees such a record. An unreadable
   record may name any node, and keeps every lease. So does a tombstone that the move
   of the layout left among the records.
-- **Only if the app's floor is 0.9 or later,** and no older node of the app is
-  live.
 
 The removal has two steps, since a bucket's DELETE takes no condition:
 
@@ -667,9 +666,10 @@ every node.
 
 `wasmkeep cluster forget <node>` does the same by hand for a `released` lease
 more than 41 s old. Until then a request of the old process may still land, and a
-restore of the whole app waits for that only while it finds the lease. It also removes an unreadable object. It never removes a
-`live` or `fenced` lease. For an unreadable object, or an app whose floor is
-below 0.9, there is no mark: the command reads the object again, then deletes it.
+restore of the whole app waits for that only while it finds the lease. It also
+removes an unreadable object. It never removes a `live` or `fenced` lease. For an
+unreadable object there is no mark: the command reads the object again, then
+deletes it.
 
 ## Failure cases
 
@@ -816,8 +816,7 @@ The second group only makes an actor or a node wait:
   the skew ahead, does not come back on that reader until its clock is right.
 - After a clock stepped back, a node's own end may look older than a body read
   before. Its actors are free on that reader only after ttl plus grace of reads.
-- An app with no live node, or whose floor is below 0.9, removes no lease. Use
-  `cluster forget`.
+- An app with no live node removes no lease. Use `cluster forget`.
 - A process that stops during its first write may leave a `live` lease, if two
   tries get no answer. A peer fences it.
 

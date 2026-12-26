@@ -23,13 +23,6 @@
 
 use super::*;
 
-/// Whether this build tends its tenures once its floor is its own
-/// version.
-fn tends() -> bool {
-    wasmkeep_cluster::upgrade::this_minor()
-        .is_ok_and(|this| this >= wasmkeep_cluster::takeover::REWRITE_SINCE)
-}
-
 impl Trio {
     /// Stops node `id`: its listeners closed.
     async fn stop(&mut self, id: &str) {
@@ -113,7 +106,7 @@ async fn writes_until(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_witness_is_resumed_without_a_release() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
     let mut t = trio().await;
@@ -177,7 +170,7 @@ async fn a_restarted_witness_is_resumed_without_a_release() {
 /// ended for it, and the record is not written again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopping_witness_is_not_taken_for_one_that_left() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
     let t = trio().await;
@@ -241,39 +234,19 @@ async fn owned_by_a_past_its_recorded_head() -> (Trio, &'static str, &'static st
     (t, witness, other, n)
 }
 
-/// Three nodes in the middle of an upgrade, `x` on `a`, `c` of `version`; what a
-/// snapshot replaces goes at once.
-async fn mixed(version: &'static str) -> Trio {
-    mixed_with(version, |cluster| {
+/// Three nodes, `x` on `a`; what a snapshot replaces goes at once.
+async fn collecting() -> Trio {
+    collecting_with(|cluster| {
         cluster.history_retention = Duration::ZERO;
     })
     .await
 }
 
-/// [`mixed`], `adjust` applied to each node's cluster settings.
-async fn mixed_with(
-    version: &'static str,
-    adjust: fn(&mut wasmkeep_server::ClusterConfig),
-) -> Trio {
-    use object_store::ObjectStoreExt as _;
-    use wasmkeep_cluster::app_format::floor;
-    // As in the middle of an upgrade: finalized at 0.18, so that `c` may serve.
+/// [`collecting`], `adjust` applied to each node's cluster settings.
+async fn collecting_with(adjust: fn(&mut wasmkeep_server::ClusterConfig)) -> Trio {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let minor = floor::Minor {
-        major: 0,
-        minor: 18,
-    };
-    let key = StorePath::from(floor::key("", "default", "default"));
-    shared.put(&key, floor::encode(minor).into()).await.unwrap();
     let t = trio_on(shared, None, None, &|config| {
-        let cluster = config.cluster.as_mut().unwrap();
-        adjust(cluster);
-        let of = if cluster.node_id == "c" {
-            version
-        } else {
-            "0.19.0"
-        };
-        cluster.version = Some(of.into());
+        adjust(config.cluster.as_mut().unwrap());
     })
     .await;
     let (_witness, _other) = owned_by_a(&t).await;
@@ -285,10 +258,10 @@ async fn mixed_with(
 /// collected all the same, and a takeover replays its end only.
 #[tokio::test(flavor = "multi_thread")]
 async fn steady_writes_are_snapshotted_and_a_takeover_replays_little() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
-    let t = mixed("0.18.5").await;
+    let t = collecting().await;
     t.flaky[0].delay_wal_ms.store(8, Ordering::SeqCst);
     let mut last = 1;
     for _ in 0..400 {
@@ -337,8 +310,8 @@ async fn steady_writes_are_snapshotted_and_a_takeover_replays_little() {
 /// The 64th segment since the last snapshot, and a few after it, are acknowledged
 /// with the bucket's answers held back. Then they land, and no event follows.
 /// Whether a snapshot does.
-async fn snapshotted_once_its_segment_landed(version: &'static str) -> bool {
-    let t = mixed(version).await;
+async fn snapshotted_once_its_segment_landed() -> bool {
+    let t = collecting().await;
     for n in 2..=60 {
         write_on_a(&t, n).await;
     }
@@ -368,71 +341,19 @@ async fn snapshotted_once_its_segment_landed(version: &'static str) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_due_behind_a_backlog_is_sent_once_its_segment_landed() {
-    if over_tls() && tends() {
-        assert!(snapshotted_once_its_segment_landed("0.18.5").await);
+    if over_tls() {
+        assert!(snapshotted_once_its_segment_landed().await);
     }
-}
-
-/// Beside a node that refuses for good an actor whose recorded head was collected
-/// (0.18.4 and before), as that release does: at an event that finds the backlog
-/// empty only.
-#[tokio::test(flavor = "multi_thread")]
-async fn beside_an_older_node_a_snapshot_waits_for_an_empty_backlog() {
-    if over_tls() && tends() {
-        assert!(!snapshotted_once_its_segment_landed("0.18.4").await);
-    }
-}
-
-/// An older node joins while the snapshot waits for its segment: it is sent, and
-/// nothing below it is collected, for that node would refuse the actor then.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_older_node_that_joins_during_the_wait_stops_the_collection() {
-    if !over_tls() || !tends() {
-        return;
-    }
-    let t = mixed("0.18.5").await;
-    for n in 2..=60 {
-        write_on_a(&t, n).await;
-    }
-    t.flaky[0].hold_wal_puts.send_replace(true);
-    for n in 61..=70 {
-        write_on_a(&t, n).await;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let _older = node_configured(
-        "d",
-        dir.path(),
-        &t.shared,
-        Duration::from_secs(30),
-        &["t"],
-        test_actor_wasm(),
-        Duration::from_secs(30),
-        "",
-        |config| {
-            no_placement(config);
-            config.peer_held.insert("t".into());
-            config.cluster.as_mut().unwrap().version = Some("0.18.4".into());
-        },
-    )
-    .await;
-    settle().await;
-    assert_eq!(history_of(&t.shared, "x").await.0, [1], "not before");
-    t.flaky[0].hold_wal_puts.send_replace(false);
-    let taken = async || history_of(&t.shared, "x").await.0.iter().any(|at| *at > 1);
-    eventually("snapshotted", taken).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let (snapshots, segments) = history_of(&t.shared, "x").await;
-    assert!(segments.contains(&2), "{snapshots:?} {segments:?}");
 }
 
 /// No room for a copy that would wait, or never enough for this database: an
 /// event that finds the backlog empty takes the snapshot itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_room_for_a_copy_an_empty_backlog_is_enough() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
-    let t = mixed("0.18.5").await;
+    let t = collecting().await;
     let _none_free = wasmkeep_server::hold_node_snapshot_copies();
     for n in 2..=70 {
         write_on_a(&t, n).await;
@@ -448,10 +369,10 @@ async fn without_room_for_a_copy_an_empty_backlog_is_enough() {
 /// the delete has erased the history: the second erase takes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_that_lands_after_a_delete_is_erased_again() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
-    let t = mixed_with("0.18.5", |cluster| {
+    let t = collecting_with(|cluster| {
         cluster.late_landing = Duration::from_secs(3);
     })
     .await;
@@ -478,7 +399,7 @@ async fn a_snapshot_that_lands_after_a_delete_is_erased_again() {
 /// past it. Another node serves the actor.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_actor_whose_recorded_head_was_collected_is_taken_over() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
     let (t, _witness, _other, n) = owned_by_a_past_its_recorded_head().await;
@@ -514,7 +435,7 @@ async fn an_actor_whose_recorded_head_was_collected_is_taken_over() {
 /// both lost, nobody serves the actor.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collected_head_does_not_stand_for_the_witnesss_tail() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
     let (t, witness, other, n) = owned_by_a_past_its_recorded_head().await;
@@ -553,7 +474,7 @@ async fn a_collected_head_does_not_stand_for_the_witnesss_tail() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_witness_store_is_renamed_and_the_owner_killed() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
     let mut t = trio().await;
@@ -655,7 +576,7 @@ async fn a_replaced_witness_store_is_renamed_and_the_owner_killed() {
 /// serves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tenure_lost_before_its_restore_leaves_no_tail() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
     let mut t = trio().await;
@@ -741,7 +662,7 @@ async fn a_tenure_lost_before_its_restore_leaves_no_tail() {
 /// it stayed naming `b`, which `cluster forget` then refused to forget.)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_only_peer_draining_leaves_a_record_with_no_witness() {
-    if !over_tls() || !tends() {
+    if !over_tls() {
         return;
     }
     let mut t = trio().await;

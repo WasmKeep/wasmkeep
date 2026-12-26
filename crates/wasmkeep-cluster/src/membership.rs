@@ -183,36 +183,26 @@ pub struct NodeInfo {
     /// It reads manifest format 10 (`connection` lines), opens a secrets
     /// set with a `_connection` scope and links `wasmkeep:connect`
     /// (heartbeat line 11, `connect`, ADR 0032, section 15): a version
-    /// with a connection, a set that gains its first `_connection` entry
-    /// and a component that imports the package are written only while
-    /// every live node of the app announces it. Announced only by a build
-    /// that carries the connector ([`crate::upgrade::CONNECTIONS_BUILT`]).
+    /// with a connection is written only while every live node of the app
+    /// announces it.
     pub can_connect: bool,
     /// It carries the Redis connector: it reads a `connection` line of
     /// kind `redis` and links `wasmkeep:connect/redis` (heartbeat line 11,
-    /// `connect-redis`, ADR 0032, section 4). A version with such a line
-    /// and a component that imports the interface are written only while
-    /// every live node of the app announces it
-    /// ([`crate::upgrade::CONNECT_REDIS`]).
+    /// `connect-redis`, ADR 0032, section 4). Every node since 0.14 announces
+    /// it.
     pub can_connect_redis: bool,
     /// It carries the MySQL connector: it reads a `connection` line of
     /// kind `mysql` and links `wasmkeep:connect/mysql` (`connect-mysql`,
-    /// ADR 0032, section 4). A version with such a line and a component
-    /// that imports the interface are written only while every live node
-    /// of the app announces it ([`crate::upgrade::CONNECT_MYSQL`]).
+    /// ADR 0032, section 4). Every node since 0.15 announces it.
     pub can_connect_mysql: bool,
     /// It carries the NATS connector: it reads a `connection` line of
     /// kind `nats` and links `wasmkeep:connect/nats` (`connect-nats`,
-    /// ADR 0032, section 4). A version with such a line and a component
-    /// that imports the interface are written only while every live node
-    /// of the app announces it ([`crate::upgrade::CONNECT_NATS`]).
+    /// ADR 0032, section 4). Every node since 0.15 announces it.
     pub can_connect_nats: bool,
     /// It carries PostgreSQL transactions across calls: it links
     /// `wasmkeep:connect/postgres-transactions`
-    /// (`connect-postgres-transactions`, ADR 0032, section 6). A component
-    /// that imports the interface is written only while every live node of
-    /// the app announces it
-    /// ([`crate::upgrade::CONNECT_POSTGRES_TRANSACTIONS`]).
+    /// (`connect-postgres-transactions`, ADR 0032, section 6). Every node
+    /// since 0.15 announces it.
     pub can_connect_postgres_transactions: bool,
     /// It knows the removal of ended actors' records (heartbeat line 11,
     /// `records-removed`, ADR 0054, section 7): it reads the mark
@@ -1137,14 +1127,12 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_witness: self.witness_enabled(),
             can_witness_landings: self.witness_enabled(),
             can_witness_open: self.witness_enabled(),
-            // ADR 0032, section 15: announced only by a build that carries
-            // the connector itself, never by one that only reads its
-            // manifest lines and secrets scope.
-            can_connect: crate::upgrade::CONNECTIONS_BUILT,
-            can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
-            can_connect_mysql: crate::upgrade::CONNECT_MYSQL_BUILT,
-            can_connect_nats: crate::upgrade::CONNECT_NATS_BUILT,
-            can_connect_postgres_transactions: crate::upgrade::CONNECT_POSTGRES_TRANSACTIONS_BUILT,
+            // ADR 0032, section 15.
+            can_connect: true,
+            can_connect_redis: true,
+            can_connect_mysql: true,
+            can_connect_nats: true,
+            can_connect_postgres_transactions: true,
             // ADR 0054, section 7: every node of this version knows the
             // mark and the ended index.
             can_remove_records: true,

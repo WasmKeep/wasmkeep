@@ -20,19 +20,13 @@
 //! - A **released** or **fenced** lease of its app whose `written_at` is
 //!   older than the removal period (24 h by default, never less than the
 //!   window `cluster forget` itself waits) is removed with the command's
-//!   steps after the finalize: the lease read with its version; the gate
-//!   of the mark ([`crate::upgrade::forget_gate`]: the app's floor at
-//!   `0.9` or later, no live older node), once a round; no ownership
-//!   record of any app under the prefix naming the node (as its holder, or
-//!   as its witness or tail, ADR 0046), found by a sweep of the records
-//!   (below); then the mark written `If-Match` on that version and deleted
-//!   ([`crate::node_lease::forget_released`]). One difference from the
-//!   command: the gate is read before the records (the command reads the
-//!   records first). As in the command, an object under `owners/` that
-//!   cannot be read as a record may name any node, a migration tombstone
-//!   included: it keeps every lease (`names_of`). When the gate blocks
-//!   nothing is written: never the delete without a condition that the
-//!   command falls back to.
+//!   steps: the lease read with its version; no ownership record of any app
+//!   under the prefix naming the node (as its holder, or as its witness or
+//!   tail, ADR 0046), found by a sweep of the records (below); then the
+//!   mark written `If-Match` on that version and deleted
+//!   ([`crate::node_lease::forget_released`]). As in the command, an object
+//!   under `owners/` that cannot be read as a record may name any node, a
+//!   migration tombstone included: it keeps every lease (`names_of`).
 //! - A **live** lease of its app not written for the removal period, by
 //!   its own `written_at` and by the bucket's last-modified time both, is
 //!   fenced ([`crate::node_lease::fence`], the conditional write a
@@ -331,8 +325,6 @@ pub struct Round {
     /// Cleared for removal but left for a later round ([`MAX_PER_ROUND`],
     /// the round's time budget, or the remover told to stop).
     pub left: usize,
-    /// What blocks the mark for this app, when it does: nothing written.
-    pub blocked: Option<String>,
     /// The request that failed, when one did: the round stopped there.
     pub failed: Option<String>,
     /// Ownership records the sweep judged this round.
@@ -1057,31 +1049,6 @@ impl Remover {
             return Ok(round);
         }
         due.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-
-        // The gate of the mark, once a round, read after the leases'
-        // versions: before the finalize a node that does not know the mark
-        // may start under that id.
-        if self.fault != Fault::Unmarked {
-            match crate::upgrade::forget_gate(bucket, app, clock.now_ms(), settings.horizon_ms)
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(blocked)) => {
-                    round.blocked = Some(blocked.to_string());
-                    let until = clock.now_ms().saturating_add(settings.hold_back_ms);
-                    for (_, key, _) in &due {
-                        self.held.insert(key.clone(), until);
-                    }
-                    self.failures = 0;
-                    return Ok(round);
-                }
-                Err(e) => {
-                    let why = format!("reading the gate of the mark: {e:?}");
-                    self.failed(&mut round, why, clock.now_ms(), settings);
-                    return Ok(round);
-                }
-            }
-        }
 
         // Leases a sweep found named, due again at the version it answered
         // for: what named them is read alone (#600). While it still names

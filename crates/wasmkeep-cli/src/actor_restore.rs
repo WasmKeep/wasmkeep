@@ -767,6 +767,7 @@ mod tests {
         ] {
             store.put(&Path::from(at), body.into()).await.unwrap();
         }
+        with_floor(&store).await;
         store
     }
 
@@ -866,7 +867,7 @@ mod tests {
     async fn with_floor(live: &Store) {
         use object_store::ObjectStoreExt as _;
         let at = object_store::path::Path::from("formats/t/a/floor");
-        let floor = b"wasmkeep-floor 1\n0.10\n".to_vec();
+        let floor = b"wasmkeep-floor 1\n0.19\n".to_vec();
         live.put(&at, floor.into()).await.unwrap();
     }
 
@@ -977,12 +978,6 @@ mod tests {
             for from in [Some(&plain), None] {
                 let live = small_app().await;
                 let hidden: Store = std::sync::Arc::new(Denied(live.clone()));
-                // Without a floor nobody can tell, once there is history.
-                let refused = restore_actor(&hidden, from, secrets).await.unwrap_err();
-                let refused = format!("{refused:#}");
-                assert!(refused.contains("no upgrade floor"), "{refused}");
-                assert!(staged(&live).await.is_empty());
-                with_floor(&live).await;
                 restore_actor(&hidden, from, secrets).await.unwrap();
                 let filed = staged(&live).await;
                 assert_eq!(filed.len(), 1);
@@ -990,7 +985,6 @@ mod tests {
             }
         }
         let live = small_app().await;
-        with_floor(&live).await;
         let hidden: Store = std::sync::Arc::new(Denied(live.clone()));
         let refused = restore_actor(&hidden, Some(&sealed), &given).await;
         let refused = format!("{:#}", refused.unwrap_err());
@@ -999,8 +993,8 @@ mod tests {
         assert!(staged(&live).await.is_empty());
     }
 
-    /// Finalized above this `wasmkeep`, as an app that a later release encrypted is:
-    /// nothing is staged.
+    /// Finalized above this `wasmkeep`, as an app that a later release encrypted is,
+    /// or an app too old to be taken over: nothing is staged.
     #[tokio::test]
     async fn nothing_is_staged_below_the_upgrade_floor() {
         use object_store::ObjectStoreExt as _;
@@ -1012,6 +1006,11 @@ mod tests {
         let refused = restore_actor(&live, None, &[]).await.unwrap_err();
         let refused = refused.to_string();
         assert!(refused.contains("older than the cluster"), "{refused}");
+        assert!(staged(&live).await.is_empty());
+        live.delete(&at).await.unwrap();
+        let refused = restore_actor(&live, None, &[]).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains("from 0.19 on"), "{refused}");
         assert!(staged(&live).await.is_empty());
     }
 
@@ -1095,6 +1094,7 @@ mod tests {
     /// Writes an actor of one transaction, `class/name`, made by `sql`, into `t/a`.
     async fn put_actor(live: &Store, class: &str, name: &str, sql: &[&str], restored: bool) {
         use object_store::{ObjectStoreExt as _, path::Path};
+        with_floor(live).await;
         let temp = tempfile::tempdir().unwrap();
         let state = wasmkeep_storage::StateDir {
             dir: "actors".into(),
@@ -1535,6 +1535,7 @@ mod tests {
         use object_store::{ObjectStoreExt as _, path::Path};
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::new(object_store::memory::InMemory::new());
+        with_floor(&store).await;
         let temp = tempfile::tempdir().unwrap();
         let storage = wasmkeep_storage::Storage::new(
             wasmkeep_storage::StorageConfig::new(temp.path()),
@@ -1641,6 +1642,7 @@ mod tests {
         use object_store::{ObjectStoreExt as _, path::Path};
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::new(object_store::memory::InMemory::new());
+        with_floor(&store).await;
         let temp = tempfile::tempdir().unwrap();
         let state = wasmkeep_storage::StateDir {
             dir: "actors".into(),
@@ -1727,6 +1729,7 @@ mod tests {
         for name in ["wasmkeep_shard_keeper", "wasmkeep_directory_map"] {
             let store: std::sync::Arc<dyn object_store::ObjectStore> =
                 std::sync::Arc::new(object_store::memory::InMemory::new());
+            with_floor(&store).await;
             let temp = tempfile::tempdir().unwrap();
             let state = wasmkeep_storage::StateDir {
                 dir: "actors".into(),

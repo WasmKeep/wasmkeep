@@ -112,9 +112,6 @@ impl ActorState {
         let Some(cluster) = self.cluster.clone() else {
             return Removal::Refused("not in a cluster".into());
         };
-        if !cluster.records_removed_gate(false).await {
-            return Removal::Refused("the gate of records-removed is closed".into());
-        }
         if self.held.is_some() || self.live.is_some() {
             return Removal::Kept("active");
         }
@@ -455,8 +452,7 @@ pub(super) async fn removal_loop(service: std::sync::Weak<ServiceInner>, cluster
             || inner
                 .deploy_behind
                 .load(std::sync::atomic::Ordering::Acquire)
-            || !cluster.collects_removals()
-            || !cluster.records_removed_gate(true).await
+            || !cluster.collects_expiry()
         {
             continue;
         }

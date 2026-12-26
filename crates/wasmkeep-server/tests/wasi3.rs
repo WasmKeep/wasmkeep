@@ -299,6 +299,11 @@ async fn a_deploy_of_a_0_3_component_needs_wasi3_on_every_live_node() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let rt = runtime(true);
+    // Finalized, as an app with nodes is.
+    let floor = wasmkeep_cluster::app_format::floor::OLDEST;
+    let body = wasmkeep_cluster::app_format::floor::encode(floor);
+    let key = "formats/default/shop/floor".into();
+    store.put(&key, body.into()).await.unwrap();
     heartbeat(&store, "n1", &format!("{WORDS} wasi3")).await;
     heartbeat(&store, "n2", WORDS).await;
     let e = app

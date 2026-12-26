@@ -684,48 +684,32 @@ pub(crate) fn deploy_warnings(
 }
 
 /// The rules a node following an app starts with (ADR 0013): the deployed
-/// version's, once rules have been deployed (`marked`; `--access` is then
-/// refused); before that, `--access` if given (the migration's first step),
-/// with a warning either way.
+/// version's. `--access` is refused. An app that never deployed rules does
+/// not come here ([`require_rooted`]).
 pub(crate) fn serve_app_rules(
     flags: &[(String, String)],
     served: &[&str],
-    marked: bool,
     deployed: wasmkeep_server::AccessRules,
     tenant: &str,
     app: &str,
 ) -> anyhow::Result<wasmkeep_server::AccessRules> {
-    if marked {
-        if !flags.is_empty() {
-            let given: Vec<String> = flags
-                .iter()
-                .map(|(c, m)| format!("--access {c}={m}"))
-                .collect();
-            anyhow::bail!(
-                "--access cannot be used with --app: this app's access rules come with its \
-                 deploys (ADR 0013). If these rules are not deployed yet, deploy them once:\n  \
-                 wasmkeep deploy --app {tenant}/{app} --bucket ... {}\n\
-                 then start this node without --access.",
-                given.join(" ")
-            );
-        }
-        // A fact, once per start (each deploy logs its own): open is the
-        // default, and a deploy with `--access CLASS=MODE` changes it.
-        tracing::info!("access rules (deployed): {}", deployed.describe(served));
-        return Ok(deployed);
-    }
-    if flags.is_empty() {
-        tracing::warn!(
-            "this app has never deployed access rules: every class is open. \
-             Deploy them with `wasmkeep deploy --access CLASS=MODE`"
+    if !flags.is_empty() {
+        let given: Vec<String> = flags
+            .iter()
+            .map(|(c, m)| format!("--access {c}={m}"))
+            .collect();
+        anyhow::bail!(
+            "--access cannot be used with --app: this app's access rules come with its \
+             deploys (ADR 0013). If these rules are not deployed yet, deploy them once:\n  \
+             wasmkeep deploy --app {tenant}/{app} --bucket ... {}\n\
+             then start this node without --access.",
+            given.join(" ")
         );
-        return Ok(deployed);
     }
-    tracing::warn!(
-        "--access with --app is accepted until access rules are deployed, then ignored: \
-         deploy them with `wasmkeep deploy --access`, then remove the flag"
-    );
-    access_rules(flags, served)
+    // A fact, once per start (each deploy logs its own): open is the
+    // default, and a deploy with `--access CLASS=MODE` changes it.
+    tracing::info!("access rules (deployed): {}", deployed.describe(served));
+    Ok(deployed)
 }
 
 /// The front's scope in secrets and messages (ADR 0023).
@@ -942,9 +926,8 @@ fn dev(args: DevArgs) -> anyhow::Result<()> {
 const DEPLOY_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Refuses to follow a `current` from before 0.4.0 (no token 3, ADR
-/// 0022): its nodes may still take their rules from `--access`, which the
-/// next deploy of this version (token 3 marks the app) would drop at run
-/// time, opening the classes. Refused at start instead, with what to do.
+/// 0022): its rules may never have been deployed, and its classes would be
+/// open. [`serve_app_rules`] rests on it.
 fn require_rooted(
     current: &wasmkeep_server::apps::Current,
     tenant: &str,

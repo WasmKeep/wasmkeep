@@ -19,14 +19,8 @@
 //! the object written before it, and one that read the old marker reads it
 //! again at the next period, which sees the new one.
 //!
-//! **A format with a floor** ([`crate::upgrade::APP_CHANGE_MARKER`]):
-//! writers of 0.16 do not write the marker. A node relies on it only once
-//! the app's upgrade floor is at [`SINCE`] ([`in_force`]) (ADR 0043, sections
-//! 3 and 5). The floor refuses most writers older than 0.17. See
-//! `docs/deploy/upgrading-to-0.17.md` for the exceptions. Until then a
-//! node reads the six every period as before, and a 0.16 CLI's delete
-//! is seen within a period. The floor only goes up, so a node
-//! reads it until it finds it at [`SINCE`], then no more.
+//! Every writer that may write to an app since 0.19 writes the marker (ADR
+//! 0043, section 5), so nodes rely on it from their start.
 //!
 //! What is never relied on: the marker's body (any change counts, its
 //! absence too), and its being there at all (a lost marker costs at most
@@ -36,17 +30,8 @@
 //! wait on the app's node leases) never rest on the period at which a
 //! running node reads them, and every start and every lapse reads the six.
 
-use crate::app_format::floor::Minor;
-
 /// The marker's name under `apps/<tenant>/<app>/`.
 pub const MARKER: &str = "changed";
-
-/// The minor version from which every writer writes the marker: the floor
-/// at which nodes rely on it.
-pub const SINCE: Minor = Minor {
-    major: 0,
-    minor: 17,
-};
 
 /// How long a node goes at most without reading the six, whatever the
 /// marker says: a minute (20 periods of 3 s). What a lost marker costs.
@@ -64,21 +49,10 @@ pub fn body(token: &str) -> Vec<u8> {
     format!("{token}\n").into_bytes()
 }
 
-/// Whether nodes of an app whose upgrade floor reads `floor` rely on the
-/// marker: the floor at [`SINCE`] or above. No record, or one below, keeps
-/// the six reads every period.
-pub fn in_force(floor: Option<Minor>) -> bool {
-    floor.is_some_and(|f| f >= SINCE)
-}
-
 /// When a node reads the six (module documentation). Times are in ms on
 /// one monotonic clock of the node.
 #[derive(Debug, Clone, Default)]
 pub struct ChangeWatch {
-    /// The floor was found at [`SINCE`] or above: the marker is relied on.
-    in_force: bool,
-    /// When the floor was last read (`None`: not yet).
-    floor_read_at: Option<u64>,
     /// The marker as read right before the last full read that succeeded
     /// (`Some(None)`: absent); `None`: no such read (none yet, or the
     /// marker was not read or its read failed), so the next period reads
@@ -91,7 +65,7 @@ pub struct ChangeWatch {
 }
 
 impl ChangeWatch {
-    /// Nothing read yet: the first period reads the floor and the six.
+    /// Nothing read yet: the first period reads the six.
     pub fn new() -> Self {
         Self::default()
     }
@@ -108,49 +82,12 @@ impl ChangeWatch {
         self.fallback_ms.unwrap_or(FALLBACK_MS)
     }
 
-    /// Whether the marker is relied on (the floor was found at [`SINCE`]).
-    pub fn in_force(&self) -> bool {
-        self.in_force
-    }
-
-    /// Whether to read the app's upgrade floor now: until it is found at
-    /// [`SINCE`], at the first period and every [`FALLBACK_MS`].
-    pub fn floor_due(&self, now_ms: u64) -> bool {
-        !self.in_force
-            && self
-                .floor_read_at
-                .is_none_or(|at| now_ms.saturating_sub(at) >= self.fallback())
-    }
-
-    /// The floor as read at `now_ms` (`None`: the read failed or the
-    /// record is unreadable, which proves nothing). Once at [`SINCE`], for
-    /// good: the floor only goes up. The first period after that reads the
-    /// six whatever the marker says, after this read of the floor: a write
-    /// of a 0.16 writer, which writes no marker, landed before the finalize
-    /// that raised the floor, so before this read, and is seen.
-    pub fn floor_read(&mut self, now_ms: u64, floor: Option<Option<Minor>>) {
-        self.floor_read_at = Some(now_ms);
-        if !self.in_force && floor.is_some_and(in_force) {
-            self.in_force = true;
-            self.read_with = None;
-        }
-    }
-
-    /// Whether this period reads the marker: only once it is relied on.
-    pub fn reads_marker(&self) -> bool {
-        self.in_force
-    }
-
     /// Whether this period reads the six, given this period's read of the
-    /// marker, made before (`Err(())`: it failed; anything when the marker
-    /// is not relied on). Yes below the floor, before a first full read,
-    /// after a failed marker read or a failed full read, once
+    /// marker, made before (`Err(())`: it failed). Yes before a first full
+    /// read, after a failed marker read or a failed full read, once
     /// [`FALLBACK_MS`] passed since the last full read, and when the marker
     /// differs from the one read before it.
     pub fn full_read_due(&self, now_ms: u64, marker: Result<Option<&[u8]>, ()>) -> bool {
-        if !self.in_force {
-            return true;
-        }
         let (Some(with), Some(at)) = (&self.read_with, self.full_read_at) else {
             return true;
         };
@@ -181,58 +118,16 @@ impl ChangeWatch {
 mod tests {
     use super::*;
 
-    const fn v(major: u32, minor: u32) -> Minor {
-        Minor { major, minor }
-    }
-
     #[test]
-    fn the_marker_is_relied_on_only_from_the_floor_0_17() {
-        assert!(!in_force(None));
-        assert!(!in_force(Some(v(0, 16))));
-        assert!(in_force(Some(v(0, 17))));
-        assert!(in_force(Some(v(0, 18))));
-        assert!(in_force(Some(v(1, 0))));
+    fn the_marker_has_this_key_and_body() {
         assert_eq!(key("p/", "acme", "shop"), "p/apps/acme/shop/changed");
         assert_eq!(key("", "acme", "shop"), "apps/acme/shop/changed");
         assert_eq!(body("ab12"), b"ab12\n");
     }
 
-    /// Below the floor nothing changes: the six every period, and the
-    /// marker is not even read.
     #[test]
-    fn below_the_floor_every_period_reads_the_six() {
+    fn the_six_are_read_on_a_change_and_every_minute() {
         let mut w = ChangeWatch::new();
-        assert!(w.floor_due(0));
-        w.floor_read(0, Some(Some(v(0, 16))));
-        assert!(!w.reads_marker());
-        for t in 0..30 {
-            assert!(w.full_read_due(t * 3_000, Ok(Some(b"same\n"))));
-            w.full_read(t * 3_000, Some(Some(b"same\n".to_vec())));
-        }
-        // The floor is read again every minute, not every period.
-        assert!(!w.floor_due(59_999));
-        assert!(w.floor_due(60_000));
-        // A failed or unreadable read keeps the six.
-        w.floor_read(60_000, None);
-        assert!(!w.in_force());
-        assert!(w.floor_due(120_000));
-        w.floor_read(120_000, Some(None));
-        assert!(!w.in_force());
-        w.floor_read(180_000, Some(Some(v(0, 17))));
-        assert!(w.in_force() && w.reads_marker());
-        // The first period on the marker reads the six, though the marker
-        // read the same before: a 0.16 write before the finalize is seen.
-        assert!(w.full_read_due(181_000, Ok(Some(b"same\n"))));
-        w.full_read(181_000, Some(Some(b"same\n".to_vec())));
-        assert!(!w.full_read_due(184_000, Ok(Some(b"same\n"))));
-        // Once at the floor, never read again.
-        assert!(!w.floor_due(10_000_000));
-    }
-
-    #[test]
-    fn from_the_floor_the_six_are_read_on_a_change_and_every_minute() {
-        let mut w = ChangeWatch::new();
-        w.floor_read(0, Some(Some(v(0, 17))));
         // The first period reads the six, whatever the marker.
         assert!(w.full_read_due(0, Ok(None)));
         w.full_read(0, Some(None));

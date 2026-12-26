@@ -1701,12 +1701,12 @@ done
 
 # ---------------------------------------------------------------- 1..3 upgrade
 phase=upgrade
-# An app born on the old release is cleaned already.
-begin markers-before-upgrade
-run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
-st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
-if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status before the upgrade: $APP, born on $old_short, cleaned, exit 0"
-else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
+# An app born on the old release is one that the new version takes over.
+begin too-old-before-upgrade
+run_cli too-old-before new cluster upgrade status --bucket "$BUCKET" --json
+st=$(jq -c --arg a "$APP" '[.too_old, (.apps | map(.app) | index($a) != null)]' "$run/too-old-before.txt" 2>/dev/null)
+if [ "$RC" = 0 ] && [ "$st" = '[[],true]' ]; then pass "new CLI cluster upgrade status before the upgrade: $APP, born on $old_short, and no app too old, exit 0"
+else fail "new CLI cluster upgrade status before the upgrade: exit $RC, '$st' (want no app too old, $APP listed, exit 0): $OUT"; fi
 # A leftover pre-lease heartbeat must not keep either version from serving.
 # Leave it across the first new node's start to exercise the skew check's unreadable-object wait, then delete it by key with the new CLI.
 begin retired-heartbeat
@@ -1773,8 +1773,8 @@ run_cli restore-below-floor new backup restore --from "$BACKUP/old" --app "$APP"
 OUT=$(tail -n 1 "$run/restore-below-floor.txt")
 if [ "$RC" != 0 ] && grep -q 'registered nodes' "$run/restore-below-floor.txt" \
   && grep -q 'wasmkeep cluster upgrade finalize' "$run/restore-below-floor.txt" \
-  && grep -q 'wasmkeep cluster markers clean' "$run/restore-below-floor.txt"; then
-  pass "restore below floor 0.10 with a registered node refuses, naming finalize and cleanup: $OUT"
+  && grep -q 'takes over an app from 0.19 on' "$run/restore-below-floor.txt"; then
+  pass "restore over an app of floor 0.9 with a registered node refuses, naming the way: $OUT"
 else fail "restore below floor 0.10: exit $RC: $OUT"; fi
 restore_keys=$(s3 "?list-type=2&prefix=$restore_prefix/" | grep -o '<Key>[^<]*</Key>' | wc -l)
 if [ "$restore_keys" = 2 ] && [ "$(s3obj "$restore_prefix/formats/$APP/floor" | tail -1)" = 0.9 ] \
@@ -2295,8 +2295,11 @@ fi
 # nothing. The app ran on $old_short (an actor created there), and a
 # restore's marker, the only carrier of its actor's generation, is
 # left in it. The app got `markers none` at its first node, so its
-# generation floor is removed by hand: the app as a dormant one last served
-# before its markers were cleaned. No side has `cluster markers clean` (0.14
+# generation floor is removed by hand. Only by hand is an app at floor 0.19 so:
+# a floor of 0.19 is written for an app that holds nothing, or after a node of
+# 0.19 started, which this same check lets through only when cleaned. So
+# `cluster upgrade status` looks at the upgrade floor alone and says nothing of
+# it; the node still refuses. No side has `cluster markers clean` (0.14
 # was the last), so what it leaves is written by hand too; then d serves the
 # app, and that actor starts above the removed marker's number.
 phase=markers
@@ -2314,9 +2317,9 @@ s3 "state/$SIDE_APP/leases/t/gone" -X PUT --data-binary $'wasmkeep-lease 2\n41\n
   || fail "writing a restore's marker for $SIDE_APP's t/gone to moto failed"
 del_obj "state/$SIDE_APP/generation-floor"
 run_cli marks-status new cluster upgrade status --bucket "$BUCKET" --app "$SIDE_APP" --json
-st=$(jq -r '.markers[0].state' "$run/marks-status.txt" 2>/dev/null)
-if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status names $SIDE_APP not cleaned (exit 1)"
-else fail "new CLI cluster upgrade status of $SIDE_APP: exit $RC, '$st' (want not cleaned, exit 1): $OUT"; fi
+st=$(jq -c '[.too_old, .warnings, .apps[0].state]' "$run/marks-status.txt" 2>/dev/null)
+if [ "$RC" = 3 ] && [ "$st" = '[[],[],"no live node"]' ]; then pass "new CLI cluster upgrade status of $SIDE_APP: no live node, not too old (exit 3)"
+else fail "new CLI cluster upgrade status of $SIDE_APP: exit $RC, '$st' (want no live node, not too old, exit 3): $OUT"; fi
 log_from=$(( $(wc -l < "$run/d.log") + 1 ))
 start_side "$new_bin"; t0=$SECONDS; answered=""
 while [ $((SECONDS - t0)) -lt 40 ] && kill -0 "${pid[d]}" 2>/dev/null; do

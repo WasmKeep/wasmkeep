@@ -145,6 +145,7 @@ async fn assets_kept_missing_refuses_and_marker_is_cleaned() {
 #[tokio::test]
 async fn assets_format_7_needs_assets_and_every_word_below_it() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    super::tests::finalized(&store).await;
     let app = AppRef::new(store.clone(), "", "default", "shop");
     let runtime = runtime();
     for missing in ["assets", "rate_limits", "flush", "ends", "front"] {
@@ -161,7 +162,7 @@ async fn assets_format_7_needs_assets_and_every_word_below_it() {
         if missing == "assets" {
             assert!(matches!(error, DeployError::NodesWithoutAssets { .. }));
         }
-        assert_eq!(keys(&store).await.len(), 1, "refusal writes nothing");
+        assert_eq!(keys(&store).await.len(), 2, "refusal writes nothing");
     }
     super::tests::heartbeat(&store, "n", "assets rate_limits flush ends front").await;
     app.deploy_changes(&runtime, changes(b"abc")).await.unwrap();
@@ -347,16 +348,6 @@ fn at_name(name: &str, body: &[u8], immutable: &[&str]) -> Changes {
 fn at(body: &[u8], immutable: &[&str]) -> Changes {
     at_name("static/a.bin", body, immutable)
 }
-/// An app born on a `wasmkeep` of 0.14: its floor is at 0.14, so its
-/// deploys carry the protected names (`wasmkeep-assets 2`).
-fn fourteen(store: &Arc<dyn ObjectStore>) -> AppRef {
-    AppRef::new(store.clone(), "", "default", "shop").as_version(
-        wasmkeep_cluster::app_format::floor::Minor {
-            major: 0,
-            minor: 14,
-        },
-    )
-}
 async fn index_of(app: &AppRef, version: &str) -> Index {
     let hash = app.manifest(version).await.unwrap().assets.unwrap();
     app.read_assets_index(&hash).await.unwrap()
@@ -364,11 +355,11 @@ async fn index_of(app: &AppRef, version: &str) -> Index {
 
 /// The protection outlasts the deploy after it (#487): a deploy that
 /// drops the prefix and keeps the bytes, then one that changes them, is
-/// refused once the floor is at 0.14.
+/// refused.
 #[tokio::test]
 async fn an_immutable_name_keeps_its_bytes_across_later_deploys() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = fourteen(&store);
+    let app = AppRef::new(store.clone(), "", "default", "shop");
     let runtime = runtime();
     app.deploy_changes(&runtime, at(b"abc", &["static/"]))
         .await
@@ -392,7 +383,7 @@ async fn an_immutable_name_keeps_its_bytes_across_later_deploys() {
 #[tokio::test]
 async fn a_removed_immutable_name_keeps_its_bytes_when_added_again() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = fourteen(&store);
+    let app = AppRef::new(store.clone(), "", "default", "shop");
     let runtime = runtime();
     let first = app
         .deploy_changes(&runtime, at(b"abc", &["static/"]))
@@ -466,67 +457,6 @@ async fn a_removed_immutable_name_keeps_its_bytes_when_added_again() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("immutable"), "{error}");
-}
-
-/// Once an index carries names, a deploy whose gate is closed (here a
-/// live node of 0.13 beside an app at 0.14) is refused rather than
-/// writing the first form and dropping them. The node's version is
-/// named, not this build's, so the gate stays closed after the bump.
-#[tokio::test]
-async fn carried_names_are_never_dropped_by_a_closed_gate() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = fourteen(&store);
-    let runtime = runtime();
-    app.deploy_changes(&runtime, at(b"abc", &["static/"]))
-        .await
-        .unwrap();
-    app.deploy_changes(&runtime, at_name("other/b.bin", b"xyz", &[]))
-        .await
-        .unwrap();
-    super::tests::heartbeat_of(
-        &store,
-        "old",
-        "0.13.1",
-        "take front ends flush rate_limits assets",
-    )
-    .await;
-    let before = keys(&store).await;
-    let error = app
-        .deploy_changes(&runtime, at_name("other/c.bin", b"uvw", &[]))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("wasmkeep-assets 2"), "{error}");
-    assert_eq!(before, keys(&store).await);
-}
-
-/// Below the floor at 0.14 (an app whose nodes may still be of 0.13,
-/// which refuse a `wasmkeep-assets 2` index), the index stays
-/// `wasmkeep-assets 1` and only the version replaced is checked:
-/// 0.13.1's protection.
-#[tokio::test]
-async fn below_the_floor_at_0_14_only_the_previous_version_is_checked() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(store.clone(), "", "default", "shop").as_version(
-        wasmkeep_cluster::app_format::floor::Minor {
-            major: 0,
-            minor: 13,
-        },
-    );
-    let runtime = runtime();
-    app.deploy_changes(&runtime, at(b"abc", &["static/"]))
-        .await
-        .unwrap();
-    let error = app
-        .deploy_changes(&runtime, at(b"def", &[]))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("immutable"), "{error}");
-    let kept = app.deploy_changes(&runtime, at(b"abc", &[])).await.unwrap();
-    let index = index_of(&app, &kept.current.version).await;
-    assert!(index.protected.is_empty());
-    assert!(index.bytes().starts_with(b"wasmkeep-assets 1\n"));
-    app.deploy_changes(&runtime, at(b"def", &[])).await.unwrap();
 }
 
 #[tokio::test]
@@ -628,10 +558,8 @@ async fn review_changed_immutable_deploy_repairs_lost_old_index() {
 /// deploy, once accepted, at this build's minor version: the path of
 /// every app served with `--app`, whose nodes wait for that deploy.
 /// Secrets set before it do not make the app one that ran. A deploy that
-/// is cancelled writes no floor, and neither does the first deploy into
-/// an app that only looks new: one with state or a registered node (its
-/// node leases all removed with `cluster forget`, or an app served
-/// without a deploy until now) keeps its way back until `finalize`.
+/// is cancelled writes no floor, and a first deploy into an app that only
+/// looks new, one with state or a registered node, is refused.
 #[tokio::test]
 async fn a_first_deploy_creates_the_floor_of_a_fresh_app_only() {
     use wasmkeep_cluster::app_format::floor;
@@ -672,7 +600,8 @@ async fn a_first_deploy_creates_the_floor_of_a_fresh_app_only() {
     deploy(&fresh, b"abc", true).await.unwrap();
     assert_eq!(floor_of(&fresh).await, Some(floor::encode(this)));
 
-    // State without a node, and a registered node: not fresh.
+    // State without a node, and a registered node: an app that ran, below the
+    // oldest floor this version takes over. Refused, and nothing is written.
     let with_state = new_store();
     put(&with_state, "state/default/shop/owners/c/x", "x".into()).await;
     let with_node = new_store();
@@ -685,16 +614,15 @@ async fn a_first_deploy_creates_the_floor_of_a_fresh_app_only() {
         ),
     )
     .await;
-    for (what, store) in [("state", &with_state), ("a registered node", &with_node)] {
-        deploy(store, b"abc", true).await.unwrap();
-        assert_eq!(floor_of(store).await, None, "an app with {what}");
+    for store in [&with_state, &with_node] {
+        let e = deploy(store, b"abc", true).await.unwrap_err().to_string();
+        assert!(e.contains("takes over an app from 0.19 on"), "{e}");
+        assert_eq!(floor_of(store).await, None);
+        let current = store.head(&"apps/default/shop/current".into()).await;
+        assert!(current.is_err(), "nothing deployed");
     }
-    // Live nodes of another app under the prefix, one minor version
-    // behind this build: the deploy must not shut them out of the new
-    // app. The lower version is not above what no record means on this
-    // build, so nothing is written; a `wasmkeep` further ahead creates
-    // the floor at the nodes' version (`upgrade::tests`, where the
-    // version that deploys is a value).
+    // Live nodes of another app under the prefix, one minor version behind
+    // this build: the deploy must not shut them out of the new app.
     let beside_older = new_store();
     put(
         &beside_older,
@@ -715,16 +643,8 @@ async fn a_first_deploy_creates_the_floor_of_a_fresh_app_only() {
         .as_bytes(),
     )
     .unwrap()]);
-    assert!(
-        expected.is_none_or(|f| f < this),
-        "never the deploying version"
-    );
-    assert_eq!(
-        floor_of(&beside_older).await,
-        expected.map(floor::encode),
-        "the lower of the two, or nothing"
-    );
-    // A later deploy creates none either: the app has a deploy.
-    deploy(&with_state, b"abcd", true).await.unwrap();
-    assert_eq!(floor_of(&with_state).await, None);
+    assert_eq!(floor_of(&beside_older).await, Some(floor::encode(expected)));
+    // A later deploy leaves the floor.
+    deploy(&beside_older, b"abcd", true).await.unwrap();
+    assert_eq!(floor_of(&beside_older).await, Some(floor::encode(expected)));
 }

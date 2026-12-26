@@ -1630,17 +1630,14 @@ pub(crate) const IDLE_COMPACTION_OUTCOMES: [&str; 7] = [
 /// fenced lease removed, a live one not written for the removal period
 /// fenced, a mark that stayed deleted, a lease found written since it
 /// was read, a mark whose delete got no answer, a lease kept because a
-/// record names its node, a round blocked by the gate of the mark (the
-/// app not finalized at 0.9, or a live older node), a round that stopped
-/// on a failed request.
-pub(crate) const LEASE_REMOVAL_OUTCOMES: [&str; 8] = [
+/// record names its node, a round that stopped on a failed request.
+pub(crate) const LEASE_REMOVAL_OUTCOMES: [&str; 7] = [
     "removed",
     "fenced",
     "ended",
     "changed",
     "unfinished",
     "named",
-    "blocked",
     "failed",
 ];
 
@@ -1660,7 +1657,6 @@ pub(crate) fn lease_removal(round: &wasmkeep_cluster::lease_removal::Round) {
     add("changed", round.changed.len());
     add("unfinished", round.unfinished.len());
     add("named", round.named.len());
-    add("blocked", usize::from(round.blocked.is_some()));
     add("failed", usize::from(round.failed.is_some()));
 }
 
@@ -1926,7 +1922,7 @@ pub(crate) const NOT_READY_REASONS: [&str; 26] = [
     "this node's lease is being removed by cluster forget",
     "this node holds no lease",
     "the bucket does not enforce conditional writes",
-    "the app's upgrade floor is above this node's version, or unreadable",
+    "the app's upgrade floor is not one that this node's version serves, or is unreadable",
     "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
     "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",
     "cluster secret not loaded",

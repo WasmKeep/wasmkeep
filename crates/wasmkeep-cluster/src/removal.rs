@@ -129,13 +129,12 @@ impl Mark {
 /// empty as its first snapshot (ADR 0054, section 4, "Local files on
 /// other nodes"): only while no removal can have run in the app. A
 /// removal raises the app's generation floor to its generation before
-/// it deletes anything, so an app whose upgrade floor is at 0.15
-/// (`floor_at_since`) and whose generation floor is above 0 may have
+/// it deletes anything, so an app whose generation floor is above 0 may have
 /// removed the actor: its local file is set aside, never adopted. A
 /// replicated database can lack its sidecar (written without an fsync,
 /// and after the upload lands), so no file is told apart by it.
-pub fn adopts_local(floor_at_since: bool, generation_floor: u64) -> bool {
-    !floor_at_since || generation_floor == 0
+pub fn adopts_local(generation_floor: u64) -> bool {
+    generation_floor == 0
 }
 
 /// Whether the landed release of `hold` clears the actor's entries at or

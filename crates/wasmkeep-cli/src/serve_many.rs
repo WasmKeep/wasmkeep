@@ -12,8 +12,8 @@ use wasmkeep_server::{ActorConfig, ActorService, App, ClusterConfig, HttpCompone
 
 use crate::node_file::NodeFile;
 use crate::{
-    ClusterPlaintext, DEPLOY_CHECK_EVERY, ServeArgs, check_layout, egress_policy, front_requests,
-    load_env, load_front_env, require_rooted, serve_app_rules, serve_writes, stop_signal,
+    ClusterPlaintext, DEPLOY_CHECK_EVERY, ServeArgs, egress_policy, front_requests, load_env,
+    load_front_env, require_rooted, serve_app_rules, serve_writes, stop_signal,
 };
 
 /// What the app runtimes of one process share.
@@ -179,13 +179,11 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         args.blob_link_base = crate::link_base(&args, &hostnames);
         let floors = (file.apps[i].min_resident, file.apps[i].max_resident);
         let (tenant, name) = args.app.clone().context("an [[app]] names its app")?;
-        // Before anything reads or writes the app's state (ADR 0022).
-        let migrated = check_layout(&bucket, &shared.store, &shared.prefix, &tenant)?;
         let (shared, args) = (Arc::clone(&shared), Arc::new(args));
         let build: wasmkeep_server::BuildRuntime = Arc::new(move || {
             let (shared, args) = (Arc::clone(&shared), Arc::clone(&args));
             Box::pin(async move {
-                start_runtime(&shared, &args, migrated, floors)
+                start_runtime(&shared, &args, floors)
                     .await
                     .map_err(|e| format!("{e:#}"))
             })
@@ -248,10 +246,13 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
 async fn start_runtime(
     shared: &Shared,
     args: &ServeArgs,
-    migrated: bool,
     (min_resident, max_resident): (Option<usize>, Option<usize>),
 ) -> anyhow::Result<wasmkeep_server::Runtime> {
     let (tenant, name) = args.app.clone().context("no app")?;
+    // Before anything reads or writes the app's state (ADR 0022): a tenant left
+    // in the layout before 0.4.0 stops this app alone.
+    let (store, prefix) = (&shared.store, &shared.prefix);
+    let migrated = crate::check_layout_async(&shared.bucket, store, prefix, &tenant).await?;
     let node_id = args.node_id.clone().context("no node id")?;
     let advertise = args.advertise.clone().context("no public-advertise")?;
     let egress = egress_policy(
@@ -265,12 +266,8 @@ async fn start_runtime(
         &crate::serve::told_addresses(args),
     );
     let front_env = load_front_env(&args.front_env)?;
-    // This app's connection URLs (ADR 0032): read and checked, and refused
-    // by a build without the connector, naming the release that carries it.
+    // This app's connection URLs (ADR 0032): read and checked.
     let connection_urls = crate::serve::load_connections(&args.connection)?;
-    if !connection_urls.is_empty() {
-        crate::serve::refuse_unbuilt_connections(&format!("{tenant}/{name}: connection"))?;
-    }
     // Its own ranges, the process's budgets (ADR 0038).
     let connect = crate::connect_policy(
         args.allow_connection.clone(),
@@ -401,17 +398,7 @@ async fn start_runtime(
     let served: Vec<&str> = classes.iter().map(|(c, _, _)| c.as_str()).collect();
     config.env = load_env(&args.env, &served, false)?;
     serve_writes(&args.writes, &served, true)?;
-    config.access = serve_app_rules(
-        &args.access,
-        &served,
-        current.marked,
-        deployed.access,
-        &tenant,
-        &name,
-    )?;
-    if !current.marked && !args.access.is_empty() {
-        config.flag_access = Some(config.access.clone());
-    }
+    config.access = serve_app_rules(&args.access, &served, deployed.access, &tenant, &name)?;
     config.mailbox.idle_timeout = std::time::Duration::from_secs(args.idle_timeout_secs);
     config.idle_memory_trim = std::time::Duration::from_secs(args.idle_memory_trim_secs);
     // Residents from the process's pool, this app's floor kept; its own

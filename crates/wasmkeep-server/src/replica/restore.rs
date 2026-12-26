@@ -1284,9 +1284,9 @@ impl Replica {
         if !there {
             return Ok(());
         }
-        match cluster.removals_floor().await {
-            Ok(false) => Ok(()),
-            Ok(true) => {
+        match cluster.reclaim_floor().await {
+            Ok((false, _)) => Ok(()),
+            Ok((true, _)) => {
                 tokio::task::spawn_blocking(move || {
                     wasmkeep_storage::ActorFiles::new(&path).set_aside()
                 })
@@ -1297,7 +1297,7 @@ impl Replica {
                 Ok(())
             }
             Err(why) => Err(ReplicaError::Bucket(format!(
-                "reading the app's upgrade floor before using a local database over an empty history: {why}"
+                "reading the app's generation floor before using a local database over an empty history: {why}"
             ))),
         }
     }

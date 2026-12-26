@@ -29,6 +29,21 @@
 - **The errors of a directory and of a counting tree say why, in every SDK:** `directory 403: not the
   owner`, where they said `directory 403: directory refused request`. The kinds and the statuses are the
   same: match on those.
+- **This version takes over an app from 0.19 on.** An app that has actors in the bucket, or registered
+  nodes, and is not finalized at 0.19 is refused: by a node, by a server with `--app` and a bucket, and by
+  every command that writes to it. Nothing is written. Before you install this version:
+  1. start each app once on 0.19 (0.19.1 or later), also an app that no node serves now, and one of a version before 0.18
+     on each minor version in turn;
+  2. run `wasmkeep cluster upgrade finalize` with that `wasmkeep`.
+
+  After the install, `wasmkeep cluster upgrade status` names each app that is still too old, and then
+  exits with 1. An old app can still be deleted (`app delete`) and saved (`backup create`), and a backup
+  of any age restores, into an app that holds nothing: over an app from before 0.19 a restore is
+  refused ([apps from before 0.19](../cluster-operations.md#apps-from-before-019)).
+- **`cluster upgrade status --json` has the key `too_old`** (the apps above, each with the reason) in
+  place of `markers`, whose per-actor markers no app of 0.19 has.
+- **`wasmkeep_node_lease_removals_total` has no `outcome="blocked"` any more:** nothing blocks the
+  removal of a released lease now. Take it out of a dashboard or an alert that names it.
 - **An expiry of 0 ms expires a key at once in Go, D and MoonBit too,** as in the other SDKs; it was
   dropped, and the key then never expired. In Go, `kv.PutOptions.TTLMs` is a pointer now: write
   `kv.TTL(60_000)`, or nothing for a key that stays.

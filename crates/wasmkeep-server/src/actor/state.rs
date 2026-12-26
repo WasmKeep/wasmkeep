@@ -1581,13 +1581,8 @@ impl ActorState {
         }
         // With a backlog, the event's own segment is still on its way to the
         // bucket: the snapshot is sent off the mailbox, once it is there (ADR
-        // 0046, amendment of 2026-12-24). Beside a node that could not take the
-        // actor over then, as before: only once the backlog is empty.
-        let aside = replica.has_backlog()
-            && self
-                .cluster
-                .as_ref()
-                .is_some_and(|c| c.peers_prove_collected_heads());
+        // 0046, amendment of 2026-12-24).
+        let aside = replica.has_backlog() && self.cluster.is_some();
         let due = replica.failed().is_none()
             && replica.snapshot_due()
             && if aside {
@@ -1609,7 +1604,7 @@ impl ActorState {
         if due && (aside || replica.backlog_empty()) {
             match with_db(&mut live.store, |db| db.snapshot()).await {
                 Ok(Ok(all)) if aside => match replica.start_periodic_snapshot(all, copy).await {
-                    Ok(job) => snapshots.upload(job, self.cluster.clone()),
+                    Ok(job) => snapshots.upload(job),
                     Err(e) => {
                         crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "a periodic snapshot could not start");
                     }

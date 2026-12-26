@@ -247,10 +247,6 @@ impl AppRef {
             for (name, component) in &compiled {
                 imports.push((name.clone(), StorageImports::of(runtime, component)));
             }
-            // An import of `wasmkeep:connect` (ADR 0032, section 15) is
-            // judged before the link check, which a build without the
-            // connector fails: the refusal says what blocks it.
-            self.check_connect_imports_early(&imports).await?;
             ActorService::validate(runtime, &compiled)
                 .map_err(|(name, e)| DeployError::Invalid(name, e))?;
         }
@@ -263,8 +259,6 @@ impl AppRef {
                 .compile(bytes)
                 .map_err(|e| DeployError::Front(format!("{e:#}")))?;
             let front_imports = StorageImports::of(runtime, &component);
-            self.check_connect_imports_early(&[(FRONT.to_owned(), front_imports)])
-                .await?;
             crate::front::validate(runtime, &component)
                 .await
                 .map_err(|e| DeployError::Front(error_chain(&e)))?;
@@ -399,31 +393,7 @@ impl AppRef {
                             // those it carried (#487); refused if one changes.
                             let carried = crate::assets::carry(&old, &bundle.index, current.seq)
                                 .map_err(DeployError::Refused)?;
-                            // Carried in a `wasmkeep-assets 2` index only once
-                            // no node that would refuse it may run beside this
-                            // deploy; until then the check above is the old
-                            // version's alone (0.13.1's).
-                            // Once an index carries names, a closed gate (a
-                            // live node below 0.14 after the finalize, an
-                            // unreadable floor) refuses: falling back to the
-                            // first form would drop them unseen.
-                            let carry = !carried.is_empty()
-                                && match self
-                                    .readers()
-                                    .await?
-                                    .gate(&wasmkeep_cluster::upgrade::ASSETS_PROTECTED)
-                                {
-                                    Ok(()) => true,
-                                    Err(blocked) if !old.protected.is_empty() => {
-                                        return Err(DeployError::Refused(format!(
-                                            "{}: the current assets index carries {} names earlier versions served immutable, which only a wasmkeep-assets 2 index keeps: {blocked}",
-                                            self.name(),
-                                            old.protected.len()
-                                        )));
-                                    }
-                                    Err(_) => false,
-                                };
-                            if carry {
+                            if !carried.is_empty() {
                                 bundle.index.protected = carried;
                                 if let Some((dropped, seq)) = bundle.index.trim_protected() {
                                     eprintln!(
@@ -834,22 +804,15 @@ impl AppRef {
             )));
         }
         if !unchanged {
-            if read.is_none() {
-                self.check_first_readers(&manifest).await?;
-            } else {
-                self.check_readers(&manifest).await?;
-            }
+            self.check_readers(&manifest).await?;
             self.check_imports(Some(runtime), &imports, &kept).await?;
         }
         if !unchanged && !plan(&diff) {
             return Err(DeployError::Stopped);
         }
-        // An app's first deploy, accepted, and before it writes anything
-        // of the app: a fresh app is born finalized (ADR 0043, section 3).
-        if read.is_none() {
-            self.born_finalized().await?;
-            self.check_floor_after_first(&manifest).await?;
-        }
+        // Accepted, and before it writes anything of the app: a fresh app is
+        // born finalized (ADR 0043, section 3).
+        self.born_finalized().await?;
         let supplied = match &changes.assets {
             crate::assets::Change::Set(b) => Some(b),
             _ => None,
@@ -1306,6 +1269,7 @@ impl AppRef {
                 .then_some(previous.as_str()),
         };
         let was = current.clone();
+        self.born_finalized().await?;
         let current = self
             .publish(ROLLBACK, &contents, Some((current, read)), None, None)
             .await?;

@@ -1517,6 +1517,49 @@ writers older than 0.17. The upgrade page lists the
 [exceptions](../deploy/upgrading-to-0.17.md#one-change-marker-per-app-fewer-reads-at-rest-after-the-finalize).
 `cluster upgrade finalize` at 0.17 writes each app's marker.
 
+## Amendment of 2026-12-25: the oldest floor (0.20)
+
+**The rule.** `floor::OLDEST` is the oldest floor a version takes an app over
+from: 0.19. An app below it, or without a floor, that has a registered node or
+anything under `state/<tenant>/<app>/` is refused, and nothing is written
+(`upgrade::too_old`). It is raised only by a release that removes a reader.
+
+**Why.** An app with no registered node used to start whatever its floor, so
+every gate since 0.9 and every reader behind one stayed for that case alone.
+
+**Where.** A node, before its first lease (`Cluster::check_floor`); a server with
+`--app` and no cluster, before it touches its files (`AppRef::check_age`); every
+command that writes to an app (`Readers::writer`); a restore
+(`AppRef::check_restore`).
+
+**An app that holds neither** is not refused, whatever floor an older version left
+it: its next deploy or its first node raises the floor (`born_finalized`), to the
+lower of its own version and the lowest live one under the prefix, and to 0.19 at
+least. An older node could lose nothing there.
+
+**Exempt:** `app delete`; `deploy --recreate`, which raises the floor to 0.19 before
+it writes `recreated`, so that neither the old floor nor old leases stop the new
+app; `cluster upgrade finalize`, `forget`, `fence` and `drain`; `actor delete`;
+`backup create`.
+
+**A restore** ends on 0.19 at least (section 3): the higher of the target's floor and
+the backup's, and the floor of a first deploy when both are lower. One in place
+that an older version began over an app below 0.19, and that has cleared or copied,
+is finished: the app's own nodes are registered, and must be stopped for sure. One
+that has replaced nothing yet can only be called off (`--abort`).
+
+**A command before the first deploy.** What writes under the state of an app that
+holds nothing (`actor move`) is refused until its floor is raised, or it would make
+a new app look like an old one. Its secrets and its ownership format can be set.
+
+**What went with it:** the check for a skipped minor version, the gates of the
+connectors and of `wasmkeep-assets 2`, and the per-actor markers in `upgrade
+status`; the delete of `cluster forget` without a mark, move requests without an id,
+the reads of an app's six keys at every period, and the restore requests 1 and 2;
+the node's gates of the generation floor, of the removal of ended records and of a
+holder's second write of its record; and the wait for an empty backlog before a
+snapshot beside a node older than 0.18.5.
+
 ## Not settled
 
 1. **The window after an upgrade** (Context, 1). Why a room's edges

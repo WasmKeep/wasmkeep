@@ -493,18 +493,8 @@ pub(super) async fn reclaim_loop(
         if !matches!(forgot, Ok(Ok(_))) {
             continue;
         }
-        // Below the upgrade floor of 0.15 no removal runs: the marker goes
-        // (this node may write sidecars here that a marker of another
-        // root would date after its time), and nothing is read nor written
-        // in the bucket for the reclaim.
-        let (removals, floor) = match cluster.reclaim_floor().await {
-            Ok(Some(floors)) => floors,
-            Ok(None) => {
-                let dir = dir.clone();
-                let _ = tokio::task::spawn_blocking(move || forget_marker(&dir, None)).await;
-                continue;
-            }
-            Err(_) => continue,
+        let Ok((removals, floor)) = cluster.reclaim_floor().await else {
+            continue;
         };
         // A fenced node, or an app deleted, restoring or of another epoch,
         // reads and writes nothing more (no root id is created).
@@ -573,9 +563,7 @@ pub(crate) async fn removed_ground(
     if refused() || cluster.removal_app_epoch_ok().await.is_err() {
         return Ok(None);
     }
-    let Some((removals, floor)) = cluster.reclaim_floor().await? else {
-        return Ok(None);
-    };
+    let (removals, floor) = cluster.reclaim_floor().await?;
     let root = root_name(cluster).await?;
     let (dir, held) = (dir.to_owned(), held.to_owned());
     let since = tokio::task::spawn_blocking(move || marker_since(&dir, Some(&held), &root, floor))

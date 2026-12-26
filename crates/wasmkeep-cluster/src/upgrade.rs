@@ -9,8 +9,8 @@
 //!
 //! - [`skew`]: a node or a CLI of minor version N runs beside N-1 to N+1
 //!   and nothing else (section 5).
-//! - [`skipped_minor`]: a stopped app that last ran a version below N-1
-//!   is not started on N (section 5).
+//! - [`too_old`]: an app below the oldest floor this version takes over is
+//!   not started or written to (section 5).
 //! - [`FORMATS`] and [`gate`]: the gate table as data, and the one answer
 //!   to "may this writer write this format now" (section 2).
 //! - [`assess`], [`finalize_write`] and [`finalize_confirm`]: what
@@ -79,19 +79,8 @@ pub fn skew<'a>(this: Minor, live: impl IntoIterator<Item = &'a NodeInfo>) -> Ve
 /// Whether a node of minor version `this` may start over `floor` from
 /// below (section 3): refused when the app has registered nodes and its
 /// floor is below N-1, since the upgrade before this one was never
-/// finalized. An app with no registered node passes: nothing ran it.
-///
-/// So a node may meet the data of any older version, in an app that no node
-/// is registered for, and what reads or refuses it stays although no node of
-/// that version can run beside this one:
-/// - the layout before 0.4.0 ([`crate::legacy_layout`], the server's
-///   `local_layout`, the CLI's `require_rooted`);
-/// - `cluster forget` without a mark, below the floor 0.9 ([`forget_gate`]);
-/// - the gates of this module on the floors 0.10 to 0.17, and their words,
-///   which the nodes of the version before this one read too;
-/// - move requests without an id (before 0.14, [`crate::control`]), the
-///   assets index `wasmkeep-assets 1`, and the empty entries of `ended/`
-///   (0.15, [`crate::removal`]).
+/// finalized. An app with no registered node passes: nothing ran it, and what
+/// is older than the forms this version reads is refused before ([`too_old`]).
 ///
 /// `live_at_this` names the live nodes of the app that run `this` minor
 /// version (the asking node left out). One is there when the app's first
@@ -139,104 +128,6 @@ pub fn floor_from_below(
     ))
 }
 
-/// Whether a node `id` of minor version `this` may start over an app
-/// with no floor record whose registered nodes are `registered` (section
-/// 5, "A skipped minor version"): the heartbeats of this app under
-/// `nodes/`, live, released or fenced, this node's own earlier one
-/// included. Refused, naming the node and the path, when
-///
-/// - none of them names the version before this one or a later one: the
-///   app last ran a version this one does not run beside, and every node
-///   being stopped, the skew check saw none of them; or
-/// - this node's own earlier lease is `released` and names a version
-///   below the one before: it was stopped and is restarted in place over
-///   a minor version. A fenced one is not judged alone: its process did
-///   not stop cleanly, no command removes it, and a replacement under its
-///   id is how it goes.
-///
-/// A lease whose version line does not parse counts as older than any
-/// version. Unreadable objects are watched by the skew check. The
-/// caller leaves out the leases of an earlier incarnation of the app
-/// (deleted, then created again): they say nothing of this one.
-///
-/// With a floor record the floor answers ([`floor_from_below`]), and so
-/// it does when the version before this one is above what no record
-/// means: this rule decides only where no floor could have been written.
-/// An app with no registered node passes, as there: nothing says what ran
-/// it.
-pub fn skipped_minor<'a>(
-    floor: Option<Minor>,
-    this: Minor,
-    id: &str,
-    registered: impl IntoIterator<Item = &'a NodeInfo>,
-) -> Result<(), String> {
-    use crate::node_lease::NodeState;
-    let (None, Some(step)) = (floor, this.previous()) else {
-        return Ok(());
-    };
-    // `None`: older than any version.
-    let ran = |n: &NodeInfo| Minor::of_node_version(&n.version);
-    let nodes: Vec<&NodeInfo> = registered
-        .into_iter()
-        .filter(|n| n.lease.is_some())
-        .collect();
-    let last = |node: &NodeInfo| match ran(node) {
-        None => format!(
-            "node `{}` last ran a version this one cannot read (`{}`, in its lease \
-             `{NODES_PREFIX}{}`)",
-            node.id, node.version, node.id
-        ),
-        Some(_) => format!(
-            "node `{}` last ran `{}` (its lease `{NODES_PREFIX}{}` says so)",
-            node.id, node.version, node.id
-        ),
-    };
-    if !nodes.iter().any(|n| ran(n).is_some_and(|v| v >= step)) {
-        // The newest of them, to name.
-        let Some(node) = nodes.iter().max_by_key(|n| ran(n)) else {
-            return Ok(());
-        };
-        return Err(format!(
-            "{}, and no registered node of this app ran {step}: this binary is {this}, and a \
-             minor version is not skipped. Upgrade one minor version at a time: install the \
-             last release of {step} on every node and start them, then install {this}",
-            last(node)
-        ));
-    }
-    let own = nodes.iter().find(|n| {
-        n.id == id && n.lease == Some(NodeState::Released) && ran(n).is_none_or(|v| v < step)
-    });
-    match own {
-        None => Ok(()),
-        Some(own) => Err(format!(
-            "{}, and this node did not run {step}: this binary is {this}, and a minor version \
-             is not skipped. Install the last release of {step} on this node and start it \
-             once, then install {this}; or start this node under a new node id. If `{id}` was \
-             the id of a node retired before the app ran {step}, remove its lease with \
-             `wasmkeep cluster forget {id}`",
-            last(own)
-        )),
-    }
-}
-
-/// The registered nodes of an app, among `registered`, whose lease names
-/// a version below the one before `this` (or one that does not parse):
-/// what [`skipped_minor`] took for retired nodes when it let a start
-/// through, for the node to say so.
-pub fn ran_below_previous<'a>(
-    this: Minor,
-    registered: impl IntoIterator<Item = &'a NodeInfo>,
-) -> Vec<&'a NodeInfo> {
-    let Some(step) = this.previous() else {
-        return Vec::new();
-    };
-    registered
-        .into_iter()
-        .filter(|n| n.lease.is_some())
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < step))
-        .collect()
-}
-
 /// What the gate table says of one format (section 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -249,10 +140,7 @@ pub enum Rule {
     Extend,
     /// Written only when the app's floor is at or above the version that
     /// introduced it and every live node of the app announces these
-    /// words. No word: every version since the first floor reads it. One
-    /// row gates its reader instead ([`APP_CHANGE_MARKER`]): the key is
-    /// written by every writer of its version, below the floor too (no
-    /// older node reads it), and relied on only from the floor.
+    /// words. No word: every version since the first floor reads it.
     Gate(&'static [&'static str]),
     /// A form from before this version's writers, still decoded.
     ReadOnly,
@@ -293,537 +181,6 @@ const fn row(name: &'static str, since: Minor, rule: Rule, unknown: &'static str
     }
 }
 
-/// The row of the mark `wasmkeep cluster forget` leaves while it removes
-/// a released node lease ([`crate::node_lease::forgotten`]): new in 0.9,
-/// so behind the floor, with no word of its own. The node it matters to
-/// is one that is starting, which no live-node gate sees; the floor is
-/// what keeps a node that does not know the mark from starting.
-const FORGOTTEN: Format = row(
-    crate::node_lease::FORGOTTEN_HEADER,
-    m(0, 9),
-    Rule::Gate(&[]),
-    "a_forgotten_mark_is_exact_or_not_one",
-);
-
-/// The row of an app's generation floor
-/// ([`crate::generation_floor`], ADR 0045, section 5): new in 0.10,
-/// behind the floor and the word every 0.10 node announces.
-pub const GENERATION_FLOOR: Format = row(
-    crate::generation_floor::HEADER,
-    crate::generation_floor::SINCE,
-    Rule::Gate(&[crate::generation_floor::WORD]),
-    "the_generation_floor_is_absent_exact_or_refused",
-);
-
-/// The row of the `_connection` secrets scope (ADR 0032, section 15): a
-/// set that gains its first `_connection` entry is written only when the
-/// app's floor is at the version that introduced it and every live node
-/// of the app announces `connect`. The set has no header of its own; a
-/// reader without the scope fails to open the whole set.
-pub const CONNECTION_SECRETS: Format = row(
-    "secrets scope _connection",
-    CONNECT_SINCE,
-    Rule::Gate(&["connect"]),
-    "a_connection_entry_is_refused_by_a_reader_without_the_scope",
-);
-
-/// The row of the Redis connector (ADR 0032, sections 4 and 15): a
-/// version with a connection of kind `redis` (a manifest 10 line a node of
-/// 0.13 refuses as a kind it does not carry, making the whole manifest
-/// unreadable to it), and a component that imports
-/// `wasmkeep:connect/redis` (which such a node cannot link), are written
-/// only when the app's floor is at 0.14 and every live node of the app
-/// announces `connect-redis`. A `_connection` secret holding a `redis://`
-/// URL is not gated: a node opening the set does not check its URLs, and
-/// one that cannot use a URL fails that connection's calls only.
-pub const CONNECT_REDIS: Format = row(
-    "connection kind redis",
-    CONNECT_REDIS_SINCE,
-    Rule::Gate(&["connect-redis", "connect"]),
-    "a_connection_of_a_kind_the_reader_does_not_carry_is_refused",
-);
-
-/// The version of the Redis connector and of the word `connect-redis`.
-pub const CONNECT_REDIS_SINCE: Minor = m(0, 14);
-
-/// Whether this build carries the Redis connector: announced as
-/// `connect-redis` (ADR 0032, section 4). Set by the change that adds its
-/// host functions.
-pub const CONNECT_REDIS_BUILT: bool = true;
-
-/// Whether a version with a Redis connection, or a component that imports
-/// `wasmkeep:connect/redis`, may be written now ([`CONNECT_REDIS`]): every
-/// live node of the app at 0.14 or later, the floor at 0.14, and every
-/// node announcing `connect-redis` and `connect`. An older live node is
-/// named first, as [`connections`] names one: it is what blocks, and the
-/// finalize would be refused beside it.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connect_redis<'a>(
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECT_REDIS_SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECT_REDIS.name,
-            needs: CONNECT_REDIS_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECT_REDIS, floor, live)
-}
-
-/// The row of the MySQL connector (ADR 0032, sections 4 and 15), as the
-/// Redis one: a version with a connection of kind `mysql` (a line a node
-/// of 0.14 refuses as a kind it does not carry, making the whole manifest
-/// unreadable to it), and a component that imports
-/// `wasmkeep:connect/mysql` (which such a node cannot link), are written
-/// only when the app's floor is at 0.15 and every live node of the app
-/// announces `connect-mysql`. A `_connection` secret holding a `mysql://`
-/// URL is not gated: a node that cannot use it fails that connection's
-/// calls only.
-pub const CONNECT_MYSQL: Format = row(
-    "connection kind mysql",
-    CONNECT_MYSQL_SINCE,
-    Rule::Gate(&["connect-mysql", "connect"]),
-    "a_connection_of_a_kind_the_reader_does_not_carry_is_refused",
-);
-
-/// The version of the MySQL connector and of the word `connect-mysql`.
-pub const CONNECT_MYSQL_SINCE: Minor = m(0, 15);
-
-/// Whether this build carries the MySQL connector: announced as
-/// `connect-mysql` (ADR 0032, section 4).
-pub const CONNECT_MYSQL_BUILT: bool = true;
-
-/// Whether a version with a MySQL connection, or a component that imports
-/// `wasmkeep:connect/mysql`, may be written now ([`CONNECT_MYSQL`]): every
-/// live node of the app at 0.15 or later, the floor at 0.15, and every
-/// node announcing `connect-mysql` and `connect`. An older live node is
-/// named first, as [`connect_redis`] names one.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connect_mysql<'a>(
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECT_MYSQL_SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECT_MYSQL.name,
-            needs: CONNECT_MYSQL_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECT_MYSQL, floor, live)
-}
-
-/// The row of the NATS connector (ADR 0032, sections 4 and 15), as the
-/// MySQL one: a version with a connection of kind `nats` (a line a node of
-/// 0.14 refuses as a kind it does not carry, making the whole manifest
-/// unreadable to it), and a component that imports `wasmkeep:connect/nats`
-/// (which such a node cannot link), are written only when the app's floor
-/// is at 0.15 and every live node of the app announces `connect-nats`. A
-/// `_connection` secret holding a `nats://` or `tls://` URL is not gated: a
-/// node that cannot use it fails that connection's calls only.
-pub const CONNECT_NATS: Format = row(
-    "connection kind nats",
-    CONNECT_NATS_SINCE,
-    Rule::Gate(&["connect-nats", "connect"]),
-    "a_connection_of_a_kind_the_reader_does_not_carry_is_refused",
-);
-
-/// The version of the NATS connector and of the word `connect-nats`.
-pub const CONNECT_NATS_SINCE: Minor = m(0, 15);
-
-/// Whether this build carries the NATS connector: announced as
-/// `connect-nats` (ADR 0032, section 4).
-pub const CONNECT_NATS_BUILT: bool = true;
-
-/// Whether a version with a NATS connection, or a component that imports
-/// `wasmkeep:connect/nats`, may be written now ([`CONNECT_NATS`]): every
-/// live node of the app at 0.15 or later, the floor at 0.15, and every
-/// node announcing `connect-nats` and `connect`. An older live node is
-/// named first, as [`connect_mysql`] names one.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connect_nats<'a>(
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECT_NATS_SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECT_NATS.name,
-            needs: CONNECT_NATS_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECT_NATS, floor, live)
-}
-
-/// The row of PostgreSQL transactions across calls (ADR 0032, sections 6
-/// and 15): a component that imports
-/// `wasmkeep:connect/postgres-transactions` (which a node without the
-/// interface cannot link) is written only when the app's floor is at 0.15
-/// and every live node of the app announces `connect-postgres-transactions`.
-/// A binding's `transaction-timeout-ms` is a key of 0.15 on its connection
-/// line, gated by [`CONNECTION_KEYS`].
-pub const CONNECT_POSTGRES_TRANSACTIONS: Format = row(
-    "postgres transactions across calls",
-    CONNECT_POSTGRES_TRANSACTIONS_SINCE,
-    Rule::Gate(&["connect-postgres-transactions", "connect"]),
-    "a_postgres_transactions_import_needs_the_floor_and_the_word",
-);
-
-/// The version of transactions across calls and of the word
-/// `connect-postgres-transactions`.
-pub const CONNECT_POSTGRES_TRANSACTIONS_SINCE: Minor = m(0, 15);
-
-/// Whether this build links `wasmkeep:connect/postgres-transactions`:
-/// announced as `connect-postgres-transactions` (ADR 0032, section 6).
-pub const CONNECT_POSTGRES_TRANSACTIONS_BUILT: bool = true;
-
-/// Whether a component that imports
-/// `wasmkeep:connect/postgres-transactions` may be written now
-/// ([`CONNECT_POSTGRES_TRANSACTIONS`]): every live node of the app at 0.15
-/// or later, the floor at 0.15, and every node announcing
-/// `connect-postgres-transactions` and `connect`. An older live node is
-/// named first, as [`connect_nats`] names one.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connect_postgres_transactions<'a>(
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| {
-            Minor::of_node_version(&n.version)
-                .is_none_or(|v| v < CONNECT_POSTGRES_TRANSACTIONS_SINCE)
-        })
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECT_POSTGRES_TRANSACTIONS.name,
-            needs: CONNECT_POSTGRES_TRANSACTIONS_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECT_POSTGRES_TRANSACTIONS, floor, live)
-}
-
-/// The row of the removal of ended actors' records (ADR 0054, section 7):
-/// the mark `wasmkeep-owner-removed 1` under `owners/`, which a node of
-/// 0.14 cannot decode (it would refuse the actor), the ended index
-/// `ended/`, which it skips and would not write, and the generation floor
-/// raised by a node. None of them is written until the app's floor is at
-/// 0.15 and every live node of the app runs 0.15 or later and announces
-/// `records-removed`; a node checks it once a pass
-/// ([`records_removed`]), and `cluster records backfill` before it writes.
-pub const RECORDS_REMOVED: Format = row(
-    crate::removal::MARK_HEADER,
-    crate::removal::SINCE,
-    Rule::Gate(&[crate::removal::WORD]),
-    "a_mark_is_never_read_as_a_record",
-);
-
-/// Whether the removal of ended actors' records may write now
-/// ([`RECORDS_REMOVED`]): every live node of the app at 0.15 or later, the
-/// floor at 0.15, and every node announcing `records-removed`. An older
-/// live node is named first: it is what blocks.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn records_removed<'a>(
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < crate::removal::SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: RECORDS_REMOVED.name,
-            needs: crate::removal::SINCE,
-            nodes,
-        });
-    }
-    gate(&RECORDS_REMOVED, floor, live)
-}
-
-/// The version from which a connection's URL may list several hosts.
-pub const CONNECTION_HOSTS_SINCE: Minor = m(0, 15);
-
-/// The row of a connection URL that lists several hosts
-/// (`host1:5432,host2:5432`, ADR 0032, section 9 as amended for 0.15): a
-/// node before 0.15 refuses such a URL when it opens the binding, so that
-/// binding's calls fail on it (the set still opens: a node does not check
-/// the URLs of a set it opens). A `_connection` secret that holds one is
-/// written only when the app's floor is at 0.15 and every live node of the
-/// app runs 0.15 or later and announces `connect`. Unlike a URL of a kind
-/// (see [`CONNECT_REDIS`]), this form is gated: a node that refuses it
-/// would fail calls that a newer node serves.
-pub const CONNECTION_HOSTS: Format = row(
-    "connection url hosts",
-    CONNECTION_HOSTS_SINCE,
-    Rule::Gate(&["connect"]),
-    "a_url_the_node_cannot_read_fails_only_its_bindings_calls",
-);
-
-/// Whether a secrets write that gives a connection a URL with several
-/// hosts (`adds`) may be written now ([`CONNECTION_HOSTS`]): every live
-/// node of the app at 0.15 or later, the floor at 0.15, and every node
-/// announcing `connect`. An older live node is named first: it is what
-/// blocks, and the finalize would be refused beside it. Nothing is asked
-/// of a write that adds no such URL. A node's own URL file is not a
-/// cluster format: the node that reads it judges it at its start.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connection_hosts<'a>(
-    adds: bool,
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    if !adds {
-        return Ok(());
-    }
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_HOSTS_SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECTION_HOSTS.name,
-            needs: CONNECTION_HOSTS_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECTION_HOSTS, floor, live)
-}
-
-/// The version from which a connection's manifest line may carry the keys
-/// `read-only`, `pooler` and `mode`.
-pub const CONNECTION_KEYS_SINCE: Minor = m(0, 15);
-
-/// The row of a connection line with the keys of 0.15 (`read-only`,
-/// `pooler=transaction` on a postgres line, `mode=cluster` on a redis one,
-/// after the classes; ADR 0032, section 3): a node
-/// before 0.15 reads such a line as not a connection line and refuses the
-/// whole manifest, so a version with one is written only when the app's
-/// floor is at 0.15 and every live node of the app runs 0.15 or later and
-/// announces `connect`. A line without them keeps its bytes and its
-/// version id.
-pub const CONNECTION_KEYS: Format = row(
-    "connection keys",
-    CONNECTION_KEYS_SINCE,
-    Rule::Gate(&["connect"]),
-    "a_connection_line_with_keys_an_older_reader_does_not_know_is_refused",
-);
-
-/// Whether a version whose connections carry a key of 0.15 (`keys`) may
-/// be written now ([`CONNECTION_KEYS`]): every live node of the app at
-/// 0.15 or later, the floor at 0.15, and every node announcing `connect`.
-/// An older live node is named first: it is what blocks. Nothing is asked
-/// of a version without such a key.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connection_keys<'a>(
-    keys: bool,
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    if !keys {
-        return Ok(());
-    }
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_KEYS_SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECTION_KEYS.name,
-            needs: CONNECTION_KEYS_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECTION_KEYS, floor, live)
-}
-
-/// The version from which a binding may state a pool total for the whole
-/// cluster (`pool-total`, ADR 0055).
-pub const CONNECTION_TOTAL_SINCE: Minor = m(0, 16);
-
-/// The row of a connection line with `pool-total=<n>` (ADR 0055, section
-/// 10): a node before 0.16 reads such a line as not a connection line and
-/// refuses the whole manifest, and only a node of 0.16 or later keeps
-/// claims on its lease. So a version with a total is written only when the
-/// app's floor is at 0.16 and every live node of the app runs 0.16 or later
-/// and announces `pool-total` (and `connect`). Before the finalize no
-/// version carries a total, so no node writes a claim, and a node of 0.15
-/// never shares a binding with nodes that count claims.
-pub const CONNECTION_TOTAL: Format = row(
-    "connection total",
-    CONNECTION_TOTAL_SINCE,
-    Rule::Gate(&[crate::pool_total::WORD, "connect"]),
-    "a_connection_line_with_a_total_an_older_reader_does_not_know_is_refused",
-);
-
-/// Whether a version with a binding that states `pool-total` (`total`)
-/// may be written now ([`CONNECTION_TOTAL`]): every live node of the app
-/// at 0.16 or later, the floor at 0.16, and every node announcing
-/// `pool-total` and `connect`. An older live node is named first: it is
-/// what blocks. Nothing is asked of a version without a total.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connection_total<'a>(
-    total: bool,
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    if !total {
-        return Ok(());
-    }
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_TOTAL_SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECTION_TOTAL.name,
-            needs: CONNECTION_TOTAL_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECTION_TOTAL, floor, live)
-}
-
-/// The version from which a binding may narrow where its connections go
-/// (`allow-connection` on its line, #627).
-pub const CONNECTION_ALLOW_SINCE: Minor = m(0, 16);
-
-/// The row of a connection line with `allow-connection=<a>,<b>` (#627;
-/// ADR 0032, "where a binding's credentials may go"): a node before 0.16
-/// reads such a line as not a connection line and refuses the whole
-/// manifest, so a
-/// version with one is written only when the app's floor is at 0.16 and
-/// every live node of the app runs 0.16 or later and announces `connect`.
-/// No word of its own: every node of 0.16 reads the key and dials the
-/// binding under it. A line without it keeps its bytes and its version id.
-pub const CONNECTION_ALLOW: Format = row(
-    "connection allow",
-    CONNECTION_ALLOW_SINCE,
-    Rule::Gate(&["connect"]),
-    "a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refused",
-);
-
-/// Whether a version with a binding that states `allow-connection`
-/// (`allow`) may be written now ([`CONNECTION_ALLOW`]): every live node
-/// of the app at 0.16 or later, the floor at 0.16, and every node
-/// announcing `connect`. An older live node is named first: it is what
-/// blocks. Nothing is asked of a version without one.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connection_allow<'a>(
-    allow: bool,
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), Blocked> {
-    if !allow {
-        return Ok(());
-    }
-    let nodes: Vec<String> = live
-        .clone()
-        .into_iter()
-        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_ALLOW_SINCE))
-        .map(|n| format!("{} ({})", n.id, n.version))
-        .collect();
-    if !nodes.is_empty() {
-        return Err(Blocked::OlderNodes {
-            format: CONNECTION_ALLOW.name,
-            needs: CONNECTION_ALLOW_SINCE,
-            nodes,
-        });
-    }
-    gate(&CONNECTION_ALLOW, floor, live)
-}
-
-/// The row of a move request with an id of its own
-/// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
-/// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
-/// word. A node before 0.14 skips the key and never expires it, so it is
-/// written only once no such node may run beside the writer.
-pub const MOVE_REQUEST_IDS: Format = row(
-    "keys: move request ids",
-    m(0, 14),
-    Rule::Gate(&[]),
-    "a_move_key_with_an_id_is_skipped_by_an_older_reader",
-);
-
-/// The row of an app's change marker (`apps/<tenant>/<app>/changed`,
-/// [`crate::app_changed`]): new in 0.17, behind the floor, with no word.
-/// Every 0.17 writer of `current`, the tombstone, a restore's fence, the
-/// incarnation markers or `secrets/current` rewrites it after its object,
-/// before the floor too: a node before 0.17 never reads it. What the floor
-/// gates is the reader: a node reads the six keys only when the marker
-/// changed (and every minute) once the app's floor is at 0.17, so once no
-/// writer that does not write it may write to the app.
-pub const APP_CHANGE_MARKER: Format = row(
-    "keys: app change marker",
-    crate::app_changed::SINCE,
-    Rule::Gate(&[]),
-    "a_node_relies_on_the_change_marker_only_from_its_floor",
-);
-
-/// The row of an assets index that carries the names earlier versions
-/// served immutable (`wasmkeep-assets 2`, its `protected` lines; ADR
-/// 0030, amendment of 2026-12-11; #487): new in 0.14, behind the floor,
-/// with the word of the first index and no new one. A node before 0.14
-/// refuses the index, and with it the version, so it is written only once
-/// no such node may run beside the writer. Before that a deploy writes
-/// `wasmkeep-assets 1` and checks the version it replaces alone.
-pub const ASSETS_PROTECTED: Format = row(
-    "wasmkeep-assets 2",
-    m(0, 14),
-    Rule::Gate(&["assets"]),
-    "an_index_of_a_later_form_is_refused",
-);
-
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -838,7 +195,14 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "a_later_header_is_never_read_as_a_known_one",
     ),
-    FORGOTTEN,
+    // The mark `wasmkeep cluster forget` leaves while it removes a released
+    // node lease ([`crate::node_lease::forgotten`]).
+    row(
+        crate::node_lease::FORGOTTEN_HEADER,
+        m(0, 9),
+        Rule::Gate(&[]),
+        "a_forgotten_mark_is_exact_or_not_one",
+    ),
     row(
         "wasmkeep-owner 1",
         m(0, 1),
@@ -862,10 +226,15 @@ pub const FORMATS: &[Format] = &[
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // A removal's mark over a record, and the ended index (ADR 0054).
-    RECORDS_REMOVED,
+    row(
+        crate::removal::MARK_HEADER,
+        m(0, 15),
+        Rule::Gate(&[crate::removal::WORD]),
+        "a_mark_is_never_read_as_a_record",
+    ),
     row(
         "keys: ended index",
-        crate::removal::SINCE,
+        m(0, 15),
         Rule::Gate(&[crate::removal::WORD]),
         "an_ended_entry_is_a_hint_and_junk_is_skipped",
     ),
@@ -906,10 +275,14 @@ pub const FORMATS: &[Format] = &[
         Rule::ReadOnly,
         "a_later_header_is_never_read_as_a_known_one",
     ),
-    // An app's generation floor (ADR 0045): written by a restore once the
-    // floor is 0.10, in place of the markers, by a node (an empty app, a
-    // removal), and by `cluster markers clean` up to 0.14.
-    GENERATION_FLOOR,
+    // An app's generation floor (ADR 0045): written by a restore, by a node
+    // (an empty app, a removal), and by `cluster markers clean` up to 0.14.
+    row(
+        crate::generation_floor::HEADER,
+        crate::generation_floor::SINCE,
+        Rule::Gate(&[crate::generation_floor::WORD]),
+        "the_generation_floor_is_absent_exact_or_refused",
+    ),
     // The per-actor lease from before node leases (ADR 0020, section 6)
     // is no longer decoded (0.15): no node wrote one from 0.11, and its
     // last reader, `cluster markers clean`, is 0.14's. A restore in place
@@ -987,10 +360,10 @@ pub const FORMATS: &[Format] = &[
     // section 3). Its words depend on its content: `connect` and the words
     // of manifest 8 always, `witness` only if it also has a `peer-held`
     // class, which [`peer_held`] checks on row 9. Written only for a
-    // version that has a connection ([`connections`]).
+    // version that has a connection.
     row(
         "wasmkeep-manifest 10",
-        CONNECT_SINCE,
+        m(0, 13),
         Rule::Gate(&[
             "connect",
             "apart",
@@ -1014,22 +387,21 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["assets"]),
         "index_parser_requires_canonical_bytes",
     ),
-    ASSETS_PROTECTED,
+    // An index that carries the names earlier versions served immutable (its
+    // `protected` lines; ADR 0030, amendment of 2026-12-11; #487), with the
+    // word of the first index and no new one.
+    row(
+        "wasmkeep-assets 2",
+        m(0, 14),
+        Rule::Gate(&["assets"]),
+        "an_index_of_a_later_form_is_refused",
+    ),
     row(
         "wasmkeep-secrets 1",
         m(0, 1),
         Rule::Gate(&[]),
         "an_object_under_another_header_is_refused",
     ),
-    CONNECTION_SECRETS,
-    CONNECT_REDIS,
-    CONNECT_MYSQL,
-    CONNECT_NATS,
-    CONNECT_POSTGRES_TRANSACTIONS,
-    CONNECTION_HOSTS,
-    CONNECTION_KEYS,
-    CONNECTION_TOTAL,
-    CONNECTION_ALLOW,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),
@@ -1049,22 +421,7 @@ pub const FORMATS: &[Format] = &[
         Rule::Extend,
         "a_count_under_another_header_is_no_count",
     ),
-    row(
-        "wasmkeep-restore 1",
-        m(0, 5),
-        Rule::Gate(&["actor-restore", "blobs"]),
-        "a_later_header_is_never_read_as_a_known_one",
-    ),
-    // From 0.18, gated on the words alone, never on the floor: a node
-    // before it refuses the request and replaces nothing. From 0.19 neither
-    // is carried out any more: the command that wrote it is told so.
-    row(
-        "wasmkeep-restore 2",
-        m(0, 18),
-        Rule::Gate(&["actor-restore", "blobs", crate::incarnation::WORD]),
-        "a_later_header_is_never_read_as_a_known_one",
-    ),
-    // From 0.19, gated as version 2 is: a node before it would restore the
+    // Gated on the words alone, never on the floor: a node before it would restore the
     // actor and let it run at once (ADR 0058, section 1.2).
     row(
         "wasmkeep-restore 3",
@@ -1139,8 +496,22 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "junk_keys_are_ignored",
     ),
-    MOVE_REQUEST_IDS,
-    APP_CHANGE_MARKER,
+    // A move request with an id of its own (`<target>.<id>`; ADR 0017,
+    // amendment of 2026-12-10).
+    row(
+        "keys: move request ids",
+        m(0, 14),
+        Rule::Gate(&[]),
+        "a_move_key_with_an_id_is_skipped_by_an_older_reader",
+    ),
+    // An app's change marker (`apps/<tenant>/<app>/changed`,
+    // [`crate::app_changed`]).
+    row(
+        "keys: app change marker",
+        m(0, 17),
+        Rule::Gate(&[]),
+        "the_six_are_read_on_a_change_and_every_minute",
+    ),
     // The CLI's own.
     row(
         "backup run format 1",
@@ -1343,29 +714,15 @@ pub enum Blocked {
 /// ([`peer_held`], ADR 0046). Each names what to do.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PeerHeldBlocked {
-    /// Live nodes of the app do not announce `witness`: `older` run a
-    /// version before the word (each `id (version)`), `quiet` run one with
-    /// it but do not announce it (no cluster listener, or the word
-    /// withheld).
-    #[error("{}", peer_held_nodes(older, quiet))]
-    Nodes {
-        /// Below the word's version, each `id (version)`.
-        older: Vec<String>,
-        /// At or above it, without the word, each `id (version)`.
-        quiet: Vec<String>,
-    },
-    /// The app's floor is below the version of manifest 9.
+    /// Live nodes of the app do not announce `witness` (each `id (version)`):
+    /// no cluster listener, or the word withheld.
     #[error(
-        "a class with `writes = \"peer-held\"` (manifest format 9) needs the app's upgrade floor \
-         at {needs}, and it is {floor}: every live node runs {needs} or later, so run `wasmkeep \
-         cluster upgrade finalize`, then deploy again"
+        "a class with `writes = \"peer-held\"` (manifest format 9) needs every live node of the \
+         app to announce `witness`; nodes that do not announce it: {}. Start each with a cluster \
+         listener (TLS) and without `--no-witness` (or stop it), then deploy again",
+        .0.join(", ")
     )]
-    Floor {
-        /// The version that introduced manifest 9.
-        needs: Minor,
-        /// The floor in force.
-        floor: Minor,
-    },
+    Nodes(Vec<String>),
     /// The app writes ownership records of version 1: a record that names
     /// a witness is version 3, which needs the recorded head.
     #[error(
@@ -1389,40 +746,12 @@ pub enum PeerHeldBlocked {
     Gate(#[from] Blocked),
 }
 
-/// [`PeerHeldBlocked::Nodes`]'s sentence.
-fn peer_held_nodes(older: &[String], quiet: &[String]) -> String {
-    let mut out =
-        "a class with `writes = \"peer-held\"` (manifest format 9) needs every live node \
-                   of the app to announce `witness`"
-            .to_owned();
-    if !older.is_empty() {
-        out.push_str(&format!(
-            "; older nodes without it: {}. Upgrade each to {} or later (or stop it)",
-            older.join(", "),
-            PEER_HELD_SINCE
-        ));
-    }
-    if !quiet.is_empty() {
-        out.push_str(&format!(
-            "; nodes that do not announce it: {}. Start each with a cluster listener (TLS) and \
-             without `--no-witness` (or stop it)",
-            quiet.join(", ")
-        ));
-    }
-    out.push_str(", then deploy again");
-    out
-}
-
-/// The version of manifest 9 and of the word `witness` (ADR 0046).
-pub const PEER_HELD_SINCE: Minor = m(0, 12);
-
 /// Whether a version with a `peer-held` class (manifest format 9, ADR
 /// 0046) may be deployed now, from the app's floor, its live nodes and its
 /// ownership-format setting as read. In this order, so that each refusal
 /// names what blocks first: every live node of the app announcing
-/// `witness` (a node of the version before is named, as is one that runs
-/// this version without the word), the floor at the version of manifest 9,
-/// the app on the recorded-head format, then the rest of the format's gate.
+/// `witness`, the app on the recorded-head format, then the rest of the
+/// format's gate.
 ///
 /// # Errors
 /// What blocks, and what to do.
@@ -1433,30 +762,14 @@ pub fn peer_held<'a>(
 ) -> Result<(), PeerHeldBlocked> {
     let row =
         manifest_format(9).ok_or(PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: 0 }))?;
-    let (mut older, mut quiet) = (Vec::new(), Vec::new());
-    for n in live.clone() {
-        if n.announces("witness") {
-            continue;
-        }
-        let named = format!("{} ({})", n.id, n.version);
-        match Minor::of_node_version(&n.version) {
-            Some(v) if v >= row.since => quiet.push(named),
-            _ => older.push(named),
-        }
-    }
-    if !older.is_empty() || !quiet.is_empty() {
-        return Err(PeerHeldBlocked::Nodes { older, quiet });
-    }
-    let in_force = floor::in_force(
-        floor
-            .clone()
-            .map_err(|e| PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: e.len }))?,
-    );
-    if in_force < row.since {
-        return Err(PeerHeldBlocked::Floor {
-            needs: row.since,
-            floor: in_force,
-        });
+    let quiet: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| !n.announces("witness"))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !quiet.is_empty() {
+        return Err(PeerHeldBlocked::Nodes(quiet));
     }
     match format {
         Ok(crate::app_format::AppFormat::RecordedHead) => {}
@@ -1465,204 +778,6 @@ pub fn peer_held<'a>(
     }
     gate(row, floor, live)?;
     Ok(())
-}
-
-/// The version of manifest 10, of the `_connection` secrets scope and of
-/// the word `connect` (ADR 0032, section 15).
-pub const CONNECT_SINCE: Minor = m(0, 13);
-
-/// Whether this build carries the connector itself: the `wasmkeep:connect`
-/// host functions and the pool behind them (ADR 0032). A build that reads
-/// manifest 10 and the `_connection` scope without them never announces
-/// `connect`, and refuses to write either, naming [`CONNECTIONS_RELEASE`].
-/// Set by the change that adds the host functions, and by nothing else:
-/// there is no flag or setting that turns it on. This build carries them
-/// (`wasmkeep-server`'s `connect` module).
-pub const CONNECTIONS_BUILT: bool = true;
-
-/// The release that carries connections, as a build without them names it
-/// ([`ConnectionsBlocked::NotBuilt`]). Always above this build's version
-/// while [`CONNECTIONS_BUILT`] is off (a test holds it there).
-pub const CONNECTIONS_RELEASE: Minor = m(0, 13);
-
-/// What a connection gate is asked about (ADR 0032, section 15), as its
-/// refusal names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionUse {
-    /// A version with a `connection` line (manifest 10).
-    Deploy,
-    /// A secrets set that gains its first `_connection` entry.
-    Secrets,
-    /// A component that imports an interface of `wasmkeep:connect`.
-    Import,
-}
-
-impl std::fmt::Display for ConnectionUse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Deploy => "a version with a connection (`[connections]`, manifest format 10)",
-            Self::Secrets => "a `_connection` secret (the URL of a connection)",
-            Self::Import => "a component that imports `wasmkeep:connect`",
-        })
-    }
-}
-
-/// Why a connection may not be written now ([`connections`], ADR 0032,
-/// section 15). Each names what to do; none names a URL or a part of one.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ConnectionsBlocked {
-    /// Live nodes of the app do not announce `connect`: `older` run a
-    /// version before the word (each `id (version)`), `quiet` run one at
-    /// or after it built without the connector.
-    #[error("{}", connection_nodes(*what, older, quiet))]
-    Nodes {
-        /// What was asked.
-        what: ConnectionUse,
-        /// Below the word's version, each `id (version)`.
-        older: Vec<String>,
-        /// At or above it, without the word, each `id (version)`.
-        quiet: Vec<String>,
-    },
-    /// This `wasmkeep` does not carry the connector.
-    #[error(
-        "{what} needs a `wasmkeep` that carries connections, and this one ({this}) does not \
-         carry connections: they arrive with WasmKeep {release}. Nothing was written"
-    )]
-    NotBuilt {
-        /// What was asked.
-        what: ConnectionUse,
-        /// This build's version.
-        this: &'static str,
-        /// [`CONNECTIONS_RELEASE`].
-        release: Minor,
-    },
-    /// The app's floor is below the version of manifest 10.
-    #[error(
-        "{what} needs the app's upgrade floor at {needs}, and it is {floor}: once every node \
-         runs {needs} or later, run `wasmkeep cluster upgrade finalize`, then try again"
-    )]
-    Floor {
-        /// What was asked.
-        what: ConnectionUse,
-        /// The version that introduced manifest 10.
-        needs: Minor,
-        /// The floor in force.
-        floor: Minor,
-    },
-    /// The rest of the format's gate (its other words, an unreadable
-    /// floor).
-    #[error(transparent)]
-    Gate(#[from] Blocked),
-}
-
-/// [`ConnectionsBlocked::Nodes`]'s sentence.
-fn connection_nodes(what: ConnectionUse, older: &[String], quiet: &[String]) -> String {
-    let mut out = format!("{what} needs every live node of the app to announce `connect`");
-    if !older.is_empty() {
-        out.push_str(&format!(
-            "; older nodes without it: {}. Upgrade each to {} or later (or stop it)",
-            older.join(", "),
-            CONNECT_SINCE.max(CONNECTIONS_RELEASE)
-        ));
-    }
-    if !quiet.is_empty() {
-        out.push_str(&format!(
-            "; nodes whose build does not carry connections: {}. They arrive with \
-             WasmKeep {CONNECTIONS_RELEASE}: run such a build on each (or stop it)",
-            quiet.join(", ")
-        ));
-    }
-    out.push_str(", then try again");
-    out
-}
-
-/// Whether `what` may be written now (ADR 0032, section 15), from whether
-/// the asking `wasmkeep` carries the connector (`built`: this build's is
-/// [`CONNECTIONS_BUILT`]; `this` names its version), the app's floor and
-/// its live nodes as read. In this order, so that each refusal names what
-/// blocks first: every live node of the app announcing `connect` (a node
-/// of a version before the word is named, as is one built without the
-/// connector), this `wasmkeep` carrying it, the floor at the version of
-/// manifest 10, then the rest of manifest 10's gate (the words of manifest
-/// 8; a version with a connection needs `witness` only if it also has a
-/// `peer-held` class, which [`peer_held`] checks).
-///
-/// Every live node counts, one run without the app's secrets included: it
-/// still reads the manifest. A node run without the witness capability
-/// does not block: `witness` is not among the words.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connections<'a>(
-    what: ConnectionUse,
-    built: bool,
-    this: &'static str,
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), ConnectionsBlocked> {
-    let (mut older, mut quiet) = (Vec::new(), Vec::new());
-    for n in live.clone() {
-        if n.announces("connect") {
-            continue;
-        }
-        let named = format!("{} ({})", n.id, n.version);
-        match Minor::of_node_version(&n.version) {
-            Some(v) if v >= CONNECT_SINCE => quiet.push(named),
-            _ => older.push(named),
-        }
-    }
-    if !older.is_empty() || !quiet.is_empty() {
-        return Err(ConnectionsBlocked::Nodes { what, older, quiet });
-    }
-    if !built {
-        return Err(ConnectionsBlocked::NotBuilt {
-            what,
-            this,
-            release: CONNECTIONS_RELEASE,
-        });
-    }
-    let in_force = floor::in_force(
-        floor
-            .clone()
-            .map_err(|e| Blocked::FloorUnreadable { len: e.len })?,
-    );
-    if in_force < CONNECT_SINCE {
-        return Err(ConnectionsBlocked::Floor {
-            what,
-            needs: CONNECT_SINCE,
-            floor: in_force,
-        });
-    }
-    let row = match what {
-        ConnectionUse::Secrets => &CONNECTION_SECRETS,
-        ConnectionUse::Deploy | ConnectionUse::Import => {
-            manifest_format(10).ok_or(Blocked::FloorUnreadable { len: 0 })?
-        }
-    };
-    gate(row, floor, live)?;
-    Ok(())
-}
-
-/// [`connections`] for a secrets write (ADR 0032, section 15): refused
-/// only for a resulting set that has a `_connection` entry (`has`) when
-/// the set before had none (`had`). A set that already has one is not
-/// refused, as for `_front`: refusing would only block a repair. There is
-/// no `--force`.
-///
-/// # Errors
-/// What blocks, and what to do.
-pub fn connection_secrets<'a>(
-    had: bool,
-    has: bool,
-    built: bool,
-    this: &'static str,
-    floor: Result<Option<Minor>, floor::Unknown>,
-    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<(), ConnectionsBlocked> {
-    if had || !has {
-        return Ok(());
-    }
-    connections(ConnectionUse::Secrets, built, this, floor, live)
 }
 
 /// The ids of the nodes among `live` that do not announce every word of
@@ -1730,45 +845,6 @@ pub fn gate<'a>(
         }
     }
     Ok(())
-}
-
-/// Whether `wasmkeep cluster forget` may leave its mark while it removes
-/// a released lease of `app` (`tenant/app`): [`gate`] on the mark's row,
-/// from the app's floor and its live nodes, read here at `now_ms`. Until
-/// the app's upgrade to 0.9 is finalized a node of 0.8.1 may start under
-/// that id, and it would write its lease over a mark it does not know.
-///
-/// The gate is per app, `app` being the one the released lease names,
-/// while a node id is a key of the whole prefix (`nodes/<id>`). It says
-/// nothing of the other apps under the prefix. Their nodes of 0.8.1 list
-/// the mark and skip it (an unknown first line is no heartbeat to them).
-/// But a node of 0.8.1 started under this very id for another app, one
-/// that is not finalized, passes that app's floor and writes its lease
-/// over the mark, which the command's delete then removes: the gap from
-/// before the mark, for a node id moved between apps during the removal.
-///
-/// # Errors
-/// The bucket did not answer. Inside: what blocks the mark.
-pub async fn forget_gate<B: Bucket + Directory>(
-    bucket: &B,
-    app: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-) -> Result<Result<(), Blocked>, BucketError> {
-    let (tenant, name) = app.split_once('/').unwrap_or((app, ""));
-    let floor = bucket.get(&floor::relative_key(tenant, name)).await?;
-    let floor = floor::decode(floor.as_ref().map(|(body, _)| body.as_slice()));
-    // The floor first, alone: before the finalize the nodes are not
-    // listed (a prefix that holds many released leases is why `forget`
-    // is run).
-    if let Err(blocked) = gate(&FORGOTTEN, floor.clone(), std::iter::empty()) {
-        return Ok(Err(blocked));
-    }
-    let nodes = crate::membership::all_heartbeats(bucket).await?;
-    let live = nodes
-        .iter()
-        .filter(|n| serves(n, app) && is_live(n, now_ms, horizon_ms));
-    Ok(gate(&FORGOTTEN, floor, live))
 }
 
 /// Whether a writer of minor version `this` may write to an app at all
@@ -2710,7 +1786,7 @@ pub enum FirstWriter<'a> {
 #[cfg(feature = "object-store")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Born {
-    /// The app held nothing: its floor was created at this version.
+    /// The app held nothing: its floor was raised to this.
     Created(Minor),
     /// The floor was created at this version, and the listing after the
     /// create shows these nodes of the app below it, live or not stopped
@@ -2722,77 +1798,186 @@ pub enum Born {
         /// The nodes, each with its version.
         nodes: String,
     },
-    /// The app has a floor already (or another writer created it first).
+    /// The app's floor is high enough already, or another writer changed the
+    /// record meanwhile: to read again.
     HasFloor,
-    /// Nothing written, for this reason: the app is not fresh, or no
-    /// floor may be chosen for it yet.
-    NotFresh(&'static str),
+    /// The app was deleted: nothing written.
+    Deleted,
+    /// This version does not take the app over ([`too_old`]): why. Nothing
+    /// written.
+    TooOld(String),
 }
 
-/// The floor the first writer of a fresh app creates (ADR 0043, section
-/// 3): its first deploy, or its first node. From the writer's minor
-/// version (`cli`: the `wasmkeep` that deploys, or the node that starts)
-/// and the other live nodes under the bucket prefix, of every app (a new
-/// app has no node of its own yet, and the nodes that will serve it are
-/// most likely those that serve the others). `None`: no floor is
-/// written, and the app stays on the floor that no record means until a
-/// `finalize`.
-///
-/// - No other live node under the prefix: the writer's own version.
-/// - A live node whose version does not parse: none.
-/// - Otherwise the lower of the CLI's version and the lowest live
-///   version, so no live node is shut out of the new app; none when that
-///   is not above what no record already means.
+/// The floor the first writer of an app that holds nothing gives it (ADR
+/// 0043, section 3): its first deploy, its first node, or a restore into it.
+/// The lower of the writer's own version (`own`: the `wasmkeep` that deploys,
+/// or the node that starts) and the lowest live version under the bucket
+/// prefix, of every app (a new app has no node of its own yet, and the nodes
+/// that will serve it are most likely those that serve the others), and never
+/// below [`floor::OLDEST`]: a node below it is shut out of the new app, where
+/// it could lose nothing.
 pub fn deploy_floor<'a>(
-    cli: Minor,
+    own: Minor,
     live_on_prefix: impl IntoIterator<Item = &'a NodeInfo>,
-) -> Option<Minor> {
-    let mut lowest = None;
-    for node in live_on_prefix {
-        let minor = Minor::of_node_version(&node.version)?;
-        lowest = Some(lowest.map_or(minor, |l: Minor| l.min(minor)));
-    }
-    match lowest {
-        None => Some(cli),
-        Some(lowest) => Some(cli.min(lowest)).filter(|floor| *floor > floor::ABSENT),
-    }
+) -> Minor {
+    live_on_prefix
+        .into_iter()
+        .map(|n| Minor::of_node_version(&n.version).unwrap_or(floor::OLDEST))
+        .fold(own, Minor::min)
+        .max(floor::OLDEST)
 }
 
-/// A fresh app is born finalized (ADR 0043, section 3): the first writer
-/// into an app that never ran creates its floor, by conditional create,
-/// so a new app needs no `finalize` before its first gated deploy. `this`
-/// is the writer's minor version; a heartbeat is live for `horizon_ms`
-/// at `now_ms`.
+/// What [`too_old`] found of an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Age {
+    /// Its floor, as read last.
+    pub floor: Option<Minor>,
+    /// Why this version does not take the app over; `None`: it does, or the
+    /// app holds nothing and its next writer raises the floor.
+    pub too_old: Option<String>,
+}
+
+/// Why this version does not take `tenant/app` over (ADR 0043, section 5):
+/// its floor (`found`, as read) is below [`floor::OLDEST`] or absent, and it
+/// has a registered node or anything under `state/<tenant>/<app>/`, which a
+/// version whose forms this one may not read wrote. `None`: its floor is high
+/// enough, or it holds nothing (a deploy at most), and its next writer raises
+/// the floor ([`born_finalized`]).
 ///
-/// An app never ran when it has no floor record, no registered node, no
-/// tombstone and nothing under `state/<tenant>/<app>/`.
-///
-/// - **No registered node.** An object under `nodes/` that does not
-///   decode counts as one. A starting node leaves its own earlier lease
-///   out only if that lease names its own version or a later one
-///   ([`Listed::registered_at_start`]).
-/// - **A deploy** (`apps/<tenant>/<app>/current`) makes the app one that
-///   ran for the deploy that writes it, which is then not the first. A
-///   starting node ignores it: with `serve --app` a node always starts
-///   after a deploy, and the deploy may have written no floor
-///   ([`deploy_floor`]). An app with a deploy, no state and no other
-///   registered node has nothing a node of the version before could
-///   lose.
-/// - "No node registered" alone is not proof: an app whose node leases
-///   were all removed with `cluster forget` still has its state, and
-///   creating its floor would end the way back without a `finalize`.
-/// - Secrets set before the first deploy, or the uploads of a deploy
-///   that never finished, do not make an app one that ran.
-///
-/// Both writers create the floor [`deploy_floor`] gives for their own
-/// version and the other live nodes under the prefix: their own version
-/// when none is live, never above the lowest live one, and none when
-/// that is not above what no record means. After the create the nodes
-/// are listed again ([`Born::Late`]).
+/// An object under `nodes/` that does not decode counts as a node of the app:
+/// it cannot be shown to be another's.
 ///
 /// # Errors
-/// The bucket did not answer: nothing is concluded, and the caller goes
-/// on without a floor.
+/// The bucket did not answer: nothing is concluded.
+#[cfg(feature = "object-store")]
+pub async fn too_old(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    tenant: &str,
+    app: &str,
+    found: Option<Minor>,
+) -> Result<Age, BucketError> {
+    if floor::in_force(found) >= floor::OLDEST {
+        return Ok(Age {
+            floor: found,
+            too_old: None,
+        });
+    }
+    let listed = list_nodes(bucket).await?;
+    holds(bucket, &format!("{tenant}/{app}"), found, &listed, None).await
+}
+
+/// [`too_old`] for an app below the oldest floor, among the nodes `listed`. A
+/// starting node (`own`, its id and version) leaves out what is under its own
+/// id, which its start check watches, unless that names an older version.
+///
+/// `found` was read before the rest: the app's first node may have raised the
+/// floor since, and written its lease or an actor. So the floor is read again
+/// before anything is said to be too old.
+#[cfg(feature = "object-store")]
+async fn holds(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    served: &str,
+    found: Option<Minor>,
+    listed: &Listed,
+    own: Option<(&str, Minor)>,
+) -> Result<Age, BucketError> {
+    let own_key = own.map(|(id, _)| format!("{NODES_PREFIX}{id}"));
+    let mine = |n: &NodeInfo| {
+        own.is_some_and(|(id, this)| {
+            n.id == id && Minor::of_node_version(&n.version).is_some_and(|v| v >= this)
+        })
+    };
+    let registered: Vec<&NodeInfo> = listed
+        .nodes
+        .iter()
+        .filter(|n| serves(n, served) && !mine(n))
+        .collect();
+    let nodes: Vec<&str> = registered.iter().map(|n| n.id.as_str()).collect();
+    let unread: Vec<&str> = (listed.unread.iter().map(|(key, _)| key.as_str()))
+        .filter(|key| own_key.as_deref() != Some(*key))
+        .collect();
+    let what = if !nodes.is_empty() {
+        format!(
+            "registered nodes ({}; `wasmkeep cluster forget ID` removes a released one that will \
+             not come back)",
+            nodes.join(", ")
+        )
+    } else if !unread.is_empty() {
+        format!(
+            "maybe a node of a version that this one cannot read ({})",
+            unread.join(", ")
+        )
+    } else if bucket.any_key(&format!("state/{served}")).await? {
+        "actors in the bucket".to_owned()
+    } else {
+        return Ok(Age {
+            floor: found,
+            too_old: None,
+        });
+    };
+    let (oldest, through) = (floor::OLDEST, floor::THROUGH);
+    if let Ok(now) = read_floor(bucket, served).await?
+        && floor::in_force(now) >= oldest
+    {
+        return Ok(Age {
+            floor: now,
+            too_old: None,
+        });
+    }
+    let on_oldest = |n: &&NodeInfo| Minor::of_node_version(&n.version).is_some_and(|v| v >= oldest);
+    let how = if registered.iter().any(on_oldest) {
+        format!(
+            "A node of {oldest} has served it: run `wasmkeep cluster upgrade finalize` with the \
+             `wasmkeep` of {through}, then install this one again"
+        )
+    } else if !registered.is_empty()
+        && oldest
+            .previous()
+            .is_some_and(|p| floor::in_force(found) < p)
+    {
+        // The version before this one refuses it too (`floor_from_below` there).
+        format!(
+            "{oldest} does not start it either beside those nodes. Go through each minor version \
+             in turn, up to {through}: start it on each, and run `wasmkeep cluster upgrade \
+             finalize` with that version's `wasmkeep`. Or, if those nodes are all released and \
+             will not come back, forget each, start it once on {through} and finalize. Then \
+             install this version again"
+        )
+    } else {
+        format!(
+            "Start it once on {through}, run `wasmkeep cluster upgrade finalize` with that \
+             version's `wasmkeep`, then install this one again"
+        )
+    };
+    let why = format!(
+        "this version takes over an app from {oldest} on, and this app's upgrade floor is {} \
+         and it has {what}. {how}",
+        found.map_or_else(|| "not set".to_owned(), |f| f.to_string())
+    );
+    Ok(Age {
+        floor: found,
+        too_old: Some(why),
+    })
+}
+
+/// A fresh app is born finalized (ADR 0043, section 3): the first writer into
+/// an app that holds nothing gives it its floor ([`deploy_floor`]), by
+/// conditional write, so a new app needs no `finalize`. `this` is the writer's
+/// minor version; a heartbeat is live for `horizon_ms` at `now_ms`.
+///
+/// It holds nothing when it has no registered node and nothing under
+/// `state/<tenant>/<app>/` ([`too_old`]). Not enough to make it one that ran:
+/// a deploy (with `serve --app` a node always starts after one), a floor below
+/// [`floor::OLDEST`] that an older version left, secrets set before the first
+/// deploy, the uploads of a deploy that never finished. In such an app a node
+/// of an older version could lose nothing. An app that has either, and a floor
+/// that low, is not taken over; "no node registered" alone is no proof: one
+/// whose leases were all removed with `cluster forget` still has its state.
+///
+/// After the write the nodes are listed again ([`Born::Late`]).
+///
+/// # Errors
+/// The bucket did not answer: nothing is concluded.
 #[cfg(feature = "object-store")]
 pub async fn born_finalized(
     bucket: &crate::object_store::ObjectStoreBucket,
@@ -2804,55 +1989,50 @@ pub async fn born_finalized(
     horizon_ms: u64,
 ) -> Result<Born, BucketError> {
     let key = floor::relative_key(tenant, app);
-    if bucket.get(&key).await?.is_some() {
+    let read = bucket.get(&key).await?;
+    // An unreadable record is refused by whoever reads the floor.
+    let Ok(found) = floor::decode_record(read.as_ref().map(|(body, _)| body.as_slice())) else {
+        return Ok(Born::HasFloor);
+    };
+    let at = found.map(|record| record.floor);
+    if floor::in_force(at) >= floor::OLDEST {
         return Ok(Born::HasFloor);
     }
     let served = format!("{tenant}/{app}");
-    let listed = list_nodes(bucket).await?;
-    let registered = match by {
-        FirstWriter::Node(id) => listed.registered_at_start(&served, id, this),
-        FirstWriter::Deploy => listed.registered(&served, ""),
-    };
-    if registered {
-        return Ok(Born::NotFresh("a node is registered for it"));
-    }
     if bucket
         .get(&format!("apps/{served}/deleted"))
         .await?
         .is_some()
     {
-        return Ok(Born::NotFresh("it was deleted"));
+        return Ok(Born::Deleted);
     }
-    if by == FirstWriter::Deploy
-        && bucket
-            .get(&format!("apps/{served}/current"))
-            .await?
-            .is_some()
-    {
-        return Ok(Born::NotFresh("it has a deploy"));
-    }
-    if bucket.any_key(&format!("state/{served}")).await? {
-        return Ok(Born::NotFresh("it has state"));
+    let own = match by {
+        FirstWriter::Node(id) => Some((id, this)),
+        FirstWriter::Deploy => None,
+    };
+    let listed = list_nodes(bucket).await?;
+    if let Some(why) = holds(bucket, &served, at, &listed, own).await?.too_old {
+        return Ok(Born::TooOld(why));
     }
     // One rule for both writers: never above the lowest version live
     // under the prefix, the writer itself left out. A node that is the
     // first of its app beside older nodes of other apps would otherwise
     // shut them out of it, as a deploy would.
-    let own = match by {
-        FirstWriter::Node(id) => id,
-        FirstWriter::Deploy => "",
-    };
+    let own = own.map_or("", |(id, _)| id);
     let live = listed
         .nodes
         .iter()
         .filter(|n| n.id != own && is_live(n, now_ms, horizon_ms));
-    let Some(target) = deploy_floor(this, live) else {
-        return Ok(Born::NotFresh(
-            "the live nodes under the prefix run a version at or below the floor that no \
-             record means, or one that does not parse",
-        ));
+    let target = deploy_floor(this, live);
+    let body = floor::encode_record(floor::Record {
+        floor: target,
+        sealed: found.is_some_and(|record| record.sealed),
+    });
+    let written = match &read {
+        Some((_, version)) => bucket.replace(&key, body, version).await,
+        None => bucket.create(&key, body).await,
     };
-    match bucket.create(&key, floor::encode(target)).await {
+    match written {
         Ok(_) => {}
         Err(BucketError::Conflict) => return Ok(Born::HasFloor),
         Err(e) => return Err(e),
@@ -2916,47 +2096,19 @@ pub async fn older_nodes<D: Directory>(
     })
 }
 
-/// What a whole-app restore does with the target's floor
-/// ([`restore_floor`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreFloor {
-    /// Nothing to write: the target's floor, or none, is enough.
-    Keep,
-    /// Raise the target's floor to this: the floor the backup carries.
-    Raise(Minor),
-    /// The backup carries no floor and a manifest it brings needs one:
-    /// create this, the floor a first deploy would create
-    /// ([`deploy_floor`]), if the target app is new (no deploy and no
-    /// registered node: the caller checks, and refuses otherwise).
-    CreateIfNew(Minor),
-}
-
-/// What a gated manifest format carries, for a refusal that names it.
-fn manifest_content(name: &str) -> &'static str {
-    match name {
-        "wasmkeep-manifest 8" => "a per-class placement key, apart-from or spread",
-        "wasmkeep-manifest 9" => "a `peer-held` class",
-        "wasmkeep-manifest 10" => "a connection",
-        _ => "a line older nodes cannot read",
-    }
-}
-
-/// The floor a whole-app restore leaves in its target (ADR 0043, section
-/// 3, "A restore"). An app's floor is only ever raised, across a restore
-/// too: the target ends on the higher of the floor it has (`existing`)
-/// and the floor the backup carries (`archived`), and nothing is written
-/// when the target's is that already. The floor is the app's own: it is
-/// raised whatever the nodes of other apps under the prefix run (as
-/// `finalize` does; [`shut_out`] names those it keeps out of the app),
-/// but never above the restoring `wasmkeep` (`this`), and the app is
-/// never restored below the backup's floor.
+/// The floor a whole-app restore raises its target's to (ADR 0043, section
+/// 3, "A restore"); `None`: the target's (`existing`) is enough. An app's
+/// floor is only ever raised, across a restore too: the target ends on the
+/// higher of the floor it has and the floor the backup carries (`archived`).
+/// The floor is the app's own: it is raised whatever the nodes of other apps
+/// under the prefix run (as `finalize` does; [`shut_out`] names those it keeps
+/// out of the app), but never above the restoring `wasmkeep` (`this`).
 ///
-/// A backup without a floor (one made before `0.9`, or of an app never
-/// finalized) writes none, unless a manifest it brings needs one
-/// (`needs`: the gated manifest format, among those the restore writes,
-/// that the latest version introduced): then the floor is the one a
-/// first deploy would create from the live nodes under the prefix
-/// (`live_on_prefix`), for a new app only.
+/// When both are below [`floor::OLDEST`], or absent (a backup made by an older
+/// version, or of an app never finalized), the target gets the floor of a
+/// first deploy ([`deploy_floor`]), so it never ends below what a node of this
+/// version starts on. That the target holds nothing that needs its low floor
+/// is the caller's to check ([`too_old`]).
 ///
 /// # Errors
 /// Why the restore is refused, and what to do.
@@ -2964,57 +2116,27 @@ pub fn restore_floor<'a>(
     this: Minor,
     existing: Result<Option<Minor>, floor::Unknown>,
     archived: Option<Minor>,
-    needs: Option<&Format>,
-    live_on_prefix: impl IntoIterator<Item = &'a NodeInfo> + Clone,
-) -> Result<RestoreFloor, String> {
-    let existing = existing.map_err(|e| {
+    live_on_prefix: impl IntoIterator<Item = &'a NodeInfo>,
+) -> Result<Option<Minor>, String> {
+    let existing = floor::in_force(existing.map_err(|e| {
         format!(
             "the target app's upgrade floor is unreadable ({} bytes); refusing to write",
             e.len
         )
-    })?;
-    let mut plan = RestoreFloor::Keep;
-    let mut floor = floor::in_force(existing);
-    if let Some(archived) = archived.filter(|a| *a > floor) {
-        if this < archived {
-            return Err(format!(
-                "this `wasmkeep` is older than the app in the backup: its upgrade was \
-                 finalized at {archived} and this is {this}. Restore with a `wasmkeep` of \
-                 {archived} or later"
-            ));
-        }
-        plan = RestoreFloor::Raise(archived);
-        floor = archived;
-    }
-    let Some(format) = needs.filter(|f| f.since > floor) else {
-        return Ok(plan);
-    };
-    let needs = format.since;
-    let what = format!(
-        "the backup holds a version in {} ({}), which needs the app's upgrade floor at \
-         {needs}, and the restored app's would be {floor}",
-        format.name,
-        manifest_content(format.name)
-    );
-    if existing.is_some() || archived.is_some() {
+    })?);
+    let wanted = existing.max(floor::in_force(archived));
+    if let Some(archived) = archived.filter(|a| *a > existing && this < *a) {
         return Err(format!(
-            "{what}. Start the target's nodes on {needs}, run `wasmkeep cluster upgrade \
-             finalize`, then restore again; or restore the state alone, in place, with \
-             `--deploy keep`"
+            "this `wasmkeep` is older than the app in the backup: its upgrade was finalized at \
+             {archived} and this is {this}. Restore with a `wasmkeep` of {archived} or later"
         ));
     }
-    match deploy_floor(this, live_on_prefix.clone()) {
-        Some(new) if new >= needs => Ok(RestoreFloor::CreateIfNew(new)),
-        _ if this < needs => Err(format!(
-            "{what}: this `wasmkeep` is {this}. Restore with a `wasmkeep` of {needs} or later"
-        )),
-        _ => Err(format!(
-            "{what}: live nodes under the target prefix run an older version, or one that \
-             does not parse, and a new app's floor is never above them: {}. Upgrade those \
-             nodes to {needs} first, or restore into another prefix",
-            shut_out(needs, "", live_on_prefix).join(", ")
-        )),
-    }
+    let wanted = if wanted < floor::OLDEST {
+        deploy_floor(this, live_on_prefix)
+    } else {
+        wanted
+    };
+    Ok(Some(wanted).filter(|to| *to > existing))
 }
 
 /// The nodes among `live_on_prefix` that a floor of `floor` for the app

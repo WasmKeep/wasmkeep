@@ -703,7 +703,7 @@ async fn a_run_from_before_the_secrets_key_was_changed() {
 async fn an_encrypted_run_is_not_restored_below_the_release_that_reads_it() {
     let app = App::new(Use::Sealed).await;
     let source = app.source();
-    set_floor(&source, TEN).await;
+    set_floor(&source, NINETEEN).await;
     let run = app.back_up(&source, &[&app.file]).await.unwrap();
     for in_place in [false, true] {
         let target = if in_place { source.clone() } else { empty() };
@@ -715,7 +715,7 @@ async fn an_encrypted_run_is_not_restored_below_the_release_that_reads_it() {
     // With its floor, by a version from before that release.
     let target = empty();
     let mut args = app.args(&app.run, false);
-    args.writer = Some(TEN);
+    args.writer = Some(NINETEEN);
     why(app.restore(&args, &target).await, &["older than the app"]);
     assert_eq!(everything(&target).await, []);
 }
@@ -779,7 +779,7 @@ async fn an_app_that_was_never_encrypted_is_restored_without_the_right_to_check(
             empty()
         };
         if floor {
-            set_floor(&live, TEN).await;
+            set_floor(&live, NINETEEN).await;
         }
         let mut args = app.args(&app.app.run, in_place);
         if !secrets {
@@ -817,10 +817,12 @@ async fn without_the_right_to_check_a_restore_refuses_all_but_a_plain_app() {
         put(&live, &floor, body.to_vec(), true).await.unwrap();
         live
     };
-    let plain = b"wasmkeep-floor 1\n0.10\n";
+    let plain = b"wasmkeep-floor 1\n0.19\n";
     let sealed = app.moved_on(Use::Sealed).await;
     put(&sealed, &floor, plain.to_vec(), true).await.unwrap();
-    let begun = with(b"wasmkeep-floor 1\n0.10\nstate-sealed\n").await;
+    let begun = with(b"wasmkeep-floor 1\n0.19\nstate-sealed\n").await;
+    let unfinalized = dynamic(&Arc::new(app.plain.fork()));
+    no_floor(&unfinalized).await;
     let cases = [
         // `state seal` was stopped once it had drawn a data key and marked the
         // floor, before its line said `sealed`.
@@ -834,7 +836,7 @@ async fn without_the_right_to_check_a_restore_refuses_all_but_a_plain_app() {
         (
             // As from before 0.9.
             "history and no floor",
-            dynamic(&Arc::new(app.plain.fork())),
+            unfinalized,
             "state-keys",
             false,
             &["not known", "no upgrade floor", lack],
@@ -903,7 +905,7 @@ async fn an_app_encrypted_while_it_is_prepared_can_be_let_go() {
     ] {
         for hidden in [true, false] {
             let live = dynamic(&Arc::new(app.plain.fork()));
-            set_floor(&live, TEN).await;
+            set_floor(&live, NINETEEN).await;
             let before = app.state(&live, "", &app.key).await;
             let hook = |store: &Store| -> Store {
                 Arc::new(Marking {
@@ -964,7 +966,7 @@ impl ObjectStore for Marking {
     ) -> object_store::Result<object_store::PutResult> {
         let put = self.inner.put_opts(path, payload, options).await?;
         if path.as_ref().contains(self.at) {
-            let line = b"wasmkeep-floor 1\n0.10\nstate-sealed\n".to_vec();
+            let line = b"wasmkeep-floor 1\n0.19\nstate-sealed\n".to_vec();
             let floor = Key::from(format!("{FORMATS}floor"));
             self.app.put(&floor, line.into()).await?;
         }

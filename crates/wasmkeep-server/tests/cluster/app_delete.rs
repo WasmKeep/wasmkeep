@@ -8,6 +8,7 @@
 use super::deletes::{read, write};
 use super::websockets::{closed_within, join_lobby};
 use super::*;
+use object_store::ObjectStoreExt as _;
 use wasmkeep_server::apps::{DeleteApp, DeployError};
 
 const TENANT: &str = "default";
@@ -189,7 +190,6 @@ const STATE_KEYS: [&str; 4] = [
 ];
 
 async fn plant_state_keys(store: &Arc<dyn ObjectStore>) {
-    use object_store::ObjectStoreExt as _;
     for key in STATE_KEYS {
         let body = key.as_bytes().to_vec();
         store.put(&key.into(), body.into()).await.unwrap();
@@ -197,7 +197,6 @@ async fn plant_state_keys(store: &Arc<dyn ObjectStore>) {
 }
 
 async fn assert_state_keys_kept(store: &Arc<dyn ObjectStore>) {
-    use object_store::ObjectStoreExt as _;
     for key in STATE_KEYS {
         let kept = store.get(&key.into()).await.unwrap().bytes().await.unwrap();
         assert_eq!(&kept[..], key.as_bytes());
@@ -206,7 +205,6 @@ async fn assert_state_keys_kept(store: &Arc<dyn ObjectStore>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
-    use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
     // Nodes that know nothing of data keys serve beside them, and no step
@@ -313,6 +311,63 @@ async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
     assert_state_keys_kept(&store).await;
 }
 
+/// An app below the oldest floor (ADR 0043, section 5) is not taken over, and
+/// can be deleted, and created again: the old floor, or none, stays under
+/// `formats/`, and leases of its old nodes too, and `--recreate` raises the one
+/// so that the others do not keep a node of this version from starting.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_too_old_to_start_is_deleted_and_created_again() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let floor_key: object_store::path::Path = format!("formats/{TENANT}/{APP}/floor").into();
+    for (left, leases) in [(None, false), (None, true), (Some(17), true)] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        deploy(&store).await.unwrap();
+        match left {
+            Some(minor) => {
+                let floor = floor::encode(Minor { major: 0, minor });
+                store.put(&floor_key, floor.into()).await.unwrap();
+            }
+            None => store.delete(&floor_key).await.unwrap(),
+        }
+        let state = format!("state/{TENANT}/{APP}/owners/t/x").into();
+        store.put(&state, b"x".to_vec().into()).await.unwrap();
+        if leases {
+            let lease = format!(
+                "wasmkeep-node 3\nreleased beef\n1000\ngone\nhttp://127.0.0.1:9\n0.17.6\n{TENANT}/{APP}\n\n\nserving\n\ntake ends\n"
+            );
+            let at = "nodes/gone".into();
+            store.put(&at, lease.into_bytes().into()).await.unwrap();
+        }
+        // Not served, and not deployed to.
+        let dir = tempfile::tempdir().unwrap();
+        let (old, follow) = app_node_following("n", dir.path(), &store).await.unwrap();
+        let why = old.service.node_id_checked().await.unwrap_err();
+        assert!(why.contains("from 0.19 on"), "{why}");
+        assert!(store.head(&"nodes/n".into()).await.is_err());
+        follow.abort();
+        drop(old);
+        let e = deploy(&store).await.unwrap_err();
+        assert!(e.to_string().contains("from 0.19 on"), "{e}");
+
+        delete(&store).await.unwrap();
+        let app = app_ref(&store);
+        assert!(recreate_when_quiet(&app, Duration::from_millis(500)).await);
+        let raised = store.get(&floor_key).await.unwrap().bytes().await.unwrap();
+        assert_eq!(
+            &raised[..],
+            floor::encode(floor::OLDEST),
+            "{left:?} {leases}"
+        );
+        // Nobody writes a floor twice, nor lowers one.
+        assert!(!app.recreate(Duration::ZERO).await.unwrap());
+        deploy(&store).await.unwrap();
+        let new = app_node("n", dir.path(), &store).await.unwrap();
+        new.service.node_id_checked().await.unwrap();
+        settle().await;
+        assert_eq!(read(new.addr, "x").await, "0");
+    }
+}
+
 /// `--recreate` removes the tombstone through the client that repeats no request: a
 /// repeat of one that took effect would remove the tombstone of a later `app delete`. Here
 /// that client opens another bucket, so the tombstone stays in this one.
@@ -328,7 +383,6 @@ async fn recreate_removes_the_tombstone_with_one_request() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recreate_is_refused_while_data_is_left() {
-    use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
     let app = app_ref(&store);
@@ -444,7 +498,6 @@ async fn a_node_cut_off_through_the_delete_never_writes_again() {
 /// or rewrites it: a recreated app keeps the format its name had.
 #[tokio::test]
 async fn delete_and_recreate_keep_the_app_format_setting() {
-    use object_store::ObjectStoreExt as _;
     use wasmkeep_cluster::app_format;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
@@ -648,7 +701,6 @@ async fn a_link_is_refused_while_the_node_stops_for_the_tombstone() {
 /// `bg%253Alobby`. Hand-made keys use that same spelling; two actors are
 /// written by a node to show it is the one nodes use.
 async fn escaped_actors(store: &Arc<dyn ObjectStore>) {
-    use object_store::ObjectStoreExt as _;
     for (class, name) in [
         ("directory", "bg:lobby"),
         ("t", "directory/bg:lobby"),
@@ -845,7 +897,6 @@ impl ObjectStore for ListedBeforeTombstone {
 /// written.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tombstone_is_written_before_the_apps_keys_are_listed() {
-    use object_store::ObjectStoreExt as _;
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&inner).await.unwrap();
     // A long history: 3,000 objects under the app's state prefix.
@@ -914,7 +965,6 @@ pub(super) fn outage_of_the_next_manifest(store: &Arc<dyn ObjectStore>) -> Arc<d
 /// node fails from then with a bucket error (it stays ready, serving the
 /// version it has), and its follower backs off, doubling its wait.
 pub(super) async fn break_deploys(store: &Arc<dyn ObjectStore>, tenant: &str, app: &str) {
-    use object_store::ObjectStoreExt as _;
     let app_ref = AppRef::new(Arc::clone(store), "", tenant, app);
     let current = app_ref.current().await.unwrap().unwrap();
     store
@@ -974,7 +1024,6 @@ async fn a_tombstone_is_seen_within_a_few_periods_while_deploys_fail() {
 /// current, then lands it; the version `current` names must be whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collection_beside_a_delete_leaves_the_recreated_version_whole() {
-    use object_store::ObjectStoreExt as _;
     let gate = Arc::new(Gate::default());
     let store: Arc<dyn ObjectStore> = Arc::new(HeldVersionDelete {
         inner: Arc::new(InMemory::new()),
@@ -1058,7 +1107,6 @@ async fn a_collection_beside_a_delete_leaves_the_recreated_version_whole() {
 /// recreated, and sends nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collection_delete_answered_503_is_not_resent_on_the_recreated_app() {
-    use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let gate = Arc::new(Gate::default());
     gate.unavailable.store(true, Ordering::SeqCst);
@@ -1128,7 +1176,6 @@ async fn a_collection_delete_answered_503_is_not_resent_on_the_recreated_app() {
 /// new app's first version, had a `wasmkeep` before 0.19 deployed it (#578).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recreate_on_a_clock_ahead_waits_for_a_delete_sent_before_the_tombstone() {
-    use object_store::ObjectStoreExt as _;
     const AHEAD: Duration = Duration::from_secs(60);
     let gate = Arc::new(Gate::default());
     let store: Arc<dyn ObjectStore> = Arc::new(StampsBehind {
@@ -1290,7 +1337,6 @@ async fn whole(app: &AppRef, id: &str) {
 /// what `current` names.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_deploy_held_across_a_recreate_leaves_no_broken_version() {
-    use object_store::ObjectStoreExt as _;
     for held_at in ["manifest", "current"] {
         let gate = Arc::new(Gate::default());
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1496,7 +1542,6 @@ impl ObjectStore for HeldVersionDelete {
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
         use futures_util::StreamExt as _;
-        use object_store::ObjectStoreExt as _;
         let inner = Arc::clone(&self.inner);
         let gate = Arc::clone(&self.gate);
         paths
@@ -1558,7 +1603,6 @@ impl ObjectStore for HeldVersionDelete {
 /// the manifest, or a component.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deploy_writes_again_what_a_late_delete_took_from_its_version() {
-    use object_store::ObjectStoreExt as _;
     for file in ["manifest", "c.wasm"] {
         let lands = Arc::new(LandsOnCurrent::default());
         let store: Arc<dyn ObjectStore> = Arc::new(DeleteOnCurrent {
@@ -1597,7 +1641,6 @@ async fn a_deploy_writes_again_what_a_late_delete_took_from_its_version() {
 /// changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_copies_again_what_a_late_delete_took_or_changes_nothing() {
-    use object_store::ObjectStoreExt as _;
     let lands = Arc::new(LandsOnCurrent::default());
     let store: Arc<dyn ObjectStore> = Arc::new(DeleteOnCurrent {
         inner: Arc::new(InMemory::new()),
@@ -1638,7 +1681,6 @@ async fn a_rollback_copies_again_what_a_late_delete_took_or_changes_nothing() {
 /// bytes the deploy was given.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deploy_of_the_current_version_writes_again_what_a_late_delete_took() {
-    use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = app_ref(&store);
     let rt = deploy_runtime();
@@ -1673,7 +1715,6 @@ async fn a_deploy_of_the_current_version_writes_again_what_a_late_delete_took() 
 /// never reports the version as deployed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deploy_of_the_current_version_names_a_missing_component_it_was_not_given() {
-    use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = app_ref(&store);
     let rt = deploy_runtime();
@@ -1745,7 +1786,6 @@ impl ObjectStore for DeleteOnCurrent {
         b: object_store::PutPayload,
         o: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        use object_store::ObjectStoreExt as _;
         let body: Vec<u8> = (&b).into_iter().flat_map(|c| c.to_vec()).collect();
         let put = self.inner.put_opts(p, b, o).await?;
         if p.as_ref() == format!("apps/{TENANT}/{APP}/current")

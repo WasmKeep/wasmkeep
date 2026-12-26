@@ -1074,8 +1074,7 @@ async fn local(seed: u64, skew: i64, env: SimEnv, variant: Variant, out: Arc<Mut
         if let (Ok(listed), Ok((floor, _))) = (listed, floor)
             && listed.is_empty()
         {
-            let adopts =
-                variant == Variant::AdoptsLocal || removal::adopts_local(true, floor.generation);
+            let adopts = variant == Variant::AdoptsLocal || removal::adopts_local(floor.generation);
             let mut o = out.lock().unwrap();
             o.local_checked += 1;
             if adopts {

@@ -381,8 +381,7 @@ impl ActorState {
                     // ADR 0054, section 5: a deleted actor whose record
                     // is older than `ended_record_age` is removed here,
                     // under this hold, instead of released.
-                    let gate = cluster.records_removed_gate(false).await;
-                    if gate && let Ok(Ok(history)) = self.judge_ended(&cluster, modified_ms).await {
+                    if let Ok(Ok(history)) = self.judge_ended(&cluster, modified_ms).await {
                         return match self.remove_under_hold(&cluster, history, "expiry").await {
                             super::removal::Removal::Removed => Expired::Removed,
                             super::removal::Removal::Changed => Expired::Changed,
@@ -391,23 +390,15 @@ impl ActorState {
                             super::removal::Removal::NotEnded(_) => Expired::Kept("deleted"),
                         };
                     }
-                    // Kept (young, or not removable now), the gate open:
-                    // the release of this hold, a restore of the delete's
+                    // Kept (young, or not removable now): the release of this hold, a restore of the delete's
                     // own database that writes nothing, writes the actor's
                     // entry at this generation (ADR 0054, amendment 24).
                     // Whatever became of the delete's own entry (#718),
                     // the removal pass finds the actor by this one; later
                     // visits skip the version this release writes.
-                    // The gate closed (a rolling upgrade): its version is
-                    // not remembered, so a visit once the gate opens
-                    // notes its shape or removes it (#724). Until then,
-                    // each visit restores it again, within the visits'
-                    // own cap ([`Budget`]).
-                    if gate {
-                        self.note_ended_shape_at(head);
-                        tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), generation, "idle expiry: a deleted actor kept, not removed now (its record young); the release of its hold writes its ended entry");
-                        cluster.expired_deleted.expect(key.into(), generation);
-                    }
+                    self.note_ended_shape_at(head);
+                    tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), generation, "idle expiry: a deleted actor kept, not removed now (its record young); the release of its hold writes its ended entry");
+                    cluster.expired_deleted.expect(key.into(), generation);
                     return Expired::Kept("deleted");
                 }
                 Ok(false) => {}
@@ -622,21 +613,16 @@ async fn pass(
         let folder = cluster.state_root().key(Family::Owners, class);
         // ADR 0054, section 3: an actor with an entry in the ended index
         // is not taken (any entry counts: a listing shows no record's
-        // generation); the removal pass judges it. Listed only once the
-        // gate is open: no entry is written before.
-        let ended = if cluster.records_removed_gate(false).await {
-            match cluster
-                .ended_in_window(class, from.as_deref(), listed_to.as_deref())
-                .await
-            {
-                Ok(ended) => ended,
-                Err(e) => {
-                    tracing::warn!(%class, error = %e, "idle expiry: listing the ended index failed");
-                    continue;
-                }
+        // generation); the removal pass judges it.
+        let ended = match cluster
+            .ended_in_window(class, from.as_deref(), listed_to.as_deref())
+            .await
+        {
+            Ok(ended) => ended,
+            Err(e) => {
+                tracing::warn!(%class, error = %e, "idle expiry: listing the ended index failed");
+                continue;
             }
-        } else {
-            HashSet::new()
         };
         // Every record due in the window, in the listing's order: the
         // gauge's count, then visited in rounds while the budget and the

@@ -286,12 +286,11 @@ class Promises(unittest.TestCase):
     """A minor release is not prepared while upgrade.rs names it as the
     release of something that is not built."""
 
-    def text(self, built='false', release='0, 19', connections='true'):
+    def text(self, built='false', release='0, 19', other='true'):
         return (f'pub const STATE_SEALING_BUILT: bool = {built};\n'
                 f'pub const STATE_SEALING_RELEASE: Minor = m({release});\n'
-                f'pub const CONNECT_REDIS_BUILT: bool = true;\n'
-                f'pub const CONNECTIONS_BUILT: bool = {connections};\n'
-                'pub const CONNECTIONS_RELEASE: Minor = m(0, 13);\n')
+                f'pub const OTHER_BUILT: bool = {other};\n'
+                'pub const OTHER_RELEASE: Minor = m(0, 13);\n')
 
     def test_refused(self):
         for new in ('0.19.0', '0.20.0', '1.0.0'):
@@ -301,8 +300,8 @@ class Promises(unittest.TestCase):
         with self.assertRaisesRegex(rb.BumpError, 'build it, or first move STATE_SEALING_RELEASE and the rows '
                                                   '`wasmkeep-sealed 1` and `wasmkeep-state-key 1` to 0.20$'):
             rb.check_promises(self.text(), '0.19.0')
-        with self.assertRaisesRegex(rb.BumpError, 'CONNECTIONS_BUILT is false'):
-            rb.check_promises(self.text(built='true', connections='false'), '0.19.0')
+        with self.assertRaisesRegex(rb.BumpError, 'OTHER_BUILT is false'):
+            rb.check_promises(self.text(built='true', other='false'), '0.19.0')
 
     def test_accepted(self):
         rb.check_promises(self.text(), '0.18.0')
@@ -314,7 +313,7 @@ class Promises(unittest.TestCase):
     def test_this_repository(self):
         # Written another way, the constants would pass unread.
         found = rb.promises((HERE.parent / rb.UPGRADE).read_text())
-        self.assertEqual(sorted(found), ['CONNECTIONS', 'STATE_SEALING'])
+        self.assertEqual(sorted(found), ['STATE_SEALING'])
 
 
 class ReleaseNotes(unittest.TestCase):

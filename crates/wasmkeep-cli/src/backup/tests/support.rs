@@ -56,6 +56,7 @@ impl Fixture {
         )
         .await
         .unwrap();
+        set_floor(&source, NINETEEN).await;
         Self {
             _dir: dir,
             source,

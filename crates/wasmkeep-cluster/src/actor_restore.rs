@@ -5,23 +5,11 @@ use crate::replication::SegmentId;
 /// refuses and deletes a request under any other header (ADR 0043,
 /// section 2).
 ///
-/// Every version has the same fields, but for [`Request::hold`] and
-/// [`Request::moment`], which only version 3 has. The number says what the node that carries it out must do
-/// besides:
-///
-/// - 2: count the restore in the actor's incarnation
-///   ([`crate::incarnation`]). A node before 0.18 would not.
-/// - 3: have the actor wait before it runs again ([`crate::restore_wait`]).
-///   A node before 0.19 would not.
-///
-/// A node that does not know the number refuses the request and replaces
-/// nothing.
+/// The number says what the node that carries it out must do besides: 3 counts
+/// the restore in the actor's incarnation ([`crate::incarnation`]) and has the
+/// actor wait before it runs again ([`crate::restore_wait`]). A node that does
+/// not know the number refuses the request and replaces nothing.
 pub const HEADER: &str = "wasmkeep-restore 3";
-
-/// The headers of requests written before 0.19 and before 0.18. None is carried out:
-/// their command looks for the outcome where it is no longer written. It is told so in
-/// a key that it does read.
-pub const EARLIER_HEADERS: [&str; 2] = ["wasmkeep-restore 2", "wasmkeep-restore 1"];
 
 /// The capability words every node of the app must announce before a
 /// request is written, and before one is carried out.
@@ -104,11 +92,6 @@ impl Hold {
     }
 }
 impl Request {
-    /// Whether `bytes` are a request of a command before 0.19.
-    pub fn is_earlier(bytes: &[u8]) -> bool {
-        let header = bytes.split(|b| *b == b'\n').next();
-        EARLIER_HEADERS.iter().any(|h| Some(h.as_bytes()) == header)
-    }
     /// Stable, bounded text format.
     pub fn encode(&self) -> Vec<u8> {
         let hold = self.hold.as_ref().map(Hold::encode).unwrap_or_default();
@@ -131,8 +114,7 @@ impl Request {
             return None;
         }
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        let header = lines.next()?;
-        if header != HEADER {
+        if lines.next()? != HEADER {
             return None;
         }
         let source = lines.next()?.to_owned();
@@ -164,9 +146,6 @@ impl Request {
         };
         // Each at most once, in this order.
         let mut more = lines.next();
-        if more.is_some() && header != HEADER {
-            return None;
-        }
         let mut hold = None;
         if let Some(line) = more.filter(|line| line.starts_with("hold ")) {
             hold = Some(Hold::decode(line)?);
@@ -304,8 +283,7 @@ mod tests {
             ("hold 7", "hold x"),
             ("hold 7", "held 7"),
             ("seen=3\n", "seen=3\nhold 8\n"),
-            // Before version 3 there is no such line.
-            (HEADER, EARLIER_HEADERS[0]),
+            (HEADER, "wasmkeep-restore 2"),
         ] {
             let other = body.replace(was, is);
             assert!(Request::decode(other.as_bytes()).is_none(), "{other}");

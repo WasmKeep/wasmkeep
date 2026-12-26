@@ -611,12 +611,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         args.front_env.is_empty() || has_front,
         "--front-env: no front is served (give a component, --app, or a project file with one)"
     );
-    // Read and checked before anything else is: a build without the
-    // connector refuses them, naming the release that carries it.
+    // Read and checked before anything else is.
     let connection_urls = load_connections(&args.connection)?;
-    if !connection_urls.is_empty() {
-        refuse_unbuilt_connections("--connection")?;
-    }
     anyhow::ensure!(
         args.component.is_some()
             || !args.actors.is_empty()
@@ -819,6 +815,19 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             check_layout(bucket, &store, &prefix, tenant)?;
             let app_store = std::sync::Arc::clone(&store);
             let app_ref = AppRef::new(store, &prefix, tenant, name);
+            // A node of a cluster asks as it starts, before its first lease.
+            if args.node_id.is_none() {
+                rt.block_on(app_ref.check_age()).with_context(|| {
+                    let through = wasmkeep_cluster::app_format::floor::THROUGH;
+                    format!(
+                        "this server has no cluster, and what is said below needs a node. On {through}, \
+                         start one beside this server's data: `wasmkeep serve --app {tenant}/{name} \
+                         --bucket {bucket} --node-id upgrade --advertise http://127.0.0.1:8080 \
+                         --cluster-plaintext accept --data-dir AN-EMPTY-FOLDER --no-alarms`, and run the finalize. Then stop \
+                         that node, and start this server again as it was"
+                    )
+                })?;
+            }
             // A deleted app is never served, and this node's files of it
             // go; after a `--recreate`, files from before the delete go
             // too (ADR 0028).
@@ -879,11 +888,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                     node.clone(),
                 ))
             });
-            // A `current` from before 0.4.0 (no token 3): its rules may still
-            // be `--access` ones, which a deploy of this version would drop
-            // at run time. Refuse it at start instead (ADR 0022).
             require_rooted(&current, tenant, name, bucket)?;
-            deployed_rules = Some((current.marked, deployed.access));
+            deployed_rules = Some(deployed.access);
             config.config = deployed.config;
             config.requires = deployed.requires;
             config.batched = deployed.batched;
@@ -986,17 +992,13 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 config.access = access_rules(&args.access, &served)?;
                 (config.batched, config.peer_held) = serve_writes(&args.writes, &served, false)?;
             }
-            Some((marked, deployed)) => {
+            Some(deployed) => {
                 serve_writes(&args.writes, &served, true)?;
                 let (tenant, name) = args
                     .app
                     .as_ref()
                     .map_or(("", ""), |(t, a)| (t.as_str(), a.as_str()));
-                config.access =
-                    serve_app_rules(&args.access, &served, marked, deployed, tenant, name)?;
-                if !marked && !args.access.is_empty() {
-                    config.flag_access = Some(config.access.clone());
-                }
+                config.access = serve_app_rules(&args.access, &served, deployed, tenant, name)?;
             }
         }
         config.mailbox.idle_timeout = std::time::Duration::from_secs(args.idle_timeout_secs);
@@ -1405,19 +1407,6 @@ pub(crate) fn dev_connection_ranges() -> Vec<wasmkeep_server::connect::AllowConn
         .iter()
         .filter_map(|r| r.parse().ok())
         .collect()
-}
-
-/// A node's or `wasmkeep dev`'s connections (ADR 0032, section 3), on a
-/// build without the connector: refused at start, naming the release that
-/// carries it, so a binding is never served as if it had no URL.
-pub(crate) fn refuse_unbuilt_connections(what: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
-        "{what}: this `wasmkeep` ({}) does not carry connections; they arrive with WasmKeep {}",
-        wasmkeep_cluster::VERSION,
-        wasmkeep_cluster::upgrade::CONNECTIONS_RELEASE
-    );
-    Ok(())
 }
 
 /// Reads `--connection NAME=FILE` files (ADR 0032, section 3): each holds

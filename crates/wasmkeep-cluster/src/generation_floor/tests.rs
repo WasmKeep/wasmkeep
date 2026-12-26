@@ -46,39 +46,19 @@ fn the_generation_floor_is_absent_exact_or_refused() {
     }
 }
 
-/// From 0.15 no `wasmkeep` but 0.14's cleans markers: every refusal of
-/// an app whose markers are not cleaned names that cleanup and the
-/// release to run it with.
+/// From 0.15 no `wasmkeep` but 0.14's cleans markers: the refusal of an app
+/// whose markers are not cleaned names that cleanup and the release to run it
+/// with.
 #[test]
 fn a_refusal_names_the_cleanup_of_0_14() {
-    let app = |upgrade: Minor| AppMarkers {
-        app: "t/a".into(),
-        upgrade_floor: Ok(Some(upgrade)),
-        floor: Ok(Some(floor(3, Markers::Kept))),
-        has_state: Some(true),
-        deleted: false,
-        registered: false,
-    };
-    let cleaned = app(CLEANED_BY);
-    assert_eq!(cleaned.state(), "not cleaned");
-    let below = app(Minor { major: 0, minor: 9 });
-    for why in [
-        SeedError::MarkersKept { key: "k".into() }.to_string(),
-        cleaned.detail("s3://b"),
-        below.detail("s3://b"),
+    let why = SeedError::MarkersKept { key: "k".into() }.to_string();
+    for says in [
+        "wasmkeep cluster markers clean",
+        "with a `wasmkeep` of 0.14",
+        "removed in 0.15",
     ] {
-        assert!(
-            why.contains("wasmkeep cluster markers clean")
-                && why.contains("with a `wasmkeep` of 0.14")
-                && why.contains("removed in 0.15"),
-            "{why}"
-        );
+        assert!(why.contains(says), "{why}");
     }
-    assert!(
-        cleaned
-            .detail("s3://b")
-            .contains("--bucket s3://b --app t/a --yes")
-    );
 }
 
 #[test]
@@ -147,26 +127,25 @@ mod bucket {
         let r = root();
         let fk = key(&r);
         let lk = "state/t/a/leases/c/x";
-        let open = async || Ok(true);
         // State and no floor: refused, nothing written.
         crate::store::Store::put(&b, lk, b"wasmkeep-lease 2\n50\n".to_vec())
             .await
             .unwrap();
         assert_eq!(
-            seed(&b, &r, 3, open).await,
+            seed(&b, &r, 3).await,
             Err(SeedError::MarkersKept { key: fk.clone() })
         );
         assert_eq!(body(&b, &fk).await, None);
         raise(&b, &fk, floor(8, Markers::Kept)).await.unwrap();
         assert!(matches!(
-            seed(&b, &r, 3, open).await,
+            seed(&b, &r, 3).await,
             Err(SeedError::MarkersKept { .. })
         ));
         // A marker above both is not read: the cleanup folded it into
         // the floor before `none` was written.
         raise(&b, &fk, floor(0, Markers::None)).await.unwrap();
-        assert_eq!(seed(&b, &r, 3, open).await, Ok(8), "the floor above");
-        assert_eq!(seed(&b, &r, 20, open).await, Ok(20), "the keys above");
+        assert_eq!(seed(&b, &r, 3).await, Ok(8), "the floor above");
+        assert_eq!(seed(&b, &r, 20).await, Ok(20), "the keys above");
         assert_eq!(
             body(&b, lk).await.unwrap(),
             b"wasmkeep-lease 2\n50\n".to_vec(),
@@ -176,14 +155,13 @@ mod bucket {
             .await
             .unwrap();
         assert!(matches!(
-            seed(&b, &r, 3, open).await,
+            seed(&b, &r, 3).await,
             Err(SeedError::Unreadable { ref key, len: 4 }) if *key == fk
         ));
     }
 
     /// An app that holds nothing gets `markers none` at its first seed
-    /// once its gate is open (then it is found); a closed gate, or no
-    /// answer from it, writes nothing; one with state gets nothing; a
+    /// once (then it is found); one with state gets nothing; a
     /// deleted app and one being restored get nothing; an existing
     /// floor is read and never merged.
     #[tokio::test]
@@ -192,25 +170,10 @@ mod bucket {
         let b = bucket();
         let r = root();
         assert_eq!(read_or_absent(&b, &r).await, Ok(Empty::Creatable));
-        assert_eq!(
-            create_if_empty(&b, &r, async || Ok(false)).await,
-            Ok(Empty::Gated)
-        );
-        assert_eq!(
-            seed(&b, &r, 0, async || Ok(false)).await,
-            Err(SeedError::Gated)
-        );
-        assert!(matches!(
-            create_if_empty(&b, &r, async || Err(FloorError::Bucket("x".into()))).await,
-            Err(FloorError::Bucket(_))
-        ));
         assert_eq!(body(&b, &key(&r)).await, None, "nothing written");
-        assert_eq!(seed(&b, &r, 2, async || Ok(true)).await, Ok(2));
+        assert_eq!(seed(&b, &r, 2).await, Ok(2));
         assert_eq!(read_or_absent(&b, &r).await, Ok(Empty::Found(EMPTY)));
-        assert_eq!(
-            create_if_empty(&b, &r, async || Ok(true)).await,
-            Ok(Empty::Found(EMPTY))
-        );
+        assert_eq!(create_if_empty(&b, &r).await, Ok(Empty::Found(EMPTY)));
         // Another app whose name starts with this one's is not state.
         let other = StateRoot::new("", "t", "ab");
         b.put(
@@ -220,15 +183,9 @@ mod bucket {
         .await
         .unwrap();
         b.delete(&key(&r)).await.unwrap();
-        assert_eq!(
-            create_if_empty(&b, &r, async || Ok(true)).await,
-            Ok(Empty::HasState)
-        );
+        assert_eq!(create_if_empty(&b, &r).await, Ok(Empty::HasState));
         assert_eq!(body(&b, &key(&r)).await, None, "nothing written");
-        assert_eq!(
-            create_if_empty(&b, &other, async || Ok(true)).await,
-            Ok(Empty::Created(EMPTY))
-        );
+        assert_eq!(create_if_empty(&b, &other).await, Ok(Empty::Created(EMPTY)));
         // A front's files are not state a marker accompanies.
         let files = StateRoot::new("", "t", "files");
         b.put("state/t/files/blobs/f/x", b"x".to_vec())
@@ -237,10 +194,7 @@ mod bucket {
         b.put("state/t/files/blob-usage/u", b"x".to_vec())
             .await
             .unwrap();
-        assert_eq!(
-            create_if_empty(&b, &files, async || Ok(true)).await,
-            Ok(Empty::Created(EMPTY))
-        );
+        assert_eq!(create_if_empty(&b, &files).await, Ok(Empty::Created(EMPTY)));
         // Deleted, or being restored: nothing written.
         for (app, marker, want) in [
             ("gone", "deleted", Empty::Deleted),
@@ -250,38 +204,24 @@ mod bucket {
             b.put(&format!("apps/t/{app}/{marker}"), b"x".to_vec())
                 .await
                 .unwrap();
-            assert_eq!(
-                create_if_empty(&b, &fenced, async || Ok(true)).await,
-                Ok(want)
-            );
-            assert_eq!(
-                seed(&b, &fenced, 0, async || Ok(true)).await,
-                Err(SeedError::Fenced)
-            );
+            assert_eq!(create_if_empty(&b, &fenced).await, Ok(want));
+            assert_eq!(seed(&b, &fenced, 0).await, Err(SeedError::Fenced));
             assert_eq!(body(&b, &key(&fenced)).await, None);
         }
         // A tombstone written between the checks and the create: the
         // object just created is removed.
         let late = StateRoot::new("", "t", "late");
-        let gate = async || {
-            b.put("apps/t/late/deleted", b"x".to_vec()).await.unwrap();
-            Ok(true)
-        };
-        assert_eq!(create_if_empty(&b, &late, gate).await, Ok(Empty::Deleted));
+        assert_eq!(read_or_absent(&b, &late).await, Ok(Empty::Creatable));
+        b.put("apps/t/late/deleted", b"x".to_vec()).await.unwrap();
+        assert_eq!(create_empty(&b, &late).await, Ok(Empty::Deleted));
         assert_eq!(body(&b, &key(&late)).await, None, "removed");
         // A restore fence: the object is left (by then it may be the
         // restore's, which raises or clears a floor it finds).
         let fenced_late = StateRoot::new("", "t", "fenced-late");
-        let gate = async || {
-            b.put("apps/t/fenced-late/restoring", b"x".to_vec())
-                .await
-                .unwrap();
-            Ok(true)
-        };
-        assert_eq!(
-            create_if_empty(&b, &fenced_late, gate).await,
-            Ok(Empty::Restoring)
-        );
+        b.put("apps/t/fenced-late/restoring", b"x".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(create_empty(&b, &fenced_late).await, Ok(Empty::Restoring));
         assert_eq!(
             body(&b, &key(&fenced_late)).await,
             Some(EMPTY.encode()),
@@ -290,14 +230,11 @@ mod bucket {
         // A floor another writer left between the read and the create
         // is found as it is: `kept` is never turned to `none`.
         let raced = StateRoot::new("", "t", "raced");
-        let gate = async || {
-            raise(&b, &key(&raced), floor(9, Markers::Kept))
-                .await
-                .unwrap();
-            Ok(true)
-        };
+        raise(&b, &key(&raced), floor(9, Markers::Kept))
+            .await
+            .unwrap();
         assert_eq!(
-            create_if_empty(&b, &raced, gate).await,
+            create_empty(&b, &raced).await,
             Ok(Empty::Found(floor(9, Markers::Kept)))
         );
         assert_eq!(

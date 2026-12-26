@@ -138,6 +138,7 @@ async fn a_batched_class_is_deployed_in_format_5() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_component_a_live_node_cannot_link_is_refused() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    finalized(&store, "default", "shop").await;
     let rt = deploy_runtime();
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     // test-actor calls both `flush` and `delete-self-durable`, so a Rust
@@ -291,6 +292,7 @@ async fn a_mode_change_is_a_line_of_the_plan() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_component_using_files_waits_for_every_node_to_have_blobs() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    finalized(&store, "default", "shop").await;
     let rt = deploy_runtime();
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
     node_with_words(&store, "new", "take front handoff ends flush blobs").await;

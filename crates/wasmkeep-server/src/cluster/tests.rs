@@ -905,26 +905,27 @@ fn the_signature_covers_the_alarm_hand_off_marker() {
 
 #[test]
 fn rendezvous_is_stable_and_spreads_actors() {
+    use wasmkeep_cluster::placement::best;
     let nodes = ["node-a", "node-b", "node-c", "node-d"];
     let mut per_node = std::collections::HashMap::new();
     for i in 0..4_000 {
         let key = format!("t/room/{i}");
-        let pick = rendezvous(&key, nodes).unwrap();
+        let pick = best(&key, nodes.into_iter()).unwrap();
         // The same answer whatever the order of the candidates.
         let mut reversed = nodes;
         reversed.reverse();
-        assert_eq!(rendezvous(&key, reversed), Some(pick));
+        assert_eq!(best(&key, reversed.into_iter()), Some(pick));
         *per_node.entry(pick).or_insert(0) += 1;
         // Taking another node away moves none of this one's actors.
         let other = nodes.iter().find(|n| **n != pick).unwrap();
         let fewer = nodes.iter().copied().filter(|n| n != other);
-        assert_eq!(rendezvous(&key, fewer), Some(pick));
+        assert_eq!(best(&key, fewer), Some(pick));
     }
     for n in nodes {
         let got = per_node[n];
         assert!((800..1_200).contains(&got), "{n}: {got} of 4000");
     }
-    assert_eq!(rendezvous("k", []), None);
+    assert_eq!(best("k", std::iter::empty()), None);
 }
 
 #[tokio::test]
@@ -1107,7 +1108,7 @@ async fn a_rewrite_skips_a_store_without_witness_open_for_an_earlier_head() {
 /// position it would send is not sent: no call reaches that store, the
 /// attempt is forgotten, and nothing is named. A store whose node does not
 /// announce the word is not chosen: with another that does, the rewrite
-/// asks that one, even where an acquisition would choose the first.
+/// asks that one, even where the first is the better choice.
 #[tokio::test]
 async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
     use crate::replica::{Outcome, Rewrite, Why};
@@ -1153,8 +1154,6 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
     let run = async |peers: Vec<(&str, Peer)>, withdraw: Option<&'static str>| {
         let me = node("me");
         me.membership.set_witness_enabled(true);
-        me.owners
-            .set_floor(Some(wasmkeep_cluster::takeover::REWRITE_SINCE));
         me.owners.set_witness_format(true);
         me.owners.set_recorded_head(true);
         *me.witness_gate.lock().unwrap() = Some((tokio::time::Instant::now(), true));
@@ -1162,9 +1161,14 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
             .into_iter()
             .map(|(n, p)| (n.to_owned(), p))
             .collect::<HashMap<_, _>>();
-        let acquisition = me
-            .choose_witness(&address)
-            .map(|w| w.node.as_str().to_owned());
+        // The choice over every candidate, the word not asked for.
+        let candidates = me.witness_candidates();
+        let first = wasmkeep_cluster::takeover::choose_witness(
+            &encode_address(&address),
+            "me",
+            candidates.iter().map(|(n, s)| (n.as_str(), *s)),
+        )
+        .map(|w| w.node.as_str().to_owned());
         // Restored at the empty history: its head is of generation 0.
         let lease = LeaseView::always_valid(5);
         lease.set_recorded();
@@ -1193,7 +1197,7 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
         let sent = me.witness_sent.lock().unwrap().clone();
         assert_eq!(lease.peers().and_then(|p| p.rewrite), None, "forgotten");
         assert_eq!(outcome, Outcome::Not);
-        (sent, withdrawn.load(SeqCst), acquisition)
+        (sent, withdrawn.load(SeqCst), first)
     };
     // Announced throughout: asked.
     let (sent, _, _) = run(vec![("w", peer(3, true))], None).await;
@@ -1205,14 +1209,14 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
     // Never announced: not chosen, nothing asked.
     let (sent, _, _) = run(vec![("w", peer(3, false))], None).await;
     assert!(sent.is_empty(), "{sent:?}");
-    // Two stores, the one an acquisition would choose without the word:
-    // the rewrite asks the other.
+    // Two stores, the one that comes first without the word: the rewrite
+    // asks the other.
     // (Node `new` is the one this key's rendezvous prefers; here it runs
     // 0.13.0.)
     let (old, new) = (("old", peer(1, true)), ("new", peer(2, false)));
-    let (sent, _, acquisition) = run(vec![old, new], None).await;
+    let (sent, _, first) = run(vec![old, new], None).await;
     assert_eq!(
-        acquisition.as_deref(),
+        first.as_deref(),
         Some("new"),
         "this key's rendezvous prefers the store without the word"
     );
@@ -4468,14 +4472,10 @@ async fn old_format_heartbeat(store: &Arc<dyn ObjectStore>, at: u64) {
     // An unreadable peer counts as registered for the floor check too.
     // Finalize the app so this test reaches the skew observation window.
     use wasmkeep_cluster::app_format::floor;
-    let previous = wasmkeep_cluster::upgrade::this_minor()
-        .unwrap()
-        .previous()
-        .unwrap();
     store
         .put(
             &StorePath::from(floor::key("", "t", "default")),
-            floor::encode(previous).into(),
+            floor::encode(floor::OLDEST).into(),
         )
         .await
         .unwrap();
@@ -10270,28 +10270,17 @@ async fn a_move_request_that_cannot_be_read_waits_and_is_said_once() {
 }
 
 #[tokio::test]
-async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
+async fn idle_sweep_election_ignores_a_lower_id_peer_of_the_version_before() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let mut old_config = ClusterConfig::over_one_client("old", "http://old", Arc::clone(&store));
-    old_config.version = Some("0.10.1".into());
-    old_config.heartbeat = Duration::from_millis(100);
-    old_config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
-    let older = Cluster::new(&old_config, &StateRoot::new("", "t", "default")).unwrap();
-    older.identity().await.unwrap();
-    wait_lease_valid(&older).await;
-    assert!(
-        !older.sweeps_idle(),
-        "a node advertising 0.10 must not elect itself"
-    );
     let mut config = ClusterConfig::over_one_client("b", "http://b", Arc::clone(&store));
-    config.version = Some("0.11.0".into());
+    config.version = Some("0.20.0".into());
     config.heartbeat = Duration::from_millis(100);
     config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     let b = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
     b.identity().await.unwrap();
     wait_lease_valid(&b).await;
     let mut info = node_info("a");
-    info.version = "0.10.1".into();
+    info.version = "0.19.1".into();
     info.can_end = true;
     b.peers
         .write()
@@ -10299,7 +10288,7 @@ async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
         .insert("a".into(), Peer::of(&info, 10_000).unwrap());
     assert!(!b.collects_expiry(), "older peer leads expiry");
     assert!(b.sweeps_idle(), "older peer cannot suppress the sweep");
-    info.version = "0.11.0".into();
+    info.version = "0.20.0".into();
     b.peers
         .write()
         .unwrap()
@@ -10319,7 +10308,7 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     let store: Arc<dyn ObjectStore> = Arc::new(SweepStore::aged());
     let config = |id: &str| {
         let mut c = ClusterConfig::over_one_client(id, format!("http://{id}"), Arc::clone(&store));
-        c.version = Some("0.11.0".into());
+        c.version = Some("0.20.0".into());
         c.heartbeat = Duration::from_millis(100);
         c
     };
@@ -10337,7 +10326,7 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     // Membership is supplied explicitly; the real spawned sweep loops
     // still make the election and execute discovery at their due time.
     let mut info = node_info("a");
-    info.version = "0.11.0".into();
+    info.version = "0.20.0".into();
     info.can_end = true;
     b.peers
         .write()

@@ -915,7 +915,7 @@ async fn feed_f4_whole_app_restore_and_recreate() {
         .await
         .unwrap();
     // Then the app's change marker, as a restore writes after its fence:
-    // from the floor 0.17 nodes read the fence when it changed.
+    // nodes read the fence when it changed.
     wasmkeep_server::apps::announce_change(store.as_ref(), "", "default", "shop")
         .await
         .unwrap();
@@ -1184,12 +1184,13 @@ async fn feed_f4_late_tip_collection_and_generation_zero() {
     let branch = copy_bucket(&store).await;
     // Independent ownership in the branch, history generations still seed it.
     for meta in branch.list(None).try_collect::<Vec<_>>().await.unwrap() {
-        // The history, and the app's generation floor (ADR 0045).
+        // The history, and the app's two floors (ADR 0043, ADR 0045).
         let kept = meta
             .location
             .as_ref()
             .starts_with("state/default/default/actors/")
-            || meta.location.as_ref() == "state/default/default/generation-floor";
+            || meta.location.as_ref() == "state/default/default/generation-floor"
+            || meta.location.as_ref() == "formats/default/default/floor";
         if !kept {
             branch.delete(&meta.location).await.unwrap();
         }

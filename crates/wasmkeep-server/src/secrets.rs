@@ -450,13 +450,6 @@ impl SecretSet {
             .unwrap_or_default()
     }
 
-    /// Whether the set has a `_connection` entry (ADR 0032, section 15),
-    /// which nodes from before the scope cannot read: such a node fails to
-    /// open the whole set.
-    pub fn has_connection(&self) -> bool {
-        self.classes.contains_key(CONNECTION_SCOPE)
-    }
-
     /// Sets every entry of `other` in this set, its values replacing these
     /// by name in each scope.
     pub fn set_all(&mut self, other: &Self) -> Result<(), SecretsError> {
@@ -493,20 +486,6 @@ impl SecretSet {
             check_connection_url(binding, url)?;
         }
         Ok(())
-    }
-
-    /// Whether a `_connection` entry's URL lists several hosts, which a
-    /// node before 0.15 refuses (its binding's calls fail there): written
-    /// only behind the app's floor at 0.15. A URL that does not parse
-    /// counts as none; [`Self::check_connections`] refuses it.
-    pub fn has_several_hosts(&self) -> bool {
-        self.classes
-            .get(CONNECTION_SCOPE)
-            .into_iter()
-            .flatten()
-            .any(|(binding, url)| {
-                parse_connection_url(binding, url).is_ok_and(|u| u.has_several_hosts())
-            })
     }
 
     /// Whether the set has an entry for the front (scope `_front`, ADR
@@ -727,16 +706,6 @@ pub struct ConnectionUrl {
 impl std::fmt::Debug for ConnectionUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ConnectionUrl(..)")
-    }
-}
-
-impl ConnectionUrl {
-    /// Whether the URL lists more than one host: a form only nodes of 0.15
-    /// or later read (an older one refuses the URL, and with it the
-    /// binding's calls), written behind the app's floor.
-    #[must_use]
-    pub fn has_several_hosts(&self) -> bool {
-        self.hosts.len() > 1
     }
 }
 

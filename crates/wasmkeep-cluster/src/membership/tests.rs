@@ -1324,42 +1324,17 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
     assert!(!NodeInfo::words(Some("take connect connect-nats")).can_connect_postgres_transactions);
 }
 
-/// The Redis connector's word is announced by a build that carries it,
-/// and read back from the heartbeat.
+/// ADR 0032, section 15: the words of the connectors are announced, and read
+/// back from the heartbeat.
 #[test]
-fn connect_redis_is_announced_by_a_build_with_the_redis_connector() {
+fn a_node_announces_its_connectors() {
     let mem = Mem::default();
     let t = Cell::new(0);
     let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    assert_eq!(
-        a.info().announces("connect-redis"),
-        crate::upgrade::CONNECT_REDIS_BUILT
-    );
     let decoded = NodeInfo::decode(&a.info().encode()).unwrap();
-    assert_eq!(
-        decoded.announces("connect-redis"),
-        crate::upgrade::CONNECT_REDIS_BUILT
-    );
-}
-
-/// ADR 0032, section 15: a build without the connector's host
-/// functions never announces `connect`, whatever else it reads, so no
-/// version with a connection can be written beside it.
-#[test]
-fn connect_is_announced_only_by_a_build_with_the_connector() {
-    let mem = Mem::default();
-    let t = Cell::new(0);
-    let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    a.set_witness_enabled(true);
-    assert_eq!(
-        a.info().announces("connect"),
-        crate::upgrade::CONNECTIONS_BUILT
-    );
-    let decoded = NodeInfo::decode(&a.info().encode()).unwrap();
-    assert_eq!(
-        decoded.announces("connect"),
-        crate::upgrade::CONNECTIONS_BUILT
-    );
+    for word in ["connect", "connect-redis"] {
+        assert!(a.info().announces(word) && decoded.announces(word));
+    }
 }
 
 /// `witness-open` (ADR 0046, amendment of 2026-12-08): announced with

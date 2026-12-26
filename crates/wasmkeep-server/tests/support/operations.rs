@@ -37,6 +37,7 @@ use opentelemetry_sdk::trace::{SdkTracerProvider, Span, SpanData, SpanProcessor}
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
+use wasmkeep_cluster::app_format::floor;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
@@ -932,7 +933,10 @@ pub(crate) async fn leftover(settings: Settings) -> Observed {
         generation: 3,
         recorded: None,
     };
-    // Without it a node refuses to start in an app that has state.
+    // Without its two floors a node refuses to start in an app that has state.
+    let oldest = floor::encode(floor::OLDEST).into();
+    let key = Path::from(floor::key("", "default", "default"));
+    store.put(&key, oldest).await.unwrap();
     let floor = wasmkeep_cluster::generation_floor::key(&root);
     let body = wasmkeep_cluster::generation_floor::EMPTY.encode().into();
     store.put(&Path::from(floor), body).await.unwrap();

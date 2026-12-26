@@ -638,32 +638,6 @@ impl AlarmShards {
     }
 }
 
-/// Rendezvous (highest random weight) choice among `candidates` for
-/// `key`: every node picks the same one for the same key, and keys spread
-/// evenly; when a candidate leaves, only its keys move (ADR 0014).
-pub(crate) fn rendezvous<'a>(
-    key: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
-    let weight = |node: &str| {
-        // FNV-1a (stable across processes and Rust versions), then
-        // SplitMix64's finalizer so similar ids still spread.
-        let mut h = key
-            .bytes()
-            .chain([0])
-            .chain(node.bytes())
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-            });
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^ (h >> 31)
-    };
-    candidates
-        .into_iter()
-        .max_by_key(|node| (weight(node), *node))
-}
-
 /// Heartbeat periods a move request's key goes unread before the log says so.
 const MOVE_UNREAD_PERIODS: u32 = 3;
 
@@ -2339,7 +2313,9 @@ impl Cluster {
             Identity::Taken(stopped, _) => return Some(stopped.words()),
             Identity::Refused(_) => return Some("the bucket does not enforce conditional writes"),
             Identity::BelowFloor(_) => {
-                return Some("the app's upgrade floor is above this node's version, or unreadable");
+                return Some(
+                    "the app's upgrade floor is not one that this node's version serves, or is unreadable",
+                );
             }
             Identity::MarkersLeft(_) => {
                 return Some(
@@ -3178,28 +3154,6 @@ impl Cluster {
             Ok(Ok(state)) => Ok(state),
             Ok(Err(_)) | Err(_) => Err(()),
         }
-    }
-
-    /// Writes the outcome of a request of a command before 0.19 where that command
-    /// looks for it, `<id>.<outcome>`: whether the bucket has it. Sent as
-    /// [`Self::write_restore_state`] is.
-    pub(crate) async fn write_earlier_outcome(
-        &self,
-        epoch: u64,
-        intent: &control::RestoreIntent,
-        outcome: &str,
-        said: &str,
-    ) -> bool {
-        use control::Keys as _;
-        let (keys, key) = (
-            self.bounded_control(),
-            format!("{}.{outcome}", intent.key()),
-        );
-        let written = keys.put_body(&key, said.as_bytes().to_vec());
-        matches!(
-            self.validity.while_valid(epoch, written).await,
-            Some(Ok(()))
-        )
     }
 
     /// Writes what became of a restore request in the place of the version that was

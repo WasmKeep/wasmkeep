@@ -169,15 +169,12 @@ pub(crate) async fn records_naming(
 /// deletes `nodes/<node>` if [`may_forget`] allows it. What it did, or why
 /// it refused.
 ///
-/// A store's DELETE takes no condition. For a released lease of an app
-/// whose upgrade to 0.9 is finalized (ADR 0043: every node that can start
-/// there knows the mark), the lease is first replaced with the mark of
-/// this command, by a write conditioned on the version that was checked,
-/// and the mark is deleted: a process that started under that id
+/// A store's DELETE takes no condition. A released lease is first replaced
+/// with the mark of this command, by a write conditioned on the version that
+/// was checked, and the mark is deleted: a process that started under that id
 /// meanwhile makes that write fail, and one that reads the mark waits for
-/// it to be gone. Before the finalize, and for an unreadable object,
-/// the object is read again and deleted, as before 0.9, and
-/// the answer says so. A mark an earlier run left is deleted.
+/// it to be gone. An unreadable object is read again and deleted. A mark an
+/// earlier run left is deleted.
 pub(crate) async fn forget_on(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
@@ -241,42 +238,19 @@ pub(crate) async fn forget_on(
             ));
         }
     }
-    // With the mark, once every node that can start under this id knows
-    // it: the write is conditioned on the version checked above.
-    let mut unmarked = String::new();
     if what == Forgettable::Released {
-        let app = NodeInfo::decode(&body).map(|i| i.app).unwrap_or_default();
-        let lease = wasmkeep_cluster::lease::LeaseConfig::default_safe();
-        let horizon =
-            wasmkeep_server::heartbeat_horizon_ms(wasmkeep_server::DEFAULT_HEARTBEAT, &lease);
-        match wasmkeep_cluster::upgrade::forget_gate(&bucket, &app, now_ms, horizon)
+        return match forget_released(&bucket, &key, &version, now_ms, give_up())
             .await
-            .map_err(|e| format!("reading the upgrade floor and the nodes of {app}: {e:?}"))?
-        {
-            Ok(()) => {
-                return match forget_released(&bucket, &key, &version, now_ms, give_up())
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "removing {key}: {e:?}. Its mark may have been written: run the \
-                             command again to finish"
-                        )
-                    })? {
-                    Forgot::Removed => Ok(format!("Removed {node}'s released node lease.")),
-                    Forgot::Changed => Err(changed()),
-                    Forgot::Unfinished => Err(unfinished()),
-                };
-            }
-            Err(why) => {
-                unmarked = format!(
-                    " Removed as before 0.9, by a delete without a condition: a process \
-                     starting under that id at the same moment would lose its lease and stop, \
-                     to be started again. The removal that keeps such a lease is used once \
-                     the app's upgrade to 0.9 is finalized and no older node of it is live \
-                     ({why})."
-                );
-            }
-        }
+            .map_err(|e| {
+                format!(
+                    "removing {key}: {e:?}. Its mark may have been written: run the command \
+                     again to finish"
+                )
+            })? {
+            Forgot::Removed => Ok(format!("Removed {node}'s released node lease.")),
+            Forgot::Changed => Err(changed()),
+            Forgot::Unfinished => Err(unfinished()),
+        };
     }
     // Read again right before the delete (a store's DELETE takes no
     // condition): a new node's first write over the stale heartbeat in
@@ -293,12 +267,9 @@ pub(crate) async fn forget_on(
         .delete(&key)
         .await
         .map_err(|e| format!("deleting {key}: {e:?}"))?;
-    Ok(match what {
-        Forgettable::Unreadable => {
-            format!("Removed unreadable object {key} (no ownership record names {node}).")
-        }
-        Forgettable::Released => format!("Removed {node}'s released node lease.{unmarked}"),
-    })
+    Ok(format!(
+        "Removed unreadable object {key} (no ownership record names {node})."
+    ))
 }
 
 /// One heartbeat, as seen at the time of reading.
@@ -1974,83 +1945,36 @@ mod tests {
         );
     }
 
-    /// ADR 0043: once the app's upgrade to 0.9 is finalized, `cluster
-    /// forget` removes a released lease through its mark (a conditional
-    /// write, then the delete), and says nothing more. Before, and while
-    /// a live node of the app is older, it deletes as it did before 0.9
-    /// and says so, naming what the safe removal waits for.
+    /// `cluster forget` removes a released lease through its mark (a
+    /// conditional write, then the delete), whatever the app's floor says.
     #[test]
-    fn forget_marks_a_released_lease_only_after_the_finalize() {
-        let lease = |id: &str, state: &str, version: &str, at: u64| {
-            format!(
-                "wasmkeep-node 3\n{state} beef\n{at}\n{id}\nhttp://{id}\n{version}\nacme/shop\n\n\nserving\n\ntake\n"
-            )
-        };
-        let put = |store: &Arc<dyn ObjectStore>, key: &str, body: Vec<u8>| {
-            block_on(store.put(&StorePath::from(key), body.into())).unwrap();
-        };
-        let exists = |store: &Arc<dyn ObjectStore>| {
-            block_on(store.head(&StorePath::from("nodes/b"))).is_ok()
-        };
-        let released = || lease("b", "released", "0.9.0", NOW - 600_000).into_bytes();
-        let floor = b"wasmkeep-floor 1\n0.9\n".to_vec();
-
-        // Not finalized (no floor record: 0.8): as before 0.9, and said.
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        put(&store, "nodes/b", released());
-        let done = block_on(forget_on(&store, "", "b", NOW)).unwrap();
-        assert!(
-            done.starts_with("Removed b's released node lease. "),
-            "{done}"
-        );
-        assert!(
-            done.contains("a delete without a condition")
-                && done.contains("upgrade floor is 0.8")
-                && done.contains("cluster upgrade finalize"),
-            "{done}"
-        );
-        assert!(!exists(&store));
-
-        // Finalized at 0.9: through the mark, and nothing more to say.
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        put(&store, "nodes/b", released());
-        put(&store, "formats/acme/shop/floor", floor.clone());
-        put(
-            &store,
-            "nodes/a",
-            lease("a", "live", "0.9.0", NOW).into_bytes(),
-        );
-        assert_eq!(
-            block_on(forget_on(&store, "", "b", NOW)).as_deref(),
-            Ok("Removed b's released node lease.")
-        );
-        assert!(!exists(&store));
-        // The checks before it are the same: a record that names the
-        // node keeps its lease, and a recent release is left alone.
-        put(
-            &store,
-            "nodes/b",
-            lease("b", "released", "0.9.0", NOW - 1_000).into_bytes(),
-        );
-        assert!(block_on(forget_on(&store, "", "b", NOW)).is_err());
-        assert!(exists(&store));
-
-        // Finalized, and a live node of the app that is older (it passed
-        // its floor read before the finalize): as before 0.9, naming it.
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        put(&store, "nodes/b", released());
-        put(&store, "formats/acme/shop/floor", floor);
-        put(
-            &store,
-            "nodes/old",
-            lease("old", "live", "0.8.1", NOW).into_bytes(),
-        );
-        let done = block_on(forget_on(&store, "", "b", NOW)).unwrap();
-        assert!(
-            done.contains("a delete without a condition") && done.contains("old (0.8.1)"),
-            "{done}"
-        );
-        assert!(!exists(&store));
+    fn forget_marks_a_released_lease_whatever_the_floor() {
+        for floor in [None, Some("0.18"), Some("0.19"), Some("junk")] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let put = |key: &str, body: String| {
+                block_on(store.put(&StorePath::from(key), body.into())).unwrap();
+            };
+            if let Some(floor) = floor {
+                let floor = format!("wasmkeep-floor 1\n{floor}\n");
+                put("formats/acme/shop/floor", floor);
+            }
+            let released = |at: u64| {
+                format!(
+                    "wasmkeep-node 3\nreleased beef\n{at}\nb\nhttp://b\n0.18.0\nacme/shop\n\n\nserving\n\ntake\n"
+                )
+            };
+            let exists = || block_on(store.head(&StorePath::from("nodes/b"))).is_ok();
+            // A recent release is left alone.
+            put("nodes/b", released(NOW - 1_000));
+            assert!(block_on(forget_on(&store, "", "b", NOW)).is_err());
+            assert!(exists());
+            put("nodes/b", released(NOW - 600_000));
+            assert_eq!(
+                block_on(forget_on(&store, "", "b", NOW)).as_deref(),
+                Ok("Removed b's released node lease.")
+            );
+            assert!(!exists());
+        }
     }
 
     /// A `cluster forget` that wrote its mark and stopped before its

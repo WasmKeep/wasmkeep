@@ -1,5 +1,4 @@
 use super::*;
-use crate::app_format::floor::{self, Minor};
 use crate::node_lease::{OwnerRecord, encode_forgotten, forget_delete_bound_ms};
 use crate::object_store::ObjectStoreBucket;
 
@@ -43,12 +42,6 @@ async fn put(b: &ObjectStoreBucket, key: &str, body: Vec<u8>) {
     b.put_body(key, body).await.unwrap();
 }
 
-async fn finalized(b: &ObjectStoreBucket) {
-    floor::raise(b, "formats/acme/shop/floor", Minor { major: 0, minor: 9 })
-        .await
-        .unwrap();
-}
-
 async fn round(r: &mut Remover, b: &ObjectStoreBucket, now: u64) -> Round {
     round_with(r, b, now, &settings()).await
 }
@@ -71,11 +64,10 @@ async fn present(b: &ObjectStoreBucket, key: &str) -> bool {
     b.get(key).await.unwrap().is_some()
 }
 
-/// A released lease of the app older than the period is removed once the
-/// app is finalized at 0.9, and a fenced one the same way (#483); a
-/// younger one, another app's and a live one stay.
+/// A released lease of the app older than the period is removed, and a fenced
+/// one the same way (#483); a younger one, another app's and a live one stay.
 #[tokio::test]
-async fn an_old_released_lease_is_removed_after_the_finalize() {
+async fn an_old_released_lease_is_removed() {
     let b = bucket();
     let now = now();
     put(&b, "nodes/a", body("acme/shop", "a", "0.10.0", "live", now)).await;
@@ -104,23 +96,8 @@ async fn an_old_released_lease_is_removed_after_the_finalize() {
     )
     .await;
     let mut r = Remover::new();
-    // Before the finalize: nothing written, and what blocks is said.
-    let blocked = round(&mut r, &b, now).await;
-    assert!(blocked.is_idle(), "{blocked:?}");
-    assert!(
-        blocked.blocked.as_deref().unwrap().contains("finalize"),
-        "{blocked:?}"
-    );
-    assert!(present(&b, "nodes/old").await);
-    finalized(&b).await;
-    // Held back after a blocked round: not tried again at once.
-    let held = round(&mut r, &b, now + 1).await;
-    assert!(held.is_idle() && held.blocked.is_none(), "{held:?}");
-    let now = now + HOLD_BACK_MS;
-    put(&b, "nodes/a", body("acme/shop", "a", "0.10.0", "live", now)).await;
     let done = round(&mut r, &b, now).await;
     assert_eq!(done.removed, ["fenced", "old"], "{done:?}");
-    assert_eq!(done.blocked, None);
     for kept in ["nodes/a", "nodes/young", "nodes/other"] {
         assert!(present(&b, kept).await, "{kept}");
     }
@@ -130,28 +107,6 @@ async fn an_old_released_lease_is_removed_after_the_finalize() {
     assert!(round(&mut r, &b, now).await.is_idle());
     let later = round(&mut r, &b, now + DAY).await;
     assert_eq!(later.removed, ["young"], "{later:?}");
-}
-
-/// A live node of the app older than 0.9 blocks the mark, as for the
-/// command: nothing is removed while it is live.
-#[tokio::test]
-async fn a_live_older_node_blocks_the_removal() {
-    let b = bucket();
-    let now = now();
-    finalized(&b).await;
-    put(&b, "nodes/z", body("acme/shop", "z", "0.8.1", "live", now)).await;
-    put(
-        &b,
-        "nodes/old",
-        body("acme/shop", "old", "0.9.0", "released", now - 2 * DAY),
-    )
-    .await;
-    let done = round(&mut Remover::new(), &b, now).await;
-    assert!(
-        done.blocked.as_deref().unwrap().contains("z (0.8.1)"),
-        "{done:?}"
-    );
-    assert!(present(&b, "nodes/old").await);
 }
 
 /// A migration tombstone (`wasmkeep-owner moved`, written by 0.8.x at the
@@ -164,7 +119,6 @@ async fn a_migration_tombstone_keeps_every_lease() {
     assert_eq!(names_of(tombstone), None);
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     put(
         &b,
         "nodes/free",
@@ -185,7 +139,6 @@ async fn a_migration_tombstone_keeps_every_lease() {
 async fn a_record_naming_the_node_keeps_its_lease() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     for id in ["held", "free"] {
         put(
             &b,
@@ -236,7 +189,6 @@ async fn a_record_naming_the_node_as_its_witness_keeps_its_lease() {
     use crate::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     for id in ["w", "free"] {
         put(
             &b,
@@ -299,7 +251,6 @@ async fn a_mark_that_stayed_is_ended_and_a_young_one_is_left() {
 async fn a_round_is_bounded() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     let n = MAX_PER_ROUND + 3;
     for i in 0..n {
         let id = format!("n{i:02}");
@@ -356,7 +307,6 @@ async fn keys_are_read_once_and_a_bounded_number_per_round() {
 async fn never_younger_than_the_window_of_cluster_forget() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     let cfg = LeaseConfig::default_safe();
     let window = least_age_ms(&cfg, 10_000);
     assert_eq!(window, 25_000);
@@ -384,7 +334,6 @@ async fn never_younger_than_the_window_of_cluster_forget() {
 async fn one_scan_of_the_records_covers_every_due_lease() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     for i in 0..MAX_PER_ROUND + 2 {
         let id = format!("n{i:02}");
         let at = now - 2 * DAY - u64::try_from(i).unwrap();
@@ -431,7 +380,6 @@ async fn a_failed_round_pauses_the_next_ones() {
     r.failed(&mut round, "x".into(), now, &s);
     assert_eq!(r.paused_until, now + 2 * every);
     // Paused: a mark that stayed is still ended, a due lease waits.
-    finalized(&b).await;
     put(&b, "nodes/m", encode_forgotten(now - DAY)).await;
     put(
         &b,
@@ -459,7 +407,6 @@ async fn a_failed_round_pauses_the_next_ones() {
 async fn a_round_stops_when_told_and_marks_share_the_bound() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     for i in 0..MAX_PER_ROUND {
         put(&b, &format!("nodes/m{i:02}"), encode_forgotten(now - DAY)).await;
     }
@@ -553,7 +500,6 @@ async fn released(b: &ObjectStoreBucket, id: &str, at: u64) {
 async fn a_live_lease_not_written_for_the_period_is_fenced_then_removed() {
     let inner = bucket();
     let start = now();
-    finalized(&inner).await;
     put(
         &inner,
         "nodes/stale",
@@ -646,7 +592,6 @@ fn small(page: usize, pages: usize, parallel: usize) -> Settings {
 async fn the_sweep_is_paged_and_its_cursor_survives_rounds() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     released(&b, "n", now - 2 * DAY).await;
     for app in ["blog", "shop"] {
         for i in 0..7 {
@@ -696,7 +641,6 @@ async fn the_sweep_is_paged_and_its_cursor_survives_rounds() {
 async fn a_failure_ends_the_round_but_not_the_cursor() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     released(&b, "n", now - 2 * DAY).await;
     for i in 0..6 {
         put(&b, &format!("state/acme/shop/owners/c/r{i}"), free_record()).await;
@@ -733,7 +677,6 @@ async fn a_record_listed_with_another_etag_is_read_again() {
     async fn run(fault: Fault) -> Round {
         let b = bucket();
         let now = now();
-        finalized(&b).await;
         released(&b, "x", now - 2 * DAY).await;
         for i in 0..4 {
             put(&b, &format!("state/acme/shop/owners/c/r{i}"), free_record()).await;
@@ -764,7 +707,6 @@ async fn a_lease_due_during_a_sweep_waits_for_the_next() {
     async fn run(fault: Fault) -> Vec<String> {
         let b = bucket();
         let now = now();
-        finalized(&b).await;
         released(&b, "x", now - 2 * DAY).await;
         for i in 0..3 {
             put(&b, &format!("state/acme/shop/owners/c/r{i}"), free_record()).await;
@@ -973,7 +915,6 @@ async fn with_100000_records_each_round_stays_inside_its_budget() {
     const RECORDS: usize = 100_000;
     let inner = bucket();
     let start = now();
-    finalized(&inner).await;
     released(&inner, "n", start - 2 * DAY).await;
     let free = free_record();
     for i in 0..RECORDS - 1 {
@@ -1042,7 +983,6 @@ fn judgments_are_kept_by_128_bit_hashes() {
 async fn an_unchanged_blocker_is_read_alone_not_swept_again() {
     let inner = bucket();
     let start = now();
-    finalized(&inner).await;
     released(&inner, "n", start - 2 * DAY).await;
     for i in 0..30 {
         put(
@@ -1108,7 +1048,6 @@ async fn a_freed_blocker_starts_a_sweep_and_never_clears_by_itself() {
     async fn run(fault: Fault) -> (Round, Round) {
         let b = bucket();
         let now = now();
-        finalized(&b).await;
         released(&b, "n", now - 2 * DAY).await;
         put(&b, "state/acme/blog/owners/c/x", record_naming("n")).await;
         put(&b, "state/acme/shop/owners/c/y", record_naming("n")).await;
@@ -1142,7 +1081,6 @@ async fn a_blocker_kept_whatever_it_holds_never_frees_the_lease() {
     async fn removed(fault: Fault) -> Vec<String> {
         let b = bucket();
         let now = now();
-        finalized(&b).await;
         released(&b, "n", now - 2 * DAY).await;
         put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
         let mut r = Remover::with_fault(fault);
@@ -1168,7 +1106,6 @@ async fn a_blocker_kept_whatever_it_holds_never_frees_the_lease() {
 async fn a_lease_written_again_is_swept_again() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     released(&b, "n", now - 2 * DAY).await;
     put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
     let mut r = Remover::new();
@@ -1193,7 +1130,6 @@ async fn a_lease_written_again_is_swept_again() {
 async fn blockers_past_the_bound_are_read_in_turn() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     let ids = ["n1", "n2", "n3"];
     for id in ids {
         released(&b, id, now - 2 * DAY).await;
@@ -1236,7 +1172,6 @@ async fn blockers_past_the_bound_are_read_in_turn() {
 async fn a_bound_of_zero_still_reads_one_blocker() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     released(&b, "n", now - 2 * DAY).await;
     put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
     let s = Settings {
@@ -1260,7 +1195,6 @@ async fn a_bound_of_zero_still_reads_one_blocker() {
 async fn a_blocker_naming_another_node_sends_the_lease_to_a_sweep() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     released(&b, "n", now - 2 * DAY).await;
     put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
     let mut r = Remover::new();
@@ -1278,7 +1212,6 @@ async fn a_blocker_naming_another_node_sends_the_lease_to_a_sweep() {
 async fn an_unreadable_blocker_that_becomes_a_record_frees_its_leases() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     released(&b, "n", now - 2 * DAY).await;
     put(&b, "state/acme/shop/owners/c/junk", b"junk".to_vec()).await;
     let mut r = Remover::new();
@@ -1294,7 +1227,6 @@ async fn an_unreadable_blocker_that_becomes_a_record_frees_its_leases() {
 async fn leases_sharing_a_blocker_share_its_read() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     for id in ["n1", "n2"] {
         released(&b, id, now - 2 * DAY).await;
     }
@@ -1314,7 +1246,6 @@ async fn leases_sharing_a_blocker_share_its_read() {
 async fn blocker_reads_are_bounded_and_the_rest_wait() {
     let b = bucket();
     let now = now();
-    finalized(&b).await;
     for id in ["n1", "n2"] {
         released(&b, id, now - 2 * DAY).await;
         put(
@@ -1352,7 +1283,6 @@ async fn blocker_reads_are_bounded_and_the_rest_wait() {
 async fn a_failed_blocker_read_stops_the_round() {
     let inner = bucket();
     let start = now();
-    finalized(&inner).await;
     released(&inner, "n", start - 2 * DAY).await;
     put(&inner, "state/acme/shop/owners/c/x", record_naming("n")).await;
     let clock = std::cell::Cell::new(start);

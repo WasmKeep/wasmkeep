@@ -65,9 +65,8 @@
 //! with the first form of the pruning and with no table).
 //!
 //! Not modelled: peers of `a` that could own its actors (no double
-//! ownership is checked here; `madsim_node_lease` does that), a gate that
-//! blocks (the floor is at 0.9 from the start and no older node runs), and
-//! a second app on the prefix.
+//! ownership is checked here; `madsim_node_lease` does that), and a second
+//! app on the prefix.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_lease_removal --target-dir target/madsim`
 
@@ -80,7 +79,6 @@ use std::time::Duration;
 
 use madsim::runtime::Handle;
 use madsim::time::{Instant, sleep};
-use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::lease::{Bucket, BucketError, LeaseConfig, Version};
 use wasmkeep_cluster::lease_removal::{Fault, Remover, Round, Scan, Settings};
 use wasmkeep_cluster::node_lease::{
@@ -455,10 +453,6 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
         let store = Store::default();
         {
             let mut s = store.lock().unwrap();
-            s.insert(
-                floor::relative_key("acme", "shop"),
-                (floor::encode(Minor { major: 0, minor: 9 }), SEEDED),
-            );
             let b = NodeLeaseObject {
                 state: NodeState::Released,
                 instance: Some("old".into()),
@@ -1133,10 +1127,6 @@ fn held_remover(fault: Fault) -> bool {
         let store = Store::default();
         {
             let mut s = store.lock().unwrap();
-            s.insert(
-                floor::relative_key("acme", "shop"),
-                (floor::encode(Minor { major: 0, minor: 9 }), SEEDED),
-            );
             s.insert(
                 format!("{NODES}a"),
                 (encode_forgotten(EPOCH_MS - 60_000), SEEDED + 1),

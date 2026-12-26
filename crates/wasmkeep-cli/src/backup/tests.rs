@@ -81,6 +81,7 @@ async fn incomplete_partial_and_tampered_manifests_are_refused() {
 #[tokio::test]
 async fn a_run_of_a_later_format_is_refused() {
     let f = Fixture::new().await;
+    no_floor(&f.source).await;
     let id = f.create().await;
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(run.complete["format"], 1);
@@ -1849,20 +1850,11 @@ async fn restore_in_place_refuses_an_old_per_actor_lease() {
     assert_eq!(floor_at(&f.source).await, floor);
 }
 
-#[tokio::test]
-async fn restore_failure_at_each_mutation_can_resume_without_losing_generation_floor() {
-    resume_at_each_mutation(false).await;
-}
-
-/// The same at the floor 0.10 (ADR 0045, section 3): whatever write fails,
-/// the resumed restore leaves the absent actor's seed in the app's
+/// Of a restore in place (ADR 0045, section 3): whatever write fails, the
+/// resumed restore leaves the absent actor's seed in the app's
 /// generation floor, and no marker.
 #[tokio::test]
-async fn a_restore_at_the_floor_0_10_resumes_at_each_mutation_with_the_generation_floor() {
-    resume_at_each_mutation(true).await;
-}
-
-async fn resume_at_each_mutation(ten: bool) {
+async fn a_restore_resumes_at_each_mutation_with_the_generation_floor() {
     let mut failures = 0;
     for (lost, fail) in [false, true]
         .into_iter()
@@ -1885,9 +1877,7 @@ async fn resume_at_each_mutation(ten: bool) {
         )
         .await
         .unwrap();
-        if ten {
-            set_floor(&f.source, TEN).await;
-        }
+        set_floor(&f.source, NINETEEN).await;
         let id = f.create().await;
         put(
             &f.source,
@@ -1914,9 +1904,7 @@ async fn resume_at_each_mutation(ten: bool) {
         });
         let mut args = restore_args(&id, true);
         args.deploy = Some(DeployChoice::Backup);
-        // With no upgrade floor and no registered node, the restore
-        // supplies the first-deploy floor before the generation floor.
-        args.writer = Some(TEN);
+        args.writer = Some(NINETEEN);
         let result =
             restore::execute(&args, &archive, "", &target, "", std::time::Duration::ZERO).await;
         let total = count.load(std::sync::atomic::Ordering::SeqCst);
@@ -2378,7 +2366,7 @@ async fn review6_capability_not_version_metadata() {
     let f = Fixture::new().await;
     let id = f.create().await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
-    set_floor(&target, TEN).await;
+    set_floor(&target, NINETEEN).await;
     put(
         &target,
         "nodes/old",
@@ -2569,7 +2557,7 @@ fn current_app_node_lease(
 ) -> Vec<u8> {
     String::from_utf8(app_node_lease(id, state, written_at_ms))
         .unwrap()
-        .replace("\n0.0.0\n", "\n0.10.1\n")
+        .replace("\n0.0.0\n", "\n0.19.1\n")
         .into_bytes()
 }
 
@@ -2747,7 +2735,7 @@ impl ObjectStore for AgedNodes {
 
 /// Restores `id` into `target` and returns how long it took.
 async fn timed_restore(f: &Fixture, id: &str, target: &Store) -> std::time::Duration {
-    set_floor(target, TEN).await;
+    set_floor(target, NINETEEN).await;
     let start = tokio::time::Instant::now();
     restore::execute(
         &restore_args(id, false),
@@ -2908,7 +2896,7 @@ async fn a_node_still_writing_its_lease_through_the_quiet_wait_is_refused() {
     let f = Fixture::new().await;
     let id = f.create().await;
     let target = AgedNodes::store(chrono::Duration::zero());
-    set_floor(&target, TEN).await;
+    set_floor(&target, NINETEEN).await;
     // Its clock is a minute behind: by the operator's it looks stale.
     let behind = || u64::try_from(super::now_ms().unwrap()).unwrap() - 60_000;
     put(
@@ -4148,7 +4136,7 @@ async fn stable_id_backup_restore_timeout_finish_recreate_resume() {
     let f = Fixture::new().await;
     let run = f.create().await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
-    set_floor(&target, TEN).await;
+    set_floor(&target, NINETEEN).await;
     // A recently stopped node keeps the restore in the quiet wait after
     // it writes the prepare journal.
     put(
@@ -5053,10 +5041,15 @@ async fn legacy_backup_with_blob_imports_restores_successfully() {
 use wasmkeep_cluster::app_format::floor::{self as upgrade_floor, Minor};
 
 const FLOOR_KEY: &str = "formats/acme/shop/floor";
-const NINE: Minor = Minor { major: 0, minor: 9 };
-const TEN: Minor = Minor {
+/// Below the oldest floor this version takes over.
+const EIGHTEEN: Minor = Minor {
     major: 0,
-    minor: 10,
+    minor: 18,
+};
+const NINETEEN: Minor = upgrade_floor::OLDEST;
+const TWENTY: Minor = Minor {
+    major: 0,
+    minor: 20,
 };
 
 async fn set_floor(store: &Store, floor: Minor) {
@@ -5065,12 +5058,17 @@ async fn set_floor(store: &Store, floor: Minor) {
         .unwrap();
 }
 
+/// As an app that was never finalized.
+async fn no_floor(store: &Store) {
+    store.delete(&Key::from(FLOOR_KEY)).await.unwrap();
+}
+
 async fn floor_at(store: &Store) -> Option<Minor> {
     upgrade_floor::decode(optional(store, FLOOR_KEY).await.unwrap().as_deref()).unwrap()
 }
 
 /// The fixture's app on a version with `spread` (manifest format 8) that
-/// keeps the first version, as a deploy of 0.9 leaves it.
+/// keeps the first version, as a deploy leaves it.
 async fn deploy_format_8(source: &Store) {
     let wasm = b"not read by a backup".to_vec();
     let manifest = format!(
@@ -5132,8 +5130,9 @@ async fn keys_of(store: &Store) -> Vec<String> {
 #[tokio::test]
 async fn a_run_says_which_version_wrote_it() {
     let f = Fixture::new().await;
+    no_floor(&f.source).await;
     let plain = f.create().await;
-    set_floor(&f.source, NINE).await;
+    set_floor(&f.source, EIGHTEEN).await;
     let floor = f.create().await;
     let says = format!("written by {}", wasmkeep_cluster::VERSION);
     for (id, format) in [(&plain, 1), (&floor, 2)] {
@@ -5223,19 +5222,20 @@ async fn who_wrote_a_run_is_known_though_it_is_refused() {
 #[tokio::test]
 async fn a_run_with_a_floor_is_format_2_and_one_without_stays_format_1() {
     let f = Fixture::new().await;
+    no_floor(&f.source).await;
     let plain = f.create().await;
     let run = load(&f.dest, "", &plain).await.unwrap();
     assert_eq!(run.complete["format"], 1);
     assert!(run.apps[0].get("floor").is_none());
 
-    set_floor(&f.source, NINE).await;
+    set_floor(&f.source, EIGHTEEN).await;
     let id = f.create().await;
     verify_now(&f.dest, "", &id, None).await.unwrap();
     verify_now(&f.dest, "", &plain, None).await.unwrap();
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(run.complete["format"], 2);
-    assert_eq!(run.apps[0]["floor"], "0.9");
-    assert_eq!(archived_floor(&run.apps[0]).unwrap(), Some(NINE));
+    assert_eq!(run.apps[0]["floor"], "0.18");
+    assert_eq!(archived_floor(&run.apps[0]).unwrap(), Some(EIGHTEEN));
 
     // The number and the field go together: neither is read without the
     // other, whatever the digests say.
@@ -5286,57 +5286,12 @@ async fn a_run_with_a_floor_is_format_2_and_one_without_stays_format_1() {
     assert!(format!("{e:#}").contains("unreadable"), "{e:#}");
 }
 
-/// The case of ADR 0043, "Not settled" 4: an app on manifest 8 restored
-/// into another prefix gets its floor there before anything of it is
-/// written, so a node of 0.8 stops at the floor instead of at a manifest it
-/// cannot read.
-#[tokio::test]
-async fn restore_of_a_format_8_app_into_an_empty_prefix_creates_the_floor() {
-    let f = Fixture::new().await;
-    set_floor(&f.source, NINE).await;
-    deploy_format_8(&f.source).await;
-    let id = f.create().await;
-
-    // A `wasmkeep` older than the app's floor writes nothing.
-    let target: Store = Arc::new(object_store::memory::InMemory::new());
-    let e = restore_as(&f, &id, &target, false, Some(upgrade_floor::ABSENT))
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{e:#}").contains("older than the app in the backup")
-            && format!("{e:#}").contains("0.9"),
-        "{e:#}"
-    );
-    assert_eq!(keys_of(&target).await, Vec::<String>::new());
-
-    restore_as(&f, &id, &target, false, Some(TEN))
-        .await
-        .unwrap();
-    assert_eq!(floor_at(&target).await, Some(TEN));
-    assert_eq!(
-        read(&target, "apps/acme/shop/current", MAX).await.unwrap(),
-        b"v8 2 3\n"
-    );
-    assert!(
-        read(&target, "apps/acme/shop/v8/manifest", MAX)
-            .await
-            .unwrap()
-            .starts_with(b"wasmkeep-manifest 8\n")
-    );
-    // A newer `wasmkeep` gives a new target its own floor when the backup's
-    // is below 0.10 (ADR 0045, as built in 0.11: so that the restore writes
-    // the generation floor, not markers no node of this version reads).
-    let newer: Store = Arc::new(object_store::memory::InMemory::new());
-    restore_as(&f, &id, &newer, false, Some(TEN)).await.unwrap();
-    assert_eq!(floor_at(&newer).await, Some(TEN));
-}
-
 /// The floor is written before the app's state and deploy: a restore that
 /// fails later has left the floor, and its retry writes it once.
 #[tokio::test]
 async fn the_restored_floor_precedes_the_apps_state_and_deploy() {
     let f = Fixture::new().await;
-    set_floor(&f.source, TEN).await;
+    set_floor(&f.source, NINETEEN).await;
     deploy_format_8(&f.source).await;
     let id = f.create().await;
     for fail in 1..200 {
@@ -5349,17 +5304,17 @@ async fn the_restored_floor_precedes_the_apps_state_and_deploy() {
             lost: false,
             stray: false,
         });
-        let done = restore_as(&f, &id, &failing, false, Some(TEN)).await;
+        let done = restore_as(&f, &id, &failing, false, Some(NINETEEN)).await;
         let keys = keys_of(&inner).await;
         let app_written = keys.iter().any(|k| {
             k.starts_with("state/") || k == "apps/acme/shop/current" || k.contains("/v8/")
         });
         assert!(
-            !app_written || floor_at(&inner).await == Some(TEN),
+            !app_written || floor_at(&inner).await == Some(NINETEEN),
             "mutation {fail}: {keys:?}"
         );
         if done.is_ok() {
-            assert_eq!(floor_at(&inner).await, Some(TEN));
+            assert_eq!(floor_at(&inner).await, Some(NINETEEN));
             return;
         }
         // Only its unlock failed: the restore is done.
@@ -5372,40 +5327,42 @@ async fn the_restored_floor_precedes_the_apps_state_and_deploy() {
             continue;
         }
         // The retry goes through, on the floor it finds or creates.
-        restore_as(&f, &id, &inner, false, Some(TEN)).await.unwrap();
-        assert_eq!(floor_at(&inner).await, Some(TEN));
+        restore_as(&f, &id, &inner, false, Some(NINETEEN))
+            .await
+            .unwrap();
+        assert_eq!(floor_at(&inner).await, Some(NINETEEN));
     }
     panic!("the restore never ran out of mutations");
 }
 
-/// The floor is the app's own: beside live nodes of 0.8 under the target
+/// The floor is the app's own: beside live nodes of 0.18 under the target
 /// prefix that serve another app, it is raised all the same (as `finalize`
 /// raises it), and the restore names them: they cannot serve this app.
 #[tokio::test]
 async fn restore_beside_older_nodes_of_another_app_raises_the_floor_and_names_them() {
     let f = Fixture::new().await;
-    set_floor(&f.source, TEN).await;
+    set_floor(&f.source, NINETEEN).await;
     deploy_format_8(&f.source).await;
     let id = f.create().await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
-    live_neighbour(&target, "0.9.2").await;
+    live_neighbour(&target, "0.18.6").await;
     let check = wasmkeep_server::apps::AppRef::new(Arc::clone(&target), "", "acme", "shop")
-        .as_version(TEN)
-        .check_restore(Some(TEN), &[])
+        .as_version(NINETEEN)
+        .check_restore(Some(NINETEEN), &[], false)
         .await
         .unwrap();
-    assert_eq!(check.raise, Some(TEN));
-    assert_eq!(check.shut_out, ["old (acme/blog, 0.9.2)"]);
+    assert_eq!(check.raise, Some(NINETEEN));
+    assert_eq!(check.shut_out, ["old (acme/blog, 0.18.6)"]);
     assert_eq!(check.left_behind, None);
     assert_eq!(
         keys_of(&target).await,
         ["nodes/old"],
         "the check reads only"
     );
-    restore_as(&f, &id, &target, false, Some(TEN))
+    restore_as(&f, &id, &target, false, Some(NINETEEN))
         .await
         .unwrap();
-    assert_eq!(floor_at(&target).await, Some(TEN));
+    assert_eq!(floor_at(&target).await, Some(NINETEEN));
     assert!(
         read(&target, "apps/acme/shop/v8/manifest", MAX)
             .await
@@ -5419,7 +5376,7 @@ async fn restore_beside_older_nodes_of_another_app_raises_the_floor_and_names_th
 #[tokio::test]
 async fn restore_with_deploy_keep_still_carries_the_floor() {
     let f = Fixture::new().await;
-    set_floor(&f.source, TEN).await;
+    set_floor(&f.source, NINETEEN).await;
     deploy_format_8(&f.source).await;
     let id = f.create().await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
@@ -5441,12 +5398,12 @@ async fn restore_with_deploy_keep_still_carries_the_floor() {
     let text = format!("{e:#}");
     assert!(
         text.contains("older than the app in the backup")
-            && text.contains("finalized at 0.10 and this is 0.8"),
+            && text.contains("finalized at 0.19 and this is 0.8"),
         "{text}"
     );
     assert_eq!(keys_of(&target).await, ["apps/acme/shop/current"]);
-    keep(TEN).await.unwrap();
-    assert_eq!(floor_at(&target).await, Some(TEN));
+    keep(NINETEEN).await.unwrap();
+    assert_eq!(floor_at(&target).await, Some(NINETEEN));
     assert_eq!(
         read(&target, "apps/acme/shop/current", MAX).await.unwrap(),
         b"v1 1 3\n",
@@ -5469,11 +5426,11 @@ async fn restore_with_deploy_keep_still_carries_the_floor() {
 async fn an_in_place_raise_beside_an_older_node_not_stopped_for_sure_is_refused_first() {
     use wasmkeep_cluster::node_lease::NodeState;
     let f = Fixture::new().await;
-    set_floor(&f.source, ELEVEN).await;
+    set_floor(&f.source, TWENTY).await;
     let id = f.create().await;
     // Another prefix that holds the app, never finalized.
     let other = Fixture::new().await;
-    set_floor(&other.source, TEN).await;
+    set_floor(&other.source, NINETEEN).await;
     let stale = u64::try_from(now_ms().unwrap()).unwrap() - 3_600_000;
     put(
         &other.source,
@@ -5485,18 +5442,18 @@ async fn an_in_place_raise_beside_an_older_node_not_stopped_for_sure_is_refused_
     .unwrap();
     let before = keys_of(&other.source).await;
     let archive_before = keys_of(&f.dest).await;
-    let e = restore_as(&f, &id, &other.source, true, Some(ELEVEN))
+    let e = restore_as(&f, &id, &other.source, true, Some(TWENTY))
         .await
         .unwrap_err();
     let text = format!("{e:#}");
     assert!(
-        text.contains("would raise the app's upgrade floor to 0.11")
+        text.contains("would raise the app's upgrade floor to 0.20")
             && text.contains("n1 (0.0.0)")
             && text.contains("cluster fence"),
         "{text}"
     );
     assert_eq!(keys_of(&other.source).await, before, "nothing written");
-    assert_eq!(floor_at(&other.source).await, Some(TEN));
+    assert_eq!(floor_at(&other.source).await, Some(NINETEEN));
     // The archive got its pin, and no undo run.
     let added: Vec<String> = keys_of(&f.dest)
         .await
@@ -5514,16 +5471,16 @@ async fn an_in_place_raise_beside_an_older_node_not_stopped_for_sure_is_refused_
     .await
     .unwrap();
     let check = wasmkeep_server::apps::AppRef::new(Arc::clone(&other.source), "", "acme", "shop")
-        .as_version(ELEVEN)
-        .check_restore(Some(ELEVEN), &[])
+        .as_version(TWENTY)
+        .check_restore(Some(TWENTY), &[], false)
         .await
         .unwrap();
     assert_eq!(check.left_behind.as_deref(), Some("n1 (0.0.0)"));
-    restore_as(&f, &id, &other.source, true, Some(ELEVEN))
+    restore_as(&f, &id, &other.source, true, Some(TWENTY))
         .await
         .unwrap();
-    assert_eq!(floor_at(&other.source).await, Some(ELEVEN));
-    // The undo run was made before the floor was raised: it carries 0.10.
+    assert_eq!(floor_at(&other.source).await, Some(TWENTY));
+    // The undo run was made before the floor was raised: it carries 0.19.
     let undo = list_bounded(&f.dest, "before-restore/").await.unwrap();
     let undo = read(
         &f.dest,
@@ -5544,12 +5501,12 @@ async fn an_in_place_raise_beside_an_older_node_not_stopped_for_sure_is_refused_
 async fn a_rerun_lists_the_older_nodes_again_although_the_floor_is_written() {
     use wasmkeep_cluster::node_lease::NodeState;
     let f = Fixture::new().await;
-    set_floor(&f.source, TEN).await;
+    set_floor(&f.source, NINETEEN).await;
     let id = f.create().await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
     // The floor as an earlier run left it, and an older node of the app
     // that is not stopped for sure.
-    set_floor(&target, TEN).await;
+    set_floor(&target, NINETEEN).await;
     let stale = u64::try_from(now_ms().unwrap()).unwrap() - 3_600_000;
     put(
         &target,
@@ -5559,12 +5516,12 @@ async fn a_rerun_lists_the_older_nodes_again_although_the_floor_is_written() {
     )
     .await
     .unwrap();
-    let e = restore_as(&f, &id, &target, false, Some(TEN))
+    let e = restore_as(&f, &id, &target, false, Some(NINETEEN))
         .await
         .unwrap_err();
     let text = format!("{e:#}");
     assert!(
-        text.contains("upgrade floor is 0.10")
+        text.contains("upgrade floor is 0.19")
             && text.contains("n1 (0.0.0)")
             && text.contains("cluster fence"),
         "{text}"
@@ -5586,10 +5543,10 @@ async fn a_rerun_lists_the_older_nodes_again_although_the_floor_is_written() {
     )
     .await
     .unwrap();
-    restore_as(&f, &id, &target, false, Some(TEN))
+    restore_as(&f, &id, &target, false, Some(NINETEEN))
         .await
         .unwrap();
-    assert_eq!(floor_at(&target).await, Some(TEN));
+    assert_eq!(floor_at(&target).await, Some(NINETEEN));
 }
 
 /// An in-place restore of a run without a floor into an app that has one
@@ -5598,97 +5555,19 @@ async fn a_rerun_lists_the_older_nodes_again_although_the_floor_is_written() {
 #[tokio::test]
 async fn an_in_place_restore_into_a_finalized_app_writes_a_format_2_undo_run() {
     let f = Fixture::new().await;
+    no_floor(&f.source).await;
     let id = f.create().await;
     assert_eq!(load(&f.dest, "", &id).await.unwrap().complete["format"], 1);
-    set_floor(&f.source, TEN).await;
-    restore_as(&f, &id, &f.source, true, Some(TEN))
+    set_floor(&f.source, NINETEEN).await;
+    restore_as(&f, &id, &f.source, true, Some(NINETEEN))
         .await
         .unwrap();
-    assert_eq!(floor_at(&f.source).await, Some(TEN));
+    assert_eq!(floor_at(&f.source).await, Some(NINETEEN));
     let newest = latest(&f.dest, "").await.unwrap().unwrap();
     assert_ne!(newest, id);
     let undo = load(&f.dest, "", &newest).await.unwrap();
     assert_eq!(undo.complete["format"], 2);
-    assert_eq!(archived_floor(&undo.apps[0]).unwrap(), Some(TEN));
-}
-
-/// A backup without a floor (one made by 0.8, or of an app never
-/// finalized) still restores: a node-less target gets a floor sufficient
-/// for the generation floor, even beside another app's node.
-#[tokio::test]
-async fn an_old_backup_without_a_floor_restores_as_before() {
-    let f = Fixture::new().await;
-    let id = f.create().await;
-    assert_eq!(load(&f.dest, "", &id).await.unwrap().complete["format"], 1);
-    for writer in [None, Some(TEN)] {
-        let target: Store = Arc::new(object_store::memory::InMemory::new());
-        live_neighbour(&target, "0.10.1").await;
-        restore_as(&f, &id, &target, false, writer).await.unwrap();
-        assert_eq!(
-            read(&target, "apps/acme/shop/current", MAX).await.unwrap(),
-            b"v1 1 3\n"
-        );
-        assert!(
-            keys_of(&target)
-                .await
-                .iter()
-                .any(|k| k.starts_with("formats/")),
-            "the target gets a floor for the generation floor"
-        );
-    }
-}
-
-/// A run without a floor that holds a format 8 manifest (the record was
-/// absent when the run was made): the gate applies on the floor a first
-/// deploy would create, for a new app only.
-#[tokio::test]
-async fn a_backup_without_a_floor_that_holds_format_8_needs_the_floor_of_a_first_deploy() {
-    let f = Fixture::new().await;
-    deploy_format_8(&f.source).await;
-    let id = f.create().await;
-    assert_eq!(load(&f.dest, "", &id).await.unwrap().complete["format"], 1);
-
-    // This build is 0.8: it may not write the format at all.
-    let target: Store = Arc::new(object_store::memory::InMemory::new());
-    let e = restore_as(&f, &id, &target, false, Some(upgrade_floor::ABSENT))
-        .await
-        .unwrap_err();
-    assert!(format!("{e:#}").contains("wasmkeep-manifest 8"), "{e:#}");
-    assert_eq!(keys_of(&target).await, Vec::<String>::new());
-
-    // Beside an older live node under the prefix: no floor, so refused.
-    live_neighbour(&target, "0.8.1").await;
-    let e = restore_as(&f, &id, &target, false, Some(NINE))
-        .await
-        .unwrap_err();
-    assert!(format!("{e:#}").contains("old (acme/blog, 0.8.1)"), "{e:#}");
-    assert_eq!(keys_of(&target).await, ["nodes/old"]);
-
-    // A target app that is not new gets no floor from a restore.
-    let deployed: Store = Arc::new(object_store::memory::InMemory::new());
-    put(
-        &deployed,
-        "apps/acme/shop/current",
-        b"v1 1 3\n".to_vec(),
-        false,
-    )
-    .await
-    .unwrap();
-    let e = restore_as(&f, &id, &deployed, false, Some(NINE))
-        .await
-        .unwrap_err();
-    assert!(format!("{e:#}").contains("not new"), "{e:#}");
-    assert_eq!(keys_of(&deployed).await, ["apps/acme/shop/current"]);
-    // With a floor that allows the format, it is not asked to be new.
-    set_floor(&deployed, TEN).await;
-    restore_as(&f, &id, &deployed, false, Some(TEN))
-        .await
-        .unwrap();
-
-    // A new app: the floor of a first deploy, then the manifests.
-    let fresh: Store = Arc::new(object_store::memory::InMemory::new());
-    restore_as(&f, &id, &fresh, false, Some(TEN)).await.unwrap();
-    assert_eq!(floor_at(&fresh).await, Some(TEN));
+    assert_eq!(archived_floor(&undo.apps[0]).unwrap(), Some(NINETEEN));
 }
 
 /// The floor is only ever raised: a restore where one exists keeps the
@@ -5696,32 +5575,34 @@ async fn a_backup_without_a_floor_that_holds_format_8_needs_the_floor_of_a_first
 #[tokio::test]
 async fn a_restore_where_a_floor_exists_keeps_the_higher_floor() {
     let f = Fixture::new().await;
-    set_floor(&f.source, TEN).await;
+    set_floor(&f.source, NINETEEN).await;
     let id = f.create().await;
 
     // In place, in the prefix the backup was made from: the floor has
     // since been raised, and stays.
-    set_floor(&f.source, ELEVEN).await;
-    let e = restore_as(&f, &id, &f.source, true, Some(TEN))
+    set_floor(&f.source, TWENTY).await;
+    let e = restore_as(&f, &id, &f.source, true, Some(NINETEEN))
         .await
         .unwrap_err();
     assert!(
         format!("{e:#}").contains("older than the cluster"),
         "a `wasmkeep` below the target's floor: {e:#}"
     );
-    assert_eq!(floor_at(&f.source).await, Some(ELEVEN));
-    restore_as(&f, &id, &f.source, true, Some(ELEVEN))
+    assert_eq!(floor_at(&f.source).await, Some(TWENTY));
+    restore_as(&f, &id, &f.source, true, Some(TWENTY))
         .await
         .unwrap();
-    assert_eq!(floor_at(&f.source).await, Some(ELEVEN));
+    assert_eq!(floor_at(&f.source).await, Some(TWENTY));
 
     // The target's floor is the backup's already: nothing to write, so a
-    // live node of 0.8 serving another app there does not matter.
+    // live node of 0.18 serving another app there does not matter.
     let same: Store = Arc::new(object_store::memory::InMemory::new());
-    set_floor(&same, TEN).await;
-    live_neighbour(&same, "0.9.2").await;
+    set_floor(&same, NINETEEN).await;
+    live_neighbour(&same, "0.18.6").await;
     let before = same.head(&Key::from(FLOOR_KEY)).await.unwrap().e_tag;
-    restore_as(&f, &id, &same, false, Some(TEN)).await.unwrap();
+    restore_as(&f, &id, &same, false, Some(NINETEEN))
+        .await
+        .unwrap();
     assert_eq!(
         same.head(&Key::from(FLOOR_KEY)).await.unwrap().e_tag,
         before,
@@ -5731,25 +5612,22 @@ async fn a_restore_where_a_floor_exists_keeps_the_higher_floor() {
     // The target's floor is lower: raised to the backup's.
     let lower: Store = Arc::new(object_store::memory::InMemory::new());
     set_floor(&lower, upgrade_floor::ABSENT).await;
-    restore_as(&f, &id, &lower, false, Some(TEN)).await.unwrap();
-    assert_eq!(floor_at(&lower).await, Some(TEN));
+    restore_as(&f, &id, &lower, false, Some(NINETEEN))
+        .await
+        .unwrap();
+    assert_eq!(floor_at(&lower).await, Some(NINETEEN));
 
     // An unreadable floor in the target: nothing is written.
     let unreadable: Store = Arc::new(object_store::memory::InMemory::new());
     put(&unreadable, FLOOR_KEY, b"9\n".to_vec(), false)
         .await
         .unwrap();
-    let e = restore_as(&f, &id, &unreadable, false, Some(TEN))
+    let e = restore_as(&f, &id, &unreadable, false, Some(NINETEEN))
         .await
         .unwrap_err();
     assert!(format!("{e:#}").contains("unreadable"), "{e:#}");
     assert_eq!(keys_of(&unreadable).await, [FLOOR_KEY]);
 }
-
-const ELEVEN: Minor = Minor {
-    major: 0,
-    minor: 11,
-};
 
 const GENERATION_FLOOR_KEY: &str = "state/acme/shop/generation-floor";
 
@@ -5762,15 +5640,15 @@ async fn generation_floor_at(
         .map(|body| wasmkeep_cluster::generation_floor::decode(Some(&body)).unwrap())
 }
 
-/// ADR 0045, section 3: once the target's upgrade floor is 0.10 a restore
+/// ADR 0045, section 3: a restore
 /// in place writes one generation floor, the highest generation collected
 /// plus one, with `markers none`, and no marker; a second restore in place
 /// with no acquisition between reads the first one's floor and keeps it.
 #[tokio::test]
-async fn a_restore_at_the_floor_0_10_writes_the_generation_floor_and_no_marker() {
+async fn a_restore_in_place_writes_the_generation_floor_and_no_marker() {
     use wasmkeep_cluster::generation_floor::{GenerationFloor, Markers};
     let f = Fixture::new().await;
-    set_floor(&f.source, TEN).await;
+    set_floor(&f.source, NINETEEN).await;
     let id = f.create().await;
     // A marker left by a restore before the floor: the only carrier of an
     // absent actor's seed.
@@ -5782,7 +5660,7 @@ async fn a_restore_at_the_floor_0_10_writes_the_generation_floor_and_no_marker()
     )
     .await
     .unwrap();
-    restore_as(&f, &id, &f.source, true, Some(TEN))
+    restore_as(&f, &id, &f.source, true, Some(NINETEEN))
         .await
         .unwrap();
     assert_eq!(
@@ -5800,7 +5678,7 @@ async fn a_restore_at_the_floor_0_10_writes_the_generation_floor_and_no_marker()
         "no marker"
     );
     // Again, nothing acquired between: the floor is read and kept above.
-    restore_as(&f, &id, &f.source, true, Some(TEN))
+    restore_as(&f, &id, &f.source, true, Some(NINETEEN))
         .await
         .unwrap();
     assert_eq!(
@@ -5814,7 +5692,7 @@ async fn a_restore_at_the_floor_0_10_writes_the_generation_floor_and_no_marker()
     put(&f.source, GENERATION_FLOOR_KEY, b"junk".to_vec(), true)
         .await
         .unwrap();
-    let e = restore_as(&f, &id, &f.source, true, Some(TEN))
+    let e = restore_as(&f, &id, &f.source, true, Some(NINETEEN))
         .await
         .unwrap_err();
     assert!(format!("{e:#}").contains(GENERATION_FLOOR_KEY), "{e:#}");
@@ -5826,19 +5704,19 @@ async fn a_restore_at_the_floor_0_10_writes_the_generation_floor_and_no_marker()
     );
 }
 
-/// Into another prefix that held nothing, at 0.10: the object carries the
+/// Into another prefix that held nothing: the object carries the
 /// plans' highest generation plus one, `markers none`.
 #[tokio::test]
-async fn a_restore_at_the_floor_0_10_into_an_empty_target_writes_the_generation_floor() {
+async fn a_restore_into_an_empty_target_writes_the_generation_floor() {
     use wasmkeep_cluster::generation_floor::{GenerationFloor, Markers};
     let f = Fixture::new().await;
-    set_floor(&f.source, TEN).await;
+    set_floor(&f.source, NINETEEN).await;
     let id = f.create().await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
-    restore_as(&f, &id, &target, false, Some(TEN))
+    restore_as(&f, &id, &target, false, Some(NINETEEN))
         .await
         .unwrap();
-    assert_eq!(floor_at(&target).await, Some(TEN));
+    assert_eq!(floor_at(&target).await, Some(NINETEEN));
     assert_eq!(
         generation_floor_at(&target).await,
         Some(GenerationFloor {
@@ -5856,13 +5734,13 @@ async fn a_restore_at_the_floor_0_10_into_an_empty_target_writes_the_generation_
 }
 
 /// A node registered for acme/shop, stopped (its lease released long
-/// ago; of 0.10, which honours restore fences): the app is not new to a
+/// ago; of 0.18): the app is not new to a
 /// restore.
 async fn registered_stopped(store: &Store) {
     put(
         store,
         "nodes/n9",
-        b"wasmkeep-node 3\nreleased beef\n1000\nn9\nhttp://127.0.0.1:9\n0.10.1\nacme/shop\n\n\nserving\n\ntake restore\n"
+        b"wasmkeep-node 3\nreleased beef\n1000\nn9\nhttp://127.0.0.1:9\n0.18.6\nacme/shop\n\n\nserving\n\ntake restore\n"
             .to_vec(),
         true,
     )
@@ -5870,88 +5748,181 @@ async fn registered_stopped(store: &Store) {
     .unwrap();
 }
 
-/// Registered targets below 0.10 must be finalized and cleaned, even
-/// when the backup could otherwise raise their floor. No target write,
-/// including a lock or journal, precedes the refusal.
-#[tokio::test]
-async fn restore_below_0_10_with_registered_nodes_refuses_without_writes() {
+/// The floors a backup from before 0.19 may carry (`None`: made by 0.8, or of
+/// an app never finalized), and the oldest one this version takes over.
+const ARCHIVED: [Option<Minor>; 5] = [
+    None,
+    Some(Minor { major: 0, minor: 9 }),
+    Some(Minor {
+        major: 0,
+        minor: 17,
+    }),
+    Some(EIGHTEEN),
+    Some(NINETEEN),
+];
+
+/// A run of the fixture's app on manifest format 8, whose floor was `archived`.
+async fn archived_at(archived: Option<Minor>) -> (Fixture, String) {
     let f = Fixture::new().await;
-    for archived in [NINE, TEN] {
-        set_floor(&f.source, archived).await;
-        let id = f.create().await;
-        for floor in [None, Some(NINE)] {
+    match archived {
+        Some(floor) => set_floor(&f.source, floor).await,
+        None => no_floor(&f.source).await,
+    }
+    deploy_format_8(&f.source).await;
+    let id = f.create().await;
+    assert_eq!(
+        archived_floor(&load(&f.dest, "", &id).await.unwrap().apps[0]).unwrap(),
+        archived
+    );
+    (f, id)
+}
+
+/// A backup of any age restores into an app that holds nothing, and the app
+/// ends on a floor that a node of this version starts on: never below 0.19,
+/// whatever floor the backup carries, the target has, or the nodes of other
+/// apps run; and on the generation floor, without a marker.
+#[tokio::test]
+async fn a_backup_of_any_age_ends_on_the_floor_0_19_at_least() {
+    use wasmkeep_cluster::generation_floor::Markers;
+    for archived in ARCHIVED {
+        let (f, id) = archived_at(archived).await;
+        let old = archived != Some(NINETEEN);
+        for (existing, neighbour, want) in [
+            (None, None, if old { TWENTY } else { NINETEEN }),
+            (Some(EIGHTEEN), None, if old { TWENTY } else { NINETEEN }),
+            (Some(NINETEEN), None, NINETEEN),
+            (Some(TWENTY), None, TWENTY),
+            (None, Some("0.19.2"), NINETEEN),
+            (None, Some("0.18.6"), NINETEEN),
+            (None, Some("junk"), NINETEEN),
+        ] {
+            let case = format!("{archived:?} into {existing:?} beside {neighbour:?}");
             let target: Store = Arc::new(object_store::memory::InMemory::new());
-            if let Some(floor) = floor {
+            if let Some(floor) = existing {
                 set_floor(&target, floor).await;
             }
-            registered_stopped(&target).await;
-            let before = keys_of(&target).await;
-            let why = restore_as(&f, &id, &target, false, None).await.unwrap_err();
-            let why = format!("{why:#}");
+            if let Some(version) = neighbour {
+                live_neighbour(&target, version).await;
+            }
+            restore_as(&f, &id, &target, false, Some(TWENTY))
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(floor_at(&target).await, Some(want), "{case}");
+            let generations = generation_floor_at(&target).await.unwrap();
+            assert_eq!(generations.markers, Markers::None, "{case}");
+            assert_eq!(generations.generation, 2, "{case}");
             assert!(
-                why.contains("registered nodes")
-                    && why.contains("wasmkeep cluster upgrade finalize")
-                    && why.contains("wasmkeep cluster markers clean")
-                    && why.contains("with a `wasmkeep` of 0.14"),
-                "{why}"
+                list_bounded(&target, "state/acme/shop/leases/")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{case}"
             );
-            assert_eq!(keys_of(&target).await, before);
-            assert_eq!(floor_at(&target).await, floor);
+            assert_eq!(
+                read(&target, "apps/acme/shop/current", MAX).await.unwrap(),
+                b"v8 2 3\n",
+                "{case}"
+            );
         }
+        // In place, over an app that is at 0.19: its floor stays.
+        set_floor(&f.source, NINETEEN).await;
+        restore_as(&f, &id, &f.source, true, Some(TWENTY))
+            .await
+            .unwrap();
+        assert_eq!(floor_at(&f.source).await, Some(NINETEEN), "{archived:?}");
     }
 }
 
+/// The floor is there before anything of the app is: whichever write fails,
+/// no state and no deploy is left under a floor below 0.19, and the same
+/// restore run again goes through.
 #[tokio::test]
-async fn restore_below_0_10_without_registered_nodes_writes_the_generation_floor() {
-    let f = Fixture::new().await;
-    set_floor(&f.source, NINE).await;
-    let id = f.create().await;
-    let target: Store = Arc::new(object_store::memory::InMemory::new());
-    set_floor(&target, NINE).await;
-    restore_as(&f, &id, &target, false, None).await.unwrap();
-    assert_eq!(
-        floor_at(&target).await,
-        Some(wasmkeep_cluster::upgrade::this_minor().unwrap())
-    );
-    assert!(generation_floor_at(&target).await.is_some());
-    assert!(
-        list_bounded(&target, "state/acme/shop/leases/")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+async fn an_old_backup_raises_the_floor_before_it_writes_the_app() {
+    for archived in [None, Some(EIGHTEEN)] {
+        let (f, id) = archived_at(archived).await;
+        let mut ended = false;
+        for fail in 1..200 {
+            let inner: Store = Arc::new(object_store::memory::InMemory::new());
+            set_floor(&inner, EIGHTEEN).await;
+            let failing: Store = Arc::new(FailMutation {
+                inner: Arc::clone(&inner),
+                count: Arc::default(),
+                fail,
+                lost: false,
+                stray: false,
+            });
+            let done = restore_as(&f, &id, &failing, false, Some(TWENTY)).await;
+            let keys = keys_of(&inner).await;
+            let written = keys.iter().any(|k| {
+                k.starts_with("state/") || k == "apps/acme/shop/current" || k.contains("/v8/")
+            });
+            assert!(
+                !written || floor_at(&inner).await == Some(TWENTY),
+                "{archived:?}, mutation {fail}: {keys:?}"
+            );
+            if done.is_ok() {
+                ended = true;
+                break;
+            }
+            let fenced = optional(&inner, "apps/acme/shop/restoring").await.unwrap();
+            // Only its unlock failed: the restore is done.
+            if written && fenced.is_none() {
+                continue;
+            }
+            restore_as(&f, &id, &inner, false, Some(TWENTY))
+                .await
+                .unwrap_or_else(|e| panic!("{archived:?}, mutation {fail}: {e:#}"));
+            assert_eq!(floor_at(&inner).await, Some(TWENTY));
+        }
+        assert!(ended, "the restore never ran out of mutations");
+    }
 }
 
-/// Review of the 0.11 path, M3: a backup from below 0.10 restored by this
-/// `wasmkeep` into a target with no floor record and no registered node
-/// gets the floor a first deploy would create (this version's), and the
-/// app's generation floor instead of markers, so a node of this version
-/// starts on it.
+/// An app below 0.19 that has actors in the bucket, or a registered node, is
+/// not restored over, whatever the backup carries: refused before any write,
+/// a lock or a journal included, naming the way out.
 #[tokio::test]
-async fn a_restore_from_below_0_10_into_a_new_app_creates_its_floor_and_writes_no_marker() {
-    use wasmkeep_cluster::generation_floor::Markers;
-    let f = Fixture::new().await;
-    for floor in [None, Some(NINE)] {
-        let source_floor = floor;
-        if let Some(floor) = source_floor {
-            set_floor(&f.source, floor).await;
-        }
-        let id = f.create().await;
-        for writer in [None, Some(TEN)] {
-            let target: Store = Arc::new(object_store::memory::InMemory::new());
-            restore_as(&f, &id, &target, false, writer).await.unwrap();
-            let want = writer.unwrap_or_else(|| wasmkeep_cluster::upgrade::this_minor().unwrap());
-            assert_eq!(floor_at(&target).await, Some(want), "{floor:?} {writer:?}");
-            assert_eq!(
-                optional(&target, "state/acme/shop/leases/counter/alice")
+async fn a_restore_over_an_app_below_0_19_is_refused_without_writes() {
+    for archived in ARCHIVED {
+        let (f, id) = archived_at(archived).await;
+        for floor in [None, Some(EIGHTEEN)] {
+            for (leases, state, in_place) in [
+                (true, false, false),
+                (true, false, true),
+                (false, true, true),
+                (true, true, true),
+            ] {
+                let target: Store = Arc::new(object_store::memory::InMemory::new());
+                if let Some(floor) = floor {
+                    set_floor(&target, floor).await;
+                }
+                if leases {
+                    registered_stopped(&target).await;
+                }
+                if state {
+                    let at = "state/acme/shop/owners/counter/alice";
+                    put(&target, at, b"any".to_vec(), true).await.unwrap();
+                }
+                if in_place {
+                    let current = b"v1 1 3\n".to_vec();
+                    put(&target, "apps/acme/shop/current", current, true)
+                        .await
+                        .unwrap();
+                }
+                let before = keys_of(&target).await;
+                let e = restore_as(&f, &id, &target, in_place, Some(TWENTY))
                     .await
-                    .unwrap(),
-                None,
-                "{floor:?} {writer:?}"
-            );
-            let gf = generation_floor_at(&target).await.unwrap();
-            assert_eq!(gf.markers, Markers::None, "{floor:?} {writer:?}");
-            assert!(gf.generation >= 1, "{gf:?}");
+                    .unwrap_err();
+                let e = format!("{e:#}");
+                assert!(
+                    e.contains("takes over an app from 0.19 on")
+                        && e.contains("wasmkeep cluster upgrade finalize")
+                        && e.contains("another app or prefix"),
+                    "{e}"
+                );
+                assert_eq!(keys_of(&target).await, before);
+                assert_eq!(floor_at(&target).await, floor);
+            }
         }
     }
 }
@@ -6176,7 +6147,7 @@ async fn a_restore_of_a_0_3_component_needs_wasi3_on_every_registered_node() {
     let id = f.create().await;
     for (words, refused) in [("take restore", true), ("take restore wasi3", false)] {
         let target: Store = Arc::new(object_store::memory::InMemory::new());
-        set_floor(&target, TEN).await;
+        set_floor(&target, NINETEEN).await;
         put(
             &target,
             "nodes/n9",

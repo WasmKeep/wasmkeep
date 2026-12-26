@@ -256,10 +256,6 @@ const TOO_OLD: &str = "the request is older than it may live, so that nothing sa
      whether it was carried out; ask for the restore again if it is still needed (a command \
      on a machine whose clock is far behind is told this too)";
 
-/// Why a request of a command before 0.19 is not carried out.
-const EARLIER: &str = "this app's nodes run 0.19 or later, which carry out no request of an \
-     older command; nothing was restored. Use the wasmkeep command of the version of the nodes";
-
 /// Whether the request has ended meanwhile, or that cannot be read; `None`: it
 /// goes on.
 async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
@@ -392,18 +388,6 @@ impl ActorState {
             Ok(read) => read,
             Err(()) => return false,
         };
-        match cluster.restore_object(&intent.key(), 4096).await {
-            // A node before 0.19 may have begun it, and claims nothing.
-            Ok(Some(request)) if RestoreRequest::is_earlier(&request) => {
-                let (epoch, told) = (self.hold_epoch(), ["done", "absent"].contains(&outcome));
-                return (told || self.fence_out().await)
-                    && cluster
-                        .write_earlier_outcome(epoch, intent, outcome, &said)
-                        .await;
-            }
-            Ok(_) => {}
-            Err(_) => return false,
-        }
         if matches!(read, Some((RestoreState::Claimed { .. }, _)))
             && outcome != "done"
             && !self.fence_out().await
@@ -588,9 +572,6 @@ impl ActorState {
         let request = match cluster.restore_object(&intent.key(), 4096).await {
             Ok(Some(bytes)) => match RestoreRequest::decode(&bytes) {
                 Some(r) => r,
-                None if RestoreRequest::is_earlier(&bytes) => {
-                    return Restored::End("refused", EARLIER.into());
-                }
                 None => return Restored::End("refused", "invalid restore request".into()),
             },
             Ok(None) => return Restored::Gone,

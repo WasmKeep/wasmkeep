@@ -3,7 +3,7 @@
 //! and the six keys that say whether and what it serves (`current`, the
 //! tombstone `deleted`, the restore fence `restoring`, `recreated`,
 //! `restored`, `secrets/current`) only when the marker changed, at its
-//! start, after the floor reached 0.17, and every minute. The decisions are
+//! start, and every minute. The decisions are
 //! the server's own (`ChangeWatch`); the bucket, the writers and the node's
 //! period are modelled here, in ms of one true clock.
 //!
@@ -14,9 +14,7 @@
 //! restore's fence, its removal, a deploy or a secrets change (to the model
 //! they are one object, the newest write landed), each then its marker,
 //! which lands at once, late (up to 20 s after), or never (the write failed,
-//! so did the command). Writers of 0.16 write no marker; they write only
-//! until the app's upgrade is finalized at 0.17, except a request of one
-//! that was sent before and lands after (up to `LATE_WRITES`, 40 s).
+//! so did the command).
 //!
 //! Checked, for every write: the node's view holds it (or a later one) by
 //! - the first period after a later marker landed, when one did: today's
@@ -24,17 +22,12 @@
 //!   tests' "stops serving within" bounds see, since the command writes it
 //!   at once after the object;
 //! - the first period a minute after it landed, whatever the marker did
-//!   (lost, late or never written);
-//! - the first period after it landed, for a 0.16 writer's write that
-//!   landed before the finalize: a 0.16 CLI's delete seen within today's
-//!   bound by 0.17 nodes before the finalize.
+//!   (lost or late).
 //!
 //! Broken variants must be caught, each by the bound it breaks: the six
 //! read before the marker, a failed marker read taken as unchanged, a
 //! failed full read not retried and the marker removed with the app's
-//! other keys (the marker's bound); no fallback minute (the minute's);
-//! the marker relied on below the floor and the first period at the floor
-//! not reading the six (the 0.16 writer's).
+//! other keys (the marker's bound); no fallback minute (the minute's).
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
@@ -42,7 +35,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use wasmkeep_cluster::app_changed::{ChangeWatch, FALLBACK_MS};
-use wasmkeep_cluster::app_format::floor::Minor;
 use wasmkeep_sim::rng::Rng;
 
 fn seeds() -> u64 {
@@ -56,19 +48,8 @@ const PERIOD: u64 = 3_000;
 const JITTER: u64 = 500;
 /// How long the six reads of one check take at most, after the marker's.
 const READS: u64 = 400;
-/// `LATE_WRITES`: how long after it was sent a request may land.
-const LATE: u64 = 40_000;
 /// How long a run lasts.
 const END: u64 = 240_000;
-
-const V16: Minor = Minor {
-    major: 0,
-    minor: 16,
-};
-const V17: Minor = Minor {
-    major: 0,
-    minor: 17,
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Broken {
@@ -77,10 +58,6 @@ enum Broken {
     SixFirst,
     /// No read of the six a minute after the last, whatever the marker.
     NoFallback,
-    /// The marker relied on whatever the floor says.
-    IgnoreFloor,
-    /// The first period at the floor relies on the marker read before it.
-    NoReadAtTheFloor,
     /// A failed marker read taken as the marker read before it.
     FailedReadUnchanged,
     /// A failed full read taken as done: the marker read before it kept.
@@ -97,8 +74,6 @@ enum Bound {
     Marker,
     /// A period after the minute.
     Minute,
-    /// A period after it landed: a 0.16 writer's, before the finalize.
-    Old,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,19 +92,15 @@ struct Write {
     at: u64,
     /// When its marker landed, if it did.
     marker: Option<u64>,
-    /// Written by a 0.16 writer (no marker at all).
-    old: bool,
 }
 
-/// The bucket: the writes, the markers' landings and the finalize.
+/// The bucket: the writes and the markers' landings.
 struct Bucket {
     writes: Vec<Write>,
     /// Every marker write's landing, in order.
     markers: Vec<u64>,
     /// When the marker was removed (only in [`Broken::MarkerRemoved`]).
     removals: Vec<u64>,
-    /// When the upgrade was finalized at 0.17 (`None`: not in this run).
-    finalized: Option<u64>,
 }
 
 impl Bucket {
@@ -148,18 +119,9 @@ impl Bucket {
             .any(|&r| r <= t && last.is_none_or(|&l| r > l));
         (n > 0 && !removed).then(|| format!("{n}\n").into_bytes())
     }
-
-    fn floor(&self, t: u64) -> Minor {
-        if self.finalized.is_some_and(|f| f <= t) {
-            V17
-        } else {
-            V16
-        }
-    }
 }
 
 fn scenario(rng: &mut Rng) -> Bucket {
-    let finalized = (!rng.chance(20)).then(|| 10_000 + rng.below(150_000));
     let mut writes = Vec::new();
     let mut at = 5_000;
     loop {
@@ -167,40 +129,12 @@ fn scenario(rng: &mut Rng) -> Bucket {
         if at > END - 80_000 {
             break;
         }
-        // A 0.16 writer is shut out by the finalize; one may still land a
-        // request sent before it.
-        let old_allowed = finalized.is_none_or(|f| at < f);
-        let old = old_allowed && rng.chance(40);
-        let marker = if old {
-            None
-        } else {
-            match [Marker::Prompt, Marker::Late, Marker::Lost][rng.below(3) as usize] {
-                Marker::Prompt => Some(at + 1 + rng.below(200)),
-                Marker::Late => Some(at + 1 + rng.below(20_000)),
-                Marker::Lost => None,
-            }
+        let marker = match [Marker::Prompt, Marker::Late, Marker::Lost][rng.below(3) as usize] {
+            Marker::Prompt => Some(at + 1 + rng.below(200)),
+            Marker::Late => Some(at + 1 + rng.below(20_000)),
+            Marker::Lost => None,
         };
-        writes.push(Write { at, marker, old });
-    }
-    // A 0.16 write sent just before the finalize, and a finalize just
-    // after a 0.16 write: the edges of the floor's switch.
-    if let Some(f) = finalized {
-        if rng.chance(50) {
-            let at = f.saturating_sub(1 + rng.below(2_000));
-            writes.push(Write {
-                at,
-                marker: None,
-                old: true,
-            });
-        }
-        if rng.chance(30) {
-            // Sent before the finalize, landed after it.
-            writes.push(Write {
-                at: f + 1 + rng.below(LATE),
-                marker: None,
-                old: true,
-            });
-        }
+        writes.push(Write { at, marker });
     }
     writes.sort_by_key(|w| w.at);
     let mut markers: Vec<u64> = writes.iter().filter_map(|w| w.marker).collect();
@@ -209,7 +143,6 @@ fn scenario(rng: &mut Rng) -> Bucket {
         writes,
         markers,
         removals: Vec::new(),
-        finalized,
     }
 }
 
@@ -237,38 +170,16 @@ fn run(rng: &mut Rng, bucket: &Bucket, broken: Broken) -> (Views, usize) {
             watch = ChangeWatch::new();
             read_with = None;
         }
-        if watch.floor_due(t) || broken == Broken::IgnoreFloor {
-            let floor = if broken == Broken::IgnoreFloor {
-                V17
-            } else {
-                bucket.floor(t)
-            };
-            let before = watch.clone();
-            watch.floor_read(t, Some(Some(floor)));
-            if broken == Broken::NoReadAtTheFloor && !before.in_force() && watch.in_force() {
-                // Keeps the last full read's marker as if read at the floor.
-                watch = ChangeWatch::new();
-                watch.floor_read(t, Some(Some(floor)));
-                if let Some((at, _)) = views.last() {
-                    watch.full_read(*at, Some(bucket.marker(*at)));
-                    read_with = Some(bucket.marker(*at));
-                }
-            }
-        }
         let took = 1 + rng.below(READS);
         let (marker_at, six_at) = if broken == Broken::SixFirst {
             (t + took, t)
         } else {
             (t, t + took)
         };
-        let marker = if watch.reads_marker() {
-            if permille(rng, 10) {
-                Err(())
-            } else {
-                Ok(bucket.marker(marker_at))
-            }
+        let marker = if permille(rng, 10) {
+            Err(())
         } else {
-            Ok(None)
+            Ok(bucket.marker(marker_at))
         };
         let due = match (&marker, broken, &read_with) {
             (Err(()), Broken::FailedReadUnchanged, Some(with)) => {
@@ -277,15 +188,14 @@ fn run(rng: &mut Rng, bucket: &Bucket, broken: Broken) -> (Views, usize) {
             _ => watch.full_read_due(t, marker.as_ref().map(Option::as_deref).map_err(|&()| ())),
         };
         // Due only because a minute passed since the last full read.
-        let by_minute_alone = watch.in_force()
-            && read_with.is_some()
+        let by_minute_alone = read_with.is_some()
             && marker
                 .as_ref()
                 .is_ok_and(|m| !watch.full_read_due(0, Ok(m.as_deref())));
         let fallback_ignored = broken == Broken::NoFallback && by_minute_alone;
         if due && !fallback_ignored {
             by_minute += usize::from(by_minute_alone);
-            let with = marker.ok().filter(|_| watch.reads_marker());
+            let with = marker.ok();
             if permille(rng, 10) {
                 if broken == Broken::FailedFullReadKept {
                     watch.full_read(t, with.clone());
@@ -315,13 +225,9 @@ fn check(bucket: &Bucket, views: &Views) -> Option<(usize, u64, Option<u64>, Bou
     for (i, w) in bucket.writes.iter().enumerate() {
         let index = i + 1;
         let fallback = w.at + FALLBACK_MS + slack;
-        let (deadline, bound) = if w.old && bucket.finalized.is_none_or(|f| w.at < f) {
-            (w.at + slack, Bound::Old)
-        } else {
-            match bucket.markers.iter().find(|&&m| m >= w.at) {
-                Some(m) if m + slack < fallback => (m + slack, Bound::Marker),
-                _ => (fallback, Bound::Minute),
-            }
+        let (deadline, bound) = match bucket.markers.iter().find(|&&m| m >= w.at) {
+            Some(m) if m + slack < fallback => (m + slack, Bound::Marker),
+            _ => (fallback, Bound::Minute),
         };
         // A full read that failed in time is made again the next period:
         // a period more each (a bucket that does not answer).
@@ -348,7 +254,6 @@ fn check(bucket: &Bucket, views: &Views) -> Option<(usize, u64, Option<u64>, Bou
 #[test]
 fn every_write_is_seen_within_its_bound_with_the_marker_lost_or_late() {
     let mut writes = 0;
-    let mut old = 0;
     let mut lost = 0;
     let mut by_minute = 0;
     for seed in 0..seeds() {
@@ -359,22 +264,16 @@ fn every_write_is_seen_within_its_bound_with_the_marker_lost_or_late() {
         if let Some((w, deadline, seen, bound)) = check(&bucket, &views) {
             panic!(
                 "seed {seed}: write {w} ({:?}) not seen by {deadline} ({bound:?} bound; seen \
-                 {seen:?}); finalized {:?}",
+                 {seen:?})",
                 bucket.writes[w - 1],
-                bucket.finalized
             );
         }
         writes += bucket.writes.len();
-        old += bucket.writes.iter().filter(|w| w.old).count();
-        lost += bucket
-            .writes
-            .iter()
-            .filter(|w| !w.old && w.marker.is_none())
-            .count();
+        lost += bucket.writes.iter().filter(|w| w.marker.is_none()).count();
     }
     assert!(
-        writes > 100 && old > 10 && lost > 10 && by_minute > 100,
-        "vacuous: {writes} writes, {old} of 0.16, {lost} lost markers, {by_minute} full \
+        writes > 100 && lost > 10 && by_minute > 100,
+        "vacuous: {writes} writes, {lost} lost markers, {by_minute} full \
          reads by the minute alone"
     );
 }
@@ -387,15 +286,11 @@ fn at_rest_on_the_marker_the_six_are_read_once_a_minute() {
         writes: Vec::new(),
         markers: Vec::new(),
         removals: Vec::new(),
-        finalized: Some(0),
     };
     let mut watch = ChangeWatch::new();
     let mut reads = 0;
     let mut t = 0;
     while t < 600_000 {
-        if watch.floor_due(t) {
-            watch.floor_read(t, Some(Some(bucket.floor(t))));
-        }
         let marker = bucket.marker(t);
         if watch.full_read_due(t, Ok(marker.as_deref())) {
             reads += 1;
@@ -416,8 +311,6 @@ fn the_unsafe_marker_rules_are_caught() {
         (Broken::FailedFullReadKept, Bound::Marker),
         (Broken::MarkerRemoved, Bound::Marker),
         (Broken::NoFallback, Bound::Minute),
-        (Broken::IgnoreFloor, Bound::Old),
-        (Broken::NoReadAtTheFloor, Bound::Old),
     ] {
         let caught = (0..seeds).find_map(|seed| {
             let mut rng = Rng::new(seed);

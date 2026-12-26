@@ -11,9 +11,8 @@ pub const MAX_INDEX: usize = 8 * 1024 * 1024;
 /// section 2).
 pub const INDEX_HEADER: &str = "wasmkeep-assets 1";
 /// The first line of an index that carries `protected` lines (#487):
-/// written only for an index that has one, and only once the app's floor
-/// is at 0.14 (`wasmkeep_cluster::upgrade::ASSETS_PROTECTED`). An index
-/// without one keeps [`INDEX_HEADER`] and its bytes.
+/// written only for an index that has one. An index without one keeps
+/// [`INDEX_HEADER`] and its bytes.
 pub const INDEX_HEADER_PROTECTED: &str = "wasmkeep-assets 2";
 /// At most this many `protected` lines: the oldest are dropped first
 /// ([`Index::trim_protected`]).
