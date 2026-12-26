@@ -1,6 +1,9 @@
 """The jobs of a CI run that came near their time limit.
 
-    gh api --paginate --slurp repos/OWNER/REPO/actions/runs/ID/jobs | job-times.py
+CI calls it at the end of each full run. By hand, in the repository, with the run's
+number (it reads the jobs from its input):
+
+    gh api --paginate --slurp "repos/{owner}/{repo}/actions/runs/RUN/jobs?per_page=100" | python3 -I scripts/job-times.py
 
 A limit is there for a job that hangs. It should be about twice what the job
 takes, so that a slow runner costs nothing: a job past two thirds of its limit is
@@ -48,6 +51,8 @@ def near(jobs, text):
 
 
 def main():
+    if sys.stdin.isatty() or len(sys.argv) > 1:
+        sys.exit(__doc__)
     jobs = [job for page in json.load(sys.stdin) for job in page['jobs']]
     found = near(jobs, WORKFLOW.read_text(encoding='utf-8'))
     lines = [f'{name}: {took:.0f} of its {limit} minutes' for name, took, limit in found]
