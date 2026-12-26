@@ -261,6 +261,24 @@ pub fn idle_collectable(
 /// before it, at or below the head that this one restored. Every acquisition raises the
 /// generation by one, so no other hold was in between, whose upload could still come and
 /// need what lies below: that is the danger which ADR 0012's second condition is about.
+///
+/// **What that stands on: no hold lies unseen between the head's generation and `own`.**
+/// While the ownership record is there it says so itself, since every write of it raises
+/// the generation, that of `actor accept-loss` too. An actor without a record gets its
+/// first generation above the keys that its history has and above the app's generation
+/// floor ([`crate::generation_floor::seed`]). So whatever takes a record away raises the
+/// floor to its generation before:
+///
+/// - a removal ([`crate::removal`]), before its mark, and whoever finishes a mark that was
+///   left, before anything is deleted; a round of the removal pass raises it once for all
+///   that it will take;
+/// - `backup restore --in-place`, to one above every record, mark and history that it
+///   replaces. In between, the app is closed to every acquisition;
+/// - `app delete` takes the floor too, with every history: nothing is left to delete below.
+///
+/// The floor that a new app gets is 0, only while nothing of it is there. A record that
+/// somebody deletes by hand is not covered, here as for every other rule on generations.
+///
 /// And one above the restored head is not its to count on: it landed after the restore,
 /// and what this hold writes next follows the head, which would go.
 pub fn holder_collectable(

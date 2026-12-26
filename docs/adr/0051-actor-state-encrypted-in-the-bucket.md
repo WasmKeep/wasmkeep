@@ -753,7 +753,9 @@ hand; what is stored has what that needs (section 2).
    **What it does**, with the actor held and no guest code run, from the history
    listed then:
    - if all that is old lies below a snapshot that is not, which this hold may collect
-     from, only the collection is owed: nothing is written;
+     from, only the collection is owed: nothing is written. Under one that may not,
+     since others held the actor in between, it waits until what is old may go, and
+     writes once more then;
    - otherwise one write of the host's own that changes no data of the guest
      (`state_key`: the data key number and the hold's generation, in the database's
      host metadata), an ordinary segment, and an idle snapshot (ADR 0042) at it.
@@ -766,18 +768,31 @@ hand; what is stored has what that needs (section 2).
    incarnation, its count of restores and the namespace of its files stay. Four run at
    once, only while the node has room, and an event that waits goes first.
 
-   **Collection** is the idle pass's (ADR 0042), a retention window after the release,
-   or the holder's own under the same hold. It runs also for a class with an idle limit
+   **Collection.** What is older than the retention window already goes in the job that
+   writes, under its hold, as it does when an actor that wrote goes to sleep: a later
+   hold that only reads would otherwise have the actor written again. The rest is
+   the idle pass's (ADR 0042), a window after the release, or the holder's own. It runs also for a class with an idle limit
    and with `--no-idle-compaction`, or the old objects would stay for good. An actor
    that is woken in between makes the node forget what it owes, so while the pass runs,
    whoever lets an actor go looks at its history once more: one that wrote takes the
    snapshot that is needed, and one that was only read deletes below the snapshot of the
    hold right before its own. No other hold was in between, whose late upload could need
-   what lies below (ADR 0012, condition 2).
+   what lies below (ADR 0012, condition 2). That rests on every loss of an ownership
+   record raising the app's generation floor before; `holder_collectable` names each
+   writer of it.
+
+   **The idle clock** of an actor goes on in its ownership record, which has a place for
+   it since version 2. In an app that never took the recorded-head setting, whose
+   records are version 1, each write of the record begins it anew: the pass delays an
+   idle expiry by its one or two writes per actor, and no more, since an actor that it
+   cannot do is not taken again.
 
    **Left for the next step, and counted as `stuck`:** a deleted actor, whose head may
    not move past its delete (ADR 0054); a database above 64 MiB; a name that the keys do
-   not tell (a hash); a class that is not deployed; what a removed actor left.
+   not tell (a hash); a class that is not deployed; what a removed actor left. Such an
+   actor is remembered: it is tried again after a day, and a deleted one only once its
+   history has changed, since each time writes its record, from whose age its removal
+   counts (ADR 0054).
 
    `serve --no-resealing` (`[process] resealing = false`) keeps a node out of it, its own
    actors included; it says so in its heartbeat (`pass=off`), and another collects.
