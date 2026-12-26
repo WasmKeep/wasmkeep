@@ -353,6 +353,44 @@ async fn raise_floor(store: &Arc<dyn ObjectStore>, generation: u64) {
     generation_floor::raise(&bucket, &key, floor).await.unwrap();
 }
 
+/// An actor that was removed since the last restore of the whole app, with a history left
+/// that somebody could still open: the pass does not bring it back. One that the restore
+/// brought is taken, though neither has an ownership record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_actor_is_not_brought_back() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys) = sealed_since(&store).await;
+    let of = generation(&store, "default", "t/x").await;
+    let restored = wasmkeep_cluster::restored_to::RestoredTo {
+        generation: of,
+        at_ms: 5,
+        id: "a".into(),
+    };
+    let at = StorePath::from(wasmkeep_cluster::restored_to::key(&bare()));
+    store.put(&at, restored.encode().into()).await.unwrap();
+    raise_floor(&store, of + 2).await;
+    let owner = |name: &str| StorePath::from(bare().bucket_key(Family::Owners, name));
+    store.delete(&owner("t/x")).await.unwrap();
+    // Of a later hold than any that was restored.
+    let snapshot = |generation: u64| format!("snapshot/{:016x}-{generation:016x}.ltx", 1);
+    let left = bare().bucket_key(Family::History, &format!("t/gone/{}", snapshot(of + 1)));
+    let left = StorePath::from(left);
+    store
+        .put(&left, b"LTX1 and more".to_vec().into())
+        .await
+        .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let adjust = resealing(&key);
+    let _node = node("a", &data, &store, Duration::from_secs(1), |config| {
+        adjust(config.cluster.as_mut().unwrap());
+    })
+    .await;
+    until(&keys, "sealed but for one", |history| history.plain == 1).await;
+    store.head(&left).await.unwrap();
+    store.head(&owner("t/x")).await.unwrap();
+    assert!(store.head(&owner("t/gone")).await.is_err(), "brought back");
+}
+
 /// What landed late of an actor that was removed: nothing can be read from it, and an
 /// actor of that name could not begin beside it. It goes, once it is old enough, and
 /// never while it may be of an actor that is there.

@@ -105,10 +105,10 @@ pub enum OperateError {
         .0.join(", ")
     )]
     NodesMaySend(Vec<String>),
-    /// Each time everything was read, nodes had begun meanwhile.
+    /// Each time everything was read, nodes had begun meanwhile, or the app was restored.
     #[error(
-        "each time all of the history was read, nodes had begun meanwhile that did not say what \
-         they encrypt under: {}. Nothing written; run it again once they stay up",
+        "each time all of the history was read, something had begun meanwhile that may bring \
+         older objects: {}. Nothing written; run it again once that is over",
         .0.join(", ")
     )]
     NodesKeepComing(Vec<String>),
@@ -336,6 +336,8 @@ pub struct Operator {
     lease: LeaseConfig,
     late_ms: u64,
     look_every: Duration,
+    /// How often a long reading says how far it is.
+    say_every: Duration,
 }
 
 impl Operator {
@@ -354,6 +356,7 @@ impl Operator {
             lease: LeaseConfig::default_safe(),
             late_ms: LATE_MS,
             look_every: finish::LOOK_EVERY,
+            say_every: finish::SAY_EVERY,
         }
     }
 
@@ -381,6 +384,7 @@ impl Operator {
         self.lease = lease;
         self.late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
         self.look_every = look_every;
+        self.say_every = Duration::ZERO;
         self
     }
 

@@ -661,3 +661,70 @@ async fn a_name_of_another_folder_and_a_class_without_a_job_are_not_taken() {
     }
     assert!(state().await.is_err());
 }
+
+/// Whose a history without an ownership record is: by where the last restore of the whole
+/// app ended, and by whether anything can be made of it.
+#[test]
+fn a_history_without_a_record_is_a_restores_or_what_a_removal_left() {
+    let of = |objects: &[Object]| Listing::from_keys(objects.iter().map(|o| o.key.as_str()));
+    let at = |generation| {
+        let whole = of(&[
+            segment(generation, 1, 0, true),
+            snapshot(generation, 1, true),
+        ]);
+        let first = of(&[segment(generation, 1, 0, true)]);
+        let late = of(&[segment(generation, 5, 0, true)]);
+        [whole, first, late]
+    };
+    use Unowned::{LandedLate, Nothing, Removed, Takes};
+    for (generation, restored, expected) in [
+        (3, Some(3), [Takes; 3]),
+        (4, Some(3), [Removed, Removed, LandedLate]),
+        (5, Some(3), [Removed, Removed, LandedLate]),
+        (6, Some(3), [Takes; 3]),
+        (3, None, [Removed, Removed, LandedLate]),
+    ] {
+        for (listing, expected) in at(generation).iter().zip(expected) {
+            let found = unowned(listing, 5, restored);
+            assert_eq!(found, expected, "{generation} {restored:?} {listing:?}");
+        }
+    }
+    assert_eq!(unowned(&of(&[]), 5, None), Nothing);
+}
+
+/// What was found is deleted only while nothing else is there: it might belong to that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_landed_late_is_listed_again_before_it_goes() {
+    let app = App::sealed(true, WINDOW).await;
+    let gone = ActorAddress::new("default", "t", "gone").unwrap();
+    let folder = app.cluster.history_key(&gone);
+    let puts = async |object: &Object| {
+        let at = object_store::path::Path::from(format!("{folder}/{}", object.key));
+        app.cluster
+            .store
+            .put(&at, vec![7; 64].into())
+            .await
+            .unwrap();
+    };
+    let late = segment(1, 5, 0, true);
+    let another = segment(1, 4, 0, true);
+    puts(&late).await;
+    puts(&another).await;
+    let found = [late.clone()];
+    let left = async || look(&app.cluster, app.goal, &gone).await.unwrap().len();
+    let done = remove_left_over(&app.cluster, &gone, &found).await;
+    assert!(matches!(done, Resealed::Failed(_)), "{done:?}");
+    assert_eq!(left().await, 2);
+    // Not before they are old enough, either.
+    let young = [
+        Object {
+            modified_ms: now_ms(),
+            ..late.clone()
+        },
+        another.clone(),
+    ];
+    let done = remove_left_over(&app.cluster, &gone, &young).await;
+    assert!(matches!(done, Resealed::Collecting(_)), "{done:?}");
+    let done = remove_left_over(&app.cluster, &gone, &[late, another]).await;
+    assert_eq!((done, left().await), (Resealed::Removed, 0));
+}

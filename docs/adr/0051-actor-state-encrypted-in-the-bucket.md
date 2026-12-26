@@ -809,15 +809,19 @@ hand; what is stored has what that needs (section 2).
      job gets a class without code; an event that comes meanwhile is told what it is told
      of any class that went, and an alarm stays where it is: this node does not ring it.
 
-   **An actor without an ownership record** is taken as any wake takes it: a restore of the
-   whole app leaves none a record, and raises the app's generation floor above all that it
-   brought back. What an actor that was removed (ADR 0054) can have left is less than that:
-   an object that landed late, of which no database can be made, since there is no
-   snapshot and no first segment. Nobody can read it, and whoever used that name again
-   could not begin beside it. If it is below the generation floor, it is deleted once it is
-   as old as an ended actor's record must be, a day by default.
+   **An actor without an ownership record** is one of two. A restore of the whole app leaves
+   none a record, and says up to which generation it brought histories (`restored-to`, ADR
+   0058): one that ends there is taken as any wake takes it. One above that, and at or below
+   the app's generation floor, was removed since (ADR 0054), and the pass does not bring it
+   back. If what is left has a beginning, a snapshot or a first segment, it is `stuck`: an
+   operator moves it away, or asks for the actor to have it back. If not, it landed late:
+   nobody can read it, and whoever used that name again could not begin beside it. It is
+   deleted once it is as old as an ended actor's record must be, a day by default, after a
+   second listing that shows nothing else. An app restored by a version that wrote no
+   `restored-to` has its untouched actors `stuck` as if removed; a request takes each back.
 
-   **What it cannot do** is counted as `stuck`: an actor that does not restore. Such an
+   **What it cannot do** is counted as `stuck`: an actor that does not restore, and what is
+   said above. Such an
    actor is remembered, and tried again after a day or when its history has changed: each
    time writes its ownership record.
 
@@ -842,8 +846,10 @@ hand; what is stored has what that needs (section 2).
       to be written would refuse one: the readers' own rule. An object that is history by
       its name and neither plain nor sealed refuses too; one that is none by its name is
       named, and in nobody's way;
-   5. as that can take hours, it asks 1 and 3 again, and whether a node began since, or
-      took back what it had said. If so it begins again at 2, three times at most;
+   5. as that can take hours, it asks 1 and 3 again, whether a node began since or took
+      back what it had said, and whether the whole app was restored since, which may have
+      brought objects behind where the reading was (the id in `restored-to`, read at 3
+      too). If so it begins again at 2, three times at most;
    6. the line, on the condition that it is still the one of 1.
 
    So `rotate-key --finish` can end a rotation while plain objects are left, which need no
@@ -886,7 +892,8 @@ opens if no acknowledged write can be in it:
 Then a warning names the actor and the object, `wasmkeep_restore_left_out_objects_total`
 counts it, and it stays where it is: only a collection removes it, as any late upload. It is
 not opened and not sealed again. Otherwise the actor stays closed (500), and the log says
-why and what to do. In the simulation, only an actor that had nothing in the bucket when its
+why and what to do. Where the recorded head may only not be listed yet, it is "later" (503),
+as for any restore. In the simulation, only an actor that had nothing in the bucket when its
 node was paused is closed: every other one was taken over by the pass before the end of the
 rotation. `cluster verify` names every such object.
 
