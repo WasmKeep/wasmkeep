@@ -333,8 +333,9 @@ impl PeriodicFlights {
 /// wait at once when the bucket is slow.
 pub(crate) const SNAPSHOT_COPY_BYTES: usize = 64 << 20;
 
-/// The room of [`SNAPSHOT_COPY_BYTES`]. Taken before the copy, or not at all:
-/// nothing waits for it, and a snapshot that finds none stays due.
+/// The room of [`SNAPSHOT_COPY_BYTES`]. Taken before the copy, or not at all: a
+/// snapshot that finds none stays due. Only one that needs all of it waits
+/// ([`Self::take_all`]), with nobody behind it.
 #[derive(Debug)]
 pub(crate) struct Copies {
     room: Arc<tokio::sync::Semaphore>,
@@ -360,6 +361,16 @@ impl Copies {
         let units = u32::try_from(bytes.clamp(1, self.total)).unwrap_or(u32::MAX);
         let permit = Arc::clone(&self.room).try_acquire_many_owned(units);
         permit.ok().map(CopyRoom)
+    }
+
+    /// All of the room, for a database larger than it, once the copies there are have
+    /// gone: what they give back is kept for this one, so none that comes later goes
+    /// before it. `None`: not within `most`.
+    pub(crate) async fn take_all(&self, most: std::time::Duration) -> Option<CopyRoom> {
+        let all = u32::try_from(self.total).unwrap_or(u32::MAX);
+        let room = Arc::clone(&self.room).acquire_many_owned(all);
+        let room = tokio::time::timeout(most, room).await;
+        room.ok()?.ok().map(CopyRoom)
     }
 }
 

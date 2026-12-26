@@ -417,10 +417,20 @@ impl AppRef {
         &self,
         manifest: &Manifest,
     ) -> Result<Option<Result<AppFormat, app_format::Unknown>>, DeployError> {
-        use wasmkeep_cluster::lease::Bucket as _;
         if manifest.peer_held.is_empty() {
             return Ok(None);
         }
+        self.ownership_format().await.map(Some)
+    }
+
+    /// The app's ownership-format setting (ADR 0035, section 5).
+    ///
+    /// # Errors
+    /// The bucket did not answer.
+    pub async fn ownership_format(
+        &self,
+    ) -> Result<Result<AppFormat, app_format::Unknown>, DeployError> {
+        use wasmkeep_cluster::lease::Bucket as _;
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
             Arc::clone(&self.store),
             self.prefix.clone(),
@@ -429,9 +439,9 @@ impl AppRef {
             .get(&app_format::key("", &self.tenant, &self.app))
             .await
             .map_err(bucket)?;
-        Ok(Some(app_format::decode(
+        Ok(app_format::decode(
             record.as_ref().map(|(body, _)| body.as_slice()),
-        )))
+        ))
     }
 
     /// The gate and the writer's check for `manifest`, on `readers` as

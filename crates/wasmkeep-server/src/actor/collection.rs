@@ -237,13 +237,16 @@ pub(super) fn mark_deleted(
     replacement: &str,
     incarnation: &str,
 ) -> Result<(), String> {
-    if !wasmkeep_cluster::blob_sweep::is_incarnation(incarnation)
-        || incarnation == wasmkeep_cluster::blob_sweep::FIRST
-    {
-        return Err(format!("{incarnation:?} is not a new blob incarnation"));
+    if !wasmkeep_cluster::blob_sweep::is_incarnation(incarnation) {
+        return Err(format!("{incarnation:?} is not a blob incarnation"));
     }
-    db.set_meta(BLOB_INCARNATION_KEY, incarnation)
-        .map_err(|e| e.to_string())?;
+    // The first one is what a database without any is in: that of a delete of before the
+    // files had namespaces, recorded once more as it is ([`ActorState::delete_again`]).
+    // No other delete gives it.
+    if incarnation != wasmkeep_cluster::blob_sweep::FIRST {
+        db.set_meta(BLOB_INCARNATION_KEY, incarnation)
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(marker) = operator_restore.filter(|marker| !marker.is_empty()) {
         db.set_meta(OPERATOR_RESTORE_KEY, marker)
             .map_err(|e| e.to_string())?;

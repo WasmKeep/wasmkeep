@@ -1,7 +1,10 @@
 //! What the commands do with an app's data keys: `wasmkeep state status`,
 //! `seal` and `rotate-key`, and the end of a change of secrets key.
 
-use wasmkeep_cluster::app_format::floor::{self, Minor};
+use wasmkeep_cluster::app_format::{
+    self,
+    floor::{self, Minor},
+};
 use wasmkeep_cluster::sealed_state::{SealedState, Seen};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::upgrade::{STATE_SEALING_BUILT, STATE_SEALING_RELEASE};
@@ -10,6 +13,7 @@ use super::*;
 use crate::sealed::{ObjectName, seal};
 
 const NEXT: Minor = STATE_SEALING_RELEASE;
+const FORMAT: &str = "prod/formats/acme/shop/recorded-head";
 
 fn root() -> StateRoot {
     StateRoot::new("prod", "acme", "shop")
@@ -48,6 +52,7 @@ async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
 async fn next_release() -> (Arc<Bucket>, StateKeys, Operator) {
     let (bucket, app) = new_app();
     put_at(&app, FLOOR, &floor::encode(NEXT)).await;
+    put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
     let operator = Operator::new(bucket.clone(), "/prod/", "acme", "shop").with_built(NEXT);
     (bucket, app, operator)
 }
@@ -1662,6 +1667,13 @@ async fn an_app_is_sealed_once_and_for_good() {
         operator.rotate(&keys, None, Wait::none()).await,
         Err(OperateError::NotSealed)
     );
+    // Records that would not say where an actor's acknowledged writes ended.
+    app.store.delete(&StorePath::from(FORMAT)).await.unwrap();
+    let before = all(&app).await;
+    let not = operator.seal(&keys, Wait::none()).await;
+    assert_eq!(not, Err(OperateError::NoRecordedHead("acme/shop".into())));
+    assert_eq!(all(&app).await, before);
+    put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
 
     let sealed = current(0, 0, Use::Sealed);
     let done = operator.seal(&keys, Wait::none()).await.unwrap();

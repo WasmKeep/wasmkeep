@@ -2040,9 +2040,6 @@ impl ActorState {
             Ok(v) => wasmkeep_cluster::blob_sweep::incarnation_of(v.as_deref())?,
             Err(e) => return Err(format!("reading the blob incarnation: {e}")),
         };
-        // A delete of before the files had namespaces left the first one: another is drawn
-        // then, as by any delete.
-        let same_files = same_files && old_incarnation != wasmkeep_cluster::blob_sweep::FIRST;
         let new_incarnation = if same_files {
             old_incarnation.clone()
         } else {

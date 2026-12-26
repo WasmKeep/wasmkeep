@@ -3215,6 +3215,17 @@ impl Cluster {
             .unwrap_or_else(|_| Err("no answer".into()))
     }
 
+    /// Deletes the object at `at` under this node's lease of `epoch`, also while the
+    /// bucket's client sends the request again. One that is gone already will do.
+    pub(crate) async fn delete_object(&self, epoch: u64, at: &StorePath) -> Result<(), String> {
+        let deleted = self.validity.while_valid(epoch, self.store.delete(at));
+        match deleted.await {
+            Some(Ok(()) | Err(object_store::Error::NotFound { .. })) => Ok(()),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Err("this node's lease ran out".into()),
+        }
+    }
+
     /// One page of the app's history, in key order after `after`: the objects' keys as
     /// written, and where the next page begins.
     pub(crate) async fn history_page(

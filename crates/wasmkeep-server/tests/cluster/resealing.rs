@@ -6,8 +6,10 @@ use super::prefixed::PREFIX;
 use super::sealed_app::seal_line;
 use super::sealed_state::{root, said, whole};
 use super::*;
+use futures_util::TryStreamExt as _;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
+use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{Current, History, StateKeys, Use};
 use wasmkeep_server::{ClusterConfig, SealingConfig};
@@ -330,6 +332,61 @@ async fn the_pass_waits_for_a_node_that_went_without_a_word() {
     until(&keys, "sealed", all_under(0)).await;
 }
 
+/// The app's root as `store` has it, without the prefix that [`whole`] adds.
+fn bare() -> StateRoot {
+    StateRoot::new("", "default", "default")
+}
+
+/// No holder of an actor of the app starts at or below `generation`.
+async fn raise_floor(store: &Arc<dyn ObjectStore>, generation: u64) {
+    use wasmkeep_cluster::generation_floor::{self, GenerationFloor, Markers};
+    let bucket = ObjectStoreBucket::new(Arc::clone(store), String::new());
+    let markers = Markers::None;
+    let floor = GenerationFloor {
+        generation,
+        markers,
+    };
+    let key = generation_floor::key(&bare());
+    generation_floor::raise(&bucket, &key, floor).await.unwrap();
+}
+
+/// What landed late of an actor that was removed: nothing can be read from it, and an
+/// actor of that name could not begin beside it. It goes, once it is old enough, and
+/// never while it may be of an actor that is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_landed_late_of_a_removed_actor_goes() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (key, keys) = sealed_since(&store).await;
+    raise_floor(&store, 4).await;
+    let segment = |name: &str, generation: u64| {
+        let object = format!("wal/{:016x}-{generation:016x}-{:016x}.ltx", 5, 1);
+        let tail = format!("t/{name}/{object}");
+        StorePath::from(bare().bucket_key(Family::History, &tail))
+    };
+    let (gone, above) = (segment("gone", 4), segment("above", 5));
+    let began = tokio::time::Instant::now();
+    for at in [&gone, &above] {
+        store.put(at, vec![7; 64].into()).await.unwrap();
+    }
+    let data = tempfile::tempdir().unwrap();
+    let adjust = resealing(&key);
+    let age = Duration::from_secs(4);
+    let node = node("a", &data, &store, Duration::from_secs(1), |config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        adjust(cluster);
+        cluster.ended_record_age = age;
+    })
+    .await;
+    eventually("it goes", async || store.head(&gone).await.is_err()).await;
+    assert!(began.elapsed() >= age, "too early: {:?}", began.elapsed());
+    ask(&node, "POST", "/actor/t/gone/durable").await;
+    until(&keys, "sealed but for one", |history| {
+        history.plain == 0 && history.unreadable == 1
+    })
+    .await;
+    store.head(&above).await.unwrap();
+}
+
 /// The whole app was restored in place, in the clear, and its actors have not run since:
 /// the pass counts that for each before it writes, once, as their first event would.
 #[tokio::test(flavor = "multi_thread")]
@@ -342,9 +399,17 @@ async fn the_pass_counts_a_restore_of_the_whole_app_first() {
         at_ms: 5,
         id: "a".into(),
     };
-    let at = wasmkeep_cluster::restored_to::key(&StateRoot::new("", "default", "default"));
+    let at = wasmkeep_cluster::restored_to::key(&bare());
     let body = restored.encode();
     store.put(&StorePath::from(at), body.into()).await.unwrap();
+    // It leaves no ownership record, and no holder starts at or below what it brought.
+    raise_floor(&store, restored.generation + 1).await;
+    let owners = StorePath::from(bare().bucket_base(Family::Owners));
+    let records: Vec<_> = store.list(Some(&owners)).try_collect().await.unwrap();
+    assert!(records.len() >= 3, "{records:?}");
+    for record in records {
+        store.delete(&record.location).await.unwrap();
+    }
     let mut told = Vec::new();
     for _ in 0..2 {
         let data = tempfile::tempdir().unwrap();
@@ -414,7 +479,7 @@ async fn a_deleted_actor_is_sealed_again_and_removed_in_its_time() {
         at_ms: 5,
         id: "a".into(),
     };
-    let marker = wasmkeep_cluster::restored_to::key(&StateRoot::new("", "default", "default"));
+    let marker = wasmkeep_cluster::restored_to::key(&bare());
     let body = restored.encode();
     store
         .put(&StorePath::from(marker), body.into())
@@ -469,10 +534,19 @@ async fn actors_of_a_class_that_went_and_of_a_long_name_are_sealed_again() {
         }
     }
     ask(&before, "POST", "/actor/t/y/alarm?in=3600000").await;
+    // One that is overdue by the time the pass comes to it.
+    ask(&before, "POST", "/actor/t/z/durable").await;
+    ask(&before, "POST", "/actor/t/z/alarm?in=2000").await;
+    let rings = tokio::time::Instant::now() + Duration::from_secs(2);
     drop(before);
     after_stopped(data.path()).await;
+    assert!(
+        tokio::time::Instant::now() < rings,
+        "too slow for this test"
+    );
     let key = SecretsKey::generate().unwrap();
     let keys = seal_line(&whole(&store), &root("default"), &key, Use::Sealed).await;
+    tokio::time::sleep_until(rings).await;
 
     for (id, classes) in [("without", &["b"][..]), ("with", &["t", "b"])] {
         let data = tempfile::tempdir().unwrap();
@@ -509,6 +583,11 @@ async fn actors_of_a_class_that_went_and_of_a_long_name_are_sealed_again() {
                 assert_eq!(ask(&node, "GET", path).await, "3");
             }
             assert_ne!(ask(&node, "GET", "/actor/t/y/alarm").await, "none");
+            // It was kept for the class to come back.
+            eventually("it rang", async || {
+                ask(&node, "GET", "/actor/t/z/alarm").await == "none"
+            })
+            .await;
         }
         drop(node);
         after_stopped(data.path()).await;
