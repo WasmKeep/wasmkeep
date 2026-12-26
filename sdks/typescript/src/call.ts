@@ -30,11 +30,13 @@ function known(address: string, r: ReturnType<typeof call>): ReturnType<typeof c
  * {@link callKnown} gives for each, in order. */
 export function getMany(addresses: string[], path: string): ReturnType<typeof call>[] {
   const request = { method: "GET", path, headers: [], body: new Uint8Array() };
-  return wkCalls.callMany(addresses.map((a) => [a, request])).map((r, i) => {
-    if (r.tag === "ok") return known(addresses[i], { reply: { status: r.val.status, body: own(r.val.body), headers: r.val.headers } });
-    const error = failure(addresses[i], r.val);
-    return { error: error ?? `call to ${addresses[i]} failed: ${r.val.tag}` };
-  });
+  return wkCalls.callMany(addresses.map((a) => [a, request])).map((r, i) => oneOfMany(addresses[i], r));
+}
+
+/** What {@link callKnown} would give for one entry of a `callMany`. */
+export function oneOfMany(address: string, r: ReturnType<typeof wkCalls.callMany>[number]): ReturnType<typeof call> {
+  if (r.tag === "ok") return known(address, { reply: { status: r.val.status, body: own(r.val.body), headers: r.val.headers } });
+  return { error: failure(address, r.val) ?? `call to ${address} failed: ${r.val.tag}` };
 }
 
 /** A failed call's message, worded as in Rust; `undefined` for a case this

@@ -3,7 +3,7 @@ import { api } from './api';
 import { page, browser } from './assets';
 const room = new broadcast.Client('room/lobby');
 const handle = api({
-  join: (name, after) => broadcast.join('room/lobby', 'directory/bg:lobby', name, after),
+  join: (name, after) => new broadcast.Client('room/lobby').join('directory/bg:lobby', name, after),
   publish: messages => room.publish(messages),
   // The room renders the page's JSON (at most 256 messages and about
   // 64 KiB of bodies); the front forwards it unread, so its cost does not

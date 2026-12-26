@@ -680,7 +680,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["front::is_channel_handshake", "isChannelHandshake", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
         ["front::accept_channels", "acceptChannels", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
         ["front::is_channel", "isChannel", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
-        ["room::Client::join", "room.join", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+        ["room::Client::join", "room.Client.join", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
     ]),
     ("Writing a workflow", "workflows.md#writing-a-workflow", &[
         ["workflow::Run", "workflow.define", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],

@@ -764,6 +764,6 @@ Delivery is a fifth class since 0.7.0 (ADR 0040, section 13):
 `room/<its name>` and runs the rounds, relays and scaling. With
 `confirm: true` the room's pull flushes first and the pusher retries 50 ms
 later while the upload is pending. `Client.publish` pokes the pusher only
-when the room's answer asks for it; `broadcast.join` pokes the pusher. A
+when the room's answer asks for it; `Client.join` pokes the pusher. A
 room deployed with 0.6.0 moves its group to its pusher by itself (see the
 changelog).

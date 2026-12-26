@@ -33,7 +33,7 @@ function join(query: string): ActorResponse {
   const name = param(query, "room") ?? "r";
   const at = e !== undefined && n !== undefined ? { e: BigInt(e), n: BigInt(n) } : undefined;
   try {
-    return room.join(`room/${name}`, `directory/bg:${name}`, param(query, "c") ?? "", at);
+    return new room.Client(`room/${name}`).join(param(query, "directory") ?? `directory/bg:${name}`, param(query, "c") ?? "", at);
   } catch (e) {
     return { status: 503, body: (e as Error).message };
   }

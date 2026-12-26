@@ -1532,7 +1532,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `front::is_channel_handshake` | `isChannelHandshake` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
 | `front::accept_channels` | `acceptChannels` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
 | `front::is_channel` | `isChannel` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `room::Client::join` | `room.join` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `room::Client::join` | `room.Client.join` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
 
 ### Writing a workflow
 

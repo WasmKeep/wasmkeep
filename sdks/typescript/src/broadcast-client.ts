@@ -1,5 +1,5 @@
 import { Reader, Writer } from "./wire";
-import { call } from "./call";
+import { call, callKnown, oneOfMany } from "./call";
 import type { Position, Publish, History, Message } from "./broadcast-core";
 import { historyJSON } from "./room-history";
 const PREFIX = "/wasmkeep-room/v1/", enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -119,10 +119,36 @@ export class Client {
             return enc.encode(JSON.stringify(historyJSON(this.history(after, Math.min(limit, 256)))));
         throw Error(`room answered ${status}`);
     }
+    /** The answer that hands `client`'s WebSocket to the edge of the room that has it:
+     * return it from a front, to a request that `isWebSocket`. Authorize the client
+     * first, and give it a name: without one it throws. An empty room is created on
+     * its alarm, so a first join can be unavailable until that alarm runs; the
+     * reconnecting client retries. */
+    join(directory: string, client: string, after?: Position) {
+        named(client);
+        const p = point(client), lookup = { method: 'POST', path: '/wasmkeep-directory/v1/lookup', headers: [] as [
+                string,
+                string
+            ][], body: new Writer().u64(p).finish() };
+        // The poke goes to the pusher (section 13), which creates the group.
+        const results = calls.callMany([[directory, lookup], [this.pusher, { method: 'POST', path: POKE, headers: [], body: new Uint8Array() }]]);
+        let answer = oneOfMany(directory, results[0]);
+        if ('reply' in answer && answer.reply.status === 404)
+            answer = callKnown(directory, lookup.method, lookup.path, [], lookup.body);
+        if ('error' in answer)
+            throw Error(answer.error);
+        const { reply } = answer;
+        if (reply.status !== 200)
+            throw Error(`join lookup answered ${reply.status}`);
+        const r = new Reader(reply.body);
+        directoryNumber(r);
+        const entry = readEntry(r);
+        directoryEnd(r);
+        return joined(client, entry.target, after);
+    }
 }
 export { historyJSON } from "./room-history";
 import * as calls from 'wasmkeep:actor/calls@0.2.0';
-import * as actors from 'wasmkeep:actor/actors@0.2.0';
 import { point, readEntry, number as directoryNumber, end as directoryEnd } from './directory-state';
 import { encodeName, handOff } from './request';
 /** An edge takes a client without a name for one that has moved, and it would
@@ -131,29 +157,10 @@ function named(client: string) {
     if (client === '')
         throw Error('a client needs a name to join');
 }
-/** Authorize first, and give the client a name: without one it throws. An empty room is created on its alarm, so a first join
- * can be unavailable until that alarm runs; the reconnecting client retries. */
+/** @deprecated It is `new Client(room).join(directory, client, after)`, as in every
+ * SDK; this name goes in 0.21. */
 export function join(room: string, directory: string, client: string, after?: Position, pusher = pusherOf(room)) {
-    named(client);
-    const p = point(client), lookup = { method: 'POST', path: '/wasmkeep-directory/v1/lookup', headers: [] as [
-            string,
-            string
-        ][], body: new Writer().u64(p).finish() };
-    // The poke goes to the pusher (section 13), which creates the group.
-    const results = calls.callMany([[directory, lookup], [pusher, { method: 'POST', path: POKE, headers: [], body: new Uint8Array() }]]);
-    const first = results[0];
-    if (first.tag !== 'ok')
-        throw Error('join lookup failed');
-    let reply = first.val;
-    if (reply.status === 404)
-        reply = actors.call(directory, lookup);
-    if (reply.status !== 200)
-        throw Error(`join lookup answered ${reply.status}`);
-    const r = new Reader(reply.body);
-    directoryNumber(r);
-    const entry = readEntry(r);
-    directoryEnd(r);
-    return joined(client, entry.target, after);
+    return new Client(room, pusher).join(directory, client, after);
 }
 /** The answer that hands `client`'s socket to `target`, the edge of its point. */
 export function joined(client: string, target: string, after?: Position) {

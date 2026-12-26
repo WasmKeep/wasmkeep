@@ -51,7 +51,6 @@ impl std::io::Write for Log {
 /// all of it.
 struct Asked {
     addr: SocketAddr,
-    stops_at_an_error: bool,
     faults: Vec<String>,
 }
 
@@ -216,7 +215,6 @@ async fn script(lang: &str, front: &[u8]) {
     ));
     let mut asked = Asked {
         addr,
-        stops_at_an_error: lang == "Rust",
         faults: Vec::new(),
     };
     requests(&mut asked, &log).await;
@@ -289,13 +287,10 @@ async fn requests(asked: &mut Asked, log: &Log) {
     asked.check("/echo", (r.status, r.body.len()), (201, long.len()));
     asked.check("/echo type", r.head.contains("content-type: a/b"), true);
     // An error that the front does not catch: a 500 that says nothing of it, and
-    // the log has it. A Rust front stops at a panic, and the node answers.
-    let says = if asked.stops_at_an_error {
-        "internal server error\n"
-    } else {
-        "internal error\n"
-    };
-    asked.get("/fails", "", 500, says).await;
+    // the log has it. The text is the node's, which answers for a front that stopped.
+    asked
+        .get("/fails", "", 500, "internal server error\n")
+        .await;
     let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
     asked.check("/fails in the log", log.contains("sdk-test-secret"), true);
 }
@@ -419,6 +414,11 @@ async fn big_room(asked: &mut Asked) {
     };
     let ready: Value = serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
     asked.check("/join", ready["t"].as_str(), Some("ready"));
+    // Why the directory gave no answer, as every client says it.
+    let lost = "invalid address nowhere/x: no such actor class";
+    asked
+        .get("/join?room=new&c=a&directory=nowhere/x", "", 503, lost)
+        .await;
     // Without a name an edge would send it back for ever.
     let nameless = "a client needs a name to join";
     asked.get("/join?room=new&c=", "", 503, nameless).await;

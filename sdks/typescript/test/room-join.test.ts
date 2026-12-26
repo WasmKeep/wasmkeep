@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from '../src/broadcast-client';
+import { Client, join } from '../src/broadcast-client';
 import { define } from '../src/broadcast';
 import { definePusher } from '../src/broadcast-pusher';
 import { Writer } from '../src/wire';
@@ -18,13 +18,15 @@ test('join batches lookup and the pusher poke, ignores poke failure, retries mis
             return { status: 404, headers: [], body: new Uint8Array() };
         return { status: 200, headers: [], body: new Writer().u64(1).u64(0).u64(0).u64(0).bytes(new TextEncoder().encode('edge/r.e1')).u64(1).bytes(new Uint8Array()).finish() };
     });
-    const r = join('room/r', 'directory/bg:r', 'client&x', { e: 1n, n: 7n });
+    const r = new Client('room/r').join('directory/bg:r', 'client&x', { e: 1n, n: 7n });
     assert(typeof r === 'object' && !(r instanceof Uint8Array));
     assert.equal(r.status, 426);
     assert.equal(requests.length, 3);
     assert.equal(requests[1], 'pusher/r/wasmkeep-pusher/v1/poke');
     assert(JSON.stringify(r).includes('&e=1&n=7'));
     assert(JSON.stringify(r).includes('client%26x'));
+    // The old name, until 0.21.
+    assert.deepEqual(join('room/r', 'directory/bg:r', 'client&x', { e: 1n, n: 7n }), r);
 });
 const poke = (actor: ReturnType<typeof definePusher>, body: Uint8Array = new Uint8Array()) => {
     const r = actor.fetch!({ method: 'POST', path: '/wasmkeep-pusher/v1/poke', headers: { 'x-wasmkeep-caller': 'tenant/_front/main' }, bytes: () => body, text: () => '', json: <T>() => ({}) as T });
