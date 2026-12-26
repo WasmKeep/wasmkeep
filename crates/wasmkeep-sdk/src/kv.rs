@@ -1067,7 +1067,23 @@ pub mod shard {
             "INSERT OR IGNORE INTO wasmkeep_kv_meta (id, seq) VALUES (1, 0)",
             &[],
         )?;
+        crate::life::init(&mut crate::schema::Host).map_err(internal)?;
         Ok(())
+    }
+    fn internal(message: String) -> SqlError {
+        SqlError {
+            kind: crate::SqlErrorKind::Internal,
+            message,
+        }
+    }
+    /// Before a version is given: a store that was put back goes on from the clock.
+    fn counts_on() -> Result<(), Error> {
+        let raise = |db: &mut crate::schema::Host, version| {
+            let q = "UPDATE wasmkeep_kv_meta SET seq = max(seq, ?1) WHERE id = 1";
+            crate::schema::Sql::exec(db, q, &params![version])
+        };
+        let (db, own) = (&mut crate::schema::Host, crate::life::own());
+        crate::life::counts_on(db, "kv", own.as_deref(), now_ms(), raise).map_err(Error::Storage)
     }
 
     /// The tables of one layout: the fixed-count shard's, or a mapped
@@ -1162,6 +1178,9 @@ pub mod shard {
     /// before the write that uses it, so a write that then fails only skips
     /// a number.
     fn next_version(t: Table) -> Result<u64, Error> {
+        if !t.mapped {
+            counts_on()?;
+        }
         storage::exec(
             &format!("UPDATE {} SET seq = seq + 1 WHERE id = 1", t.meta),
             &[],
@@ -1453,6 +1472,8 @@ mod on_map;
 /// The mapped store's tables' form, for the schema module's tests.
 #[cfg(test)]
 pub(crate) use on_map::mapped::PATTERN as MAPPED_PATTERN;
+#[cfg(feature = "actor")]
+pub(crate) use on_map::past_the_clock;
 pub use on_map::{KvStore, MAX_MAPPED_VALUE, MappedShard, mapped};
 
 #[cfg(test)]

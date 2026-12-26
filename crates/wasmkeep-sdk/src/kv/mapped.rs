@@ -166,6 +166,17 @@ impl Store for KvStore {
             .unwrap_or_default()
     }
 
+    fn counted(&self, db: &mut dyn Db) -> Result<Option<u64>, crate::shard::Error> {
+        seq(db).map(Some)
+    }
+
+    fn count_from(&self, db: &mut dyn Db, version: u64) -> Result<(), crate::shard::Error> {
+        if seq(db)? < version {
+            at_least(db, version)?;
+        }
+        Ok(())
+    }
+
     fn expired(&self, row: &Row, now: u64) -> bool {
         decode_data(&row.data).is_ok_and(|d| d.2.is_some_and(|at| at <= now))
     }
@@ -317,13 +328,26 @@ impl Store for KvStore {
         let theirs = r
             .u64()
             .ok_or_else(|| crate::shard::Error::Invalid("a malformed seal".into()))?;
-        db.exec(
-            "UPDATE wasmkeep_shard_kv_meta SET seq = max(seq, ?1) WHERE id = 1",
-            &[i(theirs)],
-        )
-        .map_err(sql)?;
-        Ok(())
+        at_least(db, theirs)
     }
+}
+/// A shard that has rows from before again, by a restore or as an operator reopens them:
+/// it has given versions since that it no longer knows of. Its counter goes past the
+/// clock, which no counter reaches by counting. Nothing if its store is another one.
+pub(crate) fn past_the_clock(db: &mut dyn Db, now: u64) -> Result<(), crate::shard::Error> {
+    let q = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wasmkeep_shard_kv_meta'";
+    if db.query(q, &[]).map_err(sql)?.is_empty() {
+        return Ok(());
+    }
+    at_least(db, crate::life::clock(now))
+}
+fn at_least(db: &mut dyn Db, version: u64) -> Result<(), crate::shard::Error> {
+    db.exec(
+        "UPDATE wasmkeep_shard_kv_meta SET seq = max(seq, ?1) WHERE id = 1",
+        &[i(version)],
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 fn seq(db: &mut dyn Db) -> Result<u64, crate::shard::Error> {
     let rows = db

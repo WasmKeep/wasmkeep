@@ -6,6 +6,8 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Key-value stores and sharded maps: after `wasmkeep actor restore`, a store could give a version that a client already held to another value, so `compare_and_set` could overwrite something never seen. Rebuild classes that use it. Versions jump after a restore.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.19.2 (2026-12-25)

@@ -62,7 +62,11 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
   the same `n`, and changing it needs a migration, so pick it generously
   (shards cost nothing while idle).
 - **Versions** change on every write and are never reused within a shard,
-  even after a delete.
+  even after a delete, or after `wasmkeep actor restore`: a store that was
+  put back goes on from the clock, so its versions jump to about
+  1,770,000,000,000,000. Compare them, and do not count with them. A write
+  with `durable: false` that a node's death loses takes its version with it,
+  and that one can come again.
 - **Expiry**: an expired key reads as absent; the shard's alarm deletes it.
   A TTL header that is present but not a whole number of milliseconds
   that fits in 64 bits is answered `400`: the write is refused rather than

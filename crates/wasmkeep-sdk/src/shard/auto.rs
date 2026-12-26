@@ -1419,12 +1419,15 @@ pub(crate) fn aside<E: Env, S: Store>(
                 }
             };
             let (_, known) = super::node::ranges_in(env)?;
+            let now = env.now_ms();
             transaction(env, false, |db| {
                 let to = To::Served {
                     by: &word,
                     held: false,
                 };
                 lay(db, lo, hi, to, known.max(word.version))?;
+                // Another shard can have served these keys since.
+                crate::kv::past_the_clock(db, now)?;
                 coalesce(db)
             })?;
         }

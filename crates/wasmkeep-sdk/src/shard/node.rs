@@ -206,6 +206,18 @@ pub trait Store {
     fn content(&self, row: &Row) -> Vec<u8> {
         row.data.clone()
     }
+    /// The highest version that this shard has given, of any key; `None` (the default) if
+    /// the store counts none. A `repair` tells it to the shard that serves the same
+    /// keys from then on, which goes on from there ([`Self::count_from`]).
+    fn counted(&self, db: &mut dyn Db) -> Result<Option<u64>, Error> {
+        let _ = db;
+        Ok(None)
+    }
+    /// Gives no version up to `version` from now on: another shard has given it.
+    fn count_from(&self, db: &mut dyn Db, version: u64) -> Result<(), Error> {
+        let _ = (db, version);
+        Ok(())
+    }
     /// Whether the row's time to live has passed: it is gone, whoever keeps it.
     fn expired(&self, row: &Row, now: u64) -> bool {
         let _ = (row, now);
