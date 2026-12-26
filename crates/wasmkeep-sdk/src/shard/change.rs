@@ -1109,8 +1109,8 @@ fn reset_target<E: Env>(
     match answer {
         Ok((200, body)) if body == u64s(&[1]) => {}
         Ok((200, _)) => return Ok(Next::Yield),
-        Ok((409, body)) if is_open(&body) => return over(env, row, true, now),
-        Ok((409, body)) if is_ended(&body) => return over(env, row, false, now),
+        Ok((409, body)) if is_open(&body) => return over(env, row, Some(has_left(&body)), now),
+        Ok((409, body)) if is_ended(&body) => return over(env, row, None, now),
         _ => return failed(env, row, now),
     }
     row.have = Some(0);
@@ -1216,7 +1216,7 @@ fn progress<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, 
             Ok(Next::Continue)
         }
         // Ended there, while this source still copies: one was put back.
-        Ok((409, body)) if is_ended(&body) => over(env, row, false, now),
+        Ok((409, body)) if is_ended(&body) => over(env, row, None, now),
         _ => failed(env, row, now),
     }
 }
@@ -1623,6 +1623,43 @@ fn end_body(db: &mut dyn Db, row: &ChangeRow, op: u64, default: &str) -> Result<
     }
     Ok(w.finish())
 }
+/// What a target of 0.20 adds to a refusal, if it serves none of the range: it was put
+/// back, or a repair has set its rows aside. On this word alone a source serves again
+/// that the map names. One before 0.20 never says it, and may serve: put back on a node
+/// that does not tell it so, it goes on as it was. After the text that a source of 0.19
+/// looks for, so that one reads no more in it than before.
+const LEFT: &str = "; it serves none of that range";
+fn has_left(body: &[u8]) -> bool {
+    body.ends_with(LEFT.as_bytes()) || body.ends_with(format!("{LEFT}\n").as_bytes())
+}
+/// A source of 0.19 reads the start of a refusal, and one before 0.20 never says more.
+#[cfg(test)]
+#[test]
+fn a_target_that_serves_none_of_it_says_so_after_what_was_said_before() {
+    for text in [
+        "open: an opened range is never dropped",
+        "stale: that change has ended here",
+        "other: the range was opened from another copy",
+    ] {
+        let (plain, left) = (format!("{text}\n"), format!("{text}{LEFT}\n"));
+        assert!(!has_left(plain.as_bytes()) && has_left(left.as_bytes()));
+        for body in [plain.as_bytes(), left.as_bytes()] {
+            let is = [is_open(body), is_ended(body), is_other(body)];
+            assert_eq!(is.iter().filter(|b| **b).count(), 1, "{text}");
+        }
+    }
+}
+/// `text`, and whether this shard serves none of `[lo, hi)`.
+fn refusal(
+    db: &mut dyn Db,
+    text: &str,
+    (lo, hi): (u64, Option<u64>),
+) -> Result<(u16, Vec<u8>), Error> {
+    let over = |r: &Range| r.hi.is_none_or(|h| lo < h) && hi.is_none_or(|h| r.lo < h);
+    let serves = |r: &Range| r.state == State::Serving && over(r);
+    let left = !ranges_in(db)?.0.iter().any(serves);
+    text_answer(409, &format!("{text}{}", if left { LEFT } else { "" }))
+}
 /// Whether a target refuses a `reset` or a `drop` because it opened the
 /// range: it serves it, or did when it answered this call.
 fn is_open(body: &[u8]) -> bool {
@@ -1678,7 +1715,8 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
             save(env, row)?;
             Ok(Next::Continue)
         }
-        Opens::NotNamed => given_back(env, row, now),
+        // It holds a copy that it has not opened.
+        Opens::NotNamed => given_back(env, row, true, now),
         // The target was put back before its seal, or before its first
         // page: section 9's guard.
         Opens::Refused(body)
@@ -1686,16 +1724,25 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
         {
             reset_target(env, row, now, None)
         }
-        Opens::Refused(body) if is_ended(&body) || is_other(&body) => given_back(env, row, now),
+        Opens::Refused(body) if is_ended(&body) || is_other(&body) => {
+            given_back(env, row, has_left(&body), now)
+        }
         Opens::Refused(_) => failed(env, row, now),
     }
 }
 /// The target of a change past its commit does not open: the map does not name it, or it
 /// has ended the change, or has opened from another copy. One of them was put back. The
-/// source has deleted nothing yet. If the map gives all of the range to it, the
-/// change is cancelled and the range serves again; else its rows go aside, and it ends.
-fn given_back<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+/// source has deleted nothing yet. If the map gives all of the range to it, and the target
+/// itself says that it does not serve it (`left`), the change is cancelled and the range
+/// serves again; else its rows go aside, and it ends.
+fn given_back<E: Env>(
+    env: &mut E,
+    row: &mut ChangeRow,
+    left: bool,
+    now: u64,
+) -> Result<Next, Error> {
     match ask(env, row.lo, row.hi)? {
+        Says::Mine(_) if !left => set_aside(env, row),
         Says::Mine(_) => {
             cancel_closed(env, row, now, "the map gave the range back")?;
             Ok(Next::Continue)
@@ -1712,9 +1759,10 @@ fn given_back<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next
 ///
 /// This is the step that can delete the only copy, so a row goes on
 /// first-hand word only. Each batch first sends `open` again, and goes only
-/// on `200`: the target holds, open and in its bucket, the range it opened
-/// from the very copy this source sent, named by its op, its range, its
-/// round and the id of its last page. No other answer deletes a row:
+/// on `200`: the target has opened the range from the very copy this source sent, named
+/// by its op, its range, its round and the id of its last page, and holds those rows in
+/// its bucket. It serves them, or was put back to when it did and keeps them aside until
+/// it has the map's word. No other answer deletes a row:
 ///
 /// - `stale: that change has ended here`: a `done` ends a change only after
 ///   its source has cleaned. To a source that has not, it says that one of
@@ -1946,7 +1994,15 @@ fn given_away<E: Env>(env: &mut E, row: &mut ChangeRow) -> Result<bool, Error> {
 }
 /// The target ended the change, or opened the range (`opened`), and this
 /// source neither copies nor cleans any more.
-fn over<E: Env>(env: &mut E, row: &mut ChangeRow, opened: bool, now: u64) -> Result<Next, Error> {
+///
+/// `target`: it has opened the range, and whether it says that it serves none of it.
+fn over<E: Env>(
+    env: &mut E,
+    row: &mut ChangeRow,
+    target: Option<bool>,
+    now: u64,
+) -> Result<Next, Error> {
+    let (opened, left) = (target.is_some(), target == Some(true));
     // A cancel whose range the map has not given back yet is fenced too.
     let closed = |r: &Range| r.lo == row.lo && r.state == State::Closed;
     let fenced = match row.step {
@@ -1970,9 +2026,15 @@ fn over<E: Env>(env: &mut E, row: &mut ChangeRow, opened: bool, now: u64) -> Res
         // deletes nothing, so nothing hangs on which round was opened.
         _ if opened && fenced => {
             if given_away(env, row)? {
-                set_aside(env, row)
-            } else {
-                failed(env, row, now)
+                return set_aside(env, row);
+            }
+            // Or it gives all of it to this one again: the directory was put back too. The
+            // cancel ends here if the target says that it does not serve the range, and
+            // leaves its row to a repair. That the map names this one is not enough: a
+            // target that was put back on an older node can have come to serve since.
+            match (row.step, ask(env, row.lo, row.hi)?) {
+                (Step::Cancelling, Says::Mine(_)) if left => cancelled(env, row, now),
+                _ => failed(env, row, now),
             }
         }
         _ => failed(env, row, now),
@@ -1990,9 +2052,9 @@ fn drop_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Nex
         Ok((200, body)) if body == u64s(&[1]) => cancelled(env, row, now),
         // It had ended there before: by this cancel, whose answer was lost,
         // or long ago, and this source was put back into it. The map tells.
-        Ok((200, body)) if body == u64s(&[1, 1]) => over(env, row, false, now),
+        Ok((200, body)) if body == u64s(&[1, 1]) => over(env, row, None, now),
         Ok((200, _)) => Ok(Next::Yield),
-        Ok((409, body)) if is_open(&body) => over(env, row, true, now),
+        Ok((409, body)) if is_open(&body) => over(env, row, Some(has_left(&body)), now),
         _ => failed(env, row, now),
     }
 }
@@ -2686,7 +2748,13 @@ fn target_open<E: Env>(
     };
     let mut row = match target_row(env, caller, op)? {
         Ok(Some(row)) => row,
-        Ok(None) => return text_answer(409, "stale: that change has ended here"),
+        Ok(None) => {
+            let text = "stale: that change has ended here";
+            return match &copy {
+                Some((lo, hi, _)) => refusal(env, text, (*lo, *hi)),
+                None => text_answer(409, text),
+            };
+        }
         Err((404, _)) => return text_answer(409, "stale: no such change here"),
         Err(e) => return Ok(e),
     };
@@ -2694,7 +2762,8 @@ fn target_open<E: Env>(
         row.sealed == round && row.lo == *lo && row.hi == *hi && row.last_id == *id
     });
     if row.step == Step::Open && !that_copy {
-        return text_answer(409, "other: the range was opened from another copy");
+        let text = "other: the range was opened from another copy";
+        return refusal(env, text, (row.lo, row.hi));
     }
     if row.step == Step::Incoming {
         if row.sealed == 0 || row.sealed != round || older_round(row.round, Some(round)) {
@@ -2799,7 +2868,8 @@ fn target_drop<E: Env, S: Store>(
         Err(e) => return Ok(e),
     };
     if row.as_ref().is_some_and(|r| r.step == Step::Open) {
-        return text_answer(409, "open: an opened range is never dropped");
+        let span = row.as_ref().map_or((0, None), |r| (r.lo, r.hi));
+        return refusal(env, "open: an opened range is never dropped", span);
     }
     let done = transaction(env, false, |db| {
         if let Some(row) = &mut row {
@@ -2858,7 +2928,8 @@ fn target_reset<E: Env, S: Store>(
     };
     if let Some(mut row) = row {
         if row.step == Step::Open {
-            return text_answer(409, "open: an opened range is never reset");
+            let span = (row.lo, row.hi);
+            return refusal(env, "open: an opened range is never reset", span);
         }
         let named = token.as_ref().is_some_and(|t| *t == row.copy.token);
         // Only a call that names this very copy empties it: one from before

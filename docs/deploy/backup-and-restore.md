@@ -974,6 +974,7 @@ that is a fault in WasmKeep:** keep the map held and report it, with the output 
 | the keeper, to before the map was set up | `unconfirmed` | `Admin::setup(1)`, which makes it again and leaves the map as it is, then `repair` |
 | the directory, to before a split or a merge | `unconfirmed`, `unnamed N RANGE` | **put it forward again.** The advice gives the command and the moment. Nothing is wrong with the shards, and a `repair` now takes their ranges out of service |
 | a shard, to before it was given a range | `none RANGE` or `lost ...`, and mostly `aside` | the shard's older rows are no use. The advice names the shard and the moment to put it back to |
+| a shard on a node, or with an SDK, from before 0.19 | `unnamed N RANGE`, `change ...` | it does not know that it was put back, and serves. `repair` sets those rows aside, once you have accepted the list |
 | a shard that was in a split or a merge then | `waits N RANGE`, `change ...`, `blocked ...` | the change ends by itself after the lift, or once the rows aside are cleared |
 
 **If `repair` stops with a list** (`newer` of its answer), it has changed nothing. Those

@@ -338,6 +338,13 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         const awaited = views.some(v => !!v.change && v.change.source && v.change.peer === names.shard(n));
         // The target holds a copy of this op it has not opened (#835).
         const copy = tc?.step === 'incoming';
+        // Its cancel goes on once the target has dropped its copy, and one that has opened
+        // refuses. The map gives the range to this source: the target's rows go aside, and
+        // that ends the change there.
+        if (t !== undefined && keepsOpen(names, report, n, map)) {
+            steps.push({ kind: 'aside', shard: t, lo: c.lo, hi: c.hi, op });
+            return;
+        }
         let how: Adopt | undefined;
         // Taken on by a repair before, and waiting for the rows aside: there is no step
         // for it, and the operator has one.
@@ -809,6 +816,15 @@ export interface RepairIo<R extends Checked> {
     /** The keeper keeps what the operator accepted. */
     accept?(list: Newer[]): void;
 }
+/** Whether shard `n` cancels a change whose target has opened the range and serves it,
+ * though the map gives all of it to `n`. */
+function keepsOpen(names: Names, report: Checked, n: bigint, map: Map): boolean {
+    const c = report.shards[Number(n)]?.change, t = c && names.shardNumber(c.peer), v = t === undefined ? undefined : report.shards[Number(t)], row = v?.change;
+    if (!c?.source || c.step !== 'cancelling' || !row || row.source || row.op !== c.op || row.step !== 'open')
+        return false;
+    return map.entries.every(e => !overlaps([e.lo, e.hi], [c.lo, c.hi]) || e.target === names.shard(n))
+        && v!.ranges.some(r => r.state === 'serving' && overlaps([r.lo, r.hi], [c.lo, c.hi]));
+}
 /** Whether a change the repair started or took over is still running: a
  * source's change of the kind `move`. */
 function repairing(r: Checked): boolean { return r.shards.some(v => !!v?.change && v.change.source && v.change.kind === 'move'); }
@@ -913,7 +929,9 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
         // Not yet while the keeper has still to take that change over: it was in an
         // older one, which this repair has ended since.
         const foreign = !!report.keeper?.sdk && has('blocked') && has('ungranted');
-        if (repairing(report) && !report.keeper?.unconfirmed && !foreign) {
+        // Nor on a cancel whose target serves the range still: the plan has a step for that.
+        const map = report.map, refused = !!map && report.shards.some((_, n) => keepsOpen(names, report, BigInt(n), map));
+        if (repairing(report) && !report.keeper?.unconfirmed && !foreign && !refused) {
             if (has('blocked')) {
                 // No wait brings it on. What else there is to do is done, and then it ends.
                 let more = false;
