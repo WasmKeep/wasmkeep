@@ -236,6 +236,8 @@ pub struct AppRef {
     /// The minor version this writer acts as, when it is not this build's
     /// ([`AppRef::as_version`]).
     writer: Option<wasmkeep_cluster::app_format::floor::Minor>,
+    /// See [`AppRef::that_will_record_heads`].
+    will_record_heads: bool,
     /// What a collection and [`AppRef::recreate`] send their deletes through
     /// ([`AppRef::with_collector_store`]): `store` unless set.
     deletes: Arc<dyn ObjectStore>,
@@ -261,6 +263,38 @@ pub async fn announce_change(
 ) -> Result<(), object_store::Error> {
     let body = wasmkeep_cluster::app_changed::body(&wasmkeep_cluster::control::new_request_id());
     write_marker(store, prefix, (tenant, app), body).await
+}
+
+/// Enables the recorded-head format at `key` ([`wasmkeep_cluster::app_format::key_of`]),
+/// create-only; `Ok(false)` if it was already enabled. Anything else there is an error, never
+/// overwritten. That no node of the app is live, nor what one sent still on its way, is the
+/// caller's to see to (ADR 0035, section 5).
+///
+/// # Errors
+/// The bucket's, or something else is there.
+pub async fn enable_recorded_head(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+) -> Result<bool, DeployError> {
+    use wasmkeep_cluster::app_format::{AppFormat, ENABLED_BODY, decode};
+    let path = StorePath::from(key);
+    let options = object_store::PutOptions {
+        mode: object_store::PutMode::Create,
+        ..object_store::PutOptions::default()
+    };
+    let put = store.put_opts(&path, ENABLED_BODY.to_vec().into(), options);
+    let created = match put.await {
+        Ok(_) => true,
+        Err(object_store::Error::AlreadyExists { .. }) => false,
+        Err(e) => return Err(bucket(e)),
+    };
+    let body = store.get(&path).await.map_err(bucket)?;
+    let body = body.bytes().await.map_err(bucket)?;
+    if decode(Some(&body)) != Ok(AppFormat::RecordedHead) {
+        let why = format!("something else is at {key}; nothing overwritten");
+        return Err(DeployError::Refused(why));
+    }
+    Ok(created)
 }
 
 /// Writes the app's change marker with a `body` that is another than the last.
@@ -337,6 +371,7 @@ impl AppRef {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
             writer: None,
+            will_record_heads: false,
         }
     }
 
@@ -360,6 +395,15 @@ impl AppRef {
     #[must_use]
     pub fn as_version(mut self, minor: wasmkeep_cluster::app_format::floor::Minor) -> Self {
         self.writer = Some(minor);
+        self
+    }
+
+    /// The same app, of which the caller enables the recorded-head format before a node
+    /// may start ([`enable_recorded_head`]): a restore of an app that had it, into a place
+    /// where it is new. What a version needs of the app is judged as if it had it already.
+    #[must_use]
+    pub const fn that_will_record_heads(mut self) -> Self {
+        self.will_record_heads = true;
         self
     }
 

@@ -10,6 +10,8 @@
 use object_store::ObjectStoreExt as _;
 use wasmkeep_cluster::app_format::{self, AppFormat};
 
+use wasmkeep_server::apps::enable_recorded_head;
+
 use crate::AppFormatArgs;
 
 /// `wasmkeep app format`.
@@ -75,7 +77,7 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     wasmkeep_cluster::upgrade::this_minor()
         .and_then(|this| readers.settings_writer(this))
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
-    rt.block_on(write_enabled(&store, &key))
+    rt.block_on(enable_recorded_head(&store, &key))
         .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e}"))?;
     println!(
         "{tenant}/{app}: the recorded-head format is enabled, for good. Start only nodes of \
@@ -83,36 +85,6 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
          too before it starts."
     );
     Ok(())
-}
-
-/// Writes the enabled setting at `key`, create-only; `Ok(false)` if it was
-/// already enabled. Anything else there is an error, never overwritten.
-pub(crate) async fn write_enabled(
-    store: &std::sync::Arc<dyn object_store::ObjectStore>,
-    key: &str,
-) -> anyhow::Result<bool> {
-    let path = object_store::path::Path::from(key);
-    let put = store
-        .put_opts(
-            &path,
-            app_format::ENABLED_BODY.to_vec().into(),
-            object_store::PutOptions {
-                mode: object_store::PutMode::Create,
-                ..object_store::PutOptions::default()
-            },
-        )
-        .await;
-    let created = match put {
-        Ok(_) => true,
-        Err(object_store::Error::AlreadyExists { .. }) => false,
-        Err(e) => return Err(e.into()),
-    };
-    let body = store.get(&path).await?.bytes().await?;
-    anyhow::ensure!(
-        app_format::decode(Some(&body)) == Ok(AppFormat::RecordedHead),
-        "something else is at {key}; nothing overwritten"
-    );
-    Ok(created)
 }
 
 /// Whether the app may switch to the recorded-head format now (ADR 0035,
@@ -223,15 +195,15 @@ mod tests {
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::new(object_store::memory::InMemory::new());
         let key = "formats/t/a/recorded-head";
-        assert!(rt.block_on(write_enabled(&store, key)).unwrap());
-        assert!(!rt.block_on(write_enabled(&store, key)).unwrap());
+        assert!(rt.block_on(enable_recorded_head(&store, key)).unwrap());
+        assert!(!rt.block_on(enable_recorded_head(&store, key)).unwrap());
         let other = "formats/t/b/recorded-head";
         rt.block_on(store.put(
             &object_store::path::Path::from(other),
             b"junk".to_vec().into(),
         ))
         .unwrap();
-        assert!(rt.block_on(write_enabled(&store, other)).is_err());
+        assert!(rt.block_on(enable_recorded_head(&store, other)).is_err());
         let body = rt
             .block_on(async {
                 store

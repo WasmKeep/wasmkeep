@@ -448,8 +448,9 @@ fn was_restored(args: &WasRestoredArgs) -> anyhow::Result<()> {
     }
     rt.block_on(operator.was_restored())?;
     println!(
-        "The nodes take them now, as any actor that they seal again: `wasmkeep cluster status` \
-         says how far they are. Then run the --finish again."
+        "{} actor(s) are had back. The nodes take them now, as any that they seal again: \
+         `wasmkeep cluster status` says how far they are. Then run the --finish again.",
+        found.actors
     );
     Ok(())
 }

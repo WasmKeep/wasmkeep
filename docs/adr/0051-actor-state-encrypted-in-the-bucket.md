@@ -839,6 +839,12 @@ hand; what is stored has what that needs (section 2).
      nothing to see it by: an encrypted app has its floor at the release that encrypts, and
      every version that restores a whole app refuses below that floor, before it writes.
 
+   **`backup restore` into a place where the app is new enables the recorded-head format**,
+   if the run is encrypted: `state seal` refuses an app without it, and a run does not say
+   what it had, but it cannot have been encrypted otherwise. After the quiet wait and before
+   any history, by the same create-only write as `app format --enable`, on a resume too. A
+   setting there that this version cannot read ends the restore before it writes.
+
    **What it cannot do** is counted as `stuck`: an actor that does not restore, and what is
    said above. Such an
    actor is remembered, and tried again after a day or when its history has changed: each

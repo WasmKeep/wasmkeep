@@ -393,7 +393,11 @@ impl AppRef {
         if manifest.peer_held.is_empty() {
             return Ok(None);
         }
-        self.ownership_format().await.map(Some)
+        let format = self.ownership_format().await?;
+        Ok(Some(match format {
+            Ok(AppFormat::Version1) if self.will_record_heads => Ok(AppFormat::RecordedHead),
+            format => format,
+        }))
     }
 
     /// The app's ownership-format setting (ADR 0035, section 5).

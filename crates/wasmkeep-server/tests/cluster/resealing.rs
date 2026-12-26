@@ -415,15 +415,29 @@ async fn a_removed_actor_is_not_brought_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_restored_by_an_older_version_is_sealed_once_somebody_says_so() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // Two that ran since, by names that the keys spell otherwise: they have their records.
+    let format = StorePath::from(wasmkeep_cluster::app_format::key("", "default", "default"));
+    let enabled = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+    store.put(&format, enabled.into()).await.unwrap();
+    let earlier = tempfile::tempdir().unwrap();
+    let before = node("before", &earlier, &store, Duration::from_secs(30), |_| {}).await;
+    let ran = ["Room%201".to_owned(), "Room-".repeat(48)];
+    for name in &ran {
+        ask(&before, "POST", &format!("/actor/t/{name}/durable")).await;
+    }
+    drop(before);
+    after_stopped(earlier.path()).await;
+    let owners = StorePath::from(bare().bucket_base(Family::Owners));
+    let kept: Vec<_> = store.list(Some(&owners)).try_collect().await.unwrap();
+    assert_eq!(kept.len(), ran.len());
     let (key, keys) = sealed_since(&store).await;
     let of = generation(&store, "default", "t/x").await;
     raise_floor(&store, of + 1).await;
-    let owners = StorePath::from(bare().bucket_base(Family::Owners));
-    let records: Vec<_> = store.list(Some(&owners)).try_collect().await.unwrap();
+    let mut records: Vec<_> = store.list(Some(&owners)).try_collect().await.unwrap();
+    records.retain(|record| kept.iter().all(|k| k.location != record.location));
     for record in &records {
         store.delete(&record.location).await.unwrap();
     }
-    let was = keys.history(None).await.unwrap();
     let data = tempfile::tempdir().unwrap();
     let adjust = resealing(&key);
     let node = node("a", &data, &store, Duration::from_secs(1), |config| {
@@ -436,11 +450,9 @@ async fn an_app_restored_by_an_older_version_is_sealed_once_somebody_says_so() {
         said(&store, "a").await.and_then(|said| said.stuck) == Some(all)
     })
     .await;
-    assert_eq!(
-        keys.history(None).await.unwrap(),
-        was,
-        "nothing was touched"
-    );
+    for record in &records {
+        assert!(store.head(&record.location).await.is_err(), "not touched");
+    }
 
     let operator = operator(&store);
     let secrets = [key];
