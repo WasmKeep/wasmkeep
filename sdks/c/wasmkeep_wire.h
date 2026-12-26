@@ -36,6 +36,8 @@ typedef struct wk_writer {
   size_t cap;
 } wk_writer;
 
+/* Room for `more` bytes past len. */
+void wk_reserve(wk_writer *w, size_t more);
 void wk_write_u64(wk_writer *w, uint64_t v);
 void wk_write_bytes(wk_writer *w, const void *p, size_t len);
 
@@ -60,6 +62,12 @@ char *wk_hex(char *out, const void *p, size_t len);
 
 /* A malloc'd copy of `len` bytes, NUL-terminated (not counted). */
 wk_bytes wk_bytes_dup(const void *p, size_t len);
+
+/* An answer's body for an error's text: trimmed, at most 400 bytes. */
+wk_bytes wk_trimmed(wk_bytes body);
+/* The bytes as text, each invalid byte as U+FFFD (Go's strings.ToValidUTF8,
+ * as the other SDKs show an answer), at most 400 bytes of it. */
+void wk_lossy(char *out, size_t size, const void *p, size_t len);
 
 /* Byte-wise order, as Rust sorts Vec<u8>. */
 int wk_bytes_compare(wk_bytes a, wk_bytes b);
@@ -196,6 +204,15 @@ typedef struct wk_shard_boundary_step {
  * if none). */
 bool wk_shard_next_boundary_step(const wk_directory_map *m, const char *last_source, const char *last_target,
                                  uint64_t lo, uint64_t at, wk_shard_boundary_step *out, wk_shard_error *err);
+
+/* ---------------------- a database kept by one actor (wasmkeep_db.c) */
+
+/* The request body for `statements`. */
+void wk_db_encode_request(wk_writer *w, const wk_db_statement *statements, size_t count);
+/* What a database's answer to `statements` says: wk_db_batch's results. Sets
+ * only what err (not NULL) has for the kind. */
+bool wk_db_decode_reply(uint16_t status, wk_bytes body, const wk_db_statement *statements, size_t count,
+                        wk_db_outcome *out, wk_db_error *err);
 
 /* ------------------------------------------- shared by the clients */
 

@@ -70,6 +70,7 @@ of 0.57 MB, measured with huge pages on).
 | `wk.selfAddress()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `wk.setHeader(&response, name, value)` | Adds a header to a response |
 | `wk.blobs`: `put`, `get`, `head`, `delete`, `list`, `listAll`, `openRead`, `openWrite`, `linkDownload`, `linkUpload` | [Files](../../docs/files.md); `error.Conflict`, `error.Unavailable`, ... |
+| `wk.db.Client`: `query`, `exec`, `batch`, `read` | The client of a [database kept by one actor](../../docs/database.md): SQL that another actor runs; `error.Sql`, `error.Call`, ... and `wk.db.lastError()`. Add the C SDK's `wasmkeep_db.c` to the build |
 | `wk.pg`: `query`, `exec`, `batch`, `begin` (a `Transaction`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app; `error.Sql`, `error.Timeout`, ... and `wk.pg.lastFailure()`, with the SQLSTATE and if a retry is safe. Add the C SDK's `wasmkeep_connect.c` to the build |
 | `wk.mysql`: `query`, `exec`, `batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk.mysql.lastFailure()` has the error number |
 | `wk.redis`: `command`, `pipeline`, `atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `Reply`, whose `value()` has `text`, `int`, `at`, ... |
