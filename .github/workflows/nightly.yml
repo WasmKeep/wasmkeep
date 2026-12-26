@@ -82,6 +82,51 @@ jobs:
         env:
           TAG: ${{ matrix.tag }}
 
+  # The cluster suites and the unit tests as the version after the next. CI runs
+  # them as the next on every push, and the commit that releases it is the first
+  # whose next is the one after: a floor or a version written into a test would
+  # turn that commit red.
+  after-next:
+    name: cluster suites as the version after the next (${{ matrix.shard }}/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: after-next
+          save-if: ${{ matrix.shard == 1 }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - name: TypeScript SDK dependencies (fronts built by server tests)
+        working-directory: sdks/typescript
+        run: npm ci
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
+        run: |
+          # Those that these suites use, a third of all.
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests" --for \
+            crates/wasmkeep-server/tests/cluster crates/wasmkeep-server/src crates/wasmkeep-cli/src
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
+      - name: Network namespaces without privileges (tests/support/namespace.rs)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: ./scripts/next-release-suites.sh --no-fail-fast --partition hash:${{ matrix.shard }}/6
+        env:
+          NEXT_RELEASE_VERSION: after-next
+
   # The tutorials run as written (scripts/test-tutorials.sh): three nodes
   # against moto, a kill -9, a drain; the first hour and one server too, from
   # files packed as a release has them. Minutes of real time, so not on pull

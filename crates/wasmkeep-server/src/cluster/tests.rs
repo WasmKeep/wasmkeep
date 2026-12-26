@@ -4308,10 +4308,12 @@ async fn old_format_heartbeat(store: &Arc<dyn ObjectStore>, at: u64) {
     // An unreadable peer counts as registered for the floor check too.
     // Finalize the app so this test reaches the skew observation window.
     use wasmkeep_cluster::app_format::floor;
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    let before = this.previous().unwrap().max(floor::OLDEST);
     store
         .put(
             &StorePath::from(floor::key("", "t", "default")),
-            floor::encode(floor::OLDEST).into(),
+            floor::encode(before).into(),
         )
         .await
         .unwrap();

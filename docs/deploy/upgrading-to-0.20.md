@@ -21,7 +21,7 @@ Your components run on 0.20 as they are. What changes in your code when you buil
 | [`cluster status`](#while-both-versions-run) | It shows six words at most for a node, not all | A script looks for one, such as `restore-wait` |
 | `cluster upgrade status --json` | `too_old` in place of `markers` | A script reads it |
 | Alerts and dashboards | `wasmkeep_node_lease_removals_total` has no `outcome="blocked"`; [the reason](../monitoring.md) for an app that a node may not serve has another text | You match one of them |
-| [The hold of a sharded map](backup-and-restore.md#a-sharded-key-value-store-hold-then-check) (preview) | A deploy with the `wasmkeep` of 0.20 lifts it only with `--lift-hold`. One of 0.19 still lifts it by leaving it out | An app has a map. Upgrade no node while one is held |
+| [The hold of a sharded map](backup-and-restore.md#a-sharded-key-value-store-hold-then-check) (preview) | A deploy with the `wasmkeep` of 0.20 lifts it only with `--lift-hold`. One of 0.19 still lifts it by leaving it out, and one of 0.20.0 opens each map that the value names no more | An app has a map. Upgrade no node while one is held |
 | [The operator of a sharded map](../kv-and-queues.md#the-operator-of-a-map) (preview) | Go, Python, C and Zig have no `repair` of their own any more. It has to be there before a restore | An app has a map. Deploy it with the map |
 | A restore of the whole app | Each actor notices it, if both the command and the nodes are of 0.20 | You restore apps whose actors count something: do it after step 6 |
 

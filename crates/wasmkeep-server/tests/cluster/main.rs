@@ -44,7 +44,7 @@ async fn holder(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option
 }
 
 /// Gives app `tenant/app` the generation floor `markers none` (ADR 0045) and,
-/// without one, the oldest upgrade floor (ADR 0043, section 5), as an app that
+/// without one, the upgrade floor of the version before ([`floor_before`]), as an app that
 /// ran and was finalized: for a test that puts state under an app, or a node,
 /// before a node of this version starts in it.
 pub(crate) async fn markers_cleaned(store: &Arc<dyn ObjectStore>, tenant: &str, app: &str) {
@@ -61,12 +61,21 @@ pub(crate) async fn markers_cleaned(store: &Arc<dyn ObjectStore>, tenant: &str, 
     finalized(store, tenant, app).await;
 }
 
+/// The upgrade floor of an app that the version before this one finalized: the lowest
+/// that a node of this version starts on beside another. From the version, never a
+/// literal: the suites also run as the next versions (scripts/next-release-suites.sh).
+pub(crate) fn floor_before() -> wasmkeep_cluster::app_format::floor::Minor {
+    use wasmkeep_cluster::app_format::floor::OLDEST;
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    this.previous().map_or(OLDEST, |before| before.max(OLDEST))
+}
+
 /// The upgrade floor alone.
 pub(crate) async fn finalized(store: &Arc<dyn ObjectStore>, tenant: &str, app: &str) {
     use wasmkeep_cluster::app_format::floor;
     let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(store), "");
     let key = floor::relative_key(tenant, app);
-    floor::raise(&bucket, &key, floor::OLDEST).await.unwrap();
+    floor::raise(&bucket, &key, floor_before()).await.unwrap();
 }
 
 /// The folder, relative to a node's data directory, of the databases of

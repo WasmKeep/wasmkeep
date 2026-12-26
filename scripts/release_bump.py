@@ -12,6 +12,12 @@
         not built (check_promises below). The Cargo.lock files are cargo's
         (`cargo update --workspace`, run by release.sh).
 
+    python3 -I scripts/release_bump.py try-next
+        The next minor version in Cargo.toml and the SDKs' manifests of this
+        checkout, and nothing else: no changelog, no docs, never committed.
+        The nightly then runs what names a version that no registry has yet,
+        as it is on a release commit. Prints the version.
+
     python3 -I scripts/release_bump.py check-locks <old> <new> <lockfile>...
         Each lockfile against its copy at HEAD: the only lines that may
         differ are the `version` lines of WasmKeep's own packages (a
@@ -371,8 +377,9 @@ def tracked(root, *patterns):
     return [path for path in out.split('\0') if path]
 
 
-def planned(read, files, old, new, date):
-    """Every file the bump from old to new changes, as {path: new text}:
+def versions(read, files, old, new):
+    """The version itself, from old to new, in Cargo.toml and every SDK's own
+    files: ({path: new text}, edit(path, change) for more of them).
     `read(path)` gives a file's text, `files` the tracked paths."""
     parse_version(old)
     check_order(old, new)
@@ -405,6 +412,13 @@ def planned(read, files, old, new, date):
             edit(path, lambda t, keys=keys: set_json(t, keys, old, new))
     path, pattern = PYTHON_VERSION
     edit(path, lambda t: set_line(t, pattern, old, new, '__version__'))
+    return edits, edit
+
+
+def planned(read, files, old, new, date):
+    """Every file the bump from old to new changes, as {path: new text}
+    (`versions`, and the changelog and the docs)."""
+    edits, edit = versions(read, files, old, new)
     pages = []
     edit('CHANGELOG.md', lambda t: bump_index(t, new, date))
     breaks = what_breaks(unreleased_entry(read('CHANGELOG.md'))[2])
@@ -431,6 +445,19 @@ def bump(root, old, new, date):
     for path, text in edits.items():
         (root / path).write_text(text)
     return sorted(edits)
+
+
+def try_next(root):
+    """Writes the next minor version, and nothing else of a release; returns it."""
+    def read(path):
+        return (root / path).read_text()
+
+    old = tomllib.loads(read('Cargo.toml'))['workspace']['package']['version']
+    major, minor, _ = parse_version(old)
+    new = f'{major}.{minor + 1}.0'
+    for path, text in versions(read, tracked(root), old, new)[0].items():
+        (root / path).write_text(text)
+    return new
 
 
 def covered_transition(read_parent, old, new):
@@ -670,6 +697,9 @@ def main(argv):
         datetime.date.fromisoformat(date)
         for path in bump(ROOT, old, new, date):
             print(f'bumped {path}')
+        return 0
+    if argv == ['try-next']:
+        print(try_next(ROOT))
         return 0
     if len(argv) >= 3 and argv[0] == 'check-locks':
         old, new = argv[1:3]

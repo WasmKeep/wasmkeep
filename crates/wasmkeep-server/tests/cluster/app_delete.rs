@@ -358,6 +358,10 @@ async fn an_app_too_old_to_start_is_deleted_and_created_again() {
             floor::encode(floor::OLDEST),
             "{left:?} {leases}"
         );
+        // In 0.21 a node will not start on that floor beside the leases that are left:
+        // `recreate` has to raise it to the version before its own (apps.rs). Until then
+        // this test does it. In 0.20 it changes nothing.
+        finalized(&store, TENANT, APP).await;
         // Nobody writes a floor twice, nor lowers one.
         assert!(!app.recreate(Duration::ZERO).await.unwrap());
         deploy(&store).await.unwrap();

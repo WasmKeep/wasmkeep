@@ -420,6 +420,13 @@ format the release turns on is in force there, as it will be on the
 release's pull request. A test that fails only there blocks the release:
 fix it on `main` first.
 
+The commit of a minor release is the first whose version is ahead of every
+registry, and the first whose next release is the version after it. The
+nightly runs both before: the suites with `NEXT_RELEASE_VERSION=after-next`
+(`nightly.yml`), and the projects that `wasmkeep new` writes at the next
+version (CI's schedule, `release_bump.py try-next`). Look at the last nightly
+before you prepare a minor release.
+
 Four paths of the upgrade have checks of their own, each failing when it
 could not be brought about:
 
