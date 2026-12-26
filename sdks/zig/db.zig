@@ -1,11 +1,13 @@
 //! The client of a database kept by one actor (ADR 0029), over the C SDK's
 //! (`wasmkeep_db.h`: add `wasmkeep_db.c` to the build): an actor whose SQLite
 //! database holds an app's tables, one writer, which runs the SQL that the
-//! app's other actors send it. The class that owns the tables is in Rust or
-//! TypeScript (examples/db, examples/ts-db).
+//! app's other actors send it. The class that owns the tables is `db.wasm` of a
+//! release, or one in Rust or TypeScript (examples/db, examples/ts-db).
 //!
 //! ```zig
-//! const main = wk.db.Client.init("db/main");
+//! const main = wk.db.Client.init("db/main").migrations(&.{
+//!     "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)",
+//! });
 //!
 //! _ = try main.exec("INSERT INTO todos (text) VALUES (?1)", .{"buy milk"});
 //! var rows = try main.query("SELECT id, text FROM todos WHERE done = ?1", .{0});
@@ -162,6 +164,29 @@ pub const Client = struct {
     /// against the names you serve first. Usable at comptime.
     pub fn init(address: [*:0]const u8) Client {
         return .{ .raw = .{ .address = address } };
+    }
+
+    /// The same with the schema, for a database whose class is `db.wasm` of a
+    /// release: statements, in order, borrowed. A request to a database that has
+    /// not applied them all brings them first, and is then sent again. Only ever
+    /// append to the list, and give the same one to every client of the database.
+    ///
+    /// A list that is a beginning of what is applied goes on, so old code works
+    /// while a deploy rolls: a migration must leave the version before working.
+    pub fn migrations(self: Client, list: []const [*:0]const u8) Client {
+        var with = self;
+        with.raw.migrations = @ptrCast(list.ptr);
+        with.raw.migration_count = list.len;
+        return with;
+    }
+
+    /// Applies the migrations that the database lacks, each once and in its own
+    /// durable transaction; how many. For a deploy step: a slow one is then in no
+    /// user's request.
+    pub fn migrate(self: *const Client) Error!u64 {
+        var applied: u64 = 0;
+        if (!c.wk_db_migrate(&self.raw, &applied, &last)) return failed();
+        return applied;
     }
 
     /// Runs one read. It never changes the database: it runs in a transaction

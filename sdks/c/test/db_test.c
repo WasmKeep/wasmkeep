@@ -48,6 +48,10 @@ static struct {
   char address[64], method[8], path[64], header[64], body[512];
   uint16_t status;
   const char *answer;
+  const struct step {
+    uint16_t status;
+    const char *answer;
+  } *steps; /* one for each call, instead of those */
 } fake;
 
 const char *wk_error(void) { return "timeout"; }
@@ -62,6 +66,10 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
   if (count == 1) snprintf(fake.header, sizeof fake.header, "%s: %s", headers[0].name, headers[0].value);
   snprintf(fake.body, sizeof fake.body, "%.*s", (int)len, (const char *)body);
   memset(out, 0, sizeof *out);
+  if (fake.steps) {
+    fake.status = fake.steps[fake.calls - 1].status;
+    fake.answer = fake.steps[fake.calls - 1].answer;
+  }
   if (!fake.answer) return false;
   out->status = fake.status;
   out->body = wk_bytes_dup(fake.answer, strlen(fake.answer));
@@ -411,6 +419,138 @@ static void test_client(void) {
   check_text(err.message, "call to db/main timed out", "a call that failed");
 }
 
+/* ---------------------------------------------------------- migrations */
+
+/* The statements in hex, with commas, as a client's list. */
+static wk_db with_list(char *spec) {
+  static const char *list[8];
+  wk_db db = {.address = "db/main", .migrations = list};
+  if (strcmp(spec, "-") == 0) return db;
+  for (char *s; (s = next(&spec, ","));) {
+    wk_bytes sql = hold(unhex(s));
+    char *text = calloc(1, sql.len + 1);
+    memcpy(text, sql.ptr, sql.len);
+    list[db.migration_count++] = hold(wk_bytes_of(text, sql.len)).ptr;
+  }
+  return db;
+}
+static void let_go(void) {
+  while (held_count) free(held[--held_count]);
+}
+
+static void test_migrations(void) {
+  char *text = vectors(SOURCE "db/migrate-vectors.txt"), *rest = text;
+  int seen = 0;
+  for (char *line; (line = next(&rest, "\n"));) {
+    if (!*line || *line == '#') continue;
+    char *whole = strdup(line), *f = line;
+    const char *what = next(&f, "|");
+    char got[1024] = "";
+    wk_writer w = {0};
+    seen++;
+    if (strcmp(what, "digest") == 0) {
+      wk_db db = with_list(next(&f, "|"));
+      digest_of(&db, got);
+    } else if (strcmp(what, "request") == 0) {
+      wk_db_statement s = {.sql = next(&f, "|")};
+      wk_db db = with_list(next(&f, "|"));
+      wk_db_encode_request(&w, &s, 1);
+      put_named(&w, &db);
+    } else if (strcmp(what, "list") == 0) {
+      wk_db db = with_list(next(&f, "|"));
+      put_list(&w, &db);
+    } else {
+      wk_db_error err, unread;
+      fresh(&err, &unread);
+      uint64_t applied;
+      if (strcmp(what, "unknown") == 0) {
+        set(&err, WK_DB_CALL, 0, "", wk_str(next(&f, "|")));
+        migrate_failed(&err);
+        snprintf(got, sizeof got, "%s", err.message);
+      } else {
+        uint16_t status = (uint16_t)atoi(next(&f, "|"));
+        if (decode_migrated(status, wk_str(next(&f, "|")), &applied, &err))
+          snprintf(got, sizeof got, "applied %" PRIu64, applied);
+        else snprintf(got, sizeof got, "error %s", err.message);
+      }
+    }
+    if (w.ptr) snprintf(got, sizeof got, "%.*s", (int)w.len, (const char *)w.ptr);
+    check_text(got, f, whole);
+    free(w.ptr);
+    free(whole);
+    let_go();
+  }
+  CHECK(seen > 20);
+  free(text);
+}
+
+static void test_the_database_is_migrated_first(void) {
+  static const char *const list[] = {"CREATE TABLE a (x)"};
+  const wk_db db = {.address = "db/main", .migrations = list, .migration_count = 1};
+  const char *behind = "{\"error\":\"migrate-first\",\"message\":\"0 are applied\"}";
+  const char *applied = "{\"applied\":1,\"count\":1}", *done = "{\"results\":[{\"changes\":1}]}";
+  const char *failed = "{\"error\":\"migration-failed\",\"statement\":0,\"message\":\"migration 0 (from 0) failed\"}";
+  const char *older = "{\"error\":\"bad-request\",\"message\":\"no\"}";
+  const struct {
+    struct step steps[3];
+    int calls;
+    const char *says;
+  } all[] = {
+      {{{409, behind}, {200, applied}, {200, done}}, 3, ""},
+      {{{409, behind}, {200, applied}, {409, behind}}, 3, "database answered 409: 0 are applied"},
+      {{{409, behind}, {409, failed}}, 2, "database answered 409: migration 0 (from 0) failed"},
+      {{{409, behind}, {0, NULL}},
+       2,
+       "migrations: call to db/main timed out. Nothing else of this request ran, and each migration is applied once: "
+       "it is safe to send again"},
+      {{{400, older}},
+       1,
+       "database answered 400: no (a database class that is older than this client takes no migrations from it: deploy "
+       "db.wasm of 0.21 or later, or leave them out of the client)"},
+  };
+  wk_db_error err;
+  for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+    fake.calls = 0;
+    fake.steps = all[i].steps;
+    CHECK(wk_db_exec(&db, NULL, &err, "x") == !*all[i].says);
+    check_text(err.message, all[i].says, "migrated first");
+    CHECK(fake.calls == all[i].calls);
+    check_text(fake.path, all[i].calls == 2 ? "/wasmkeep-db/v1/migrate" : "/wasmkeep-db/v1/write", "the last call");
+  }
+  fake.steps = NULL;
+
+  /* By hand, and nothing without a list. */
+  uint64_t n = 7;
+  fake.calls = 0;
+  fake.status = 200;
+  fake.answer = applied;
+  CHECK(wk_db_migrate(&db, &n, NULL) && n == 1 && fake.calls == 1);
+  check_text(fake.body, "{\"migrations\":[\"CREATE TABLE a (x)\"]}", "the list");
+  wk_db none = wk_db_client("db/main");
+  CHECK(wk_db_migrate(&none, &n, &err) && n == 0 && fake.calls == 1);
+  fake.status = 409;
+  fake.answer = behind;
+  CHECK(!wk_db_exec(&none, NULL, &err, "x") && fake.calls == 2);
+  check_text(err.message, "database answered 409: 0 are applied", "without a list");
+
+  /* A long reason is cut between two characters, and what to do is still said. */
+  wk_db_error unread;
+  fresh(&err, &unread);
+  for (size_t i = 0; i + 2 < sizeof err.message; i += 2) memcpy(err.message + i, "\xc3\xa9", 3);
+  migrate_failed(&err);
+  CHECK(strlen(err.message) >= sizeof err.message - 3 && strstr(err.message, "\xc3\xa9. Nothing else"));
+  CHECK(strcmp(err.message + strlen(err.message) - 21, &"it is safe to send again"[3]) == 0);
+
+  /* No memory for the answer: said so, and nothing leaks. */
+  fake.status = 200;
+  fake.answer = applied;
+  for (fail_at = 1; fail_at < 3; fail_at++) {
+    asked = 0;
+    CHECK(!wk_db_migrate(&db, &n, &err) && err.kind == WK_DB_CALL && strstr(err.message, "no memory left"));
+  }
+  fail_at = 0;
+}
+
 int main(void) {
   test_wire();
   test_digits_read_back();
@@ -419,6 +559,8 @@ int main(void) {
   test_no_room_for_an_answer();
   test_a_parameter_over_what_a_call_carries();
   test_client();
+  test_migrations();
+  test_the_database_is_migrated_first();
   if (failures) {
     fprintf(stderr, "%d of %d checks failed\n", failures, checks);
     return 1;

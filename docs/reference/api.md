@@ -1515,8 +1515,8 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
 | `db::Client::new` | `new db.Client` | `db.Client` | `db.New` | `wk_db_client` | `wk.db.Client.init` |
-| `db::Client::migrations` | `new db.Client` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
-| `db::Client::migrate` | `db.Client.migrate` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::migrations` | `new db.Client` | `db.Client` | `db.Client.Migrations` | `wk_db` | `wk.db.Client.migrations` |
+| `db::Client::migrate` | `db.Client.migrate` | `db.Client.migrate` | `db.Client.Migrate` | `wk_db_migrate` | `wk.db.Client.migrate` |
 | `db::Client::query` | `db.Client.query` | `db.Client.query` | `db.Client.Query` | `wk_db_query` | `wk.db.Client.query` |
 | `db::Client::exec` | `db.Client.exec` | `db.Client.exec` | `db.Client.Exec` | `wk_db_exec` | `wk.db.Client.exec` |
 | `db::Client::batch` | `db.Client.batch` | `db.Client.batch` | `db.Client.Batch` | `wk_db_batch` | `wk.db.Client.batch` |
@@ -1597,6 +1597,8 @@ Every other name on this page is the same word in every SDK, and CI holds it to 
 | `export_front!` | TypeScript | the module's default export is a front, made by `defineFront` |
 | `broadcast::pusher::handler` | TypeScript | `define` makes a class of actors, and Rust's delegates to a handler |
 | `db::Client::migrations` | TypeScript | an option of the constructor: `new db.Client(address, { migrations })` |
+| `db::Client::migrations` | Python | an option of the constructor: `db.Client(address, migrations=[...])` |
+| `db::Client::migrations` | C | fields of the client: `.migrations` and `.migration_count` |
 | `env::get` | Go | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | C | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | Zig | one flat namespace, where `get` alone says nothing: the call is the variable |
@@ -1607,7 +1609,6 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 
 | | What |
 | --- | --- |
-| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the migrations of a database that is a release's `db.wasm`, which its client brings |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map, a counting tree, a big room and a database ready to deploy |

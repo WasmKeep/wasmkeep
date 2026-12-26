@@ -5,7 +5,12 @@ const std = @import("std");
 const wk = @import("wasmkeep");
 const db = wk.db;
 
-const main = db.Client.init("db/main");
+/// That of examples/db, which db.wasm takes from its client.
+const main = db.Client.init("db/main").migrations(&.{
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE vals (k TEXT PRIMARY KEY, v)",
+    "CREATE TABLE tags (note INTEGER NOT NULL REFERENCES notes (id) DEFERRABLE INITIALLY DEFERRED, tag TEXT NOT NULL)",
+});
 const insert_note = "INSERT INTO notes (body) VALUES (?1)";
 
 /// The answer, built up.

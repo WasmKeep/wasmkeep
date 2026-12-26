@@ -202,7 +202,7 @@ start as earlier ones finish.
 | `call` | `call.Caller`, the function the clients send requests through, and `call.Failure`, which words a failed call as the other SDKs do |
 | `kv` | `kv.New(class, shards, caller)`: `Get`, `GetFresh`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`, `WithReadCache`; `ShardFor`, `ShardName` |
 | `queue` | `queue.New(address, caller)`: `Send`, `SendDelayed`, `SendBatch`, `Lease`, `Ack`, `Retry`, `RetryAfter`, `Settle`, `Stats`, `DeadLetters`; `IsDelivery`, `CallerFrom`, `HandleDelivery` for push consumers |
-| `db` | `db.New(address, caller)`, the client of a [database kept by one actor](../../docs/database.md): `Query`, `Exec`, `Batch`, `Read`; `QueryStmt`, `ExecStmt` |
+| `db` | `db.New(address, caller)`, the client of a [database kept by one actor](../../docs/database.md): `Query`, `Exec`, `Batch`, `Read`; `QueryStmt`, `ExecStmt`; `Migrations`, `Migrate` |
 | `workflow` | `workflow.New(class, caller)`: `Start`, `Status`, `SendEvent`, `Cancel`; `workflow.Status`, `workflow.State` |
 
 They speak `/wasmkeep-kv/v1`, `/wasmkeep-queue/v1` and

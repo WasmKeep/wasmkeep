@@ -240,5 +240,4 @@ that has the same list, or a beginning of it, so that an app moves in two steps 
 **Who may bring a list** is who may use the database: it can send any SQL already. `MIGRATORS` narrows it, against
 accidents.
 
-**Tests:** `db/migrate-vectors.txt`, read by each SDK that has it (Rust and TypeScript; Python, Go, C and Zig are to
-follow), `crates/wasmkeep-server/tests/db_component.rs`, and `tests/db_langs.rs` with the component as the class.
+**Tests:** `db/migrate-vectors.txt`, read by each SDK (Zig wraps C's), `crates/wasmkeep-server/tests/db_component.rs`, and `tests/db_langs.rs` with the component as the class.

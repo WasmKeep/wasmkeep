@@ -4,7 +4,15 @@ asks)."""
 
 from wasmkeep import Response, db
 
-MAIN = db.Client("db/main")
+# The schema: that of examples/db, which db.wasm takes from its client.
+MAIN = db.Client(
+    "db/main",
+    migrations=[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE vals (k TEXT PRIMARY KEY, v)",
+        "CREATE TABLE tags (note INTEGER NOT NULL REFERENCES notes (id) DEFERRABLE INITIALLY DEFERRED, tag TEXT NOT NULL)",
+    ],
+)
 PUT = "INSERT OR REPLACE INTO vals (k, v) VALUES (?1, ?2)"
 NOTE = "INSERT INTO notes (body) VALUES (?1)"
 

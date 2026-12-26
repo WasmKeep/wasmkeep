@@ -2,14 +2,16 @@
 SQLite database holds an app's tables, one writer, which runs the SQL that the
 app's other actors send it.
 
-The class that owns the tables is in Rust or TypeScript (`examples/db`,
-`examples/ts-db`); this module speaks its protocol (`/wasmkeep-db/v1`) over
+The class that owns the tables is `db.wasm` of a release, or one in Rust or
+TypeScript (`examples/db`, `examples/ts-db`); this module speaks its protocol (`/wasmkeep-db/v1`) over
 `actors.call`, byte for byte as their own clients do:
 
 ```python
 from wasmkeep import Actor, db
 
-main = db.Client("db/main")
+main = db.Client("db/main", migrations=[
+    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)",
+])
 
 class App(Actor):
     def fetch(self, req):
@@ -25,16 +27,18 @@ bind every value as a parameter (`?1`), never by formatting it into the SQL.
 import json as _json
 import re as _re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import SqlValue
 from ._call import CallFailed, call
+from .directory import point
 from .wire import lossy
 
 __all__ = ["Client", "DbError", "Outcome", "Rows", "Statement", "exec_stmt", "query_stmt"]
 
 _READ = "/wasmkeep-db/v1/read"
 _WRITE = "/wasmkeep-db/v1/write"
+_MIGRATE = "/wasmkeep-db/v1/migrate"
 _SQL_KINDS = ("syntax", "constraint", "bind", "multiple-statements", "quota-exceeded", "not-allowed", "internal")
 
 
@@ -134,11 +138,36 @@ def _bad_reply() -> DbError:
 class Client:
     """Reaches one database actor. Cheap to create."""
 
-    def __init__(self, address: str):
+    def __init__(self, address: str, migrations: Sequence[str] = ()):
         """The database at `address` (`class/name`, such as `db/main`). If the
         name comes from a request (one database per tenant), check it against
-        the names you serve first."""
+        the names you serve first.
+
+        `migrations`: the schema, for a database whose class is `db.wasm` of a
+        release: statements, in order. A request to a database that has not
+        applied them all brings them first, and is then sent again. Only ever
+        append to the list, and give the same one to every client of the
+        database. A list that is a beginning of what is applied goes on, so old
+        code works while a deploy rolls: a migration must leave the version
+        before working."""
         self.address = address
+        self._migrations = tuple(migrations)
+        self._named = _named(self._migrations)
+
+    def migrate(self) -> int:
+        """Applies the migrations that the database lacks, each once and in its
+        own durable transaction; how many. For a deploy step: a slow one is then
+        in no user's request."""
+        if not self._migrations:
+            return 0
+        try:
+            status, reply = self._post(_MIGRATE, encode_list(self._migrations))
+        except CallFailed as e:
+            raise _migrate_failed(str(e)) from None
+        return decode_migrated(status, reply)
+
+    def _post(self, path: str, body: bytes) -> Tuple[int, bytes]:
+        return call(self.address, "POST", path, {"content-type": "application/json"}, body)
 
     def query(self, sql: str, params: Sequence[SqlValue] = ()) -> Rows:
         """Runs one read; returns its rows. A read never changes the database:
@@ -160,12 +189,24 @@ class Client:
         return self._send(_READ, statements)
 
     def _send(self, path: str, statements: Sequence[Statement]) -> List[Outcome]:
-        body = encode_request(statements)
+        body = encode_request(statements, self._named)
+        status, reply = self._ask(path, body)
+        if self._named is None:
+            return decode_reply(status, reply, statements)
+        # Nothing ran: the migrations, then the same request.
+        if status == 409 and _code(reply) == "migrate-first":
+            self.migrate()
+            status, reply = self._ask(path, body)
         try:
-            status, reply = call(self.address, "POST", path, {"content-type": "application/json"}, body)
+            return decode_reply(status, reply, statements)
+        except DbError as e:
+            raise _explained(reply, e) from None
+
+    def _ask(self, path: str, body: bytes) -> Tuple[int, bytes]:
+        try:
+            return self._post(path, body)
         except CallFailed as e:
             raise DbError("call", str(e)) from None
-        return decode_reply(status, reply, statements)
 
 
 # ---------------------------------------------------------------- the wire
@@ -212,11 +253,29 @@ def _to_wire(v: SqlValue) -> Any:
     raise TypeError(f"cannot bind {type(v).__name__} to SQL")
 
 
-def encode_request(statements: Sequence[Statement]) -> bytes:
-    """The request body for `statements`. Text with a lone surrogate is a
-    `ValueError`: it is not Unicode."""
+def _named(migrations: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """How a request names the list: its length and its digest. That is a chain
+    over the exact bytes of each statement, against accidents and not attacks."""
+    digest = ""
+    for sql in migrations:
+        digest = f"{point(f'{digest}:{sql}'):016x}"
+    return {"count": len(migrations), "digest": digest} if migrations else None
+
+
+def _json_bytes(j: Any) -> bytes:
+    return _json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def encode_list(migrations: Sequence[str]) -> bytes:
+    """What `migrate` sends."""
+    return _json_bytes({"migrations": list(migrations)})
+
+
+def encode_request(statements: Sequence[Statement], named: Optional[Dict[str, Any]] = None) -> bytes:
+    """The request body for `statements`, by a client whose migrations are
+    `named`. Text with a lone surrogate is a `ValueError`: it is not Unicode."""
     items = [{"sql": s.sql, "params": [_to_wire(p) for p in s.params], "rows": bool(s.rows)} for s in statements]
-    return _json.dumps({"statements": items}, ensure_ascii=False, separators=(",", ":")).encode()
+    return _json_bytes({"statements": items, **({"migrations": named} if named else {})})
 
 
 _INTEGER = _re.compile(r"0|-?[1-9][0-9]*")
@@ -329,5 +388,50 @@ def decode_reply(status: int, body: bytes, statements: Sequence[Statement]) -> L
         results = _list(_object(_parsed(body), ["results"]).get("results"))
         _need(len(results) == len(statements))
         return [_outcome(r, s.rows) for r, s in zip(results, statements)]
+    except _Malformed:
+        raise _bad_reply() from None
+
+
+def _code(body: bytes) -> Optional[str]:
+    """The `error` of an answer that is one."""
+    try:
+        j = _parsed(body)
+    except _Malformed:
+        return None
+    code = j.get("error") if isinstance(j, dict) else None
+    return code if isinstance(code, str) else None
+
+
+def _explained(body: bytes, e: DbError) -> DbError:
+    """What a client with migrations says of an answer that a class of before
+    them gives."""
+    if e.kind != "refused" or _code(body) not in ("bad-request", "not-found"):
+        return e
+    hint = (
+        "(a database class that is older than this client takes no migrations from it: "
+        "deploy db.wasm of 0.21 or later, or leave them out of the client)"
+    )
+    return DbError("refused", f"{e.detail} {hint}", status=e.status)
+
+
+def _migrate_failed(why: str) -> DbError:
+    return DbError(
+        "call",
+        f"migrations: {why}. Nothing else of this request ran, and each migration is applied once: "
+        "it is safe to send again",
+    )
+
+
+def decode_migrated(status: int, body: bytes) -> int:
+    """How many migrations this call applied; raises `DbError`."""
+    if status != 200:
+        try:
+            decode_reply(status, body, ())
+        except DbError as e:
+            raise _explained(body, e) from None
+    try:
+        j = _object(_parsed(body), ["applied", "count"])
+        _count(j.get("count"))
+        return _count(j.get("applied"))
     except _Malformed:
         raise _bad_reply() from None
