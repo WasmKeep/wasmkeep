@@ -126,12 +126,14 @@ impl ActorState {
         }
         // This node owns it, and a required value is missing (ADR 0016):
         // not run now, kept for when
-        // it is set (tried again at the longest backoff).
+        // it is set (tried again at the longest backoff, or as soon as this
+        // node takes a deploy or new secrets).
         if self.class.missing_required(self.address.class()).is_some() {
             self.timing.delivered(Delivered::Deferred);
             let wait = u64::try_from(self.limits.retry_max.as_millis()).unwrap_or(u64::MAX);
+            let at = now_ms().saturating_add(wait);
             self.alarms
-                .set_if_earlier(self.address.clone(), now_ms().saturating_add(wait));
+                .back_off(self.address.clone(), at, self.class.seq);
             return;
         }
         // A batched hold judges R2 only on its acknowledged head (ADR 0034,
@@ -187,7 +189,7 @@ impl ActorState {
             return;
         }
         // Boxed: this future is at clippy's bound for a large one.
-        if let Err(e) = Box::pin(self.ensure_ready()).await {
+        if let Err(e) = Box::pin(self.ensure_ready_for_alarm()).await {
             // Restored, and it must wait: then, and no failure to back off
             // from.
             if let Some(left) = self.waiting.take() {
@@ -1208,11 +1210,40 @@ impl ActorState {
     /// Schedules the alarm again on this node with exponential backoff,
     /// when the database could not be used (the actor is not ready). A
     /// failing handler's retries are in the database instead (`alarm`).
+    ///
+    /// A deploy brings it forward once and leaves the count: an actor that is
+    /// still broken then waits its long pause again (ADR 0009, amendment of
+    /// 2026-12-26).
     pub(super) async fn retry_alarm(&mut self) {
         let at = retry_at(&self.limits, self.alarm_failures);
         self.alarm_failures = self.alarm_failures.saturating_add(1);
-        self.alarms.set(self.address.clone(), at);
+        self.alarms
+            .back_off(self.address.clone(), at, self.class.seq);
     }
+
+    /// Tells the timer of the alarm `at` that an event ended with. An event
+    /// that could not start the actor changed nothing of an alarm that is
+    /// due: were it registered again, it would come at once, and each time
+    /// count as one more failure (ADR 0009, amendment of 2026-12-26).
+    pub(super) fn tell_timer(&self, at: u64) {
+        let address = self.address.clone();
+        match self.starting {
+            // The alarm's own delivery: its retry follows.
+            Some(Start::Alarm) => {}
+            // It has its pause already.
+            Some(Start::Event) if self.alarm_failures > 0 => {
+                self.alarms.sweep(address, at, self.limits.retry_max);
+            }
+            _ => self.alarms.sync(address, at),
+        }
+    }
+}
+
+/// What an actor is started for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Start {
+    Alarm,
+    Event,
 }
 
 /// Removes `entry` of `address` from the index; one that stays costs one

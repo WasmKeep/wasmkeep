@@ -54,7 +54,9 @@ impl Hook {
             self.host.me().name,
             env::get("NODE").unwrap_or_default()
         );
-        let r = actors::call(
+        // Told until it is heard: the cut fires once, and its node may refuse a call to a
+        // node that it has not heard of for a moment.
+        while !actors::call(
             "driver/observer",
             &actors::Request {
                 method: "POST".into(),
@@ -63,9 +65,9 @@ impl Hook {
                 body: mark.clone().into_bytes(),
             },
         )
-        .map_err(|e| e.to_string())?;
-        if r.status != 200 {
-            return Err("observer did not record the cut".into());
+        .is_ok_and(|r| r.status == 200)
+        {
+            wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(50_000_000).block();
         }
         loop {
             if self.release {
@@ -278,7 +280,7 @@ fn run(r: &http::IncomingRequest) -> Result<(u16, Vec<u8>), String> {
         // Read the destination first, then the source. The reverse order
         // can observe two successes straddling a perfectly valid handoff.
         let hex: String = key.bytes().map(|b| format!("{b:02x}")).collect();
-        let mut served = 0;
+        let (mut served, mut why) = (0, String::new());
         for n in [1 - source, source] {
             let r = actors::call(
                 &format!("kv/users.{n}"),
@@ -292,13 +294,24 @@ fn run(r: &http::IncomingRequest) -> Result<(u16, Vec<u8>), String> {
             .map_err(|e| e.to_string())?;
             match r.status {
                 200 | 404 => served += 1,
-                409 | 503 => {}
+                // The shard's own refusals.
+                409 => why.push_str(&format!("; users.{n}: moved")),
+                503 if r.body.starts_with(b"\0\0\0\x06closed") => {
+                    why.push_str(&format!("; users.{n}: closed"));
+                }
+                // The host's, or "ask again": it says nothing of the key.
+                503 => return Err(String::from_utf8_lossy(&r.body).into_owned()),
                 s => return Err(format!("probe answered {s}")),
             }
         }
         return Ok((
             if served > 1 { 500 } else { 200 },
-            served.to_string().into_bytes(),
+            // None: what each said instead.
+            match served {
+                0 => format!("0{why}"),
+                n => n.to_string(),
+            }
+            .into_bytes(),
         ));
     }
     if path == "/matrix/keys" {

@@ -449,3 +449,29 @@ fn the_start_scan_arms_only_actors_that_no_event_told_of() {
     timer.apply(Cmd::Sync(at("cleared"), 7), 4);
     assert!(timer.told.is_none());
 }
+
+#[test]
+fn a_deploy_brings_forward_what_could_not_run_before_it_and_nothing_else() {
+    let other = ActorAddress::new("t", "c", "other").unwrap();
+    let mut timer = Timer::default();
+    timer.apply(Cmd::BackOff(addr(), 300_000, 1), 0);
+    timer.apply(Cmd::Set(other.clone(), 300_000), 0);
+    timer.apply(Cmd::Deployed(2), 1_000);
+    let wake = timer.by_address[&addr()].wake.unwrap();
+    assert!((1_000..2_000).contains(&wake), "{wake}");
+    assert_eq!(timer.by_address[&other].wake, Some(300_000));
+    // One that is due sooner than that keeps its time.
+    timer.apply(Cmd::BackOff(addr(), 1_000, 2), 1_000);
+    timer.apply(Cmd::Deployed(3), 1_000);
+    assert_eq!(timer.by_address[&addr()].wake, Some(1_000));
+}
+
+#[test]
+fn a_failure_under_the_classes_before_a_deploy_does_not_wait_its_pause() {
+    let mut timer = Timer::default();
+    timer.apply(Cmd::Deployed(2), 0);
+    timer.apply(Cmd::BackOff(addr(), 300_000, 1), 0);
+    assert!(timer.by_address[&addr()].wake.unwrap() < SOON_MS);
+    timer.apply(Cmd::BackOff(addr(), 300_000, 2), 0);
+    assert_eq!(timer.by_address[&addr()].wake, Some(300_000));
+}

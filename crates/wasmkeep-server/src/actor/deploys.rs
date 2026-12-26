@@ -275,6 +275,8 @@ impl ActorService {
             self.inner.connectors.set_bindings(connections);
         }
         *map = built;
+        // Under the class lock: before an event takes one of them.
+        self.inner.alarms.deployed(seq);
         self.inner
             .rate_limiter
             .reconcile(limits, std::time::Instant::now());
@@ -381,6 +383,8 @@ impl ActorService {
             }
         }
         drop(front);
+        // What could not run may have lacked one of them.
+        self.inner.alarms.deployed(self.deploy_seq());
         tracing::info!(classes_changed = changed, front_changed, "secrets applied");
     }
 
@@ -782,6 +786,7 @@ impl ActorService {
                 ..class
             }),
         );
+        self.inner.alarms.deployed(seq);
         Ok(())
     }
 

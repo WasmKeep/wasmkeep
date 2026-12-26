@@ -316,19 +316,32 @@ async fn a_map_with_a_part_put_back_is_not_clean() {
     }
 
     // One node is gone without a word: named, and the other does the work.
+    // It is named only until the other fences it, 5 s later, which then shows that it has
+    // stopped: that waits in the bucket's door until it was named.
     let [a, b] = nodes;
+    shop.live.hold_puts(Some("prod/nodes/a"));
     drop(a);
     let begun = Instant::now();
     loop {
         let (_, out, err) = shop.check(&[]);
         if err.contains("node a (") && err.contains("nothing shows that it has stopped") {
-            // The operator may have been there: until its lease has run out, nobody
-            // reaches it.
-            if out.contains("kv/users: NOT CLEAN") {
-                break;
-            }
-            assert!(out.contains("not checked: "), "{out}{err}");
+            // The operator may have been there: until it is fenced, nobody reaches it.
+            let said = out.contains("kv/users: NOT CLEAN") || out.contains("not checked: ");
+            assert!(said, "{out}{err}");
+            break;
         }
+        assert!(begun.elapsed().as_secs() < 200, "{out}{err}");
+    }
+    shop.live.let_go();
+    std::thread::sleep(Duration::from_millis(500));
+    shop.live.hold_puts(None);
+    let begun = Instant::now();
+    loop {
+        let (_, out, err) = shop.check(&[]);
+        if out.contains("kv/users: NOT CLEAN") {
+            break;
+        }
+        assert!(out.contains("not checked: "), "{out}{err}");
         assert!(begun.elapsed().as_secs() < 200, "{out}{err}");
     }
     drop(b);

@@ -158,8 +158,11 @@ pub(super) struct ActorState {
     pub(super) storage: Storage,
     pub(super) limits: EventLimits,
     pub(super) alarms: AlarmHandle,
-    /// Consecutive failed `on-alarm` runs, for backoff.
+    /// Consecutive failed deliveries of an alarm, for backoff.
     pub(super) alarm_failures: u32,
+    /// Set while the actor is made ready ([`Self::ensure_ready`]): an event
+    /// that ends meanwhile is a start that failed.
+    pub(super) starting: Option<super::alarm_delivery::Start>,
     /// The latest alarm time this actor ran `on-alarm` for, with the lease
     /// generation of the hold that ran it (`None` on a single node): a
     /// local delivery of that time again, once the alarm moved, need not
@@ -2256,10 +2259,23 @@ impl ActorState {
     /// only on this disk where a failover loses them; and the instance is
     /// dropped, so the next event redoes every step it may have missed.
     pub(super) async fn ensure_ready(&mut self) -> Result<(), String> {
+        self.ensure_ready_as(super::alarm_delivery::Start::Event)
+            .await
+    }
+
+    /// [`Self::ensure_ready`], to deliver an alarm: if it fails, the caller
+    /// registers the retry.
+    pub(super) async fn ensure_ready_for_alarm(&mut self) -> Result<(), String> {
+        self.ensure_ready_as(super::alarm_delivery::Start::Alarm)
+            .await
+    }
+
+    async fn ensure_ready_as(&mut self, start: super::alarm_delivery::Start) -> Result<(), String> {
         self.behind_deploy = false;
         self.activation_interrupted = false;
         self.waiting = None;
-        match self.prepare().await {
+        self.starting = Some(start);
+        let ready = match self.prepare().await {
             // `on-init`'s own outcome: its event is already finished.
             Ok(outcome) => outcome,
             Err(e) => {
@@ -2267,7 +2283,9 @@ impl ActorState {
                 self.drop_instance().await;
                 Err(e)
             }
-        }
+        };
+        self.starting = None;
+        ready
     }
 
     /// `ensure_ready`'s steps. `Err` is a host failure before any event was
@@ -2650,7 +2668,7 @@ impl ActorState {
             match committed {
                 // Left to a delivery in flight for the same time (ADR 0009,
                 // amendment of 2026-11-19).
-                Ok(Ok(Some(at))) => self.alarms.sync(self.address.clone(), at),
+                Ok(Ok(Some(at))) => self.tell_timer(at),
                 Ok(Ok(None)) => self.alarms.clear(self.address.clone()),
                 _ => {
                     crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "could not read the alarm")

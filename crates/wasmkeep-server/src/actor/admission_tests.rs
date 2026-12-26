@@ -1520,16 +1520,17 @@ fn assert_unanswered(
 }
 
 /// Issue #814: a callee cut by its wall clock (its instance dropped mid
-/// call): `callee unavailable` with the cut, cause `cut`.
+/// call): `callee unavailable` with the cut, cause `cut`. The limit holds
+/// for the callee's `on-init` too: well above what a busy runner takes for it.
 #[tokio::test]
 async fn a_call_whose_callee_is_cut_names_the_cause() {
     let data = tempfile::tempdir().unwrap();
     let service = call_service_with(data.path(), 16, &[], |c| {
-        c.wall_per_event = Duration::from_millis(200);
+        c.wall_per_event = Duration::from_secs(3);
     });
     let (logs, _guard) = capture_logs();
     let before = (unavailable("cut"), refusals("unavailable"));
-    let got = call_path(&service, "default", "callee", "POST", "/sleep?ms=2000").await;
+    let got = call_path(&service, "default", "callee", "POST", "/sleep?ms=30000").await;
     assert_unanswered(&logs, got, "cut", "callee unavailable", "wall-clock");
     assert_eq!(
         (unavailable("cut"), refusals("unavailable")),

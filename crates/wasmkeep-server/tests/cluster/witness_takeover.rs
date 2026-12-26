@@ -150,7 +150,7 @@ async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) ->
     trio_adjusted(withheld, sweep_age, |_| {}).await
 }
 
-/// For nodes that bear a machine that stands still for three seconds, or a disk that
+/// For nodes that bear a machine that stands still for two seconds, or a disk that
 /// does. A test that holds the uploads and expects a write to be answered is not
 /// about how fast a busy machine is, and with the usual settings of these suites the
 /// write under way then ended in `503`, as it should: after a second without its
@@ -158,8 +158,9 @@ async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) ->
 /// after half a second without a heartbeat (three of 100 ms, and the skew) no node
 /// trusts another's certificate. For every node of a test, one started again too: how
 /// long a heartbeat counts is reckoned by who reads it. Written every 1.5 s, it counts
-/// for 4.6 s; and the lease, renewed with it, holds for 5.8 s: with the usual 3 s a stop
-/// of 2 s could end every hold.
+/// for 4.6 s, so that a stop of 3 s is too long when the next was just due; and the
+/// lease, renewed with it, holds for 5.8 s: with the usual 3 s a stop of 2 s could end
+/// every hold.
 fn patient(config: &mut ActorConfig) {
     let cluster = config.cluster.as_mut().unwrap();
     let wait = Duration::from_secs(20);
@@ -424,10 +425,13 @@ async fn kill_both(t: &Trio, witness: &str, other: &str) {
     *t.flaky[t.index(other)].fail_puts_of.lock().unwrap() = None;
 }
 
-/// The machine stands still for three seconds while writes are acknowledged on the
+/// The machine stands still for two seconds while writes are acknowledged on the
 /// witness: with these nodes' patience each is answered all the same, so no test
 /// that holds the uploads blames the node for it. (With the default, the write
-/// under way has no answer after a second, and then only the held bucket has one.)
+/// under way has no answer after a second, and then only the held bucket has one.) If it
+/// stood still for longer than it was told to, the witness's heartbeat may have run out,
+/// and then `503` is right ([`the_witness_not_trusted_for_a_while_loses_no_write`]): such
+/// a run judges nothing, and says so.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_stands_still_for_seconds_fails_no_test_of_these() {
@@ -445,17 +449,131 @@ async fn a_machine_that_stands_still_for_seconds_fails_no_test_of_these() {
     let mut still = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "sleep 0.3; kill -STOP {me}; sleep 3; kill -CONT {me}"
+            "sleep 0.3; kill -STOP {me}; sleep 2; kill -CONT {me}"
         ))
         .spawn()
         .unwrap();
     let mut n = 2;
     while still.try_wait().unwrap().is_none() {
         n += 1;
-        write_on_a(&t, n).await;
+        let r = send(t.node("a").addr, "POST", PATH, "").await;
+        let stood = stops.longest_ms();
+        if r.status != 200 && stood > 2_500 {
+            eprintln!("the machine stood still for {stood} ms: nothing judged");
+            still.wait().unwrap();
+            return;
+        }
+        assert_eq!(
+            (r.status, r.body.trim(), r.node.as_deref()),
+            (200, n.to_string().as_str(), Some("a")),
+            "after a stop of {stood} ms: {}",
+            r.body
+        );
     }
-    assert!(stops.longest_ms() >= 2_700, "{} ms", stops.longest_ms());
+    assert!(stops.longest_ms() >= 1_800, "{} ms", stops.longest_ms());
     assert!(t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0);
+}
+
+/// Writes on `a`, one after the other, until one is not answered with `200` or `stop`:
+/// that answer, if there was one. `acked` is the last number acknowledged. Not as fast as
+/// it can: each segment that lands is told to the witness in a call of its own, and with
+/// 2,000 landing at once the owner's connections were all that its port takes (1,024),
+/// for the 20 s that they are kept: no other node reached it meanwhile.
+fn writing_on_a(
+    t: &Trio,
+    acked: &Arc<std::sync::atomic::AtomicU32>,
+    stop: &Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<Option<Reply>> {
+    let (addr, acked, stop) = (t.node("a").addr, Arc::clone(acked), Arc::clone(stop));
+    tokio::spawn(async move {
+        while !stop.load(Ordering::SeqCst) {
+            let r = send(addr, "POST", PATH, "").await;
+            if r.status != 200 {
+                return Some(r);
+            }
+            let next = acked.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(r.body.trim(), next.to_string());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    })
+}
+
+/// The witness's heartbeat runs out for the owner, which cannot read it for a while, and
+/// the bucket takes no segment meanwhile: the write under way is not acknowledged. The
+/// witness is soon trusted again, but the level comes back only with every segment in the
+/// bucket, so that write is not sent to it again. If the bucket takes them in time
+/// (`lands`), it is answered then, and the level comes back; if not, it is refused, and
+/// the actor given up. Either way each acknowledged write is served.
+async fn not_trusted_for_a_while(lands: bool) {
+    let t = trio().await;
+    let (_, other) = owned_by_a(&t).await;
+    let owner = &t.flaky[0];
+    owner.hold_wal_puts.send_replace(true);
+    let acked = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = writing_on_a(&t, &acked, &stop);
+    owner.fail_node_gets.store(true, Ordering::SeqCst);
+    // Refused before it is sent, or its answer not believed: which, is chance.
+    let refused = ["the witness answered with an error", "actor=t/x"];
+    eventually("the witness's heartbeat runs out", async || {
+        !logged(&refused).is_empty()
+    })
+    .await;
+    owner.fail_node_gets.store(false, Ordering::SeqCst);
+    let before = acked.load(Ordering::SeqCst);
+    assert!(before > 1, "none was acknowledged on the witness");
+    eventually("every node is trusted again", async || all_seen()).await;
+    let back = ["the witness answers again", "actor=t/x"];
+    if lands {
+        // Longer than the first wait before the level is asked to come back.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(acked.load(Ordering::SeqCst), before, "by whom?");
+        assert!(logged(&back).is_empty(), "with segments not in the bucket");
+        stop.store(true, Ordering::SeqCst);
+        owner.hold_wal_puts.send_replace(false);
+        let end = writer.await.unwrap();
+        assert!(end.is_none(), "refused: {}", end.unwrap().body);
+        assert_eq!(acked.load(Ordering::SeqCst), before + 1);
+        eventually("the level comes back", async || !logged(&back).is_empty()).await;
+        owner.hold_wal_puts.send_replace(true);
+        write_on_a(&t, before + 2).await;
+        t.kill("a");
+        let r = served_by(&t, other, Duration::from_secs(20)).await;
+        assert_eq!(r.body.trim(), (before + 2).to_string());
+        return;
+    }
+    let end = writer.await.unwrap().unwrap();
+    assert_eq!(end.status, 503, "{}", end.body);
+    assert!(end.body.contains("not durable"), "{}", end.body);
+    assert_eq!(acked.load(Ordering::SeqCst), before, "none after it");
+    assert!(logged(&back).is_empty(), "with segments not in the bucket");
+    owner.hold_wal_puts.send_replace(false);
+    // The refused one may be there or not: nobody was told.
+    let mut served = 0;
+    eventually("x is served again", async || {
+        let r = poll_get(t.node("a").addr, PATH).await;
+        served = r.body.trim().parse().unwrap_or(0);
+        r.status == 200
+    })
+    .await;
+    assert!([before, before + 1].contains(&served), "{served}: {before}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_witness_not_trusted_for_a_while_loses_no_write() {
+    if !over_tls() {
+        return;
+    }
+    not_trusted_for_a_while(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_level_comes_back_once_the_bucket_has_every_segment() {
+    if !over_tls() {
+        return;
+    }
+    not_trusted_for_a_while(true).await;
 }
 
 /// Polls `GET` on `node` until it serves `x` itself; its reply.

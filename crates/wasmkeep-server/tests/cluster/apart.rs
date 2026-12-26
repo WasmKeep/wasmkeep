@@ -316,21 +316,24 @@ async fn a_pusher_whose_record_names_a_dead_node_is_taken_over_not_sent_apart() 
 ///
 /// Kept busy from the start: idle, either would hibernate while the peers
 /// start, and the wake-ups that brought them back would race (a pusher
-/// woken while the room's wake-up is under way goes to a peer, apart).
+/// woken while the room's wake-up is under way goes to a peer, apart). The
+/// idle timeout is longer than a busy runner stands still, for the same
+/// reason: a pair that nobody asks for so long hibernates, as it should.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_alarm_due_beside_its_room_is_handed_to_a_peer_once() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let short = |config: &mut ActorConfig| {
         roomy(config);
-        config.mailbox.idle_timeout = Duration::from_millis(500);
+        heard_for_longer(config);
+        config.mailbox.idle_timeout = Duration::from_secs(3);
     };
     let a = pair_node("a", dirs[0].path(), &store, short).await;
     wait_drain_line(&store, "a", "serving").await;
     assert_eq!(wake(&a, "room", "lobby").await, "a");
     assert_eq!(wake(&a, "pusher", "lobby").await, "a");
     // Each of the pair kept busy on a: an event every 50 ms, far inside
-    // the 500 ms idle timeout.
+    // the idle timeout.
     let busy = |class: &'static str| {
         let addr = a.addr;
         tokio::spawn(async move {
@@ -342,16 +345,20 @@ async fn an_alarm_due_beside_its_room_is_handed_to_a_peer_once() {
     };
     let room_busy = busy("room");
     let pusher_busy = busy("pusher");
-    let _b = pair_node("b", dirs[1].path(), &store, roomy).await;
-    let _c = pair_node("c", dirs[2].path(), &store, roomy).await;
+    let peer = |config: &mut ActorConfig| {
+        roomy(config);
+        heard_for_longer(config);
+    };
+    let _b = pair_node("b", dirs[1].path(), &store, peer).await;
+    let _c = pair_node("c", dirs[2].path(), &store, peer).await;
     for id in ["b", "c"] {
         wait_drain_line(&store, id, "serving").await;
     }
     settle().await;
     // The pusher, still resident on a, sets its alarm there; left alone,
     // it hibernates while the room stays busy.
-    let r = send_reachable(a.addr, "POST", "/actor/pusher/lobby/alarm?in=3000", "").await;
-    let due = std::time::Instant::now() + Duration::from_secs(3);
+    let r = send_reachable(a.addr, "POST", "/actor/pusher/lobby/alarm?in=8000", "").await;
+    let due = std::time::Instant::now() + Duration::from_secs(8);
     assert_eq!(
         (r.status, r.node.as_deref()),
         (200, Some("a")),

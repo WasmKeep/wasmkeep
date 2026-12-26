@@ -1624,6 +1624,7 @@ async fn a_move_or_drain_waits_for_a_slow_close_and_closes_each_socket_once() {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let [a, b, c] = three(&store, &dirs, |_, config| {
             no_rebalance(config);
+            heard_for_longer(config);
             config.websocket_close_wait = CLOSE_WAIT;
             config.mailbox.idle_timeout = IDLE;
         })
@@ -1827,6 +1828,7 @@ async fn a_move_whose_target_blinks_after_its_sockets_closed_closes_each_client_
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let [a, b, c] = three(&store, &dirs, |_, config| {
         no_rebalance(config);
+        heard_for_longer(config);
         config.websocket_close_wait = CLOSE_WAIT;
     })
     .await;

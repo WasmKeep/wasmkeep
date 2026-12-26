@@ -203,6 +203,10 @@ impl Actor for TestActor {
         ] {
             storage::exec(sql, &[]).map_err(|e| e.to_string())?;
         }
+        // Deployed with this value, the class starts no actor; `inits` counts the tries.
+        if env::get("INIT_FAILS").is_some() {
+            return Err("INIT_FAILS is set".into());
+        }
         keep_told("init");
         // Actors named alarm-on-init... set an alarm from on-init, 1.5 s out.
         if actors::self_address().name.starts_with("alarm-on-init") && alarms::get_alarm().is_none()
