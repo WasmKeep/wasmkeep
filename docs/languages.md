@@ -106,18 +106,21 @@ Each SDK has the version of the server it is released with
 **Fronts** (an app's stateless `wasi:http` component, the
 `wasmkeep:actor/front` world, [ADR 0023](adr/0023-the-front.md)): Rust
 (the `front` module of `wasmkeep-sdk`, without its default `actor`
-feature) and TypeScript (`@wasmkeep/sdk/front`, `wasmkeep-ts build
+feature), TypeScript (`@wasmkeep/sdk/front`, `wasmkeep-ts build
+--world front`) and Python (`wasmkeep.Front`, `python -m wasmkeep build APP
 --world front`), with the `caller`, `host`, `scheme` and `unavailable`
-helpers; see the [Rust](../crates/wasmkeep-sdk/README.md#writing-a-front)
-and [TypeScript](../sdks/typescript/README.md#writing-a-front) READMEs and
-[`examples/todo-front`](../examples/todo-front). Python, Go, C, Zig, D and
+helpers; see the [Rust](../crates/wasmkeep-sdk/README.md#writing-a-front),
+[TypeScript](../sdks/typescript/README.md#writing-a-front) and
+[Python](../sdks/python/README.md#writing-a-front) READMEs,
+[`examples/todo-front`](../examples/todo-front), and
+[which language to take](#which-language-for-a-front). Go, C, Zig, D and
 MoonBit build actors only; their front targets come later. Any plain
 `wasi:http` component is a front too, without the SDK.
 
 **Several calls at once** (`calls.call-many`,
 [ADR 0025](adr/0025-calling-several-actors-at-once.md)): Rust
-(`calls::call_many`) and TypeScript (`actors.callMany`), from actors and
-fronts; Python (`actors.call_many`), Go (`wasmkeep.CallMany`), C
+(`calls::call_many`), TypeScript (`actors.callMany`) and Python
+(`actors.call_many`), from actors and fronts; Go (`wasmkeep.CallMany`), C
 (`wk_call_many`) and Zig (`wk.callMany`), from actors. D and MoonBit call
 one actor at a time.
 
@@ -280,6 +283,24 @@ program runs when an instance starts.
 any engine. A test asks two instances of each of these languages for numbers from the sources in the
 second column (in Rust from the seeds of the standard hash maps), and from `Math.random()`, Python's `random` and Go's `math/rand`. Not tried: C#, Blood
 and Goose.
+
+## Which language for a front
+
+A front ([concepts](concepts.md#the-front)) can be written in Rust, TypeScript or
+Python, and calls actors in any language. Each request gets a new instance of it,
+so what a language needs to start is paid on **every** request, where an actor pays
+it once and stays:
+
+- **Rust** starts at once: take it for a busy front.
+- **TypeScript** on QuickJS, the default, starts its engine from a snapshot, and
+  is a good choice for most. StarlingMonkey is larger and takes longer.
+- **Python** starts CPython, which costs the most of all: right for a small app,
+  whose front and actors you want in one language.
+
+A front mostly routes and checks who asks, so it is short, and it is easy to write
+again in another language: the actors and their data stay. The same todo app's
+front is there [in Rust](../examples/todo-front/front),
+[in TypeScript](../examples/ts-todo-front) and [in Python](../examples/py-todo-front).
 
 ## Component sizes
 

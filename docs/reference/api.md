@@ -1526,13 +1526,13 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `export_front!` | `defineFront` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::is_websocket` | `isWebSocket` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::hand_off` | `handOff` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::is_channel_handshake` | `isChannelHandshake` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::accept_channels` | `acceptChannels` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `front::is_channel` | `isChannel` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
-| `room::Client::join` | `room.Client.join` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `export_front!` | `defineFront` | `wasmkeep.Front` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::is_websocket` | `isWebSocket` | `wasmkeep.is_websocket` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::hand_off` | `handOff` | `wasmkeep.hand_off` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::is_channel_handshake` | `isChannelHandshake` | `wasmkeep.is_channel_handshake` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::accept_channels` | `acceptChannels` | `wasmkeep.accept_channels` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::is_channel` | `isChannel` | `wasmkeep.is_channel` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `room::Client::join` | `room.Client.join` | `room.Client.join` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
 
 ### Writing a workflow
 
@@ -1593,6 +1593,7 @@ Every other name on this page is the same word in every SDK, and CI holds it to 
 | `Actor::on_websocket_close` | C | `ws` for WebSocket, as short as C names are |
 | `Actor::on_websocket_close` | Zig | `ws` for WebSocket, as in the C SDK it is made of |
 | `export_front!` | TypeScript | the module's default export is a front, made by `defineFront` |
+| `export_front!` | Python | a class, as `Actor` is, whose `exports` the module exports |
 | `broadcast::pusher::handler` | TypeScript | `define` makes a class of actors, and Rust's delegates to a handler |
 | `env::get` | Go | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | C | one flat namespace, where `get` alone says nothing: the call is the variable |
@@ -1605,7 +1606,7 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | | What |
 | --- | --- |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the client of a database kept by one actor |
-| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
+| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Go, C and Zig: writing a front, and `join` of a big room, which only a front calls. Python has both; `wasmkeep new --front` is Rust and TypeScript |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |

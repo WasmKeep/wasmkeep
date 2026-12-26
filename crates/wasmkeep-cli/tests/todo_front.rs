@@ -1,10 +1,11 @@
 //! examples/todo-front end to end, as its README runs it: `wasmkeep serve
 //! FRONT --actor todos=... --front-env ...`. Requests through the front
 //! reach the `todos` actor with the front's caller value; the actor refuses
-//! everyone else, a client posing as the front included. The TypeScript
-//! front (examples/ts-todo-front, built by `scripts/languages.sh`) is asked the
-//! same when it is built (on QuickJS, and on StarlingMonkey), and must be with
-//! `WASMKEEP_REQUIRE_LANGS=1`. A front in another language joins them here.
+//! everyone else, a client posing as the front included. The fronts in
+//! TypeScript (examples/ts-todo-front, on QuickJS and on StarlingMonkey) and in
+//! Python (examples/py-todo-front) are asked the same when they are built
+//! (`scripts/languages.sh`), and must be with `WASMKEEP_REQUIRE_LANGS=1`. A front in
+//! another language joins them here.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -43,10 +44,10 @@ impl Drop for Server {
     }
 }
 
-/// `examples/ts-todo-front/<file>`, if it is built.
-fn ts_built(file: &str) -> Option<PathBuf> {
+/// `examples/<file>`, if it is built.
+fn built(file: &str) -> Option<PathBuf> {
     let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/ts-todo-front")
+        .join("../../examples")
         .join(file);
     skips::is_built(&wasm).then_some(wasm)
 }
@@ -177,7 +178,7 @@ fn the_front_in_rust() {
 
 #[test]
 fn the_front_in_typescript() {
-    if let Some(front) = ts_built("front.wasm") {
+    if let Some(front) = built("ts-todo-front/front.wasm") {
         does_it_all(&front);
     }
 }
@@ -186,7 +187,14 @@ fn the_front_in_typescript() {
 /// itself.
 #[test]
 fn the_front_in_typescript_on_starlingmonkey() {
-    if let Some(front) = ts_built("front-starlingmonkey.wasm") {
+    if let Some(front) = built("ts-todo-front/front-starlingmonkey.wasm") {
+        does_it_all(&front);
+    }
+}
+
+#[test]
+fn the_front_in_python() {
+    if let Some(front) = built("py-todo-front/front.wasm") {
         does_it_all(&front);
     }
 }

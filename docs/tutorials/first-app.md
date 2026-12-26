@@ -513,7 +513,9 @@ moto kept the bucket in memory, so it is gone too.
   [the SDK's README](../../crates/wasmkeep-sdk/README.md#writing-a-front);
   in TypeScript, [its README](../../sdks/typescript/README.md#writing-a-front)
   and [`examples/ts-todo-front`](../../examples/ts-todo-front), the same
-  front over the same `todos` class.
+  front over the same `todos` class; in Python,
+  [its README](../../sdks/python/README.md#writing-a-front) and
+  [`examples/py-todo-front`](../../examples/py-todo-front).
 - [The example's README](../../examples/todo-front/README.md): what to
   copy from it (sign-in that fails closed, names checked before a call)
   and what not.

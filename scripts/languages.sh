@@ -11,7 +11,7 @@
 #      MoonBit, C#);
 #   4. the counter contract, the chat suite, jobs, workflows, outbound
 #      fetch and the database pattern against every language, the todo
-#      front in Rust and TypeScript, and every project `wasmkeep new`
+#      front in Rust, TypeScript and Python, and every project `wasmkeep new`
 #      writes, with WASMKEEP_REQUIRE_LANGS=1: a component that is
 #      missing fails instead of being skipped.
 # It installs no toolchain (see `scripts/doctor.sh --full`), except that it
@@ -154,6 +154,8 @@ for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm 
 done
 echo '-- crates/wasmkeep-server/tests/guests/py-fetch'
 crates/wasmkeep-server/tests/guests/py-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/py-front'
+crates/wasmkeep-server/tests/guests/py-front/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-fetch'
 crates/wasmkeep-server/tests/guests/go-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-patterns'
@@ -228,7 +230,7 @@ echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test connect_langs -E "$tests" "${threads[@]}"
 echo '-- the TypeScript aggregation tree against the default CPU budget'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
-echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes (four languages)'
+echo '-- the todo front, in Rust, TypeScript and Python, and the projects wasmkeep new writes (four languages)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
 echo '-- a sharded map whose shards are TypeScript, repaired with the Rust SDK'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test shard_restored -E 'test(/^typescript_/)' "${threads[@]}"

@@ -40,11 +40,8 @@ try:
     from componentize_py_types import Err, Ok
     from wit_world import exports as _exports
     from wit_world.imports import actors as _actors
-    from wit_world.imports import alarms as _alarms
     from wit_world.imports import calls as _calls
     from wit_world.imports import env as _env
-    from wit_world.imports import storage as _storage
-    from wit_world.imports import websockets as _ws
     from wit_world.imports.streams import StreamError_Closed
     from wit_world.imports.wasi_http_types import (
         Fields,
@@ -54,13 +51,34 @@ try:
         OutgoingResponse,
         ResponseOutparam,
     )
-    from wit_world.imports.wasmkeep_actor_types import (
-        Value_Blob,
-        Value_Integer,
-        Value_Null,
-        Value_Real,
-        Value_Text,
-    )
+
+    try:
+        from wit_world.imports import alarms as _alarms
+        from wit_world.imports import storage as _storage
+        from wit_world.imports import websockets as _ws
+        from wit_world.imports.wasmkeep_actor_types import (
+            Value_Blob,
+            Value_Integer,
+            Value_Null,
+            Value_Real,
+            Value_Text,
+        )
+    except ImportError:  # The front's world has none of them.
+
+        class _NotInAFront:
+            def __call__(self, *args, **kwargs):
+                raise RuntimeError(
+                    "a front has no storage, alarms or WebSockets of its own, since each request gets a new one: "
+                    "keep state in an actor, and call it"
+                )
+
+            def __getattr__(self, name):
+                if name.startswith("__"):
+                    raise AttributeError(name)
+                self()
+
+        _alarms = _storage = _ws = _NotInAFront()
+        Value_Blob = Value_Integer = Value_Null = Value_Real = Value_Text = _NotInAFront()
 except ModuleNotFoundError as _missing:
     if _missing.name not in ("componentize_py_types", "wit_world"):
         raise
@@ -91,18 +109,24 @@ __all__ = [
     "CallError",
     "CallResponse",
     "Caller",
+    "Front",
     "Headers",
     "Request",
     "Response",
     "SqlError",
+    "accept_channels",
     "actors",
     "aggregate",
     "alarms",
     "caller",
     "directory",
     "env",
+    "hand_off",
     "host",
     "http",
+    "is_channel",
+    "is_channel_handshake",
+    "is_websocket",
     "json",
     "kv",
     "queue",
@@ -399,6 +423,8 @@ class Request:
     def __init__(self, incoming):
         self._incoming = incoming
         self._body: Optional[bytes] = None
+        # Set when a read stopped past this limit: the body is longer.
+        self._longer_than: Optional[int] = None
         method = incoming.method()
         self.method: str = (
             method.value if isinstance(method, Method_Other) else type(method).__name__.split("_", 1)[1].upper()
@@ -420,14 +446,29 @@ class Request:
         # The same list, with `get`, `get_all` (every Set-Cookie), without case.
         self.fields = Headers(self.header_list)
 
-    def bytes(self) -> bytes:
-        """The body, read on first use."""
+    def bytes(self, limit: Optional[int] = None) -> Optional[bytes]:
+        """The body, read on first use. With `limit`, None when it is longer
+        than `limit` bytes: at most `limit + 1` are read, whatever
+        Content-Length says, so check a size this way rather than after
+        reading it all. After that a read without a limit, or with a larger
+        one, raises ValueError: the body is gone."""
         if self._body is None:
-            self._body = _read_all(self._incoming)
+            if self._longer_than is None:
+                self._body = _read_all(self._incoming, limit)
+                if self._body is None:
+                    self._longer_than = limit
+            elif limit is None or limit > self._longer_than:
+                raise ValueError(
+                    f"the request body was too large (over {self._longer_than} bytes) and was not read"
+                )
+        if self._body is None or (limit is not None and len(self._body) > limit):
+            return None
         return self._body
 
-    def text(self) -> str:
-        return self.bytes().decode()
+    def text(self, limit: Optional[int] = None) -> Optional[str]:
+        """The body as UTF-8; with `limit` (in bytes), as `bytes(limit)`."""
+        body = self.bytes(limit)
+        return None if body is None else body.decode()
 
     def json(self) -> Any:
         return _json.loads(self.bytes())
@@ -472,23 +513,28 @@ class _IncompleteBody(Exception):
     """A request body whose completion the host reported as failed."""
 
 
-def _read_all(incoming) -> bytes:
+def _read_all(incoming, limit: Optional[int] = None) -> Optional[bytes]:
     """The whole body. A broken stream raises its error; a stream that ended
     is the body's end only if its trailers report no error, else this
-    raises too: never a part of the body."""
+    raises too: never a part of the body. None if it is longer than `limit`."""
     body = incoming.consume()
     finished = False
     try:
         stream = body.stream()
         try:
             chunks = []
-            while True:
+            total = 0
+            while limit is None or total <= limit:
+                most = 65536 if limit is None else min(65536, limit + 1 - total)
                 try:
-                    chunks.append(stream.blocking_read(65536))
+                    chunks.append(stream.blocking_read(most))
                 except Err as e:
                     if isinstance(e.value, StreamError_Closed):
                         break
                     raise
+                total += len(chunks[-1])
+            else:
+                return None
         finally:
             stream.__exit__(None, None, None)
         # Takes the body, so it is not released again below.
@@ -666,3 +712,4 @@ class Actor:
 # `CallError` and `Response` above, so they are imported last; outbound
 # HTTP (`http.fetch`, `http.fetch_all`) uses `_Outside` outside a component.
 from . import aggregate, directory, http, kv, queue, shard, workflow  # noqa: E402
+from .front import Front, accept_channels, hand_off, is_channel, is_channel_handshake, is_websocket  # noqa: E402

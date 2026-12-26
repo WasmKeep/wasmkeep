@@ -11,7 +11,7 @@ actor per user as an inside caller, so the actors' class can be
 | [`todos`](todos) | `wasmkeep:actor/actor` | class `todos`: one actor per user (`todos/alice`), its list in SQLite (`GET /count` its size); it answers its app's front only, and sends `{"count":N}` on every change to the sockets the front handed it |
 
 The same front in TypeScript is [`examples/ts-todo-front`](../ts-todo-front),
-over this `todos` class.
+and in Python [`examples/py-todo-front`](../py-todo-front), over this `todos` class.
 
 ## Run it
 
