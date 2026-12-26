@@ -153,7 +153,6 @@ static wk_response with_etag(wk_response r, uint64_t version) {
 /* ------------------------------------------------------------------ kv */
 
 static wk_response kv_route(wk_request *req, wk_bytes key) {
-  /* Read if-match first: each wk_request_header call reuses the buffer. */
   const char *match = wk_request_header(req, "if-match");
   bool has_version = false;
   uint64_t version = 0;

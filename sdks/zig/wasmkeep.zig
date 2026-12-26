@@ -394,7 +394,8 @@ pub const Request = struct {
         return self.readBody() catch @panic("request body read failed");
     }
 
-    /// A header's value (names are lowercase); valid until the next call.
+    /// A header's value (names are lowercase). It lives until the handler returns,
+    /// whatever is read after it.
     pub fn header(self: *Request, name: [*:0]const u8) ?[]const u8 {
         const v = c.wk_request_header(self.raw, name) orelse return null;
         return std.mem.span(v);

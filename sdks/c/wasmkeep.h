@@ -276,7 +276,8 @@ bool wk_request_body_read(wk_request *req, wk_bytes *out);
 /* Compatibility helper: traps on failure. Use wk_request_body_read to
  * handle a broken stream or allocation failure without trapping. */
 wk_bytes wk_request_body(wk_request *req);
-/* A header's value (NUL-terminated), or NULL. Names are lowercase. */
+/* A header's value (NUL-terminated), or NULL. Names are lowercase. Lives until the
+ * handler returns, whatever is read after it. */
 const char *wk_request_header(wk_request *req, const char *name);
 
 typedef enum wk_origin {
