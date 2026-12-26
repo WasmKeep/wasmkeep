@@ -12,21 +12,26 @@ use wasmkeep_cluster::upgrade::{STATE_SEALING_BUILT, STATE_SEALING_RELEASE};
 use super::*;
 use crate::sealed::{ObjectName, seal};
 
-const NEXT: Minor = STATE_SEALING_RELEASE;
+pub(super) const NEXT: Minor = STATE_SEALING_RELEASE;
 const FORMAT: &str = "prod/formats/acme/shop/recorded-head";
 
-fn root() -> StateRoot {
+pub(super) fn root() -> StateRoot {
     StateRoot::new("prod", "acme", "shop")
 }
 
-async fn put_at(app: &StateKeys, key: &str, body: &[u8]) {
+pub(super) async fn put_at(app: &StateKeys, key: &str, body: &[u8]) {
     let body = PutPayload::from(body.to_vec());
     app.store.put(&StorePath::from(key), body).await.unwrap();
 }
 
+/// The name of the segment at transaction `n + 1`.
+pub(super) fn object(n: u64) -> String {
+    format!("wal/{:016x}-{:016x}-{:016x}.ltx", n + 1, 1, 1)
+}
+
 /// A history object, sealed under `key` or plain. Its name in the bucket.
-async fn history_object(app: &StateKeys, n: u64, key: Option<&DataKey>) -> String {
-    let object = format!("wal/{n:016x}");
+pub(super) async fn history_object(app: &StateKeys, n: u64, key: Option<&DataKey>) -> String {
+    let object = object(n);
     let ltx = b"LTX1 and a file".to_vec();
     let name = ObjectName::history(&root(), "cart", "78", &object);
     let body = key.map_or_else(|| ltx.clone(), |key| seal(key, &name, ltx.clone()).unwrap());
@@ -36,7 +41,7 @@ async fn history_object(app: &StateKeys, n: u64, key: Option<&DataKey>) -> Strin
 }
 
 /// Everything in the bucket but the probes, to see that nothing changed.
-async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
+pub(super) async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
     let metas: Vec<_> = app.store.list(None).try_collect().await.unwrap();
     let mut out = BTreeMap::new();
     for meta in metas {
@@ -49,7 +54,7 @@ async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
 
 /// An app whose floor is at the release that seals state, and its operator, as
 /// a `wasmkeep` of that release.
-async fn next_release() -> (Arc<Bucket>, StateKeys, Operator) {
+pub(super) async fn next_release() -> (Arc<Bucket>, StateKeys, Operator) {
     let (bucket, app) = new_app();
     put_at(&app, FLOOR, &floor::encode(NEXT)).await;
     put_at(&app, FORMAT, app_format::ENABLED_BODY).await;
@@ -385,18 +390,21 @@ async fn a_history_is_counted_by_first_bytes() {
     assert_eq!(app.history(Some(3)).await.unwrap().total(), 3);
 
     let base = root().bucket_base(Family::History);
-    put_at(&app, &format!("{base}/cart/78/wal/empty"), b"").await;
-    put_at(
-        &app,
-        &format!("{base}/cart/78/wal/later"),
-        b"WKSEAL\x00\x02 and more",
-    )
-    .await;
+    let named = |n| format!("{base}/cart/78/{}", object(n));
+    put_at(&app, &named(8), b"").await;
+    put_at(&app, &named(9), b"WKSEAL\x00\x02 and more").await;
+    // What no reader takes for history is named, and not looked at.
+    for other in ["cart/78/wal/notes", "cart/notes", "notes"] {
+        put_at(&app, &format!("{base}/{other}"), b"LTX1").await;
+    }
     let found = app.history(None).await.unwrap();
     assert_eq!((found.unreadable, found.total()), (2, 7));
+    assert_eq!((found.other, found.other_named.len()), (3, 3));
     let report = app.report(&keys, Some(found), 0).await.unwrap();
     let problems = report.problems.join("\n");
-    assert!(problems.contains("wal/empty (empty)"), "{problems}");
+    assert!(problems.contains(".ltx (empty)"), "{problems}");
+    let notes = report.notes.join("\n");
+    assert!(notes.contains("cart/78/wal/notes"), "{notes}");
     // The app has data keys that nothing uses, and sealed history.
     assert!(
         problems.contains("does not say that the app is sealed"),
@@ -1600,16 +1608,16 @@ async fn nothing_is_sealed_or_rotated_before_its_release() {
     assert_eq!(all(&app).await, before);
 }
 
-async fn live_node(app: &StateKeys, id: &str, version: &str) {
+pub(super) async fn live_node(app: &StateKeys, id: &str, version: &str) {
     live_node_saying(app, id, version, "take sealed-state").await;
 }
 
-async fn live_node_saying(app: &StateKeys, id: &str, version: &str, words: &str) {
+pub(super) async fn live_node_saying(app: &StateKeys, id: &str, version: &str, words: &str) {
     let body = node_saying(id, version, words);
     put_at(app, &format!("prod/nodes/{id}"), &body).await;
 }
 
-fn node_saying(id: &str, version: &str, words: &str) -> Vec<u8> {
+pub(super) fn node_saying(id: &str, version: &str, words: &str) -> Vec<u8> {
     let now = crate::alarm::now_ms();
     format!(
         "wasmkeep-node 3\nlive test\n{now}\n{id}\nhttp://10.0.0.9:8080\n{version}\nacme/shop\n\n\n\
@@ -2076,7 +2084,7 @@ async fn a_line_is_not_written_for_an_app_that_never_was_sealed() {
 }
 
 /// A live node with the line that `said` holds.
-async fn node_with(app: &StateKeys, id: &str, said: SealedState) {
+pub(super) async fn node_with(app: &StateKeys, id: &str, said: SealedState) {
     let words = format!(
         "take sealed-state\nload actors=0 sockets=0\n{}",
         said.line()
@@ -2085,7 +2093,7 @@ async fn node_with(app: &StateKeys, id: &str, said: SealedState) {
 }
 
 /// What a node that serves the app with the first of `keys` says of `line`.
-fn serving(keys: &[SecretsKey], line: Option<Current>) -> SealedState {
+pub(super) fn serving(keys: &[SecretsKey], line: Option<Current>) -> SealedState {
     SealedState {
         secrets: vec![keys[0].id().into()],
         keys: line.map(|line| line.number).into_iter().collect(),

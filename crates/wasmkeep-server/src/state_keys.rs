@@ -65,7 +65,9 @@ mod rights;
 
 pub use carry::{Adoption, Bring, Carried};
 pub use history::{History, Under};
-pub use operate::{Estimate, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait};
+pub use operate::{
+    Estimate, Finish, Finished, Left, Lost, OperateError, Operator, Rewrite, Rotated, Sealed, Wait,
+};
 pub use report::{Copy, Number, Report, Standing};
 pub use retire::{Kept, Retired, apps_with_data_keys};
 pub use rights::{Right, Rights, Unread};
@@ -804,6 +806,12 @@ impl StateKeys {
     /// The error of a request that asked for `doing` in the app's folder.
     fn failed(&self, doing: &'static str) -> impl Fn(object_store::Error) -> StateKeyError {
         bucket(doing, self.base())
+    }
+
+    /// Where the app's data keys are in the bucket.
+    #[must_use]
+    pub fn folder(&self) -> String {
+        format!("{}/", self.base())
     }
 
     fn path(&self, name: &str) -> StorePath {

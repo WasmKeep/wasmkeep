@@ -10,6 +10,7 @@ use super::*;
 
 mod carry;
 mod commands;
+mod finish;
 
 type Stream<T> = futures_util::stream::BoxStream<'static, object_store::Result<T>>;
 
@@ -525,7 +526,7 @@ async fn a_rotation_adds_a_number_and_keeps_the_ones_before() {
     check(&bucket, &keys, &given, "rotations").await;
 }
 
-fn current(number: u64, oldest: u64, used: Use) -> Current {
+const fn current(number: u64, oldest: u64, used: Use) -> Current {
     Current {
         number,
         oldest,

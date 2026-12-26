@@ -1182,6 +1182,12 @@ pub(super) fn render_page(
             &m.reseal_actors,
         ),
         (
+            "wasmkeep_restore_left_out_objects_total",
+            "counter",
+            "Objects that an encrypted app takes no more, left out of its actors' restores (ADR 0051), by tenant and app.",
+            &m.left_out,
+        ),
+        (
             "wasmkeep_sealed_writes_refused_total",
             "counter",
             "Writes not sent because this node refuses the app for its encryption (ADR 0051), by tenant and app.",

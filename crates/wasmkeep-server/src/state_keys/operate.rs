@@ -7,17 +7,18 @@
 //! what it returns, so a node can call the same code.
 //!
 //! All of it refuses until [`STATE_SEALING_BUILT`], before it reads or writes
-//! anything. What is still to be built before that turns: the pass that seals old
-//! history again, and both `--finish`.
+//! anything.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use wasmkeep_cluster::app_format::AppFormat;
 use wasmkeep_cluster::app_format::floor::{self, Minor};
+use wasmkeep_cluster::lease::LeaseConfig;
 use wasmkeep_cluster::membership::NodeInfo;
-use wasmkeep_cluster::sealed_state::SealedState;
+use wasmkeep_cluster::sealed_state::{LATE_MS, SealedState};
 use wasmkeep_cluster::upgrade::{self, Blocked, STATE_SEALING_BUILT, this_minor};
 
 use super::{
@@ -29,9 +30,11 @@ use crate::sealed::DataKey;
 use crate::secrets::SecretsKey;
 
 mod estimate;
+mod finish;
 mod nodes;
 
 pub use estimate::Estimate;
+pub use finish::{Finish, Finished, Left};
 pub use nodes::Wait;
 
 /// Objects looked at before a first key is drawn: see [`Operator::seal`].
@@ -94,6 +97,32 @@ pub enum OperateError {
         .0.join(", ")
     )]
     NodesNotOpened(Vec<String>),
+    /// Nodes from which something older may still come, each with why.
+    #[error(
+        "objects in the clear, or under an older data key, may still come from {}. Nothing was \
+         written. Run it again, or give it longer with --wait; a node that goes on without \
+         saying so has not read how the app stands: its log says why",
+        .0.join(", ")
+    )]
+    NodesMaySend(Vec<String>),
+    /// Each time everything was read, nodes had begun meanwhile.
+    #[error(
+        "each time all of the history was read, nodes had begun meanwhile that did not say what \
+         they encrypt under: {}. Nothing written; run it again once they stay up",
+        .0.join(", ")
+    )]
+    NodesKeepComing(Vec<String>),
+    /// Actors for which a restore was asked, which has not ended.
+    #[error(
+        "a restore of {} is asked for and has not ended: what it brings may be in the clear, or \
+         under an older data key. Wait for it (`wasmkeep actor restore` says how it ends), then \
+         run this again. Nothing written",
+        .0.join(", ")
+    )]
+    RestoresPending(Vec<String>),
+    /// Something still needs what the app would take no more.
+    #[error("{0}")]
+    Left(Box<Left>),
     /// The oldest number given is below what the nodes saw.
     #[error(
         "--oldest {oldest} is below {seen}, the oldest number that live nodes saw accepted: it \
@@ -300,6 +329,13 @@ pub struct Operator {
     /// build's own). Fields so that the tests can be a release that does.
     built: bool,
     this: Option<Minor>,
+    /// Whether the app's floor and its nodes are asked for the version that seals state.
+    gated: bool,
+    /// How long a node lease lasts, how long what had left a node may still land, and
+    /// how often `finish` looks. Fields for the tests, which cannot wait minutes.
+    lease: LeaseConfig,
+    late_ms: u64,
+    look_every: Duration,
 }
 
 impl Operator {
@@ -314,14 +350,37 @@ impl Operator {
             app: app.to_owned(),
             built: STATE_SEALING_BUILT,
             this: None,
+            gated: true,
+            lease: LeaseConfig::default_safe(),
+            late_ms: LATE_MS,
+            look_every: finish::LOOK_EVERY,
         }
     }
 
-    /// The same, as a `wasmkeep` of `minor` that seals state: for this
-    /// crate's tests only, so that no command can.
-    #[cfg(test)]
-    pub(crate) fn with_built(mut self, minor: Minor) -> Self {
+    /// The same, as a `wasmkeep` of `minor` that seals state: for tests only, so that
+    /// no command can.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_built(mut self, minor: Minor) -> Self {
         (self.built, self.this) = (true, Some(minor));
+        self
+    }
+
+    /// The same, beside nodes of this very version, for tests that run real ones.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn beside_this_version(mut self) -> Self {
+        (self.built, self.gated) = (true, false);
+        self
+    }
+
+    /// The same, with other times to wait and between two looks, for tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_pace(mut self, lease: LeaseConfig, late: Duration, look_every: Duration) -> Self {
+        self.lease = lease;
+        self.late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX);
+        self.look_every = look_every;
         self
     }
 
@@ -364,7 +423,8 @@ impl Operator {
                 folder: format!("{}/", self.keys.base()),
             });
         }
-        for form in [super::FORMAT, "wasmkeep-sealed 1"] {
+        let forms = [super::FORMAT, "wasmkeep-sealed 1"];
+        for form in forms.into_iter().filter(|_| self.gated) {
             let row = upgrade::format(form)
                 .ok_or_else(|| OperateError::App(format!("no gate for {form}")))?;
             readers.gate(row)?;

@@ -95,6 +95,10 @@ pub(crate) enum ReplicaError {
     /// returned by [`Replica::restore`].
     #[error("restore: {0}")]
     MissingLink(String),
+    /// An object of the plan is one that the app takes no more (ADR 0051, section 7):
+    /// planned once more without it. Never returned by [`Replica::restore`].
+    #[error("restore: {0}")]
+    TakenNoMore(String),
     /// The tail the hold's record carries was not resolved (ADR 0046, rule
     /// 2): its witness's store did not answer, answered as another store,
     /// or the bucket failed. Nothing restored, the tail kept; retryable

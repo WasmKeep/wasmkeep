@@ -161,6 +161,25 @@ impl Quiet {
         waiting
     }
 
+    /// The live nodes that do not say so of `leases`, a later listing than the one that had
+    /// the empty answer, though they wrote since: a process that began, or that took back
+    /// what it had said. Neither sends anything older by itself (above). For whoever read
+    /// for hours after that answer, and rests on it once more.
+    pub fn unsaid_since<'a>(
+        &self,
+        leases: impl IntoIterator<Item = LeaseSeen<'a>>,
+    ) -> BTreeSet<String> {
+        let unsaid = leases.into_iter().filter(|lease| {
+            let key = (lease.node.to_owned(), lease.instance.to_owned());
+            let known = self.known.get(&key);
+            let says = lease.said.and_then(|said| said.seals);
+            lease.state == NodeState::Live
+                && says.is_none_or(|seals| seals < self.number)
+                && known.is_none_or(|known| lease.modified_ms > known.modified_ms)
+        });
+        unsaid.map(|lease| lease.node.to_owned()).collect()
+    }
+
     /// The nodes of which a process ended without a word, each once: done by the time
     /// that passed alone. For whoever just had an empty answer.
     #[must_use]

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)] // test code
 
 mod batched;
+mod left_out;
 mod one_reader;
 mod peer;
 mod sealed;

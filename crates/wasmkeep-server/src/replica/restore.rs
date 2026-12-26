@@ -548,6 +548,132 @@ pub(super) fn log_restore_end(
     }
 }
 
+/// A restore whose plan met an object that the app takes no more (ADR 0051, section 7):
+/// in the clear once the app takes only encrypted ones, or under a data key below the
+/// oldest accepted. `--finish` found none, so it came later: from a machine whose clock
+/// stood still, or from somebody who may write to the bucket. It is not opened and never
+/// deleted here. The restore plans without it if nothing acknowledged can be in it:
+///
+/// - what is left is one whole chain, and proves the recorded head, as any plan must;
+/// - and what is left out is not past its end, unless the last holder recorded where its
+///   acknowledged writes ended. After a crash the recorded head is the one of before, and
+///   the last object there may hold a write that a client was told is kept.
+pub(super) struct Without {
+    /// What the first plan said of the object that it met.
+    why: String,
+    /// All of them that the last listing showed, relative to the actor's folder.
+    keys: Vec<String>,
+}
+
+impl Without {
+    #[cfg(test)]
+    pub(super) fn of(key: String) -> Self {
+        let (why, keys) = (String::new(), vec![key]);
+        Self { why, keys }
+    }
+
+    /// Takes them out of `listed`, each object looked at by its first bytes.
+    async fn take_out(
+        &mut self,
+        cluster: &Cluster,
+        listed: &mut Vec<(String, object_store::ObjectMeta)>,
+    ) -> Result<(), ReplicaError> {
+        use futures_util::{StreamExt as _, TryStreamExt as _};
+        let sealing = cluster.sealing();
+        let looks: Vec<_> = listed
+            .iter()
+            .map(|(key, meta)| async move {
+                let look = sealing.takes_no_more(cluster.store.as_ref(), &meta.location, meta.size);
+                match tokio::time::timeout(READ_IDLE, look).await {
+                    Ok(Ok(no_more)) => Ok(no_more.then(|| key.clone())),
+                    Ok(Err(e)) => Err(ReplicaError::Bucket(e.to_string())),
+                    Err(_) => Err(ReplicaError::Bucket(format!("{key}: no answer"))),
+                }
+            })
+            .collect();
+        let looked = futures_util::stream::iter(looks).buffered(READ_AHEAD);
+        let looked: Vec<Option<String>> = looked.try_collect().await?;
+        self.keys = looked.into_iter().flatten().collect();
+        listed.retain(|(key, _)| !self.keys.contains(key));
+        Ok(())
+    }
+
+    /// Why an acknowledged write may be in what `plan` leaves out; `None`: it cannot, once
+    /// the plan has proven `floor`.
+    pub(super) fn may_be_needed(
+        &self,
+        plan: &Plan,
+        floor: Option<&Requirement>,
+    ) -> Option<&'static str> {
+        let head = plan.head();
+        if head == EMPTY {
+            return Some("nothing else of its history is there");
+        }
+        let needed = wasmkeep_cluster::local_heads::may_be_needed(&self.positions(), head, floor);
+        needed.then_some(
+            "it is the last of its history, and the node that held the actor last did not record \
+             where its acknowledged writes end. If what it holds may be lost, move it away once \
+             it is copied: the actor then opens with the rest",
+        )
+    }
+
+    fn positions(&self) -> Vec<SegmentId> {
+        let left = Listing::from_keys(self.keys.iter().map(String::as_str));
+        let segments = left.segments.iter().map(|s| s.id);
+        segments.chain(left.snapshots.iter().copied()).collect()
+    }
+
+    /// Whether what is left out is the object at `floor` itself.
+    fn has(&self, floor: Option<&Requirement>) -> bool {
+        floor.is_some_and(|floor| {
+            self.positions().iter().any(|id| {
+                matches!(floor.head, Position::Known { generation, txid, .. }
+                    if (generation, txid) == (id.generation, id.txid))
+            })
+        })
+    }
+
+    /// Says what became of it.
+    fn end(
+        self,
+        cluster: &Cluster,
+        address: &ActorAddress,
+        restored: Result<Replica, ReplicaError>,
+    ) -> Result<Replica, ReplicaError> {
+        let labels = cluster.sealing().labels();
+        let (app, actor) = (crate::logging::app(address), crate::logging::actor(address));
+        let left_out = &self.keys;
+        match restored {
+            Ok(replica) => {
+                crate::metrics::left_out(labels, left_out.len() as u64);
+                tracing::warn!(app = %app, actor = %actor, ?left_out, head = ?replica.head, "objects that the app takes no more were left out of an actor's restore: the rest is whole and has every acknowledged write. They stay where they are until a collection removes them; `wasmkeep cluster verify` names them");
+                Ok(replica)
+            }
+            Err(
+                ReplicaError::Restore(why)
+                | ReplicaError::Visibility(why)
+                | ReplicaError::MissingLink(why)
+                | ReplicaError::TakenNoMore(why),
+            ) => {
+                tracing::error!(app = %app, actor = %actor, ?left_out, "an actor stays closed: an object that the app takes no more may hold an acknowledged write");
+                let named = |key: &String| format!("{}/{key}", cluster.history_key(address));
+                let mut objects: Vec<String> = left_out.iter().take(3).map(named).collect();
+                if left_out.len() > objects.len() {
+                    objects.push(format!("{} more", left_out.len() - objects.len()));
+                }
+                Err(ReplicaError::Restore(format!(
+                    "{}. What the app takes no more may hold an acknowledged write, so the actor \
+                     stays closed. Without {}: {why}. First copy each to a safe place. A backup of \
+                     the app has the actor as it was before",
+                    self.why,
+                    objects.join(", ")
+                )))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// The pauses between the at most ten listings of that discovery (ms).
 const RELIST_MS: [u64; 9] = [100, 200, 400, 800, 1_600, 1_600, 1_600, 1_600, 1_600];
 
@@ -1054,6 +1180,9 @@ impl Replica {
         // Whether every listing so far showed a link missing: only all ten
         // listings the bound allows, each so, make it a corruption.
         let mut all_missing = true;
+        // Once the plan met an object that the app takes no more: why, and what is left
+        // out of the plan since.
+        let mut without: Option<Without> = None;
         let restored = loop {
             let tried = Self::restore_within(
                 cluster,
@@ -1064,10 +1193,17 @@ impl Replica {
                 max_db_bytes,
                 floor.as_ref(),
                 reach,
+                without.as_mut(),
             )
             .await;
             all_missing &= matches!(tried, Err(ReplicaError::MissingLink(_)));
             match tried {
+                Err(ReplicaError::TakenNoMore(why)) if without.is_none() => {
+                    without = Some(Without {
+                        why,
+                        keys: Vec::new(),
+                    });
+                }
                 Err(ReplicaError::Visibility(why) | ReplicaError::MissingLink(why))
                     if attempt < RELIST_MS.len() =>
                 {
@@ -1089,6 +1225,10 @@ impl Replica {
                 Err(ReplicaError::Visibility(why)) => break Err(ReplicaError::Visibility(why)),
                 other => break other,
             }
+        };
+        let restored = match without {
+            Some(without) => without.end(cluster, address, restored),
+            None => restored,
         };
         if let (Err(ReplicaError::Visibility(why)), Some(key)) = (&restored, &key) {
             cluster.pending.refused(key);
@@ -1134,10 +1274,14 @@ impl Replica {
         max_db_bytes: u64,
         floor: Option<&Requirement>,
         reach: Option<wasmkeep_cluster::witness::Position>,
+        mut without: Option<&mut Without>,
     ) -> Result<Self, ReplicaError> {
         let store = Arc::clone(&cluster.store);
         let prefix = format!("{}/", cluster.history_key(address));
-        let listed = list_listed(&store, &prefix, Some(READ_IDLE)).await?;
+        let mut listed = list_listed(&store, &prefix, Some(READ_IDLE)).await?;
+        if let Some(without) = without.as_deref_mut() {
+            without.take_out(cluster, &mut listed).await?;
+        }
         let keys: Vec<String> = listed.iter().map(|(k, _)| k.clone()).collect();
         let sizes: std::collections::HashMap<String, u64> = listed
             .iter()
@@ -1155,6 +1299,11 @@ impl Replica {
             }
             e => ReplicaError::Restore(e.to_string()),
         })?;
+        if let Some(without) = without.as_deref()
+            && let Some(why) = without.may_be_needed(&plan, floor)
+        {
+            return Err(ReplicaError::Restore(why.into()));
+        }
         // ADR 0046: a listing behind what the tail's resolution saw (its
         // uploads, or the head that covered it) is listed again.
         if let Some(top) = reach {
@@ -1194,6 +1343,12 @@ impl Replica {
             floor = None;
         }
         if structural == Proof::Missing {
+            // No later listing changes that.
+            if without.as_deref().is_some_and(|without| without.has(floor)) {
+                return Err(ReplicaError::Restore(
+                    "the history does not reach the recorded end of the acknowledged writes".into(),
+                ));
+            }
             return Err(ReplicaError::Visibility(format!(
                 "the listing's chain ends at {:?} and shows neither {:?} nor what was built on it",
                 plan.head(),
@@ -1711,7 +1866,11 @@ impl Replica {
             let name = || sealing.name_of(&self.address, &key);
             let opening = sealing
                 .prepare(cluster.lease_epoch(), name, &path, &bytes, max_object)
-                .await?;
+                .await
+                .map_err(|e| match e {
+                    NotOpened::TakenNoMore(why) => ReplicaError::TakenNoMore(why),
+                    e => e.into(),
+                })?;
             let number = opening.number();
             let applied = tokio::task::spawn_blocking(move || {
                 let (ltx, put_back) = opening.open(bytes)?;
@@ -1818,7 +1977,7 @@ impl From<NotOpened> for ReplicaError {
     fn from(e: NotOpened) -> Self {
         match e {
             // As an LTX file whose checksum is wrong: never "no object".
-            NotOpened::Corrupt(why) => Self::Restore(why),
+            NotOpened::Corrupt(why) | NotOpened::TakenNoMore(why) => Self::Restore(why),
             NotOpened::NoKey(why) | NotOpened::Refused(why) => Self::Keys(why),
             NotOpened::Bucket(why) => Self::Bucket(why),
         }

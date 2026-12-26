@@ -354,6 +354,17 @@ pub async fn announce_change(
     tenant: &str,
     app: &str,
 ) -> Result<(), object_store::Error> {
+    let body = wasmkeep_cluster::app_changed::body(&wasmkeep_cluster::control::new_request_id());
+    write_marker(store, prefix, (tenant, app), body).await
+}
+
+/// Writes the app's change marker with a `body` that is another than the last.
+pub(crate) async fn write_marker(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    (tenant, app): (&str, &str),
+    body: Vec<u8>,
+) -> Result<(), object_store::Error> {
     let prefix = prefix.trim_matches('/');
     let prefix = if prefix.is_empty() {
         String::new()
@@ -361,7 +372,6 @@ pub async fn announce_change(
         format!("{prefix}/")
     };
     let key = wasmkeep_cluster::app_changed::key(&prefix, tenant, app);
-    let body = wasmkeep_cluster::app_changed::body(&wasmkeep_cluster::control::new_request_id());
     store
         .put(&StorePath::from(key), PutPayload::from(body))
         .await

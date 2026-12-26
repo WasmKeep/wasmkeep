@@ -399,6 +399,14 @@ impl Report {
                 history.unreadable_named.join(", ")
             ));
         }
+        if history.other > 0 {
+            self.notes.push(format!(
+                "{} object(s) in the actors' folders are no history by their names, and were not \
+                 looked at: {}",
+                history.other,
+                history.other_named.join(", ")
+            ));
+        }
         let broken = matches!(self.standing, Standing::Broken { .. });
         if !broken && self.sealed().is_none() {
             self.problems.push(
@@ -615,6 +623,7 @@ impl Report {
                 "plain": history.plain,
                 "sealed": sealed,
                 "unreadable": history.unreadable,
+                "other": history.other,
             })
         });
         json!({

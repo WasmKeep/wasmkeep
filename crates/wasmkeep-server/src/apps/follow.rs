@@ -46,6 +46,8 @@ pub struct AppReads {
     /// before, and what wakes whoever waits for the next.
     marker_moves: AtomicU64,
     marker_moved: tokio::sync::Notify,
+    /// How many of them asked the pass over old history to look again.
+    look_again: AtomicU64,
     /// Whether a secrets follower runs for this app.
     secrets_follower: AtomicBool,
     /// The count of reads the secrets follower has finished a pass for.
@@ -83,7 +85,15 @@ impl AppReads {
         self.marker_moved.notified().await;
     }
 
-    fn marker_moves_now(&self) {
+    /// How many times it asked the pass over old history to look again (ADR 0051).
+    pub(crate) fn asked_to_look_again(&self) -> u64 {
+        self.look_again.load(Ordering::SeqCst)
+    }
+
+    fn marker_moves_now(&self, body: Option<&[u8]>) {
+        if body.is_some_and(wasmkeep_cluster::app_changed::asks_to_look_again) {
+            self.look_again.fetch_add(1, Ordering::SeqCst);
+        }
         self.marker_moves.fetch_add(1, Ordering::SeqCst);
         self.marker_moved.notify_one();
     }
@@ -233,7 +243,7 @@ impl AppRef {
                 reads.marker_read();
                 if last_marker.as_ref() != Some(body) {
                     last_marker = Some(body.clone());
-                    reads.marker_moves_now();
+                    reads.marker_moves_now(body.as_deref());
                 }
             }
             let due = woken

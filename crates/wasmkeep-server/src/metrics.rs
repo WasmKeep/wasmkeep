@@ -570,6 +570,9 @@ pub(crate) struct Metrics {
     pub(crate) resealed_actors: Family<AtomicU64>,
     /// The actors it is not done with, by `state` (a gauge).
     pub(crate) reseal_actors: Family<AtomicU64>,
+    /// Objects that an encrypted app takes no more, left out of its actors' restores
+    /// (ADR 0051, section 7).
+    pub(crate) left_out: Family<AtomicU64>,
     /// Objects of the history of an app that this node refuses for its
     /// encryption, not written (ADR 0051).
     pub(crate) sealed_writes_refused: Family<AtomicU64>,
@@ -1781,6 +1784,11 @@ pub(crate) fn resealed(app: &str, outcome: &str) {
 pub(crate) fn reseal_actors(app: &str, state: &str, n: u64) {
     let gauge = METRICS.reseal_actors.get_in(app, &[("state", state)]);
     gauge.store(n, Ordering::Relaxed);
+}
+/// `n` objects that the app `app` names takes no more were left out of a restore.
+pub(crate) fn left_out(app: &str, n: u64) {
+    let counter = METRICS.left_out.get_in(app, &[]);
+    counter.fetch_add(n, Ordering::Relaxed);
 }
 /// An object of the history of the app `app` names was not written: the app is
 /// refused here, and is or may be encrypted.

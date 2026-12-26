@@ -1,0 +1,442 @@
+//! `--finish` of `state seal` and `state rotate-key`: what stops each, what does not,
+//! and what each says.
+
+use wasmkeep_cluster::app_changed;
+use wasmkeep_cluster::lease::LeaseConfig;
+use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
+use wasmkeep_cluster::sealed_state::SealedState;
+use wasmkeep_cluster::state_root::{Family, StateRoot};
+
+use super::commands::{
+    NEXT, all, history_object, live_node_saying, next_release, node_saying, node_with, object,
+    put_at, root, serving,
+};
+use super::*;
+use crate::sealed::{ObjectName, seal};
+
+/// An encrypted app under data key 0, and its operator, who does not wait for long.
+struct App {
+    app: StateKeys,
+    operator: Operator,
+    keys: [SecretsKey; 2],
+    first: DataKey,
+}
+
+const SEALED: Current = current(0, 0, Use::Sealed);
+
+async fn sealed() -> App {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys, Wait::none()).await.unwrap();
+    let first = app.read(&keys, 0).await.unwrap();
+    let lease = LeaseConfig::new(300, 100, 50, 20).unwrap();
+    let (late, every) = (Duration::from_millis(200), Duration::from_millis(20));
+    App {
+        app,
+        operator: operator.with_pace(lease, late, every),
+        keys,
+        first,
+    }
+}
+
+impl App {
+    async fn finish(&self, what: Finish) -> Result<Finished, OperateError> {
+        self.operator.finish(what, &self.keys, self.wait()).await
+    }
+
+    fn wait(&self) -> Wait<'static> {
+        Wait {
+            most: Duration::from_secs(5),
+            say: &|_| {},
+        }
+    }
+
+    /// Refused, each of `parts` said, and nothing changed but the app's change marker.
+    async fn refused(&self, what: Finish, parts: &[&str]) -> OperateError {
+        let but_the_marker = async || {
+            let mut all = all(&self.app).await;
+            all.remove("prod/apps/acme/shop/changed");
+            all
+        };
+        let before = but_the_marker().await;
+        let refused = self.finish(what).await.unwrap_err();
+        let said = refused.to_string();
+        for part in parts {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(but_the_marker().await, before, "{said}");
+        refused
+    }
+
+    async fn line(&self) -> Current {
+        self.app.read_current(&self.keys).await.unwrap().unwrap().0
+    }
+
+    async fn deletes(&self, key: &str) {
+        self.app.store.delete(&StorePath::from(key)).await.unwrap();
+    }
+
+    /// Puts an object of the actor `cart/<name>`, sealed under `key` or plain.
+    async fn puts(&self, name: &str, object: &str, key: Option<&DataKey>) -> String {
+        let ltx = b"LTX1 and a file".to_vec();
+        let named = ObjectName::history(&root(), "cart", name, object);
+        let body = key.map_or_else(
+            || ltx.clone(),
+            |key| seal(key, &named, ltx.clone()).unwrap(),
+        );
+        let at = root().bucket_key(Family::History, &format!("cart/{name}/{object}"));
+        put_at(&self.app, &at, &body).await;
+        at
+    }
+
+    async fn record(&self, name: &str, record: &OwnerRecord) {
+        let at = root().bucket_key(Family::Owners, &format!("cart/{name}"));
+        put_at(&self.app, &at, &record.encode()).await;
+    }
+}
+
+fn snapshot(txid: u64) -> String {
+    let generation = 1;
+    snapshot_key(SegmentId { generation, txid })
+}
+
+#[tokio::test]
+async fn a_conversion_ends_once_nothing_is_in_the_clear() {
+    let app = sealed().await;
+    node_with(&app.app, "n1", serving(&app.keys, Some(SEALED))).await;
+    let plain = history_object(&app.app, 0, None).await;
+    history_object(&app.app, 1, Some(&app.first)).await;
+    // Nobody opens these: they are named, and in nobody's way.
+    let staged = root().bucket_key(Family::Restores, "cart/78/0123456789abcdef");
+    put_at(&app.app, &staged, b"a request").await;
+    put_at(&app.app, &format!("{staged}.done"), b"its outcome").await;
+    let notes = root().bucket_key(Family::History, "cart/78/notes");
+    put_at(&app.app, &notes, b"LTX1").await;
+
+    let parts = ["1 object(s)", "1 actor(s)", "cart/78", "Nothing written"];
+    let refused = app.refused(Finish::Conversion, &parts).await;
+    assert!(matches!(refused, OperateError::Left(_)));
+    // The nodes are asked to look again, by the marker.
+    let marker = all(&app.app).await["prod/apps/acme/shop/changed"].clone();
+    assert!(app_changed::asks_to_look_again(&marker));
+
+    app.deletes(&plain).await;
+    let done = app.finish(Finish::Conversion).await.unwrap();
+    let ended = current(0, 0, Use::SealedOnly);
+    assert_eq!((done.current, done.already), (ended, false));
+    assert_eq!((done.history.total(), done.history.other), (1, 1));
+    assert_eq!((app.line().await, done.silent), (ended, vec![]));
+    let marker = all(&app.app).await["prod/apps/acme/shop/changed"].clone();
+    assert!(!app_changed::asks_to_look_again(&marker));
+    // Again, whatever is there: it ended.
+    history_object(&app.app, 0, None).await;
+    assert!(app.finish(Finish::Conversion).await.unwrap().already);
+}
+
+/// The end of a rotation refuses what is under an older key, and takes what is in the
+/// clear, which needs none.
+#[tokio::test]
+async fn a_rotation_ends_with_plain_objects_left() {
+    let app = sealed().await;
+    history_object(&app.app, 0, None).await;
+    let old = history_object(&app.app, 1, Some(&app.first)).await;
+    let rotated = app.operator.rotate(&app.keys, None, Wait::none()).await;
+    assert_eq!(rotated.unwrap().to, 1);
+    let next = app.app.read(&app.keys, 1).await.unwrap();
+    history_object(&app.app, 2, Some(&next)).await;
+    // The end of the conversion does not mind the older key: it takes both.
+    app.refused(Finish::Conversion, &["1 object(s)"]).await;
+    app.refused(Finish::Rotation, &["1 object(s)", "cart/78"])
+        .await;
+    app.deletes(&old).await;
+    let done = app.finish(Finish::Rotation).await.unwrap();
+    assert_eq!(done.current, current(1, 1, Use::Sealed));
+    assert_eq!(app.line().await, done.current);
+    assert_eq!((done.history.plain, done.history.total()), (1, 2));
+    // An app that never was sealed has neither.
+    let (_, _, operator) = next_release().await;
+    let keys = two_keys();
+    let not = operator.finish(Finish::Rotation, &keys, Wait::none());
+    assert_eq!(not.await, Err(OperateError::NotSealed));
+}
+
+/// Each reason why something is in the way is named with what to do, an actor by its name.
+#[tokio::test]
+async fn what_is_in_the_way_is_named_with_its_remedy() {
+    let app = sealed().await;
+    let off = SealedState {
+        pass_off: true,
+        window: Some(7_200),
+        ..serving(&app.keys, Some(SEALED))
+    };
+    let old = object(0);
+    let alone = async |parts: &[&str]| {
+        app.refused(Finish::Conversion, parts).await;
+    };
+
+    // No node is there to do anything about it.
+    app.puts("a", &old, None).await;
+    alone(&["cart/a", "have not written again", "No node of the app is"]).await;
+    node_with(&app.app, "n1", off).await;
+    alone(&["cart/a", "Every live node of the app is told"]).await;
+
+    // Held by a node that takes no part.
+    app.puts("b", &old, None).await;
+    let held = |by: Option<&str>, recorded| OwnerRecord {
+        holder: by.map(|by| (by.to_owned(), "test".to_owned())),
+        generation: 1,
+        recorded,
+    };
+    app.record("b", &held(Some("n1"), None)).await;
+    alone(&["1 actor(s) held by node n1 (cart/b)"]).await;
+    node_with(&app.app, "n2", serving(&app.keys, Some(SEALED))).await;
+
+    // Written again: a good snapshot, and its segment, lie above.
+    app.puts("c", &old, None).await;
+    app.puts("c", &object(1), Some(&app.first)).await;
+    app.puts("c", &snapshot(2), Some(&app.first)).await;
+    alone(&[
+        "written again (cart/c), whose old objects go",
+        "in about 2 h",
+    ])
+    .await;
+
+    // Its tail is with a node that is gone; with one that is live it is the nodes' work.
+    let tail = |node: &str| RecordedHead {
+        tail: Some(Tail {
+            node: NodeName::new(node).unwrap(),
+            store: StoreId([1; 16]),
+            generation: 1,
+        }),
+        ..RecordedHead::UNKNOWN
+    };
+    app.puts("d", &old, None).await;
+    app.record("d", &held(None, Some(tail("gone")))).await;
+    alone(&["acknowledged writes on node gone (cart/d)", "accept-loss"]).await;
+    app.record("d", &held(None, Some(tail("n2")))).await;
+    let refused = app.finish(Finish::Conversion).await.unwrap_err();
+    assert!(!refused.to_string().contains("accept-loss"), "{refused}");
+
+    // What a removed actor left: no first segment, no record, and below the floor.
+    app.puts("e", &object(4), None).await;
+    let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+        generation: 4,
+        markers: wasmkeep_cluster::generation_floor::Markers::None,
+    };
+    let at = wasmkeep_cluster::generation_floor::key(&StateRoot::new("", "acme", "shop"));
+    put_at(&app.app, &format!("prod/{at}"), &floor.encode()).await;
+    alone(&["1 actor(s) that were removed", "cart/e"]).await;
+
+    // Of no actor, or of no form.
+    let staged = root().bucket_key(Family::Restores, "cart/66/0123456789abcdef.ltx");
+    put_at(&app.app, &staged, b"LTX1").await;
+    app.puts("g", &old, None).await;
+    let at = root().bucket_key(Family::History, &format!("cart/g/{}", object(1)));
+    put_at(&app.app, &at, b"neither").await;
+    alone(&[
+        "1 staged database(s)",
+        "1 object(s) that are neither plain nor encrypted",
+        &format!("{at} ("),
+        "8 object(s) of the history",
+    ])
+    .await;
+}
+
+/// What an `actor restore` staged may be in the clear; the whole app may be on its way
+/// out, or back.
+#[tokio::test]
+async fn nothing_ends_beside_a_restore() {
+    let app = sealed().await;
+    let request = root().bucket_key(Family::Restores, "cart/78/0123456789abcdef");
+    put_at(&app.app, &request, b"a request").await;
+    for what in [Finish::Conversion, Finish::Rotation] {
+        // A rotation has an end only once there is another key.
+        if what == Finish::Rotation {
+            let rotated = app.operator.rotate(&app.keys, None, Wait::none()).await;
+            rotated.unwrap();
+        }
+        let refused = app.refused(what, &["a restore of cart/x is asked"]).await;
+        assert!(matches!(refused, OperateError::RestoresPending(_)));
+        app.refused_early(what, false).await;
+    }
+    put_at(&app.app, &format!("{request}.done"), b"ended").await;
+    let fence = "prod/apps/acme/shop/restoring";
+    put_at(&app.app, fence, b"x").await;
+    app.refused(Finish::Rotation, &["restoring"]).await;
+    app.deletes(fence).await;
+    app.finish(Finish::Rotation).await.unwrap();
+}
+
+/// A restore that is asked for while everything is read stops it all the same.
+#[tokio::test]
+async fn a_restore_asked_for_meanwhile_is_seen() {
+    let app = sealed().await;
+    let request = root().bucket_key(Family::Restores, "cart/78/0123456789abcdef");
+    let refused = app
+        .finish_beside(|line| {
+            line.contains("Looking")
+                .then(|| (request.clone(), b"x".to_vec()))
+        })
+        .await;
+    assert!(matches!(refused, Err(OperateError::RestoresPending(_))));
+    assert_eq!(app.line().await, SEALED);
+}
+
+impl App {
+    /// The end of the conversion, somebody else writing what `then` says after a line
+    /// that the command prints.
+    async fn finish_beside(
+        &self,
+        then: impl Fn(&str) -> Option<(String, Vec<u8>)> + Send + Sync,
+    ) -> Result<Finished, OperateError> {
+        let say = |line: &str| {
+            if let Some((key, body)) = then(line) {
+                let put = put_at(&self.app, &key, &body);
+                futures_util::FutureExt::now_or_never(put).unwrap();
+            }
+        };
+        let most = Duration::from_secs(2);
+        let wait = Wait { most, say: &say };
+        let what = Finish::Conversion;
+        self.operator.finish(what, &self.keys, wait).await
+    }
+
+    /// What was refused before anything was read, and before anybody was waited for if
+    /// `at_once`: for a large app each takes long.
+    async fn refused_early(&self, what: Finish, at_once: bool) {
+        let said = Mutex::new(Vec::<String>::new());
+        let say = |line: &str| said.lock().unwrap().push(line.to_owned());
+        let most = Duration::from_secs(5);
+        let wait = Wait { most, say: &say };
+        let refused = self.operator.finish(what, &self.keys, wait).await;
+        let said = said.into_inner().unwrap();
+        assert!(
+            !said.iter().any(|line| line.contains("Looking")),
+            "{said:?}"
+        );
+        assert!(!at_once || said.is_empty(), "{said:?}");
+        refused.unwrap_err();
+    }
+
+    fn node(&self, id: &str, said: &SealedState) -> (String, Vec<u8>) {
+        let words = format!(
+            "take sealed-state\nload actors=0 sockets=0\n{}",
+            said.line()
+        );
+        let body = node_saying(id, &format!("{NEXT}.0"), &words);
+        (format!("prod/nodes/{id}"), body)
+    }
+}
+
+/// It waits for each node to say that it is done, or to be gone for long enough, and
+/// names those that went without a word.
+#[tokio::test]
+async fn every_node_is_waited_for_and_the_silent_are_named() {
+    let app = sealed().await;
+    let unsaid = SealedState {
+        seals: None,
+        ..serving(&app.keys, Some(SEALED))
+    };
+    // One that lives and says nothing.
+    let alive = async {
+        loop {
+            let (key, body) = app.node("n1", &unsaid);
+            put_at(&app.app, &key, &body).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let (key, body) = app.node("n1", &unsaid);
+    put_at(&app.app, &key, &body).await;
+    let refused = async {
+        let short = Wait {
+            most: Duration::from_millis(900),
+            say: &|_| {},
+        };
+        let finish = Finish::Conversion;
+        app.operator.finish(finish, &app.keys, short).await
+    };
+    let refused = tokio::select! {
+        refused = refused => refused.unwrap_err(),
+        () = alive => unreachable!(),
+    };
+    assert!(matches!(refused, OperateError::NodesMaySend(_)));
+    let said = refused.to_string();
+    assert!(said.contains("n1 (it does not say"), "{said}");
+    assert_eq!(app.line().await, SEALED);
+    // It is gone now, and there is nothing of it but its lease.
+    let done = app.finish(Finish::Conversion).await.unwrap();
+    assert_eq!(done.silent, ["n1"]);
+}
+
+/// A process that begins while everything is read, and has not said yet what it encrypts
+/// under, has all of it read once more: three times, then the command gives up. One that
+/// says so from its first word changes nothing.
+#[tokio::test]
+async fn a_node_that_begins_meanwhile_has_it_read_again() {
+    let app = sealed().await;
+    let says = serving(&app.keys, Some(SEALED));
+    let unsaid = SealedState {
+        seals: None,
+        ..says.clone()
+    };
+    let said = Mutex::new(Vec::<String>::new());
+    let begins = |times: usize, first: &SealedState| {
+        said.lock().unwrap().clear();
+        let first = first.clone();
+        let (app, said, says) = (&app, &said, &says);
+        app.finish_beside(move |line| {
+            let mut said = said.lock().unwrap();
+            said.push(line.to_owned());
+            let looks = said.iter().filter(|line| line.contains("Looking")).count();
+            if line.contains("Looking") && looks <= times {
+                return Some(app.node(&format!("n{looks}"), &first));
+            }
+            // Then it says so, as every node does once it has read the line.
+            line.contains("once more")
+                .then(|| app.node(&format!("n{looks}"), says))
+        })
+    };
+    let keep = begins(9, &unsaid).await.unwrap_err();
+    assert_eq!(keep, OperateError::NodesKeepComing(vec!["n3".into()]));
+    assert_eq!(app.line().await, SEALED);
+    let looks = || {
+        let said = said.lock().unwrap();
+        said.iter().filter(|line| line.contains("Looking")).count()
+    };
+    assert_eq!(looks(), 3);
+    begins(1, &says).await.unwrap();
+    assert_eq!(looks(), 1);
+}
+
+/// A node that cannot stay beside the change is named, before anything is read and after.
+#[tokio::test]
+async fn nodes_are_asked_before_and_after() {
+    let app = sealed().await;
+    let refuses = SealedState {
+        refused: Some("needs-key".into()),
+        ..serving(&app.keys, Some(SEALED))
+    };
+    let (key, body) = app.node("n1", &refuses);
+    let meanwhile = app
+        .finish_beside(|line| {
+            line.contains("Looking")
+                .then(|| (key.clone(), body.clone()))
+        })
+        .await;
+    assert!(matches!(meanwhile, Err(OperateError::NodesNotReady(_))));
+    app.refused(Finish::Conversion, &["n1 refuses the app"])
+        .await;
+    let unsaid = SealedState {
+        seals: None,
+        ..refuses
+    };
+    let (key, body) = app.node("n1", &unsaid);
+    put_at(&app.app, &key, &body).await;
+    app.refused_early(Finish::Conversion, true).await;
+    live_node_saying(&app.app, "n1", &format!("{NEXT}.0"), "take sealed-state").await;
+    app.refused(Finish::Conversion, &["n1 does not say which"])
+        .await;
+    assert_eq!(app.line().await, SEALED);
+}

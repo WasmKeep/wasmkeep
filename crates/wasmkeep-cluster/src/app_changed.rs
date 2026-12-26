@@ -22,6 +22,9 @@
 //! Every writer that may write to an app since 0.19 writes the marker (ADR
 //! 0043, section 5), so nodes rely on it from their start.
 //!
+//! One body asks for something of its own ([`body_that_asks_to_look_again`]), and
+//! costs a day at most if it is lost.
+//!
 //! What is never relied on: the marker's body (any change counts, its
 //! absence too), and its being there at all (a lost marker costs at most
 //! [`FALLBACK_MS`]). A tombstone and a restore fence are safety reads; the
@@ -47,6 +50,20 @@ pub fn key(prefix: &str, tenant: &str, app: &str) -> String {
 /// time), then a newline. Only its being different is read.
 pub fn body(token: &str) -> Vec<u8> {
     format!("{token}\n").into_bytes()
+}
+
+/// What the token of such a body begins with. No request id does.
+const LOOK_AGAIN: &str = "look-again-";
+
+/// The body of a write by which `--finish` asks the pass over old history to look at all
+/// of it again (ADR 0051, section 7), instead of a day after its last clean round.
+pub fn body_that_asks_to_look_again(token: &str) -> Vec<u8> {
+    body(&format!("{LOOK_AGAIN}{token}"))
+}
+
+/// Whether `body` is such a one.
+pub fn asks_to_look_again(body: &[u8]) -> bool {
+    body.starts_with(LOOK_AGAIN.as_bytes())
 }
 
 /// When a node reads the six (module documentation). Times are in ms on

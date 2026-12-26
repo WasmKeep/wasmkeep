@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{Lost, Operator, StateKeys, Use, Wait};
+use wasmkeep_server::state_keys::{Finish, Finished, Lost, Operator, StateKeys, Use, Wait};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum StateCommand {
@@ -122,6 +122,20 @@ pub(crate) struct SealArgs {
     files_stay_plain: bool,
     #[command(flatten)]
     again: Again,
+    /// The last step, once the nodes have written all that was there before again: from
+    /// then on the app takes encrypted objects only, for good. It waits for the nodes (two
+    /// minutes at least), then looks at the first bytes of every object of the app's
+    /// history: a small GET each, minutes to hours for a large app, which goes on being
+    /// served. It refuses, and says why for each actor, while one is in the clear, or while
+    /// an `actor restore` is asked for. Then nothing changed, and it can be run again.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "rewrite_current", "key_is_backed_up", "backups_are_upgraded",
+            "files_stay_plain", "yes", "no_estimate",
+        ]
+    )]
+    finish: bool,
     /// Write `state-keys/current` again, once lost or damaged. Refused while it
     /// is there and authentic, and when a higher data key than those that open
     /// was in use. Without `--oldest` it only shows what there is.
@@ -154,6 +168,12 @@ pub(crate) struct RotateArgs {
     secrets_keys: Vec<PathBuf>,
     #[command(flatten)]
     again: Again,
+    /// The last step, once the nodes have written everything again under the new data key:
+    /// from then on the app takes nothing under an older one, for good. No data key is
+    /// deleted. It waits and looks as `state seal --finish` does, and refuses while an
+    /// object is under an older data key; one in the clear is not in its way.
+    #[arg(long, conflicts_with_all = ["yes", "no_estimate"])]
+    finish: bool,
 }
 
 fn load_keys(paths: &[PathBuf]) -> anyhow::Result<Vec<SecretsKey>> {
@@ -231,6 +251,10 @@ fn seal(args: &SealArgs) -> anyhow::Result<()> {
     let (tenant, app) = &args.of.app;
     if args.rewrite_current {
         return rewrite(args, &operator, &secrets);
+    }
+    if args.finish {
+        let what = Finish::Conversion;
+        return finish(&args.of, &operator, &secrets, &args.again, what);
     }
     let backed_up = args.key_is_backed_up.as_ref().map(Option::as_deref);
     println!(
@@ -343,6 +367,10 @@ fn rotate(args: &RotateArgs) -> anyhow::Result<()> {
     let operator = operator(&args.of)?;
     let secrets = load_keys(&args.secrets_keys)?;
     let (tenant, app) = &args.of.app;
+    if args.finish {
+        let what = Finish::Rotation;
+        return finish(&args.of, &operator, &secrets, &args.again, what);
+    }
     let rt = runtime()?;
     before(&rt, &operator, &args.again, true)?;
     let done = rt.block_on(operator.rotate(&secrets, None, waiting(&args.again)))?;
@@ -359,6 +387,75 @@ fn rotate(args: &RotateArgs) -> anyhow::Result<()> {
         ),
     }
     follow(&done.waiting, done.to)
+}
+
+/// The `--finish` of either command.
+fn finish(
+    of: &Of,
+    operator: &Operator,
+    secrets: &[SecretsKey],
+    again: &Again,
+    what: Finish,
+) -> anyhow::Result<()> {
+    let done = runtime()?.block_on(operator.finish(what, secrets, waiting(again)))?;
+    print!("{}", finished(&of.app, what, &done));
+    Ok(())
+}
+
+/// What an operator should know once it is over, several lines.
+fn finished((tenant, app): &(String, String), what: Finish, done: &Finished) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let already = if done.already {
+        " It was so before"
+    } else {
+        ""
+    };
+    let _ = match what {
+        Finish::Conversion => writeln!(
+            out,
+            "{tenant}/{app}: the conversion is over, for good. The app takes encrypted objects \
+             only: one in the clear is refused.{already}"
+        ),
+        Finish::Rotation => writeln!(
+            out,
+            "{tenant}/{app}: the rotation is over, for good. The app takes nothing under a data \
+             key below {}. Those before it are kept, since its backups need them.{already}",
+            done.current.oldest
+        ),
+    };
+    let history = &done.history;
+    if !done.already {
+        let _ = writeln!(out, "{} objects were looked at.", history.total());
+    }
+    if history.plain > 0 {
+        let _ = writeln!(
+            out,
+            "{} of them are in the clear, and are still taken: until `wasmkeep state seal \
+             --finish`, whoever may write to the bucket can put one there without any key.",
+            history.plain
+        );
+    }
+    if history.other > 0 {
+        let _ = writeln!(
+            out,
+            "{} objects in the actors' folders are no history, and no reader opens them: {}.",
+            history.other,
+            history.other_named.join(", ")
+        );
+    }
+    if !done.silent.is_empty() {
+        let _ = writeln!(
+            out,
+            "These nodes had ended without a word, and count as gone by the time that passed: {}. \
+             If the clock of such a machine had stood still (a virtual machine paused by its \
+             host), it may have sent one more object since. Run `wasmkeep cluster verify --app \
+             {tenant}/{app} --secrets-key FILE` again tomorrow: it names such an object, and says \
+             what to do.",
+            done.silent.join(", ")
+        );
+    }
+    out
 }
 
 /// What `--key-is-backed-up` says, checked as far as it can be: refused
@@ -480,6 +577,8 @@ mod tests {
             ],
             &["seal", "--secrets-key", "/nonexistent", "--rewrite-current"],
             &["rotate-key", "--secrets-key", "/nonexistent"],
+            &["seal", "--secrets-key", "/nonexistent", "--finish"],
+            &["rotate-key", "--secrets-key", "/nonexistent", "--finish"],
         ] {
             let refused = run(parse(args).unwrap()).unwrap_err().to_string();
             let named = refused.contains("arrives with a later release");
@@ -515,6 +614,10 @@ mod tests {
             (&["--oldest", "2"], false),
             (&["--rewrite-current", "--give-up-older-objects"], false),
             (&["--rewrite-current", "--sealed-only"], false),
+            (&["--finish", "--wait", "5"], true),
+            (&["--finish", "--rewrite-current"], false),
+            (&["--finish", "--files-stay-plain"], false),
+            (&["--finish", "--yes"], false),
         ] {
             assert_eq!(
                 parse(&[&key[..], more].concat()).is_ok(),
@@ -524,6 +627,49 @@ mod tests {
         }
         assert!(parse(&["seal"]).is_err(), "no secrets key");
         assert!(parse(&["status"]).is_ok(), "status needs none");
+    }
+
+    /// What is said at the end: what is over, what is still taken, and which nodes were
+    /// counted as gone.
+    #[test]
+    fn the_end_says_what_is_left_and_who_was_silent() {
+        use wasmkeep_server::state_keys::{Current, History};
+        let done = |already| Finished {
+            current: Current {
+                number: 2,
+                oldest: 2,
+                used: Use::Sealed,
+            },
+            already,
+            history: History {
+                plain: 7,
+                other: 1,
+                other_named: vec!["a/b/notes".into()],
+                ..History::default()
+            },
+            silent: vec!["n1".into(), "n2".into()],
+        };
+        let app = ("acme".to_owned(), "shop".to_owned());
+        let said = finished(&app, Finish::Rotation, &done(false));
+        for part in [
+            "acme/shop: the rotation is over",
+            "below 2",
+            "7 of them are in the clear",
+            "a/b/notes",
+            "n1, n2",
+            "cluster verify --app acme/shop",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("It was so before"));
+        let nothing = Finished {
+            history: History::default(),
+            silent: Vec::new(),
+            ..done(true)
+        };
+        let said = finished(&app, Finish::Conversion, &nothing);
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains("takes encrypted objects only") && said.contains("before"));
     }
 
     /// The operator says that files stay as they are, unless it is seen that the app

@@ -46,6 +46,8 @@ impl Under {
 pub struct History {
     /// Objects that are not sealed.
     pub plain: u64,
+    /// One of them.
+    pub plain_example: String,
     /// The sealed ones, by data key number.
     pub sealed: BTreeMap<u64, Under>,
     /// Objects that are neither, or are of a later form: they may be sealed
@@ -53,6 +55,11 @@ pub struct History {
     pub unreadable: u64,
     /// Some of those, with why.
     pub unreadable_named: Vec<String>,
+    /// Objects in the actors' folders that are no history by their names: no reader opens
+    /// one, and none was looked at. Not in any count above.
+    pub other: u64,
+    /// Some of those.
+    pub other_named: Vec<String>,
 }
 
 impl History {
@@ -68,9 +75,21 @@ impl History {
         self.sealed.range(..oldest).map(|(_, u)| u.count()).sum()
     }
 
-    fn add(&mut self, key: &str, form: Result<Form, String>) {
+    pub(super) fn add(&mut self, key: &str, form: Option<Result<Form, String>>) {
+        let Some(form) = form else {
+            self.other += 1;
+            if self.other_named.len() < NAMED {
+                self.other_named.push(key.to_owned());
+            }
+            return;
+        };
         match form {
-            Ok(Form::Plain) => self.plain += 1,
+            Ok(Form::Plain) => {
+                self.plain += 1;
+                if self.plain_example.is_empty() {
+                    key.clone_into(&mut self.plain_example);
+                }
+            }
             Ok(Form::Sealed { number, id }) => {
                 let under = self.sealed.entry(number).or_default();
                 if under.example.is_empty() {
@@ -89,8 +108,8 @@ impl History {
 }
 
 impl StateKeys {
-    /// What the app's history is sealed under: every object of `actors/`,
-    /// and the databases staged under `restores/`. An object that goes away
+    /// What the app's history is sealed under: every segment and snapshot in
+    /// `actors/`, and the databases staged under `restores/`. An object that goes away
     /// meanwhile is not counted. `limit`: look at that many at most.
     ///
     /// A witness may hold bytes that are not in the bucket yet; nothing here
@@ -99,6 +118,19 @@ impl StateKeys {
     /// # Errors
     /// The bucket's.
     pub async fn history(&self, limit: Option<usize>) -> Result<History, StateKeyError> {
+        let mut found = History::default();
+        self.each(limit, |meta, form| found.add(meta.location.as_ref(), form))
+            .await?;
+        Ok(found)
+    }
+
+    /// Calls `on` with each of those objects and its first bytes; `None`: by its name it
+    /// is no history, and was not read.
+    pub(super) async fn each(
+        &self,
+        limit: Option<usize>,
+        mut on: impl FnMut(&ObjectMeta, Option<Result<Form, String>>),
+    ) -> Result<(), StateKeyError> {
         let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
         let [actors, restores] =
             [Family::History, Family::Restores].map(|f| StorePath::from(root.bucket_base(f)));
@@ -112,19 +144,30 @@ impl StateKeys {
                 std::future::ready(!meta.as_ref().is_ok_and(other))
             }))
             .take(limit.unwrap_or(usize::MAX));
-        let mut found = History::default();
+        let of_actors = format!("{actors}/");
+        // `<class>/<name>/<object>`: what the readers' own parser takes for history.
+        let is_history = |meta: &ObjectMeta| {
+            let Some(key) = meta.location.as_ref().strip_prefix(&of_actors) else {
+                return true;
+            };
+            let object = key.splitn(3, '/').nth(2);
+            object.is_some_and(crate::actor::resealing::is_history)
+        };
         let mut forms = listed
             .map_err(bucket("list", &folder))
             .map_ok(|meta| {
-                first_bytes(Arc::clone(&self.store), meta).map_err(bucket("read", &folder))
+                let history = is_history(&meta);
+                first_bytes(Arc::clone(&self.store), meta, history).map_err(bucket("read", &folder))
             })
             .try_buffer_unordered(AT_ONCE);
-        while let Some((key, form)) = forms.try_next().await? {
-            if let Some(form) = form {
-                found.add(&key, form);
+        while let Some((meta, form)) = forms.try_next().await? {
+            match form {
+                Looked::Form(form) => on(&meta, Some(form)),
+                Looked::NoHistory => on(&meta, None),
+                Looked::Gone => {}
             }
         }
-        Ok(found)
+        Ok(())
     }
 }
 
@@ -184,11 +227,25 @@ impl StateKeys {
     }
 }
 
-type Found = (String, Option<Result<Form, String>>);
+enum Looked {
+    Form(Result<Form, String>),
+    /// By its name; not read.
+    NoHistory,
+    Gone,
+}
 
-async fn first_bytes(store: Arc<dyn ObjectStore>, meta: ObjectMeta) -> object_store::Result<Found> {
-    let form = form_of(store.as_ref(), &meta.location, meta.size).await?;
-    Ok((meta.location.to_string(), form))
+async fn first_bytes(
+    store: Arc<dyn ObjectStore>,
+    meta: ObjectMeta,
+    history: bool,
+) -> object_store::Result<(ObjectMeta, Looked)> {
+    let looked = if history {
+        let form = form_of(store.as_ref(), &meta.location, meta.size).await?;
+        form.map_or(Looked::Gone, Looked::Form)
+    } else {
+        Looked::NoHistory
+    };
+    Ok((meta, looked))
 }
 
 /// What the object of `size` at `location` says it is, by its first bytes, or why it
