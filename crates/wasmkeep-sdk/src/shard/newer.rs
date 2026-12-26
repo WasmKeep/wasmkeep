@@ -376,36 +376,13 @@ pub(crate) fn list(
     (known, now): (&[Newer], u64),
     call: Call<'_>,
 ) -> Result<Vec<Newer>, Error> {
-    let of = |n: u64| {
-        let v = report.shards.get(n as usize).and_then(Option::as_ref);
-        v.and_then(|v| v.incarnation.clone())
-    };
     let mut out = Vec::new();
     for p in pairs(names, report, steps) {
         let compares = asked(report, &p);
         if !compares && !p.serves {
             continue;
         }
-        let (lo, hi) = (p.lo, p.hi);
-        let mut found = Newer {
-            shard: p.shard,
-            of: of(p.shard),
-            lo,
-            hi,
-            gone: 0,
-            older: 0,
-            latest: 0,
-            other: 0,
-            keys: Vec::new(),
-            named: p.named,
-            named_of: of(p.named),
-            digest: Some((0, 0)),
-            map: report.map.as_ref().map_or(0, |m| m.version),
-            keeper_of: report.keeper.as_ref().and_then(|k| k.incarnation.clone()),
-            directory_of: report.keeper.as_ref().and_then(|k| k.directory.clone()),
-            at: now,
-            serves: p.serves,
-        };
+        let mut found = nothing(report, &p, now);
         if !compares {
             (found.of, found.named_of, found.digest) = (None, None, None);
             out.push(found);
@@ -415,58 +392,114 @@ pub(crate) fn list(
             .iter()
             .find(|a| within(a, &found))
             .map_or(now, |a| a.at);
-        let mut after: Option<(Vec<u8>, u64)> = None;
-        loop {
-            let mut w = Writer::default();
-            w.u64(lo)
-                .u64(hi.unwrap_or(0))
-                .bytes(names.shard(p.named).as_bytes());
-            match &after {
-                Some((k, p)) => w.bytes(k).u64(*p),
-                None => w.bytes(b""),
-            };
-            w.u64(found.at);
-            let answer = call(&names.shard(p.shard), "beside", w.finish())?;
-            let mut a = Reader::new(&answer);
-            let next = |a: &mut Reader<'_>| a.u64().ok_or_else(bad);
-            found.gone += next(&mut a)?;
-            found.older += next(&mut a)?;
-            found.other += next(&mut a)?;
-            found.latest = found.latest.max(next(&mut a)?);
-            for _ in 0..next(&mut a)? {
-                let key = a.bytes().ok_or_else(bad)?.to_vec();
-                let how = next(&mut a)?;
-                let (here, there) = (next(&mut a)?, next(&mut a)?);
-                found.keys.push(Key {
-                    key,
-                    how: match how {
-                        0 => How::Gone,
-                        1 => How::Older,
-                        _ => How::Other,
-                    },
-                    here,
-                    there: (how > 0).then_some(there),
-                });
-            }
-            found.keys.sort_by_key(|k| k.how == How::Gone);
-            found.keys.truncate(KEYS);
-            after = if next(&mut a)? == 0 {
-                None
-            } else {
-                let k = a.bytes().ok_or_else(bad)?.to_vec();
-                Some((k, a.u64().ok_or_else(bad)?))
-            };
-            let part = a.u64().zip(a.u64());
-            found.digest = found.digest.zip(part).map(|(sum, part)| add(sum, part));
-            if after.is_none() {
-                break;
-            }
-        }
+        compare(names, &mut found, &mut *call)?;
         if found.gone + found.older + found.other > 0 || found.serves {
             out.push(found);
         }
     }
     Ok(out)
+}
+/// What two shards have in one range, whatever a plan or a change says of it: what
+/// `shard` has that `named` lacks or has otherwise. `None`: one of them cannot say.
+pub(crate) fn between(
+    names: &Names,
+    report: &Report,
+    (shard, named): (u64, u64),
+    (lo, hi): (u64, Option<u64>),
+    now: u64,
+    call: Call<'_>,
+) -> Result<Option<Newer>, Error> {
+    let p = Pair {
+        shard,
+        named,
+        lo,
+        hi,
+        serves: false,
+    };
+    if !asked(report, &p) {
+        return Ok(None);
+    }
+    let mut found = nothing(report, &p, now);
+    compare(names, &mut found, call)?;
+    Ok(Some(found))
+}
+/// A comparison that has not begun.
+fn nothing(report: &Report, p: &Pair, now: u64) -> Newer {
+    let of = |n: u64| {
+        let v = report.shards.get(n as usize).and_then(Option::as_ref);
+        v.and_then(|v| v.incarnation.clone())
+    };
+    Newer {
+        shard: p.shard,
+        of: of(p.shard),
+        lo: p.lo,
+        hi: p.hi,
+        gone: 0,
+        older: 0,
+        latest: 0,
+        other: 0,
+        keys: Vec::new(),
+        named: p.named,
+        named_of: of(p.named),
+        digest: Some((0, 0)),
+        map: report.map.as_ref().map_or(0, |m| m.version),
+        keeper_of: report.keeper.as_ref().and_then(|k| k.incarnation.clone()),
+        directory_of: report.keeper.as_ref().and_then(|k| k.directory.clone()),
+        at: now,
+        serves: p.serves,
+    }
+}
+/// Every page of it.
+fn compare(names: &Names, found: &mut Newer, call: Call<'_>) -> Result<(), Error> {
+    let (lo, hi) = (found.lo, found.hi);
+    let mut after: Option<(Vec<u8>, u64)> = None;
+    loop {
+        let mut w = Writer::default();
+        w.u64(lo)
+            .u64(hi.unwrap_or(0))
+            .bytes(names.shard(found.named).as_bytes());
+        match &after {
+            Some((k, p)) => w.bytes(k).u64(*p),
+            None => w.bytes(b""),
+        };
+        w.u64(found.at);
+        let answer = call(&names.shard(found.shard), "beside", w.finish())?;
+        let mut a = Reader::new(&answer);
+        let next = |a: &mut Reader<'_>| a.u64().ok_or_else(bad);
+        found.gone += next(&mut a)?;
+        found.older += next(&mut a)?;
+        found.other += next(&mut a)?;
+        found.latest = found.latest.max(next(&mut a)?);
+        for _ in 0..next(&mut a)? {
+            let key = a.bytes().ok_or_else(bad)?.to_vec();
+            let how = next(&mut a)?;
+            let (here, there) = (next(&mut a)?, next(&mut a)?);
+            found.keys.push(Key {
+                key,
+                how: match how {
+                    0 => How::Gone,
+                    1 => How::Older,
+                    _ => How::Other,
+                },
+                here,
+                there: (how > 0).then_some(there),
+            });
+        }
+        found.keys.sort_by_key(|k| k.how == How::Gone);
+        found.keys.truncate(KEYS);
+        after = if next(&mut a)? == 0 {
+            None
+        } else {
+            let k = a.bytes().ok_or_else(bad)?.to_vec();
+            Some((k, a.u64().ok_or_else(bad)?))
+        };
+        let part = a.u64().zip(a.u64());
+        found.digest = found.digest.zip(part).map(|(sum, part)| add(sum, part));
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(())
 }
 /// Whether `n` is a part of what `a` says: the same two shards, under the same keeper
 /// and directory.

@@ -515,7 +515,8 @@ of a change. So a repair (from 0.20) asks first, then only takes away, then conf
    The keeper refuses if the map, the directory or the keeper itself is not the one that was read. An old note
    of a change that no shard is in goes.
 5. The restored shards come back by themselves, since the keeper answers now, and the changes that stayed go on.
-   One is taken on from its commit only if its two shards had the same rows, or its target none.
+   One is taken on from its commit only if its target has no newer row at that moment, nor another of the same version.
+   A target that only lacks rows gets them.
 
 **Not the other way round.** As soon as the keeper is confirmed, a restored shard may serve what the
 map gives it. If another shard still served that range by a later map, there would be two. And if the list came

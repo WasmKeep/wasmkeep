@@ -1250,6 +1250,19 @@ fn accepted_vectors() {
             seen += 1;
             continue;
         }
+        if p[0] == "apart" {
+            let names = Names::new("kv", "m");
+            let report = report_of(&names, p[1], p[2], p[3]);
+            let one = |s: &str| {
+                let (a, b) = s.split_once('>').unwrap();
+                (a.parse().unwrap(), b.parse().unwrap())
+            };
+            let differs = p[4].split(';').filter(|s| *s != "-").map(one).collect();
+            let got = repair::planned_apart(&names, &mut Differs(differs), &report);
+            assert_eq!(got, p[5], "{line}");
+            seen += 1;
+            continue;
+        }
         let first = ranges_accepted(p[1]);
         if p[0] == "bytes" {
             let mut w = Writer::default();
@@ -1264,7 +1277,32 @@ fn accepted_vectors() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 37);
+    assert_eq!(seen, 42);
+}
+/// Which shard has something that which other lacks.
+struct Differs(Vec<(u64, u64)>);
+impl repair::RepairIo for Differs {
+    fn report(&mut self) -> Result<Report, Error> {
+        unreachable!()
+    }
+    fn apply(&mut self, _: &RepairStep, _: Option<&str>) -> Result<(), Error> {
+        unreachable!()
+    }
+    fn wait(&mut self) -> bool {
+        false
+    }
+    fn between(
+        &mut self,
+        _: &Report,
+        shards: (u64, u64),
+        (lo, hi): (u64, Option<u64>),
+    ) -> Result<Option<super::newer::Newer>, Error> {
+        let mut found = ranges_accepted("1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900").remove(0);
+        (found.lo, found.hi) = (lo, hi);
+        // What it lacks is no reason.
+        (found.gone, found.older) = (3, u64::from(self.0.contains(&shards)));
+        Ok(Some(found))
+    }
 }
 #[test]
 fn client_vectors() {
