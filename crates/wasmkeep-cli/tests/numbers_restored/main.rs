@@ -14,6 +14,7 @@ mod support;
 
 mod groups;
 mod queues;
+mod rolled;
 mod rooms;
 mod trees;
 mod whole_app;

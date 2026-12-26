@@ -478,13 +478,14 @@ a new name, in `DIRECTORY` and in the front's `join`: the pusher makes it anew w
 it has. Clients stay
 connected, the room keeps its history and its edges, and a split under way goes on where it was.
 
-- **While nodes change over** (each asks for a new version every 3 s), a node that still has the old
-  classes can get the pusher after another one has begun with the new. TypeScript's pusher refuses the
-  rows then. Publishing goes on and is saved, clients stay connected and can join, and they hear
-  nothing new until that node has the new version too: then with the next message, within a
-  minute if none comes. No message is lost.
-- **The way back:** deploy the old classes, then `wasmkeep actor delete pusher/<room name>`. A new pusher
-  goes by the directory. The room and the edges need nothing.
+- **While nodes change over** (each asks for a new version every 3 s) both versions serve the room side by
+  side. An actor that the new version has run is run by no node that has the old one still: that node
+  answers `503`, and gets the new version at once. Nothing that was acknowledged is lost.
+- **The way back:** deploy the old classes, then `wasmkeep actor delete pusher/<room name>`. TypeScript's pusher
+  cannot read what the new one wrote: until you delete it, messages are saved, clients stay connected and can
+  join, and nobody hears anything new. A new pusher goes by the directory. The room and the edges need
+  nothing. If you go forward again instead, what was published meanwhile arrives with the next message,
+  or within a minute.
 
 ### When some clients cannot join, or hear nothing
 
