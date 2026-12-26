@@ -1269,6 +1269,12 @@ pub(super) fn render_page(
             &m.blob_ops,
         ),
         (
+            "wasmkeep_blob_unanswered_total",
+            "counter",
+            "Deletes and large writes of files with an attempt that got no answer, by tenant, app and op.",
+            &m.blob_unanswered,
+        ),
+        (
             "wasmkeep_blob_bytes_total",
             "counter",
             "Bytes of files through the host, node links included, by tenant, app and direction.",

@@ -1028,6 +1028,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             ))?;
             let mut cluster = ClusterConfig::new(node_id, advertise, opened.store, opened.once);
             cluster.prefix = opened.prefix;
+            cluster.file_requests = Some(opened.files);
             cluster.attempts = Some(opened.attempts);
             if let Some(read) = first_read {
                 cluster.first_read = rt.block_on(read).ok().flatten();

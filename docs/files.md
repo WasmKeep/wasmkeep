@@ -286,16 +286,33 @@ each says which version it replaces, and the bucket refuses it once that is gone
 server that lost its actor while it was writing gives the write up: it never writes over
 a file of the server that has the actor now.
 
-These cases are not covered. The first four only while a request that got no answer may
+A delete, and the last request of a file over 16 MiB, name their version too, on a bucket
+that honours it: `wasmkeep cluster diagnose` says so in the lines `delete-if-match` and
+`complete-if-match`, and a node asks at its start. If an event is cut while one of the two
+is on its way, the next write or delete of that file on the same server waits until it has
+ended. It waits five seconds at most and is `unavailable` then: try again. The file is free again
+once the bucket has answered. If it does not, that takes up to 40 seconds after a cut, and up to
+70 seconds while the event still waits.
+
+A write of more than 16 MiB is `unavailable` if another write of the file came first at its very end.
+Nothing of it is left then: write it again.
+
+These cases are not covered. All but the last only while a request that got no answer may
 still arrive, usually within 40 s, longer behind a proxy that holds requests:
 
-- a file deleted meanwhile can come back;
-- a file written again after a delete can go;
-- the late write is taken after all if the file is back to the very content it was to
-  replace;
-- a file over 16 MiB is written without the condition;
+- a file deleted meanwhile can come back, by a late write;
+- a late request is taken after all if the file is back to the very content it was to
+  replace or delete. After a delete, that is a file written again with the same content;
+- on a bucket that does not honour the condition, a late delete takes any file written since,
+  and a late write of more than 16 MiB replaces it;
 - on a store that gives a file no `ETag`, no write has the condition. Every bucket that
   passes the check a node makes at its start gives one.
+
+The wait on the same server closes the second and the third for an actor's delete and large
+write. It does not help once the actor moved to another server, after the server was restarted
+or lost its lease, after a request that ended without any answer
+(`wasmkeep_blob_unanswered_total` counts them), for an upload link that another server takes,
+or for the files of the front, which any server writes.
 
 **In what order your own writes count:** a streamed write (`open_write`) becomes the file
 when it is finished, not when it is opened. One that is finished after a later `put` of
@@ -384,8 +401,10 @@ bucket is the backstop:
   of a fresh backup brings back only the files of actors that exist.
 - **Incomplete multipart uploads**: streamed writes larger than 16 MiB
   use multipart uploads. One the node abandons is aborted, and a rule
-  that aborts incomplete multipart uploads after a day takes those a
-  crash left. Every provider below supports it:
+  that aborts incomplete multipart uploads after a day takes those that a
+  crash left, or an event that was cut while it sent the parts. **Set that rule on a
+  bucket with such files:** WasmKeep does not look for these parts, and nobody else removes
+  them. Every provider below supports the rule:
   AWS S3 and MinIO (`AbortIncompleteMultipartUpload`), Cloudflare R2
   (object lifecycle rules, "abort incomplete multipart uploads"),
   OVHcloud Object Storage (S3 lifecycle configuration).
