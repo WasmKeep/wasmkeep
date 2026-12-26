@@ -64,6 +64,18 @@ then. Any other change, a single line of code or a hand edit beside the
 bump, gets the rule above. The push still runs the commit's full suite;
 nothing waits for it.
 
+A test that needs a component built before, a server or a program passes
+without it, and says so to CI: `full suite` fails when a test did all of its
+work in no job (`scripts/check-skips.py`). `scripts/skips.txt` holds the
+exceptions, each with its reason; macOS and the nightly do not count.
+
+Five tests of the TypeScript rooms, at the default CPU budget, depend on the
+speed of the machine, so no CI run has them. **For a minor release** (X.Y.0),
+the maintainer who makes it runs them once, on an idle workstation, after the
+release pull request is merged and before `release.sh tag`:
+`./scripts/check.sh --full` does it. The result goes in a comment on that pull
+request.
+
 The tests on macOS run nightly and when CI is started by hand. They are
 not part of `full suite` and do not gate a release: macOS is no release
 target. A red macOS run becomes an issue.

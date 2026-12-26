@@ -53,25 +53,24 @@ impl Browser {
 }
 
 /// A page has a room open that is put back. It stays open: it takes away what the room
-/// no longer has, and shows everything that is written since.
-async fn an_open_page_of_a_room_put_back(room: Option<PathBuf>) {
+/// no longer has, and shows everything that is written since. The room is the
+/// Rust SDK's, or that of the TypeScript example, which has the other classes.
+async fn an_open_page_of_a_room_put_back(rust: bool) {
     let (example, sdk) = (
         repository("examples/ts-big-room"),
         repository("sdks/typescript"),
     );
     let class = |class: &str| example.join(format!("{class}.wasm"));
-    if !class("room").exists() || !sdk.join("node_modules/esbuild").exists() {
-        assert!(
-            std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none(),
-            "examples/ts-big-room is not built"
-        );
-        eprintln!("examples/ts-big-room is not built; skipped");
+    let esbuild = sdk.join("node_modules/esbuild").exists();
+    if !skips::is_built(&class("room"))
+        || !skips::language(esbuild, "sdks/typescript/node_modules (npm ci there)")
+    {
         return;
     }
     let mut classes =
         ["room", "pusher", "edge", "relay", "directory"].map(|name| (name, class(name)));
-    if let Some(room) = room {
-        classes[0].1 = room;
+    if rust {
+        classes[0].1 = built("crates/wasmkeep-sdk/tests/room-guest", "room_guest");
     }
     let mut app = App::start(&classes, Some(class("front"))).await;
     let write = |app: &App, text: &str| {
@@ -118,11 +117,10 @@ async fn an_open_page_of_a_room_put_back(room: Option<PathBuf>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_page_misses_nothing_of_a_typescript_room_put_back() {
-    an_open_page_of_a_room_put_back(None).await;
+    an_open_page_of_a_room_put_back(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_page_misses_nothing_of_a_rust_room_put_back() {
-    let room = built("crates/wasmkeep-sdk/tests/room-guest", "room_guest");
-    an_open_page_of_a_room_put_back(Some(room)).await;
+    an_open_page_of_a_room_put_back(true).await;
 }

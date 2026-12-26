@@ -12,6 +12,9 @@
 #![cfg(feature = "object-store")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,10 +41,7 @@ impl Clock for Wall {
 /// The store and a key prefix unique to this run and test, or `None` to
 /// skip.
 fn s3(test: &str) -> Option<(Arc<dyn ObjectStore>, String)> {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
-        return None;
-    };
+    let bucket = skips::var("WASMKEEP_TEST_S3_BUCKET")?;
     let store = AmazonS3Builder::from_env()
         .with_bucket_name(bucket)
         .build()

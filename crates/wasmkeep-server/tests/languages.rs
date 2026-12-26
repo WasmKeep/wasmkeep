@@ -28,6 +28,8 @@ use wasmkeep_server::{ActorConfig, ActorService, App, EgressPolicy, HttpComponen
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// A server on a data directory: its address, its service, and what
 /// stops it.
@@ -614,21 +616,11 @@ async fn exception_contract(lang: &str, wasm: &[u8]) {
 }
 
 /// A prebuilt component of another language, or `None` to skip.
-fn prebuilt(lang: &str, relative: &str) -> Option<Vec<u8>> {
+fn prebuilt(relative: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(relative);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!(
-                "{lang}: {} not built; skipping (see its README or build.sh)",
-                path.display()
-            );
-            None
-        }
-        Err(e) => panic!("{lang}: {}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 const RUST: Sdk = Sdk {
@@ -671,7 +663,7 @@ const MOONBIT: Sdk = Sdk {
 /// The behaviour script, for the guest at this path, if it is built.
 async fn behaviour_of(sdk: &Sdk, guest: &str) {
     let guest = format!("crates/wasmkeep-server/tests/guests/{guest}");
-    if let Some(wasm) = prebuilt(sdk.lang, &guest) {
+    if let Some(wasm) = prebuilt(&guest) {
         behaviour(sdk, &wasm).await;
     }
 }
@@ -692,7 +684,7 @@ async fn rust_sdk() {
 #[tokio::test(flavor = "multi_thread")]
 /// TypeScript on QuickJS, the default engine (`npm run build`).
 async fn typescript() {
-    if let Some(wasm) = prebuilt("ts", "examples/ts-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/ts-counter/counter.wasm") {
         counter_contract("typescript", &wasm).await;
         no_websocket(&TYPESCRIPT, &wasm).await;
     }
@@ -707,7 +699,7 @@ async fn typescript_sdk() {
 /// (`npm run build:starlingmonkey`).
 #[tokio::test(flavor = "multi_thread")]
 async fn typescript_starlingmonkey() {
-    if let Some(wasm) = prebuilt("ts", "examples/ts-counter/counter-starlingmonkey.wasm") {
+    if let Some(wasm) = prebuilt("examples/ts-counter/counter-starlingmonkey.wasm") {
         counter_contract("typescript-starlingmonkey", &wasm).await;
         no_websocket(&STARLINGMONKEY, &wasm).await;
     }
@@ -720,7 +712,7 @@ async fn typescript_starlingmonkey_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c() {
-    if let Some(wasm) = prebuilt("c", "examples/c-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/c-counter/counter.wasm") {
         counter_contract("c", &wasm).await;
         no_websocket(&C, &wasm).await;
     }
@@ -736,7 +728,7 @@ async fn c_sdk() {
 #[tokio::test(flavor = "multi_thread")]
 async fn c_call_stack() {
     let guest = "crates/wasmkeep-server/tests/guests/c-stack/c_stack.wasm";
-    let Some(wasm) = prebuilt("c-stack", guest) else {
+    let Some(wasm) = prebuilt(guest) else {
         return;
     };
     let data = tempfile::tempdir().unwrap();
@@ -755,7 +747,7 @@ async fn c_call_stack() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn zig() {
-    if let Some(wasm) = prebuilt("zig", "examples/zig-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/zig-counter/counter.wasm") {
         counter_contract("zig", &wasm).await;
         no_websocket(&ZIG, &wasm).await;
     }
@@ -768,7 +760,7 @@ async fn zig_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn python() {
-    if let Some(wasm) = prebuilt("py", "examples/py-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/py-counter/counter.wasm") {
         exception_contract("python", &wasm).await;
         counter_contract("python", &wasm).await;
         no_websocket(&PYTHON, &wasm).await;
@@ -782,7 +774,7 @@ async fn python_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn go() {
-    if let Some(wasm) = prebuilt("go", "examples/go-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/go-counter/counter.wasm") {
         counter_contract("go", &wasm).await;
         no_websocket(&GO, &wasm).await;
     }
@@ -795,7 +787,7 @@ async fn go_sdk() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn d() {
-    if let Some(wasm) = prebuilt("d", "examples/d-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/d-counter/counter.wasm") {
         counter_contract("d", &wasm).await;
         no_websocket(&D, &wasm).await;
     }
@@ -910,7 +902,7 @@ async fn goose_stack() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn moonbit() {
-    if let Some(wasm) = prebuilt("moonbit", "examples/moonbit-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/moonbit-counter/counter.wasm") {
         exception_contract("moonbit", &wasm).await;
         counter_contract("moonbit", &wasm).await;
         no_websocket(&MOONBIT, &wasm).await;
@@ -925,7 +917,7 @@ async fn moonbit_sdk() {
 /// C# with componentize-dotnet (preview), straight on its bindings.
 #[tokio::test(flavor = "multi_thread")]
 async fn csharp() {
-    if let Some(wasm) = prebuilt("csharp", "examples/csharp-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/csharp-counter/counter.wasm") {
         counter_contract("csharp", &wasm).await;
     }
 }
@@ -934,7 +926,7 @@ async fn csharp() {
 /// source, on the Go SDK.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_standard() {
-    if let Some(wasm) = prebuilt("go-std", "examples/go-std-counter/counter.wasm") {
+    if let Some(wasm) = prebuilt("examples/go-std-counter/counter.wasm") {
         counter_contract("go-std", &wasm).await;
         no_websocket(&GO_STANDARD, &wasm).await;
     }

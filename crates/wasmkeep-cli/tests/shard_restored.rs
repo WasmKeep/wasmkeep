@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 mod support;
 
 use std::path::PathBuf;
@@ -327,13 +329,7 @@ async fn a_split_whose_source_is_put_back_before_the_commit_ends_by_itself() {
 async fn typescript_shards_are_repaired_as_before() {
     let kv = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../wasmkeep-server/tests/guests/ts-fetch/mapped_kv.wasm");
-    if !kv.exists() {
-        assert!(
-            std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none(),
-            "{} is not built",
-            kv.display()
-        );
-        eprintln!("{} is not built; skipped", kv.display());
+    if !skips::is_built(&kv) {
         return;
     }
     let mut shop = Shop::deployed_with(kv).await;

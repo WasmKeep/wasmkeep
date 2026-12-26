@@ -32,10 +32,12 @@ use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// The server's address; `None` when the suite is not configured.
 fn server() -> Option<SocketAddr> {
-    let url = std::env::var("WASMKEEP_TEST_REDIS_URL").ok()?;
+    let url = skips::var("WASMKEEP_TEST_REDIS_URL")?;
     let rest = url
         .strip_prefix("redis://")
         .expect("WASMKEEP_TEST_REDIS_URL is a redis:// URL");
@@ -77,10 +79,7 @@ macro_rules! server_or_skip {
     () => {
         match server() {
             Some(s) => s,
-            None => {
-                eprintln!("WASMKEEP_TEST_REDIS_URL is not set: skipped");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -729,8 +728,7 @@ async fn a_connection_lost_inside_an_atomic_block_leaves_it_whole_or_absent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_server_restarted_under_load_never_gets_a_reply_mixed_up() {
     let addr = server_or_skip!();
-    let Ok(restart) = std::env::var("WASMKEEP_TEST_REDIS_RESTART") else {
-        eprintln!("WASMKEEP_TEST_REDIS_RESTART is not set: the restart is skipped");
+    let Some(restart) = skips::var("WASMKEEP_TEST_REDIS_RESTART") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -946,17 +944,7 @@ fn example(lang: &str) -> Option<Vec<u8>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/ts-redis")
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!(
-                "ts-redis: {} not built; skipping (see its README)",
-                path.display()
-            );
-            None
-        }
-        Err(e) => panic!("ts-redis: {}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 
 /// `examples/redis`, and `examples/ts-redis` on QuickJS and StarlingMonkey:

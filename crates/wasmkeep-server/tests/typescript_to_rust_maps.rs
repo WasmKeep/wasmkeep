@@ -14,6 +14,8 @@ use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::{ActorConfig, ActorService};
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 const TOKEN: &str = "test-token";
 const HALF: u64 = 1 << 63;
@@ -42,15 +44,7 @@ fn released(file: &str) -> PathBuf {
         .join(file)
 }
 fn built() -> bool {
-    let there = released("mapped-0.19.0.wasm").exists();
-    assert!(
-        there || std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none(),
-        "tests/guests/ts-released is not built"
-    );
-    if !there {
-        eprintln!("tests/guests/ts-released is not built; skipped");
-    }
-    there
+    skips::is_built(&released("mapped-0.19.0.wasm"))
 }
 
 struct Node {

@@ -7,6 +7,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 mod support;
 
 use std::net::SocketAddr;
@@ -324,8 +326,7 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 /// own the app begins empty, and from then on its data is in the bucket.
 #[test]
 fn a_bucket_takes_no_data_that_a_project_left() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let now = std::time::SystemTime::now()

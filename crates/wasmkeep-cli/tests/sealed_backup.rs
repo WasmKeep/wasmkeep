@@ -5,6 +5,9 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -278,8 +281,7 @@ async fn a_version_that_encrypts_nothing_reads_an_encrypted_app_and_writes_none(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let id = wasmkeep_cluster::control::new_request_id();

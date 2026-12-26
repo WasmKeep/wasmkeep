@@ -9,6 +9,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::process::{Command, Output};
 use std::sync::Arc;
 
@@ -141,8 +144,7 @@ async fn keys(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<(String, u64)> 
 /// listing longer than one page is read whole, and nothing is written.
 #[test]
 fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let prefix = format!("actor-list-{:016x}/team%blue", getrandom::u64().unwrap());
@@ -296,8 +298,7 @@ fn snapshot(name: &str, sql: &[&str]) -> PutPayload {
 /// shard waits.
 #[test]
 fn a_keeper_is_not_deleted_before_its_shards_on_a_real_bucket() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let rt = Runtime::new().unwrap();

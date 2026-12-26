@@ -8,6 +8,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 mod support;
 
 use std::io::{Read, Write};
@@ -72,14 +74,7 @@ fn ts_built(file: &str) -> Option<PathBuf> {
     let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/ts-todo-front")
         .join(file);
-    if wasm.exists() {
-        return Some(wasm);
-    }
-    assert!(
-        std::env::var("WASMKEEP_REQUIRE_LANGS").as_deref() != Ok("1"),
-        "examples/ts-todo-front/{file} is not built (scripts/languages.sh builds it)"
-    );
-    None
+    skips::is_built(&wasm).then_some(wasm)
 }
 
 fn start(tokens: Option<&str>) -> Server {

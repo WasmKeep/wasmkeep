@@ -7,6 +7,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,10 +35,7 @@ fn diagnose(url: &str, extra: &[&str]) -> Output {
 
 /// The bucket and a prefix unique to this test, or `None` to skip.
 fn s3(test: &str) -> Option<(String, String, Arc<dyn ObjectStore>)> {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
-        return None;
-    };
+    let bucket = skips::var("WASMKEEP_TEST_S3_BUCKET")?;
     let store: Arc<dyn ObjectStore> = Arc::new(
         object_store::aws::AmazonS3Builder::from_env()
             .with_bucket_name(&bucket)

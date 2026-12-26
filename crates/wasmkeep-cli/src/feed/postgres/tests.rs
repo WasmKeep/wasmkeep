@@ -33,10 +33,7 @@ struct Database {
 }
 impl Database {
     async fn new() -> Option<Self> {
-        let Ok(base) = std::env::var("WASMKEEP_TEST_POSTGRES_URL") else {
-            eprintln!("skipping PostgreSQL service test: WASMKEEP_TEST_POSTGRES_URL is not set");
-            return None;
-        };
+        let base = crate::skips::var("WASMKEEP_TEST_POSTGRES_URL")?;
         let admin = connect(&base).await;
         let schema = format!(
             "wk_test_{}_{}",

@@ -1,0 +1,29 @@
+# The tests that pass in CI without doing all their work, or do not run, each with
+# the reason. scripts/check-skips.py fails for one that is not here, and for a line
+# that nothing needs any more.
+#
+#   never <binary> <test> <why>     no job of the full suite finds what it needs
+#   ignored <binary> <test> <why>   #[ignore]: who runs it, and when
+#
+# As nextest names them; `*` stands for any part of a test's name. A flaky test in
+# quarantine, `#[ignore = "flaky: #NNN"]`, has its issue and needs no line.
+
+never wasmkeep-cli feed::poll_tests::f5_schema_drift_views checks the files, not the views: no job has DuckDB, a new download
+never wasmkeep-cli feed::poll_tests::f7_compaction_* checks the files, not the views: no job has DuckDB, a new download
+never wasmkeep-cli::soak three_nodes_against_a_real_bucket by hand (bench/soak.sh), for hours, on a real bucket
+never wasmkeep-server::cluster_over_tls suite::saved_langs::* runs in `cluster`: a language's SDK does not see how nodes talk
+never wasmkeep-server::cluster_over_tls suite::blobs::the_*_sdk_keeps_files* runs in `cluster`: a language's SDK does not see how nodes talk
+never wasmkeep-server::cluster_over_tls suite::*::s3_* runs in `cluster`: it talks to the bucket, not to a node
+never wasmkeep-server::cluster_over_tls suite::connect::* runs in `cluster`: it talks to the database
+
+ignored wasmkeep-server::big_room typescript_big_room_full_window_at_default_budget_starlingmonkey depends on the machine's speed: CI's nightly run, and check.sh --full
+ignored wasmkeep-server::big_room typescript_big_room_distinct_positions_at_default_budget* depends on the machine's speed: only check.sh --full, once for a minor release (docs/releasing.md)
+ignored wasmkeep-server::room_edge fanout_500_*_default_budget depends on the machine's speed: only check.sh --full, once for a minor release (docs/releasing.md)
+ignored wasmkeep-server::room_edge wake_500_starlingmonkey_default_budget depends on the machine's speed: only check.sh --full, once for a minor release (docs/releasing.md)
+ignored wasmkeep-server::languages blood* the nightly's Blood job
+ignored wasmkeep-server::languages goose* the nightly's Goose job
+ignored wasmkeep-server::fetch_langs blood the nightly's Blood job
+ignored wasmkeep-server::fetch_langs goose the nightly's Goose job
+ignored wasmkeep-cli::mixed_version mixed_version_cluster by hand after each release (docs/releasing.md, "The mixed-version check")
+ignored wasmkeep-server::aggregate typescript_root_* a measurement, by hand
+ignored wasmkeep-storage snapshot_copy_* a measurement, by hand

@@ -3,6 +3,9 @@
 //! secrets key, without one, and with another.
 #![allow(clippy::unwrap_used)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -72,8 +75,7 @@ async fn write_actor(store: &Arc<dyn ObjectStore>, root: &StateRoot) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_a_sealed_app_is_read_with_its_key_alone() {
-    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
         return;
     };
     let id = wasmkeep_cluster::control::new_request_id();
@@ -201,8 +203,7 @@ async fn s3_a_sealed_app_is_read_with_its_key_alone() {
 /// `scripts/s3-suites.sh`.
 #[tokio::test(flavor = "multi_thread")]
 async fn moto_a_policy_for_the_history_alone() {
-    if std::env::var_os("WASMKEEP_TEST_MOTO_POLICY").is_none() {
-        eprintln!("WASMKEEP_TEST_MOTO_POLICY not set; skipping");
+    if skips::var("WASMKEEP_TEST_MOTO_POLICY").is_none() {
         return;
     }
     let bucket = std::env::var("WASMKEEP_TEST_S3_BUCKET").unwrap();

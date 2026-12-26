@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// while it answers on 127.0.0.1 only), and the connection is allowed to
 /// this one address alone.
 fn database() -> Option<(String, SocketAddr)> {
-    let url = std::env::var("WASMKEEP_TEST_POSTGRES_URL").ok()?;
+    let url = skips::var("WASMKEEP_TEST_POSTGRES_URL")?;
     let url = if url.contains("sslmode=") {
         url
     } else if url.contains('?') {
@@ -100,7 +100,6 @@ async fn admin(node: &Node, sql: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_killed_inside_a_batch_leaves_it_whole_or_absent_and_the_rerun_lands_once() {
     let Some((url, db)) = database() else {
-        eprintln!("WASMKEEP_TEST_POSTGRES_URL is not set: skipped");
         return;
     };
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

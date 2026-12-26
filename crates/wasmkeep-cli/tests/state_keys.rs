@@ -2,6 +2,9 @@
 //! (ADR 0051), through the bucket: the commands as an operator runs them.
 #![allow(clippy::unwrap_used)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -43,10 +46,7 @@ struct Cluster {
 impl Cluster {
     /// `None` without a bucket to test on.
     fn new() -> Option<Self> {
-        let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
-            eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
-            return None;
-        };
+        let bucket = skips::var("WASMKEEP_TEST_S3_BUCKET")?;
         let id = wasmkeep_cluster::control::new_request_id();
         let prefix = format!("state-keys-{id}");
         let store = object_store::aws::AmazonS3Builder::from_env()
@@ -270,8 +270,7 @@ async fn s3_a_change_of_secrets_key_keeps_every_data_key() {
 /// `scripts/s3-suites.sh`, last.
 #[tokio::test(flavor = "multi_thread")]
 async fn moto_a_finish_that_may_not_delete_says_what_to_do() {
-    if std::env::var_os("WASMKEEP_TEST_MOTO_POLICY").is_none() {
-        eprintln!("WASMKEEP_TEST_MOTO_POLICY not set; skipping");
+    if skips::var("WASMKEEP_TEST_MOTO_POLICY").is_none() {
         return;
     }
     let cluster = Cluster::new().unwrap();

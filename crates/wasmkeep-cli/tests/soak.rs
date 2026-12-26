@@ -72,6 +72,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "../../wasmkeep-server/tests/support/skips.rs"]
+mod skips;
 mod support;
 
 const NODES: [&str; 3] = ["a", "b", "c"];
@@ -493,8 +495,7 @@ fn durable_write(
 
 #[test]
 fn three_nodes_against_a_real_bucket() {
-    let Ok(secs) = std::env::var("WASMKEEP_SOAK_SECS") else {
-        eprintln!("WASMKEEP_SOAK_SECS not set; skipping");
+    let Some(secs) = skips::var("WASMKEEP_SOAK_SECS") else {
         return;
     };
     let total = Duration::from_secs(secs.parse().unwrap());

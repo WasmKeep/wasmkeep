@@ -12,6 +12,8 @@ use wasmkeep_server::{ActorConfig, ActorService};
 mod fuel;
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 struct Server {
     addr: SocketAddr,
     stop: oneshot::Sender<()>,
@@ -496,14 +498,7 @@ fn page_views(file: &str) -> Option<Vec<u8>> {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/ts-page-views")
         .join(file);
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
-            eprintln!("{} not built; skipping (see its README)", path.display());
-            None
-        }
-        Err(e) => panic!("{}: {e}", path.display()),
-    }
+    skips::built(&path)
 }
 /// The leaf, sum and directory components of the example.
 fn typescript_nodes() -> Option<[Vec<u8>; 3]> {

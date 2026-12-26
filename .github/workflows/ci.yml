@@ -273,6 +273,8 @@ jobs:
         run: python3 -I scripts/check-versions.py
       - name: Every SDK reads the shared vectors, or an issue says why not
         run: python3 -I scripts/check-vectors.py
+      - name: No test leaves itself out unseen
+        run: python3 -I scripts/check-skips.py
       - name: The toolchain image pins the tools this workflow installs
         run: python3 -I scripts/check-toolchain.py
       - name: The vendored SQLite is upstream's, byte for byte
@@ -463,6 +465,8 @@ jobs:
       WASMKEEP_TEST_REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Where tests write what they needed and did not find (scripts/check-skips.py)
+        run: ./scripts/skips-here.sh x86-${{ matrix.shard }}
       # The shards build the same thing: one of them saves the cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -491,6 +495,15 @@ jobs:
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/10 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
+      - name: Keep the list
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skips-x86-${{ matrix.shard }}
+          path: ${{ runner.temp }}/skips
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   # The required check: fails unless every shard passed, or all were
   # skipped (a draft, or a pull request that changes no code). It runs when
@@ -527,6 +540,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Where tests write what they needed and did not find (scripts/check-skips.py)
+        run: ./scripts/skips-here.sh arm-${{ matrix.shard }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
@@ -554,6 +569,15 @@ jobs:
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6
+      - name: Keep the list
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skips-arm-${{ matrix.shard }}
+          path: ${{ runner.temp }}/skips
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   test-linux-arm-result:
     name: test (ubuntu-24.04-arm)
@@ -592,6 +616,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Where tests write what they needed and did not find (scripts/check-skips.py)
+        run: ./scripts/skips-here.sh next-${{ matrix.shard }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
@@ -615,6 +641,15 @@ jobs:
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/3 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
+      - name: Keep the list
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skips-next-${{ matrix.shard }}
+          path: ${{ runner.temp }}/skips
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   # Not on pull requests or pushes, and not part of "full suite": macOS is
   # no release target and has no code path of its own, its runners are the
@@ -764,6 +799,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Where tests write what they needed and did not find (scripts/check-skips.py)
+        run: ./scripts/skips-here.sh s3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -781,6 +818,15 @@ jobs:
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/moto.txt
       - name: S3 suites and the backup-restore drill
         run: ./scripts/s3-suites.sh
+      - name: Keep the list
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skips-s3
+          path: ${{ runner.temp }}/skips
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   connect:
     # The suites gated on a PostgreSQL and a Valkey (ADR 0032's
@@ -829,13 +875,27 @@ jobs:
       CHECK_BASE: HEAD
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Where tests write what they needed and did not find (scripts/check-skips.py)
+        run: ./scripts/skips-here.sh connect
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
-      - run: ./scripts/check.sh --connect
+      # The service's port is the one named above, also after a restart.
+      - env:
+          WASMKEEP_TEST_REDIS_RESTART: docker restart -t 0 ${{ job.services.valkey.id }} >/dev/null
+        run: ./scripts/check.sh --connect
+      - name: Keep the list
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skips-connect
+          path: ${{ runner.temp }}/skips
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   ltx:
     name: LTX conformance (Go reference)
@@ -908,6 +968,8 @@ jobs:
       WASMKEEP_REQUIRE_LANGS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Where tests write what they needed and did not find (scripts/check-skips.py)
+        run: ./scripts/skips-here.sh languages
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -936,6 +998,7 @@ jobs:
             examples/redis
             examples/todo-front/todos
             examples/todo-front/front
+            crates/wasmkeep-sdk/tests/room-guest
             crates/wasmkeep-server/tests/guests/test-actor
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -1141,14 +1204,14 @@ jobs:
           docker logs langs-nats
           exit 1
       # The connectors' clients of each language against the services above, and
-      # the PostgreSQL example in Rust and TypeScript.
+      # the PostgreSQL and Redis examples in Rust and TypeScript.
       - name: the connectors from every language
         env:
           WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:langs-test@localhost:5432/langs_test
           WASMKEEP_TEST_MYSQL_URL: mysql://root:langs-test@127.0.0.1:3306/langs_test
           WASMKEEP_TEST_REDIS_URL: redis://127.0.0.1:6379
           WASMKEEP_TEST_NATS_URL: nats://langsuser:langs-test@127.0.0.1:4222
-        run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --locked
+        run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --test connect_redis --locked -E 'not binary(=connect_redis) | test(=the_example_counts_a_visit_once_per_key)'
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
       # runner's few cores push over.
@@ -1170,8 +1233,19 @@ jobs:
         run: cargo nextest run -p wasmkeep-cli --test todo_front --test new_project --locked
       - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK, then with the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
+      - name: an open page of a big room that is put back, whose room is TypeScript, then Rust
+        run: cargo nextest run -p wasmkeep-cli --test numbers_restored --locked -E 'test(/^rooms::/)'
       - name: the sharded examples from their project files, with the components as a release names them
         run: cargo nextest run -p wasmkeep-cli --test sharded_examples --locked
+      - name: Keep the list
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skips-languages
+          path: ${{ runner.temp }}/skips
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   docs:
     name: docs site
@@ -1289,3 +1363,13 @@ jobs:
             exit 1
           fi
           echo "every job of the full suite passed"
+      # nextest hides what a test that passed prints, "skipped" too.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: skips-*
+          path: skips
+      - name: Every test did its work in one job at least
+        run: python3 -I scripts/check-skips.py --ran skips

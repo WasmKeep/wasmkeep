@@ -34,6 +34,8 @@ use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[path = "support/skips.rs"]
+mod skips;
 
 /// The test database's URL with `sslmode=disable`, and its address; `None`
 /// when the suite is not configured.
@@ -48,7 +50,7 @@ fn pooler() -> bool {
 
 /// The URL the variable `var` holds, as [`database`] reads it.
 fn database_at(var: &str) -> Option<(String, SocketAddr)> {
-    let url = std::env::var(var).ok().filter(|u| !u.is_empty())?;
+    let url = skips::var(var)?;
     let url = if url.contains("sslmode=") {
         url
     } else if url.contains('?') {
@@ -204,10 +206,7 @@ macro_rules! database_or_skip {
     () => {
         match database() {
             Some(d) => d,
-            None => {
-                eprintln!("WASMKEEP_TEST_POSTGRES_URL is not set: skipped");
-                return;
-            }
+            None => return,
         }
     };
 }
@@ -215,12 +214,7 @@ macro_rules! database_or_skip {
 /// Skips a test a pooler in transaction mode cannot hold, saying why.
 macro_rules! not_through_a_pooler {
     ($why:literal) => {
-        if pooler() {
-            eprintln!(concat!(
-                "through a pooler in transaction mode: skipped (",
-                $why,
-                ")"
-            ));
+        if !skips::need(!pooler(), concat!("no pooler in transaction mode: ", $why)) {
             return;
         }
     };
@@ -1022,11 +1016,9 @@ async fn no_call_reported_done_that_was_not(node: &Node, t: &str, writes: &[(i64
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failover_under_calls_is_followed_without_a_restart() {
     let Some((primary_url, primary)) = database_at("WASMKEEP_TEST_POSTGRES_PRIMARY_URL") else {
-        eprintln!("WASMKEEP_TEST_POSTGRES_PRIMARY_URL is not set: skipped");
         return;
     };
     let Some((standby_url, standby)) = database_at("WASMKEEP_TEST_POSTGRES_STANDBY_URL") else {
-        eprintln!("WASMKEEP_TEST_POSTGRES_STANDBY_URL is not set: skipped");
         return;
     };
     let mut relay = Relay::open(primary, None).await;
