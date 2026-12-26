@@ -6,7 +6,8 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
-- Key-value stores and sharded maps: after `wasmkeep actor restore`, a store could give a version that a client already held to another value, so `compare_and_set` could overwrite something never seen. Rebuild classes that use it. Versions jump after a restore.
+- **After a restore, no number is given twice.** `wasmkeep actor restore` took an actor's counters back, so a queue could lose a new message to a late `ack`, a counting tree could skip new adds, a page open on a room could miss messages, and `compare_and_set` could overwrite something never seen. If you use one of these, rebuild its class with this version, and read in the notes what to do about backups made before that.
+- Files that the delete of an actor left in the bucket, because the bucket refused or an upload came late, are removed later in every app. The warning about "a record nobody could judge" no longer follows an ordinary delete.
 
 [Full notes](docs/changelog/unreleased.md)
 
