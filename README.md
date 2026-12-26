@@ -79,7 +79,8 @@ Other ways to install, and an SDK for each language: [below](#install).
 > [how it works](docs/cluster.md#how-it-works)), and `wasmkeep deploy` for new versions of
 > an app. **39 nodes killed under load in two hours on 0.18.2:
 > 868,801 acknowledged durable writes, none lost, none doubled**
-> ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)). Plain
+> ([the kill test](bench/results/2026-12-24-v0.18.2-kill-test/README.md)), and none by itself in the runs
+> [on 0.19.0](bench/results/2026-12-25-v0.19.0-kill-test/README.md), which lists those that did not pass too. Plain
 > writes may be lost; a durable one is answered once it is in the bucket (or on
 > another node, where a class asks for that).
 > [What it is good for today](#what-it-is-good-for-today), and the
@@ -330,6 +331,11 @@ for the restrictions and acceptance work that remain open.
   node takes writes again in 20.8 s at the median, 24.5 s at worst. Two plain
   writes were lost, as the contract permits
   ([gates, numbers and what it does not cover](bench/results/2026-12-24-v0.18.2-kill-test/README.md)).
+- **Again on 0.19.0**, eight runs, the longest three hours: servers killed, stopped and started, actors held
+  for longer than their history is kept, and a node killed together with its witness. No
+  acknowledged durable write was lost by itself and none doubled; where a node and its witness died together and the loss
+  was accepted, the newest 2 s at most. Four runs passed; the others are listed with the
+  reason ([results](bench/results/2026-12-25-v0.19.0-kill-test/README.md)).
 - **Earlier, on real infrastructure**: three-node soaks against Cloudflare
   R2 and OVHcloud Object Storage, from a desktop and from three VPS next
   to the bucket, 36 nodes killed under load without losing or duplicating

@@ -941,6 +941,14 @@ handed out a value twice. Two things they show were not measured again since:
 - **A `batched` class loses more plain writes with a node:** 20 a kill on 0.5.0 and
   14 on 0.6.0, against 2 and 1 in the whole run for `strict` ones.
 
+### Eight runs on 0.19.0
+
+Servers killed, stopped and started again, actors held for longer than their history is kept, and a node killed together
+with its witness, in eight runs on 2026-12-25 on the same three servers: no acknowledged durable write was lost by itself, and none
+doubled. Four runs passed, two failed and two are void; each is listed with its reason, and with what the runs
+say about a bucket in trouble and the quick restart
+([results](../bench/results/2026-12-25-v0.19.0-kill-test/README.md)).
+
 ### Two hours on 0.18.2, killing a node every three minutes
 
 **Measured on the published 0.18.2 binary** (2026-12-24, `b5cccf0`), on the
