@@ -3,6 +3,7 @@
 //! holds the answers. Rust has the same routes (../sdk-front).
 const std = @import("std");
 const wk = @import("wasmkeep");
+extern "c" fn arc4random() u32;
 
 /// One request, one instance: what it allocates goes with it.
 var memory: [1 << 18]u8 = undefined;
@@ -89,6 +90,20 @@ fn mapped() wk.Response {
     return text("ran");
 }
 
+/// A database whose schema the client brings: an integer that a float does not hold, a
+/// blob, and a statement that fails.
+fn database() !wk.Response {
+    const main = wk.db.Client.init("db/main").migrations(&.{"CREATE TABLE front (n INTEGER UNIQUE, r REAL, b BLOB)"});
+    const add = "INSERT INTO front VALUES (?, ?, ?)";
+    const big: i64 = 9007199254740993;
+    const n = main.exec(add, .{ big, 0.5, wk.Blob{ .bytes = "ab" } }) catch return text(wk.db.lastError());
+    var again: []const u8 = "ran";
+    if (main.exec(add, .{ big, 0.5, null })) |_| {} else |_| again = try print("{s}", .{wk.db.lastError()});
+    var rows = main.query("SELECT CAST(n AS TEXT), r * 2, length(b) FROM front", .{}) catch return text(wk.db.lastError());
+    defer rows.deinit();
+    return wk.reply(200, "{d} {s} {d} {d} | {s}", .{ n, rows.text(0, 0), rows.real(0, 1), rows.int(0, 2), again });
+}
+
 /// What a map's directory and its keeper say of a map that is not there.
 fn noMap() !wk.Response {
     if (wk.directory.Client.init("directory/none").entries()) |_| return text("ran") else |_| {}
@@ -154,6 +169,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
         const a = wk.selfAddress();
         return wk.reply(200, "{s}/{s}/{s}", .{ a.tenant, a.class, a.name });
     }
+    if (is(path, "/random")) return wk.reply(200, "{d}-{d}", .{ arc4random(), arc4random() });
     if (is(path, "/env")) {
         const greeting = try print("{s}", .{wk.env("GREETING") orelse "none"});
         return wk.reply(200, "{s} {s}", .{ greeting, wk.env("NOT_SET") orelse "none" });
@@ -168,6 +184,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     if (is(path, "/fetch")) return fetched(query);
     if (is(path, "/kv")) return stores();
     if (is(path, "/kv-map")) return mapped();
+    if (is(path, "/db")) return database();
     if (is(path, "/no-map")) return noMap();
     if (is(path, "/queue")) return queues();
     if (is(path, "/workflow")) return workflows();

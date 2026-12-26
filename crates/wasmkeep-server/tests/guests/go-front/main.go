@@ -6,10 +6,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/url"
 	"strings"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/call"
+	"github.com/wasmkeep/wasmkeep/sdks/go/db"
 	"github.com/wasmkeep/wasmkeep/sdks/go/directory"
 	"github.com/wasmkeep/wasmkeep/sdks/go/kv"
 	"github.com/wasmkeep/wasmkeep/sdks/go/queue"
@@ -65,6 +67,24 @@ func stores() (string, error) {
 	_, stale := store.CompareAndSet("a", kv.Version(version+7), []byte("two"))
 	keys, err := store.List("", 10)
 	return fmt.Sprintf("%d %s | %v | %d", version, got.Value, stale, len(keys)), err
+}
+
+// A database whose schema the client brings: an integer that a float does not hold, a
+// blob, and a statement that fails.
+func database() (string, error) {
+	main := db.New("db/main", wasmkeep.Caller).
+		Migrations("CREATE TABLE front (n INTEGER UNIQUE, r REAL, b BLOB)")
+	const add = "INSERT INTO front VALUES (?, ?, ?)"
+	n, err := main.Exec(add, 9007199254740993, 0.5, []byte("ab"))
+	if err != nil {
+		return "", err
+	}
+	_, again := main.Exec(add, 9007199254740993, 0.5, nil)
+	rows, err := main.Query("SELECT CAST(n AS TEXT), r * 2, length(b) FROM front")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d %s %g %d | %v", n, rows.String(0, 0), rows.Float(0, 1), rows.Int(0, 2), again), nil
 }
 
 // What a map's directory and its keeper say of a map that is not there.
@@ -155,6 +175,8 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	case "/self":
 		a := wasmkeep.SelfAddress()
 		return text(a.Tenant + "/" + a.Class + "/" + a.Name)
+	case "/random":
+		return text(fmt.Sprint(rand.Int63()))
 	case "/env":
 		of := func(name string) string {
 			if v, ok := wasmkeep.Env(name); ok {
@@ -187,6 +209,8 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	case "/kv-map":
 		_, err := kv.NewMap("kv", "nowhere", wasmkeep.Actors).Get("a")
 		return text(fmt.Sprint(err))
+	case "/db":
+		return text(orError(database()))
 	case "/no-map":
 		return text(noMap())
 	case "/queue":

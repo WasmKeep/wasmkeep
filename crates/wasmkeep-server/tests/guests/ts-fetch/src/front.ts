@@ -59,8 +59,7 @@ function stores(): string {
 
 /** A database that one actor keeps: values that arrive as they were, and one refused. */
 function database(): string {
-  const main = new db.Client("db/main");
-  main.exec("CREATE TABLE IF NOT EXISTS front (n INTEGER UNIQUE, r REAL, b BLOB)");
+  const main = new db.Client("db/main", { migrations: ["CREATE TABLE front (n INTEGER UNIQUE, r REAL, b BLOB)"] });
   const add = "INSERT INTO front VALUES (?, ?, ?)";
   const n = main.exec(add, [9007199254740993n, 0.5, new TextEncoder().encode("ab")]);
   const again = failure(() => main.exec(add, [9007199254740993n, 0.5, null]));
@@ -109,6 +108,8 @@ export default defineFront({
         const a = actors.selfAddress();
         return `${a.tenant}/${a.class}/${a.name}`;
       }
+      case "/random":
+        return String(Math.random());
       case "/env":
         return ["GREETING", "NOT_SET"].map((name) => env.get(name) ?? "none").join(" ");
       case "/call":

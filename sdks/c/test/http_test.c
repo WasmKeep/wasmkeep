@@ -153,7 +153,8 @@ static wasi_http_types_tuple2_field_name_field_value_t header(const char *name, 
 static void check_headers(void) {
   wasi_http_types_tuple2_field_name_field_value_t raw[] = {
       header("authorization", "Bearer one"), header("x-two", "Bearer two"), header("x-two", "the second one"),
-      header("x-wasmkeep-caller", "acme/room/a"), header("x-forwarded-proto", "https"), header("x-empty", "")};
+      header("x-wasmkeep-caller", "acme/room/a"), header("x-forwarded-proto", "https"), header("x-empty", ""),
+      header("x-wasmkeep-upgrade", "channels")};
   request_state state = {0};
   state.headers.ptr = raw, state.headers.len = sizeof raw / sizeof *raw;
   wk_request req = {.raw_ = &state};
@@ -164,6 +165,12 @@ static void check_headers(void) {
   assert(strcmp(first, "Bearer one") == 0);
   assert(strcmp(wk_scheme(&req), "https") == 0);
   assert(strcmp(wk_request_header(&req, "x-empty"), "") == 0 && !wk_request_header(&req, "x-none"));
+  assert(strcmp(first, "Bearer one") == 0 && strcmp(second, "Bearer two") == 0);
+  /* What a front asks reads a header too. */
+  assert(!wk_is_websocket(&req) && !wk_is_channel(&req) && wk_is_channel_handshake(&req));
+  wk_response accepted = wk_accept_channels(&req, (const char *const[]){"/sub/a"}, 1, (const char *const[]){"cookie"}, 1);
+  assert(accepted.status == 200);
+  free_headers(&accepted);
   assert(strcmp(first, "Bearer one") == 0 && strcmp(second, "Bearer two") == 0);
   /* Asked again, it is the same text and no more memory. */
   for (int i = 0; i < 1000; i++) assert(wk_request_header(&req, "authorization") == first);

@@ -118,6 +118,26 @@ static wk_response mapped(void) {
 }
 
 /* What a map's directory and its keeper say of a map that is not there. */
+/* A database whose schema the client brings: an integer that a double does not hold, a
+ * blob, and a statement that fails. */
+static wk_response database(void) {
+  static const char *const schema[] = {"CREATE TABLE front (n INTEGER UNIQUE, r REAL, b BLOB)"};
+  static const wk_db main_db = {.address = "db/main", .migrations = schema, .migration_count = 1};
+  static const char add[] = "INSERT INTO front VALUES (?, ?, ?)";
+  const wk_value big = wk_int(9007199254740993);
+  wk_db_error err = {0}, again = {0};
+  uint64_t n;
+  wk_db_rows rows;
+  if (!wk_db_exec(&main_db, &n, &err, add, big, wk_real(0.5), wk_blob("ab", 2))) return TEXT("%s", err.message);
+  wk_db_exec(&main_db, NULL, &again, add, big, wk_real(0.5), wk_null());
+  if (!wk_db_query(&main_db, &rows, &err, "SELECT CAST(n AS TEXT), r * 2, length(b) FROM front"))
+    return TEXT("%s", err.message);
+  wk_response out = TEXT("%" PRIu64 " %.*s %g %" PRId64 " | %s", n, REST(wk_db_get_text(&rows, 0, 0)),
+                         wk_db_get(&rows, 0, 1).as.real, wk_db_get_int(&rows, 0, 2), again.message);
+  wk_db_rows_free(&rows);
+  return out;
+}
+
 static wk_response no_map(void) {
   wk_directory d = wk_directory_client("directory/none");
   wk_directory_map m;
@@ -205,6 +225,7 @@ wk_response wk_fetch(wk_request *req) {
     wk_address a = wk_self_address();
     return TEXT("%s/%s/%s", a.tenant, a.class_name, a.name);
   }
+  if (IS("/random")) return TEXT("%u-%u", arc4random(), arc4random());
   if (IS("/env")) {
     char greeting[64];
     const char *v = wk_env("GREETING");
@@ -221,6 +242,7 @@ wk_response wk_fetch(wk_request *req) {
   if (IS("/fetch")) return fetched(query);
   if (IS("/kv")) return stores();
   if (IS("/kv-map")) return mapped();
+  if (IS("/db")) return database();
   if (IS("/no-map")) return no_map();
   if (IS("/queue")) return queues();
   if (IS("/workflow")) return workflows();

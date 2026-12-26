@@ -2,6 +2,7 @@
 answer alike: crates/wasmkeep-server/tests/front_langs.rs says what each route is
 asked, and holds the answers. Rust has the same routes (../sdk-front)."""
 
+import random
 from urllib.parse import unquote
 
 from wasmkeep import (
@@ -11,6 +12,7 @@ from wasmkeep import (
     accept_channels,
     actors,
     caller,
+    db,
     directory,
     env,
     hand_off,
@@ -57,6 +59,17 @@ def stores():
     got = store.get("a")
     stale = failure(lambda: store.compare_and_set("a", version + 7, "two"))
     return f"{version} {got.value.decode()} | {stale} | {len(store.list('', None, 10))}"
+
+
+def database():
+    """A database whose schema the client brings: an integer that a float does not hold, a
+    blob, and a statement that fails."""
+    main = db.Client("db/main", migrations=["CREATE TABLE front (n INTEGER UNIQUE, r REAL, b BLOB)"])
+    add = "INSERT INTO front VALUES (?, ?, ?)"
+    n = main.exec(add, [9007199254740993, 0.5, b"ab"])
+    again = failure(lambda: main.exec(add, [9007199254740993, 0.5, None]))
+    [row] = main.query("SELECT CAST(n AS TEXT), r * 2, length(b) FROM front").rows
+    return f"{n} {row[0]} {row[1]:g} {row[2]} | {again}"
 
 
 def no_map():
@@ -118,6 +131,8 @@ class Script(Front):
         if path == "/self":
             a = actors.self_address()
             return f"{a.tenant}/{a.class_name}/{a.name}"
+        if path == "/random":
+            return str(random.random())
         if path == "/env":
             return " ".join(env.get(name, "none") for name in ("GREETING", "NOT_SET"))
         if path == "/call":
@@ -134,6 +149,8 @@ class Script(Front):
             return stores()
         if path == "/kv-map":
             return failure(lambda: kv.MapClient("kv", "nowhere").get("a"))
+        if path == "/db":
+            return database()
         if path == "/no-map":
             return no_map()
         if path == "/queue":

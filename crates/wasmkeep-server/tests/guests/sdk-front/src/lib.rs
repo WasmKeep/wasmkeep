@@ -40,7 +40,11 @@ fn kind(e: &CallError) -> &'static str {
 
 fn said(r: Result<actors::Response, CallError>) -> String {
     match r {
-        Ok(r) => format!("{}:{}", r.status, String::from_utf8_lossy(&r.body).trim_end()),
+        Ok(r) => format!(
+            "{}:{}",
+            r.status,
+            String::from_utf8_lossy(&r.body).trim_end()
+        ),
         Err(e) => kind(&e).into(),
     }
 }
@@ -49,10 +53,17 @@ fn said(r: Result<actors::Response, CallError>) -> String {
 fn stores() -> Result<String, kv::Error> {
     let store = kv::Client::new("kv", 2);
     let version = store.put("a", "one")?;
-    let got = store.get("a")?.map(|e| String::from_utf8_lossy(&e.value).into_owned());
-    let stale = store.compare_and_set("a", Some(version + 7), "two").unwrap_err();
+    let got = store
+        .get("a")?
+        .map(|e| String::from_utf8_lossy(&e.value).into_owned());
+    let stale = store
+        .compare_and_set("a", Some(version + 7), "two")
+        .unwrap_err();
     let keys = store.list("", None, 10)?.len();
-    Ok(format!("{version} {} | {stale} | {keys}", got.unwrap_or_default()))
+    Ok(format!(
+        "{version} {} | {stale} | {keys}",
+        got.unwrap_or_default()
+    ))
 }
 
 fn queues() -> Result<String, queue::Error> {
@@ -60,7 +71,11 @@ fn queues() -> Result<String, queue::Error> {
     let id = inbox.send("hello")?;
     let leased = inbox.lease(10, 5_000)?;
     let body = String::from_utf8_lossy(&leased[0].body).into_owned();
-    Ok(format!("{id} {body} {} {}", inbox.ack(&leased[0])?, inbox.ack(&leased[0])?))
+    Ok(format!(
+        "{id} {body} {} {}",
+        inbox.ack(&leased[0])?,
+        inbox.ack(&leased[0])?
+    ))
 }
 
 fn workflows() -> Result<String, workflow::Error> {
@@ -68,16 +83,26 @@ fn workflows() -> Result<String, workflow::Error> {
     let none = orders.status("nobody").unwrap_err();
     let started = orders.start("o-1", "item=tea")?;
     let ended = orders.cancel("o-1")?.state;
-    let ended = if ended == workflow::State::Cancelled { "cancelled" } else { "goes on" };
-    Ok(format!("{none} | {} | {ended}", started.state.is_finished()))
+    let ended = if ended == workflow::State::Cancelled {
+        "cancelled"
+    } else {
+        "goes on"
+    };
+    Ok(format!(
+        "{none} | {} | {ended}",
+        started.state.is_finished()
+    ))
 }
 
 /// A database that one actor keeps: values that arrive as they were, and one refused.
 fn database() -> Result<String, db::Error> {
-    let main = db::Client::new("db/main");
-    main.exec("CREATE TABLE IF NOT EXISTS front (n INTEGER UNIQUE, r REAL, b BLOB)", &[])?;
+    let main = db::Client::new("db/main")
+        .migrations(&["CREATE TABLE front (n INTEGER UNIQUE, r REAL, b BLOB)"]);
     let add = "INSERT INTO front VALUES (?, ?, ?)";
-    let n = main.exec(add, &params![9_007_199_254_740_993_i64, 0.5, b"ab".as_slice()])?;
+    let n = main.exec(
+        add,
+        &params![9_007_199_254_740_993_i64, 0.5, b"ab".as_slice()],
+    )?;
     let again = main.exec(add, &params![9_007_199_254_740_993_i64, 0.5, None::<i64>]);
     let rows = main.query("SELECT CAST(n AS TEXT), r * 2, length(b) FROM front", &[])?;
     let [big, double, len] = &rows.values[0][..] else {
@@ -85,12 +110,18 @@ fn database() -> Result<String, db::Error> {
     };
     let (big, double) = (big.as_str().unwrap_or("?"), double.as_f64());
     let again = again.map_or_else(|e| e.to_string(), |n| format!("ran: {n}"));
-    Ok(format!("{n} {big} {} {} | {again}", double.unwrap_or(-1.0), len.as_i64().unwrap_or(-1)))
+    Ok(format!(
+        "{n} {big} {} {} | {again}",
+        double.unwrap_or(-1.0),
+        len.as_i64().unwrap_or(-1)
+    ))
 }
 
 /// What a map's directory and its keeper say of a map that is not there.
 fn no_map() -> String {
-    let d = directory::Client::new("directory/none").entries().unwrap_err();
+    let d = directory::Client::new("directory/none")
+        .entries()
+        .unwrap_err();
     let a = shard::Admin::new("kv", "none").summary().unwrap_err();
     format!("{d} | {a}")
 }
@@ -133,6 +164,10 @@ impl http::Guest for Front {
                 let a = actors::self_address();
                 text(out, &format!("{}/{}/{}", a.tenant, a.class, a.name));
             }
+            "/random" => {
+                use std::hash::{BuildHasher, RandomState};
+                text(out, &RandomState::new().hash_one(0).to_string());
+            }
             "/env" => {
                 let of = |name| env::get(name).unwrap_or_else(|| "none".into());
                 text(out, &format!("{} {}", of("GREETING"), of("NOT_SET")));
@@ -172,7 +207,12 @@ impl http::Guest for Front {
             "/workflow" => text(out, &workflows().unwrap_or_else(|e| e.to_string())),
             "/twice" => text(out, headers.get("x-twice").unwrap_or("none")),
             "/headers" => {
-                let all = [("content-type", "a/b"), ("x-good", "1"), ("bad name", "2"), ("x-after", "3")];
+                let all = [
+                    ("content-type", "a/b"),
+                    ("x-good", "1"),
+                    ("bad name", "2"),
+                    ("x-after", "3"),
+                ];
                 http::respond_headers(out, 200, &all.into_iter().collect(), b"ok");
             }
             "/echo" => {

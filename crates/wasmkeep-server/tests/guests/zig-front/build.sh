@@ -15,7 +15,7 @@ mkdir -p gen
 wit-bindgen c "$WIT" --world front --rename-world actor --out-dir gen >/dev/null
 $ZIG translate-c -target wasm32-wasi -lc -DWK_FRONT -I gen -I "$SDK/c" "$SDK/c/wasmkeep.h" > gen/wasmkeep_c.zig
 $ZIG build-exe -target wasm32-wasi -fno-entry -mexec-model=reactor -rdynamic -O ReleaseSmall --stack 1048576 \
-  -lc -DWK_FRONT -I gen -I "$SDK/c" "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_front.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" "$SDK/c/wasmkeep_patterns.c" gen/actor.c gen/actor_component_type.o \
+  -lc -DWK_FRONT -I gen -I "$SDK/c" "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_front.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" "$SDK/c/wasmkeep_patterns.c" "$SDK/c/wasmkeep_db.c" gen/actor.c gen/actor_component_type.o \
   --dep wasmkeep -Mroot=front.zig \
   --dep wasmkeep_c -Mwasmkeep="$SDK/zig/wasmkeep.zig" \
   -Mwasmkeep_c=gen/wasmkeep_c.zig \

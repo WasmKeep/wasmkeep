@@ -51,8 +51,6 @@ impl std::io::Write for Log {
 /// all of it.
 struct Asked {
     addr: SocketAddr,
-    /// Whether its SDK has the client of a database (`db-client` in sdks/gaps.txt).
-    database: bool,
     faults: Vec<String>,
 }
 
@@ -203,7 +201,7 @@ async fn script(lang: &str, front: &[u8]) {
     let kv = guests::build_guest("../../examples/jobs/kv", "jobs_kv");
     let queue = guests::build_guest("../../examples/jobs/queue", "jobs_queue");
     let orders = guests::build_guest("../../examples/workflows/orders", "workflows_orders");
-    let db = guests::build_guest("../../examples/db/database", "db_database");
+    let db = guests::build_guest("../../examples/patterns/db", "patterns_db");
     let ledger = guests::build_guest("../../examples/workflows/ledger", "workflows_ledger");
     let stores = [
         ("kv", kv),
@@ -234,7 +232,6 @@ async fn script(lang: &str, front: &[u8]) {
     ));
     let mut asked = Asked {
         addr,
-        database: lang.starts_with("Rust") || lang.starts_with("TypeScript"),
         faults: Vec::new(),
     };
     requests(&mut asked, &log).await;
@@ -264,6 +261,13 @@ async fn requests(asked: &mut Asked, log: &Log) {
         .await;
     asked.get("/self", "", 200, "default/_front/main").await;
     asked.get("/env", "", 200, "hello none").await;
+    // What a component makes once, as it is built or starts, is the same in every
+    // request: a language's own random numbers are not.
+    let (one, two) = (
+        asked.ask("GET", "/random", "", "").await,
+        asked.ask("GET", "/random", "", "").await,
+    );
+    asked.check("/random", (one.status, one.body == two.body), (200, false));
     asked
         .get("/call?to=t/a&path=/opened", "", 200, "200:none")
         .await;
@@ -288,13 +292,10 @@ async fn requests(asked: &mut Asked, log: &Log) {
     asked.get("/kv-map", "", 200, none).await;
     let absent = "directory 404: no such map | answered 404: not a kv path";
     asked.get("/no-map", "", 200, absent).await;
-    if asked.database {
-        let db = "1 9007199254740993 1 2 | statement 0: constraint error: \
-                  UNIQUE constraint failed: front.n";
-        asked.get("/db", "", 200, db).await;
-    } else {
-        asked.get("/db", "", 404, "not found").await;
-    }
+    // The client brings the schema: the database's class runs no code of the app.
+    let db = "1 9007199254740993 1 2 | statement 0: constraint error: \
+              UNIQUE constraint failed: front.n";
+    asked.get("/db", "", 200, db).await;
     asked.get("/queue", "", 200, "1 hello true false").await;
     let workflow = "no such workflow instance | false | cancelled";
     asked.get("/workflow", "", 200, workflow).await;
