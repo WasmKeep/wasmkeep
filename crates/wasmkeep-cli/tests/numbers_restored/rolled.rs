@@ -178,8 +178,9 @@ async fn an_app_moves_to_the_released_classes_and_its_actors_come_to_the_late_no
 
 async fn rolls(at_the_late_one: bool) {
     let guests = "crates/wasmkeep-server/tests/guests/ts-fetch";
-    let [room, tree, database] =
-        ["big_room", "tree", "database"].map(|w| repository(&format!("{guests}/{w}.wasm")));
+    let [room, database] =
+        ["big_room", "database"].map(|w| repository(&format!("{guests}/{w}.wasm")));
+    let tree = repository("crates/wasmkeep-server/tests/guests/ts-released/tree-0.20.2.wasm");
     let front = repository("examples/ts-big-room/front.wasm");
     let there = [&room, &tree, &database, &front].map(|w| skips::is_built(w));
     if there.contains(&false) || !skips::language(super::groups::node(), "node") {

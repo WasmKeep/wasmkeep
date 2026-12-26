@@ -4,35 +4,6 @@
  * exported by the package. `conformance/schema/patterns.json` lists them,
  * and `test/schema.test.ts` checks both agree. */
 import type { Pattern } from "./schema";
-
-const SERIES: readonly (readonly [string, string])[] = [["series", "TEXT"], ["count", "INTEGER"], ["sum", "INTEGER"]];
-/** An aggregation node's tables. */
-export const AGGREGATE: Pattern = {
-    name: "aggregate",
-    version: 1,
-    tables: [
-        ...["pending", "totals"].map(table => ({
-            name: `wasmkeep_aggregate_${table}`,
-            ddl: `CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_${table} (series TEXT PRIMARY KEY,count INTEGER NOT NULL,sum INTEGER NOT NULL)`,
-            columns: SERIES,
-        })),
-        {
-            name: "wasmkeep_aggregate_outbox",
-            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_outbox (seq INTEGER PRIMARY KEY,body BLOB NOT NULL)",
-            columns: [["seq", "INTEGER"], ["body", "BLOB"]],
-        },
-        {
-            name: "wasmkeep_aggregate_children",
-            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_children (child TEXT PRIMARY KEY,have INTEGER NOT NULL,durable INTEGER NOT NULL)",
-            columns: [["child", "TEXT"], ["have", "INTEGER"], ["durable", "INTEGER"]],
-        },
-        {
-            name: "wasmkeep_aggregate_meta",
-            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_meta (id INTEGER PRIMARY KEY CHECK(id=1),next_seq INTEGER NOT NULL,confirm_wait INTEGER NOT NULL,stats BLOB NOT NULL)",
-            columns: [["id", "INTEGER"], ["next_seq", "INTEGER"], ["confirm_wait", "INTEGER"], ["stats", "BLOB"]],
-        },
-    ],
-};
 /** The `db` migrations' table. */
 export const DB: Pattern = {
     name: "db",

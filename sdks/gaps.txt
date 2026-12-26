@@ -24,5 +24,4 @@ gap typed-clients-c not-planned C and Zig: clients made from a contract. Read an
 
 vectors map-repair typescript,go,python,c shard/accepted shard/advice shard/aside shard/older-map shard/repair shard/repair-019 shard/report
 vectors pattern-classes go,python,c broadcast/agree broadcast/history broadcast/pull broadcast/push broadcast/scaling/pusher broadcast/wake
-vectors pattern-classes go,python,c aggregate/apply aggregate/flush aggregate/send
-vectors pattern-classes typescript,go,python,c directory/note shard/incarnation shard/page shard/policy shard/step
+vectors pattern-classes typescript,go,python,c aggregate/apply aggregate/flush aggregate/send directory/note shard/incarnation shard/page shard/policy shard/step

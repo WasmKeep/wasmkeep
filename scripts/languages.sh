@@ -240,7 +240,7 @@ echo '-- what each language was told is saved, on two nodes, and its files'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test cluster -E "(test(/^saved_langs/) | test(/sdk_keeps_files/)) and ($tests)" "${threads[@]}"
 echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_URL, _REDIS_URL, _NATS_URL; nothing without)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test connect_langs -E "$tests" "${threads[@]}"
-echo '-- the TypeScript aggregation tree against the default CPU budget'
+echo '-- a counting tree whose nodes are TypeScript, taken over by the released ones'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
 echo '-- the todo front, in every language, and the projects wasmkeep new writes (four languages)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"

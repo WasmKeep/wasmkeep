@@ -1570,7 +1570,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | --- | --- | --- | --- | --- | --- |
 | `kv::MappedShard` | not planned | not planned | not planned | not planned | not planned |
 | `directory::Directory` | `directory.define` | not planned | not planned | not planned | not planned |
-| `aggregate::Node` | `aggregate.define` | not planned | not planned | not planned | not planned |
+| `aggregate::Node` | not planned | not planned | not planned | not planned | not planned |
 | `broadcast::Room` | `broadcast.define` | not planned | not planned | not planned | not planned |
 | `broadcast::EdgeActor` | `broadcast.defineEdge` | not planned | not planned | not planned | not planned |
 | `broadcast::RelayActor` | `broadcast.defineRelay` | not planned | not planned | not planned | not planned |

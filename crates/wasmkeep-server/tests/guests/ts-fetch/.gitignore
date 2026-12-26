@@ -5,7 +5,6 @@ ts_fetch-starlingmonkey.wasm
 stub_edge.wasm
 stub_edge-starlingmonkey.wasm
 directory.wasm
-tree.wasm
 big_room.wasm
 big_room-starlingmonkey.wasm
 database.wasm

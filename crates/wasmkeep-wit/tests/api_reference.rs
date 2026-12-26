@@ -703,7 +703,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
     ("The classes that serve the patterns", "kv-and-queues.md", &[
         ["kv::MappedShard", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
         ["directory::Directory", "directory.define", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
-        ["aggregate::Node", "aggregate.define", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["aggregate::Node", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
         ["broadcast::Room", "broadcast.define", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
         ["broadcast::EdgeActor", "broadcast.defineEdge", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
         ["broadcast::RelayActor", "broadcast.defineRelay", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],

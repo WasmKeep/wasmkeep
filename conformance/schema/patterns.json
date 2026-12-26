@@ -3,7 +3,7 @@
   "record":{ "table": "wasmkeep_schema", "columns": [["pattern", "TEXT"], ["version", "INTEGER"]] },
   "patterns": [
     {
-      "pattern": "aggregate", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "aggregate", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_aggregate_pending", "columns": [["series", "TEXT"], ["count", "INTEGER"], ["sum", "INTEGER"]] },
         { "table": "wasmkeep_aggregate_totals", "columns": [["series", "TEXT"], ["count", "INTEGER"], ["sum", "INTEGER"]] },

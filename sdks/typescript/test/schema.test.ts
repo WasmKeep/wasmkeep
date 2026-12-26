@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Value } from "wasmkeep:actor/types@0.2.0";
 import { ensure, RECORD, SchemaError, type Pattern, type Sql } from "../src/schema";
 import * as forms from "../src/forms";
-import { AGGREGATE, DB, DIRECTORY, ROOM, ROOM_EDGE as EDGE, ROOM_SCALE as SCALE, LIFE, WORKFLOW } from "../src/forms";
+import { DB, DIRECTORY, ROOM, ROOM_EDGE as EDGE, ROOM_SCALE as SCALE, LIFE, WORKFLOW } from "../src/forms";
 import { init as workflowInit } from "../src/workflow";
 // The modules the package exports as namespaces (src/index.ts), except
 // `http` and `queue`, which import no form.
@@ -23,7 +23,7 @@ import * as kvNs from "../src/kv";
 import * as workflowNs from "../src/workflow";
 import * as stub from "./directory-storage-stub";
 
-const PATTERNS: Pattern[] = [AGGREGATE, DB, DIRECTORY, ROOM, EDGE, SCALE, LIFE, WORKFLOW];
+const PATTERNS: Pattern[] = [DB, DIRECTORY, ROOM, EDGE, SCALE, LIFE, WORKFLOW];
 
 type Columns = [string, string][];
 interface Form { pattern: string; version: number; sdks: string[]; tables: { table: string; columns: Columns }[] }
