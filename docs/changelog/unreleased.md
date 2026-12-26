@@ -22,6 +22,15 @@
   `wk.db`; in C and Zig, add `wasmkeep_db.c` to the build). The errors and their texts are the same. The class that
   owns the tables stays in Rust or TypeScript
   ([the client](../database.md#python-go-c-and-zig), [#1092](https://github.com/WasmKeep/wasmkeep/issues/1092)).
+- **A database, a counting tree and a big room need no class of yours any more:** a release carries `db.wasm`, `tree.wasm`
+  and `big-room.wasm`, signed like the others. Name them in `wasmkeep.toml` beside your app, in whatever language it is
+  ([database](../database.md#the-database-class), [tree](../designing-for-hot-actors.md#add-into-an-aggregation-tree),
+  [room](../designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)). Their settings are
+  configuration of the class; one that is wrong is named in the answers and in the log.
+- **The client of a `db.wasm` brings the schema:** a list of statements, each applied once and before the first request
+  that needs it; `migrate` applies them in a deploy step
+  ([how](../database.md#the-database-class)). `new db.Client(address, { migrations })` in TypeScript,
+  `db::Client::new(address).migrations(&[...])` in Rust, and the same in Python, Go, C and Zig.
 
 ### Changed
 
@@ -30,6 +39,13 @@
 - **The operator of a map says what to add when `OPERATOR_CALLERS` leaves its caller out:** the name of the class, `_front`
   for the front, or `_command` for `wasmkeep map check` and `map repair`. It said `only actors of the app that may
   repair`. Deploy this version's `map-operator.wasm` for it.
+- **TypeScript: the classes behind a tree, a big room and a database are deprecated, and go in 0.22:**
+  `aggregate.define`, `broadcast.define`, `definePusher`, `defineEdge` and `defineRelay`, `db.define`, `db.handle` and
+  `db.migrate`. Give the same classes the component of the release: totals, history and tables stay, and a room's
+  clients stay connected ([trees](../designing-for-hot-actors.md#add-into-an-aggregation-tree),
+  [rooms](../designing-for-hot-actors.md#from-typescripts-own-classes),
+  [databases](../database.md#from-a-class-of-your-own-to-the-component)). A room needs its classes built with 0.20.1 or
+  later first; a database, its client with the list first.
 
 ### Fixed
 
