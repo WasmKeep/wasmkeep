@@ -311,20 +311,19 @@ async fn a_split_whose_source_is_put_back_before_the_commit_ends_by_itself() {
     assert!(map.contains("entries: 1"), "the map never changed: {map}");
 }
 
-/// The shards and the keeper run the TypeScript SDK, which knows nothing of ADR
-/// 0058, and the operator's calls the Rust one. One shard is put back to before a
-/// split: the repair ends as before, the rows that the map gives another shard
-/// aside, and the operator is told that nobody compared them. Then the class is
-/// deployed as the Rust component: it serves the same rows, keeps those aside,
-/// and changes the map.
+/// The shards and the keeper run a released TypeScript SDK, and the operator is the
+/// component of today. One shard is put back to before a split: the operator says what to
+/// do and repairs the map, the rows that the map gives another shard aside, and it is told
+/// that nobody compared them. Then the class is deployed as the Rust component: it serves
+/// the same rows, keeps those aside, and changes the map.
 ///
-/// Needs the TypeScript guest built (crates/wasmkeep-server/tests/guests/ts-fetch,
+/// Needs the TypeScript guests built (crates/wasmkeep-server/tests/guests/ts-released,
 /// `npm ci && npm run build`); skipped otherwise, or failed with
 /// `WASMKEEP_REQUIRE_LANGS=1`.
-#[tokio::test(flavor = "multi_thread")]
-async fn typescript_shards_are_repaired_as_before() {
-    let kv = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../wasmkeep-server/tests/guests/ts-fetch/mapped_kv.wasm");
+async fn repaired_by_the_operator(version: &str) {
+    let kv = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../wasmkeep-server/tests/guests/ts-released/mapped-{version}.wasm"
+    ));
     if !skips::is_built(&kv) {
         return;
     }
@@ -410,6 +409,15 @@ async fn typescript_shards_are_repaired_as_before() {
         assert_eq!(&b.until("GET", &format!("kv/key-{n}"), "").await, value);
     }
     shop.seen("kv/users.0", ranges, upper, 10).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typescript_shards_of_0_19_are_repaired_by_the_operator() {
+    repaired_by_the_operator("0.19.0").await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn typescript_shards_of_0_20_are_repaired_by_the_operator() {
+    repaired_by_the_operator("0.20.2").await;
 }
 
 /// The operator reads the parts of a map several at once, and one that does not

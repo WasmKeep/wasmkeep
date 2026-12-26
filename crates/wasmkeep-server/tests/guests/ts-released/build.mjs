@@ -2,7 +2,7 @@
 // resolves `@wasmkeep/sdk` to its own package.
 import { execFileSync } from "node:child_process";
 
-for (const version of ["0.18.7", "0.19.0"])
+for (const version of ["0.18.7", "0.19.0", "0.20.2"])
   for (const name of ["mapped", "directory", "database"])
     execFileSync(
       process.execPath,
