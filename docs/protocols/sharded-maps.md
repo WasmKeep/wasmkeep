@@ -401,6 +401,7 @@ The partner is not told. It asks the keeper, a target once a minute.
 | --- | --- |
 | The source, before the commit | The keeper has the directory shut the change out, and the grant ends. The source serves again if the map names it. The target's copy goes aside. |
 | The source, after the commit | A target with the sealed copy opens it, or has opened it, and ends the change. The source's rows go aside. If the target's copy is not whole, that goes aside too, and the range waits for the operator. |
+| The directory, to before the commit, after which a repair took the change on | The map names the source again, so the target does not open. The source asks the map before it deletes anything, and serves again. |
 | The target, to before its first page | The copy starts again |
 | The target, to the middle of its copy | The same, but the half copy is aside, and in the way until the operator clears it: `check` says `blocked`. This holds until the source begins to clean, also after the commit: it is fenced then, and has every row. |
 | The target, to before an earlier change took the range from it | Its rows from then go aside, and are in the way until the operator clears them: `blocked`. The source stays fenced and has every row. If the keeper was put back too, `repair` has it take the change over (`taken` in its `status`), so it grants no other meanwhile. With a source before 0.19, or such a keeper before 0.20, the change is cancelled instead, and both copies are aside. |

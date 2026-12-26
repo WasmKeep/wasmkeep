@@ -187,6 +187,13 @@
 
 ### Fixed
 
+- **A `repair` of a sharded map leaves no range without a server where a shard still has all of its rows** (shards
+  built with the Rust SDK). In three cases it set those rows aside too, so nobody served the range until you had
+  chosen one of two copies; no row was lost. A shard that gets a range back in a merge kept rows of it from before,
+  and the keeper was put back: the change waits now, `check` says `blocked`, and the advice says which rows to clear.
+  The directory was put back to before a split that had been committed: the shard that has the rows serves them again. And
+  the advice named `repair` again and again while such a change waited. For the first, the keeper takes a change that still
+  runs for its own again, and grants no other beside it: it needs the shards and the keeper of 0.20.
 - An empty `x-wasmkeep-caller` counts as no caller in every SDK's queue consumer, database, workflow and store,
   as it did in Go. The node never sends one, so no request is answered otherwise today.
 - `scheme` in TypeScript took a byte order mark or a no-break space before `https` away, and Rust the latter; both
