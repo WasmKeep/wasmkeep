@@ -211,6 +211,18 @@ export const SHARD_KV: Pattern = {
         },
     ],
 };
+/** Which incarnation each pattern's counter is of (`life.ts`). */
+export const LIFE: Pattern = {
+    name: "life",
+    version: 1,
+    tables: [
+        {
+            name: "wasmkeep_life",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_life (pattern TEXT PRIMARY KEY, own TEXT NOT NULL)",
+            columns: [["pattern", "TEXT"], ["own", "TEXT"]],
+        },
+    ],
+};
 /** A workflow instance's tables. */
 export const WORKFLOW: Pattern = {
     name: "workflow",

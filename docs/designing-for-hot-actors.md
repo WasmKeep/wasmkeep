@@ -349,7 +349,11 @@ Delivery is **at least once, in order**, within the retained history window.
 Each message has an epoch and number `(e, n)`; repeats are discarded by that
 identity. A new epoch can reuse numbers lost with a batched room's node:
 clients must invalidate the announced void range, not mistake the replacement
-for a duplicate. With `confirm: false` (default), a broadcast can precede
+for a duplicate. The same holds for a room that was put back with `wasmkeep
+actor restore`: its next epoch is taken from the clock (from 0.19.3), so open
+pages drop what the room no longer has and get everything written since, with
+no reload. Restore the room alone, and leave its pusher, edges, relays and
+directory as they are. With `confirm: false` (default), a broadcast can precede
 upload; the loss bound is about the last one or two bucket round trips.
 With `confirm: true`, the room flushes before pushing, so it never broadcasts
 a number that is later lost, at the cost of waiting for upload. This is not

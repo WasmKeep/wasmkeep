@@ -198,3 +198,32 @@ test("history-json refuses a number a browser cannot read exactly", () => {
     assert.throws(() => historyJSON(r.history({ e: 1n, n: 0n })), (e: unknown) => /invalid browser integer/.test(String(e)));
     db.close();
 });
+
+test("a room that was put back leaves no position of before valid", () => {
+    db.install(":memory:");
+    let own = "aa.0";
+    const start = () => new Core(db, false, () => own, () => 1_770_000_000_000);
+    let r = start();
+    r.init();
+    for (const body of ["1", "2", "3"])
+        r.publish([{ body }], 0n);
+    const restore = db.moment();
+    // Another node, and two messages.
+    r = start();
+    const held = r.publish([{ body: "4" }, { body: "5" }], 0n)[1];
+    assert.deepEqual(held, { e: 2n, n: 5n });
+    restore();
+    own = "aa.1";
+    r = start();
+    for (const body of ["new 4", "new 5", "new 6"])
+        r.publish([{ body }], 0n);
+    const e = 1_770_000_000_000_000n, page = r.history(held);
+    assert.deepEqual(page.lost, { e, base: 3n });
+    assert.deepEqual(page.messages.map(m => m.body), ["new 4", "new 5", "new 6"]);
+    // A browser reads that number exactly.
+    const json = JSON.parse(new TextDecoder().decode(r.pageJSON(held)));
+    assert.equal(BigInt(json.head.e), e);
+    // By one again.
+    assert.equal(start().wake().e, e + 1n);
+    db.close();
+});
