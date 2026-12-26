@@ -137,32 +137,43 @@ pub(super) enum Link<'a> {
     Upload { size: u64, content_type: &'a str },
 }
 
-/// A URL that allows `link` on `key` for `seconds`. The uploader has to send `content-type`
-/// as it was given; the browser sends the length by itself.
+/// A URL that allows `link` on `key`, under the binding's prefix, for `seconds`. The uploader
+/// has to send `content-type` as it was given; the browser sends the length by itself.
 ///
 /// Whether a provider holds an upload to the signed length is its own doing: the binding has
 /// to say so before this is asked for one.
 pub(super) fn presigned(
     target: &Target,
     at: &Moment,
-    key: &Key,
+    key: &str,
     link: &Link<'_>,
     seconds: u32,
 ) -> Result<String, &'static str> {
     if !(1..=LONGEST_LINK).contains(&seconds) {
         return Err("a link lives for 1 to 3,600 seconds");
     }
-    signed_url(target, at, key, link, seconds)
+    signed(target, at, key, link, seconds)
 }
 
 /// [`presigned`], for as long as is asked: the documentation's example lives for a day.
-pub(super) fn signed_url(
+#[cfg(test)]
+pub(super) fn presigned_for_a_day(
     target: &Target,
     at: &Moment,
-    key: &Key,
+    key: &str,
+    link: &Link<'_>,
+) -> Result<String, &'static str> {
+    signed(target, at, key, link, 86_400)
+}
+
+fn signed(
+    target: &Target,
+    at: &Moment,
+    key: &str,
     link: &Link<'_>,
     seconds: u32,
 ) -> Result<String, &'static str> {
+    let key = Key::under(&target.prefix, key)?;
     let plain = |text: &str| !text.is_empty() && text.bytes().all(|b| (b' '..=b'~').contains(&b));
     let authority = target.authority();
     let mut headers = vec![("host", authority.clone())];
@@ -204,7 +215,7 @@ pub(super) fn signed_url(
         ("X-Amz-SignedHeaders", names.as_str()),
     ];
     pairs.extend(extra);
-    let (path, query) = (target.object_path(key), query(&pairs));
+    let (path, query) = (target.object_path(&key), query(&pairs));
     let request = Request {
         method,
         path: &path,

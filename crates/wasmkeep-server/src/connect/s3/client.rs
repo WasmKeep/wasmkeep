@@ -269,8 +269,10 @@ impl Connection {
         // either is only a claim.
         let success = head.status.is_success();
         let most = if success { ask.most } else { MAX_ERROR };
+        // What a write is answered beside its success is not needed: it is written.
+        let wanted = success && ask.effect == Effect::Reads;
         let claimed = hyper::body::Body::size_hint(&body).lower();
-        if success && claimed > u64::try_from(most).unwrap_or(u64::MAX) {
+        if wanted && claimed > u64::try_from(most).unwrap_or(u64::MAX) {
             return Err(Broke::Limit);
         }
         let closes = text(&head.headers, &header::CONNECTION)
@@ -282,7 +284,7 @@ impl Connection {
                 continue;
             };
             if read.len() + data.len() > most {
-                if success {
+                if wanted {
                     return Err(Broke::Limit);
                 }
                 // The rest is not waited for.
@@ -375,11 +377,8 @@ impl Connection {
                 };
                 // It says which part this is: another one would be taken for the one asked.
                 let got = u64::try_from(answer.body.len()).unwrap_or(u64::MAX);
-                if first != from
-                    || got > len
-                    || from + got > size
-                    || (got < len && from + got != size)
-                {
+                let end = from.checked_add(got).filter(|end| *end <= size);
+                if first != from || got > len || end.is_none() || (got < len && end != Some(size)) {
                     return Err(odd("it is another range than was asked for"));
                 }
                 Ok(Some((info(&answer.headers, size), answer.body)))
@@ -393,12 +392,14 @@ impl Connection {
                     .slice(clip(from)..clip(from.saturating_add(len)));
                 Ok(Some((info(&answer.headers, size), part)))
             }
-            (StatusCode::PARTIAL_CONTENT, None) => Err(odd("it is a part, and all was asked for")),
-            _ => {
-                let answer = self.success(answer, Effect::Reads)?;
+            (StatusCode::OK, None) => {
                 let size = u64::try_from(answer.body.len()).unwrap_or(u64::MAX);
                 Ok(Some((info(&answer.headers, size), answer.body)))
             }
+            (status, _) if status.is_success() => Err(odd(
+                "it is neither the object nor the part that was asked for",
+            )),
+            _ => Err(self.refusal(&answer, Effect::Reads)),
         }
     }
 
@@ -531,9 +532,14 @@ impl Connection {
         let is_word =
             (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric());
         let code = if is_word { code } else { String::new() };
-        // Not refused but not done, or not known: 501 is a refusal.
+        // Too much at once: not taken, so not done.
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::SERVICE_UNAVAILABLE && code == "SlowDown")
+        {
+            return Error::unavailable("the bucket asks for fewer requests");
+        }
+        // Not known whether it was done: 501 is a refusal.
         if status == StatusCode::REQUEST_TIMEOUT
-            || status == StatusCode::TOO_MANY_REQUESTS
             || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
         {
             return effect.unknown(&format!("the bucket answered {}", status.as_u16()));

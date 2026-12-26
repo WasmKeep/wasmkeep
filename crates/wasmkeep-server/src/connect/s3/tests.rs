@@ -41,9 +41,9 @@ fn then() -> Moment {
 
 #[test]
 fn a_url_is_split_at_its_last_at() {
-    let url = "s3://KEY:a/b+c@d:e/f==@minio.example:9000/my-bucket/some/pre%40fix?region=eu-1";
+    let url = "s3://KEY:a/b+c:d/e==@minio.example:9000/my-bucket/some/pre%40fix?region=eu-1";
     let target = Target::parse("b", url).unwrap();
-    assert_eq!(target.secret.reveal(), "a/b+c@d:e/f==");
+    assert_eq!(target.secret.reveal(), "a/b+c:d/e==");
     assert_eq!((target.host.as_str(), target.port), ("minio.example", 9000));
     assert_eq!(target.bucket, "my-bucket");
     assert_eq!(target.prefix, "some/pre@fix/");
@@ -98,10 +98,13 @@ fn a_url_that_is_not_understood_is_refused_without_a_word_of_it() {
             "s3://K:hunter2@h.example/bkt/%zz?region=r",
             "does not decode",
         ),
-        // An `@` in the prefix moves the split.
         (
             "s3://K:hunter2@h.example/bkt/a@b?region=r",
-            "names no bucket",
+            "in the prefix write %40",
+        ),
+        (
+            "s3://K:hun@ter2@h.example/bkt?region=r",
+            "more than one `@`",
         ),
         ("s3://K:hunter2@h.example/bkt", "names no region"),
         ("s3://K:hunter2@h.example/bkt?region=", "names no region"),
@@ -169,7 +172,7 @@ fn keys_are_written_as_the_vectors_have_them() {
             assert_eq!(decode(want).unwrap(), format!("in/{key}"));
         }
     }
-    assert_eq!(seen, 30);
+    assert_eq!(seen, 32);
     assert!(Key::under("in/", &"é".repeat(511)).is_err(), "1,025 bytes");
     assert!(Key::under("in/", &"a".repeat(1_021)).is_ok());
     assert_eq!(decode("a+b%2Bc").as_deref(), Some("a b+c"));
@@ -251,12 +254,11 @@ fn a_request_is_signed_as_in_the_documentation() {
 /// The example of "Authenticating Requests: Using Query Parameters".
 #[test]
 fn a_link_is_signed_as_in_the_documentation() {
-    let key = Key::under("", "test.txt").unwrap();
     let link = Link::Download {
         content_type: None,
         content_disposition: None,
     };
-    let url = sign::signed_url(&example(), &then(), &key, &link, 86_400).unwrap();
+    let url = sign::presigned_for_a_day(&example(), &then(), "test.txt", &link).unwrap();
     let want = "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404";
     assert!(url.ends_with(&format!("&X-Amz-Signature={want}")), "{url}");
 }
@@ -285,13 +287,12 @@ async fn another_signer_signs_the_same_link() {
         .await
         .unwrap();
     let query: std::collections::BTreeMap<_, _> = theirs.query_pairs().collect();
-    let key = Key::under("", "a b/x+y.jpg").unwrap();
     let link = Link::Download {
         content_type: Some("image/jpeg"),
         content_disposition: Some(named),
     };
     let at = Moment::at(seconds(&query["X-Amz-Date"]));
-    let ours = sign::presigned(&example(), &at, &key, &link, 300).unwrap();
+    let ours = sign::presigned(&example(), &at, "a b/x+y.jpg", &link, 300).unwrap();
     let signature = format!("&X-Amz-Signature={}", query["X-Amz-Signature"]);
     assert!(ours.ends_with(&signature), "{ours}\n{theirs}");
 }
@@ -299,8 +300,8 @@ async fn another_signer_signs_the_same_link() {
 #[test]
 fn a_link_signs_one_request_on_one_object() {
     let target = example();
-    let key = Key::under("", "a b/ü?.jpg").unwrap();
-    let link = |link: &Link<'_>, seconds| sign::presigned(&target, &then(), &key, link, seconds);
+    let key = "a b/ü?.jpg";
+    let link = |link: &Link<'_>, seconds| sign::presigned(&target, &then(), key, link, seconds);
     let plain = Link::Download {
         content_type: None,
         content_disposition: None,
@@ -342,6 +343,17 @@ fn a_link_signs_one_request_on_one_object() {
 
     assert!(link(&upload(""), 900).is_err(), "no type");
     assert!(link(&upload("a\r\nb: c"), 900).is_err());
+    // Under the binding's prefix, and nowhere else.
+    let under = Target {
+        prefix: "in/".to_owned(),
+        ..example()
+    };
+    let url = sign::presigned(&under, &then(), "a", &plain, 300).unwrap();
+    assert!(
+        url.starts_with("https://examplebucket.s3.amazonaws.com/in/a?"),
+        "{url}"
+    );
+    assert!(sign::presigned(&under, &then(), "../a", &plain, 300).is_err());
     for seconds in [0, 3_601, u32::MAX] {
         assert!(link(&plain, seconds).is_err(), "{seconds}");
     }
@@ -928,6 +940,8 @@ async fn a_range_is_what_was_asked_for() {
         part("2-3/10", b"23"),
         part("2-6/10", b"23456"),
         whole("206 Partial Content", "", b"234"),
+        part("2-4/18446744073709551615", b"23"),
+        whole("204 No Content", "", b""),
     ])
     .await;
     let mut c = server.connect().await;
@@ -950,7 +964,7 @@ async fn a_range_is_what_was_asked_for() {
             "{from} {len}"
         );
     }
-    for _ in 0..4 {
+    for _ in 0..6 {
         let said = bucket(c.get("a", Some((2, 3)), call!()).await.unwrap_err());
         assert_eq!(said.1, "UnexpectedAnswer", "{}", said.2);
     }
@@ -969,7 +983,18 @@ async fn a_range_is_what_was_asked_for() {
     }
     let much = c.get("a", Some((0, 16 * 1024 * 1024 + 1)), call!()).await;
     assert_eq!(much, Err(Error::Connect(Failure::TooLarge)));
-    assert_eq!(server.asked().len(), 10);
+    assert_eq!(server.asked().len(), 12);
+}
+
+/// Numbers that a server may write and no object has.
+#[tokio::test]
+async fn a_range_at_the_end_of_all_numbers() {
+    let last = u64::MAX - 1;
+    let range = format!("Content-Range: bytes {last}-{0}/{0}\r\n", u64::MAX);
+    let server = Server::with(vec![whole("206 Partial Content", &range, b"xy")]).await;
+    let mut c = server.connect().await;
+    let said = c.get("a", Some((last, 2)), call!()).await;
+    assert_eq!(bucket(said.unwrap_err()).1, "UnexpectedAnswer");
 }
 
 #[tokio::test]
@@ -1062,7 +1087,7 @@ async fn a_write_whose_outcome_is_not_known_says_so() {
             "the bucket answered 500",
         ),
         (
-            refused("503 Service Unavailable", "SlowDown"),
+            refused("503 Service Unavailable", "ServiceUnavailable"),
             "the bucket answered 503",
             "the bucket answered 503",
         ),
@@ -1080,6 +1105,43 @@ async fn a_write_whose_outcome_is_not_known_says_so() {
         assert_eq!(c.get("a", None, call!()).await, Err(unavailable(read)));
         assert_eq!(server.asked().len(), 2, "each went out once");
     }
+}
+
+#[tokio::test]
+async fn a_bucket_that_asks_for_fewer_requests_did_nothing() {
+    let server = Server::with(vec![
+        refused("503 Slow Down", "SlowDown"),
+        whole("429 Too Many Requests", "", b""),
+    ])
+    .await;
+    let mut c = server.connect().await;
+    for _ in 0..2 {
+        let put = c.put("a", "t".into(), "a/b", Condition::Any, call!()).await;
+        assert_eq!(put, Err(unavailable("the bucket asks for fewer requests")));
+    }
+}
+
+/// What is written is written, whatever the server says beside it.
+#[tokio::test]
+async fn a_write_that_is_answered_with_a_long_text_succeeded() {
+    let long = vec![b'x'; 100 * 1024];
+    let mut chunks =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"e\"\r\n\r\n19000\r\n".to_vec();
+    chunks.extend_from_slice(&long);
+    chunks.extend_from_slice(b"\r\n");
+    let server = Server::with(vec![
+        whole("200 OK", "ETag: \"e\"\r\n", &long),
+        Reply::Send(chunks),
+        whole("200 OK", "", &long),
+    ])
+    .await;
+    for _ in 0..2 {
+        let mut c = server.connect().await;
+        let put = c.put("a", "t".into(), "a/b", Condition::Any, call!()).await;
+        assert_eq!(put.unwrap().as_deref(), Some("\"e\""));
+        assert!(!c.reusable());
+    }
+    assert_eq!(server.connect().await.delete("a", call!()).await, Ok(()));
 }
 
 #[tokio::test]
@@ -1287,7 +1349,9 @@ async fn s3_a_bucket_does_as_the_client_says() {
         keys.retain(|key| !key.contains('\n'));
     }
 
-    // The listing has each, in the order of its bytes, page by page.
+    // The listing has each, in the order of its bytes, page by page. `a+b` and `a b` are two:
+    // where a server leaves a plus as it is, one would be taken for the other, and a delete of
+    // what was listed would hit the wrong one.
     let (mut listed, mut after) = (Vec::new(), None::<String>);
     loop {
         let page = c!()
@@ -1342,12 +1406,11 @@ async fn s3_a_bucket_does_as_the_client_says() {
     // Links, as a browser uses them. What a server holds of them is said, not asserted:
     // it is what a binding has to state.
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let key = Key::under(&target.prefix, "a+b c").unwrap();
     let link = Link::Download {
         content_type: Some("text/x-other"),
         content_disposition: Some("attachment; filename=\"tea & milk.txt\""),
     };
-    let url = sign::presigned(&target, &Moment::at(now()), &key, &link, 60).unwrap();
+    let url = sign::presigned(&target, &Moment::at(now()), "a+b c", &link, 60).unwrap();
     let got = http.get(url).send().await.unwrap();
     assert_eq!(got.status(), 200);
     assert_eq!(got.headers()["content-type"], "text/x-other");
@@ -1356,12 +1419,11 @@ async fn s3_a_bucket_does_as_the_client_says() {
         "attachment; filename=\"tea & milk.txt\""
     );
     assert_eq!(got.text().await.unwrap(), "a+b c");
-    let key = Key::under(&target.prefix, "up").unwrap();
     let link = Link::Upload {
         size: 3,
         content_type: "text/plain",
     };
-    let url = sign::presigned(&target, &Moment::at(now()), &key, &link, 60).unwrap();
+    let url = sign::presigned(&target, &Moment::at(now()), "up", &link, 60).unwrap();
     for (body, content_type) in [
         ("tea", "text/plain"),
         ("four", "text/plain"),

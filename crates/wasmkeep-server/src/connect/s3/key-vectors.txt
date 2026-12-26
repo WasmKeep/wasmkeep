@@ -9,6 +9,8 @@
 "100%"  in/100%25
 "a%2Fb"  in/a%252Fb
 "a+b c"  in/a%2Bb%20c
+"a+b"  in/a%2Bb
+"a b"  in/a%20b
 "a\\b"  in/a%5Cb
 "a&b=c;d,e:f@g$h!i*j'k(l)"  in/a%26b%3Dc%3Bd%2Ce%3Af%40g%24h%21i%2Aj%27k%28l%29
 "-._~"  in/-._~

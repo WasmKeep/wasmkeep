@@ -89,6 +89,12 @@ impl Target {
         let Some((who, place)) = rest.rsplit_once('@') else {
             return Err(refuse("has no key id and secret before an `@`"));
         };
+        // One in the secret, or in the prefix, would make another host of what follows it.
+        if who.contains('@') {
+            return Err(refuse(
+                "has more than one `@`: no secret holds one, and in the prefix write %40",
+            ));
+        }
         let Some((key_id, secret)) = who.split_once(':') else {
             return Err(refuse("has no secret: write KEY_ID:SECRET@"));
         };
