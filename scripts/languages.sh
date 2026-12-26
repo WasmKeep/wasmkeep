@@ -61,6 +61,7 @@ rust_examples=(
   'patterns/tree|patterns_tree|actor'
   'patterns/big-room|patterns_big_room|actor'
   'patterns/db|patterns_db|actor'
+  '../bench/channels-room/edge|channels_room_edge|actor'
   'sharded-kv/app|sharded_kv_app|actor'
   'workflows/orders|workflows_orders|actor'
   'workflows/ledger|workflows_ledger|actor'

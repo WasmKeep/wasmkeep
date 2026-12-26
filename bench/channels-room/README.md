@@ -13,9 +13,11 @@ one user's connections.
 
 ## The app
 
-Five TypeScript components, as in `examples/ts-big-room`: `front`, `room` (the
-sequencer and history), `pusher` (delivery and scaling, capacity 150 sockets
-per edge), `edge` and `relay`; and `directory`, the Rust component of a release. Each room `R` is its own set of
+The `front`, in TypeScript. `room` (the sequencer and history), `pusher` (delivery and
+scaling) and `relay` are the release's `big-room.wasm`, with 150 sockets an edge
+([`room.env`](room.env)), and `directory` its `directory.wasm`. The `edge` is a class of
+the bench's own, [in Rust](edge/src/lib.rs): the SDK's edge and the revoke, which
+`big-room.wasm` does not have. Each room `R` is its own set of
 actors: `room/R`, `pusher/R`, `directory/bg:R`, and edges and relays named
 from `R` by the pusher. `R` is `cha-K` or `chb-K`, `K` from 0 to 999; a room
 exists once something joins or publishes to it.
@@ -44,23 +46,27 @@ From the repository root:
 ```sh
 (cd sdks/typescript && npm ci)
 (cd bench/channels-room && npm ci && npm run build)
-(cd examples/sharded-kv/directory && cargo build --release --target wasm32-wasip2)
-cp examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
-  bench/channels-room/directory.wasm
+for part in bench/channels-room/edge examples/patterns/big-room examples/sharded-kv/directory; do
+  (cd $part && cargo build --release --target wasm32-wasip2)
+  cp $part/target/wasm32-wasip2/release/*.wasm bench/channels-room/
+done
 cargo build --release --locked -p wasmkeep-cli
 ```
 
-`npm run build` runs the routing tests (`npm test`) first and writes five
-`.wasm` files here. A release has the sixth, `directory.wasm`, built from that very source.
+`npm run build` runs the routing tests (`npm test`) first and writes `front.wasm` here. A
+release has the last two as `big-room.wasm` and `directory.wasm`.
 
 ## One node
 
 ```sh
 B=bench/channels-room
+chmod 600 $B/room.env   # serve reads no settings that other users can open
 target/release/wasmkeep serve $B/front.wasm --listen 127.0.0.1:8080 \
   --data-dir target/channels-room/data \
-  --actor room=$B/room.wasm --actor pusher=$B/pusher.wasm --actor edge=$B/edge.wasm \
-  --actor relay=$B/relay.wasm --actor directory=$B/directory.wasm \
+  --actor room=$B/patterns_big_room.wasm --actor pusher=$B/patterns_big_room.wasm \
+  --actor relay=$B/patterns_big_room.wasm --actor edge=$B/channels_room_edge.wasm \
+  --actor directory=$B/sharded_kv_directory.wasm \
+  --env room=$B/room.env --env pusher=$B/room.env --env relay=$B/room.env \
   --access room=internal --access pusher=internal --access edge=internal \
   --access relay=internal --access directory=internal \
   --writes pusher=batched --writes edge=batched
@@ -79,8 +85,10 @@ the room example says, and the edge's:
 B=bench/channels-room
 wasmkeep deploy --no-project --app TENANT/APP --bucket s3://BUCKET/PREFIX \
   --front $B/front.wasm \
-  --actor room=$B/room.wasm --actor pusher=$B/pusher.wasm --actor edge=$B/edge.wasm \
-  --actor relay=$B/relay.wasm --actor directory=$B/directory.wasm \
+  --actor room=$B/patterns_big_room.wasm --actor pusher=$B/patterns_big_room.wasm \
+  --actor relay=$B/patterns_big_room.wasm --actor edge=$B/channels_room_edge.wasm \
+  --actor directory=$B/sharded_kv_directory.wasm \
+  --config room=$B/room.env --config pusher=$B/room.env --config relay=$B/room.env \
   --access room=internal --access pusher=internal --access edge=internal \
   --access relay=internal --access directory=internal \
   --writes pusher=batched --writes edge=batched
