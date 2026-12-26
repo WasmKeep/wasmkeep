@@ -6,7 +6,7 @@ use super::node::{
     Config, Db, Env, Row, Store, blob, corrupt, flush, held_in, i, int, opt_point_of, opt_pt,
     point_of, pt, ranges_in, sql, text, transaction,
 };
-use super::serve::{Says, Shares, To, Word, ask, lay};
+use super::serve::{Says, Shares, To, Word, ask, ask_ending, lay};
 use super::*;
 use crate::Value;
 
@@ -1485,7 +1485,9 @@ fn release<E: Env>(env: &mut E, now: u64) -> Result<Next, Error> {
         return uploading(now);
     }
     let mut row = load(env)?.filter(|c| c.side == Side::Source);
-    let says = ask(env, r.lo, r.hi)?;
+    // Of a change that goes on after a reopening, nothing is shut out.
+    let ends = row.as_ref().filter(|c| c.step == Step::Cancelling);
+    let says = ask_ending(env, (r.lo, r.hi), ends.and_then(|c| c.op))?;
     let shared;
     let to = match &says {
         Says::Mine(by) => To::Served { by, held: false },
@@ -1527,7 +1529,7 @@ pub(crate) fn released<E: Env>(env: &mut E, now: u64) -> bool {
 /// ([`cancelled`]).
 fn give_up<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64, why: &str) -> Result<Next, Error> {
     let word = if matches!(row.step, Step::Closed | Step::Sealed) {
-        match ask(env, row.lo, row.hi)? {
+        match ask_ending(env, (row.lo, row.hi), row.op)? {
             Says::Mine(word) => Some(word),
             Says::Part(_) | Says::Others(_) => None,
             Says::Unknown | Says::Pending { .. } => return failed(env, row, now),
@@ -1948,7 +1950,7 @@ fn map_decides<E: Env>(
             _ => return failed(env, row, now).map(Decided::Unknown),
         }
     }
-    Ok(match ask(env, row.lo, row.hi)? {
+    Ok(match ask_ending(env, (row.lo, row.hi), row.op)? {
         Says::Mine(word) => Decided::Mine(word),
         Says::Part(shares) => Decided::Part(shares),
         Says::Others(shares) => {

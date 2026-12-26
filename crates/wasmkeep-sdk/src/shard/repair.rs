@@ -1101,7 +1101,7 @@ mod node_side {
     use super::super::node::{
         Db, Env, coalesce, corrupt, flush, held_in, i, int, opt_pt, pt, ranges_in, sql, transaction,
     };
-    use super::super::serve::{Says, To, ask, lay};
+    use super::super::serve::{Says, To, ask, ask_ending, lay};
     use super::*;
     use crate::Value;
 
@@ -1357,7 +1357,9 @@ mod node_side {
                 // So does one that serves again after a reopening, and is held.
                 let closed = |r: &Range| r.lo == c.lo && (r.state == State::Closed || r.held);
                 let says = match how {
-                    Adopt::Forget if ranges.iter().any(closed) => Some(ask(env, c.lo, c.hi)?),
+                    Adopt::Forget if ranges.iter().any(closed) => {
+                        Some(ask_ending(env, (c.lo, c.hi), c.op)?)
+                    }
                     _ => None,
                 };
                 // Nobody can say yet, before the keeper is confirmed: the range is closed,
