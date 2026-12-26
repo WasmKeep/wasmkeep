@@ -303,7 +303,8 @@ export function utf8Length(s: string): number {
   return n;
 }
 
-const strict = new TextDecoder("utf-8", { fatal: true });
+// A byte order mark stays, so the body is not JSON, as in the Rust SDK.
+const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Reads a request body, as the Rust handler does. */
 export function decodeRequest(body: Uint8Array, limits: Limits): Decoded[] | Refusal {
@@ -441,6 +442,7 @@ function decodeError(status: number, j: unknown): DbError | undefined {
   if (!only(j, ["error", "kind", "statement", "message"])) return undefined;
   const { error, kind, message } = j;
   if (typeof message !== "string" || typeof error !== "string") return undefined;
+  if (![message, error, kind].every((t) => typeof t !== "string" || wellFormed(t))) return undefined;
   let statement: number | undefined;
   if (j.statement !== undefined) {
     statement = count(j.statement);

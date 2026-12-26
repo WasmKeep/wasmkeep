@@ -255,7 +255,11 @@ fn bad_reply() -> Error {
 }
 
 /// Reads a database's answer to `statements`.
-fn decode_reply(status: u16, body: &[u8], statements: &[Statement]) -> Result<Vec<Outcome>, Error> {
+pub(crate) fn decode_reply(
+    status: u16,
+    body: &[u8],
+    statements: &[Statement],
+) -> Result<Vec<Outcome>, Error> {
     let parsed = std::str::from_utf8(body).ok().and_then(json::parse);
     if status != 200 {
         let lossy = || String::from_utf8_lossy(body).trim().to_owned();
@@ -865,6 +869,9 @@ pub fn migrate(migrations: &[&str]) -> Result<usize, Error> {
     }
     Ok(migrations.len() - applied.len())
 }
+
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod tests {
