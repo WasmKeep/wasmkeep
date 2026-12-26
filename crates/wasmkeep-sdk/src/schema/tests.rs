@@ -412,3 +412,49 @@ fn a_table_of_the_same_form_with_more_columns_opens() {
     ensure(&mut db, &crate::kv::shard::PATTERN).unwrap();
     assert_eq!(db.changes(), before);
 }
+
+/// The next number of a pattern that counts, as it asks for it: by one while nobody puts
+/// the actor back, past the clock once when somebody did, also when it was put back to
+/// before it gave any, and again if the app's transaction took that back.
+fn goes_past_the_clock_once(
+    pattern: &Pattern,
+    next: fn(&mut Db, Option<&str>, u64) -> i64,
+    first: i64,
+) {
+    const NOW: u64 = 1_770_000_000_000;
+    let new = || {
+        let db = Db::new();
+        db.create(pattern);
+        db.create(&crate::life::PATTERN);
+        db
+    };
+    let mut db = new();
+    // A node that does not say it, then one that does.
+    assert_eq!(next(&mut db, None, NOW), 1);
+    for n in 2..=4 {
+        assert_eq!(next(&mut db, Some("aa.0"), NOW), n);
+    }
+    for end in ["ROLLBACK", "COMMIT"] {
+        db.exec("BEGIN", &[]).unwrap();
+        for n in first..first + 2 {
+            assert_eq!(next(&mut db, Some("aa.1"), NOW), n);
+        }
+        db.exec(end, &[]).unwrap();
+    }
+    assert_eq!(next(&mut db, Some("aa.1"), NOW), first + 2);
+    // To before the first one: 1 was given, though nothing here says so.
+    assert_eq!(next(&mut new(), Some("aa.1"), NOW), first);
+}
+
+#[test]
+fn a_queue_that_was_put_back_goes_past_the_clock_once() {
+    fn send(db: &mut Db, own: Option<&str>, now: u64) -> i64 {
+        crate::queue::store::counts_on(db, own, now).unwrap();
+        let sql = "INSERT INTO wasmkeep_queue (body, enqueued_at, visible_at) VALUES (x'', 0, 0)";
+        db.0.execute(sql, []).unwrap();
+        db.0.last_insert_rowid()
+    }
+    // SQLite gives the number after the highest.
+    let first = 1_770_000_000_000_001;
+    goes_past_the_clock_once(&crate::queue::store::PATTERN, send, first);
+}
