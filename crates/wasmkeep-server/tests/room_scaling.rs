@@ -854,6 +854,13 @@ async fn the_released_room_is_told_by_configuration() {
             "this class is room, and the room's are lobby, pusher, edge and relay",
         ),
         ("EDGE_CLASS=relay", "must be four classes"),
+        (
+            "DIRECTORY=directory/lobby",
+            "DIRECTORY must have {name} in it",
+        ),
+        ("EDGES=", "EDGES must be a list like `edge/a,edge/b`"),
+        ("EDGES=edge/a,", "EDGES must be a list like"),
+        ("EDGES=edge/a,b", "EDGES must be a list like"),
     ] {
         let (svc, addr, stop) = room_and_pusher(data.path(), &room, config).await;
         let (status, body) = get(addr, "/actor/room/r/").await;

@@ -369,13 +369,14 @@ Name the classes in the app's [`wasmkeep.toml`](project-file.md), all `access = 
 | `CAPACITY` | Sockets an edge: 1 to 500, 500 if not set |
 | `CONFIRM` | `true`: a message is broadcast only once it is durable. `false` if not set |
 | `HYSTERESIS_MS` | How long an edge stays empty before the room does without it: 60000 if not set |
-| `DIRECTORY` | The room's map, `{name}` for the room's name: `directory/bg:{name}` if not set. The front gives the same one to `join` |
-| `EDGES` | A fixed list, `edge/a,edge/b`, instead of a room that grows |
+| `DIRECTORY` | The room's map, `{name}` for the room's name, which must be in it: `directory/bg:{name}` if not set. The front gives the same one to `join` |
+| `EDGES` | A fixed list, `edge/a,edge/b` (`{name}` as above), instead of a room that grows |
 | `ROOM_CLASS`, `PUSHER_CLASS`, `EDGE_CLASS`, `RELAY_CLASS` | The classes' names, if they are others |
 
 A value that is wrong is named in the answer of every request (`500`) and in the log. Two rooms with
 different settings need two sets of classes. `GET /stats` of the pusher tells the app's front how many
-edges and relays there are.
+edges and relays there are, and the settings in force: look there after a deploy, since a name that
+is spelt wrong is nobody's setting and is not reported.
 
 The front
 admits clients, looks up their edge through the directory and hands off the
@@ -470,7 +471,11 @@ separate workload, not evidence for this pattern's capacity.
 
 `broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` are deprecated in 0.21 and go in 0.22.
 Build your classes with 0.20.1 or later first and deploy them, then give the four classes `big-room.wasm`,
-all in one deploy, and move the options to its configuration (`capacity` is `CAPACITY`). Clients stay
+all in one deploy, and move the options to its configuration (`capacity` is `CAPACITY`, `confirm` is
+`CONFIRM`). **A room with a fixed list (`edges`) must name it in `EDGES`:** without it, the pusher starts a group
+that grows, beside your edges. If your `directory` has no room name in it, give the map
+a new name, in `DIRECTORY` and in the front's `join`: the pusher makes it anew with the edges that
+it has. Clients stay
 connected, the room keeps its history and its edges, and a split under way goes on where it was.
 
 - **While nodes change over** (each asks for a new version every 3 s), a node that still has the old
