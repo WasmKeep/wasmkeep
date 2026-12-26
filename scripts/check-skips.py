@@ -8,8 +8,10 @@ keeps its file as an artifact.
 
     check-skips.py            the tests and the workflow, by reading: a test leaves
                               itself out through that helper only, each job of
-                              ci.yml that runs tests keeps its file, and every
-                              ignored test is in scripts/skips.txt
+                              ci.yml that runs tests keeps its file, every
+                              ignored test is in scripts/skips.txt, and a test that
+                              needs a component of another language is run by a
+                              job that builds them
     check-skips.py --ran DIR  the files of a full run, in DIR: every test ran whole
                               in one job at least, or is in scripts/skips.txt
 
@@ -99,6 +101,83 @@ def jobs(text):
     return found
 
 
+# A test that needs what the build of another language gives, and the jobs that have it.
+FUNCTION = re.compile(r'((?:^[ \t]*#\[[^\n]*\n)*)^[ \t]*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?fn\s+(\w+)', re.M)
+BUILT = re.compile(r'\bskips::(?:built|is_built|language)\(')
+WORDS = re.compile(r'r(#+)".*?"\1|\'\\?.\'|"(?:[^"\\]|\\.)*"|//[^\n]*', re.S)
+BUILDERS = 'WASMKEEP_REQUIRE_LANGS: "1"'
+
+
+def in_need(text):
+    """The tests of a file that ask for a built component, themselves or through a
+    function of the file. `*` when only a macro of the file makes them."""
+    if not BUILT.search(text):
+        return []
+    # A name in a comment or in a text is no call.
+    text = WORDS.sub(lambda m: '' if m[0].startswith('//') else '""', text)
+    starts = list(FUNCTION.finditer(text))
+    bodies = [(f[1], f[2], text[f.end():after.start() if after else len(text)])
+              for f, after in zip(starts, starts[1:] + [None])]
+    asking = {name for _, name, body in bodies if BUILT.search(body)}
+    while True:
+        calls = re.compile(r'\b(?:' + '|'.join(sorted(asking)) + r')\b') if asking else BUILT
+        more = {name for _, name, body in bodies if calls.search(body)} - asking
+        if not more:
+            break
+        asking |= more
+    tests = [(marks, name) for marks, name, _ in bodies if name in asking and re.search(r'#\[(?:tokio::)?test\b', marks)]
+    return [name for marks, name in tests if '#[ignore' not in marks] if tests else ['*']
+
+
+def picks(expression, binary, test):
+    """Whether a filter of nextest (`-E`) takes this test. ValueError for one that this
+    does not read."""
+    def one(found):
+        negated, kind, how = found[1], found[2], found[3]
+        of = test if kind == 'test' else binary
+        if how.startswith('/'):
+            hit = re.search(how[1:-1], of) is not None
+        elif how.startswith('='):
+            hit = of == how[1:]
+        else:
+            hit = how in of if kind == 'test' else of == how
+        return f' {negated and "not"} {hit} '
+    said = re.sub(r'(!?)\b(test|binary)\((/(?:[^/\\]|\\.)*/|=?[\w:-]+)\)', one, expression)
+    said = said.replace('&', ' and ').replace('|', ' or ')
+    if re.sub(r'\b(?:True|False|and|or|not)\b|[()\s]', '', said):
+        raise ValueError(expression)
+    return bool(eval(said, {'__builtins__': {}}))  # noqa: S307 - these words and brackets only
+
+
+def runs(job):
+    """The nextest lines of a job that every full run has: (package, binaries, filter)."""
+    for step in re.split(r'^      - ', job.replace('\\\n', ' '), flags=re.M)[1:]:
+        if re.search(r'^        if: ', step, re.M):
+            continue
+        for line in re.findall(r'cargo nextest run([^\n]*)', step):
+            package = re.search(r' -p (\S+)', line)
+            only = re.search(r" -E '([^']*)'", line)
+            if package and '--run-ignored only' not in line:
+                yield package[1], re.findall(r' --test (\S+)', line), only[1] if only else 'test(/^/)'
+
+
+def in_no_job(root, every):
+    """The tests that no job runs which builds what they need."""
+    lines = [line for text in every.values() if BUILDERS in text for line in runs(text)]
+    for path, binary, text in test_code(root):
+        crate, _, name = binary.partition('::')
+        parts = path.relative_to(root).parts
+        # tests/cluster/blobs.rs is the module `blobs` of the binary `cluster`.
+        inner = '' if len(parts) == 4 or path.stem == 'main' else '::'.join([*parts[4:-1], path.stem]) + '::'
+        if parts[2] != 'tests':
+            continue
+        for test in in_need(text):
+            if not any(crate == package and (not binaries or name in binaries) and picks(only, name, inner + test)
+                       for package, binaries, only in lines):
+                yield (f'{path.relative_to(root)}: {test} needs a component that is built before, and no job that '
+                       f'builds them runs it: ci.yml, the jobs with {BUILDERS}')
+
+
 def by_reading(root):
     lines, problems = listed((root / 'scripts/skips.txt').read_text(encoding='utf-8'))
     used = set()
@@ -122,6 +201,7 @@ def by_reading(root):
                 problems.append(f'{shown}:{line}: {found[1]}: read it with {HELPER}')
     problems += stale(lines, 'ignored', used)
     every = jobs((root / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+    problems += in_no_job(root, every)
     for name, text in every.items():
         # A pull request runs no full suite.
         if not RUNS.search(text) or name in NO_FILE:

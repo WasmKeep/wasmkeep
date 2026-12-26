@@ -51,7 +51,9 @@ server, a program) asks for it with `skips::built`, `skips::var` or
 `skips::need` (`crates/wasmkeep-server/tests/support/skips.rs`) and returns
 without it. nextest hides what a passed test prints, so a test that prints
 "skipped" and returns looks like any other: CI finds one that no job ever ran
-with those calls (`scripts/check-skips.py`, exceptions in `scripts/skips.txt`).
+with those calls (`scripts/check-skips.py`, exceptions in `scripts/skips.txt`). One
+that needs a component of another language also needs a job of `ci.yml` that builds
+them and runs it: the same script says so before the merge.
 
 The base is the merge base with `origin/main`; fetch first. Set `CHECK_BASE` to
 an explicit PR base when needed. Checks include staged, unstaged and untracked
