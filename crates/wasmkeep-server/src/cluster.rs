@@ -762,6 +762,10 @@ pub(crate) struct Cluster {
     /// The operator's intents as last read; kept when a listing fails, so a
     /// failure never undrains a node (ADR 0014).
     control: RwLock<Control>,
+    /// What commands ask of this node, not taken yet ([`crate::asks`]).
+    asks: Mutex<Vec<String>>,
+    /// Set once an answer could not be written: the requests are listed again.
+    asks_again: std::sync::atomic::AtomicBool,
     /// Peers a draining node chose that failed to take an event (down,
     /// unreachable, or draining themselves), with when they may be chosen
     /// again (ms) and the instance their heartbeat named then: a suspicion
@@ -1367,6 +1371,8 @@ impl Cluster {
             nonce_counter: std::sync::atomic::AtomicU64::new(0),
             control_keys,
             control: RwLock::new(Control::default()),
+            asks: Mutex::default(),
+            asks_again: std::sync::atomic::AtomicBool::new(false),
             suspects: Mutex::new(HashMap::new()),
             no_alarm_peers: Mutex::new(HashMap::new()),
             secrets_blocked: std::sync::atomic::AtomicBool::new(false),
