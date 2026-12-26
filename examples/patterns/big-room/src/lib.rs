@@ -9,12 +9,14 @@
 //!   the least time between two changes (default 60000);
 //! - `DIRECTORY`: the room's map, with `{name}` for the room's name (default
 //!   `directory/bg:{name}`), as the front gives it to `join`;
-//! - `EDGES`: a fixed list, `edge/a,edge/b`, instead of a room that grows;
+//! - `EDGES`: a fixed list, `edge/a,edge/b` (`{name}` as above), instead of a room that
+//!   grows;
 //! - `ROOM_CLASS`, `PUSHER_CLASS`, `EDGE_CLASS`, `RELAY_CLASS`: the classes' names, if they
 //!   are not those above.
 //!
 //! `GET /stats` of the pusher, for the app's front and actors: how many edges and relays
-//! there are, and which change is under way.
+//! there are, which change is under way, and the settings in force: a name that nobody
+//! knows (`CAPACTIY`) changes nothing there.
 use std::cell::{Cell, RefCell};
 
 use wasmkeep_sdk::broadcast::{
@@ -93,15 +95,31 @@ fn config() -> Result<Config, String> {
         },
         capacity: number("CAPACITY", 500, 1, 500)?,
         hysteresis_ms: number("HYSTERESIS_MS", 60_000, 0, 86_400_000)?,
-        directory: or("DIRECTORY", "directory/bg:{name}").replace("{name}", &own.name),
-        edges: env::get("EDGES")
-            .map(|edges| {
+        directory: {
+            let pattern = or("DIRECTORY", "directory/bg:{name}");
+            if !pattern.contains("{name}") {
+                // Every room would go by the one map, and end the others' edges.
+                return Err("DIRECTORY must have {name} in it: each room has its own map".into());
+            }
+            pattern.replace("{name}", &own.name)
+        },
+        edges: match env::get("EDGES") {
+            None => Vec::new(),
+            Some(list) => {
+                let names = list.split(',').map(str::trim);
+                let edges: Vec<String> = names.map(|e| e.replace("{name}", &own.name)).collect();
+                let whole = |e: &String| {
+                    let parts = e.split_once('/');
+                    parts.is_some_and(|(class, name)| class == edge && !name.is_empty())
+                };
+                if !edges.iter().all(whole) {
+                    return Err(format!(
+                        "EDGES must be a list like `{edge}/a,{edge}/b`; leave it out for a room that grows"
+                    ));
+                }
                 edges
-                    .split(',')
-                    .map(|edge| edge.trim().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default(),
+            }
+        },
         room,
         pusher,
         edge,
@@ -115,7 +133,16 @@ fn ready() -> Result<Config, String> {
     let config = config()?;
     if !READY.get() {
         match config.role {
-            Role::Room => handler::init(config.confirm)?,
+            Role::Room => {
+                let kept = handler::kept_confirm()?;
+                handler::init(config.confirm)?;
+                if kept && !config.confirm {
+                    eprintln!(
+                        "big room: until now this room broadcast a message only once it was durable; \
+                         CONFIRM is not `true` in its configuration, so it no longer does"
+                    );
+                }
+            }
             Role::Edge => EdgeActor::on_init()?,
             Role::Pusher | Role::Relay => {}
         }
@@ -171,10 +198,32 @@ impl Config {
             Some(ScaleKind::Merge) => r#""merge""#,
         };
         let relays = state.relays.len();
+        let settings = format!(
+            r#"{{"capacity":{},"hysteresisMs":{},"confirm":{},"directory":{},"fixedEdges":{}}}"#,
+            self.capacity,
+            self.hysteresis_ms,
+            self.confirm,
+            quoted(&self.directory),
+            self.edges.len()
+        );
         Ok(format!(
-            r#"{{"edges":{edges},"relays":{relays},"changing":{changes}}}"#
+            r#"{{"edges":{edges},"relays":{relays},"changing":{changes},"settings":{settings}}}"#
         ))
     }
+}
+
+/// A JSON text.
+fn quoted(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl Actor for BigRoom {

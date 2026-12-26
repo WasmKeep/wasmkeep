@@ -510,11 +510,15 @@ mod actor {
             KNOWN.set(true);
             CORE.with_borrow_mut(|c| c.confirm = confirm);
         }
+        /// What the last [`init`] kept in the room's database.
+        pub fn kept_confirm() -> Result<bool, String> {
+            let kept = "SELECT 1 FROM sqlite_master WHERE name='wasmkeep_room_confirm'";
+            let rows = crate::storage::query(kept, &[]).map_err(|e| e.to_string())?;
+            Ok(!rows.values.is_empty())
+        }
         fn as_kept() -> Result<(), String> {
             if !KNOWN.get() {
-                let kept = "SELECT 1 FROM sqlite_master WHERE name='wasmkeep_room_confirm'";
-                let rows = crate::storage::query(kept, &[]).map_err(|e| e.to_string())?;
-                confirm(!rows.values.is_empty());
+                confirm(kept_confirm()?);
             }
             Ok(())
         }

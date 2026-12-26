@@ -326,6 +326,8 @@ async fn a_typescript_room_goes_on_with_the_released_classes() {
     app.wait_for(|| edges().contains("changing"), "the released pusher");
     LOBBY.reaches(&app, &stay, 30, "deployed over").await;
     assert!((LOBBY.two)(&edges()), "{}", edges());
+    let settings = r#""settings":{"capacity":150,"hysteresisMs":60000,"confirm":false,"directory":"directory/bg:lobby","fixedEdges":0}"#;
+    assert!(edges().contains(settings), "{}", edges());
     assert_eq!(lost(), before, "a client was closed or refused");
     let more = Clients::join(&app, &LOBBY, 20..300);
     app.wait_for(|| !(LOBBY.two)(&edges()), "a third edge");

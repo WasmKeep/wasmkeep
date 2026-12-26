@@ -27,7 +27,14 @@ pub(super) fn take_over(db: &mut impl Sql) -> Result<bool, String> {
     let op = text("SELECT args FROM wasmkeep_room_ops LIMIT 1")?;
     let read = state.as_deref().map(|state| read(state, op.as_deref()));
     if let Some(None) = read {
-        eprintln!("room group: the TypeScript pusher's rows are not readable: by the directory");
+        // A change under way goes with them. The directory has it, or has it not.
+        let start = |s: &str| s.chars().take(500).collect::<String>();
+        eprintln!(
+            "room group: rows of the TypeScript pusher that cannot be read are dropped, and the \
+             directory holds: state {} ; change {}",
+            start(state.as_deref().unwrap_or("none")),
+            start(op.as_deref().unwrap_or("none"))
+        );
     }
     db.exec("BEGIN", &[])?;
     let moved = put(db, read.flatten().as_ref()).and_then(|()| db.exec("COMMIT", &[]));
@@ -102,8 +109,8 @@ fn child(j: &Json) -> Option<ScaleChild> {
         name: j.get("name")?.as_str()?.to_owned(),
         lo: big(j.get("lo")?)?,
         hi: match j.get("hi") {
+            None | Some(Json::Null) => None,
             Some(hi) => Some(big(hi)?),
-            None => None,
         },
         sockets: None,
     })
@@ -132,8 +139,8 @@ fn big(j: &Json) -> Option<u64> {
 /// A number that may be missing; `None` if it is something else.
 fn maybe(j: &Json, key: &str) -> Option<Option<u64>> {
     match j.get(key) {
+        None | Some(Json::Null) => Some(None),
         Some(n) => n.as_count().map(Some),
-        None => Some(None),
     }
 }
 
@@ -239,6 +246,10 @@ mod tests {
 
     #[test]
     fn rows_that_nobody_can_read_leave_a_pusher_that_goes_by_the_directory() {
+        // No version of it wrote a `null`; it says the same as nothing.
+        let null = r#"{"children":[{"name":"e","lo":{"$u64":"0"},"hi":null}],"next":1,"version":{"$u64":"1"},"split":null}"#;
+        let read = read(null, None).unwrap();
+        assert_eq!((read.children[0].hi, read.split), (None, None));
         for state in [
             "",
             "{}",
