@@ -214,6 +214,11 @@ test('a repair that ends says which ranges it did not compare', () => {
     assert.deepEqual(end.lines.map(lineText), ['aside 0 8000000000000000-max', 'not-compared 0 8000000000000000-max 1']);
     assert.deepEqual(run('0.19').lines.map(lineText), ['aside 0 8000000000000000-max']);
 });
+test('a change that its target has ended waits for no rows aside', () => {
+    const r = reportOf('1', 'held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39', '0-8000000000000000:0,8000000000000000-max:1');
+    const blocked = (ended: bigint) => analyze(names, r.highest, r.shards.map((v, n) => n === 1 ? { ...v!, ended } : v), r.keeper, r.map).some(l => l.kind === 'blocked');
+    assert.deepEqual([2n, 3n, 4n].map(blocked), [true, false, false]);
+});
 test('a repair of a map that is not held asks for nothing, and one that is clean keeps what was accepted', () => {
     const run = (held: string, accepted: Newer[], uploads = false) => {
         const kept: Newer[][] = [], report = reportOf('1', `${held} 0.19 0-max:serving:2:5:40;${held} 0.19 8000000000000000-max:aside:2:4:41`, '0-max:0', { ...KEEPER, unconfirmed: false });

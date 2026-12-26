@@ -2910,9 +2910,13 @@ fn a_commit_without_the_list_deletes_nothing_that_was_on_it() {
 /// open is lost. Clients make a key at each of them, until the fence. Everything is in the
 /// bucket at each of them.
 fn committed_unheard() -> Vec<Frame> {
+    committed(Fate::LostBefore)
+}
+/// Or (`Fate::LostAfter`) the target has opened, and its source does not know it.
+fn committed(open: Fate) -> Vec<Frame> {
     let mut r = Run::new(700, small());
-    let deaf: Script = Box::new(|_, _, op, _| match op {
-        "open" => Fate::LostBefore,
+    let deaf: Script = Box::new(move |_, _, op, _| match op {
+        "open" => open,
         _ => Fate::Deliver,
     });
     faults_off_but(&r.w, deaf);
@@ -3132,6 +3136,39 @@ fn a_source_that_the_map_names_again_serves() {
             rows.keys().all(|k| w.held_by("kv/m.0").contains_key(k)),
             "{context}"
         );
+    }
+}
+/// The same, and the target had opened and taken a write, which the operator has seen on
+/// the list and lets go. The source hears "ended" then, and the map names it all the same.
+#[test]
+fn a_source_that_the_map_names_again_serves_though_its_target_had_opened() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let frames = committed(Fate::LostAfter);
+    let live = restored_with(small(), 7, frames.last().unwrap(), &[]);
+    let opened = live.change_row("kv/m.1").unwrap().step == Step::Open;
+    let waits = live.change_row("kv/m.0").unwrap().step == Step::Committed;
+    assert!(opened && waits);
+    let key = live.held_by("kv/m.1").into_keys().next().unwrap();
+    writes(&live, "kv/m.1", &key, "after it had opened");
+    live.ctx("kv/m.1", true).flush().unwrap();
+    let now = live.frame();
+    for keeper in [false, true] {
+        let mut back = vec![("directory", &frames[0])];
+        back.extend(keeper.then_some((KEEPER, &frames[0])));
+        let w = restored_with(small(), 7, &now, &back);
+        let rows = w.held_by("kv/m.0");
+        let r = super::repairs::repair_once(&w).unwrap();
+        w.set_hold(None);
+        runs_all(&w, 80);
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+        let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+        assert!(all_served(&w), "{context}");
+        let has = w.held_by("kv/m.0");
+        assert!(rows.keys().all(|k| has.contains_key(k)), "{context}");
+        // What the target took is not lost: aside, and told.
+        let aside = &w.held_by("kv/m.1")[&key].1;
+        assert_eq!(aside, b"after it had opened", "{context}");
     }
 }
 /// The mirror of it: the source is put back to a moment before its fence, and the target

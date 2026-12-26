@@ -576,7 +576,8 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         const t = names.shardNumber(c.peer), v = t === undefined ? undefined : seen(t);
         if (c.op === undefined || t === undefined || !v || !['copying', 'closed', 'sealed', 'committed'].includes(c.step))
             continue;
-        if ((!v.change || v.change.source || v.change.op !== c.op) && v.ranges.some(r => r.state === 'aside' && over(r, c)))
+        // Not of one that it has ended: its source hears that, and the map decides.
+        if (v.ended < c.op && (!v.change || v.change.source || v.change.op !== c.op) && v.ranges.some(r => r.state === 'aside' && over(r, c)))
             lines.push({ kind: 'blocked', shard: t, op: c.op });
     }
     // A change's target activated (an open change of that op, or the range

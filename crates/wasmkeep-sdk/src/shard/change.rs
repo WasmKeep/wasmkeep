@@ -1686,12 +1686,13 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
         {
             reset_target(env, row, now, None)
         }
-        Opens::Refused(body) if is_ended(&body) || is_other(&body) => set_aside(env, row),
+        Opens::Refused(body) if is_ended(&body) || is_other(&body) => given_back(env, row, now),
         Opens::Refused(_) => failed(env, row, now),
     }
 }
-/// The map does not name the target of a change past its commit: the directory was put
-/// back. The source has deleted nothing yet. If the map gives all of the range to it, the
+/// The target of a change past its commit does not open: the map does not name it, or it
+/// has ended the change, or has opened from another copy. One of them was put back. The
+/// source has deleted nothing yet. If the map gives all of the range to it, the
 /// change is cancelled and the range serves again; else its rows go aside, and it ends.
 fn given_back<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
     match ask(env, row.lo, row.hi)? {

@@ -796,7 +796,8 @@ pub fn analyze(
             continue;
         };
         let brings = matches!(&*c.step, "copying" | "closed" | "sealed" | "committed");
-        let kept = seen(t).filter(|v| {
+        // Not of one that it has ended: its source hears that, and the map decides.
+        let kept = seen(t).filter(|v| v.ended < op).filter(|v| {
             v.change.as_ref().is_none_or(|t| t.source || t.op != c.op)
                 && v.ranges.iter().any(|r| {
                     r.state == State::Aside

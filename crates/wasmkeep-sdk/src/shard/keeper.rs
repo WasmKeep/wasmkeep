@@ -1400,6 +1400,25 @@ mod holds_tests {
         assert!(!holds(&m, &split, "kv/m.1"));
     }
 }
+/// Whether a source says that its change ended without having moved the range, also
+/// after its commit: the directory was put back, and gave the range to it again. One that
+/// moved it says `done` and more; one from before 0.17 says nothing.
+fn undone(outcome: &str) -> bool {
+    !outcome.is_empty() && !outcome.starts_with("done")
+}
+#[cfg(test)]
+#[test]
+fn only_a_change_that_moved_its_range_counts_as_made() {
+    for (outcome, is) in [
+        ("", false),
+        ("done", false),
+        ("done: gave way, its own range set aside", false),
+        ("cancelled", true),
+        ("the map gave the range back", true),
+    ] {
+        assert_eq!(undone(outcome), is, "{outcome}");
+    }
+}
 /// Releases the grant once committed, failed, or cancelled before any
 /// commit. Any other `op` the keeper issued has ended already: `ok`.
 fn end_grant<E: Env, D: Dir>(
@@ -1433,7 +1452,7 @@ fn end_grant<E: Env, D: Dir>(
             if let Err(e) = settle(dir, &k.directory, op) {
                 return Ok(reply(503, &format!("the directory did not answer: {e}")));
             }
-            let committed = g.state == "committed";
+            let committed = g.state == "committed" && !undone(&outcome);
             let now = env.now_ms();
             k.current = None;
             k.last_ended = k.last_ended.max(op);

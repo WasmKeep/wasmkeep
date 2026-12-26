@@ -1327,6 +1327,29 @@ fn a_repair_does_what_it_can_beside_a_change_that_waits() {
         assert_eq!(took, step.into_iter().collect::<Vec<_>>());
     }
 }
+/// Rows aside keep out a change that is to come. Not one that their shard has ended: its
+/// source hears that, and asks the map.
+#[test]
+fn a_change_that_its_target_has_ended_waits_for_no_rows() {
+    let names = Names::new("kv", "m");
+    let range = "8000000000000000-max";
+    let shards = format!(
+        "held 0.19 0-8000000000000000:serving:2:5:40,{range}:closed:1:9:40 committed:3:{range}:1;held 0.19 {range}:aside:0:4:39"
+    );
+    let mut report = report_of(
+        &names,
+        "1",
+        &shards,
+        &format!("0-8000000000000000:0,{range}:1"),
+    );
+    let mut blocked = |ended: u64| {
+        report.shards[1].as_mut().unwrap().ended = ended;
+        let (keeper, map) = (report.keeper.as_ref(), report.map.as_ref());
+        let lines = analyze(&names, report.highest, &report.shards, keeper, map);
+        lines.contains(&Line::Blocked { shard: 1, op: 3 })
+    };
+    assert!(blocked(2) && !blocked(3) && !blocked(4));
+}
 /// Which shard has something that which other lacks.
 struct Differs(Vec<(u64, u64)>);
 impl repair::RepairIo for Differs {
