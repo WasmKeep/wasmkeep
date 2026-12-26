@@ -16,6 +16,7 @@ use wasmkeep_storage::{Storage, StorageConfig};
 use crate::ClusterConfig;
 use crate::cluster::sealing::SealingConfig;
 use crate::cluster::{Cluster, LeaseHold, LeaseReturn};
+use crate::replica::restore::Listings;
 use crate::replica::{Replica, ReplicaError, SegmentId, SnapshotKind};
 use crate::secrets::SecretsKey;
 use crate::state_keys::{Current, StateKeys, Use};
@@ -391,4 +392,29 @@ fn only_a_complete_record_says_that_the_last_object_is_not_needed() {
     }
     let nothing = without(1, 3).may_be_needed(&Plan::default(), Some(&complete));
     assert!(nothing.is_some());
+}
+
+/// What the plan is made from changes, after some listings that showed no gap: a gap is one
+/// once the ten after that show it, not one more, and never for want of the ones before.
+#[test]
+fn the_listings_count_anew_once_something_is_left_out() {
+    let ten = |listings: &mut Listings| {
+        let mut seen = 0;
+        loop {
+            listings.saw(true);
+            seen += 1;
+            if listings.pause().is_none() {
+                return seen;
+            }
+            listings.attempt += 1;
+        }
+    };
+    let mut listings = Listings::NONE;
+    assert_eq!(ten(&mut listings), 10);
+    for missing in [false, true] {
+        listings.saw(missing);
+        assert_eq!(listings.all_missing, missing);
+        listings = Listings::NONE;
+        assert_eq!((ten(&mut listings), listings.all_missing), (10, true));
+    }
 }

@@ -565,7 +565,8 @@ impl Sealing {
     }
 
     /// Whether the app takes the object at `location`, by its first bytes. They
-    /// prove nothing: only that it is not one that no reader would open.
+    /// prove nothing: only that it is not one that no reader would open. An error while
+    /// this node cannot tell, since it refuses the app: neither answer would be true.
     pub(crate) async fn takes(
         &self,
         store: &dyn ObjectStore,
@@ -578,13 +579,12 @@ impl Sealing {
             Ok(Form::Plain) => None,
             Err(_) => return Ok(false),
         };
-        let line = self.current();
-        Ok(line.is_none_or(|line| line.takes(under)))
+        self.judged(under)
     }
 
     /// Whether the object of `size` at `location` says by its first bytes that it is one
     /// that the app takes no more. Not of one that is no history object at all, nor of one
-    /// that is gone.
+    /// that is gone. An error as of [`Self::takes`].
     pub(crate) async fn takes_no_more(
         &self,
         store: &dyn ObjectStore,
@@ -596,8 +596,22 @@ impl Sealing {
             Some(Ok(Form::Plain)) => None,
             Some(Err(_)) | None => return Ok(false),
         };
-        let line = self.current();
-        Ok(line.is_some_and(|line| !line.takes(under)))
+        self.judged(under).map(|takes| !takes)
+    }
+
+    /// [`Standing::takes`], for a reader of the bucket.
+    fn judged(&self, under: Option<u64>) -> object_store::Result<bool> {
+        let takes = self.known().standing.takes(under);
+        takes.ok_or_else(|| object_store::Error::Generic {
+            store: "bucket",
+            source: self.untold().into(),
+        })
+    }
+
+    /// Why this node cannot tell what the app takes.
+    fn untold(&self) -> String {
+        let why = self.refusal();
+        why.unwrap_or_else(|| self.unread("it was not read yet"))
     }
 
     /// Keeps the furthest line seen in the data directory, `app_folder` being
@@ -1126,10 +1140,16 @@ impl Sealing {
             }
             // An LTX file, or nothing that this opens, for the decoder to say.
             other => {
-                let only = self.current().is_some_and(|line| !line.takes(None));
-                if only && other == Ok(Form::Plain) {
-                    let why = format!("{path}: {}", SealedError::NotSealed);
-                    return Err(NotOpened::TakenNoMore(why));
+                let takes = self.known().standing.takes(None);
+                if other == Ok(Form::Plain) && takes != Some(true) {
+                    return Err(match (takes, self.refusal()) {
+                        (Some(_), _) => {
+                            let why = format!("{path}: {}", SealedError::NotSealed);
+                            NotOpened::TakenNoMore(why)
+                        }
+                        (None, Some(why)) => NotOpened::Refused(why),
+                        (None, None) => NotOpened::Bucket(self.untold()),
+                    });
                 }
                 if object.len() as u64 > limit {
                     let len = object.len() as u64;

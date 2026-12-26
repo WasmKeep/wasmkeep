@@ -686,6 +686,34 @@ impl Without {
 /// The pauses between the at most ten listings of that discovery (ms).
 const RELIST_MS: [u64; 9] = [100, 200, 400, 800, 1_600, 1_600, 1_600, 1_600, 1_600];
 
+/// The listings of one discovery so far.
+#[derive(Debug)]
+pub(super) struct Listings {
+    /// How many had another one after them.
+    pub(super) attempt: usize,
+    /// Whether every one showed a link missing: only all ten that the bound allows, each
+    /// so, make it a corruption.
+    pub(super) all_missing: bool,
+}
+
+impl Listings {
+    /// None: at the begin, and once what the plan is made from changed. What those before
+    /// showed was of another plan. The deadline stays.
+    pub(super) const NONE: Self = Self {
+        attempt: 0,
+        all_missing: true,
+    };
+
+    pub(super) fn saw(&mut self, missing: bool) {
+        self.all_missing &= missing;
+    }
+
+    /// The pause before the next one (ms); `None`: that was the tenth.
+    pub(super) fn pause(&self) -> Option<u64> {
+        RELIST_MS.get(self.attempt).copied()
+    }
+}
+
 /// What a discovery that used all ten listings reports: a link every one
 /// of them showed missing is a corruption (500); otherwise a retryable
 /// refusal (503) (ADR 0035, S6).
@@ -1184,11 +1212,8 @@ impl Replica {
             }
         };
         let deadline = tokio::time::Instant::now() + DISCOVERY;
-        let mut attempt = 0;
+        let mut listings = Listings::NONE;
         let started = std::time::Instant::now();
-        // Whether every listing so far showed a link missing: only all ten
-        // listings the bound allows, each so, make it a corruption.
-        let mut all_missing = true;
         // Once the plan met an object that the app takes no more, or could not be made:
         // what is left out of it since.
         let mut without: Option<Without> = None;
@@ -1205,7 +1230,7 @@ impl Replica {
                 without.as_mut(),
             )
             .await;
-            all_missing &= matches!(tried, Err(ReplicaError::MissingLink(_)));
+            listings.saw(matches!(tried, Err(ReplicaError::MissingLink(_))));
             match tried {
                 // One was met; or such a one, which nobody read yet, may be why the plan
                 // fails: a segment has no parent, or one of a hold in between hides the head.
@@ -1215,26 +1240,28 @@ impl Replica {
                     | ReplicaError::MissingLink(_),
                 ) if without.is_none() && cluster.sealing().looks_first() => {
                     without = Some(Without::default());
-                    all_missing = true;
+                    listings = Listings::NONE;
                 }
                 Err(ReplicaError::Visibility(why) | ReplicaError::MissingLink(why))
-                    if attempt < RELIST_MS.len() =>
+                    if let Some(ms) = listings.pause() =>
                 {
                     // The hold ended: late, whatever the listing showed.
                     if !lease.is_valid() {
                         break Err(ReplicaError::Late);
                     }
-                    let pause = jittered(std::time::Duration::from_millis(RELIST_MS[attempt]));
+                    let pause = jittered(std::time::Duration::from_millis(ms));
                     // The deadline, spent before the ten listings: nothing
                     // proven either way, retryable.
                     if tokio::time::Instant::now() + pause >= deadline {
                         break Err(ReplicaError::Visibility(why));
                     }
-                    attempt += 1;
+                    listings.attempt += 1;
                     tokio::time::sleep(pause).await;
                 }
                 // The tenth listing.
-                Err(ReplicaError::MissingLink(why)) => break Err(gave_up(why, all_missing)),
+                Err(ReplicaError::MissingLink(why)) => {
+                    break Err(gave_up(why, listings.all_missing));
+                }
                 Err(ReplicaError::Visibility(why)) => break Err(ReplicaError::Visibility(why)),
                 other => break other,
             }
@@ -1245,7 +1272,7 @@ impl Replica {
         };
         if let (Err(ReplicaError::Visibility(why)), Some(key)) = (&restored, &key) {
             cluster.pending.refused(key);
-            tracing::warn!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(address), generation, required = ?floor, attempts = attempt + 1, elapsed = ?started.elapsed(), reason = %why, "refused to activate: the recorded head is not visible");
+            tracing::warn!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(address), generation, required = ?floor, attempts = listings.attempt + 1, elapsed = ?started.elapsed(), reason = %why, "refused to activate: the recorded head is not visible");
         }
         let restored = restored.and_then(|replica| {
             // The verified head goes into the hold cell, under its

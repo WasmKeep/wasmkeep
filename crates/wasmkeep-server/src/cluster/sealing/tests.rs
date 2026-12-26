@@ -548,6 +548,24 @@ async fn a_denied_read_is_not_an_absent_line() {
         tokio::time::sleep(STALE).await;
         again(&node, 1).await;
         assert_eq!(node.blocked(), sealed, "sealed: {sealed}");
+        // What a node that refuses the app would say of an object is no answer: nothing is
+        // left out, relied on, or read because of it.
+        let at = StorePath::from("x");
+        let store = InMemory::new();
+        let body = PLAIN_FILE.to_vec();
+        store.put(&at, body.clone().into()).await.unwrap();
+        let takes = node.takes(&store, &at).await;
+        let no_more = node.takes_no_more(&store, &at, body.len() as u64).await;
+        let opened = app.open(&node, 1, &(at, body)).await;
+        if sealed {
+            let why = node.refusal().unwrap();
+            assert!(why.contains("This node saw before"), "{why}");
+            assert!(takes.is_err() && no_more.is_err());
+            assert!(matches!(opened, Err(NotOpened::Refused(_))), "{opened:?}");
+        } else {
+            assert!(takes.unwrap() && !no_more.unwrap());
+            assert_eq!(opened.unwrap(), PLAIN_FILE);
+        }
         refused(node.gate(2).await);
     }
 }

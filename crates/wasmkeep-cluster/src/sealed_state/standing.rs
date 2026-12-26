@@ -498,7 +498,11 @@ impl<W: Clone + PartialEq> Standing<W> {
                 return Kind::Keep;
             }
         }
-        let by = Told::Nobody;
+        let by = match sealed {
+            // Of what it knows itself: the others may come and go meanwhile.
+            true => Told::Nodes(Vec::new()),
+            false => Told::Nobody,
+        };
         Kind::IfItLasts(Reason::Denied { why, by })
     }
 
@@ -670,6 +674,31 @@ mod tests {
         );
         assert_eq!(standing.writes(), Writes::Plain);
         standing
+    }
+
+    /// The words of a refusal that comes once the denial has lasted: the node knows that the
+    /// app is encrypted, and by itself, whoever else is there.
+    #[test]
+    fn a_node_that_is_denied_for_too_long_says_that_it_saw_the_app_encrypted() {
+        let mut standing = Standing::new(NODE);
+        told(
+            &mut standing,
+            answer(Found::Line(line(0, Use::Sealed), Ok(()))),
+        );
+        for (now, peers) in [(1, vec![]), (12, vec![(line(0, Use::Sealed), "b".into())])] {
+            let denied = Answer {
+                floor: Some(Marked::Unclear),
+                peers,
+                ..answer(Found::Denied("denied"))
+            };
+            assert_eq!(standing.reason(), None);
+            let verdict = standing.judge(1, denied);
+            standing.settle(1, now, now, verdict);
+        }
+        let by = Told::Nodes(Vec::new());
+        let why = "denied";
+        assert_eq!(standing.reason(), Some(&Reason::Denied { why, by }));
+        assert_eq!(standing.takes(None), None, "it cannot tell any more");
     }
 
     /// Found by the simulation. In the middle of an epoch the line may not be read any
