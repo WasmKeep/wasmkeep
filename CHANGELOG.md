@@ -6,13 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.20.1 (2026-12-26)
+
 - **The first 0.20 that is published; from 0.19.3, read [0.20.0](docs/changelog/0.20.0.md) too.** Breaking: finalize every app at 0.19 before you install it.
 - **TypeScript, security:** `Math.random()` gave the same numbers in every actor and to every request of a front, since 0.1.0. Build your TypeScript components again, and replace every token and secret that was made with it. `crypto.randomUUID()` and `crypto.getRandomValues()` are there now.
 - Rust: 46 powers of two (such as 2^-44) arrived off by the last bit through the client of a database kept by one actor and typed clients, since 0.4.2. Build the components that use them again.
-- Sharded maps (preview): a deploy opens no map on hold that it leaves out. Big rooms (preview): a room whose parts do not agree after a restore mends itself.
-- A node gives back the memory that compiling a component took: 283 MB instead of 845 after three deploys of one in Python.
+- A deploy opens no sharded map (preview) that is on hold and that it leaves out; a big room (preview) mends itself when its parts do not agree after a restore; and a node gives back the memory that compiling a component took: 283 MB instead of 845 after three deploys of one in Python.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.20.1.md)
 
 ## 0.20.0 (2026-12-26)
 
@@ -169,17 +172,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.17.1.md)
 
-## 0.17.0 (2026-12-20)
-
-- **Breaking:** an app no longer sees the error text of a SQL or Redis server, which goes to the node's log. Match the error's code, or the first word of a Redis error.
-- Repairing a sharded map after a restore no longer drops newer writes in several cases.
-- New, off by default: a busy node can move running actors to lighter nodes, and a sharded map can split and merge its shards by size.
-- A node at rest reads the bucket much less, once the upgrade is finalized.
-
-[Full notes](docs/changelog/0.17.0.md)
-
 ## Older versions
 
+- [0.17.0](docs/changelog/0.17.0.md) (2026-12-20, breaking): An app no longer sees the error text of a SQL or Redis server, which goes to the node's log. Match the error's code, or the first word of a Redis error. Repairing a sharded map after a restore no longer drops newer writes in several cases.
 - [0.16.1](docs/changelog/0.16.1.md) (2026-12-19, breaking): A query on the exact labels of the metric `wasmkeep_bucket_requests_total` must now sum over a new one, `family`. Go actors no longer run out of memory from the data they read. Rebuild them to get the fix.
 - [0.16.0](docs/changelog/0.16.0.md) (2026-12-18, breaking): Redis `MIGRATE` and `SENTINEL` are refused. Scripts are too, unless the Redis user cannot run `MIGRATE` and `CLUSTER MEET`. One limit on database connections can cover the whole cluster (`pool-total`).
 - [0.15.1](docs/changelog/0.15.1.md) (2026-12-15): What a deleted actor leaves in the bucket no longer stays for good when a second node had taken the actor. Delete again an actor left that way.
