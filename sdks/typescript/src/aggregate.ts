@@ -16,6 +16,8 @@ import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
 import { call } from "./call";
 import { ensure, fromStorage } from "./schema";
 import { AGGREGATE } from "./forms";
+import * as wkEnv from "wasmkeep:actor/env@0.2.0";
+import * as life from "./life";
 import * as directory from "./directory-client";
 import { DirectoryError } from "./directory-state";
 import { Reader, Writer, header, toBytes } from "./wire";
@@ -66,7 +68,17 @@ export function init(): void {
         ensure(fromStorage(storage), AGGREGATE);
         for (const t of AGGREGATE.tables)
             storage.exec(t.ddl, []);
+        life.init(fromStorage(storage));
     });
+}
+/** Before a batch is numbered: a node that was put back goes on from the clock. Its
+ * parent has batches under the numbers that it gave since, and would skip new ones
+ * under the same numbers as repeats. */
+function countsOn(): void {
+    sql(() => life.countsOn(fromStorage(storage), AGGREGATE.name, wkEnv.get(life.INCARNATION) ?? undefined, Date.now(), clock => {
+        const s = newState();
+        storage.exec("INSERT INTO wasmkeep_aggregate_meta (id,next_seq,confirm_wait,stats) VALUES (1,?1,0,?2) ON CONFLICT(id) DO UPDATE SET next_seq=max(next_seq,excluded.next_seq)", [integer(clock), blob(encodeMeta(s.stats, s.progress))]);
+    }));
 }
 
 /** `SELECT series,count,sum` rows, read by position. */
@@ -366,6 +378,8 @@ export function alarm(c: Config, afterDurable?: () => void): void {
     const a = wkActors.selfAddress();
     const { tree, role } = parseRole(c, a.class, a.name);
     const parent = parentOf(c, tree, role);
+    if (parent !== undefined)
+        countsOn();
     const before = load({ pending: "seal", outbox: true, children: true }), s = cloneState(before);
     let plan = flushPlan(s, parent !== undefined, "ready", Date.now());
     if ((plan.seal && s.outbox.size === 0) || (s.outbox.size > 0 && s.progress.progressAt === 0))

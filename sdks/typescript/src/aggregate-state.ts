@@ -19,6 +19,9 @@ export const SEALS_PER_ALARM = 1;
 /** Apply calls one alarm makes at most: one per batch, and one to learn
  * what the parent holds. */
 export const MAX_CALLS = OUTBOX_SIZE + 1;
+/** A child whose numbers skip this many or more was put back and goes on from the
+ * clock, in microseconds: a restore takes at least 31 s. */
+const PUT_BACK = 1n << 20n;
 export const MAX_LEAVES = 4096;
 export const FAN_IN = 64;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
@@ -578,7 +581,11 @@ export function applyIncoming(s: State, child: string, batches: Incoming, root: 
         }
         if (seq > ack.have + 1n) {
             next.stats.gaps = sat(next.stats.gaps, 1n);
-            next.stats.batchesMissed = sat(next.stats.batchesMissed, seq - ack.have - 1n);
+            // A child that was put back goes on from the clock, and nobody knows
+            // how many of its batches are missing.
+            const missed = seq - ack.have - 1n;
+            if (missed < PUT_BACK)
+                next.stats.batchesMissed = sat(next.stats.batchesMissed, missed);
         }
         if (decoded === undefined)
             invalid();
