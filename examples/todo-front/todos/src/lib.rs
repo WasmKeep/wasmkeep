@@ -124,7 +124,8 @@ fn count(out: ResponseOutparam) {
 }
 
 fn add(out: ResponseOutparam, text: &str) {
-    let added = storage::exec("INSERT INTO todos (text) VALUES (?1)", &params![text])
+    // Durable before the answer: what a user is told is there, is.
+    let added = storage::exec_durable("INSERT INTO todos (text) VALUES (?1)", &params![text])
         .and_then(|_| storage::query("SELECT last_insert_rowid() AS id", &[]));
     match added {
         Ok(rows) => {
@@ -142,7 +143,7 @@ fn add(out: ResponseOutparam, text: &str) {
 }
 
 fn remove(out: ResponseOutparam, id: i64) {
-    match storage::exec("DELETE FROM todos WHERE id = ?1", &params![id]) {
+    match storage::exec_durable("DELETE FROM todos WHERE id = ?1", &params![id]) {
         Ok(0) => http::respond(out, 404, "text/plain", b"not found\n"),
         Ok(_) => {
             changed();
