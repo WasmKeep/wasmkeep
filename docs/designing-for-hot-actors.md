@@ -234,9 +234,9 @@ retried safely.
 
 Existing SDK helpers do this for their patterns:
 
-- A database client uses `db::Client::batch` in Rust or
-  `db.Client.batch` in TypeScript for a transaction on its database
-  actor.
+- A database client has `batch` for a transaction on its database
+  actor, in every supported SDK
+  ([names](reference/api.md#a-database-kept-by-one-actor)).
 - A queue client uses `queue::Client::send_batch` or
   `queue.Client.sendBatch` to enqueue a batch in one write, all or none.
 

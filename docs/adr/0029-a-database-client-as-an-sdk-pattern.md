@@ -5,8 +5,9 @@
   (`sdks/typescript/src/db.ts`): the handler, the client and the
   migrations helper in both, with [`examples/db`](../../examples/db) and
   [`examples/ts-db`](../../examples/ts-db), and every client tested against
-  every handler (`crates/wasmkeep-server/tests/db_langs.rs`). The other
-  SDKs come later ([languages](../languages.md#a-database-kept-by-one-actor)).
+  every handler (`crates/wasmkeep-server/tests/db_langs.rs`). Python, Go, C
+  and Zig have the client since 0.21
+  ([languages](../languages.md#a-database-kept-by-one-actor)).
   Built in `0.4.2`.
 - Date: 2026-11-14
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster), released in 0.4.2
@@ -50,8 +51,9 @@ and `migrate` are the class's side. TypeScript has the same, with
 
 ### The wire format
 
-Both SDKs write the same bytes for the same request and the same answer
-(fixtures in both test suites). It is JSON, so a request is readable in a
+Every SDK writes the same bytes for the same request and reads the same
+answer (`crates/wasmkeep-sdk/src/db/wire-vectors.txt`, which the tests of
+each read). It is JSON, so a request is readable in a
 log and every SDK can speak it with what it already has.
 
 - **Method and paths**: `POST` to the actor's `wasmkeep-db/v1/read` or
@@ -71,7 +73,8 @@ log and every SDK can speak it with what it already has.
   bytes from Rust; also `-0`, `NaN`, `Infinity`, `-Infinity`), and
   `{"blob":"00ff"}` (hex, written in lowercase; either case is read). Strings because a JSON number cannot
   carry a 64-bit integer to JavaScript, nor tell the real `2.0` from the
-  integer `2`. Text is valid Unicode: a lone surrogate is refused.
+  integer `2`. Text is valid Unicode: a lone surrogate is refused, in an
+  error's message too, and a byte order mark before the JSON is not JSON.
 - **Answer** (200): `{"results":[R,...]}`, one per statement, in order:
   `{"columns":[S,...],"rows":[[V,...],...]}` for a query (rows as arrays,
   so `SELECT a, a` keeps both), `{"changes":N}` for a write.
@@ -183,9 +186,8 @@ because its callers are the app's own code:
 
 ### Not done here
 
-- The clients and handlers of the Python, Go, C, Zig, D and MoonBit SDKs.
-  The format is JSON so each can be written with what it has; until then
-  those SDKs call a database with `actors.call` and this format.
+- The handler in Python, Go, C and Zig, and anything of it in D and
+  MoonBit, which call a database with `actors.call` and this format.
 - A helper for queries to several databases at once (`call-many`): an
   app can send them with `calls::call_many` / `actors.callMany` today.
 - The client in fronts (Rust's `db` module needs the SDK's `actor`

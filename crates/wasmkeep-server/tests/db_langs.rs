@@ -2,7 +2,9 @@
 //! (Rust `examples/db/database`, TypeScript `examples/ts-db` on QuickJS and
 //! StarlingMonkey) against every app (Rust `examples/db/app` and the
 //! TypeScript one, on both engines), with the same routes and the same
-//! answers byte for byte. Covers writes with `RETURNING`, reads, a failed
+//! answers byte for byte. The SDKs that have the client alone (Python, Go, C and
+//! Zig) answer the same routes from a guest (`/db/...` in `tests/guests/*-fetch`),
+//! against the Rust class. Covers writes with `RETURNING`, reads, a failed
 //! statement and a failed batch leaving nothing behind, a write inside a
 //! read rolled back, a commit that fails (a deferred foreign key),
 //! transaction control refused, every SQL type round
@@ -13,7 +15,7 @@
 //! The Rust classes are built here; the TypeScript ones are prebuilt
 //! (`npm run build` and `npm run build:starlingmonkey` in
 //! examples/ts-db): a missing one is skipped, or fails with
-//! `WASMKEEP_REQUIRE_LANGS=1` (CI).
+//! `WASMKEEP_REQUIRE_LANGS=1` (CI). So are the guests (`build.sh` of each).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -32,6 +34,16 @@ mod guests;
 #[path = "support/skips.rs"]
 mod skips;
 
+/// The apps of the SDKs that have the client alone: their routes are under
+/// `/db`.
+const GUESTS: [(&str, &str); 5] = [
+    ("python", "py-fetch/py_fetch.wasm"),
+    ("go", "go-fetch/go_fetch.wasm"),
+    ("go_standard", "go-fetch/go_fetch-std.wasm"),
+    ("c", "c-fetch/c_fetch.wasm"),
+    ("zig", "zig-fetch/zig_fetch.wasm"),
+];
+
 /// A class's component: Rust (built once per test binary) or prebuilt
 /// TypeScript.
 fn component(lang: &str, role: &str) -> Option<Vec<u8>> {
@@ -44,6 +56,10 @@ fn component(lang: &str, role: &str) -> Option<Vec<u8>> {
             )
         });
         return Some(if role == "database" { db } else { app }.clone());
+    }
+    if let Some((_, file)) = GUESTS.iter().find(|(l, _)| *l == lang) {
+        let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests");
+        return skips::built(&guests.join(file));
     }
     let file = match lang {
         "quickjs" => format!("{role}.wasm"),
@@ -136,10 +152,11 @@ async fn scenario(db_lang: &str, app_lang: &str) {
     let pair = format!("{app_lang} app, {db_lang} database");
     let data = tempfile::tempdir().unwrap();
     let (addr, _stop) = start(data.path(), &db, &app).await;
-    let get =
-        async |path: &str| request(addr, "GET", &format!("/actor/app/main{path}"), &[], "").await;
+    let guest = GUESTS.iter().any(|(l, _)| *l == app_lang);
+    let app = format!("/actor/app/main{}", if guest { "/db" } else { "" });
+    let get = async |path: &str| request(addr, "GET", &format!("{app}{path}"), &[], "").await;
     let post = async |path: &str, body: &str| {
-        request(addr, "POST", &format!("/actor/app/main{path}"), &[], body).await
+        request(addr, "POST", &format!("{app}{path}"), &[], body).await
     };
     let ok = |s: &str| (200, s.to_owned());
     let failed = |s: &str| (400, s.to_owned());
@@ -248,6 +265,11 @@ async fn scenario(db_lang: &str, app_lang: &str) {
         ok("4\n"),
         "{pair}: nothing was deleted"
     );
+
+    // One write by itself; and a call that no database answered.
+    assert_eq!(post("/notes/clear", "").await, ok("4\n"), "{pair}");
+    assert_eq!(get("/count").await, ok("0\n"), "{pair}");
+    assert_eq!(get("/nowhere").await, failed("call\n"), "{pair}");
 }
 
 macro_rules! pairs {
@@ -269,4 +291,11 @@ pairs! {
     starlingmonkey_app_starlingmonkey_database: "starlingmonkey", "starlingmonkey";
     starlingmonkey_app_typescript_database: "quickjs", "starlingmonkey";
     typescript_app_starlingmonkey_database: "starlingmonkey", "quickjs";
+    python_app_rust_database: "rust", "python";
+    go_app_rust_database: "rust", "go";
+    go_standard_app_rust_database: "rust", "go_standard";
+    c_app_rust_database: "rust", "c";
+    zig_app_rust_database: "rust", "zig";
+    python_app_typescript_database: "quickjs", "python";
+    go_app_typescript_database: "quickjs", "go";
 }

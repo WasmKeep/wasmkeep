@@ -1,10 +1,12 @@
 # A database kept by one actor
 
 Every actor has its own SQLite database. For tables several actors
-share (users, orders, a catalogue), the Rust and TypeScript SDKs have a
+share (users, orders, a catalogue), the SDKs have a
 **database pattern**: one actor owns the tables, like a Cloudflare D1
 database, and the app's other actors and its front send it SQL with a
-client over `actors.call`. It gets what every actor gets (replication,
+client over `actors.call`. The class that owns the tables is written in Rust or
+TypeScript; its clients in those, and in [Python, Go, C and
+Zig](#python-go-c-and-zig). It gets what every actor gets (replication,
 failover, the access rules) and has the same limits. Why, and the exact
 wire format, are in [ADR 0029](adr/0029-a-database-client-as-an-sdk-pattern.md).
 A working app: [`examples/db`](../examples/db) (Rust) and
@@ -123,6 +125,87 @@ const [inserted, deleted] = main.batch([
 main.read([{ sql: "SELECT COUNT(*) FROM todos", rows: true }]);
 ```
 
+### Python, Go, C and Zig
+
+The same calls, errors and texts, since 0.21. The class itself stays in Rust or
+TypeScript: the one above will do as it is, with your migrations.
+
+```python
+from wasmkeep import db
+
+main = db.Client("db/main")
+main.exec("UPDATE todos SET done = 1 WHERE id = ?1", [42])  # rows changed
+rows = main.query("SELECT id, text FROM todos WHERE done = ?1", [0])
+rows.objects()  # [{"id": ..., "text": ...}, ...]; rows.rows has the lists
+inserted, deleted = main.batch([
+    db.query_stmt("INSERT INTO todos (text) VALUES (?1) RETURNING id", ["buy milk"]),
+    db.exec_stmt("DELETE FROM todos WHERE done = 1"),
+])  # Rows, int
+main.read([db.query_stmt("SELECT COUNT(*) FROM todos")])
+```
+
+```go
+import "github.com/wasmkeep/wasmkeep/sdks/go/db"
+
+main := db.New("db/main", wasmkeep.Caller)
+changed, err := main.Exec("UPDATE todos SET done = 1 WHERE id = ?1", 42)
+rows, err := main.Query("SELECT id, text FROM todos WHERE done = ?1", 0)
+for i := range rows.Len() {
+	id, text := rows.Int(i, 0), rows.String(i, 1)
+}
+outcomes, err := main.Batch(
+	db.QueryStmt("INSERT INTO todos (text) VALUES (?1) RETURNING id", "buy milk"),
+	db.ExecStmt("DELETE FROM todos WHERE done = 1"),
+) // outcomes[0].Rows, outcomes[1].Changed
+both, err := main.Read(db.QueryStmt("SELECT COUNT(*) FROM todos"))
+```
+
+C, with `wasmkeep_db.c` in the build:
+
+```c
+static const wk_db main_db = {.address = "db/main"};
+
+wk_db_error err;
+uint64_t changed;
+if (!wk_db_exec(&main_db, &changed, &err, "UPDATE todos SET done = 1 WHERE id = ?1", wk_int(42)))
+  return wk_reply(503, "%s\n", err.message);
+wk_db_rows rows;
+if (!wk_db_query(&main_db, &rows, &err, "SELECT id, text FROM todos WHERE done = ?1", wk_int(0)))
+  return wk_reply(503, "%s\n", err.message);
+for (size_t i = 0; i < rows.count; i++) {
+  int64_t id = wk_db_get_int(&rows, i, 0);
+  wk_bytes text = wk_db_get_text(&rows, i, 1);
+}
+wk_db_rows_free(&rows);
+
+wk_value milk = wk_text("buy milk");
+wk_db_statement two[] = {
+    {"INSERT INTO todos (text) VALUES (?1) RETURNING id", &milk, 1, true},
+    {.sql = "DELETE FROM todos WHERE done = 1"},
+};
+wk_db_outcome out[2]; // out[0].rows, out[1].changed
+if (wk_db_batch(&main_db, two, 2, out, &err)) wk_db_outcomes_free(out, 2);
+```
+
+Zig, with the C SDK's `wasmkeep_db.c` in the build:
+
+```zig
+const main = wk.db.Client.init("db/main");
+const changed = try main.exec("UPDATE todos SET done = 1 WHERE id = ?1", .{42});
+var rows = try main.query("SELECT id, text FROM todos WHERE done = ?1", .{0});
+defer rows.deinit(); // rows.int(i, 0), rows.text(i, 1)
+
+const milk = wk.db.params(.{"buy milk"});
+var out: [2]wk.db.Outcome = undefined;
+try main.batch(&.{
+    wk.db.queryStmt("INSERT INTO todos (text) VALUES (?1) RETURNING id", &milk),
+    wk.db.execStmt("DELETE FROM todos WHERE done = 1", &.{}),
+}, &out);
+defer for (&out) |*o| o.deinit(); // out[0].rows(), out[1].changed()
+```
+
+### In every language
+
 - **Statements** are one SQL statement each, with `?`, `?N` or `:name`
   placeholders. In a batch, `Statement::query` / `rows: true` answers the
   statement's rows (a `SELECT`, or a write with `RETURNING`);
@@ -130,9 +213,10 @@ main.read([{ sql: "SELECT COUNT(*) FROM todos", rows: true }]);
 - **Values** are SQLite's: null, 64-bit integers, reals, text and blobs,
   exact on the way in and out. In TypeScript a safe integer binds as an
   integer and any other number as a real (`{ tag: "real", val: 2 }` binds
-  a whole real); integers past 2^53 come back as `bigint`, and booleans
-  bind as 1 or 0.
-- **Errors**: `db::Error` / `DbError` with a kind: `Sql` / `"sql"`
+  a whole real); integers past 2^53 come back as `bigint`. Booleans bind
+  as 1 or 0.
+- **Errors**: `db::Error` / `DbError` (`*db.Error` in Go, `wk_db_error` in C, an
+  error of `wk.db` in Zig) with a kind: `Sql` / `"sql"`
   (which statement, or the commit, and the host's kind: `constraint`,
   `syntax`, ...), `NotAllowed` (a statement controls the transaction),
   `TooLarge`, `Call` (the call failed, or the commit was kept locally but

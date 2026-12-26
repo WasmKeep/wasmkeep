@@ -13,6 +13,7 @@
 // the like are the files routes of every SDK (files.zig).
 const std = @import("std");
 const wk = @import("wasmkeep");
+const db = @import("db.zig");
 const files = @import("files.zig");
 const mysql = @import("mysql.zig");
 const nats = @import("nats.zig");
@@ -111,6 +112,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
     const q = std.mem.indexOfScalar(u8, req.path, '?');
     const path = if (q) |i| req.path[0..i] else req.path;
     const query = if (q) |i| req.path[i + 1 ..] else "";
+    if (std.mem.cutPrefix(u8, path, "/db/")) |route| return db.answer(req, route);
     if (std.mem.cutPrefix(u8, path, "/pg/")) |question| return pg.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/mysql/")) |question| return mysql.answer(question, query);
     if (std.mem.cutPrefix(u8, path, "/redis/")) |question| return redis.answer(question, query);
