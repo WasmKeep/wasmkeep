@@ -962,6 +962,9 @@ keeper says: its `check` can be clean although a part was put back, and its `rep
    that flag). Run `check` once more, and turn the policy on again
    (`Admin::auto`), if there is one: it stays stopped until you do.
 
+`check` says what is still open after a restore. **If it asks you for the same step again and again, and nothing changes,
+that is a fault in WasmKeep:** keep the map held and report it, with the output of `check`.
+
 **What `check` says on the way:**
 
 | Put back | `check`, once it answers | What to do |
