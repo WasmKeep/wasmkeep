@@ -47,15 +47,6 @@ void wk_call_failure(char *out, size_t size, const char *address) {
   failure_text(out, size, address, wk_error_kind(), wk_error());
 }
 
-/* An answer's body for an error's text: trimmed, at most 400 bytes. */
-static wk_bytes trimmed(wk_bytes body) {
-  const char *p = body.ptr, *space = " \t\n\r\f\v";
-  size_t n = body.len;
-  while (n && *p && strchr(space, *p)) p++, n--;
-  while (n && p[n - 1] && strchr(space, p[n - 1])) n--;
-  return wk_bytes_of(p, n > 400 ? 400 : n);
-}
-
 bool wk_outcome_unknown(const wk_call_response *r) {
   static const char name[] = "x-wasmkeep-outcome";
   wk_bytes n, v;
@@ -68,7 +59,7 @@ bool wk_outcome_unknown(const wk_call_response *r) {
 
 static bool answer_known(const char *address, const wk_call_response *r, char *failure, size_t size) {
   if (r->status == 200 || !wk_outcome_unknown(r)) return true;
-  wk_bytes said = trimmed(r->body);
+  wk_bytes said = wk_trimmed(r->body);
   snprintf(failure, size, "call to %s answered %u of unknown outcome: %.*s", address, (unsigned)r->status,
            (int)said.len, said.ptr);
   return false;
@@ -93,7 +84,7 @@ bool wk_call_result_known(const char *address, const wk_call_result *result, cha
 
 /* A refusal's text: `who answered <status>: <body, trimmed>`. */
 static void refusal(char *out, size_t size, const char *who, uint16_t status, wk_bytes body) {
-  wk_bytes said = trimmed(body);
+  wk_bytes said = wk_trimmed(body);
   snprintf(out, size, "%s answered %u: %.*s", who, (unsigned)status, (int)said.len, said.ptr);
 }
 

@@ -95,27 +95,6 @@ static bool name_ok(const char *s) {
   return true;
 }
 
-/* The bytes as text, each invalid byte as U+FFFD (Go's strings.ToValidUTF8,
- * as the other SDKs show an answer), at most 400 bytes of it. */
-static void lossy(char *out, size_t size, const void *p, size_t len) {
-  const uint8_t *s = p;
-  size_t o = 0;
-  if (len > 400) len = 400;
-  for (size_t i = 0; i < len && o + 4 < size;) {
-    size_t n = s[i] < 0x80 ? 1 : (s[i] & 0xe0) == 0xc0 ? 2 : (s[i] & 0xf0) == 0xe0 ? 3 : (s[i] & 0xf8) == 0xf0 ? 4 : 0;
-    if (n && i + n <= len && wk_utf8_valid(s + i, n)) {
-      memcpy(out + o, s + i, n);
-      o += n;
-      i += n;
-    } else {
-      memcpy(out + o, "\xef\xbf\xbd", 3);
-      o += 3;
-      i++;
-    }
-  }
-  out[o] = 0;
-}
-
 /* ------------------------------------------------------------ reader */
 
 /* Reads fields in order; the first one missing marks it bad. */
@@ -324,7 +303,7 @@ static bool directory_do(const wk_directory *d, const char *op, const void *body
       wk_reader rr = wk_reader_of(r->body.ptr, r->body.len);
       wk_read_u64(&rr, &version);
     } else {
-      lossy(said, sizeof said, r->body.ptr, r->body.len);
+      wk_lossy(said, sizeof said, r->body.ptr, r->body.len);
     }
     directory_fail(err, r->status, version, said[0] ? said : "directory refused request");
     wk_call_response_free(r);
@@ -513,7 +492,7 @@ static bool agg_attempt(const char *address, const char *op, const void *body, s
   bool unknown = wk_outcome_unknown(r);
   uint16_t status = r->status;
   if (status == 200 || status == 204) return true;
-  lossy(text, sizeof text, r->body.ptr, r->body.len);
+  wk_lossy(text, sizeof text, r->body.ptr, r->body.len);
   wk_call_response_free(r);
   char message[600];
   switch (status) {
@@ -746,7 +725,7 @@ static bool shard_invalid(wk_shard_error *err) {
 
 void wk_shard_answer_error(uint16_t status, wk_bytes body, wk_shard_error *err) {
   char text[512];
-  lossy(text, sizeof text, body.ptr, body.len);
+  wk_lossy(text, sizeof text, body.ptr, body.len);
   wk_shard_error_kind kind = WK_SHARD_CALL;
   if (status == 400) kind = WK_SHARD_INVALID;
   else if (status == 403) kind = WK_SHARD_FORBIDDEN;
@@ -1149,7 +1128,7 @@ static void kv_refused(wk_kv_error *err, uint16_t status, wk_bytes body) {
   while (n && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++, n--;
   while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
   char text[512], message[600];
-  lossy(text, sizeof text, p, n);
+  wk_lossy(text, sizeof text, p, n);
   snprintf(message, sizeof message, "shard answered %u: %s", (unsigned)status, text);
   kv_fail(err, WK_KV_REFUSED, status, message);
 }
@@ -2546,7 +2525,7 @@ static bool operate(const wk_map_operator *o, const char *op, wk_writer *w, wk_m
     if (!ok) shard_invalid(err);
   } else if (r.status == 503) {
     char text[512];
-    lossy(text, sizeof text, r.body.ptr, r.body.len);
+    wk_lossy(text, sizeof text, r.body.ptr, r.body.len);
     text[strcspn(text, "\n")] = 0;
     shard_fail(err, WK_SHARD_NOT_BUILT, text);
   } else {

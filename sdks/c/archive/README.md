@@ -11,7 +11,7 @@ In this directory:
 
 - `wasmkeep.h` (includes `wasmkeep_kv.h`, `wasmkeep_workflow.h` and
   `wasmkeep_patterns.h`) and `wasmkeep.c`, `wasmkeep_kv.c`,
-  `wasmkeep_wire.c`, `wasmkeep_workflow.c`, `wasmkeep_patterns.c`, `wasmkeep_connect.c`: the SDK. `WASMKEEP_SDK_VERSION` in `wasmkeep.h` is `"@SDK_VERSION@"`.
+  `wasmkeep_wire.c`, `wasmkeep_workflow.c`, `wasmkeep_patterns.c`, `wasmkeep_connect.c`, `wasmkeep_db.c`: the SDK. `WASMKEEP_SDK_VERSION` in `wasmkeep.h` is `"@SDK_VERSION@"`.
 - `gen/`: the generated bindings (`actor.h`, `actor.c`,
   `actor_component_type.o`).
 - `wit/`: the WIT they were generated from.
@@ -41,7 +41,7 @@ SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
 "$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug \
   -Wl,--stack-first -Wl,-z,stack-size=1048576 -I"$SDK" -I"$SDK/gen" \
   app.c "$SDK/wasmkeep.c" "$SDK/wasmkeep_kv.c" "$SDK/wasmkeep_wire.c" "$SDK/wasmkeep_workflow.c" "$SDK/wasmkeep_patterns.c" \
-  "$SDK/wasmkeep_connect.c" \
+  "$SDK/wasmkeep_connect.c" "$SDK/wasmkeep_db.c" \
   "$SDK/gen/actor.c" "$SDK/gen/actor_component_type.o" -o actor.wasm
 ```
 

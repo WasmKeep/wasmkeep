@@ -2112,6 +2112,12 @@ static void test_client_error_vectors(void) {
                                             [WK_QUEUE_REFUSED] = "refused"};
   static const char *const workflow_kinds[] = {[WK_WORKFLOW_UNKNOWN] = "unknown", [WK_WORKFLOW_FINISHED] = "finished",
                                                [WK_WORKFLOW_CALL] = "call", [WK_WORKFLOW_REFUSED] = "refused"};
+  static const char *const db_kinds[] = {[WK_DB_OK] = "ok",
+                                         [WK_DB_SQL] = "sql",
+                                         [WK_DB_NOT_ALLOWED] = "not-allowed",
+                                         [WK_DB_TOO_LARGE] = "too-large",
+                                         [WK_DB_CALL] = "call",
+                                         [WK_DB_REFUSED] = "refused"};
   lines v = vectors("client-error-vectors.txt");
   for (size_t i = 0; i < v.count; i++) {
     char *f[4], *own, kind[32] = "";
@@ -2125,6 +2131,7 @@ static void test_client_error_vectors(void) {
     wk_aggregate_error ae;
     wk_directory_error de;
     wk_shard_error se;
+    wk_db_error be;
     bool ok = true;
     if (strcmp(f[0], "kv") == 0) {
       wk_kv kv = wk_kv_client("kv", 1);
@@ -2166,6 +2173,12 @@ static void test_client_error_vectors(void) {
       ok = wk_aggregate_read(&t, series, 1, &total, &ae);
       snprintf(kind, sizeof kind, "%s", agg_kind(ok, &ae));
       text = ae.message;
+    } else if (strcmp(f[0], "db") == 0) {
+      wk_db db = wk_db_client("db/main");
+      wk_db_rows rows;
+      ok = wk_db_query(&db, &rows, &be, "SELECT 1");
+      snprintf(kind, sizeof kind, "%s", db_kinds[be.kind]);
+      text = be.message;
     } else if (strcmp(f[0], "shard") == 0) {
       wk_shard_admin a = wk_shard_admin_of("kv", "m");
       wk_shard_admin_status s;
