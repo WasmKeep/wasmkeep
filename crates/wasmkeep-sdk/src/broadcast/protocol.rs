@@ -463,6 +463,8 @@ mod actor {
     thread_local! {
         static CORE: std::cell::RefCell<Core> = std::cell::RefCell::new(Core::new(Host, false));
         static PUSHER_CLASS: std::cell::RefCell<String> = std::cell::RefCell::new("pusher".into());
+        /// Whether this instance knows if its room confirms.
+        static KNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     /// Default room class (`confirm = false`). For confirmation, delegate your
     /// lifecycle to `handler::init(true)`. Its pusher is `pusher/<name>`
@@ -485,13 +487,40 @@ mod actor {
     }
     pub mod handler {
         use super::*;
+        /// Creates the room's tables, and keeps `confirm` for the instances after this
+        /// one: `on-init` runs once for a component, not for each instance.
         pub fn init(confirm: bool) -> Result<(), String> {
-            CORE.with_borrow_mut(|c| {
-                c.confirm = confirm;
-                c.init()
-            })
+            CORE.with_borrow_mut(Core::init)?;
+            crate::storage::exec(
+                if confirm {
+                    "CREATE TABLE IF NOT EXISTS wasmkeep_room_confirm (id INTEGER PRIMARY KEY)"
+                } else {
+                    "DROP TABLE IF EXISTS wasmkeep_room_confirm"
+                },
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            self::confirm(confirm);
+            Ok(())
         }
-        /// The pusher's class, `pusher` by default (ADR 0040, section 13).
+        /// Whether the pusher gets a message only once it is durable, for this instance:
+        /// for a room that reads it from its configuration in each event, instead of what
+        /// [`init`] kept.
+        pub fn confirm(confirm: bool) {
+            KNOWN.set(true);
+            CORE.with_borrow_mut(|c| c.confirm = confirm);
+        }
+        fn as_kept() -> Result<(), String> {
+            if !KNOWN.get() {
+                let kept = "SELECT 1 FROM sqlite_master WHERE name='wasmkeep_room_confirm'";
+                let rows = crate::storage::query(kept, &[]).map_err(|e| e.to_string())?;
+                confirm(!rows.values.is_empty());
+            }
+            Ok(())
+        }
+        /// The pusher's class, `pusher` by default (ADR 0040, section 13). For this
+        /// instance: call it in each event, not in `on-init`, which runs once for a
+        /// component.
         pub fn pusher_class(class: &str) {
             PUSHER_CLASS.set(class.into());
         }
@@ -523,6 +552,7 @@ mod actor {
                         PUSHER_CLASS.with_borrow(Clone::clone),
                         a.name
                     );
+                    as_kept()?;
                     CORE.with_borrow_mut(|c| serve(c, op, &b, crate::now_ms(), &caller, &pusher))
                 });
             match result {

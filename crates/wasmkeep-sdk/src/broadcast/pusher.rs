@@ -240,14 +240,16 @@ pub mod handler {
         static ROOM_CLASS: std::cell::RefCell<String> = std::cell::RefCell::new("room".into());
     }
     /// The longest an idle pusher with sockets waits for its next round
-    /// ([`IDLE_ROUND`], 60 s); tests shorten it.
+    /// ([`IDLE_ROUND`], 60 s); tests shorten it. For this instance:
+    /// call it in each event, not in `on-init`, which runs once for a component.
     pub fn idle_period(ms: u64) {
         IDLE_MS.set(ms);
     }
     /// The room's class, `room` by default: the pusher `pusher/lobby` pulls
     /// from `<class>/lobby`. Nodes keep the classes `room` and `pusher`
     /// apart at wake-up (ADR 0041); classes named otherwise are not kept
-    /// apart.
+    /// apart. For this instance:
+    /// call it in each event, not in `on-init`, which runs once for a component.
     pub fn room_class(class: &str) {
         ROOM_CLASS.set(class.into());
     }
