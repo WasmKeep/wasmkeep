@@ -735,6 +735,8 @@ const MODULES: &[(&str, &str, &str)] = &[
     ("TypeScript", "contracts", "the typed clients, for code outside an actor"),
     ("TypeScript", "broadcast", "the client of `room`, under its older name"),
     ("TypeScript", "room-client", "for a browser, whose language is JavaScript"),
+    ("TypeScript", "browser", "for a browser, whose language is JavaScript"),
+    ("TypeScript", "react", "for a browser, whose language is JavaScript"),
     ("TypeScript", "channels-client", "for a browser, whose language is JavaScript"),
     ("TypeScript", "test-kit", "the names of the row Tests in which a node dies, for Node and not for a component"),
     ("Python", "front", "the helpers of the row Fronts, which `wasmkeep` has too"),

@@ -288,6 +288,8 @@ export interface ClientOptions extends Omit<ReceiverOptions, "history"> {
     /** When to look whether the connection still lives: `pageWakes` if not given. */
     wakes?: (wake: () => void) => () => void;
     onState?: (state: State) => void;
+    /** After each join: all until `last` was read. What is published later comes by `onMessage`. */
+    onCaughtUp?: (last: Position) => void;
     onError?: (error: unknown) => void;
 }
 /** An id nobody guesses. `crypto.randomUUID` is only there on https and localhost. */
@@ -519,6 +521,8 @@ export class RoomClient {
                         void work.then(() => {
                             if (!ended && generation === this.generation && !this.stopped) {
                                 this.outbox.open(this.last);
+                                if (this.last)
+                                    this.options.onCaughtUp?.(this.last);
                                 this.cancel(this.stable);
                                 this.stable = this.later(() => { this.attempt = 0; }, 10000);
                             }

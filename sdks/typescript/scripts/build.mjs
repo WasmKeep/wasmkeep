@@ -15,6 +15,6 @@ const entries = Object.values(JSON.parse(readFileSync(join(root, 'package.json')
 const node = entries.filter(entry => entry.default).map(entry => entry.default);
 const component = entries.filter(entry => !entry.default);
 const checked = (paths, more) => build({ entryPoints: paths.map(path => join(root, path)), outdir: join(root, 'dist'), bundle: true, write: false, format: 'esm', target: 'es2022', ...more });
-await checked(component, { platform: 'neutral', external: ['wasmkeep:*', 'wasi:*'] });
+await checked(component, { platform: 'neutral', external: ['wasmkeep:*', 'wasi:*', 'react'] });
 await checked(node, { platform: 'node' });
 console.log(`Built ${entries.length} public SDK entries (validation only; package ships sources).`);

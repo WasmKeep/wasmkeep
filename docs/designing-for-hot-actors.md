@@ -483,7 +483,7 @@ them, and you say who may do what:
 import { defineFront, room } from "@wasmkeep/sdk/front";
 export default defineFront({ fetch(req) {
   const answer = room.serve(req, {
-    path: "/rooms/",                                      // /rooms/lobby/join, history and publish
+    path: "/rooms/",                                      // each room: join, history and publish
     who: (name, req) => {
       const user = session(req);                          // yours
       if (!user) return 401;
@@ -513,6 +513,55 @@ let Some((request, out)) = rooms.serve(request, out, |name, request| match sessi
 - **Pages of other sites are refused,** as a browser sends your user's cookies with their requests too. `origins` (in
   Rust `origin`) allows one. The front compares `Origin` with `Host`: if your proxy does not pass `Host` on, name your
   own site there as well.
+
+### The page's half
+
+`@wasmkeep/sdk/browser` joins the room, comes back after a lost connection or a sleeping laptop, and fetches what was
+missed. Take the first of these that does what you need. `/rooms/lobby` is where your front serves the room.
+
+**Something changed, load it again.** Keep your data where it is, publish a word into the room after each change, and
+let the pages load what they show:
+
+```ts
+import { live } from "@wasmkeep/sdk/browser";
+const page = live("/rooms/lobby", async () => show(await load()));   // yours; page.close() ends it
+```
+
+- It loads at the start, after each change, and after an absence in which something may have been missed. Changes that come close together are
+  one load, and two loads never run at once.
+- Every open page hears of a change at the same moment, and loads within a random 250 ms. For a room with thousands of
+  pages give more: `{ spread: 5000 }`.
+- A load that throws is tried again after a pause that grows to 30 s.
+
+**The messages themselves,** for a chat or a feed:
+
+```ts
+import { openRoom } from "@wasmkeep/sdk/browser";
+const lobby = openRoom("/rooms/lobby");                  // shows the last 50, keeps 500
+lobby.subscribe(() => draw(lobby.get().messages, lobby.get().state));
+await lobby.send("hello");                               // waits while the room is away, arrives once
+```
+
+Write a message into the page as text, never as HTML: another user wrote it.
+
+**In React** (18 or later) the same two are hooks, and close with their component:
+
+```tsx
+import { useLive, useRoom } from "@wasmkeep/sdk/react";
+const { data, error, refresh } = useLive("/rooms/lobby", load, { user });
+const { messages, state, send } = useRoom("/rooms/lobby", { user });
+```
+
+- **Name the `user`.** When it changes, the room is closed and opened anew: nothing of the last user shows, and what
+  still waited to be sent does not go out under the new name. Without React, call `close()` yourself when the user
+  changes, and open a new one.
+- `state` is `ready` when the page is up to date. At `signed-out` and `ended` the page has stopped: let the user sign in
+  again.
+- What waits to be sent is lost when the page is closed.
+
+The [React guide](build/react.md) builds a page with `useLive`, and
+[`examples/ts-big-room`](../examples/ts-big-room) one with `openRoom`. `RoomClient`, below both, has a callback for
+each event.
 
 ### Take a client's access away
 
