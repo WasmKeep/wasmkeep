@@ -427,3 +427,99 @@ async fn in_the_middle_of_a_split_both_edges_are_asked() {
         .await;
     node.stop().await;
 }
+
+/// The three routes of a page, by `room::Rooms`: what it decides is in serve-vectors.txt, and
+/// here that the front does it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_uses_a_room_as_its_front_lets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::start(
+        dir.path(),
+        &released(),
+        Duration::from_secs(60),
+        Access::Internal,
+    )
+    .await;
+    node.publish().await;
+    let ask = async |method: &str, route: &str, headers: &str, body: &str| {
+        let route = format!("/rooms/{route}");
+        node.request(method, &route, headers, body.as_bytes()).await
+    };
+    let sent = r#"{"id":"k1","body":"hello"}"#;
+    let (status, at) = ask("POST", "quiet/publish?name=ann", "", sent).await;
+    assert_eq!((status, at.as_str()), (200, r#"{"e":1,"n":2}"#));
+    assert_eq!(
+        ask("POST", "quiet/publish?name=ann", "", sent).await,
+        (200, at),
+        "once"
+    );
+    let (status, page) = ask("GET", "quiet/history?name=reader&after=1.1", "", "").await;
+    assert_eq!(status, 200);
+    assert!(page.contains(r#""body":"ann@quiet: hello""#), "{page}");
+
+    // Who may not: nobody, one who only reads, one of another room, a page of another site.
+    let other = "Origin: https://evil.example\r\n";
+    for (method, route, headers, body, want) in [
+        ("GET", "quiet/history", "", "", 401),
+        ("POST", "quiet/publish?name=reader", "", sent, 403),
+        ("GET", "other/history?name=ann", "", "", 403),
+        ("GET", "quiet/history?name=ann", other, "", 403),
+        (
+            "POST",
+            "quiet/publish?name=ann",
+            other,
+            r#"{"id":"k2","body":"b"}"#,
+            403,
+        ),
+        (
+            "POST",
+            "quiet/publish?name=ann",
+            "",
+            r#"{"id":"k3","body":"no"}"#,
+            422,
+        ),
+        ("POST", "quiet/publish?name=ann", "", "no JSON", 400),
+        ("GET", "quiet/join?name=ann", "", "", 426),
+    ] {
+        let (status, said) = ask(method, route, headers, body).await;
+        assert_eq!(status, want, "{method} {route} {headers}: {said}");
+    }
+    let (_, page) = ask("GET", "quiet/history?name=ann&after=1.2", "", "").await;
+    assert!(
+        page.contains(r#""messages":[]"#),
+        "one of them was published: {page}"
+    );
+
+    let url = format!("ws://{}/rooms/quiet/join?name=reader&e=1&n=1", node.addr);
+    let begun = Instant::now();
+    let mut page = loop {
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((page, _)) => break page,
+            Err(e) => assert!(begun.elapsed().as_secs() < 20, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // It reads on: what came before the join, a page asks from the history.
+    let (status, _) = ask(
+        "POST",
+        "quiet/publish?name=ann",
+        "",
+        r#"{"id":"k4","body":"on"}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let hears = async {
+        loop {
+            let frame = page.next().await.unwrap().unwrap().to_string();
+            if frame.contains("ann@quiet: on") {
+                break;
+            }
+        }
+    };
+    let heard = tokio::time::timeout(Duration::from_secs(20), hears).await;
+    heard.expect("the room is not heard");
+    let ends = node.disconnect("reader").await;
+    assert_eq!(ends, Ok("1,0".into()), "the name is the one the front gave");
+    drop(page);
+    node.stop().await;
+}

@@ -474,6 +474,46 @@ real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
 node, and 10,000 clients, are not measured. The older single-actor room trial above is a
 separate workload, not evidence for this pattern's capacity.
 
+### The front's half
+
+A page needs three routes for each room: the join, the history and the publish. In Rust and TypeScript the SDK answers
+them, and you say who may do what:
+
+```ts
+import { defineFront, room } from "@wasmkeep/sdk/front";
+export default defineFront({ fetch(req) {
+  const answer = room.serve(req, {
+    path: "/rooms/",                                      // /rooms/lobby/join, history and publish
+    who: (name, req) => {
+      const user = session(req);                          // yours
+      if (!user) return 401;
+      return name === "lobby" ? { name: user.id, write: true } : 403;
+    },
+    message: (text, name) => JSON.stringify({ by: name, text }),
+  });
+  return answer ?? yours(req);
+} });
+```
+
+```rust
+let rooms = room::Rooms::at("/rooms/").message(|text, name, _| Some(line(name, text)));
+let Some((request, out)) = rooms.serve(request, out, |name, request| match session(request) {
+    None => room::Access::SignIn,
+    Some(user) if name == "lobby" => room::Access::Write(user),
+    Some(_) => room::Access::Refuse,
+}) else {
+    return;
+};
+```
+
+- **Refuse a room that your app does not have.** A room is made by the first who gets in, so a front that lets every
+  name in lets anybody fill your bucket with rooms.
+- **The author comes from you,** in `message`, never from what the page wrote.
+- The name you give is the one that [`disconnect`](#take-a-clients-access-away) takes.
+- **Pages of other sites are refused,** as a browser sends your user's cookies with their requests too. `origins` (in
+  Rust `origin`) allows one. The front compares `Origin` with `Host`: if your proxy does not pass `Host` on, name your
+  own site there as well.
+
 ### Take a client's access away
 
 1. **First let your front refuse the client:** at the join, at the history and at the publish. Whoever is closed

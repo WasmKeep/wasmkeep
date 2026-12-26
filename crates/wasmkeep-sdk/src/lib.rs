@@ -98,7 +98,9 @@ pub mod redis;
 /// The client of a big room (ADR 0040), under the name every SDK has it by; the
 /// room's classes are in [`broadcast`].
 pub mod room {
-    pub use crate::broadcast::{Client, Epoch, History, Message, Position, Publish, pusher_of};
+    pub use crate::broadcast::{
+        Access, Client, Disconnected, Epoch, History, Message, Position, Publish, Rooms, pusher_of,
+    };
 }
 mod schema;
 pub mod shard;

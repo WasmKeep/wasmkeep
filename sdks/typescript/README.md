@@ -739,6 +739,9 @@ Let `/history` refuse whom `/join` refuses, with `401` or `403`: a browser canno
 WebSocket, so `RoomClient` asks the history, twice, and then stops, with the state `signed-out`. A close with 4403,
 as `disconnect` makes it, ends it too (`ended`). `connect()` starts again.
 
+`room.serve(req, { path: "/rooms/", who })` answers all three routes of a page for you
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.0/docs/designing-for-hot-actors.md#the-fronts-half)).
+
 `RoomClient` also sends, if you give it `publish`, the address of your front's route:
 
 ```ts

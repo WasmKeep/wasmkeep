@@ -1,6 +1,6 @@
 use wasmkeep_sdk::{
     broadcast::{Client, Position, Publish},
-    directory, http,
+    directory, http, room,
 };
 fn query<'a>(path: &'a str, key: &str) -> Option<&'a str> {
     path.split_once('?')?
@@ -13,6 +13,22 @@ fn query<'a>(path: &'a str, key: &str) -> Option<&'a str> {
 struct Front;
 impl http::Guest for Front {
     fn handle(req: http::IncomingRequest, out: http::ResponseOutparam) {
+        // A page's routes, by the ready handler: `?name=` is who asks.
+        let rooms = room::Rooms::at("/rooms/")
+            .origin("https://app.example")
+            .message(|text, name, room| (text != "no").then(|| format!("{name}@{room}: {text}")));
+        let who = |room: &str, req: &http::IncomingRequest| {
+            let path = req.path_with_query().unwrap_or_default();
+            match query(&path, "name") {
+                None => room::Access::SignIn,
+                Some("reader") if room == "quiet" => room::Access::Read("reader".into()),
+                Some("ann") if room == "quiet" => room::Access::Write("ann".into()),
+                Some(_) => room::Access::Refuse,
+            }
+        };
+        let Some((req, out)) = rooms.serve(req, out, who) else {
+            return;
+        };
         let path = req.path_with_query().unwrap_or_default();
         if path.starts_with("/r6/") {
             r6(&path, out);

@@ -1,0 +1,75 @@
+# What a front's room handler makes of a request, the same in every SDK that has one. The
+# handler is at `/rooms/`, and allows the origin https://app.example besides its own.
+#
+#   ask|METHOD PATH UPGRADE ORIGIN HOST|WHO|RESULT
+#       UPGRADE: what the host says that the request opens: websocket, channel, or -
+#       ORIGIN, HOST: the headers, or -
+#       WHO: what the app says of the room: read:NAME, write:NAME, 401, 403,
+#            or - where it must not be asked
+#       RESULT: none (not the handler's), a status, or what it asks of the room:
+#            join ROOM NAME [E.N] | history ROOM LIMIT [E.N] | publish ROOM NAME
+#   body|JSON|ID TEXT, or a status
+ask|GET /rooms/lobby/join websocket - h|read:ann|join lobby ann
+ask|GET /rooms/lobby/join?e=2&n=7 channel - h|write:ann|join lobby ann 2.7
+ask|GET /rooms/a%2Db_c.9/join websocket - h|read:ann|join a-b_c.9 ann
+ask|GET /rooms/lobby/history - - h|read:ann|history lobby 256
+ask|GET /rooms/lobby/history?after=2.7&limit=9 - - h|read:ann|history lobby 9 2.7
+ask|GET /rooms/lobby/history?limit=0 - - h|read:ann|history lobby 1
+ask|GET /rooms/lobby/history?limit=9999 - - h|read:ann|history lobby 256
+ask|POST /rooms/lobby/publish - - h|write:ann|publish lobby ann
+# Not the handler's: the app's own pages may be beside it.
+ask|GET / - - h|-|none
+ask|GET /rooms - - h|-|none
+ask|GET /rooms/lobby - - h|-|none
+ask|GET /rooms/lobby/ - - h|-|none
+ask|GET /rooms/lobby/settings - - h|-|none
+ask|GET /rooms/lobby/join/x websocket - h|-|none
+ask|GET /other/rooms/lobby/join websocket - h|-|none
+# Asked wrongly. A plain GET of a join is told what it needs.
+ask|POST /rooms/lobby/join websocket - h|-|405
+ask|GET /rooms/lobby/publish - - h|-|405
+ask|DELETE /rooms/lobby/history - - h|-|405
+ask|GET /rooms/lobby/join - - h|read:ann|426
+ask|GET /rooms//join websocket - h|-|404
+ask|GET /rooms/a%2Fb/join websocket - h|-|404
+ask|GET /rooms/%2E%2E/join websocket - h|-|404
+ask|GET /rooms/-a/join websocket - h|-|404
+ask|GET /rooms/a%zz/join websocket - h|-|404
+ask|GET /rooms/a%20b/history - - h|-|404
+ask|GET /rooms/lobby/join?e=2 websocket - h|-|400
+ask|GET /rooms/lobby/join?e=2&n=x websocket - h|-|400
+ask|GET /rooms/lobby/join?e=2&n=9007199254740992 websocket - h|-|400
+ask|GET /rooms/lobby/history?after=2 - - h|-|400
+ask|GET /rooms/lobby/history?after=2.-7 - - h|-|400
+ask|GET /rooms/lobby/history?limit=x - - h|-|400
+# Who: the join and the history say the same, as the client asks the one about the other.
+ask|GET /rooms/lobby/join websocket - h|401|401
+ask|GET /rooms/lobby/history - - h|401|401
+ask|GET /rooms/lobby/join websocket - h|403|403
+ask|GET /rooms/lobby/history - - h|403|403
+ask|POST /rooms/lobby/publish - - h|401|401
+ask|POST /rooms/lobby/publish - - h|read:ann|403
+# Another site's page has this user's cookies. A browser says where it comes from.
+ask|GET /rooms/lobby/join websocket https://h h|read:ann|join lobby ann
+ask|GET /rooms/lobby/join websocket http://H:8080 h:8080|read:ann|join lobby ann
+ask|GET /rooms/lobby/join websocket https://app.example h|read:ann|join lobby ann
+ask|GET /rooms/lobby/join websocket https://evil.example h|-|403
+ask|GET /rooms/lobby/join websocket https://h.evil.example h|-|403
+ask|GET /rooms/lobby/join websocket http://app.example h|-|403
+ask|GET /rooms/lobby/join websocket https://h:8080 h|-|403
+ask|GET /rooms/lobby/join websocket null h|-|403
+ask|GET /rooms/lobby/history - https://evil.example h|-|403
+ask|POST /rooms/lobby/publish - https://evil.example h|-|403
+# What is published: an id of 1 to 64 bytes and a text of 1 to 65,536.
+body|{"id":"k1","body":"hello"}|k1 hello
+body|{"body":"é","id":"x","more":1}|x é
+body|{"id":"k1"}|400
+body|{"body":"hello"}|400
+body|{"id":"","body":"hello"}|400
+body|{"id":"k1","body":""}|400
+body|{"id":1,"body":"hello"}|400
+body|{"id":"k1","body":["hello"]}|400
+body|{"id":"0123456789012345678901234567890123456789012345678901234567890123","body":"a"}|0123456789012345678901234567890123456789012345678901234567890123 a
+body|{"id":"01234567890123456789012345678901234567890123456789012345678901234","body":"a"}|400
+body|"hello"|400
+body|not json|400
