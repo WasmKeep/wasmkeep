@@ -8,6 +8,10 @@
 // - `GET /api/team`: for a signed-in user, how many items each user of
 //   `TOKENS` has, as JSON `{"alice":2,"bob":0}` (`null` for a list that did
 //   not answer), from every user's actor with one `actors.callMany`
+// - WebSocket `/api/live`, with the same header: handed to the signed-in
+//   user's `todos` actor (ADR 0027), which sends the list's size on every
+//   change. A browser cannot set that header on a WebSocket, and would need
+//   a short-lived ticket (never the token itself in a URL).
 //
 // Sign-in is a token per user, from the front's secret `TOKENS`
 // (`alice:<token>,bob:<token>`, each token at least 32 characters). With
@@ -15,7 +19,7 @@
 // compared in constant time, and the user name, which becomes the actor's
 // name, is checked before any call.
 
-import { actors, CallError, defineFront, env, host, scheme, unavailable, type ActorRequest } from "@wasmkeep/sdk/front";
+import { actors, CallError, defineFront, env, handOff, host, isWebSocket, scheme, unavailable, type ActorRequest } from "@wasmkeep/sdk/front";
 
 /** The class the front calls; deploy it `--access todos=internal`. */
 const CLASS = "todos";
@@ -75,11 +79,15 @@ export default defineFront({
       return { headers: { "content-type": "application/json" }, body: JSON.stringify({ todos: `${scheme(req)}://${host(req) ?? "localhost"}/api/todos` }) + "\n" };
     }
     const team = req.method === "GET" && path === "/api/team";
-    if (!team && path !== "/api/todos" && !path.startsWith("/api/todos/")) return { status: 404, body: "not found\n" };
+    const live = req.method === "GET" && path === "/api/live";
+    if (live && !isWebSocket(req)) return { status: 426, body: "websocket upgrade required\n" };
+    if (!team && !live && path !== "/api/todos" && !path.startsWith("/api/todos/")) return { status: 404, body: "not found\n" };
     const user = signedIn(req);
     if (user === undefined) {
       return { status: 401, headers: { "www-authenticate": "Bearer" }, body: "sign in with Authorization: Bearer <token>\n" };
     }
+    // The user's own list; the actor sees only `/live`.
+    if (live) return handOff(CLASS, user, "/live");
     if (team) {
       // Every user's actor at once: one round trip, not one per user.
       const names = users();

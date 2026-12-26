@@ -2,9 +2,9 @@
 //! FRONT --actor todos=... --front-env ...`. Requests through the front
 //! reach the `todos` actor with the front's caller value; the actor refuses
 //! everyone else, a client posing as the front included. The TypeScript
-//! front (examples/ts-todo-front, built by `scripts/languages.sh`) runs the
-//! same requests when it is built (on QuickJS, and on StarlingMonkey), and
-//! must be with `WASMKEEP_REQUIRE_LANGS=1`.
+//! front (examples/ts-todo-front, built by `scripts/languages.sh`) is asked the
+//! same when it is built (on QuickJS, and on StarlingMonkey), and must be with
+//! `WASMKEEP_REQUIRE_LANGS=1`. A front in another language joins them here.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -16,7 +16,7 @@ mod support;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -43,11 +43,6 @@ impl Drop for Server {
     }
 }
 
-/// The TypeScript front on QuickJS, if it is built.
-fn ts_front() -> Option<PathBuf> {
-    ts_built("front.wasm")
-}
-
 /// `examples/ts-todo-front/<file>`, if it is built.
 fn ts_built(file: &str) -> Option<PathBuf> {
     let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -56,19 +51,12 @@ fn ts_built(file: &str) -> Option<PathBuf> {
     skips::is_built(&wasm).then_some(wasm)
 }
 
-fn start(tokens: Option<&str>) -> Server {
-    start_front(
-        prebuilt::guest("examples/todo-front/front", "todo_front"),
-        tokens,
-    )
-}
-
-fn start_front(front: PathBuf, tokens: Option<&str>) -> Server {
+fn start_front(front: &Path, tokens: Option<&str>) -> Server {
     let todos = prebuilt::guest("examples/todo-front/todos", "todo_todos");
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
     cmd.arg("serve")
-        .arg(&front)
+        .arg(front)
         .arg("--actor")
         .arg(format!("todos={}", todos.display()))
         .arg("--data-dir")
@@ -174,31 +162,33 @@ fn bearer(token: &str) -> String {
     format!("Authorization: Bearer {token}\r\n")
 }
 
-#[test]
-fn the_front_signs_in_and_reaches_the_internal_actor() {
-    signs_in_and_reaches_the_internal_actor(&start(Some(&format!("alice:{ALICE},bob:{BOB}"))));
+/// Everything that is asked of a todo front, whatever language it is in.
+fn does_it_all(front: &Path) {
+    let tokens = format!("alice:{ALICE},bob:{BOB}");
+    signs_in_and_reaches_the_internal_actor(&start_front(front, Some(&tokens)));
+    hands_a_live_socket_to_the_users_list(&start_front(front, Some(&tokens)));
+    without_tokens_nobody_signs_in(front);
 }
 
 #[test]
-fn the_typescript_front_does_the_same() {
-    let Some(front) = ts_front() else { return };
-    signs_in_and_reaches_the_internal_actor(&start_front(
-        front,
-        Some(&format!("alice:{ALICE},bob:{BOB}")),
-    ));
+fn the_front_in_rust() {
+    does_it_all(&prebuilt::guest("examples/todo-front/front", "todo_front"));
+}
+
+#[test]
+fn the_front_in_typescript() {
+    if let Some(front) = ts_built("front.wasm") {
+        does_it_all(&front);
+    }
 }
 
 /// On StarlingMonkey too, whose component lowers the batch's results
 /// itself.
 #[test]
-fn the_typescript_front_on_starlingmonkey_does_the_same() {
-    let Some(front) = ts_built("front-starlingmonkey.wasm") else {
-        return;
-    };
-    signs_in_and_reaches_the_internal_actor(&start_front(
-        front,
-        Some(&format!("alice:{ALICE},bob:{BOB}")),
-    ));
+fn the_front_in_typescript_on_starlingmonkey() {
+    if let Some(front) = ts_built("front-starlingmonkey.wasm") {
+        does_it_all(&front);
+    }
 }
 
 fn signs_in_and_reaches_the_internal_actor(server: &Server) {
@@ -320,9 +310,7 @@ fn text_frame(s: &mut TcpStream) -> String {
 /// ADR 0027: the front hands `/api/live` to the signed-in user's list,
 /// which sends its size on every change; without a token, 401 and no
 /// socket.
-#[test]
-fn the_front_hands_a_live_socket_to_the_users_list() {
-    let server = start(Some(&format!("alice:{ALICE},bob:{BOB}")));
+fn hands_a_live_socket_to_the_users_list(server: &Server) {
     let a = server.addr;
     let (head, _) = upgrade(a, "/api/live", "");
     assert!(head.starts_with("HTTP/1.1 401"), "{head}");
@@ -343,10 +331,9 @@ fn the_front_hands_a_live_socket_to_the_users_list() {
     assert_eq!(text_frame(&mut live), "{\"count\":0}");
 }
 
-#[test]
-fn without_tokens_nobody_signs_in() {
+fn without_tokens_nobody_signs_in(front: &Path) {
     for tokens in [None, Some(""), Some("alice:short"), Some("alice")] {
-        let server = start(tokens);
+        let server = start_front(front, tokens);
         let (status, _) = request(server.addr, "GET", "/api/todos", &bearer("short"), "").unwrap();
         assert_eq!(status, 401, "{tokens:?}");
         let (status, _) = request(server.addr, "GET", "/api/todos", &bearer(ALICE), "").unwrap();

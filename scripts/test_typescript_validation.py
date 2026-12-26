@@ -16,8 +16,8 @@ SCRIPT = Path(__file__).with_name("typescript-validation.py")
 EXPECTED = [
     ["wasmkeep-server", "languages", "typescript"],
     ["wasmkeep-server", "languages", "typescript_starlingmonkey"],
-    ["wasmkeep-cli", "todo_front", "the_typescript_front_does_the_same"],
-    ["wasmkeep-cli", "todo_front", "the_typescript_front_on_starlingmonkey_does_the_same"],
+    ["wasmkeep-cli", "todo_front", "the_front_in_typescript"],
+    ["wasmkeep-cli", "todo_front", "the_front_in_typescript_on_starlingmonkey"],
     ["wasmkeep-cli", "new_project", "a_typescript_actor_builds_and_dev_serves_it"],
     ["wasmkeep-cli", "new_project", "a_typescript_actor_with_a_front_builds_and_dev_serves_it"],
 ]
