@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.21.0 (2026-12-26)
+
 - **Sharded maps (preview):** after a restore, `wasmkeep map check` finds an app's maps and says what each needs, and `wasmkeep map repair` holds, repairs and opens them again in one command.
 - A release carries the classes of a database kept by one actor, a counting tree and a big room (preview), ready to deploy with an app in any language. Those written in TypeScript are deprecated and go in 0.22.
 - Python, Go, C and Zig write an app's front, and are clients of that database; a client in any language brings its schema.
 - Files: a delete, or the end of a large write, from an event that was cut takes nothing from a later write of the file any more. A restart after a deploy compiles nothing again.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.21.0.md)
 
 ## 0.20.2 (2026-12-26)
 
@@ -171,15 +175,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.17.3.md)
 
-## 0.17.2 (2026-12-21)
-
-- **Breaking:** `wasmkeep inspect` writes its one-time link to a private file, no longer to the terminal.
-- Fixes to moves of actors that are cancelled, and to what a node remembers of nodes that left.
-
-[Full notes](docs/changelog/0.17.2.md)
-
 ## Older versions
 
+- [0.17.2](docs/changelog/0.17.2.md) (2026-12-21, breaking): `wasmkeep inspect` writes its one-time link to a private file, no longer to the terminal. Fixes to moves of actors that are cancelled, and to what a node remembers of nodes that left.
 - [0.17.1](docs/changelog/0.17.1.md) (2026-12-20, breaking): `serve --node-file` refuses the three trace flags. Move them to `[process]` in the node file before you upgrade. A move no longer leaves an actor on no node when its target starts to drain.
 - [0.17.0](docs/changelog/0.17.0.md) (2026-12-20, breaking): An app no longer sees the error text of a SQL or Redis server, which goes to the node's log. Match the error's code, or the first word of a Redis error. Repairing a sharded map after a restore no longer drops newer writes in several cases.
 - [0.16.1](docs/changelog/0.16.1.md) (2026-12-19, breaking): A query on the exact labels of the metric `wasmkeep_bucket_requests_total` must now sum over a new one, `family`. Go actors no longer run out of memory from the data they read. Rebuild them to get the fix.
