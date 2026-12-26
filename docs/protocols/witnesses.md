@@ -130,10 +130,10 @@ answer. A failed sync stops the store until the node starts again: it never answ
 5. When a segment is in the bucket, the owner tells the witness, which drops it.
    Nobody waits for this. One such call at a time for each actor: what lands meanwhile is
    told after it, and only the last, which stands for all before it. A node has at most 32
-   such calls to one witness under way. A landing waits 10 s for its turn, and is then left
-   to the next one of its tenure or to [the sweep](#when-a-store-forgets). It goes on after the level ended, also for a segment that the
-   witness never answered: it may hold it all the same, its answer late or lost, and it
-   would keep it for good. When the hold ends, the owner tells the last landing once
+   such calls to one witness under way. A landing waits for its turn as long as it takes; no
+   write and no end of a hold waits for it. Landings are told after the level ended, too,
+   also of a segment that the witness never answered: it may hold it all the same, its
+   answer late or lost, and it would keep it for good. When the hold ends, the owner tells the last landing once
    more, for the messages that were lost. What a witness is not told counts against
    what it may hold.
 

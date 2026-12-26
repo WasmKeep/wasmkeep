@@ -709,9 +709,6 @@ impl Telling {
 /// them one after the other anyway, and each takes a connection of its cluster port, which
 /// has 1,024 for all nodes ([`crate::fds::CLUSTER_CONNECTIONS`]).
 pub(super) const LANDINGS_AT_ONCE: usize = 32;
-/// How long a landing waits for its turn. After that it is not told: the next one of the
-/// tenure says as much and more, and what none tells is swept.
-pub(super) const LANDING_WAIT: Duration = Duration::from_secs(10);
 
 /// The turns of each witness, by its store: one for the apps of a node, as its port is.
 static LANDINGS: SyncMutex<Vec<(StoreId, std::sync::Weak<tokio::sync::Semaphore>)>> =
@@ -753,6 +750,13 @@ impl Teller {
 
     /// Tells what there is, until there is nothing. Waits for a turn first and looks then
     /// what to tell: what lands meanwhile is in it.
+    ///
+    /// The wait has no limit of its own, and needs none: whoever has a turn makes one call,
+    /// which ends within [`Patience::answer`], also if the witness is silent, gone or
+    /// replaced, or this node has stopped; and turns are given in the order asked. A
+    /// landing given up instead would be the last of an actor that writes no more, and its
+    /// witness would keep the bytes for hours (the sweep: an hour, then 16 tenures every
+    /// ten minutes).
     pub(super) async fn tell(
         mut self,
         calls: Arc<dyn WitnessCalls>,
@@ -760,15 +764,10 @@ impl Teller {
         generation: u64,
     ) {
         while let Some(of) = self.whose() {
-            let turn = tokio::time::timeout(LANDING_WAIT, landing_turns(of.store).acquire_owned());
-            let turn = turn.await.ok().and_then(Result::ok);
+            let _turn = landing_turns(of.store).acquire_owned().await;
             let Some((witness, txid)) = self.next() else {
                 return;
             };
-            if turn.is_none() {
-                tracing::debug!(witness = %witness.node.as_str(), "no turn to tell the witness a segment landed");
-                continue;
-            }
             let told = calls.landed(
                 witness,
                 actor.clone(),

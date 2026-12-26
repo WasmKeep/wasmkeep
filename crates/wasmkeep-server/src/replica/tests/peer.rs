@@ -409,26 +409,80 @@ async fn one_witness_is_told_of_so_many_landings_at_once_and_no_more() {
     assert_eq!(told.iter().filter(|at| **at == 9).count(), 1, "{told:?}");
 }
 
-/// The witness is silent and every turn is taken: a landing waits for its turn so long
-/// and no longer, is not told then, and the next one of the tenure is told as ever.
-#[tokio::test(start_paused = true)]
-async fn a_landing_without_a_turn_is_given_up() {
-    use crate::replica::peer::{LANDING_WAIT, LANDINGS_AT_ONCE, Telling, landing_turns};
-    let w = Witness::new();
-    let calls: Arc<dyn WitnessCalls> = Arc::new(Arc::clone(&w));
+/// Others have every turn, for longer than any call of theirs takes, and this actor writes
+/// nothing more: no later landing says what this one does. It stays due, and once it has
+/// its turn the witness has nothing left of the actor. With `ended` its hold is over
+/// before that, too.
+async fn a_landing_waits_for_its_turn(ended: bool) {
+    use crate::replica::peer::{LANDINGS_AT_ONCE, landing_turns};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
     let turns = landing_turns(witness_ref().store);
     let all = u32::try_from(LANDINGS_AT_ONCE).unwrap();
     let taken = turns.acquire_many(all).await.unwrap();
-    let telling: Arc<Telling> = Arc::default();
-    let begun = tokio::time::Instant::now();
-    let teller = telling.add(witness_ref(), 1).unwrap();
-    teller.tell(Arc::clone(&calls), "one".into(), 1).await;
-    assert_eq!(begun.elapsed().as_secs(), LANDING_WAIT.as_secs());
-    assert_eq!(w.landed_asked.load(SeqCst), 0);
+    let last = step(0, 64);
+    let shipped = tokio::time::timeout(PATIENCE, r.ship(&last)).await;
+    shipped.unwrap().unwrap();
+    assert!(r.drain_backlog(None).await.unwrap());
+    assert_eq!(wal_keys(&store).await.len(), 1);
+    let r = (!ended).then_some(r);
+    tokio::time::pause();
+    for _ in 0..60 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    assert_eq!(w.landed_asked.load(SeqCst), 0, "told without a turn");
+    assert!(w.held_bytes() > 0);
     drop(taken);
-    let teller = telling.add(witness_ref(), 2).expect("nobody is at work");
-    teller.tell(calls, "one".into(), 1).await;
-    assert_eq!(w.landed.lock().unwrap().as_slice(), [2]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while w.held_bytes() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the witness kept what the bucket has");
+    assert_eq!(w.landed.lock().unwrap().as_slice(), [1], "told once");
+    drop(r);
+}
+
+#[tokio::test]
+async fn a_landing_without_a_turn_stays_due() {
+    a_landing_waits_for_its_turn(false).await;
+}
+
+#[tokio::test]
+async fn the_last_landing_of_a_hold_stays_due_without_a_turn() {
+    a_landing_waits_for_its_turn(true).await;
+}
+
+/// The witness answers nobody and more landings wait than there are turns: each has its
+/// call, which ends after a second, and then no task is left. A witness that is gone or
+/// replaced is the same, only sooner. So the wait ends by itself, and never spins.
+#[tokio::test(start_paused = true)]
+async fn landings_to_a_silent_witness_come_to_an_end() {
+    use crate::replica::peer::{LANDINGS_AT_ONCE, Telling};
+    let w = Witness::new();
+    w.landed_silent.store(true, SeqCst);
+    let calls: Arc<dyn WitnessCalls> = Arc::new(Arc::clone(&w));
+    let actors = LANDINGS_AT_ONCE * 20;
+    let begun = tokio::time::Instant::now();
+    let told: Vec<_> = (0..actors)
+        .map(|n| {
+            let telling: Arc<Telling> = Arc::default();
+            let teller = telling.add(witness_ref(), 1).unwrap();
+            tokio::spawn(teller.tell(Arc::clone(&calls), format!("many/{n}"), 1))
+        })
+        .collect();
+    for one in told {
+        one.await.unwrap();
+    }
+    assert_eq!(
+        w.landed_asked.load(SeqCst) as usize,
+        actors,
+        "one call each"
+    );
+    assert_eq!(begun.elapsed().as_secs(), 20);
 }
 
 /// The bucket held still: writes are acknowledged at the witness's

@@ -60,6 +60,12 @@ what nearly every application needs; each starts with its design:
   mail through a provider), and answers read as a stream in every main language.
 - **Limits and usage per app.**
 - **A record of who changed what:** deploys, secrets, moves, deletes, restores.
+- **A shorter pause when a server dies.** Its actors answer again after 15 to about 21 s today; first a measurement of
+  where the seconds go.
+- **Durable writes of one busy actor that share an upload**
+  ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)).
+- **Scheduled jobs of an app** ("every night at 3"), beside an actor's alarms.
+- **HTTPS built in,** for a small setup without a proxy in front.
 - **A support promise for 1.x:** how long a version gets fixes.
 
 **When someone needs it,** and before or after 1.0: a kit for AI agents (today
@@ -158,8 +164,7 @@ not block the patch and maintenance batches above.
   region. Until then, keep a cluster near its bucket
   ([why](docs/deploy/three-nodes.md#one-region)).
 - **Other demand-led work:** additional client and guest languages,
-  native key-value or queue interfaces, vector search, cron triggers and
-  built-in TLS.
+  native key-value or queue interfaces, and vector search.
 - **M5, raw Linux workloads:** programs rather than components, behind
   the same routing and storage API.
 
