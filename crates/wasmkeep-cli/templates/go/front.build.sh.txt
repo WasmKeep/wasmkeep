@@ -1,0 +1,12 @@
+#!/bin/sh
+# Builds front.wasm, beside counter.wasm: `wasmkeep dev` and `wasmkeep deploy` run it.
+set -eu
+cd "$(dirname "$0")"
+
+# With TinyGo, as counter.wasm, but for the front's world.
+sdk=$(go list -m -f '{{.Dir}}' github.com/wasmkeep/wasmkeep/sdks/go)
+tinygo build -target=wasip2 -no-debug -opt=2 --wit-package "$sdk/wit" --wit-world front-tinygo -o ../front.wasm .
+
+# With standard Go (../build.sh says what it needs), put this in place of the last
+# command above.
+# GOFLAGS=-buildvcs=false componentize-go -d "$sdk/wit" -w wasmkeep:actor/front@0.2.0 --ignore-toml-files build -o ../front.wasm

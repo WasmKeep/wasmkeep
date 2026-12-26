@@ -246,7 +246,7 @@ Among them:
   MoonBit.
 - The client of a [big room](designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
   publishes and reads the history with the same bytes and errors. Not in D and MoonBit; the front that
-  lets browsers join is Rust or TypeScript.
+  lets browsers join is in Rust, TypeScript, Python or Go.
 - Who sent a request is the app's front, another actor by its address, or outside. What a client says of
   itself in the caller's header never counts: the node takes it away, and a value the node would not send
   is outside. Not in D and MoonBit.
