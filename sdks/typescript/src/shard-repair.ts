@@ -303,6 +303,11 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         const knows = !!tc;
         const serves = !!tv && tv.ranges.some(r => r.state === 'serving' && overlaps([r.lo, r.hi], s));
         const holds = !!tv && tv.ranges.some(r => overlaps([r.lo, r.hi], s));
+        // Nothing but rows that it keeps aside, from before the change. They keep the
+        // copy out until the operator has cleared them (blocked), and the source stays
+        // behind its fence until then: its rows may be the only good ones. One before
+        // 0.19 is cancelled: it would take its target's refusal for an end.
+        const blocked = v.marks && holds && !!tv && tv.ranges.every(r => r.state === 'aside' || !overlaps([r.lo, r.hi], s));
         // Ended there is a watermark (a drop sets it too): it shows the
         // target opened this op only while it serves the range.
         const opened = tc?.step === 'open' || (ended && serves);
@@ -356,10 +361,10 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                     break;
                 }
                 // Only onto a target that opened this op, or one the map
-                // names that knows it or holds nothing of the range (one
-                // serving it under another history refuses the copy:
-                // forgotten instead).
-                how = opened || (named && !ended && (knows || !holds)) ? 'commit' : serves ? forget
+                // names that knows it or holds nothing of the range but rows
+                // aside (one serving it under another history refuses the
+                // copy: forgotten instead).
+                how = opened || (named && !ended && (knows || !holds || blocked)) ? 'commit' : serves ? forget
                     // So is one whose range the map gives to a third shard: it
                     // was put back since, and refuses the commit.
                     : ungranted || behind || astray ? 'cancel'

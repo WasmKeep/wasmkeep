@@ -1277,7 +1277,7 @@ fn accepted_vectors() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 42);
+    assert_eq!(seen, 44);
 }
 /// Which shard has something that which other lacks.
 struct Differs(Vec<(u64, u64)>);

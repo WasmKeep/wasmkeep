@@ -389,6 +389,16 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
                 .any(|r| r.state == State::Serving && overlaps((r.lo, r.hi), span))
         });
         let holds = tv.is_some_and(|tv| tv.ranges.iter().any(|r| overlaps((r.lo, r.hi), span)));
+        // Nothing but rows that it keeps aside, from before the change. They keep the
+        // copy out until the operator has cleared them (`blocked`), and the source stays
+        // behind its fence until then: its rows may be the only good ones. One before
+        // 0.19 is cancelled: it would take its target's refusal for an end.
+        let blocked = v.marks
+            && holds
+            && tv.is_some_and(|tv| {
+                let mut over = tv.ranges.iter().filter(|r| overlaps((r.lo, r.hi), span));
+                over.all(|r| r.state == State::Aside)
+            });
         // Ended there is a watermark (a drop sets it too): it shows the
         // target opened this op only while it serves the range.
         let opened = tc.is_some_and(|tc| tc.step == "open") || (ended && serves);
@@ -454,9 +464,9 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             // commit (the target keeps the newest copy; a map put back then
             // has it moved back by the protocol).
             // Only onto a target that opened this op, or one the map names
-            // that knows it or holds nothing of the range (one serving it
-            // under another history refuses the copy: forgotten instead).
-            "closed" | "sealed" if opened || (named && !ended && (knows || !holds)) => {
+            // that knows it or holds nothing of the range but rows aside (one
+            // serving it under another history refuses the copy: forgotten instead).
+            "closed" | "sealed" if opened || (named && !ended && (knows || !holds || blocked)) => {
                 Some(Adopt::Commit)
             }
             "closed" | "sealed" if serves => Some(forget),

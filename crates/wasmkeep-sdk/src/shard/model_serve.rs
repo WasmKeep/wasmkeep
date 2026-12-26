@@ -3104,6 +3104,92 @@ fn a_source_that_only_lacks_rows_loses_none() {
     }
     assert!(ahead > 2);
 }
+/// A range went away in a split and comes back in a merge, and its first shard is put back
+/// to before the split: it keeps rows of the range from then, aside once the keeper
+/// answers. They are in the way of the merge, and the operator's to clear. Until that is
+/// done the source keeps the only good rows behind its fence, `check` says `blocked`, and
+/// nothing opens the range: not when the hold is lifted, nor if the keeper was put back
+/// too and knows nothing of the change. Then the merge ends.
+#[test]
+fn a_change_waits_for_the_rows_that_its_target_kept() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::Back);
+    let live = |f: &Frame| restored_with(small(), 7, f, &[]);
+    let fenced = |f: &&Frame| {
+        let row = live(f).change_row("kv/m.1");
+        let peer = |c: &change::ChangeRow| c.peer.as_deref() == Some("kv/m.0");
+        row.is_some_and(|c| peer(&c) && matches!(c.step, Step::Closed | Step::Sealed))
+    };
+    let had = |f: &&Frame| {
+        let ranges = node::ranges_in(&mut live(f).ctx("kv/m.0", true)).unwrap().0;
+        let over = |r: &crate::shard::Range| r.hi.is_none_or(|h| h > HALF);
+        ranges
+            .iter()
+            .any(|r| over(r) && r.state != crate::shard::State::Incoming)
+    };
+    let mut met = 0;
+    for now in film.frames.iter().filter(fenced) {
+        let map = live(now).map();
+        if map.entries.iter().any(|e| e.target != "kv/m.0") {
+            continue;
+        }
+        let before = film.frames.iter().take_while(|f| !std::ptr::eq(*f, now));
+        let then: Vec<_> = before.filter(had).step_by(7).collect();
+        for (then, keeper) in then.iter().flat_map(|f| [(*f, false), (*f, true)]) {
+            let mut back = vec![("kv/m.0", then)];
+            back.extend(keeper.then_some((KEEPER, then)));
+            let w = restored_with(small(), 7, now, &back);
+            let rows = w.held_by("kv/m.1");
+            let r = super::repairs::repair_once(&w).unwrap();
+            let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+            let steps = super::repairs::STEPS.with_borrow(Clone::clone);
+            let context = format!("keeper back {keeper}: {lines:?} after {steps:?}");
+            if all_served(&w) {
+                continue;
+            }
+            met += 1;
+            assert!(
+                lines.iter().any(|l| l.starts_with("blocked 0")),
+                "{context}"
+            );
+            assert!(!r.clean(), "{context}");
+            w.set_hold(None);
+            runs_all(&w, 80);
+            assert_eq!(w.held_by("kv/m.1"), rows, "{context}");
+            assert!(
+                w.change_row("kv/m.1").is_some() && !all_served(&w),
+                "{context}"
+            );
+            // Nor does its target split: it does not serve what the map gives it.
+            let mut b = Writer::default();
+            let kind = Kind::Split { at: HALF / 2 };
+            change::Ask {
+                lo: 0,
+                hi: None,
+                kind,
+            }
+            .encode(&mut b);
+            let ask = w.deliver(DRIVER, "kv/m.0", "start", &b.finish());
+            runs_all(&w, 80);
+            assert_eq!(ask.unwrap().0, 409, "{context}");
+            assert_eq!(w.held_by("kv/m.1"), rows, "{context}");
+            assert!(
+                w.change_row("kv/m.1").is_some() && !all_served(&w),
+                "{context}"
+            );
+            w.set_hold(Some("m"));
+            super::repairs::drops_aside(&w, 0, HALF);
+            w.set_hold(None);
+            runs_all(&w, 80);
+            assert!(all_served(&w), "{context}");
+            let end = w.held_by("kv/m.0");
+            let kept =
+                |(k, (_, v)): (&Vec<u8>, &(u64, Vec<u8>))| end.get(k).is_some_and(|e| e.1 == *v);
+            assert!(rows.iter().all(kept), "{context}");
+        }
+    }
+    assert!(met > 2, "{met}");
+}
 /// The directory alone is put back to before a split, and both shards have the same rows
 /// yet: no row differs. The repair would take the range from the shard that serves it by
 /// the later map, and a client's delete there would come undone. So it stops all the

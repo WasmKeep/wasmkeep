@@ -1183,7 +1183,8 @@ visit.
 With the Rust classes of 0.19 there are four lines more. `unconfirmed`: the keeper or its directory was put back, and no
 split or merge runs until a `repair` has confirmed it. `noted OP`: the map still notes a change that no shard is in; `repair` takes the
 note out. `blocked N OP`: shard `N` keeps rows aside over a range that a change is to bring it, and the change waits for
-them to go. `waits N RANGE`: a restored shard waits for the map's word; this one does not make the report unclean.
+them to go. Export them, clear them as the advice says, and lift the hold. Until then the shard that gives the range
+away keeps all its rows, mostly no shard serves the range, and other splits and merges can wait too. `waits N RANGE`: a restored shard waits for the map's word; this one does not make the report unclean.
 
 `Admin::repair(highest)` applies one rule: the directory decides who serves, rows travel only by the
 protocol, and nothing is deleted outside it.

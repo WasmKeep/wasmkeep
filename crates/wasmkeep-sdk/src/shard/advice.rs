@@ -364,7 +364,14 @@ impl<'a> Advisor<'a> {
                 let change = v.change.as_ref();
                 change.is_some_and(|c| c.source && c.op == Some(*op) && c.peer == me)
             });
-            let source = self.names.shard(source?.0);
+            let (source, v) = source?;
+            let source = self.names.shard(source);
+            let fenced = v.change.as_ref().is_some_and(|c| c.step != "copying");
+            let nobody = if fenced {
+                "no shard serves that range, and "
+            } else {
+                ""
+            };
             let hold = if held {
                 String::new()
             } else {
@@ -372,7 +379,7 @@ impl<'a> Advisor<'a> {
             };
             Some(format!(
                 "Change {op} brings {me} a range over which it keeps rows aside, and waits for \
-                 them to go. Those rows can hold writes that {source}, which brings the range, \
+                 them to go. Until then {nobody}other splits and merges of the map can wait too. Those rows can hold writes that {source}, which brings the range, \
                  does not have, if a restore took them from it. Next: export {me} (wasmkeep actor export), and keep the export. Then \
                  {hold}{}, which deletes them; lift the hold, and run check again. Once the \
                  change has ended, compare, and write again through the map each key that the \

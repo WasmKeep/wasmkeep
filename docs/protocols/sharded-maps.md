@@ -403,6 +403,7 @@ The partner is not told. It asks the keeper, a target once a minute.
 | The source, after the commit | A target with the sealed copy opens it, or has opened it, and ends the change. The source's rows go aside. If the target's copy is not whole, that goes aside too, and the range waits for the operator. |
 | The target, to before its first page | The copy starts again |
 | The target, to the middle of its copy | The same, but the half copy is aside, and in the way until the operator clears it: `check` says `blocked`. This holds until the source begins to clean, also after the commit: it is fenced then, and has every row. |
+| The target, to before an earlier change took the range from it | Its rows from then go aside, and are in the way until the operator clears them: `blocked`. The source stays fenced and has every row, also if the keeper was put back too. A source before 0.19 is cancelled instead, and both copies are aside. |
 | The target, to a moment when it had opened | It tells its source so, and the change ends. Whether it serves is another question, which it asks the map. |
 | The target, to before it opened, after the source began to clean | **The operator's.** Some rows are only in the target's history. The source keeps what it still has. `check` says `lost` or `stale`, and `repair` refuses. |
 

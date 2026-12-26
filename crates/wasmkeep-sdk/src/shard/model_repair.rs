@@ -472,21 +472,10 @@ impl World {
             );
         }
     }
-    /// Whether that target has a row that is newer than the source's, or another; or kept
-    /// rows of the range from before the change, which a restored shard sets aside once the
-    /// keeper answers, and which no change writes over: the operator's to clear, and both
-    /// copies are in the advice.
+    /// Whether that target has a row that is newer than the source's, or another.
     fn is_ahead(&self, (lo, hi, source, target): &(u64, Option<u64>, u64, u64)) -> bool {
         let theirs = self.held_by(&shard(*source));
-        let ranges = node::ranges_in(&mut self.ctx(&shard(*target), true))
-            .unwrap()
-            .0;
-        let kept = ranges.iter().any(|r| {
-            r.state != State::Incoming
-                && r.hi.is_none_or(|h| *lo < h)
-                && hi.is_none_or(|h| r.lo < h)
-        });
-        kept || self.held_by(&shard(*target)).iter().any(|(k, (v, value))| {
+        self.held_by(&shard(*target)).iter().any(|(k, (v, value))| {
             let p = directory::point(k);
             let there = theirs.get(k);
             *lo <= p
@@ -1156,6 +1145,31 @@ fn both_serving_leaves_one_serving_and_one_aside() {
     lifted(&w, &c, "both serving");
 }
 
+/// The operator deletes the rows that shard `n` keeps aside from `lo` on, as
+/// `Admin::clear_aside` does it.
+pub(super) fn drops_aside(w: &World, n: u64, lo: u64) {
+    use crate::shard::auto::{self, AsideHow};
+    let names = Names::new("kv", "m");
+    for _ in 0..50 {
+        let report = w.report(Some(SHARDS - 1));
+        let rows = report.lines.iter().find_map(|l| match l {
+            Line::Aside {
+                shard, lo: a, rows, ..
+            } if (*shard, *a) == (n, lo) => *rows,
+            _ => None,
+        });
+        let Some(rows) = rows else { return };
+        let of = report.shards[n as usize].as_ref().unwrap();
+        let of = of.incarnation.clone().unwrap_or_default();
+        let how = AsideHow::Drop { rows, of };
+        let (hi, how) = crate::shard::aside_decision(&names, &report, n, lo, how).unwrap();
+        let servers = auto::servers(&report, n, lo, hi);
+        let body = auto::encode_aside(lo, hi, &how, SHARDS - 1, &servers);
+        let (status, answer) = w.deliver(DRIVER, &shard(n), "aside", &body).unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
+    }
+    panic!("the rows aside are still there");
+}
 /// The operator's drop of an `aside` range holds to the count they looked
 /// at: with more rows by now it is refused and nothing is deleted; with
 /// fewer, as a drop that stopped after its first page leaves, the same call
