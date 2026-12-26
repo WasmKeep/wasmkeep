@@ -2,8 +2,9 @@
 //! FRONT --actor todos=... --front-env ...`. Requests through the front
 //! reach the `todos` actor with the front's caller value; the actor refuses
 //! everyone else, a client posing as the front included. The fronts in
-//! TypeScript (examples/ts-todo-front, on QuickJS and on StarlingMonkey) and in
-//! Python (examples/py-todo-front) are asked the same when they are built
+//! TypeScript (examples/ts-todo-front, on QuickJS and on StarlingMonkey), in Python
+//! (examples/py-todo-front) and in Go (examples/go-todo-front, on TinyGo and on
+//! standard Go) are asked the same when they are built
 //! (`scripts/languages.sh`), and must be with `WASMKEEP_REQUIRE_LANGS=1`. A front in
 //! another language joins them here.
 #![cfg(unix)]
@@ -117,8 +118,16 @@ fn request(
     let mut raw = String::new();
     s.read_to_string(&mut raw).ok()?;
     let status = raw.split_whitespace().nth(1)?.parse().ok()?;
-    let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-    Some((status, dechunk(body)))
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        dechunk(body)
+    } else {
+        body.to_owned()
+    };
+    Some((status, body))
 }
 
 /// The status of a POST whose body is sent in `chunks`, without a length.
@@ -195,6 +204,21 @@ fn the_front_in_typescript_on_starlingmonkey() {
 #[test]
 fn the_front_in_python() {
     if let Some(front) = built("py-todo-front/front.wasm") {
+        does_it_all(&front);
+    }
+}
+
+#[test]
+fn the_front_in_go() {
+    if let Some(front) = built("go-todo-front/front.wasm") {
+        does_it_all(&front);
+    }
+}
+
+/// The same source on standard Go.
+#[test]
+fn the_front_in_standard_go() {
+    if let Some(front) = built("go-todo-front/front-std.wasm") {
         does_it_all(&front);
     }
 }

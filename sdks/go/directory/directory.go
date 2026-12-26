@@ -147,6 +147,11 @@ func (c *Client) Lookup(p uint64) (Entry, uint64, error) {
 	if err != nil {
 		return Entry{}, 0, err
 	}
+	return DecodeLookupReply(body)
+}
+
+// DecodeLookupReply is the entry of a lookup's answer, and the map's version.
+func DecodeLookupReply(body []byte) (Entry, uint64, error) {
 	r := wire.NewReader(body)
 	version, ok := r.U64()
 	if !ok {

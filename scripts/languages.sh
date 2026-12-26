@@ -11,7 +11,7 @@
 #      MoonBit, C#);
 #   4. the counter contract, the chat suite, jobs, workflows, outbound
 #      fetch and the database pattern against every language, the todo
-#      front in Rust, TypeScript and Python, and every project `wasmkeep new`
+#      front in Rust, TypeScript, Python and Go, and every project `wasmkeep new`
 #      writes, with WASMKEEP_REQUIRE_LANGS=1: a component that is
 #      missing fails instead of being skipped.
 # It installs no toolchain (see `scripts/doctor.sh --full`), except that it
@@ -158,6 +158,8 @@ echo '-- crates/wasmkeep-server/tests/guests/py-front'
 crates/wasmkeep-server/tests/guests/py-front/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-fetch'
 crates/wasmkeep-server/tests/guests/go-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/go-front'
+crates/wasmkeep-server/tests/guests/go-front/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-patterns'
 crates/wasmkeep-server/tests/guests/go-patterns/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/ts-fetch'
@@ -177,6 +179,9 @@ if command -v "${COMPONENTIZE_GO:-componentize-go}" >/dev/null 2>&1; then
   done
   echo '-- crates/wasmkeep-server/tests/guests/go-fetch (standard Go)'
   crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh
+  echo '-- crates/wasmkeep-server/tests/guests/go-front, examples/go-todo-front (standard Go)'
+  crates/wasmkeep-server/tests/guests/go-front/build-std.sh
+  examples/go-todo-front/build-std.sh
   echo '-- crates/wasmkeep-server/tests/guests/go-patterns (standard Go)'
   crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
 else
@@ -230,7 +235,7 @@ echo '-- the connectors from every language (WASMKEEP_TEST_POSTGRES_URL, _MYSQL_
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test connect_langs -E "$tests" "${threads[@]}"
 echo '-- the TypeScript aggregation tree against the default CPU budget'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
-echo '-- the todo front, in Rust, TypeScript and Python, and the projects wasmkeep new writes (four languages)'
+echo '-- the todo front, in Rust, TypeScript, Python and Go, and the projects wasmkeep new writes (four languages)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
 echo '-- a sharded map whose shards are TypeScript, repaired with the Rust SDK'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test shard_restored -E 'test(/^typescript_/)' "${threads[@]}"

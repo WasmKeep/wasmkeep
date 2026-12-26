@@ -57,15 +57,31 @@ func (r *Request) Body() []byte {
 // error if the body broke off before its end (the client went away, or
 // the host reported the body's completion as failed). Never a part of
 // the body; a failed read stays failed.
-func (r *Request) ReadBody() ([]byte, error) {
+func (r *Request) ReadBody() ([]byte, error) { return r.readBody(-1) }
+
+// ErrBodyTooLarge is a request body that is longer than the limit given to
+// [Request.ReadBodyUpTo].
+var ErrBodyTooLarge = errors.New("the request body is too large")
+
+// ReadBodyUpTo is the request body, or nil and [ErrBodyTooLarge] when it is longer
+// than limit bytes: at most limit+1 are read, whatever Content-Length says or
+// however the client chunks it, so check a size this way rather than after reading
+// it all. A body that was found too large is gone: any later read says so too.
+func (r *Request) ReadBodyUpTo(limit int) ([]byte, error) { return r.readBody(max(limit, 0)) }
+
+// readBody reads up to limit bytes; all of them if it is negative.
+func (r *Request) readBody(limit int) ([]byte, error) {
 	if !r.bodyRead {
 		r.bodyRead = true
 		if r.src != nil {
-			r.body, r.bodyErr = r.src.read()
+			r.body, r.bodyErr = r.src.read(limit)
 		}
 	}
 	if r.bodyErr != nil {
 		return nil, r.bodyErr
+	}
+	if limit >= 0 && len(r.body) > limit {
+		return nil, ErrBodyTooLarge
 	}
 	return r.body, nil
 }
@@ -113,8 +129,9 @@ func (r Response) WithHeader(name, value string) Response {
 // bodySource is where a live request's body comes from: the host's
 // incoming request, in the bindings the package is built with.
 type bodySource interface {
-	// read reads the whole body: nil and errIncomplete if it broke off.
-	read() ([]byte, error)
+	// read reads the whole body: nil and errIncomplete if it broke off, or
+	// ErrBodyTooLarge once it is longer than limit (negative: none).
+	read(limit int) ([]byte, error)
 	// release drops the request.
 	release()
 }

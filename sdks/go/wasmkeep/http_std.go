@@ -49,8 +49,9 @@ type incomingRequest struct{ handle *http.IncomingRequest }
 func (s incomingRequest) release() { s.handle.Drop() }
 
 // read reads the request's whole body: nil and errIncomplete if it broke
-// off, whether its stream failed or its trailers report an error.
-func (s incomingRequest) read() ([]byte, error) {
+// off, whether its stream failed or its trailers report an error; ErrBodyTooLarge
+// if it is longer than limit (negative: no limit), read no further.
+func (s incomingRequest) read(limit int) ([]byte, error) {
 	consumed := s.handle.Consume()
 	if consumed.IsErr() {
 		return nil, errIncomplete
@@ -65,7 +66,15 @@ func (s incomingRequest) read() ([]byte, error) {
 	out := []byte{}
 	var err error
 	for {
-		chunk := stream.BlockingRead(65536)
+		if limit >= 0 && len(out) > limit {
+			err = ErrBodyTooLarge
+			break
+		}
+		most := uint64(65536)
+		if limit >= 0 {
+			most = min(most, uint64(limit+1-len(out)))
+		}
+		chunk := stream.BlockingRead(most)
 		if chunk.IsErr() {
 			// closed is the stream's end; a failure's handle is released,
 			// or the host keeps it.

@@ -138,10 +138,11 @@ line at the release's version; it fails while the line still names
 | `SetAlarm(ms)`, `GetAlarm()`, `ClearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `CallMany([]ActorCall)` | Several calls at once, at most 16: a `CallResult` (`Response`, `Err`) for each, in order |
 | `Call(address, CallRequest{...})` | Calls another actor (`class/name`); a `Response`, or a `*call.Error` when there was no answer |
+| `Actors` | The `call.Actors` that calls several at once, which `kv.NewMap` and `room.Client.WithActors` take |
 | `Caller` | The `call.Caller` the `kv`, `queue`, `workflow`, `directory` and `shard` clients take |
 | `HeaderCaller` | The `call.HeaderCaller` the `aggregate` client takes: `Caller` with the answer's headers |
 | `Send`, `SendBinary`, `Broadcast`, `BroadcastBinary`, `Close`, `Connections` | WebSockets; `Send` returns a `*SendError` (`unknown-connection`, `backpressure`) |
-| `Request` | `Method`, `Path` (with the query), `Headers`; `Header(name)`, `LookupHeader`, `Body()`, `Text()`, `ReadBody()` |
+| `Request` | `Method`, `Path` (with the query), `Headers`; `Header(name)`, `LookupHeader`, `Body()`, `Text()`, `ReadBody()`, and `ReadBodyUpTo(limit)`, which reads no further than a byte past the limit (`ErrBodyTooLarge`) |
 | `req.Caller()` | Who sent the request: `FromFront` (the app's front), `FromActor` (another actor, with its `Address`) or `FromOutside` (a client). A client cannot forge it: `if from, _ := req.Caller(); from != wasmkeep.FromFront { return wasmkeep.Text(403, "forbidden\n") }` |
 | `req.Host()`, `req.Scheme()`, `Unavailable(err)` | The request's authority, or `""`; `"https"` or `"http"`; and the answer to a call that failed: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
 | `Text(status, body)`, `Bytes(status, type, body)`, `JSON(status, json)`, `Response{...}` | Responses; `.WithHeader(name, value)` adds one |
@@ -166,6 +167,53 @@ and `Text()` panic on failure, so use `ReadBody()` to answer it yourself
 
 A panic in a hook traps the instance: the event fails, as an error does.
 The full documentation is in the package comments (`go doc ./wasmkeep`).
+
+## Writing a front
+
+A front is an app's stateless component
+([ADR 0023](../../docs/adr/0023-the-front.md)): it gets every request outside
+`/actor/` and `/_wasmkeep/`, routes, signs users in, and calls the app's actors as an
+inside caller, so their classes can be `internal`. It is `ServeFront` in the place of
+`Serve`, and is built for the front's world:
+
+```go
+func init() {
+	wasmkeep.ServeFront(wasmkeep.Front{Fetch: func(req *wasmkeep.Request) wasmkeep.Response {
+		user := signedIn(req) // your own check
+		if user == "" {
+			return wasmkeep.Text(401, "sign in\n")
+		}
+		if req.IsWebSocket() {
+			return wasmkeep.HandOff("room", "lobby", "/ws?user="+user)
+		}
+		r, err := wasmkeep.Call("todos/"+user, wasmkeep.CallRequest{Path: "/"})
+		if err != nil {
+			return wasmkeep.Unavailable(err)
+		}
+		return wasmkeep.Text(200, string(r.Body))
+	}})
+}
+```
+
+```bash
+SDK=$(go list -m -f '{{.Dir}}' github.com/wasmkeep/wasmkeep/sdks/go)
+tinygo build -target=wasip2 -no-debug -opt=2 --wit-package "$SDK/wit" --wit-world front-tinygo -o front.wasm .
+# or with standard Go
+componentize-go -d "$SDK/wit" -w wasmkeep:actor/front@0.2.0 --ignore-toml-files build -o front.wasm
+wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
+```
+
+| Function | |
+| --- | --- |
+| `req.IsWebSocket()`, `HandOff(class, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
+| `req.IsChannelHandshake()`, `AcceptChannels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
+| `req.IsChannel()` | One channel of it, to `HandOff` or refuse. `IsWebSocket` is false for it |
+| `room.Client.Join(directory, client, after)` | The `Edge` of a big room that has a client, for `HandOff` |
+
+A front has every client of the module, `Fetch`, `Env` and what reads a request. Each
+request gets a new instance, so it has no database, alarm or WebSockets of its own:
+a front that calls `Exec`, `SetAlarm` or `Send` does not build.
+[`examples/go-todo-front`](../../examples/go-todo-front) is a whole one.
 
 ## Several outbound requests at once
 

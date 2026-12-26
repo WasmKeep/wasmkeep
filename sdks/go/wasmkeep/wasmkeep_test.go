@@ -121,8 +121,8 @@ func TestRequest(t *testing.T) {
 // brokenBody is a request body that broke off after a part of it.
 type brokenBody struct{}
 
-func (brokenBody) read() ([]byte, error) { return []byte("partial"), errIncomplete }
-func (brokenBody) release()              {}
+func (brokenBody) read(int) ([]byte, error) { return []byte("partial"), errIncomplete }
+func (brokenBody) release()                 {}
 
 func TestBrokenBodyIsNeverPartial(t *testing.T) {
 	r := &Request{Method: "POST", Path: "/", src: brokenBody{}}

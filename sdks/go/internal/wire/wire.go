@@ -113,3 +113,20 @@ func Lossy(body []byte) string {
 	}
 	return strings.TrimSpace(b.String())
 }
+
+// EncodeName percent-encodes every byte but ASCII letters, digits and `-._~`, as
+// the node encodes an actor's name in `x-wasmkeep-caller`.
+func EncodeName(name string) string {
+	const digits = "0123456789ABCDEF"
+	out := make([]byte, 0, len(name))
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9', c == '-', c == '.', c == '_', c == '~':
+			out = append(out, c)
+		default:
+			out = append(out, '%', digits[c>>4], digits[c&15])
+		}
+	}
+	return string(out)
+}

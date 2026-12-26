@@ -25,6 +25,13 @@ world actor-tinygo {
     import wasi:filesystem/types@0.2.12;
     import wasi:filesystem/preopens@0.2.12;
 }
+
+/// The front's world plus the same.
+world front-tinygo {
+    include front;
+    import wasi:filesystem/types@0.2.12;
+    import wasi:filesystem/preopens@0.2.12;
+}
 '''
 
 
