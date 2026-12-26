@@ -34,6 +34,9 @@
 
 ### Changed
 
+- **A restart after a deploy compiles nothing again.** A node that took a new version over while it ran kept the compiled
+  components in memory only, so its next start compiled them once more: seconds for one that carries a JavaScript
+  or Python engine, for each app. They go into `--cache-dir` now, and a deploy compiles only the components that it changes.
 - **A node's own `--env`, or a secret, no longer takes a deployed `WASMKEEP_SHARD_HOLD` away:** it can only hold more maps.
   One node without the hold served what the others did not, also in the middle of a repair. The new server is enough.
 - **The operator of a map says what to add when `OPERATOR_CALLERS` leaves its caller out:** the name of the class, `_front`

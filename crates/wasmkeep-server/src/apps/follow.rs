@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use wasmkeep_cluster::app_changed::ChangeWatch;
 use wasmkeep_cluster::restore_fence::{marker_matches, start_allowed};
-use wasmkeep_runtime::Runtime;
 
 use super::{AppRef, DeployError, RECREATED, RECREATED_LOCAL, Version, VersionFront, error_chain};
 use crate::ActorService;
@@ -428,9 +427,14 @@ impl AppRef {
         // would hold back events and lease renewals queued behind it. This
         // follower waits for it, so the swap still comes after it.
         let runtime = service.runtime().clone();
+        let cache = service.component_cache().cloned();
+        let compile = move |wasm: &[u8]| match &cache {
+            Some(cache) => cache.get_or_compile(wasm),
+            None => runtime.compile(wasm),
+        };
         let app = self.name();
         let (compiled, front) =
-            tokio::task::spawn_blocking(move || compile_version(&runtime, &app, classes, front))
+            tokio::task::spawn_blocking(move || compile_version(&compile, &app, classes, front))
                 .await
                 .map_err(|e| DeployError::Bucket(format!("compiling the version: {e}")))??;
         service
@@ -471,7 +475,7 @@ impl AppRef {
     reason = "the classes as `apply_deployed` takes them"
 )]
 fn compile_version(
-    runtime: &Runtime,
+    compile: &dyn Fn(&[u8]) -> Result<wasmtime::component::Component, wasmkeep_runtime::Error>,
     app: &str,
     classes: Vec<(String, Vec<u8>)>,
     front: Option<VersionFront>,
@@ -485,16 +489,13 @@ fn compile_version(
     slow_compile::wait(app);
     let mut compiled = Vec::with_capacity(classes.len());
     for (name, bytes) in classes {
-        let component = runtime
-            .compile(&bytes)
-            .map_err(|e| DeployError::Invalid(name.clone(), format!("{e:#}")))?;
+        let component =
+            compile(&bytes).map_err(|e| DeployError::Invalid(name.clone(), format!("{e:#}")))?;
         compiled.push((name, component, bytes));
     }
     let front = match front {
         Some(f) => Some(crate::front::DeployedFront {
-            component: runtime
-                .compile(&f.wasm)
-                .map_err(|e| DeployError::Front(format!("{e:#}")))?,
+            component: compile(&f.wasm).map_err(|e| DeployError::Front(format!("{e:#}")))?,
             config: f.config,
             requires: f.requires,
         }),
