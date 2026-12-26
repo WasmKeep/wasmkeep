@@ -6,8 +6,8 @@
 //   node scripts/browser-test.mjs chrome|firefox
 //
 // Needs both examples built (npm run build), with `big-room.wasm` and `directory.wasm` in each
-// (or built from here: examples/patterns/big-room and examples/sharded-kv/directory), and the
-// server (target/debug/wasmkeep, or WASMKEEP_BIN). The browser and its driver are the machine's:
+// (or built from here: examples/patterns/big-room and examples/sharded-kv/directory, or among the
+// guests in WASMKEEP_TEST_GUESTS), and the server (target/debug/wasmkeep, or WASMKEEP_BIN). The browser and its driver are the machine's:
 // chromedriver or geckodriver on PATH, or in CHROMEWEBDRIVER or GECKOWEBDRIVER.
 import { spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
@@ -85,13 +85,17 @@ let driver;
 async function openDriver() {
   const at = await port(), name = browser === 'chrome' ? 'chromedriver' : 'geckodriver';
   const own = join(process.env[browser === 'chrome' ? 'CHROMEWEBDRIVER' : 'GECKOWEBDRIVER'] ?? '', name);
-  start(existsSync(own) ? own : name, [browser === 'chrome' ? `--port=${at}` : `--port=${at}`], join(work, 'driver.log'));
+  start(existsSync(own) ? own : name, [`--port=${at}`], join(work, 'driver.log'));
   driver = `http://127.0.0.1:${at}`;
   await until(`${name} answers`, async () => (await (await fetch(`${driver}/status`)).json()).value.ready);
 }
-for (const app of ['react-todos', 'ts-big-room'])
-  for (const [file, from] of [['big-room.wasm', 'examples/patterns/big-room/target/wasm32-wasip2/release/patterns_big_room.wasm'], ['directory.wasm', 'examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm']])
-    if (existsSync(join(root, from))) copyFileSync(join(root, from), join(root, 'examples', app, file));
+// The room's classes, from the prebuilt guests of the tests, or from here.
+const built = process.env.WASMKEEP_TEST_GUESTS;
+for (const [file, dir, name] of [['big-room.wasm', 'examples/patterns/big-room', 'patterns_big_room'], ['directory.wasm', 'examples/sharded-kv/directory', 'sharded_kv_directory']]) {
+  const from = [built && join(built, `${name}.wasm`), join(root, dir, `target/wasm32-wasip2/release/${name}.wasm`)].find(path => path && existsSync(path));
+  for (const app of ['react-todos', 'ts-big-room'])
+    if (from) copyFileSync(from, join(root, 'examples', app, file));
+}
 
 /** What a change of one page does in another, through a node's death and a frozen page. */
 async function todos() {

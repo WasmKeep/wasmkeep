@@ -177,6 +177,35 @@ jobs:
         working-directory: sdks/typescript
       - run: ./scripts/test-tutorials.sh
 
+  # The page's half of a big room in the runner's own Firefox. Chrome's run is in ci.yml.
+  firefox:
+    name: live data in a page, in Firefox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: firefox
+          workspaces: |
+            .
+            examples/patterns/big-room
+            examples/sharded-kv/directory
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+      - name: Build the server, the room's classes and the examples
+        run: |
+          cargo build -p wasmkeep-cli --locked
+          for dir in examples/patterns/big-room examples/sharded-kv/directory; do
+            (cd "$dir" && cargo build --release --target wasm32-wasip2 --locked)
+          done
+          (cd sdks/typescript && npm ci)
+          for dir in examples/ts-big-room examples/react-todos; do
+            (cd "$dir" && npm ci && npm run build)
+          done
+      - run: node scripts/browser-test.mjs firefox
+
   # An app that a released version made, and what this commit does with it: it
   # refuses one from before 0.19 without a write, restores its backup, and
   # starts it once it was finalized on 0.19 (ADR 0043, the oldest floor).

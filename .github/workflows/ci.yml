@@ -1346,6 +1346,11 @@ jobs:
           (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
+      # The runner's own Chrome and its driver (CHROMEWEBDRIVER). Firefox: nightly.yml.
+      - name: live data in a page, in Chrome
+        run: |
+          cargo build -p wasmkeep-cli --locked
+          node scripts/browser-test.mjs chrome
       - name: a sharded map, a counting tree and a database whose classes are those of released TypeScript SDKs, moved to the Rust ones
         run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --test db_component --test aggregate --locked --no-fail-fast -E 'not binary(aggregate) | test(/^typescript_/)'
       # Alone, after the others: its fuel tests run events of up to 10 s.
