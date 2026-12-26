@@ -938,7 +938,7 @@ are still held. Exit code 0: all are clean and open; 2: one is not.
   map yourself before it runs again. It takes that hold for its own, and lifts it once the map is clean.
 - **It needs** the map's operator deployed with the app, and every node at 0.21 or later. With `OPERATOR_CALLERS` set, add
   `_command` to it. A node that is silent, and not known to have stopped, keeps it waiting: it could still run an actor
-  without the hold. Its first lines name that node, and the command to type once you know that the node is gone
+  without the hold. Another live node mostly fences it within seconds. Its first lines name that node, and the command to type once you know that the node is gone
   (`wasmkeep cluster fence NODE`). Or start it again.
 - **After a restore of the whole app** run it before you start the nodes. It holds the maps, says when to start them, and
   goes on by itself.

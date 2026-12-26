@@ -4175,6 +4175,55 @@ fn a_source_that_forgets_its_change_serves_only_once_its_commit_is_shut_out() {
     }
     assert!(met > 1, "{met}");
 }
+/// The same past the commit, with the map put back to before it: the source has asked for
+/// its commit again, and that call is on its way while a repair cancels the change.
+#[test]
+fn a_commit_made_again_is_shut_out_before_the_target_drops_its_copy() {
+    use crate::shard::repair::{Adopt, encode_step};
+    WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
+    let film = film(700, Second::None);
+    let mut met = 0;
+    for f in &film.frames {
+        let w = live(f);
+        let row = w.change_row("kv/m.0");
+        let keeper = w.report(Some(SHARDS - 1)).keeper.and_then(|k| k.current);
+        let Some(row) = row.filter(|c| c.step == Step::Sealed) else {
+            continue;
+        };
+        if keeper.is_none_or(|g| g.state != "granted") {
+            continue;
+        }
+        met += 1;
+        // Just before the commit, the map is the one that a restore gives after it: the
+        // source and the keeper know that it was made.
+        let made = "UPDATE wasmkeep_shard_change SET step = 'committed', version = 2";
+        w.ctx("kv/m.0", true).exec(made, &[]).unwrap();
+        let made = "UPDATE wasmkeep_shard_grants SET state = 'committed', version = 2 WHERE state = 'granted'";
+        w.ctx(KEEPER, true).exec(made, &[]).unwrap();
+        let late = {
+            let q = "SELECT change FROM wasmkeep_shard_grants WHERE state = 'committed'";
+            let rows = w.ctx(KEEPER, true).query(q, &[]).unwrap();
+            let bytes = node::blob(rows[0].first()).unwrap();
+            crate::shard::keeper::decode_change(&bytes).unwrap()
+        };
+        w.set_hold(Some("m"));
+        let step = RepairStep::Adopt {
+            shard: 0,
+            op: row.op.unwrap(),
+            how: Adopt::Cancel,
+            version: w.map().version,
+        };
+        let body = encode_step(&step).unwrap();
+        let (status, _) = w.deliver(DRIVER, "kv/m.0", "repair", &body).unwrap();
+        assert_eq!(status, 200);
+        w.late_dir(&late);
+        assert_eq!(w.map().entries.len(), 1, "the late call changed the map");
+        w.set_hold(None);
+        runs_all(&w, 100);
+        assert!(all_served(&w));
+    }
+    assert!(met > 0, "{met}");
+}
 /// The same, and the commit lands at any moment of the repair, not only at its end; and
 /// the directory is slow at any one of its answers. The range has a server in the end, with
 /// the rows of all.

@@ -1420,13 +1420,16 @@ mod node_side {
                     Phase::Committed | Phase::Cleaning | Phase::Finishing | Phase::Cancelling
                 );
                 match how {
-                    // It has deleted nothing yet. On the map's word alone, asked now.
-                    Adopt::Cancel if c.step == Phase::Committed => match ask(env, c.lo, c.hi)? {
-                        Says::Mine(_) => cancel_closed(env, &mut c, now, "repair")?,
-                        Says::Unknown | Says::Pending { .. } => return reply(503, NO_KEEPER),
-                        // Another's: it goes on as it was.
-                        Says::Part(_) | Says::Others(_) => return flushed(env, "adopted"),
-                    },
+                    // It has deleted nothing yet. On the map's word alone, asked now; a
+                    // commit made again since the map was put back is shut out first.
+                    Adopt::Cancel if c.step == Phase::Committed => {
+                        match ask_for_repair(env, (c.lo, c.hi), c.op)?.0 {
+                            Says::Mine(_) => cancel_closed(env, &mut c, now, "repair")?,
+                            Says::Unknown | Says::Pending { .. } => return reply(503, NO_KEEPER),
+                            // Another's: it goes on as it was.
+                            Says::Part(_) | Says::Others(_) => return flushed(env, "adopted"),
+                        }
+                    }
                     _ if after => {}
                     Adopt::Commit if matches!(c.step, Phase::Closed | Phase::Sealed) => {
                         // Fenced, the map names the target: on from the

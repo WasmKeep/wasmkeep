@@ -28,6 +28,9 @@
 
 ### Fixed
 
+- **A `repair` of a sharded map that cancels a change past its commit,** since the map was put back, first has the directory
+  shut out a commit that was made again and is still on its way (Rust SDK). It could arrive after the target had dropped its
+  copy, and nobody served the range then. Build the shards' class with this version.
 - **A `repair` soon after the hold leaves no range of a sharded map without a server** (shards built with the Rust SDK
   of 0.20). A repair can have a shard cancel a change and serve its range again. If the call that makes the change in
   the map was still on its way, it arrived afterwards, and the map named a shard that does not serve the range. No row was lost,
