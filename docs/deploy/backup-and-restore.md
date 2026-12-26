@@ -962,6 +962,18 @@ keeper says: its `check` can be clean although a part was put back, and its `rep
    rule (the example's `POST admin/check?highest=7` prints both). The advice says what to do
    next, as calls and commands to copy. For about 31 s a restored part answers nobody:
    `check` says `silent 3`, `no-keeper` or `no-map`. Run it again.
+   **From the command line, for every map of the app** (from 0.21), with nothing of your own to deploy:
+
+   ```bash
+   wasmkeep map check acme/shop --bucket s3://live/prod
+   # Found kv/users, highest shard number 7, directory directory/shard:users
+   # kv/users: NOT CLEAN
+   #   unconfirmed
+   #   ... what to do next
+   ```
+
+   It finds the maps and their highest shard numbers in the bucket (so step 3 is part of it), and a node calls the
+   operator of each. It changes no map. Exit code 0: all are clean; 2: one is not, or could not be checked.
 5. **Do what the advice says, and run `check` again, until it says "Clean. Next: lift the hold".**
    Mostly that is one `operator.repair(7)` (the example's `POST admin/repair?highest=7`), or nothing at all.
    The operator must be deployed:

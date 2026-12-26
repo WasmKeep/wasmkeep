@@ -26,10 +26,10 @@ const TOGETHER: usize = 16;
 type Store = std::sync::Arc<dyn ObjectStore>;
 
 /// The app's history, and what opens it.
-struct Bucket<'a> {
-    store: &'a Store,
-    root: &'a StateRoot,
-    opener: Opener,
+pub(crate) struct Bucket<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) root: &'a StateRoot,
+    pub(crate) opener: Opener,
 }
 
 /// An actor that others are found by.
@@ -162,16 +162,28 @@ impl Bucket<'_> {
         Ok(None)
     }
 
-    /// The actors named as the shards of the map `keeper`.
-    async fn shards(&self, keeper: &ActorAddress) -> anyhow::Result<Vec<String>> {
-        let class = format!("{}/", self.root.bucket_key(Family::History, keeper.class()));
-        let folder = format!("{}/", Key::from(class.as_str()));
+    /// The actors named as the shards of the map `keeper`, by their numbers.
+    pub(crate) async fn shards(&self, keeper: &ActorAddress) -> anyhow::Result<Vec<String>> {
         // `MAP.` and all that begins with it is one stretch of the listing.
-        let first = wasmkeep_storage::encode_segment(&format!("{}.", keeper.name()));
+        let names = self
+            .names_from(keeper.class(), &format!("{}.", keeper.name()))
+            .await?;
+        let shards = crate::actor_list::shards_of(&names, keeper.name()).0;
+        let shards = shards.into_iter();
+        Ok(shards
+            .map(|(_, shard)| format!("{}/{shard}", keeper.class()))
+            .collect())
+    }
+
+    /// The names of the class's actors that begin with `start`.
+    pub(crate) async fn names_from(&self, class: &str, start: &str) -> anyhow::Result<Vec<String>> {
+        let class = format!("{}/", self.root.bucket_key(Family::History, class));
+        let folder = format!("{}/", Key::from(class.as_str()));
+        let first = wasmkeep_storage::encode_segment(start);
         let first = Key::from(format!("{class}{first}"));
         let within = Key::from(class.as_str());
         let mut listed = self.store.list_with_offset(Some(&within), &first);
-        let mut shards = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         while let Some(meta) = listed.try_next().await? {
             let at = meta.location.as_ref();
             if !at.starts_with(first.as_ref()) {
@@ -181,15 +193,13 @@ impl Bucket<'_> {
             else {
                 continue;
             };
-            let names = crate::actor_list::names_in(&folder, [format!("{folder}{segment}/")])?;
-            for (_, shard) in crate::actor_list::shards_of(&names, keeper.name()).0 {
-                let shard = format!("{}/{shard}", keeper.class());
-                if shards.last() != Some(&shard) {
-                    shards.push(shard);
+            for name in crate::actor_list::names_in(&folder, [format!("{folder}{segment}/")])? {
+                if names.last() != Some(&name) {
+                    names.push(name);
                 }
             }
         }
-        Ok(shards)
+        Ok(names)
     }
 
     /// Whether the actor `CLASS/NAME` has history that is not that of a delete.
@@ -226,7 +236,7 @@ impl Bucket<'_> {
 
     /// What `read` finds in the actor's database, and whether a delete left it.
     /// `None`: the database is larger than [`DATABASE`].
-    async fn read<T: Send + 'static>(
+    pub(crate) async fn read<T: Send + 'static>(
         &self,
         actor: &ActorAddress,
         read: impl FnOnce(&mut ActorDb) -> anyhow::Result<T> + Send + 'static,
