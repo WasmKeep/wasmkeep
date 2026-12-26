@@ -13,7 +13,7 @@
 #   its own refusal gives, and still has its own data.
 #
 # Usage: scripts/drills/old-app.sh [vX.Y.Z...]      (default: v0.16.1 v0.17.6 v0.18.7)
-#   DRILL_THROUGH (default v0.19.2): the release in between.
+#   DRILL_THROUGH (default v0.19.3): the release in between.
 #   DRILL_BIN: the wasmkeep to judge, instead of a build of this checkout.
 #   DRILL_PORT_BASE (default 18470): the node's port; moto's is one above.
 #
@@ -24,7 +24,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ "$(uname -sm)" = 'Linux x86_64' ] || { echo 'the releases used here are for Linux x86_64' >&2; exit 2; }
 versions=("$@"); [ $# -gt 0 ] || versions=(v0.16.1 v0.17.6 v0.18.7)
-through=${DRILL_THROUGH:-v0.19.2}
+through=${DRILL_THROUGH:-v0.19.3}
 port=${DRILL_PORT_BASE:-18470}; moto_port=$((port + 1))
 for p in $port $moto_port; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then echo "port $p is in use: set DRILL_PORT_BASE" >&2; exit 2; fi
