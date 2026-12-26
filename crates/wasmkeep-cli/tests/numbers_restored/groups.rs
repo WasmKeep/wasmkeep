@@ -357,14 +357,24 @@ async fn a_typescript_room_goes_on_with_the_released_classes() {
     );
     // The room grew meanwhile, which closes those that move: so only from here on.
     let before = lost();
-    // Forward again: what was published meanwhile arrives.
+    let gaps = || {
+        let said = stay.said.lock().unwrap().clone();
+        said.split("gaps=").nth(1).unwrap().to_owned()
+    };
+    let missed = gaps();
+    // Forward again: what was published meanwhile arrives with the next message. Without one
+    // the room waits for its pusher's alarm: a minute, or up to five if it came due while the
+    // old class could not start.
     deploy(&released, Some(&config));
-    let begun = Instant::now();
     app.wait_for(
-        || stay.have() >= unheard && new.have() >= unheard,
-        "after it, forward",
+        || edges().contains("changing"),
+        "the released pusher, again",
     );
+    let begun = Instant::now();
+    LOBBY.reaches(&app, &stay, 60, "forward again").await;
+    LOBBY.reaches(&app, &new, 60, "forward again, new").await;
     eprintln!("forward: all have it after {:?}", begun.elapsed());
+    assert_eq!(gaps(), missed, "message {unheard} did not reach all");
     assert_eq!(lost(), before, "a client was closed or refused");
 
     // Or the way back for good: a pusher made anew goes by the directory.

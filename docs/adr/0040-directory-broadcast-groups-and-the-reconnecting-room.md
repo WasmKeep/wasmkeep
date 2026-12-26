@@ -1908,7 +1908,8 @@ which the host reports. **While a deploy rolls this is never seen:** the host ru
 newer code has run (ADR 0008), so a node that is behind answers 503 and reads the new version. After a rollback it
 is: the pusher answers its events with an error. The room takes messages all the while, and the edges keep their
 clients and admit others. A poke that failed is not repeated: what was published meanwhile arrives, once the new
-class is back, with the next message or with the pusher's idle round, 60 s at most, as after a node's death. A
+class is back, with the next message, or by itself with the pusher's alarm: within 60 s, or up to 300 s if the alarm
+came due while the old class refused, as the host tries it again ever later. A
 pusher that is deleted goes by the directory. Two nodes with both versions are run in `numbers_restored/rolled.rs`,
 with a room, a tree and a database.
 Run in `numbers_restored/groups.rs`, by a deploy forward, back and forward again.
