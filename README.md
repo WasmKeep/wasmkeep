@@ -336,6 +336,8 @@ for the restrictions and acceptance work that remain open.
   acknowledged durable write was lost by itself and none doubled; where a node and its witness died together and the loss
   was accepted, the newest 2 s at most. Four runs passed; the others are listed with the
   reason ([results](bench/results/2026-12-25-v0.19.0-kill-test/README.md)).
+- **A short one on 0.20.1**, two hours, 39 nodes killed: 647,561 acknowledged durable writes, none lost, none doubled;
+  the other cells of the test were not run ([results](bench/results/2026-12-26-v0.20.1-kill-test/README.md)).
 - **Earlier, on real infrastructure**: three-node soaks against Cloudflare
   R2 and OVHcloud Object Storage, from a desktop and from three VPS next
   to the bucket, 36 nodes killed under load without losing or duplicating
