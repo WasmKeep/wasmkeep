@@ -1018,5 +1018,8 @@ more.
 - **Adds that were pending at the restored moment are counted twice**, once from
   before the restore and once after: at most one flush interval of one node. A
   node cannot know whether they had been sent.
+- **A middle that was put back** has forgotten what its children sent since.
+  What they still keep, up to an outbox each, they send again, and it is counted
+  twice. What the middle had confirmed to them and not yet sent up is lost.
 - An older child under a new parent loses adds as before. The parent cannot tell a
   child that was put back from one that repeats itself.
