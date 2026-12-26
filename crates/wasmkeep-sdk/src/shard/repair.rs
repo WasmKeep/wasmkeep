@@ -200,6 +200,27 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         })
     });
     let runs = runs.max_by_key(|o| o.op);
+    // One that the map holds and that its source still drives, with every row behind its
+    // fence: a keeper that was put back takes it for its own again. Else it would grant
+    // others beside it, and the end of one of those ends this one too.
+    let driven = |o: &Open| {
+        let source = names.shard_number(&o.source)?;
+        let v = views.get(usize::try_from(source).ok()?)?;
+        let c = v
+            .change
+            .as_ref()
+            .filter(|c| c.source && c.op == Some(o.op))?;
+        let mut over = map
+            .entries
+            .iter()
+            .filter(|e| overlaps((e.lo, e.hi), (o.lo, o.hi)));
+        let fenced = matches!(&*c.step, "closed" | "sealed" | "committed");
+        (fenced && over.all(|e| e.target == o.target)).then(|| {
+            // Whose it is in that life: put back, the source is in it no more.
+            v.incarnation.clone().unwrap_or_default()
+        })
+    };
+    let takes = runs.as_ref().and_then(driven);
     // A highest number that is too low does not show, unless the map names a
     // shard above it. Its note does: both shards of that change must be read.
     if let Note::Open(o) = &keeper.note {
@@ -219,6 +240,7 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             directory: keeper.directory.clone(),
             keeper: keeper.incarnation.clone(),
             runs,
+            takes,
         }),
     });
     // The shards that were put back wait for this first.
@@ -367,7 +389,10 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         };
         let Some(op) = c.op else { continue };
         let n = n as u64;
-        let ungranted = report.lines.contains(&Line::Ungranted { shard: n, op });
+        // One that the keeper has taken over from a repair is the repair's to end still.
+        let taken = |g: &super::Granted| g.op == op && g.state == super::keeper::TAKEN;
+        let ungranted = report.lines.contains(&Line::Ungranted { shard: n, op })
+            || keeper.current.as_ref().is_some_and(taken);
         let behind = report.lines.contains(&Line::Behind { shard: n, op });
         // What the target holds of it: a change of this op (`knows`), one
         // it opened or ended (`opened`), the range served (`serves`) or
@@ -389,6 +414,19 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
                 .any(|r| r.state == State::Serving && overlaps((r.lo, r.hi), span))
         });
         let holds = tv.is_some_and(|tv| tv.ranges.iter().any(|r| overlaps((r.lo, r.hi), span)));
+        // Nothing but rows that it keeps aside, from before the change. They keep the
+        // copy out until the operator has cleared them (`blocked`), and the source stays
+        // behind its fence until then: its rows may be the only good ones. One before
+        // 0.19 is cancelled: it would take its target's refusal for an end. So is one
+        // whose keeper is before 0.20: put back, it does not know the change, and the
+        // next that it grants would end this one.
+        let blocked = v.marks
+            && keeper.sdk > 0
+            && holds
+            && tv.is_some_and(|tv| {
+                let mut over = tv.ranges.iter().filter(|r| overlaps((r.lo, r.hi), span));
+                over.all(|r| r.state == State::Aside)
+            });
         // Ended there is a watermark (a drop sets it too): it shows the
         // target opened this op only while it serves the range.
         let opened = tc.is_some_and(|tc| tc.step == "open") || (ended && serves);
@@ -421,6 +459,19 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             v.change.as_ref().is_some_and(waits)
         });
         let how = match c.step.as_str() {
+            // The directory was put back, and the map gives the range to this source
+            // again. Its target takes no copy, so it would not hear that; and it need not
+            // wait for those rows. A shard before 0.20 cancels no change that late.
+            "closed" | "sealed" | "committed"
+                if blocked && !ended && v.sdk > 0 && all_named(span, &me) =>
+            {
+                Some(Adopt::Cancel)
+            }
+            // Taken on by a repair before, and waiting for the rows aside: there is no
+            // step for it, and the operator has one.
+            "closed" | "sealed" | "committed" if blocked && named && !ended && c.kind == "move" => {
+                None
+            }
             // Past its commit and cleaning, a source asks its target until it
             // opens. One that holds nothing of the change never will (put
             // back, the range served by another shard, or it were lost): the
@@ -454,9 +505,9 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             // commit (the target keeps the newest copy; a map put back then
             // has it moved back by the protocol).
             // Only onto a target that opened this op, or one the map names
-            // that knows it or holds nothing of the range (one serving it
-            // under another history refuses the copy: forgotten instead).
-            "closed" | "sealed" if opened || (named && !ended && (knows || !holds)) => {
+            // that knows it or holds nothing of the range but rows aside (one
+            // serving it under another history refuses the copy: forgotten instead).
+            "closed" | "sealed" if opened || (named && !ended && (knows || !holds || blocked)) => {
                 Some(Adopt::Commit)
             }
             "closed" | "sealed" if serves => Some(forget),
@@ -829,6 +880,8 @@ pub struct Read {
     /// The incarnation of the keeper that answered.
     pub keeper: Option<String>,
     pub runs: Option<Open>,
+    /// Its source's life, if the keeper is to take that change for its own (0.20).
+    pub takes: Option<String>,
 }
 /// The body of the keeper's `raise`: written by [`Raise::encode`] alone, for
 /// the host's repair and the model's.
@@ -850,6 +903,10 @@ impl Raise {
             }
             w.bytes(read.directory.as_deref().unwrap_or_default().as_bytes());
             w.bytes(read.keeper.as_deref().unwrap_or_default().as_bytes());
+            // Not read by a keeper of 0.19, which does the rest.
+            if let Some(life) = &read.takes {
+                w.bytes(life.as_bytes());
+            }
         }
         w.finish()
     }
@@ -872,6 +929,7 @@ impl Raise {
         let directory = Some(directory).filter(|d| !d.is_empty());
         let keeper = String::from_utf8(r.bytes()?.to_vec()).ok()?;
         let keeper = Some(keeper).filter(|d| !d.is_empty());
+        let takes = r.bytes().and_then(|b| String::from_utf8(b.to_vec()).ok());
         Some(Self {
             op,
             shard,
@@ -880,6 +938,7 @@ impl Raise {
                 directory,
                 keeper,
                 runs,
+                takes,
             }),
         })
     }
@@ -1331,6 +1390,12 @@ mod node_side {
                     Phase::Committed | Phase::Cleaning | Phase::Finishing | Phase::Cancelling
                 );
                 match how {
+                    // It has deleted nothing yet. On the map's word alone, asked now.
+                    Adopt::Cancel if c.step == Phase::Committed => match ask(env, c.lo, c.hi)? {
+                        Says::Mine(_) => cancel_closed(env, &mut c, now, "repair")?,
+                        Says::Unknown | Says::Pending { .. } => return reply(503, NO_KEEPER),
+                        Says::Part(_) | Says::Others(_) => {}
+                    },
                     _ if after => {}
                     Adopt::Commit if matches!(c.step, Phase::Closed | Phase::Sealed) => {
                         // Fenced, the map names the target: on from the
@@ -1419,8 +1484,12 @@ pub(crate) fn acts(report: &Report, steps: &[RepairStep]) -> bool {
     let busy = busy(report, steps);
     steps.iter().any(|s| match s {
         // It confirms a keeper that was put back.
-        RepairStep::Raise { .. } => {
-            report.keeper.as_ref().is_some_and(|k| k.unconfirmed)
+        // Or has it take a change over that it does not know.
+        RepairStep::Raise { read, .. } => {
+            let foreign = |l: &Line| matches!(l, Line::Ungranted { .. });
+            let takes = read.as_ref().is_some_and(|r| r.takes.is_some());
+            takes && report.lines.iter().any(foreign)
+                || report.keeper.as_ref().is_some_and(|k| k.unconfirmed)
                 || report.lines.iter().any(|l| matches!(l, Line::Noted { .. }))
         }
         RepairStep::Move { .. } => !busy,
@@ -1433,7 +1502,6 @@ pub(crate) enum End {
     /// Its time is out: `after` for the next call, which goes on; and what it waits
     /// for, in words.
     Again {
-        #[allow(dead_code, reason = "for a caller that repairs in several calls")]
         after: Vec<u8>,
         waits: String,
     },
@@ -1515,9 +1583,23 @@ pub(crate) fn run_on(
         End::Done(report) => report,
         again @ End::Again { .. } => return Ok(again),
     };
-    told(names, io, (&report, &[]), accepted)?;
+    // Held, that ends the repair. Not held, clients write, and by the time that a list is
+    // accepted it is another one: then it is information, and lines say it.
+    let held = !report.lines.iter().any(|l| matches!(l, Line::NotHeld(_)));
+    let mut compared = true;
+    if held {
+        told(names, io, (&report, &[]), accepted)?;
+    } else if let Ok((list, _)) = unseen(io, (&report, &[]), accepted) {
+        report
+            .lines
+            .extend(list.iter().filter_map(newer::Newer::line));
+    } else {
+        // A map in full run may not answer in time: its shard uploads first. The report
+        // is no worse for it.
+        compared = false;
+    }
     // Nor does an empty list pass for one that says that nothing is newer.
-    let not = newer::lines_not_compared(names, &report);
+    let not = newer::lines_not_compared(names, &report, compared);
     report.lines.extend(not);
     Ok(End::Done(report))
 }
@@ -1535,6 +1617,25 @@ fn told(
     (report, steps): (&Report, &[RepairStep]),
     accepted: &[newer::Newer],
 ) -> Result<Vec<newer::Newer>, Error> {
+    let (new, list) = unseen(io, (report, steps), accepted)?;
+    if new.is_empty() {
+        return Ok(list);
+    }
+    let first = super::advice::before_a_repair(names, report);
+    let said: Vec<_> = first
+        .into_iter()
+        .chain(newer::not_compared(names, report))
+        .collect();
+    let said = (!said.is_empty()).then(|| said.join(" "));
+    Err(Error::Newer(new, said))
+}
+/// The rows that the map leaves behind and that nobody has accepted, as they are now;
+/// and the whole list.
+fn unseen(
+    io: &mut impl RepairIo,
+    (report, steps): (&Report, &[RepairStep]),
+    accepted: &[newer::Newer],
+) -> Result<(Vec<newer::Newer>, Vec<newer::Newer>), Error> {
     let before = report.keeper.as_ref().map_or(&[][..], |k| &k.accepted);
     let known = [accepted, before].concat();
     let steps = brings(report, steps);
@@ -1551,19 +1652,7 @@ fn told(
             .filter(|n| new.iter().any(|o| same(o, n)))
             .collect();
     }
-    if new.is_empty() {
-        Ok(list)
-    } else {
-        let first = super::advice::before_a_repair(names, report);
-        let said: Vec<_> = first
-            .into_iter()
-            .chain(newer::not_compared(names, report))
-            .collect();
-        Err(Error::Newer(
-            new,
-            (!said.is_empty()).then(|| said.join(" ")),
-        ))
-    }
+    Ok((new, list))
 }
 /// A change is not taken on from its commit where its target is ahead: has a row that is
 /// newer than the source's, or another of the same version. The commit has the source send
@@ -1672,10 +1761,21 @@ fn rounds(
         let confirmed = !report.keeper.as_ref().is_some_and(|k| k.unconfirmed);
         let has = |f: fn(&Line) -> bool| report.lines.iter().any(f);
         let hopeless = has(|l| matches!(l, Line::Lost { .. } | Line::Stale { .. }));
-        if confirmed && repairing(&report) && has(|l| matches!(l, Line::Blocked { .. })) {
-            return Ok(End::Done(report.into()));
+        let blocked = has(|l| matches!(l, Line::Blocked { .. }));
+        // Not yet while the keeper has still to take that change over: it was in an
+        // older one, which this repair has ended since.
+        let knows = report.keeper.as_ref().is_some_and(|k| k.sdk > 0);
+        let foreign = blocked && knows && has(|l| matches!(l, Line::Ungranted { .. }));
+        // No wait brings it on. What else there is to do is done, and then it ends.
+        let stuck = confirmed && repairing(&report) && blocked && !foreign;
+        if stuck {
+            match io.plan(names, &report) {
+                Ok(steps) if acts(&report, &steps) => {}
+                Ok(_) | Err(Error::Refused(_)) => return Ok(End::Done(report.into())),
+                Err(e) => return Err(e),
+            }
         }
-        if confirmed && !hopeless && repairing(&report) {
+        if confirmed && !hopeless && repairing(&report) && !foreign && !stuck {
             if !io.wait() {
                 let waits = match super::restore::older(names, &report) {
                     Some(why) => format!("repair is moving a range, and cannot end: {why}"),
@@ -1707,7 +1807,12 @@ fn rounds(
                     return Ok(End::Done(report.into()));
                 }
                 Ok(s) => {
-                    told(names, io, (&report, &s), accepted)?;
+                    let list = told(names, io, (&report, &s), accepted)?;
+                    if !kept {
+                        // Or the next repair of a map that is clean asks again.
+                        io.accept(&list)?;
+                        kept = true;
+                    }
                     if !io.time() {
                         return again(None, done, TIME);
                     }
@@ -1738,6 +1843,10 @@ fn rounds(
             kept = true;
         }
         if last == Some(mark(&steps)) {
+            // Another change can still run, whose end the keeper waits for.
+            if foreign && io.wait() {
+                continue;
+            }
             return Ok(End::Done(report.into()));
         }
         let busy = busy(&report, &steps);

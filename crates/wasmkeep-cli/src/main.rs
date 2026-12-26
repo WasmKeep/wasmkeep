@@ -20,6 +20,7 @@ mod deploy;
 mod dev;
 mod dev_project;
 mod diagnose;
+mod map_operator;
 mod new_cmd;
 mod node_file;
 mod project;

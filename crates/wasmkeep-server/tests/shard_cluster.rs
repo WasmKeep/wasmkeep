@@ -81,7 +81,7 @@ async fn node(id: &'static str, store: Arc<dyn ObjectStore>, wasm: Vec<u8>) -> N
             let service = ActorService::new(
                 runtime,
                 config,
-                ["kv", "directory", "driver", "app"]
+                ["kv", "directory", "driver", "app", "operator"]
                     .into_iter()
                     .map(|c| (c.into(), component.clone(), wasm.clone()))
                     .collect(),

@@ -6,22 +6,23 @@ whose app is written in TypeScript, with
 and its directory are ready components that a release carries: you need no Rust
 toolchain. The app's routes are listed at the top of [`src/index.ts`](src/index.ts).
 
-Build the app, and fetch the two components (`$v` is the version of your
+Build the app, and fetch the three components (`$v` is the version of your
 `wasmkeep`, 0.20.0 or later):
 
 ```bash
 cd examples/ts-sharded-kv
 (cd ../../sdks/typescript && npm ci) && npm ci && npm run build   # writes app.wasm
-for f in sharded-kv.wasm directory.wasm; do
+for f in sharded-kv.wasm directory.wasm map-operator.wasm; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
 done
-wasmkeep serve --project .   # wasmkeep.toml names the three classes
+wasmkeep serve --project .   # wasmkeep.toml names the four classes
 ```
 
 From a clone, build them instead: `cargo build --release --target wasm32-wasip2`
-in [`examples/sharded-kv/kv`](../sharded-kv/kv) and
-[`directory`](../sharded-kv/directory), then copy `sharded_kv_kv.wasm` here as
-`sharded-kv.wasm` and `sharded_kv_directory.wasm` as `directory.wasm`.
+in [`examples/sharded-kv/kv`](../sharded-kv/kv),
+[`directory`](../sharded-kv/directory) and [`operator`](../sharded-kv/operator), then copy
+`sharded_kv_kv.wasm` here as `sharded-kv.wasm`, `sharded_kv_directory.wasm` as
+`directory.wasm` and `sharded_kv_operator.wasm` as `map-operator.wasm`.
 
 In another terminal:
 

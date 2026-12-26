@@ -205,7 +205,7 @@ mod beside {
     pub(super) fn serve(
         _: &mut Ctx<'_>,
         _: &Config,
-        _: &str,
+        _: (&str, &Incarnations),
         _: &str,
         _: &[u8],
     ) -> Option<(u16, Vec<u8>)> {
@@ -214,7 +214,7 @@ mod beside {
     pub(super) fn serve_keeper(
         _: &mut Ctx<'_>,
         _: &mut MDir<'_>,
-        _: &str,
+        _: (&str, &Incarnations),
         _: &str,
         _: &[u8],
     ) -> Option<(u16, Vec<u8>)> {
@@ -837,9 +837,15 @@ impl World {
         let mut ctx = self.ctx(to, false);
         let outer = self.operator.replace(op == "aside");
         let r = if released(to) && to == KEEPER {
-            beside::serve_keeper(&mut ctx, &mut MDir { w: self }, &caller, op, body)
+            beside::serve_keeper(
+                &mut ctx,
+                &mut MDir { w: self },
+                (&caller, sent_by),
+                op,
+                body,
+            )
         } else if released(to) {
-            beside::serve(&mut ctx, &self.config, &caller, op, body)
+            beside::serve(&mut ctx, &self.config, (&caller, sent_by), op, body)
         } else if to == KEEPER {
             node::serve_keeper_from(&mut ctx, &mut MDir { w: self }, &caller, sent_by, op, body)
         } else {
@@ -1050,8 +1056,13 @@ impl World {
     fn map(&self) -> Map {
         self.dir.borrow().as_ref().unwrap().map.clone()
     }
-    /// The directory put back.
+    /// The directory put back. Where its host counts the restore, it waits first: a change
+    /// that was on its way to it has arrived before, and is gone with the restore, or
+    /// never does. Elsewhere it can still arrive.
     fn dir_back(&self, to: &Option<directory::State>) {
+        if self.lives.get() && !self.unaware.get() {
+            self.dir_late.borrow_mut().clear();
+        }
         self.dir.borrow_mut().clone_from(to);
         self.dir_restores.set(self.dir_restores.get() + 1);
         let seen = |n: u64| change::meta(&mut self.ctx(&shard(n), true)).unwrap().0;

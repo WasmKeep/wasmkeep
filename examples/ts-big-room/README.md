@@ -1,7 +1,7 @@
 # Reconnecting room, in TypeScript
 
-A public lobby built from the SDK's directory, room, pusher, edge and relay
-classes ([ADR 0040](../../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)).
+A public lobby built from the SDK's room, pusher, edge and relay
+classes and a release's directory ([ADR 0040](../../docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)).
 The room numbers messages and keeps the history; the pusher pulls from it and
 delivers to the edges, so a slow delivery round never holds a publish.
 The front serves a plain HTML page and bundles `@wasmkeep/sdk/room-client`:
@@ -14,6 +14,7 @@ From the repository root:
 ```bash
 (cd sdks/typescript && npm ci)
 (cd examples/ts-big-room && npm ci && npm run build)
+(cd examples/ts-big-room && curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/directory.wasm")
 cargo run -p wasmkeep-cli -- serve examples/ts-big-room/front.wasm \
   --actor room=examples/ts-big-room/room.wasm \
   --actor pusher=examples/ts-big-room/pusher.wasm \
@@ -24,6 +25,12 @@ cargo run -p wasmkeep-cli -- serve examples/ts-big-room/front.wasm \
   --access relay=internal --access directory=internal \
   --writes pusher=batched
 ```
+
+`directory.wasm` is a component of the release, the same for every language: `$v` is
+the version of your `wasmkeep`, 0.20.0 or later. From a clone, build it instead with
+`cargo build --release --target wasm32-wasip2` in
+[`examples/sharded-kv/directory`](../sharded-kv/directory), and copy
+`sharded_kv_directory.wasm` here under that name.
 
 Deploy the pusher with batched writes, here and on a cluster
 (`wasmkeep deploy --writes pusher=batched`, or `writes = "batched"` under
@@ -42,7 +49,7 @@ Names are public labels, **not authentication**; this example has no accounts,
 presence or private rooms. Add real authorization in the front before exposing
 private content.
 
-`npm run build:starlingmonkey` builds the same six components with the
+`npm run build:starlingmonkey` builds the same five components with the
 `-starlingmonkey.wasm` suffix. Both builds run `npm test` first and are picked up
 by CI and `scripts/languages.sh` through their `examples/ts-*/` loop. The browser
 bundle and HTML are embedded in the front; `src/assets.ts` is generated.

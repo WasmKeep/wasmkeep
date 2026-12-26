@@ -167,6 +167,8 @@ export class Names {
     shard(n: bigint | number): string { return `${this.className}/${this.map}.${n}`; }
     keeper(): string { return `${this.className}/${this.map}`; }
     directory(): string { return `${this.directoryClass}/shard:${this.map}`; }
+    /** The one actor that checks and repairs this map. */
+    operator(): string { return `operator/${this.map}`; }
     shardNumber(address: string): bigint | undefined { const prefix = `${this.keeper()}.`; return address.startsWith(prefix) ? parseNumber(address.slice(prefix.length)) : undefined; }
 }
 export type Role = {
@@ -594,6 +596,8 @@ export interface KeeperStatus {
     directory?: string;
     incarnation?: string;
     accepted?: Accepted[];
+    /** The release of its SDK: 20 for 0.20. Absent before that. */
+    sdk?: bigint;
 }
 function putGranted(w: Writer, g: Granted): void { w.u64(g.op).bytes(toBytes(g.source)).bytes(toBytes(g.target)).bytes(toBytes(g.state)).u64(g.begun).u64(g.ended === undefined ? 0n : g.ended + 1n); }
 function getGranted(r: Reader): Granted { return { op: num(r), source: text(r), target: text(r), state: text(r), begun: num(r), ended: opt(num(r)) }; }
@@ -630,6 +634,9 @@ export function decodeKeeperStatus(body: Uint8Array): KeeperStatus {
             gone: num(r), older: num(r), other: num(r), latest: num(r), digest: [num(r), num(r)],
             map: num(r), keeperOf: some(), directoryOf: some(), at: num(r), serves: num(r) === 1n,
         });
+    const sdk = r.u64();
+    if (sdk)
+        status.sdk = sdk;
     end(r);
     return status;
 }

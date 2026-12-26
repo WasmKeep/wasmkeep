@@ -1,5 +1,5 @@
 //! `examples/ts-sharded-kv` and `examples/go-sharded-kv` as their READMEs say to
-//! run them: the project file, the app's component, and the map's two components
+//! run them: the project file, the app's component, and the map's three components
 //! under the names that a release gives them. Needs the examples built; skipped
 //! without them, or failed with `WASMKEEP_REQUIRE_LANGS=1`.
 #![cfg(unix)]
@@ -93,6 +93,7 @@ fn the_sharded_examples_run_from_their_project_files() {
         }
         std::fs::copy(component("kv"), to("sharded-kv.wasm")).unwrap();
         std::fs::copy(component("directory"), to("directory.wasm")).unwrap();
+        std::fs::copy(component("operator"), to("map-operator.wasm")).unwrap();
 
         let node = Node::start(dir.path());
         node.until("POST", "admin/setup?n=2", "", "2\n");
@@ -103,8 +104,9 @@ fn the_sharded_examples_run_from_their_project_files() {
         node.until("GET", "kv/user:42", "", "Ada");
         node.until("GET", "kv?prefix=user", "", "user:42\n");
         node.until("POST", "admin/auto", "", "");
-        // Nobody from outside reaches the shards or the directory.
-        for address in ["kv/users.0", "directory/shard:users"] {
+        node.until("POST", "admin/check?highest=2", "", "not-held 0\n");
+        // Nobody from outside reaches the shards, the directory or the operator.
+        for address in ["kv/users.0", "directory/shard:users", "operator/users"] {
             let path = format!("/actor/{address}/wasmkeep-shard/v1/status");
             let answer = support::request(node.addr, "POST", &path, "", "");
             assert_eq!(answer.unwrap().0, 403, "{example}: {address}");

@@ -1,6 +1,6 @@
 /* A sharded key-value store and a page-view tree, with the app in C: an HTTP
  * API over the C SDK's pattern callers (wasmkeep_patterns.h), against the
- * Rust node classes (`kv` and `directory` of examples/sharded-kv, `leaf` and
+ * Rust classes (`kv`, `directory` and `operator` of examples/sharded-kv, `leaf` and
  * `sum` of an aggregation tree). Deployed as class `app`; each name is its
  * own actor (`app/main`, `app/w0`, ...). crates/wasmkeep-server/tests/
  * patterns_langs.rs runs it, as it runs the Go and Zig fronts.
@@ -12,8 +12,10 @@
  * before exposing it): POST /admin/setup?n=N, /admin/split?lo=L&at=A,
  * /admin/merge?lo=L&keep=left|right, /admin/move?lo=L&at=A, /admin/cancel?op=N;
  * GET /admin/status (`idle <shards>` or `busy <op>`, then `<shard> <rows>`
- * per shard); POST /admin/check?highest=H and /admin/repair?highest=H (the
- * report's lines, then `clean` (200) or `not clean` (409)).
+ * per shard); after a restore, with the map held, POST /admin/check?highest=H and
+ * /admin/repair?highest=H (the report's lines, what to do next, then `clean` (200)
+ * or `not clean` (409)). The next repair takes what is after `accept: ` as its
+ * body, and what is after `again: ` as `&again=`.
  *
  * The aggregation tree `views` (route Directory): POST /hit/<page> adds 1 to
  * `total` and `page:<page>` (key: the x-key header), POST /tree/setup?n=N
@@ -123,17 +125,62 @@ static wk_response list(const char *query) {
   return reply_text(200, &t);
 }
 
-static wk_response report_reply(wk_shard_report *r) {
-  text t = {0};
-  char line[512];
-  for (size_t i = 0; i < r->line_count; i++) {
-    put(&t, wk_shard_line_format(&r->lines[i], line, sizeof line));
-    put(&t, "\n");
+static void put_hex(text *t, const char *name, wk_bytes b) {
+  char two[3];
+  if (b.len == 0) return;
+  put(t, name);
+  for (size_t i = 0; i < b.len; i++) {
+    snprintf(two, sizeof two, "%02x", ((const unsigned char *)b.ptr)[i]);
+    put(t, two);
   }
-  bool clean = wk_shard_report_clean(r);
+  put(t, "\n");
+}
+
+/* The bytes that hex says, in place. */
+static wk_bytes from_hex(char *hex) {
+  size_t n = 0;
+  unsigned byte;
+  for (const char *p = hex; sscanf(p, "%2x", &byte) == 1; p += 2) {
+    hex[n++] = (char)byte;
+    if (!p[1]) break;
+  }
+  wk_bytes b = {hex, n};
+  return b;
+}
+
+static wk_response answer_reply(wk_map_answer *a) {
+  text t = {0};
+  for (size_t i = 0; i < a->line_count; i++) put(&t, a->lines[i].text), put(&t, "\n");
+  /* newer: rows that the map would leave behind. Export and compare them first. */
+  for (size_t i = 0; i < a->newer_count; i++) put(&t, a->newer[i]), put(&t, "\n");
+  for (size_t i = 0; i < a->advice_count; i++) put(&t, a->advice[i]), put(&t, "\n");
+  put_hex(&t, "accept: ", a->accept);
+  if (a->again.len) put(&t, a->waits), put(&t, "\n");
+  put_hex(&t, "again: ", a->again);
+  bool clean = a->clean;
   put(&t, clean ? "clean\n" : "not clean\n");
-  wk_shard_report_free(r);
+  wk_map_answer_free(a);
   return reply_text(clean ? 200 : 409, &t);
+}
+
+/* Checks and repairs the map after a restore: map-operator.wasm of a release. */
+static wk_response operate(bool repair, const char *query, wk_bytes body) {
+  wk_map_operator operator = wk_map_operator_of("kv", "users");
+  wk_shard_error err;
+  wk_map_answer a;
+  uint64_t highest;
+  bool has = param(query, "highest", &highest);
+  if (!repair) {
+    if (!wk_map_operator_check(&operator, has ? &highest : NULL, &a, &err)) return wk_reply(502, "%s\n", err.message);
+    return answer_reply(&a);
+  }
+  if (!has) return wk_reply(400, "repair needs highest\n");
+  const char *more = strstr(query, "again=");
+  char *accept = strndup(body.ptr, body.len), *again = strdup(more ? more + 6 : "");
+  bool ok = wk_map_operator_repair(&operator, highest, from_hex(accept), from_hex(again), &a, &err);
+  free(accept);
+  free(again);
+  return ok ? answer_reply(&a) : wk_reply(502, "%s\n", err.message);
 }
 
 static wk_response admin_route(const char *op, const char *query) {
@@ -173,13 +220,6 @@ static wk_response admin_route(const char *op, const char *query) {
       wk_shard_admin_status_free(&s);
       return reply_text(200, &t);
     }
-  } else if (strcmp(op, "check") == 0 || strcmp(op, "repair") == 0) {
-    uint64_t highest;
-    bool has = param(query, "highest", &highest);
-    wk_shard_report r;
-    bool ok = strcmp(op, "repair") == 0 && has ? wk_shard_admin_repair(&admin, highest, &r, &err)
-                                               : wk_shard_admin_check(&admin, has ? &highest : NULL, &r, &err);
-    if (ok) return report_reply(&r);
   } else {
     return wk_reply(404, "not found\n");
   }
@@ -221,6 +261,8 @@ wk_response wk_fetch(wk_request *req) {
     if (plen - 7 >= sizeof op) return wk_reply(404, "not found\n");
     memcpy(op, path + 7, plen - 7);
     op[plen - 7] = 0;
+    bool repair = strcmp(op, "repair") == 0;
+    if (repair || strcmp(op, "check") == 0) return operate(repair, query, wk_request_body(req));
     return admin_route(op, query);
   }
   if (PATH_HAS("/hit/") && strcmp(m, "POST") == 0) return hit(req, path + 5, plen - 5);

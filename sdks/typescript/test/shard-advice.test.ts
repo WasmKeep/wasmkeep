@@ -128,6 +128,9 @@ test('what a repair read goes with raise, and a step names its shard', () => {
     const text = () => new TextDecoder().decode(r.bytes());
     assert.deepEqual([r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), text(), text(), text(), text()], [6n, 2n, 7n, 1n, 4n, 8n, 0n, 'kv/m.0', 'kv/m.1', 'd.1', '']);
     assert(r.isEmpty());
+    // And the change that its source still drives, for the keeper to take over.
+    const read = { map: 7n, directory: 'd.1', keeper: undefined, runs };
+    assert.deepEqual(encodeRaise(6n, 2n, { ...read, takes: 's.0' }), Uint8Array.from([...encodeRaise(6n, 2n, read), ...new Writer().bytes(toBytes('s.0')).finish()]));
     const step: RepairStep = { kind: 'end-target', shard: 1n, op: 4n }, body = encodeStep(step, 's.2')!;
     assert.deepEqual(body, Uint8Array.from([...encodeStep(step)!, ...new Writer().bytes(toBytes('s.2')).finish()]));
     // A shard of before reads the step alone.
@@ -211,6 +214,28 @@ test('a repair that ends says which ranges it did not compare', () => {
     assert.deepEqual(end.lines.map(lineText), ['aside 0 8000000000000000-max', 'not-compared 0 8000000000000000-max 1']);
     assert.deepEqual(run('0.19').lines.map(lineText), ['aside 0 8000000000000000-max']);
 });
+test('a change that its target has ended waits for no rows aside', () => {
+    const r = reportOf('1', 'held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 committed:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39', '0-8000000000000000:0,8000000000000000-max:1');
+    const blocked = (ended: bigint) => analyze(names, r.highest, r.shards.map((v, n) => n === 1 ? { ...v!, ended } : v), r.keeper, r.map).some(l => l.kind === 'blocked');
+    assert.deepEqual([2n, 3n, 4n].map(blocked), [true, false, false]);
+});
+test('a repair of a map that is not held asks for nothing, and one that is clean keeps what was accepted', () => {
+    const run = (held: string, accepted: Newer[], uploads = false) => {
+        const kept: Newer[][] = [], report = reportOf('1', `${held} 0.19 0-max:serving:2:5:40;${held} 0.19 8000000000000000-max:aside:2:4:41`, '0-max:0', { ...KEEPER, unconfirmed: false });
+        const page = new Writer().u64(4).u64(0).u64(0).u64(41).u64(0).u64(0).u64(5).u64(6).finish();
+        const last = repairRun(names, {
+            report: () => report, wait: () => false, apply: () => { }, accept: l => { kept.push(l); },
+            newer: (r, steps, known) => newerList(names, r, steps, known, 900n, () => { if (uploads) throw new Error('503'); return page; }),
+        }, accepted);
+        return [last.lines.map(lineText), kept] as const;
+    };
+    assert.deepEqual(run('free', []), [['aside 1 8000000000000000-max', 'not-held 0', 'not-held 1', 'left-behind 1 8000000000000000-max 0 4'], []]);
+    // No answer in time: a report all the same, and it says so.
+    assert.deepEqual(run('free', [], true)[0], ['aside 1 8000000000000000-max', 'not-held 0', 'not-held 1', 'not-compared 1 8000000000000000-max 0']);
+    let list: Newer[] = [];
+    assert.throws(() => run('held', []), e => { list = (e as NewerError).list; return e instanceof NewerError; });
+    assert.deepEqual(run('held', list), [['aside 1 8000000000000000-max'], [list]]);
+});
 test('rows of a change that is forgotten once the keeper is confirmed are told before that', () => {
     // The directory and shard 0 are from before the split; shard 1 is fenced in the
     // merge back, a change that the keeper does not know. Sealed, the plan that follows
@@ -262,9 +287,11 @@ test('shared accepted vectors: which rows an operator has accepted', () => {
     });
     let seen = 0;
     for (const line of lines('accepted')) {
-        const p = line.split('|'), first = ['left', 'first', 'apart'].includes(p[0]) ? [] : ranges(p[1]);
-        if (p[0] === 'apart') {
-            const report = reportOf(p[1], p[2], p[3]), one = ranges('1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900')[0];
+        const p = line.split('|'), first = ['left', 'first', 'apart', 'apart-0.19'].includes(p[0]) ? [] : ranges(p[1]);
+        if (p[0].startsWith('apart')) {
+            const report = reportOf(p[1], p[2], p[3]);
+            report.keeper = { ...report.keeper!, sdk: p[0] === 'apart' ? 20n : undefined };
+            const one = ranges('1 a.0 8-max 0 b.0 0 0 0 0 0,0 3 k.0 d.0 900')[0];
             const io: RepairIo<Checked> = { report: () => report, wait: () => false, apply: () => { }, between: (_, a, b) => ({ ...one, gone: 3n, older: p[4].split(';').includes(`${a}>${b}`) ? 1n : 0n }) };
             assert.equal(keptApart(names, io, report, repairPlan(names, report)).map(stepText).join(';'), p[5], line);
         }
@@ -285,5 +312,5 @@ test('shared accepted vectors: which rows an operator has accepted', () => {
             assert.deepEqual(notAccepted(first, ranges(p[2]), ranges(p[3])), ranges(p[4]), line);
         seen++;
     }
-    assert.equal(seen, 42);
+    assert.equal(seen, 48);
 });

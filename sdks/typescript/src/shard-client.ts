@@ -347,7 +347,8 @@ export class Admin {
      * `incoming`, or held by a shard the directory does not name. The
      * report is never clean without `highest`, or with a shard, the keeper
      * or the directory silent. Reads only; a shard number above the real
-     * highest is created as an empty actor. */
+     * highest is created as an empty actor.
+     * @deprecated Goes in 0.21: `new shard.Operator(cls, map).check(highest)`, which calls the map's operator. */
     check(highest?: bigint): Report {
         this.names.validate();
         if (highest !== undefined && highest > MAX_CHECKED)
@@ -386,7 +387,8 @@ export class Admin {
      * If shards have rows that the map leaves behind, it throws a `NewerError`
      * before its first step (ADR 0058, section 5): export those shards, compare,
      * and call it again with that error's `list` as `accepted`. It then goes on,
-     * and leaves those rows aside. */
+     * and leaves those rows aside.
+     * @deprecated Goes in 0.21: `shard.Operator`, as `check`. */
     repair(highest: bigint, accepted: Newer[] = []): Report {
         this.names.validate();
         const deadline = Date.now() + SETUP_FOR_MS, names = this.names;
@@ -413,7 +415,8 @@ export class Admin {
     }
     /** What to do about a report of `check` or `repair`, in words: what its
      * lines do not say of the rows at stake, then one instruction. Empty when
-     * there is nothing to add. */
+     * there is nothing to add.
+     * @deprecated Goes in 0.21: an answer of `shard.Operator` has it. */
     advice(report: Report): string[] { return advice(this.names, report); }
     /** Clears the `aside` range of shard `shard` that starts at `lo` (#686), for
      * a held map only: serves it again there, if no complete copy is elsewhere,
@@ -421,7 +424,8 @@ export class Admin {
      * first, with the highest shard number, as `repair`. Deleting is refused,
      * with nothing deleted, when the range holds more rows than you say you have
      * looked at, or its shard was put back since. If it stops before the end,
-     * make the same call again. `advice` writes these calls out. */
+     * make the same call again. `advice` writes these calls out.
+     * @deprecated Goes in 0.21: `shard.Operator`, as `check`. */
     clearAside(highest: bigint, shard: bigint, lo: bigint, how: AsideHow): void {
         const report = this.check(highest), [hi, call] = asideDecision(this.names, report, shard, lo, how);
         const body = encodeAside(report, shard, lo, hi, call, highest), deadline = Date.now() + SETUP_FOR_MS;

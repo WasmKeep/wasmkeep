@@ -1,7 +1,7 @@
 // A sharded key-value store and a page-view tree, with the app in Zig: an
 // HTTP API over the Zig SDK's pattern callers (`wk.kv.MapClient`,
-// `wk.shard.Admin`, `wk.aggregate.Client`), against the Rust node classes
-// (`kv` and `directory` of examples/sharded-kv, `leaf` and `sum` of an
+// `wk.shard.Admin`, `wk.shard.Operator`, `wk.aggregate.Client`), against the Rust
+// classes (`kv`, `directory` and `operator` of examples/sharded-kv, `leaf` and `sum` of an
 // aggregation tree). The routes are those of examples/c-sharded-kv; see its
 // README. crates/wasmkeep-server/tests/patterns_langs.rs runs it, as it runs
 // the Go and C fronts.
@@ -11,6 +11,7 @@ const wk = @import("wasmkeep");
 var users: wk.kv.MapClient = undefined;
 var ready = false;
 const admin = wk.shard.Admin.init("kv", "users");
+const operator = wk.shard.Operator.init("kv", "users");
 const views = wk.aggregate.Client.init("views").routeDirectory();
 
 /// The answer, built up: it grows to what the answer needs (a listing of
@@ -62,16 +63,57 @@ fn adminFailed() wk.Response {
     return wk.reply(502, "{s}\n", .{wk.shard.lastError()});
 }
 
-fn reportReply(r: *wk.shard.Report) wk.Response {
-    defer r.deinit();
-    var line: [512]u8 = undefined;
-    for (0..r.len()) |i| {
-        put(r.line(i, &line));
+fn putHex(name: []const u8, bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    put(name);
+    for (bytes) |b| {
+        var two: [2]u8 = undefined;
+        put(std.fmt.bufPrint(&two, "{x:0>2}", .{b}) catch unreachable);
+    }
+    put("\n");
+}
+
+fn answerReply(a: *wk.shard.Answer) wk.Response {
+    defer a.deinit();
+    for (0..a.len()) |i| {
+        put(a.line(i).text);
         put("\n");
     }
-    const clean = r.clean();
-    put(if (clean) "clean\n" else "not clean\n");
-    return wk.replyBytes(if (clean) 200 else 409, "text/plain", out.items);
+    // newer: rows that the map would leave behind. Export and compare them first.
+    for ([_][]const [*c]const u8{ a.newer(), a.advice() }) |texts| {
+        for (texts) |t| {
+            put(std.mem.span(t));
+            put("\n");
+        }
+    }
+    putHex("accept: ", a.accept());
+    if (a.again().len > 0) {
+        put(a.waits());
+        put("\n");
+        putHex("again: ", a.again());
+    }
+    put(if (a.clean()) "clean\n" else "not clean\n");
+    return wk.replyBytes(if (a.clean()) 200 else 409, "text/plain", out.items);
+}
+
+/// Checks and repairs the map after a restore.
+fn operate(repair: bool, query: []const u8, body: []const u8) wk.Response {
+    const highest = param(query, "highest");
+    if (!repair) {
+        var a = operator.check(highest) catch return adminFailed();
+        return answerReply(&a);
+    }
+    if (highest == null) return wk.reply(400, "repair needs highest\n", .{});
+    const more = if (std.mem.indexOf(u8, query, "again=")) |i| query[i + 6 ..] else "";
+    const hex = std.mem.trim(u8, body, " \n");
+    const accept = gpa.alloc(u8, hex.len / 2) catch return wk.reply(500, "no memory\n", .{});
+    defer gpa.free(accept);
+    const again = gpa.alloc(u8, more.len / 2) catch return wk.reply(500, "no memory\n", .{});
+    defer gpa.free(again);
+    _ = std.fmt.hexToBytes(accept, hex) catch return wk.reply(400, "not what a repair gave\n", .{});
+    _ = std.fmt.hexToBytes(again, more) catch return wk.reply(400, "not what a repair gave\n", .{});
+    var a = operator.repair(highest.?, accept, again) catch return adminFailed();
+    return answerReply(&a);
 }
 
 fn adminRoute(op: []const u8, query: []const u8) wk.Response {
@@ -110,13 +152,6 @@ fn adminRoute(op: []const u8, query: []const u8) wk.Response {
             }
         }
         return wk.replyBytes(200, "text/plain", out.items);
-    } else if (std.mem.eql(u8, op, "check") or std.mem.eql(u8, op, "repair")) {
-        const highest = param(query, "highest");
-        var r = if (std.mem.eql(u8, op, "repair") and highest != null)
-            admin.repair(highest.?) catch return adminFailed()
-        else
-            admin.check(highest) catch return adminFailed();
-        return reportReply(&r);
     }
     return wk.reply(404, "not found\n", .{});
 }
@@ -144,7 +179,12 @@ pub fn fetch(req: *wk.Request) !wk.Response {
         }
         return wk.replyBytes(200, "text/plain", out.items);
     }
-    if (std.mem.startsWith(u8, path, "/admin/")) return adminRoute(path[7..], query);
+    if (std.mem.startsWith(u8, path, "/admin/")) {
+        const op = path[7..];
+        const repair = std.mem.eql(u8, op, "repair");
+        if (repair or std.mem.eql(u8, op, "check")) return operate(repair, query, try req.readBody());
+        return adminRoute(op, query);
+    }
     if (std.mem.startsWith(u8, path, "/hit/") and post) {
         var series: [160]u8 = undefined;
         const text = std.fmt.bufPrint(series[0 .. series.len - 1], "page:{s}", .{path[5..]}) catch

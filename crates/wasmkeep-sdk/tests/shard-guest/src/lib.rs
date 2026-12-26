@@ -1144,6 +1144,9 @@ impl http::Guest for Guest {
         if a.class == "app" {
             return api::handle(r, o);
         }
+        if a.class == "operator" {
+            return shard::operator::MapOperator::handle(r, o);
+        }
         let result = match (a.class.as_str(), path.strip_prefix("/test/")) {
             // An app's code around the store: two writes in its own transaction, undone.
             ("fixed", Some(rest)) if rest.starts_with("undone/") => {

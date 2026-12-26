@@ -197,6 +197,9 @@ func (n Names) Keeper() string { return n.Class + "/" + n.Map }
 // Directory is the map's directory's address.
 func (n Names) Directory() string { return n.DirectoryClass + "/shard:" + n.Map }
 
+// Operator is the address of the one actor that checks and repairs the map.
+func (n Names) Operator() string { return "operator/" + n.Map }
+
 // ShardNumber is the number of the shard of this map at address; false if
 // address is not one (a number in canonical decimal, at most 2^63 - 1).
 func (n Names) ShardNumber(address string) (uint64, bool) {

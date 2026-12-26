@@ -21,6 +21,7 @@ From the repository root:
 ```bash
 (cd sdks/typescript && npm ci)
 (cd examples/ts-page-views && npm ci && npm run build)
+(cd examples/ts-page-views && curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/directory.wasm")
 examples/go-page-views/build.sh   # TinyGo 0.45 (see build.sh)
 cargo run -p wasmkeep-cli -- serve \
   --actor app=examples/go-page-views/page-views.wasm \

@@ -196,22 +196,22 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   ([has it happened?](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map)).
 - **An `aside` range** left by a `repair` is reopened or dropped with
   `admin.clear_aside(highest, shard, lo, how)` while the map is held.
-- **After a restore, the operator is the Rust or the TypeScript SDK.** The `repair` of Go, Python, C and Zig does
-  not confirm a keeper of 0.19 that was put back, and says so.
-- **After restoring an app with a sharded store, hold the map and run `check`**
+- **After restoring an app with a sharded store, hold the map and have its
+  [operator](#the-operator-of-a-map) check it**
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 #### The map without a Rust toolchain
 
-From 0.20 a release carries the two classes, built from
+From 0.20 a release carries the map's classes, built from
 [`examples/sharded-kv`](../examples/sharded-kv): `sharded-kv.wasm` (the shards
-and their keeper) and `directory.wasm` (the published map). They are signed like
+and their keeper), `directory.wasm` (the published map) and `map-operator.wasm`
+([its operator](#the-operator-of-a-map)). They are signed like
 its other files, and the notices of the libraries in them are in
 `THIRD_PARTY_NOTICES-components.txt`.
 
 ```bash
 # $v: the version of your wasmkeep binary, 0.20.0 or later
-for f in sharded-kv.wasm directory.wasm; do
+for f in sharded-kv.wasm directory.wasm map-operator.wasm; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
 done
 ```
@@ -228,14 +228,18 @@ access = "internal"
 component = "directory.wasm"
 access = "internal"
 
+[classes.operator]
+component = "map-operator.wasm"
+access = "internal"
+
 [classes.app]
 component = "app.wasm"
 access = "open"
 ```
 
 Without the file, the same for one node is `wasmkeep serve --actor
-kv=sharded-kv.wasm --actor directory=directory.wasm --actor app=app.wasm --access
-kv=internal --access directory=internal`. **In TypeScript**
+kv=sharded-kv.wasm --actor directory=directory.wasm --actor operator=map-operator.wasm --actor
+app=app.wasm --access kv=internal --access directory=internal --access operator=internal`. **In TypeScript**
 ([`examples/ts-sharded-kv`](../examples/ts-sharded-kv)):
 
 ```ts
@@ -293,6 +297,66 @@ What you choose, and where:
 
 A class of your own around the store (another rule for callers, other tables, other
 sizes of a change) is still written with the Rust SDK: `kv::mapped`.
+
+#### The operator of a map
+
+`map-operator.wasm` checks and repairs a map, and says in words what to do next. It
+needs an operator's call: it keeps nothing, does nothing by itself, and changes a map only
+while the map is held. One actor of the class serves each map, `operator/users`.
+
+**Deploy it with the map, not on the day of a restore.** `wasmkeep deploy` warns when an
+app has a map and no operator. If it is missing when you need it, add it in the deploy that
+sets the hold, or once `wasmkeep actor restore` says that it is done. Never between the two:
+another deploy makes a restore that waits refuse.
+
+```rust
+use wasmkeep_sdk::shard::operator::Operator;
+
+let operator = Operator::new("kv", "users");       // the store's class, the map
+let found = operator.check(Some(7))?;               // 7: what `actor list --map` prints
+for line in &found.lines { println!("{}", line.text); }
+for text in &found.advice { println!("-> {text}"); }
+let done = operator.repair(7, b"", b"")?;           // with the map held
+```
+
+Every SDK has the same three calls and the same answer:
+
+| | |
+| --- | --- |
+| Rust | `shard::operator::Operator::new("kv", "users")`: `check`, `repair`, `clear_aside` |
+| TypeScript | `new shard.Operator("kv", "users")`: `check`, `repair`, `clearAside` |
+| Python | `shard.Operator("kv", "users")`: `check`, `repair`, `clear_aside` |
+| Go | `shard.NewOperator("kv", "users", wasmkeep.Caller)`: `Check`, `Repair`, `ClearAside` |
+| C | `wk_map_operator_of("kv", "users")`: `wk_map_operator_check`, `_repair`, `_clear_aside` |
+| Zig | `wk.shard.Operator.init("kv", "users")`: `check`, `repair`, `clearAside` |
+
+The advice names Rust's calls: `Admin::repair(7)` is `operator.repair(7, ...)`.
+
+- `clean` is true when nothing is left but to lift the hold.
+- **`newer` is not empty:** the repair stopped and changed nothing more. These rows would be
+  left behind. Export the shards, compare, then call `repair` with `accept`: it goes on only
+  if they are still exactly those rows. A range that says `serves` is one that the repair would
+  take from the shard that serves it, mostly because the directory was put back: read the
+  advice first.
+- **Without the hold** `repair` changes nothing and asks for nothing: its report says `not-held`.
+- **`again` is not empty:** there is more to do than one call has time for (about 20 s). Keep
+  the map held, and call `repair` with it, and with the same `accept`, in another request.
+- **Lost in the middle,** or an error: keep the map held and call it again.
+- **Several maps,** as after a restore of the whole app: each has its own operator, so call
+  them in a loop, with one hold for all (`WASMKEEP_SHARD_HOLD=*`). One that stops keeps no
+  other from its repair, and one that is clean already takes a moment. A repair can take 20 s:
+  begin none that your event has no time for. The example does it in
+  [`admin/repair-all`](../examples/sharded-kv/README.md#after-a-restore).
+- Every actor of the app may call it, and its front; nobody from outside, whatever the
+  class's `access`. `OPERATOR_CALLERS=admin` in its configuration allows those classes only.
+  From 0.21 the shards take the steps of a repair from the operator alone.
+- **The class is named `operator`,** and its `access` is `internal`: `wasmkeep deploy` warns
+  otherwise. An outside request is refused in any case, but would create an actor.
+- **One or the other, never both on one map:** the operator, or `repair` from the app's own
+  SDK. An app that is built with 0.19 repairs in the order of 0.19 and does not see all that
+  the shards say.
+- **Its release** is that of the shards or a later one. It refuses to repair a map with a part
+  that is built with a later SDK. Never upgrade while a map is held.
 
 #### From the TypeScript classes to the components
 
@@ -543,8 +607,8 @@ users = kv.MapClient("kv", "users", route=shard.Shape(8))
 v1 = users.put("user:42", "Ada")
 users.compare_and_set("user:42", v1, "Ada L.")
 op = admin.split(0, 1 << 59)                     # behind the app's own check
-report = admin.check(highest)                    # after a restore; report.clean
-report = admin.repair(highest)                   # with the map held, after check; not for a keeper of 0.19 put back
+operator = shard.Operator("kv", "users")         # after a restore, with the map held
+found = operator.check(highest)                  # found.clean, found.advice; then operator.repair(highest)
 
 views = aggregate.Client("views", route=aggregate.Leaves(8))
 views.add(client_ip, [("total", 1)])
@@ -655,8 +719,8 @@ users := kv.NewMap("kv", "users", wasmkeep.Actors).Route(shard.Shape(8))
 v1, err := users.Put("user:42", []byte("Ada"))
 _, err = users.CompareAndSet("user:42", kv.Version(v1), []byte("Ada L."))
 op, err := admin.Split(0, 1<<59)                    // behind the app's own check
-report, err := admin.Check(&highest)                // after a restore; report.Clean()
-report, err = admin.Repair(highest)                 // with the map held, after Check; not for a keeper of 0.19 put back
+operator := shard.NewOperator("kv", "users", wasmkeep.Caller) // after a restore, with the map held
+found, err := operator.Check(&highest)              // found.Clean, found.Advice; then operator.Repair(highest, nil, nil)
 
 views := aggregate.New("views", wasmkeep.HeaderCaller).Route(aggregate.Leaves(8))
 err = views.Add(clientIP, []aggregate.Amount{{Series: "total", Amount: 1}})
@@ -760,9 +824,10 @@ static wk_kv_map users;                                 /* owns a snapshot route
 users = wk_kv_map_client("kv", "users");
 wk_kv_map_route_shape(&users, 8);
 wk_kv_map_put(&users, wk_str("user:42"), wk_str("Ada"), &v1, &err);  /* WK_KV_CLOSED after retry_for_ms */
-wk_shard_report report;
-wk_shard_admin_check(&admin, &highest, &report, &serr); /* after a restore; wk_shard_report_clean */
-wk_shard_report_free(&report);
+wk_map_operator medic = wk_map_operator_of("kv", "users"); /* after a restore, with the map held */
+wk_map_answer found;
+if (wk_map_operator_check(&medic, &highest, &found, &serr)) /* found.clean, found.advice */
+  wk_map_answer_free(&found);
 
 wk_aggregate views = wk_aggregate_client("views");
 wk_aggregate_route_leaves(&views, 8);
@@ -836,6 +901,7 @@ The Zig SDK also wraps the C SDK's pattern callers:
 
 ```zig
 const admin = wk.shard.Admin.init("kv", "users");     // comptime constants are fine
+const operator = wk.shard.Operator.init("kv", "users");
 const views = wk.aggregate.Client.init("views").routeLeaves(8);
 var users: wk.kv.MapClient = undefined;                // owns a snapshot route's map
 
@@ -845,8 +911,8 @@ fn example() !void {
     users.routeShape(8);
     _ = try users.put("user:42", "Ada");
     try views.add("10.0.0.7", &.{.{ .series = "total", .amount = 1 }});
-    var report = try admin.check(highest);            // report.clean(), report.line(i, &buf)
-    defer report.deinit();
+    var found = try operator.check(highest);          // after a restore: found.clean(), found.advice()
+    defer found.deinit();
 }
 ```
 

@@ -53,6 +53,9 @@ impl World {
     pub(super) fn put_back(&self, name: &str, copy: &Snapshot) {
         if self.lives.get() {
             self.waits_out(name);
+            // About 31 s on a node. Two restores never fall into one moment, and the
+            // versions that the second life gives lie past those of the first.
+            self.now.set(self.now.get() + 1_000);
         }
         if self.audit.borrow().is_some() && name != KEEPER {
             let held = self.held_by(name);

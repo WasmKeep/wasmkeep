@@ -344,6 +344,21 @@ pub(super) fn version_flags(args: &DeployArgs) -> Vec<&'static str> {
     .collect()
 }
 
+/// What to say of a map's operator that is not there; and whether these changes have one,
+/// whose rule their plan shows.
+fn map_operator(changes: &wasmkeep_server::apps::Changes) -> bool {
+    let classes = changes.classes.as_deref().unwrap_or_default();
+    if let Some(warning) = crate::map_operator::missing(classes) {
+        eprintln!("warning: {warning}");
+    }
+    crate::map_operator::is_in(classes)
+}
+fn print_exposed(operator: bool, diff: &wasmkeep_server::apps::Diff) {
+    if let Some(warning) = crate::map_operator::exposed(diff).filter(|_| operator) {
+        eprintln!("warning: {warning}");
+    }
+}
+
 /// Before the switch of a deploy that replaces a lost version: what its
 /// changes cannot show.
 fn print_lost(diff: &wasmkeep_server::apps::Diff) {
@@ -456,6 +471,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         rt.block_on(app_ref.rollback_lifting(args.allow_reopen, &lift_hold))
             .map_err(named)?
     } else if let (Some(changes), Some(p)) = (file_changes, &project) {
+        let operator = map_operator(&changes);
         // Reads components of either world: the live nodes decide (`wasi3`).
         let runtime = Runtime::new(&RuntimeConfig {
             experimental_wasi_0_3: true,
@@ -464,6 +480,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         let shown = p.path.display().to_string();
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             print_lost(diff);
+            print_exposed(operator, diff);
             project::print_plan(&shown, tenant, name, diff);
             asset_plan(diff, asset_scan.as_ref(), args.yes)
         }))
@@ -585,8 +602,10 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             connections: None,
             replace_lost: args.replace_lost_version.then(|| args.without.clone()),
         };
+        let operator = map_operator(&changes);
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             print_lost(diff);
+            print_exposed(operator, diff);
             asset_plan(diff, asset_scan.as_ref(), args.yes)
         }))
         .map_err(named)?

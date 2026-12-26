@@ -232,7 +232,7 @@ and their tests read the shared vectors in
 | `directory` | `directory.Point(key)`; `directory.New(address, caller)`: `Lookup`, `Entries`; `Map.Lookup` |
 | `aggregate` | `aggregate.New(tree, headerCaller)`: `Add`, `AddDurable`, `Read`, `List`, `Setup`, `Stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
 | `kv` | `kv.NewMap(class, map, wasmkeep.Actors)`: `Get`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`; `Route`, `RetryFor`. A shard's refusal is followed (the hint once, then the map) for `RetryFor`, then `kv.ErrClosed`; a failed call is never resent |
-| `shard` | `shard.NewAdmin(class, map, caller)`: `Setup`, `Split`, `Merge`, `MoveBoundary`, `Summary`, `Source`, `Sizes`, `Status`, `Cancel`, `Check`, `Repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
+| `shard` | `shard.NewAdmin(class, map, caller)`: `Setup`, `Split`, `Merge`, `MoveBoundary`, `Summary`, `Source`, `Sizes`, `Status`, `Cancel`; `shard.NewOperator(class, map, caller)`: `Check`, `Repair`, `ClearAside`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
 | `room` | `room.New(address, caller)`: `Publish`, `History`, `HistoryJSON`: the client of a [big room](../../docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream) |
 
 See [examples/go-page-views](../../examples/go-page-views).

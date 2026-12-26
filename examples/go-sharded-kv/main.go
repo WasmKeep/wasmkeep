@@ -21,10 +21,13 @@
 //   - GET /admin/status: idle <shards> or busy <op>, then <shard> <rows> per
 //     shard.
 //   - POST /admin/check?highest=H, POST /admin/repair?highest=H: after a
-//     restore, with the map held: the report's lines, then clean or not clean.
+//     restore, with the map held: the report's lines, what to do next, then clean
+//     or not clean. The next repair takes what is after accept: as its body, and
+//     what is after again: as &again=.
 package main
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -40,6 +43,8 @@ import (
 var (
 	users = kv.NewMap("kv", "users", wasmkeep.Actors).Route(shard.Shape(2))
 	admin = shard.NewAdmin("kv", "users", wasmkeep.Caller)
+	// Checks and repairs the map after a restore: map-operator.wasm of a release.
+	operator = shard.NewOperator("kv", "users", wasmkeep.Caller)
 )
 
 func init() { wasmkeep.Serve(wasmkeep.Actor{Fetch: fetch}) }
@@ -59,7 +64,7 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 			body += key + "\n"
 		}
 	case strings.HasPrefix(path, "/admin/"):
-		body, err = administer(strings.TrimPrefix(path, "/admin/"), query)
+		body, err = administer(strings.TrimPrefix(path, "/admin/"), query, string(req.Body()))
 	default:
 		return wasmkeep.Text(404, "see main.go for the routes\n")
 	}
@@ -132,7 +137,7 @@ func param(query, name string) (uint64, bool) {
 	return 0, false
 }
 
-func administer(op, query string) (string, error) {
+func administer(op, query, body string) (string, error) {
 	lo, hasLo := param(query, "lo")
 	at, hasAt := param(query, "at")
 	highest, hasHighest := param(query, "highest")
@@ -180,27 +185,43 @@ func administer(op, query string) (string, error) {
 		return out, nil
 	case "check":
 		if !hasHighest {
-			return reported(admin.Check(nil))
+			return reported(operator.Check(nil))
 		}
-		return reported(admin.Check(&highest))
+		return reported(operator.Check(&highest))
 	case "repair":
 		if !hasHighest {
 			return "", errRoute
 		}
-		return reported(admin.Repair(highest))
+		_, again, _ := strings.Cut(query, "again=")
+		accept, err := hex.DecodeString(strings.TrimSpace(body))
+		goOn, bad := hex.DecodeString(again)
+		if err != nil || bad != nil {
+			return "", errRoute
+		}
+		return reported(operator.Repair(highest, accept, goOn))
 	}
 	return "", errRoute
 }
 
-func reported(r shard.Report, err error) (string, error) {
+func reported(a shard.Answer, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
 	out := ""
-	for _, line := range r.Lines {
-		out += line.String() + "\n"
+	for _, line := range a.Lines {
+		out += line.Text + "\n"
 	}
-	if !r.Clean() {
+	// Rows that the map would leave behind: export and compare them first.
+	for _, text := range append(a.Newer, a.Advice...) {
+		out += text + "\n"
+	}
+	if len(a.Accept) > 0 {
+		out += "accept: " + hex.EncodeToString(a.Accept) + "\n"
+	}
+	if len(a.Again) > 0 {
+		out += a.Waits + "\nagain: " + hex.EncodeToString(a.Again) + "\n"
+	}
+	if !a.Clean {
 		return "", errNotClean(out + "not clean\n")
 	}
 	return out + "clean\n", nil

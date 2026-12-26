@@ -776,6 +776,11 @@ bool wk_shard_names_valid(const wk_shard_names *n) {
   return name_ok(n->map) && class_ok(n->class_name) && class_ok(n->directory_class);
 }
 
+const char *wk_shard_operator_address(const wk_shard_names *n, char *out) {
+  snprintf(out, WK_SHARD_ADDRESS_LEN, "operator/%s", n->map);
+  return out;
+}
+
 const char *wk_shard_address(const wk_shard_names *n, uint64_t shard, char *out) {
   snprintf(out, WK_SHARD_ADDRESS_LEN, "%s/%s.%" PRIu64, n->class_name, n->map, shard);
   return out;
@@ -819,13 +824,6 @@ const char *wk_shard_span_format(wk_shard_span s, char *out) {
   return out;
 }
 
-static bool span_contains(wk_shard_span s, uint64_t p) { return s.lo <= p && (s.unbounded || p < s.hi); }
-static bool span_eq(wk_shard_span a, wk_shard_span b) {
-  return a.lo == b.lo && a.unbounded == b.unbounded && (a.unbounded || a.hi == b.hi);
-}
-static bool overlaps(wk_shard_span a, wk_shard_span b) {
-  return (a.unbounded || b.lo < a.hi) && (b.unbounded || a.lo < b.hi);
-}
 static wk_shard_span entry_span(const wk_directory_entry *e) {
   wk_shard_span s = {e->lo, e->unbounded ? 0 : e->hi, e->unbounded};
   return s;
@@ -1774,900 +1772,6 @@ bool wk_shard_decode_auto_status(const void *p, size_t len, wk_shard_auto_status
   return true;
 }
 
-/* ----------------------------------------------------------- the report */
-
-bool wk_shard_line_blocks(const wk_shard_line *l) {
-  return l->kind != WK_SHARD_LINE_ASIDE && l->kind != WK_SHARD_LINE_CHANGE && l->kind != WK_SHARD_LINE_NOT_HELD;
-}
-
-const char *wk_shard_line_format(const wk_shard_line *l, char *out, size_t size) {
-  char sp[40];
-  if (size == 0) return out; /* nothing may be written, not even a terminator */
-  wk_shard_span_format(l->span, sp);
-  switch (l->kind) {
-    case WK_SHARD_LINE_NO_NUMBER: snprintf(out, size, "no-number"); break;
-    case WK_SHARD_LINE_NO_MAP: snprintf(out, size, "no-map"); break;
-    case WK_SHARD_LINE_NO_KEEPER: snprintf(out, size, "no-keeper"); break;
-    case WK_SHARD_LINE_UNCONFIRMED: snprintf(out, size, "unconfirmed"); break;
-    case WK_SHARD_LINE_SILENT: snprintf(out, size, "silent %" PRIu64, l->shard); break;
-    case WK_SHARD_LINE_BEYOND: snprintf(out, size, "beyond %s", l->target); break;
-    case WK_SHARD_LINE_TWO: {
-      /* Bounded offsets: snprintf returns the length it wanted, so clamp the offset at the
-       * end of the buffer instead of rescanning for a terminator. */
-      int w = snprintf(out, size, "two %s ", sp);
-      size_t at = w < 0 ? 0 : (size_t)w;
-      for (size_t i = 0; i < l->shard_count && at < size - 1; i++) {
-        w = snprintf(out + at, size - at, "%s%" PRIu64, i ? "," : "", l->shards[i]);
-        if (w < 0) break;
-        at += (size_t)w;
-      }
-      break;
-    }
-    case WK_SHARD_LINE_UNSERVED: snprintf(out, size, "none %s", sp); break;
-    case WK_SHARD_LINE_INCOMING:
-      snprintf(out, size, "incoming %" PRIu64 " %s sealed=%" PRIu64, l->shard, sp, l->sealed);
-      break;
-    case WK_SHARD_LINE_UNNAMED:
-      snprintf(out, size, "unnamed %" PRIu64 " %s %s", l->shard, sp, l->named && *l->named ? l->named : "-");
-      break;
-    case WK_SHARD_LINE_GRANT: snprintf(out, size, "grant %" PRIu64 " %s", l->op, l->target); break;
-    case WK_SHARD_LINE_UNGRANTED: snprintf(out, size, "ungranted %" PRIu64 " %" PRIu64, l->shard, l->op); break;
-    case WK_SHARD_LINE_ORPHAN: snprintf(out, size, "orphan %" PRIu64 " %" PRIu64, l->shard, l->op); break;
-    case WK_SHARD_LINE_BEHIND: snprintf(out, size, "behind %" PRIu64 " %" PRIu64, l->shard, l->op); break;
-    case WK_SHARD_LINE_ASIDE: snprintf(out, size, "aside %" PRIu64 " %s", l->shard, sp); break;
-    case WK_SHARD_LINE_CHANGE:
-      snprintf(out, size, "change %" PRIu64 " %" PRIu64 " %s", l->shard, l->op, l->step);
-      break;
-    case WK_SHARD_LINE_NOT_HELD: snprintf(out, size, "not-held %" PRIu64, l->shard); break;
-    case WK_SHARD_LINE_LOST: snprintf(out, size, "lost %" PRIu64 " %" PRIu64 " %s", l->shard, l->op, sp); break;
-    case WK_SHARD_LINE_STALE: snprintf(out, size, "stale %" PRIu64 " %" PRIu64 " %s", l->shard, l->op, sp); break;
-    default: snprintf(out, size, "?");
-  }
-  return out;
-}
-
-bool wk_shard_report_clean(const wk_shard_report *r) {
-  if (!r->has_highest) return false;
-  for (size_t i = 0; i < r->line_count; i++)
-    if (wk_shard_line_blocks(&r->lines[i])) return false;
-  return true;
-}
-
-void wk_shard_report_free(wk_shard_report *r) {
-  for (size_t i = 0; r->shards && i < r->shard_count; i++)
-    if (r->shards[i]) mem_free(&r->shards[i]->mem_);
-  if (r->keeper) mem_free(&r->keeper->mem_);
-  if (r->map) mem_free(&r->map->mem_);
-  mem_free(&r->mem_);
-  memset(r, 0, sizeof *r);
-}
-
-/* A growing list of lines (malloc'd while the analysis runs). */
-typedef struct line_list {
-  wk_shard_line *v;
-  size_t n, cap;
-} line_list;
-
-static wk_shard_line *push_line(line_list *l, wk_shard_line_kind kind) {
-  if (l->n == l->cap) {
-    l->cap = l->cap ? 2 * l->cap : 16;
-    l->v = xrealloc(l->v, sizeof *l->v * l->cap);
-  }
-  wk_shard_line *x = &l->v[l->n++];
-  memset(x, 0, sizeof *x);
-  x->kind = kind;
-  x->target = x->named = x->step = "";
-  return x;
-}
-
-/* Adds a segment's line, merged into the last one when they are the same
- * finding on adjacent segments. */
-static void extend_line(line_list *l, const wk_shard_line *x) {
-  if (l->n > 0) {
-    wk_shard_line *last = &l->v[l->n - 1];
-    if (last->kind == x->kind && !last->span.unbounded && last->span.hi == x->span.lo) {
-      bool same = true;
-      if (x->kind == WK_SHARD_LINE_TWO)
-        same = last->shard_count == x->shard_count &&
-               memcmp(last->shards, x->shards, sizeof(uint64_t) * x->shard_count) == 0;
-      else if (x->kind == WK_SHARD_LINE_UNNAMED)
-        same = last->shard == x->shard && strcmp(last->named, x->named) == 0;
-      else if (x->kind == WK_SHARD_LINE_LOST || x->kind == WK_SHARD_LINE_STALE)
-        same = last->shard == x->shard && last->op == x->op;
-      if (same) {
-        /* A range's count is the range's, not the segment's. */
-        last->span.hi = x->span.hi;
-        last->span.unbounded = x->span.unbounded;
-        return;
-      }
-    }
-  }
-  *push_line(l, x->kind) = *x;
-}
-
-static void append_lines(line_list *to, const line_list *from) {
-  for (size_t i = 0; i < from->n; i++) *push_line(to, from->v[i].kind) = from->v[i];
-}
-
-static int u64_cmp(const void *a, const void *b) {
-  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-  return x < y ? -1 : x > y;
-}
-
-typedef struct analysis {
-  const wk_shard_names *names;
-  const wk_shard_report *r;
-  uint64_t count;
-} analysis;
-
-static const wk_shard_view *seen_view(const analysis *a, uint64_t n) {
-  return n < a->r->shard_count ? a->r->shards[n] : NULL;
-}
-
-static bool op_eq(bool ha, uint64_t a, bool hb, uint64_t b) { return ha && hb && a == b; }
-
-/* A source's change in progress (not still asking for its grant). */
-static bool moving_at(const analysis *a, uint64_t n) {
-  const wk_shard_view *v = seen_view(a, n);
-  return v && v->has_change && v->change.source && strcmp(v->change.step, "asked") != 0;
-}
-
-/* The keeper's grant of op to me, whose source asks again. */
-static bool asked_again(const analysis *a, bool has_op, uint64_t op, const char *me) {
-  const wk_shard_keeper_status *k = a->r->keeper;
-  if (!k || !k->has_current || !has_op || k->current.op != op || strcmp(k->current.target, me) != 0) return false;
-  uint64_t sn;
-  if (!is_shard(a->names, k->current.source, &sn)) return false;
-  const wk_shard_view *v = seen_view(a, sn);
-  return v && v->has_change && v->change.source && strcmp(v->change.step, "asked") == 0 && !v->change.has_op;
-}
-
-static const wk_shard_range_view *range_at(const analysis *a, uint64_t n, uint64_t p) {
-  const wk_shard_view *v = seen_view(a, n);
-  if (!v) return NULL;
-  for (size_t i = 0; i < v->range_count; i++)
-    if (span_contains(v->ranges[i].span, p)) return &v->ranges[i];
-  return NULL;
-}
-
-/* A change's target activated (an open change of that op, or the range
- * served there), or named by the map for all of the range. */
-static bool activated_or_named(const analysis *a, const wk_shard_change_view *c, uint64_t op) {
-  bool activated = false;
-  uint64_t t;
-  if (is_shard(a->names, c->peer, &t)) {
-    const wk_shard_view *tv = seen_view(a, t);
-    if (tv) {
-      activated = tv->has_change && !tv->change.source && tv->change.has_op && tv->change.op == op &&
-                  strcmp(tv->change.step, "open") == 0;
-      for (size_t i = 0; i < tv->range_count; i++)
-        if (strcmp(tv->ranges[i].state, "serving") == 0 && overlaps(tv->ranges[i].span, c->span)) activated = true;
-    }
-  }
-  const wk_directory_map *m = a->r->map;
-  bool named = m != NULL;
-  for (size_t i = 0; m && i < m->count; i++)
-    if (overlaps(entry_span(&m->entries[i]), c->span) && strcmp(m->entries[i].target, c->peer) != 0) named = false;
-  return activated || named;
-}
-
-/* Past its commit, a change's range is the target's (#786). The target
- * holds the copy sealed in the source's round, which the source opens
- * again. */
-static bool reopens(const analysis *a, const wk_shard_change_view *c) {
-  uint64_t t;
-  if (!is_shard(a->names, c->peer, &t)) return false;
-  const wk_shard_view *v = seen_view(a, t);
-  if (!v || !v->has_change) return false;
-  const wk_shard_change_view *tc = &v->change;
-  bool same_op = (!tc->has_op && !c->has_op) || (tc->has_op && c->has_op && tc->op == c->op);
-  return !tc->source && same_op && strcmp(tc->step, "incoming") == 0 && tc->sealed != 0 && tc->sealed == c->round;
-}
-
-/* The newer of a found moving shard's change (-1: none) and shard n's: an
- * older one is a row a restore brought back with its shard. */
-static int64_t newer(const analysis *a, int64_t found, uint64_t n) {
-  if (found < 0) return (int64_t)n;
-  const wk_shard_change_view *f = &seen_view(a, (uint64_t)found)->change, *c = &seen_view(a, n)->change;
-  return c->has_op && (!f->has_op || c->op > f->op) ? (int64_t)n : found;
-}
-
-static bool past_seal(const char *step) {
-  return strcmp(step, "sealed") == 0 || strcmp(step, "committed") == 0 || strcmp(step, "cleaning") == 0 ||
-         strcmp(step, "finishing") == 0;
-}
-
-/* The moving shard whose change, past its seal, the server of p serves
- * from before it: no row of the change, not ended (-1: none). */
-static int64_t stale_at(const analysis *a, uint64_t p, uint64_t server) {
-  int64_t found = -1;
-  for (uint64_t n = 0; n < a->count; n++) {
-    if (!moving_at(a, n)) continue;
-    const wk_shard_change_view *c = &seen_view(a, n)->change;
-    uint64_t t;
-    if (!span_contains(c->span, p) || !past_seal(c->step)) continue;
-    if (!is_shard(a->names, c->peer, &t) || t != server) continue;
-    const wk_shard_view *v = seen_view(a, server);
-    if (!v || !c->has_op || v->ended >= c->op) continue;
-    if (v->has_change && !v->change.source && v->change.has_op && v->change.op == c->op) continue;
-    found = newer(a, found, n);
-  }
-  return found;
-}
-
-/* The moving shard whose change past its commit left p to a target that
- * serves none of it (-1: none). */
-static int64_t lost_at(const analysis *a, uint64_t p) {
-  int64_t found = -1;
-  for (uint64_t n = 0; n < a->count; n++) {
-    if (!moving_at(a, n)) continue;
-    const wk_shard_change_view *c = &seen_view(a, n)->change;
-    if (span_contains(c->span, p) && (strcmp(c->step, "cleaning") == 0 || strcmp(c->step, "finishing") == 0) &&
-        !reopens(a, c))
-      found = newer(a, found, n);
-  }
-  return found;
-}
-
-void wk_shard_analyze(const wk_shard_names *names, wk_shard_report *r) {
-  analysis a = {names, r, r->has_highest ? sat_add(r->highest, 1) : r->shard_count};
-  const wk_directory_map *m = r->map;
-  const wk_shard_keeper_status *keeper = r->keeper;
-  line_list lines = {0};
-  char addr[WK_SHARD_ADDRESS_LEN];
-  if (!r->has_highest) push_line(&lines, WK_SHARD_LINE_NO_NUMBER);
-  if (!m) push_line(&lines, WK_SHARD_LINE_NO_MAP);
-  if (!keeper) push_line(&lines, WK_SHARD_LINE_NO_KEEPER);
-  else if (keeper->unconfirmed) push_line(&lines, WK_SHARD_LINE_UNCONFIRMED);
-  for (uint64_t n = 0; n < a.count; n++)
-    if (!seen_view(&a, n)) push_line(&lines, WK_SHARD_LINE_SILENT)->shard = n;
-  /* Each target the map names beyond the shards, once, in the map's order. */
-  for (size_t i = 0; m && i < m->count; i++) {
-    uint64_t sn;
-    if (is_shard(names, m->entries[i].target, &sn) && sn < a.count) continue;
-    bool before = false;
-    for (size_t j = 0; j < i; j++) before = before || strcmp(m->entries[j].target, m->entries[i].target) == 0;
-    if (!before) push_line(&lines, WK_SHARD_LINE_BEYOND)->target = m->entries[i].target;
-  }
-  /* The elementary segments: every boundary any shard or the map holds. */
-  size_t cut_count = 1, cut_cap = 16;
-  uint64_t *cuts = xrealloc(NULL, sizeof *cuts * cut_cap);
-  cuts[0] = 0;
-#define ADD_CUT(p)                                                   \
-  do {                                                               \
-    if (cut_count == cut_cap) cuts = xrealloc(cuts, sizeof *cuts * (cut_cap *= 2)); \
-    cuts[cut_count++] = (p);                                         \
-  } while (0)
-  for (uint64_t n = 0; n < a.count; n++) {
-    const wk_shard_view *v = seen_view(&a, n);
-    for (size_t i = 0; v && i < v->range_count; i++) {
-      ADD_CUT(v->ranges[i].span.lo);
-      if (!v->ranges[i].span.unbounded) ADD_CUT(v->ranges[i].span.hi);
-    }
-  }
-  for (size_t i = 0; m && i < m->count; i++) {
-    ADD_CUT(m->entries[i].lo);
-    if (!m->entries[i].unbounded) ADD_CUT(m->entries[i].hi);
-  }
-  /* A source at its last step has no range left, and a merge leaves no
-   * boundary in the map: the change alone says where its range began. */
-  for (uint64_t n = 0; n < a.count; n++) {
-    if (!moving_at(&a, n)) continue;
-    const wk_shard_span *span = &seen_view(&a, n)->change.span;
-    ADD_CUT(span->lo);
-    if (!span->unbounded) ADD_CUT(span->hi);
-  }
-#undef ADD_CUT
-  qsort(cuts, cut_count, sizeof *cuts, u64_cmp);
-  size_t unique = 0;
-  for (size_t i = 0; i < cut_count; i++)
-    if (i == 0 || cuts[i] != cuts[unique - 1]) cuts[unique++] = cuts[i];
-  line_list two = {0}, none = {0}, lost = {0}, stale = {0}, unnamed = {0};
-  uint64_t *serving = xrealloc(NULL, sizeof *serving * (a.count ? (size_t)min64(a.count, 1u << 20) : 1));
-  for (size_t i = 0; i < unique; i++) {
-    uint64_t lo = cuts[i];
-    wk_shard_span seg = {lo, 0, true};
-    if (i + 1 < unique) seg = (wk_shard_span){lo, cuts[i + 1], false};
-    size_t serving_count = 0;
-    for (uint64_t n = 0; n < a.count; n++) {
-      const wk_shard_range_view *g = range_at(&a, n, lo);
-      if (g && strcmp(g->state, "serving") == 0) serving[serving_count++] = n;
-    }
-    const char *named = "";
-    const wk_directory_entry *e = m ? wk_directory_map_lookup(m, lo) : NULL;
-    if (e) named = e->target;
-    bool in_change = false;
-    for (uint64_t n = 0; n < a.count; n++)
-      if (moving_at(&a, n) && span_contains(seen_view(&a, n)->change.span, lo)) in_change = true;
-    wk_shard_line x;
-    memset(&x, 0, sizeof x);
-    x.target = x.named = x.step = "";
-    x.span = seg;
-    if (serving_count > 1) {
-      uint64_t *list = mem_alloc(&r->mem_, sizeof *list * serving_count);
-      memcpy(list, serving, sizeof *list * serving_count);
-      x.kind = WK_SHARD_LINE_TWO;
-      x.shards = list;
-      x.shard_count = serving_count;
-      extend_line(&two, &x);
-    } else if (serving_count == 0) {
-      int64_t mv = lost_at(&a, lo);
-      if (mv >= 0) {
-        const wk_shard_change_view *c = &seen_view(&a, (uint64_t)mv)->change;
-        x.kind = WK_SHARD_LINE_LOST;
-        x.shard = (uint64_t)mv;
-        x.op = c->has_op ? c->op : 0;
-        extend_line(&lost, &x);
-      } else if (!in_change) {
-        x.kind = WK_SHARD_LINE_UNSERVED;
-        extend_line(&none, &x);
-      }
-    } else {
-      int64_t mv = stale_at(&a, lo, serving[0]);
-      if (mv >= 0) {
-        x.kind = WK_SHARD_LINE_STALE;
-        x.shard = (uint64_t)mv;
-        x.op = seen_view(&a, (uint64_t)mv)->change.op;
-        extend_line(&stale, &x);
-      }
-    }
-    for (size_t k = 0; m && k < serving_count; k++) {
-      if (strcmp(wk_shard_address(names, serving[k], addr), named) == 0) continue;
-      const wk_shard_range_view *g = range_at(&a, serving[k], lo);
-      wk_shard_line u;
-      memset(&u, 0, sizeof u);
-      u.kind = WK_SHARD_LINE_UNNAMED;
-      u.target = u.step = "";
-      u.shard = serving[k];
-      u.span = seg;
-      u.named = named;
-      u.has_rows = g->has_rows;
-      u.rows = g->rows;
-      extend_line(&unnamed, &u);
-    }
-  }
-  free(serving);
-  free(cuts);
-  append_lines(&lines, &two);
-  append_lines(&lines, &none);
-  append_lines(&lines, &lost);
-  append_lines(&lines, &stale);
-  append_lines(&lines, &unnamed);
-  free(two.v), free(none.v), free(lost.v), free(stale.v), free(unnamed.v);
-  /* Incoming ranges no change brings, and aside ranges. */
-  for (uint64_t n = 0; n < a.count; n++) {
-    const wk_shard_view *v = seen_view(&a, n);
-    if (!v) continue;
-    wk_shard_address(names, n, addr);
-    for (size_t i = 0; i < v->range_count; i++) {
-      const wk_shard_range_view *g = &v->ranges[i];
-      if (strcmp(g->state, "incoming") == 0) {
-        const wk_shard_change_view *c = v->has_change ? &v->change : NULL;
-        bool has_op = false;
-        uint64_t op = 0;
-        if (c && !c->source && span_eq(c->span, g->span)) has_op = c->has_op, op = c->op;
-        bool brings = false;
-        for (uint64_t s = 0; s < a.count; s++)
-          if (moving_at(&a, s)) {
-            const wk_shard_change_view *mc = &seen_view(&a, s)->change;
-            if (op_eq(has_op, op, mc->has_op, mc->op) && strcmp(mc->peer, addr) == 0) brings = true;
-          }
-        if (!brings && !asked_again(&a, has_op, op, addr)) {
-          wk_shard_line *x = push_line(&lines, WK_SHARD_LINE_INCOMING);
-          x->shard = n;
-          x->span = g->span;
-          x->sealed = has_op ? c->sealed : 0;
-          x->has_rows = g->has_rows;
-          x->rows = g->rows;
-        }
-      } else if (strcmp(g->state, "aside") == 0) {
-        wk_shard_line *x = push_line(&lines, WK_SHARD_LINE_ASIDE);
-        x->shard = n;
-        x->span = g->span;
-        x->has_rows = g->has_rows;
-        x->rows = g->rows;
-      }
-    }
-  }
-  /* A target's change no source names. An unknown op (none) matches a
-   * source's unknown one, as the other SDKs compare them. */
-  for (uint64_t n = 0; n < a.count; n++) {
-    const wk_shard_view *v = seen_view(&a, n);
-    if (!v || !v->has_change || v->change.source) continue;
-    wk_shard_address(names, n, addr);
-    const wk_shard_change_view *c = &v->change;
-    bool found = false;
-    for (uint64_t s = 0; s < a.count; s++)
-      if (moving_at(&a, s)) {
-        const wk_shard_change_view *mc = &seen_view(&a, s)->change;
-        if (strcmp(mc->peer, addr) == 0 &&
-            ((!mc->has_op && !c->has_op) || (mc->has_op && c->has_op && mc->op == c->op)))
-          found = true;
-      }
-    uint64_t op = c->has_op ? c->op : 0;
-    if (!found && !asked_again(&a, true, op, addr)) {
-      wk_shard_line *x = push_line(&lines, WK_SHARD_LINE_ORPHAN);
-      x->shard = n;
-      x->op = op;
-    }
-  }
-  /* The sources' changes. */
-  bool has_grant = keeper && keeper->has_current;
-  const wk_shard_granted *grant = has_grant ? &keeper->current : NULL;
-  uint64_t last_ended = keeper ? keeper->last_ended : 0;
-  for (uint64_t s = 0; s < a.count; s++) {
-    if (!moving_at(&a, s)) continue;
-    const wk_shard_change_view *c = &seen_view(&a, s)->change;
-    if (!c->has_op) continue;
-    uint64_t op = c->op;
-    /* Ending: the keeper has released the grant, the source finishes. */
-    bool ending = (strcmp(c->step, "finishing") == 0 || strcmp(c->step, "cancelling") == 0) && op <= last_ended;
-    bool granted = grant && grant->op == op && strcmp(grant->source, wk_shard_address(names, s, addr)) == 0;
-    wk_shard_line *x;
-    if (strcmp(c->step, "closed") == 0 && c->sealed != c->round && activated_or_named(&a, c, op)) {
-      x = push_line(&lines, WK_SHARD_LINE_BEHIND);
-    } else if (keeper && !granted && !ending) {
-      x = push_line(&lines, WK_SHARD_LINE_UNGRANTED);
-    } else {
-      x = push_line(&lines, WK_SHARD_LINE_CHANGE);
-      x->step = c->step;
-    }
-    x->shard = s;
-    x->op = op;
-  }
-  if (grant) {
-    uint64_t sn = 0;
-    bool shard = is_shard(names, grant->source, &sn);
-    const wk_shard_view *source = shard ? seen_view(&a, sn) : NULL;
-    bool held = source && source->has_change && source->change.source &&
-                (!source->change.has_op || source->change.op == grant->op);
-    /* A silent source is reported as silent, not as an orphan. */
-    bool silent = shard && sn < a.count && !seen_view(&a, sn);
-    if (!held && !silent) {
-      wk_shard_line *x = push_line(&lines, WK_SHARD_LINE_GRANT);
-      x->op = grant->op;
-      x->target = grant->source;
-    }
-  }
-  for (uint64_t n = 0; n < a.count; n++) {
-    const wk_shard_view *v = seen_view(&a, n);
-    if (v && !v->held) push_line(&lines, WK_SHARD_LINE_NOT_HELD)->shard = n;
-  }
-  r->lines = mem_alloc(&r->mem_, sizeof(wk_shard_line) * (lines.n ? lines.n : 1));
-  if (lines.n) memcpy(r->lines, lines.v, sizeof(wk_shard_line) * lines.n);
-  r->line_count = lines.n;
-  free(lines.v);
-}
-
-/* ----------------------------------------------------------- the repair */
-
-const char *wk_shard_step_format(const wk_shard_step *s, char *out, size_t size) {
-  char sp[40];
-  wk_shard_span_format(s->span, sp);
-  switch (s->kind) {
-    case WK_SHARD_STEP_RAISE: snprintf(out, size, "raise op=%" PRIu64 " shard=%" PRIu64, s->op, s->shard); break;
-    case WK_SHARD_STEP_ABANDON: snprintf(out, size, "abandon %" PRIu64, s->op); break;
-    case WK_SHARD_STEP_END_TARGET: snprintf(out, size, "end-target %" PRIu64 " %" PRIu64, s->shard, s->op); break;
-    case WK_SHARD_STEP_ADOPT:
-      if (strcmp(s->how, "commit") == 0)
-        snprintf(out, size, "adopt %" PRIu64 " %" PRIu64 " committed %" PRIu64, s->shard, s->op, s->version);
-      else
-        snprintf(out, size, "adopt %" PRIu64 " %" PRIu64 " %s", s->shard, s->op, s->how);
-      break;
-    case WK_SHARD_STEP_ASIDE:
-      if (s->op > 0) snprintf(out, size, "aside %" PRIu64 " %s end %" PRIu64, s->shard, sp, s->op);
-      else snprintf(out, size, "aside %" PRIu64 " %s", s->shard, sp);
-      break;
-    case WK_SHARD_STEP_OPEN:
-      snprintf(out, size, "open %" PRIu64 " %s end %" PRIu64 " v%" PRIu64, s->shard, sp, s->op, s->version);
-      break;
-    case WK_SHARD_STEP_MOVE: snprintf(out, size, "move %" PRIu64 " %s", s->shard, sp); break;
-    default: snprintf(out, size, "?");
-  }
-  return out;
-}
-
-/* The part two spans share, if any. */
-static bool meet(wk_shard_span a, wk_shard_span b, wk_shard_span *out) {
-  if (!overlaps(a, b)) return false;
-  out->lo = max64(a.lo, b.lo);
-  out->unbounded = a.unbounded && b.unbounded;
-  out->hi = a.unbounded && b.unbounded ? 0 : a.unbounded ? b.hi : b.unbounded ? a.hi : min64(a.hi, b.hi);
-  return true;
-}
-
-typedef struct step_list {
-  wk_shard_step *v;
-  size_t n, cap;
-} step_list;
-
-static wk_shard_step *push_step(step_list *l, wk_shard_step_kind kind, uint64_t shard) {
-  if (l->n == l->cap) {
-    l->cap = l->cap ? 2 * l->cap : 16;
-    l->v = xrealloc(l->v, sizeof *l->v * l->cap);
-  }
-  wk_shard_step *s = &l->v[l->n++];
-  memset(s, 0, sizeof *s);
-  s->kind = kind;
-  s->shard = shard;
-  s->how = "";
-  return s;
-}
-
-static void push_aside(step_list *l, uint64_t shard, wk_shard_span s) {
-  for (size_t i = 0; i < l->n; i++)
-    if (l->v[i].kind == WK_SHARD_STEP_ASIDE && l->v[i].shard == shard && span_eq(l->v[i].span, s) && l->v[i].op == 0)
-      return;
-  push_step(l, WK_SHARD_STEP_ASIDE, shard)->span = s;
-}
-
-static bool has_line(const wk_shard_report *r, wk_shard_line_kind kind, uint64_t shard, uint64_t op) {
-  for (size_t i = 0; i < r->line_count; i++)
-    if (r->lines[i].kind == kind && r->lines[i].shard == shard && r->lines[i].op == op) return true;
-  return false;
-}
-
-typedef struct plan {
-  const wk_shard_names *names;
-  const wk_shard_report *r;
-  const wk_shard_view **views;
-  size_t count;
-} plan;
-
-static const wk_shard_view *plan_view_of(const plan *p, const char *address) {
-  uint64_t t;
-  if (!is_shard(p->names, address, &t) || t >= p->count) return NULL;
-  return p->views[t];
-}
-
-/* The target peer of a change of op over s activated: an open change of
- * that op, or a serving range overlapping s. */
-static bool activated_at(const plan *p, const char *peer, uint64_t op, wk_shard_span s) {
-  const wk_shard_view *tv = plan_view_of(p, peer);
-  if (!tv) return false;
-  if (tv->has_change && !tv->change.source && tv->change.has_op && tv->change.op == op &&
-      strcmp(tv->change.step, "open") == 0)
-    return true;
-  for (size_t i = 0; i < tv->range_count; i++)
-    if (strcmp(tv->ranges[i].state, "serving") == 0 && overlaps(tv->ranges[i].span, s)) return true;
-  return false;
-}
-
-/* A shard whose change holds part of s. */
-static bool plan_moving(const plan *p, uint64_t n, wk_shard_span s) {
-  const wk_shard_view *v = p->views[n];
-  return v->has_change && overlaps(v->change.span, s);
-}
-
-/* Every entry of the map over s names shard. */
-static bool all_named(const plan *p, wk_shard_span s, const char *shard) {
-  const wk_directory_map *m = p->r->map;
-  for (size_t i = 0; i < m->count; i++)
-    if (overlaps(entry_span(&m->entries[i]), s) && strcmp(m->entries[i].target, shard) != 0) return false;
-  return true;
-}
-
-bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r, wk_shard_step **steps_out,
-                          size_t *count_out, wk_shard_error *err) {
-  *steps_out = NULL;
-  *count_out = 0;
-  char text[600], line[512], addr[WK_SHARD_ADDRESS_LEN];
-  for (size_t i = 0; i < r->line_count; i++) {
-    wk_shard_line_kind k = r->lines[i].kind;
-    if (k == WK_SHARD_LINE_NO_NUMBER || k == WK_SHARD_LINE_NO_MAP || k == WK_SHARD_LINE_NO_KEEPER ||
-        k == WK_SHARD_LINE_SILENT || k == WK_SHARD_LINE_BEYOND) {
-      snprintf(text, sizeof text, "check is not complete (%s): repair needs every shard, the keeper and the map",
-               wk_shard_line_format(&r->lines[i], line, sizeof line));
-      return shard_fail(err, WK_SHARD_REFUSED, text);
-    }
-    if (k == WK_SHARD_LINE_UNCONFIRMED)
-      return shard_fail(err, WK_SHARD_REFUSED,
-                        "the keeper or its directory was put back (unconfirmed), and this SDK's repair does not "
-                        "confirm it: run the repair of the Rust or the TypeScript SDK");
-  }
-  for (size_t i = 0; i < r->line_count; i++)
-    if (r->lines[i].kind == WK_SHARD_LINE_NOT_HELD) {
-      snprintf(text, sizeof text, "shard %" PRIu64 " is not held: repair runs only while the hold names the map",
-               r->lines[i].shard);
-      return shard_fail(err, WK_SHARD_REFUSED, text);
-    }
-  /* A range lost or stale (#786) is the operator's: no rule brings its
-   * writes back, and finishing its change would hide it. */
-  for (size_t i = 0; i < r->line_count; i++)
-    if (r->lines[i].kind == WK_SHARD_LINE_LOST || r->lines[i].kind == WK_SHARD_LINE_STALE) {
-      snprintf(text, sizeof text,
-               "%s: the range's writes are on no shard that serves it; restore its shards first (the target to "
-               "after it opened the range, or the source to before its cleaning), then check again",
-               wk_shard_line_format(&r->lines[i], line, sizeof line));
-      return shard_fail(err, WK_SHARD_REFUSED, text);
-    }
-  const wk_directory_map *m = r->map;
-  const wk_shard_keeper_status *keeper = r->keeper;
-  if (!r->has_highest || !m || !keeper) return shard_fail(err, WK_SHARD_REFUSED, "check is not complete");
-  size_t count = 0;
-  for (size_t i = 0; i < r->shard_count; i++)
-    if (r->shards[i]) count++;
-  if ((uint64_t)count != r->highest + 1) return shard_fail(err, WK_SHARD_REFUSED, "check is not complete");
-  const wk_shard_view **views = xrealloc(NULL, sizeof *views * (count ? count : 1));
-  count = 0;
-  for (size_t i = 0; i < r->shard_count; i++)
-    if (r->shards[i]) views[count++] = r->shards[i];
-  plan p = {names, r, views, count};
-  step_list steps = {0};
-  /* The keeper's counters, past what any shard or the keeper knows. */
-  uint64_t op = keeper->last_ended;
-  for (size_t i = 0; i < keeper->change_count; i++) op = max64(op, keeper->changes[i].op);
-  if (keeper->has_current) op = max64(op, keeper->current.op);
-  for (size_t i = 0; i < count; i++) {
-    op = max64(op, max64(views[i]->seen, views[i]->ended));
-    if (views[i]->has_change && views[i]->change.has_op) op = max64(op, views[i]->change.op);
-  }
-  wk_shard_step *raise = push_step(&steps, WK_SHARD_STEP_RAISE, r->highest + 1);
-  raise->op = op;
-  for (size_t i = 0; i < r->line_count; i++)
-    if (r->lines[i].kind == WK_SHARD_LINE_GRANT) push_step(&steps, WK_SHARD_STEP_ABANDON, 0)->op = r->lines[i].op;
-  /* A change still asking for its grant, which the keeper does not hold,
-   * or whose grant's target was already activated: forgotten. */
-  for (size_t n = 0; n < count; n++) {
-    const wk_shard_view *v = views[n];
-    bool asking = v->has_change && v->change.source && strcmp(v->change.step, "asked") == 0 && !v->change.has_op;
-    const wk_shard_granted *grant =
-        keeper->has_current && strcmp(keeper->current.source, wk_shard_address(names, n, addr)) == 0
-            ? &keeper->current
-            : NULL;
-    wk_shard_span s = v->has_change ? v->change.span : (wk_shard_span){0, 0, true};
-    bool activated = grant && activated_at(&p, grant->target, grant->op, s);
-    /* The grant's target holding a copy of the grant's op (#835): the
-     * source, put back to before it learnt the op, would find that copy
-     * ahead of it once the hold is lifted, and the guard would empty it.
-     * The ask is forgotten, then the copy set aside, its change ended. */
-    const wk_shard_view *gv = grant ? plan_view_of(&p, grant->target) : NULL;
-    uint64_t gt;
-    bool copied = gv && gv->has_change && !gv->change.source && gv->change.has_op && gv->change.op == grant->op &&
-                  strcmp(gv->change.step, "incoming") == 0 && is_shard(p.names, grant->target, &gt);
-    if (asking && (!grant || activated || copied)) {
-      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
-      x->how = "forget";
-      x->version = m->version;
-    }
-    if (asking && copied) {
-      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, gt);
-      x->span = gv->change.span;
-      x->op = grant->op;
-    }
-  }
-  for (size_t i = 0; i < r->line_count; i++) {
-    const wk_shard_line *l = &r->lines[i];
-    if (l->kind != WK_SHARD_LINE_ORPHAN || l->shard >= count) continue;
-    const wk_shard_view *v = views[l->shard];
-    if (v->has_change && !v->change.source && strcmp(v->change.step, "open") == 0)
-      push_step(&steps, WK_SHARD_STEP_END_TARGET, l->shard)->op = l->op;
-  }
-  /* Every source's change with an op. */
-  for (size_t n = 0; n < count; n++) {
-    const wk_shard_view *v = views[n];
-    if (!v->has_change || !v->change.source || !v->change.has_op) continue;
-    const wk_shard_change_view *c = &v->change;
-    uint64_t cop = c->op;
-    wk_shard_span s = c->span;
-    bool ungranted = has_line(r, WK_SHARD_LINE_UNGRANTED, n, cop);
-    bool behind = has_line(r, WK_SHARD_LINE_BEHIND, n, cop);
-    const wk_shard_view *tv = plan_view_of(&p, c->peer);
-    const wk_shard_change_view *tc = NULL;
-    bool ended = false, serves = false, holds = false;
-    if (tv) {
-      if (tv->has_change && !tv->change.source && tv->change.has_op && tv->change.op == cop) tc = &tv->change;
-      ended = tv->ended >= cop;
-      for (size_t i = 0; i < tv->range_count; i++)
-        if (overlaps(tv->ranges[i].span, s)) {
-          holds = true;
-          serves = serves || strcmp(tv->ranges[i].state, "serving") == 0;
-        }
-    }
-    bool knows = tc != NULL;
-    bool opened = (tc && strcmp(tc->step, "open") == 0) || (ended && serves);
-    bool named = all_named(&p, s, c->peer);
-    const char *forget = "forget-aside";
-    wk_shard_address(names, n, addr);
-    for (size_t i = 0; i < m->count; i++)
-      if (overlaps(entry_span(&m->entries[i]), s) && strcmp(m->entries[i].target, addr) == 0) forget = "forget";
-    /* The target holds a copy of this op it has not opened (#835). */
-    bool copied = tc && strcmp(tc->step, "incoming") == 0;
-    const char *how = NULL;
-    const char *step = c->step;
-    if (strcmp(step, "committed") == 0 || strcmp(step, "cleaning") == 0 || strcmp(step, "finishing") == 0) {
-      if (ungranted || !named) how = "commit";
-    } else if (strcmp(step, "cancelling") == 0) {
-      if (ungranted) how = "cancel";
-    } else if (strcmp(step, "closed") == 0 || strcmp(step, "sealed") == 0) {
-      /* Its target's copy of a later round (#835): the source was put back
-       * past a reopening, and the copy holds rows of the round it lost.
-       * Taken on from its commit, the target would refuse its open as not
-       * sealed and the guard would empty the copy: cancelled instead, the
-       * copy set aside first. */
-      if (copied && tc->round > c->round) how = "cancel";
-      else if (opened || (named && !ended && (knows || !holds))) how = "commit";
-      else if (serves) how = forget;
-      else if (ungranted || behind) how = "cancel";
-      /* Its target has ended the change and keeps rows aside: a repair was
-       * cut off between the two. Left so, a shard before 0.19 would commit
-       * once the hold is lifted, take "ended" for opened, and delete the only
-       * rows that anybody serves. */
-      else if (ended && !knows) how = strcmp(forget, "forget") == 0 ? "cancel" : "forget-aside";
-    } else if (strcmp(step, "copying") == 0) {
-      /* Ungranted, or its target holding a copy (#835): a source put back
-       * inside its copy, the keeper still granting, would find that copy
-       * ahead of it once the hold is lifted, and the guard would empty it.
-       * Cancelled under the hold, the copy set aside first. One whose
-       * target holds nothing is left alone. One whose target has ended the
-       * change copies to nobody: a repair was cut off between the two. */
-      if (opened || serves) how = forget;
-      else if (ungranted || copied || (ended && !knows)) how = "cancel";
-    }
-    /* The source first, with `forget`: it asks the target nothing, so the copy
-     * stays, which may hold rows newer than what the source serves (#830; no
-     * line of `check` tells a source put back from a keeper put back). A cancel
-     * would drop it. Then the copy goes aside, its change ended with it: kept,
-     * reported, the operator's. The next round ends the grant that nobody is in.
-     * The target first, and a repair cut off between the two, a source of an SDK
-     * before 0.19 took "ended" for opened, and deleted its rows. One cancelling
-     * already sent its target nothing past what it holds. */
-    uint64_t t;
-    bool parted = how && strcmp(how, "cancel") == 0 && copied && strcmp(step, "cancelling") != 0 &&
-                  is_shard(p.names, c->peer, &t);
-    /* A range that serves again after a reopening is held until the bucket has
-     * it. A shard before 0.18.6 that forgets its change there never releases it,
-     * if its store is the app's own. So that one is cancelled, after its target's
-     * copy is aside: it still copies, so nothing is committed if a repair stops
-     * between the two. */
-    bool held = false;
-    for (size_t i = 0; parted && strcmp(forget, "forget") == 0 && i < v->range_count; i++)
-      if (v->ranges[i].held && overlaps(v->ranges[i].span, s)) held = true;
-    if (parted && !held) how = forget;
-    for (int turn = 0; turn < 2; turn++) {
-      if (how && (turn == 1) == held) {
-        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
-        x->op = cop;
-        x->how = how;
-        x->version = m->version;
-      }
-      if (parted && (turn == 0) == held) {
-        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, t);
-        x->span = tc->span;
-        x->op = cop;
-      }
-    }
-  }
-  /* Incoming ranges no change brings: opened when sealed and the map names
-   * their shard for all of them (any other shard serving some of them set
-   * aside first); otherwise kept aside. */
-  typedef struct piece {
-    uint64_t shard;
-    wk_shard_span span;
-  } piece;
-  for (size_t i = 0; i < r->line_count; i++) {
-    const wk_shard_line *l = &r->lines[i];
-    if (l->kind != WK_SHARD_LINE_INCOMING || l->shard >= count) continue;
-    wk_shard_span s = l->span;
-    char me[WK_SHARD_ADDRESS_LEN];
-    wk_shard_address(names, l->shard, me);
-    uint64_t iop = 0;
-    const wk_shard_view *lv = views[l->shard];
-    if (lv->has_change && !lv->change.source && span_eq(lv->change.span, l->span) && lv->change.has_op)
-      iop = lv->change.op;
-    piece *others = NULL;
-    size_t other_count = 0, other_cap = 0;
-    bool busy = false;
-    for (size_t n = 0; n < count; n++) {
-      if (n == l->shard) continue;
-      if (plan_moving(&p, n, s)) busy = true;
-      for (size_t k = 0; k < views[n]->range_count; k++) {
-        const wk_shard_range_view *g = &views[n]->ranges[k];
-        wk_shard_span x;
-        if (strcmp(g->state, "serving") == 0 && meet(g->span, s, &x)) {
-          if (other_count == other_cap) others = xrealloc(others, sizeof *others * (other_cap = other_cap ? 2 * other_cap : 8));
-          others[other_count++] = (piece){n, x};
-          if (plan_moving(&p, n, x)) busy = true;
-        }
-      }
-    }
-    /* Nothing opens while another shard holds part of the range in a change. */
-    if (!busy) {
-      if (l->sealed > 0 && iop > 0 && all_named(&p, s, me)) {
-        for (size_t k = 0; k < other_count; k++) push_aside(&steps, others[k].shard, others[k].span);
-        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_OPEN, l->shard);
-        x->span = l->span;
-        x->op = iop;
-        x->version = m->version;
-      } else {
-        wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, l->shard);
-        x->span = l->span;
-        x->op = iop;
-      }
-    }
-    free(others);
-  }
-  /* Served by two: every shard the map does not name is set aside. */
-  for (size_t i = 0; i < r->line_count; i++) {
-    const wk_shard_line *l = &r->lines[i];
-    if (l->kind != WK_SHARD_LINE_TWO) continue;
-    for (size_t k = 0; k < l->shard_count; k++) {
-      uint64_t n = l->shards[k];
-      wk_shard_address(names, n, addr);
-      for (size_t e = 0; e < m->count; e++) {
-        if (strcmp(m->entries[e].target, addr) == 0) continue;
-        wk_shard_span x;
-        if (meet(entry_span(&m->entries[e]), l->span, &x) && n < count && !plan_moving(&p, n, x))
-          push_aside(&steps, n, x);
-      }
-    }
-  }
-  /* Served by one shard the map does not name: moved to the shard it names
-   * when that shard holds nothing of the range; set aside when it holds
-   * some; left for later while that shard is in a change. */
-  for (size_t n = 0; n < count; n++) {
-    const wk_shard_view *v = views[n];
-    wk_shard_address(names, n, addr);
-    for (size_t k = 0; k < v->range_count; k++) {
-      const wk_shard_range_view *g = &v->ranges[k];
-      if (strcmp(g->state, "serving") != 0) continue;
-      for (size_t e = 0; e < m->count; e++) {
-        if (strcmp(m->entries[e].target, addr) == 0) continue;
-        wk_shard_span x;
-        if (!meet(entry_span(&m->entries[e]), g->span, &x)) continue;
-        bool skip = plan_moving(&p, n, x);
-        for (size_t t = 0; t < steps.n; t++)
-          if (steps.v[t].kind == WK_SHARD_STEP_ASIDE && steps.v[t].shard == n && overlaps(steps.v[t].span, x))
-            skip = true;
-        /* A range two shards serve is the rule above's. */
-        for (size_t t = 0; t < r->line_count; t++)
-          if (r->lines[t].kind == WK_SHARD_LINE_TWO && overlaps(r->lines[t].span, x)) skip = true;
-        const wk_shard_view *tv = plan_view_of(&p, m->entries[e].target);
-        if (skip || !tv) continue;
-        bool holds = false;
-        for (size_t y = 0; y < tv->range_count; y++)
-          if (overlaps(tv->ranges[y].span, x)) holds = true;
-        if (holds) push_aside(&steps, n, x);
-        else if (!tv->has_change && !v->has_change) push_step(&steps, WK_SHARD_STEP_MOVE, n)->span = x;
-      }
-    }
-  }
-  free(views);
-  *steps_out = steps.v;
-  *count_out = steps.n;
-  return true;
-}
-
-bool wk_shard_encode_step(wk_writer *w, const wk_shard_step *s) {
-  switch (s->kind) {
-    case WK_SHARD_STEP_ASIDE:
-      wk_write_u64(w, 0), wk_write_u64(w, s->span.lo), put_hi(w, s->span.hi, s->span.unbounded);
-      wk_write_u64(w, s->op);
-      return true;
-    case WK_SHARD_STEP_OPEN:
-      wk_write_u64(w, 1), wk_write_u64(w, s->span.lo), put_hi(w, s->span.hi, s->span.unbounded);
-      wk_write_u64(w, s->op), wk_write_u64(w, s->version);
-      return true;
-    case WK_SHARD_STEP_END_TARGET:
-      wk_write_u64(w, 2), wk_write_u64(w, s->op);
-      return true;
-    case WK_SHARD_STEP_MOVE:
-      wk_write_u64(w, 3), wk_write_u64(w, s->span.lo), put_hi(w, s->span.hi, s->span.unbounded);
-      return true;
-    case WK_SHARD_STEP_ADOPT: {
-      static const char *const hows[] = {"cancel", "commit", "forget", "forget-aside"};
-      for (uint64_t i = 0; i < 4; i++)
-        if (s->how && strcmp(s->how, hows[i]) == 0) {
-          wk_write_u64(w, 4), wk_write_u64(w, s->op), wk_write_u64(w, i), wk_write_u64(w, s->version);
-          return true;
-        }
-      return false;
-    }
-    default:
-      return false;
-  }
-}
-
 /* ------------------------------------------------------------- the admin */
 
 /* How long one setup or boundary move works before it answers not built. */
@@ -3110,264 +2214,6 @@ bool wk_shard_admin_move_boundary(const wk_shard_admin *a, uint64_t lo, uint64_t
   }
 }
 
-bool wk_shard_admin_check(const wk_shard_admin *a, const uint64_t *highest, wk_shard_report *out,
-                          wk_shard_error *err) {
-  memset(out, 0, sizeof *out);
-  if (!wk_shard_names_valid(&a->names)) return shard_invalid(err);
-  if (highest && *highest > WK_SHARD_MAX_CHECKED)
-    return shard_fail(err, WK_SHARD_INVALID, "check visits at most 65535 shards");
-  if (highest) out->has_highest = true, out->highest = *highest;
-  /* Every failure here is a silent actor, which the report says. */
-  wk_shard_keeper_status *k = mem_alloc(&out->mem_, sizeof *k);
-  if (keeper_status(a, k, NULL)) out->keeper = k;
-  wk_directory_map *m = mem_alloc(&out->mem_, sizeof *m);
-  if (wk_shard_admin_entries(a, m, NULL)) out->map = m;
-  /* Without the number, the shards the map names are read, and the report
-   * says the inventory is unknown. */
-  uint64_t visit = 0;
-  bool has = false;
-  if (highest) {
-    visit = *highest, has = true;
-  } else if (out->map) {
-    for (size_t i = 0; i < out->map->count; i++) {
-      uint64_t n;
-      if (is_shard(&a->names, out->map->entries[i].target, &n) && (!has || n > visit)) visit = n, has = true;
-    }
-    has = has && visit <= WK_SHARD_MAX_CHECKED;
-  }
-  if (has) {
-    out->shards = mem_alloc(&out->mem_, sizeof(wk_shard_view *) * (size_t)(visit + 1));
-    out->shard_count = (size_t)visit + 1;
-    char addr[WK_SHARD_ADDRESS_LEN];
-    for (uint64_t n = 0; n <= visit; n++) {
-      wk_shard_view *v = mem_alloc(&out->mem_, sizeof *v);
-      if (inspect(wk_shard_address(&a->names, n, addr), v, NULL)) out->shards[n] = v;
-    }
-  }
-  wk_shard_analyze(&a->names, out);
-  return true;
-}
-
-/* Whether a change the repair started or took over is still running. */
-static bool repairing(const wk_shard_report *r) {
-  for (size_t i = 0; i < r->shard_count; i++) {
-    const wk_shard_view *v = r->shards[i];
-    if (v && v->has_change && v->change.source && strcmp(v->change.kind, "move") == 0) return true;
-  }
-  return false;
-}
-
-static bool apply_step(const wk_shard_admin *a, const wk_shard_step *s, wk_shard_error *err) {
-  char address[WK_SHARD_ADDRESS_LEN];
-  wk_writer w = {0};
-  bool ok;
-  if (s->kind == WK_SHARD_STEP_RAISE) {
-    wk_write_u64(&w, s->op), wk_write_u64(&w, s->shard);
-    ok = admin_send(wk_shard_keeper_address(&a->names, address), "raise", &w, err);
-  } else if (s->kind == WK_SHARD_STEP_ABANDON) {
-    wk_write_u64(&w, s->op);
-    ok = admin_send(wk_shard_keeper_address(&a->names, address), "abandon", &w, err);
-  } else if (!wk_shard_encode_step(&w, s)) {
-    ok = shard_invalid(err);
-  } else {
-    ok = admin_send(wk_shard_address(&a->names, s->shard, address), "repair", &w, err);
-  }
-  free(w.ptr);
-  return ok;
-}
-
-/* Rows of a shard in a range that the map gives another can be newer than what is
- * served. The Rust and the TypeScript SDK compare them, and stop with a list. This
- * one cannot, and would leave them aside without a word: it refuses instead
- * (repair-behind-vectors.txt).
- * True for the first of them: the shard, the range, and whose the map says it is. */
-static bool left_behind(const wk_shard_names *names, const wk_shard_report *r, const wk_shard_step *steps,
-                        size_t count, uint64_t *shard, wk_shard_span *span, uint64_t *named) {
-  char addr[WK_SHARD_ADDRESS_LEN];
-  for (size_t i = 0; r->map && i < r->map->count; i++) {
-    const wk_directory_entry *e = &r->map->entries[i];
-    uint64_t to;
-    if (!is_shard(names, e->target, &to) || to >= r->shard_count || !r->shards[to]) continue;
-    const wk_shard_view *sender = r->shards[to];
-    for (size_t n = 0; n < r->shard_count; n++) {
-      const wk_shard_view *v = r->shards[n];
-      if (!v || n == to) continue;
-      const wk_shard_change_view *c = v->has_change ? &v->change : NULL;
-      bool stops = false, kept = false;
-      for (size_t k = 0; k < count; k++) {
-        const wk_shard_step *s = &steps[k];
-        if (s->shard != n || (s->kind != WK_SHARD_STEP_ASIDE && s->kind != WK_SHARD_STEP_ADOPT)) continue;
-        if (s->kind == WK_SHARD_STEP_ASIDE) kept = stops = true;
-        else if (strcmp(s->how, "commit") != 0) stops = true;
-      }
-      /* The map's shard sends them this very copy, and goes on with it. */
-      if (c && !c->source && strcmp(c->step, "incoming") == 0 && c->has_op && sender->has_change &&
-          sender->change.source && sender->change.has_op && sender->change.op == c->op &&
-          strcmp(sender->change.peer, wk_shard_address(names, n, addr)) == 0 && !kept)
-        continue;
-      /* On their way there, unless the plan stops them. */
-      bool brings = c && c->source && strcmp(c->peer, e->target) == 0 && !stops &&
-                    (strcmp(c->step, "closed") == 0 || strcmp(c->step, "sealed") == 0 ||
-                     strcmp(c->step, "committed") == 0 || strcmp(c->step, "cleaning") == 0 ||
-                     (strcmp(c->kind, "move") == 0 && strcmp(c->step, "copying") == 0));
-      for (size_t k = 0; k < v->range_count; k++) {
-        const wk_shard_range_view *g = &v->ranges[k];
-        wk_shard_span part;
-        if (!meet(g->span, entry_span(e), &part) || (g->has_rows && g->rows == 0) ||
-            (brings && overlaps(c->span, part)))
-          continue;
-        bool moved = false;
-        for (size_t s = 0; s < count; s++)
-          if (steps[s].kind == WK_SHARD_STEP_MOVE && steps[s].shard == n && overlaps(steps[s].span, part)) moved = true;
-        if (moved) continue;
-        *shard = n, *span = part, *named = to;
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, wk_shard_report *out,
-                         wk_shard_error *err) {
-  memset(out, 0, sizeof *out);
-  char *last = NULL;
-  for (;;) {
-    wk_shard_report report;
-    memset(&report, 0, sizeof report);
-    if (!io->report(io->ctx, &report, err)) break;
-    if (repairing(&report)) {
-      wk_shard_report_free(&report);
-      if (!io->wait(io->ctx)) {
-        shard_fail(err, WK_SHARD_NOT_BUILT, "repair is moving a range: keep the map held, and run repair again");
-        break;
-      }
-      continue;
-    }
-    /* A clean report may still hold a change the hold must end (#835: a
-     * source put back inside its copy, the keeper still granting, its
-     * target holding a copy the guard would empty once the hold is
-     * lifted). Its plan runs when it has a step past the counters. A
-     * refused plan (a shard not held) leaves it as it is; any other error
-     * is raised (#850). */
-    bool clean = wk_shard_report_clean(&report);
-    wk_shard_step *steps = NULL;
-    size_t count = 0;
-    wk_shard_error planned = {0};
-    bool ok = io->plan ? io->plan(io->ctx, n, &report, &steps, &count, &planned)
-                       : wk_shard_repair_plan(n, &report, &steps, &count, &planned);
-    if (!ok) {
-      free(steps);
-      if (clean && planned.kind == WK_SHARD_REFUSED) {
-        *out = report;
-        free(last);
-        return true;
-      }
-      if (err) *err = planned;
-      wk_shard_report_free(&report);
-      break;
-    }
-    uint64_t behind, named;
-    wk_shard_span part;
-    if (left_behind(n, &report, steps, count, &behind, &part, &named)) {
-      char text[400], sp[48];
-      snprintf(text, sizeof text,
-               "shard %" PRIu64 " has rows in %s, which the map gives to shard %" PRIu64 ", and this SDK's repair "
-               "does not compare them: run the repair of the Rust or the TypeScript SDK",
-               behind, wk_shard_span_format(part, sp), named);
-      shard_fail(err, WK_SHARD_REFUSED, text);
-      free(steps);
-      wk_shard_report_free(&report);
-      break;
-    }
-    if (clean) {
-      bool acts = false;
-      for (size_t i = 0; i < count; i++) acts = acts || steps[i].kind != WK_SHARD_STEP_RAISE;
-      if (!acts) {
-        /* Nothing else to do, but for the keeper's counters: one of an SDK before
-         * 0.19, or in TypeScript, does not notice that it was put back, and would give
-         * a number a second time. The counters alone, which change nothing if they
-         * are high enough. Then the report is read again: a part can be put
-         * back meanwhile, and the answer is from after the last step. */
-        if (last) {
-          free(steps);
-          free(last);
-          *out = report;
-          return true;
-        }
-        for (size_t i = 0; ok && i < count; i++) ok = io->apply(io->ctx, &steps[i], err);
-        free(steps);
-        wk_shard_report_free(&report);
-        if (!ok) break;
-        last = xrealloc(NULL, 1);
-        last[0] = 0;
-        continue;
-      }
-    }
-    /* The plan as text: the same plan twice means nothing more is done. */
-    size_t key_len = 0;
-    char *key = xrealloc(NULL, 1);
-    key[0] = 0;
-    bool abandons = false;
-    for (size_t i = 0; i < count; i++) {
-      char s[256];
-      wk_shard_step_format(&steps[i], s, sizeof s);
-      key = xrealloc(key, key_len + strlen(s) + 2);
-      key_len += (size_t)sprintf(key + key_len, "%s%s", i ? ";" : "", s);
-      abandons = abandons || steps[i].kind == WK_SHARD_STEP_ABANDON;
-    }
-    if (last && strcmp(key, last) == 0) {
-      free(key), free(last), free(steps);
-      *out = report;
-      return true;
-    }
-    bool busy = report.keeper && report.keeper->has_current && !abandons;
-    for (size_t i = 0; ok && i < count; i++) {
-      if (steps[i].kind == WK_SHARD_STEP_MOVE && busy) continue;
-      ok = io->apply(io->ctx, &steps[i], err);
-      if (steps[i].kind == WK_SHARD_STEP_MOVE) break;
-    }
-    free(steps);
-    wk_shard_report_free(&report);
-    free(last);
-    last = key;
-    if (!ok) break;
-  }
-  free(last);
-  return false;
-}
-
-/* The admin's repair io: its check, its calls, its clock. */
-typedef struct admin_repair {
-  const wk_shard_admin *a;
-  uint64_t highest, deadline;
-} admin_repair;
-
-static bool admin_repair_report(void *ctx, wk_shard_report *out, wk_shard_error *err) {
-  admin_repair *r = ctx;
-  return wk_shard_admin_check(r->a, &r->highest, out, err);
-}
-
-static bool admin_repair_apply(void *ctx, const wk_shard_step *s, wk_shard_error *err) {
-  return apply_step(((admin_repair *)ctx)->a, s, err);
-}
-
-static bool admin_repair_wait(void *ctx) {
-  admin_repair *r = ctx;
-  io_t io = admin_io(r->a);
-  if (io_now(io) >= r->deadline) return false;
-  io_sleep(io, 50);
-  return true;
-}
-
-bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_report *out, wk_shard_error *err) {
-  memset(out, 0, sizeof *out);
-  if (!wk_shard_names_valid(&a->names)) return shard_invalid(err);
-  admin_repair r = {a, highest, io_now(admin_io(a)) + SETUP_FOR_MS};
-  wk_shard_repair_io io = {admin_repair_report, admin_repair_apply, admin_repair_wait, NULL, &r};
-  return wk_shard_repair_run(&a->names, &io, out, err);
-}
-
 bool wk_shard_admin_policy(const wk_shard_admin *a, wk_shard_auto_status *out, wk_shard_error *err) {
   memset(out, 0, sizeof *out);
   if (!wk_shard_names_valid(&a->names)) return shard_invalid(err);
@@ -3586,4 +2432,153 @@ bool wk_room_history_json(const wk_room *room, const wk_room_position *after, ui
   put_after(&w, after);
   wk_write_u64(&w, limit);
   return room_do(room, "history-json", &w, out, err);
+}
+
+/* --------------------------------------------------------- the operator */
+
+wk_map_operator wk_map_operator_of(const char *class_name, const char *map) {
+  wk_map_operator o = {wk_shard_names_of(class_name, map)};
+  return o;
+}
+
+void wk_map_answer_free(wk_map_answer *a) {
+  mem_free(&a->mem_);
+  memset(a, 0, sizeof *a);
+}
+
+const char *wk_map_no_operator(const wk_shard_names *n, char *out, size_t size) {
+  snprintf(out, size,
+           "the map %s has no operator, which checks and repairs it after a restore: deploy map-operator.wasm of "
+           "the release as class operator",
+           n->map);
+  return out;
+}
+
+static void ask_begin(wk_writer *w, const wk_shard_names *n) {
+  const char *names[] = {n->class_name, n->map, n->directory_class};
+  for (int i = 0; i < 3; i++) wk_write_bytes(w, names[i], strlen(names[i]));
+}
+
+void wk_map_encode_check(wk_writer *w, const wk_shard_names *n, const uint64_t *highest) {
+  ask_begin(w, n);
+  wk_write_u64(w, highest ? sat_add(*highest, 1) : 0);
+}
+
+void wk_map_encode_repair(wk_writer *w, const wk_shard_names *n, uint64_t highest, wk_bytes accept, wk_bytes again) {
+  ask_begin(w, n);
+  wk_write_u64(w, highest);
+  wk_write_bytes(w, accept.ptr, accept.len);
+  wk_write_bytes(w, again.ptr, again.len);
+}
+
+void wk_map_encode_clear(wk_writer *w, const wk_shard_names *n, uint64_t highest, uint64_t shard, uint64_t lo,
+                         const wk_map_drop *drop) {
+  ask_begin(w, n);
+  wk_write_u64(w, highest);
+  wk_write_u64(w, shard);
+  wk_write_u64(w, lo);
+  wk_write_u64(w, drop ? 1 : 0);
+  if (drop) {
+    wk_write_u64(w, drop->rows);
+    wk_write_bytes(w, drop->of, strlen(drop->of));
+  }
+}
+
+/* A count of things that take at least `least` bytes each: no more than are left,
+ * so that a count that lies allocates nothing. */
+static size_t rd_count(rd *r, size_t least) {
+  uint64_t n = rd_num(r);
+  if (r->bad || n > r->r.len / least) {
+    r->bad = true;
+    return 0;
+  }
+  return (size_t)n;
+}
+
+static const char *const *rd_texts(rd *r, size_t *count) {
+  *count = rd_count(r, 4);
+  const char **all = mem_alloc(r->mem, sizeof *all * (*count ? *count : 1));
+  for (size_t i = 0; i < *count && !r->bad; i++) all[i] = rd_text(r);
+  return all;
+}
+
+bool wk_map_decode_answer(const void *p, size_t len, wk_map_answer *out) {
+  memset(out, 0, sizeof *out);
+  void *mem = NULL;
+  rd r = rd_of(p, len, &mem);
+  out->clean = rd_num(&r) == 1;
+  out->line_count = rd_count(&r, 12);
+  wk_map_finding *lines = mem_alloc(&mem, sizeof *lines * (out->line_count ? out->line_count : 1));
+  for (size_t i = 0; i < out->line_count && !r.bad; i++) {
+    lines[i].blocks = rd_num(&r) == 1;
+    lines[i].text = rd_text(&r);
+  }
+  out->lines = lines;
+  out->advice = rd_texts(&r, &out->advice_count);
+  out->newer = rd_texts(&r, &out->newer_count);
+  out->accept = rd_bytes(&r);
+  out->again = rd_bytes(&r);
+  out->waits = rd_text(&r);
+  if (r.bad) {
+    mem_free(&mem);
+    memset(out, 0, sizeof *out);
+    return false;
+  }
+  out->mem_ = mem;
+  return true;
+}
+
+/* Sends w (freed) as op. */
+static bool operate(const wk_map_operator *o, const char *op, wk_writer *w, wk_map_answer *out, wk_shard_error *err) {
+  char address[WK_SHARD_ADDRESS_LEN], path[64], failure[512];
+  wk_call_response r;
+  snprintf(path, sizeof path, WK_MAP_OPERATOR_PREFIX "%s", op);
+  bool sent = call(wk_shard_operator_address(&o->names, address), "POST", path, NULL, 0, w->ptr, w->len, &r, failure,
+                   sizeof failure);
+  free(w->ptr);
+  if (!sent) {
+    if (strncmp(failure, "invalid address", 15) != 0) return shard_fail(err, WK_SHARD_CALL, failure);
+    return shard_fail(err, WK_SHARD_REFUSED, wk_map_no_operator(&o->names, failure, sizeof failure));
+  }
+  bool ok = false;
+  if (r.status == 200) {
+    ok = wk_map_decode_answer(r.body.ptr, r.body.len, out);
+    if (!ok) shard_invalid(err);
+  } else if (r.status == 503) {
+    char text[512];
+    lossy(text, sizeof text, r.body.ptr, r.body.len);
+    text[strcspn(text, "\n")] = 0;
+    shard_fail(err, WK_SHARD_NOT_BUILT, text);
+  } else {
+    wk_shard_answer_error(r.status, r.body, err);
+  }
+  wk_call_response_free(&r);
+  return ok;
+}
+
+bool wk_map_operator_check(const wk_map_operator *o, const uint64_t *highest, wk_map_answer *out,
+                           wk_shard_error *err) {
+  memset(out, 0, sizeof *out);
+  if (!wk_shard_names_valid(&o->names)) return shard_invalid(err);
+  wk_writer w = {0};
+  wk_map_encode_check(&w, &o->names, highest);
+  return operate(o, "check", &w, out, err);
+}
+
+bool wk_map_operator_repair(const wk_map_operator *o, uint64_t highest, wk_bytes accept, wk_bytes again,
+                            wk_map_answer *out, wk_shard_error *err) {
+  memset(out, 0, sizeof *out);
+  if (!wk_shard_names_valid(&o->names)) return shard_invalid(err);
+  wk_writer w = {0};
+  wk_map_encode_repair(&w, &o->names, highest, accept, again);
+  return operate(o, "repair", &w, out, err);
+}
+
+bool wk_map_operator_clear_aside(const wk_map_operator *o, uint64_t highest, uint64_t shard, uint64_t lo,
+                                 const wk_map_drop *drop, wk_map_answer *out, wk_shard_error *err) {
+  memset(out, 0, sizeof *out);
+  if (!wk_shard_names_valid(&o->names)) return shard_invalid(err);
+  wk_writer w = {0};
+  wk_map_encode_clear(&w, &o->names, highest, shard, lo, drop);
+  return operate(o, "clear-aside", &w, out, err);
 }

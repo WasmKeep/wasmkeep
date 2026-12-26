@@ -1250,9 +1250,10 @@ fn accepted_vectors() {
             seen += 1;
             continue;
         }
-        if p[0] == "apart" {
+        if p[0].starts_with("apart") {
             let names = Names::new("kv", "m");
-            let report = report_of(&names, p[1], p[2], p[3]);
+            let mut report = report_of(&names, p[1], p[2], p[3]);
+            report.keeper.as_mut().unwrap().sdk = if p[0] == "apart" { 20 } else { 0 };
             let one = |s: &str| {
                 let (a, b) = s.split_once('>').unwrap();
                 (a.parse().unwrap(), b.parse().unwrap())
@@ -1277,7 +1278,77 @@ fn accepted_vectors() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 42);
+    assert_eq!(seen, 48);
+}
+/// Rows aside keep a change out, and no repair brings that on. It takes its other steps
+/// all the same, once, and then ends: here the target has a row left of an older change.
+#[test]
+fn a_repair_does_what_it_can_beside_a_change_that_waits() {
+    struct Io(Report, Vec<String>);
+    impl repair::RepairIo for Io {
+        fn report(&mut self) -> Result<Report, Error> {
+            Ok(self.0.clone())
+        }
+        fn apply(&mut self, step: &RepairStep, _: Option<&str>) -> Result<(), Error> {
+            self.1.push(step.to_string());
+            Ok(())
+        }
+        fn wait(&mut self) -> bool {
+            panic!("it waits for what no wait brings on")
+        }
+    }
+    let names = Names::new("kv", "m");
+    let range = "8000000000000000-max";
+    let source = format!("held 0.19 0-8000000000000000:serving:2:5:40,{range}:closed:2:4:41");
+    let map = "0-8000000000000000:0,8000000000000000-max:1";
+    for (left, step) in [
+        (" open:1:8000000000000000-max:0", Some("end-target 1 1")),
+        ("", None),
+    ] {
+        let shards =
+            format!("{source} committed!:3:{range}:1;held 0.19 {range}:aside:0:4:39{left}");
+        let mut report = report_of(&names, "1", &shards, map);
+        report.keeper.as_mut().unwrap().current = Some(Granted {
+            op: 3,
+            source: "kv/m.0".into(),
+            target: "kv/m.1".into(),
+            state: "committed".into(),
+            begun: 0,
+            ended: None,
+        });
+        let keeper = report.keeper.as_ref();
+        let map = report.map.as_ref();
+        report.lines = analyze(&names, report.highest, &report.shards, keeper, map);
+        let mut io = Io(report, Vec::new());
+        let end = repair::run(&names, &mut io, &[]).unwrap();
+        assert!(end.lines.iter().any(|l| l.to_string() == "blocked 1 3"));
+        let steps = io.1.iter().map(String::as_str);
+        let took: Vec<_> = steps.filter(|s| !s.starts_with("raise")).collect();
+        assert_eq!(took, step.into_iter().collect::<Vec<_>>());
+    }
+}
+/// Rows aside keep out a change that is to come. Not one that their shard has ended: its
+/// source hears that, and asks the map.
+#[test]
+fn a_change_that_its_target_has_ended_waits_for_no_rows() {
+    let names = Names::new("kv", "m");
+    let range = "8000000000000000-max";
+    let shards = format!(
+        "held 0.19 0-8000000000000000:serving:2:5:40,{range}:closed:1:9:40 committed:3:{range}:1;held 0.19 {range}:aside:0:4:39"
+    );
+    let mut report = report_of(
+        &names,
+        "1",
+        &shards,
+        &format!("0-8000000000000000:0,{range}:1"),
+    );
+    let mut blocked = |ended: u64| {
+        report.shards[1].as_mut().unwrap().ended = ended;
+        let (keeper, map) = (report.keeper.as_ref(), report.map.as_ref());
+        let lines = analyze(&names, report.highest, &report.shards, keeper, map);
+        lines.contains(&Line::Blocked { shard: 1, op: 3 })
+    };
+    assert!(blocked(2) && !blocked(3) && !blocked(4));
 }
 /// Which shard has something that which other lacks.
 struct Differs(Vec<(u64, u64)>);

@@ -401,8 +401,10 @@ The partner is not told. It asks the keeper, a target once a minute.
 | --- | --- |
 | The source, before the commit | The keeper has the directory shut the change out, and the grant ends. The source serves again if the map names it. The target's copy goes aside. |
 | The source, after the commit | A target with the sealed copy opens it, or has opened it, and ends the change. The source's rows go aside. If the target's copy is not whole, that goes aside too, and the range waits for the operator. |
+| The directory, to before the commit, after which a repair took the change on | The map names the source again, so the target does not open. The source asks the map before it deletes anything, and serves again. |
 | The target, to before its first page | The copy starts again |
 | The target, to the middle of its copy | The same, but the half copy is aside, and in the way until the operator clears it: `check` says `blocked`. This holds until the source begins to clean, also after the commit: it is fenced then, and has every row. |
+| The target, to before an earlier change took the range from it | Its rows from then go aside, and are in the way until the operator clears them: `blocked`. The source stays fenced and has every row. If the keeper was put back too, `repair` has it take the change over (`taken` in its `status`), so it grants no other meanwhile. With a source before 0.19, or such a keeper before 0.20, the change is cancelled instead, and both copies are aside. |
 | The target, to a moment when it had opened | It tells its source so, and the change ends. Whether it serves is another question, which it asks the map. |
 | The target, to before it opened, after the source began to clean | **The operator's.** Some rows are only in the target's history. The source keeps what it still has. `check` says `lost` or `stale`, and `repair` refuses. |
 
@@ -555,7 +557,9 @@ that has rows there. It counts the keys that the named shard lacks, has under a 
 has under the same version with another value or another expiry. If there are any, it stops
 (`Error::Newer`), shows the counts and at most 100 keys for each range, and goes on only when it is
 called again with that list (`repair_accepting`). The last comparison is made however the rounds
-end, also if the hold was lifted meanwhile: only then can a client have written.
+end, also if the hold was lifted meanwhile: only then can a client have written. Without the hold it asks for
+nothing: a list would be another one by the time that somebody has accepted it. The report says `not-held`, and
+`left-behind` for each range.
 
 > **From 0.20 you accept exactly the rows that were compared.** The value that you hand back has the
 > incarnations of the keeper and the directory, both shards with theirs, the range, the counts, the newest
@@ -889,5 +893,5 @@ make.
 
 ### SDKs without these classes
 
-The SDKs for Go, Python, C and Zig have `check` and `repair` at most, and refuse to repair where a
-keeper is not confirmed.
+The SDKs for Go, Python, C and Zig call the map and its operator, and have no `check` or `repair` of their own:
+the operator is one component, built with the Rust SDK.

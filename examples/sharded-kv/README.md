@@ -9,6 +9,7 @@ its own database owns; a stale route receives a refusal and refreshes the map.
 | [kv](kv) | `kv/users` | Keeper: one change at a time, grants and shard numbers |
 | [kv](kv) | `kv/users.0`, `kv/users.1`, … | `kv::MappedShard`: rows, ranges and the change's alarm |
 | [directory](directory) | `directory/shard:users` | Published map, owned by the keeper |
+| [operator](operator) | `operator/users` | Checks and repairs the map after a restore |
 | [app](app) | `app/main`, or any name | HTTP API, `MapClient` and operator calls |
 
 ## Build and run on one node
@@ -18,6 +19,7 @@ From the repository root:
 ```bash
 (cd examples/sharded-kv/kv && cargo build --release --target wasm32-wasip2 --locked)
 (cd examples/sharded-kv/directory && cargo build --release --target wasm32-wasip2 --locked)
+(cd examples/sharded-kv/operator && cargo build --release --target wasm32-wasip2 --locked)
 (cd examples/sharded-kv/app && cargo build --release --target wasm32-wasip2 --locked)
 export ADMIN_TOKEN=$(openssl rand -hex 32)
 mkdir -p .wasmkeep/sharded-kv
@@ -25,8 +27,9 @@ mkdir -p .wasmkeep/sharded-kv
 cargo run -p wasmkeep-cli -- serve \
   --actor kv=examples/sharded-kv/kv/target/wasm32-wasip2/release/sharded_kv_kv.wasm \
   --actor directory=examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
+  --actor operator=examples/sharded-kv/operator/target/wasm32-wasip2/release/sharded_kv_operator.wasm \
   --actor app=examples/sharded-kv/app/target/wasm32-wasip2/release/sharded_kv_app.wasm \
-  --access kv=internal --access directory=internal \
+  --access kv=internal --access directory=internal --access operator=internal \
   --env app=.wasmkeep/sharded-kv/app.env --data-dir .wasmkeep/sharded-kv/one
 ```
 
@@ -115,8 +118,23 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/check?highest=7"
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/repair?highest=7"
 ```
 
-Each prints the report's lines and `clean` (`200`) or `not clean` (`409`).
-Take the hold out and deploy with `--lift-hold kv` once it is clean
+Each prints the report's lines and `clean` (`200`) or `not clean` (`409`). A repair can stop
+with rows that the map would leave behind (`409`): export and compare them, then send the
+text after `accept: ` as the body. If it says `again: `, call it once more with `&again=` that text.
+
+Everything under `admin/` wants the token of `ADMIN_TOKEN`, and is refused without one (`403`): it is
+for the operator, not for the app's users.
+
+**Several maps,** as after a restore of the whole app: hold them all (`WASMKEEP_SHARD_HOLD=*`), and
+send a line `MAP HIGHEST` for each. It repairs one after the other and prints a line for each. One
+that stops needs `admin/check` and `admin/repair` of its own.
+
+```bash
+printf 'users 7\norders 3\n' |
+  curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary @- "$A/admin/repair-all"
+```
+
+Take the hold out and deploy with `--lift-hold kv` once every map is clean
 ([back up and restore](../../docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 ## Run on three nodes
@@ -135,6 +153,7 @@ for n in 1 2 3; do
   target/debug/wasmkeep serve \
     --actor kv=examples/sharded-kv/kv/target/wasm32-wasip2/release/sharded_kv_kv.wasm \
     --actor directory=examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
+    --actor operator=examples/sharded-kv/operator/target/wasm32-wasip2/release/sharded_kv_operator.wasm \
     --actor app=examples/sharded-kv/app/target/wasm32-wasip2/release/sharded_kv_app.wasm \
     --access kv=internal --access directory=internal \
     --env app=.wasmkeep/sharded-kv/app.env \

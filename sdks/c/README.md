@@ -186,8 +186,9 @@ The callers of the aggregation tree
 the sharded map ([ADR 0049](../../docs/adr/0049-sharding-on-the-directory.md)),
 whose classes are a release's components or Rust (maps), Rust or TypeScript (trees): `wk_directory` (a map's
 lookup), `wk_aggregate` (adds, reads, setup, list, stats), `wk_kv_map` (the
-key-value calls on a sharded map) and `wk_shard_admin` (setup, split,
-merge, boundary moves, status, check, repair and the keeper's policy); and
+key-value calls on a sharded map), `wk_shard_admin` (setup, split, merge,
+boundary moves, status and the keeper's policy), `wk_map_operator` (check
+and repair after a restore, by the release's `map-operator.wasm`) and
 `wk_room` (`wk_room_publish`, `wk_room_history`, `wk_room_history_json`), the
 client of a [big room](../../docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream). The
 wire, routes, retries and errors are the Go SDK's; results that hold
@@ -206,10 +207,9 @@ The guide is [Key-value and queues](../../docs/kv-and-queues.md#c). Its
 `test/run.sh` runs the shared vector files
 ([`conformance/patterns`](../../conformance/patterns/README.md)) the
 callers use: `directory/point`, `broadcast/unicode`, `aggregate/{client,shape,wire,batch}`
-and `shard/{check,client,repair,report,shape,wire}`. It does not read the
+and `shard/{check,client,operator,shape,wire}`. It does not read the
 other files (the nodes' apply, flush, send, page, step and policy
-decisions), so the policy bounds, the report formatter's buffers, routing
-hints and the listing bounds are hand-written assertions in
+decisions), so the policy bounds, routing hints and the listing bounds are hand-written assertions in
 `test/patterns_test.c`. The tests run under the address and
 undefined-behaviour sanitizers, and a violation of either stops the run.
 Where the compiler has no sanitizers, `run.sh` builds without them and says

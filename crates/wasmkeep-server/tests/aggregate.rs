@@ -500,6 +500,13 @@ fn page_views(file: &str) -> Option<Vec<u8>> {
         .join(file);
     skips::built(&path)
 }
+/// A release's directory component, which the example uses.
+fn directory() -> Vec<u8> {
+    guests::build_guest(
+        "../../examples/sharded-kv/directory",
+        "sharded_kv_directory",
+    )
+}
 /// The leaf, sum and directory components of the example.
 fn typescript_nodes() -> Option<[Vec<u8>; 3]> {
     assert_eq!(
@@ -510,7 +517,7 @@ fn typescript_nodes() -> Option<[Vec<u8>; 3]> {
     Some([
         page_views("leaf.wasm")?,
         page_views("sum.wasm")?,
-        page_views("directory.wasm")?,
+        directory(),
     ])
 }
 /// `class`'s `kind` events so far: (count, fuel, seconds).
@@ -632,9 +639,15 @@ async fn typescript_tree_drains_a_backlog_at_default_budget() {
     };
     let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
     let data = tempfile::tempdir().unwrap();
+    // The TypeScript directory class, deprecated, makes the map.
+    let old = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/guests/ts-fetch/directory.wasm"
+    );
+    let old_directory = std::fs::read(old).unwrap();
     // The root held: the sum class runs the directory's code, which refuses
     // every apply. The leaf keeps what it is given, sealed or pending.
-    let held: [&[u8]; 4] = [&leaf, &directory, &directory, &rust];
+    let held: [&[u8]; 4] = [&leaf, &old_directory, &old_directory, &rust];
     let server = start_classes(data.path(), held, 16 << 20).await;
     assert_eq!(command(server.addr, "spread/tree/1000/8").await, "ok");
     // A few of the leaf's flushes (every 2 s) fail meanwhile.
@@ -643,12 +656,8 @@ async fn typescript_tree_drains_a_backlog_at_default_budget() {
     for (class, kind) in [("sum", "fetch"), ("leaf", "fetch"), ("leaf", "alarm")] {
         print_fuel(class, kind);
     }
-    // And the directory is the Rust one from here on, over the map that the
-    // TypeScript one made: a tree's classes stay when that class goes.
-    let directory = guests::build_guest(
-        "../../examples/sharded-kv/directory",
-        "sharded_kv_directory",
-    );
+    // The directory is a release's from here on, over the map that the TypeScript
+    // class made: the tree goes on.
     let server = start_classes(data.path(), [&leaf, &sum, &directory, &rust], 16 << 20).await;
     until(server.addr, "spread-check/tree/1000", "1000,1000").await;
     server.stop().await;

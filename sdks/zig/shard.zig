@@ -1,7 +1,7 @@
 //! A sharded map's admin (ADR 0049), over the C SDK's
 //! (`wasmkeep_patterns.h`): setup, split, merge, boundary moves, status,
-//! check and repair after a restore, and the keeper's policy. The app's
-//! key-value calls on the map are `wk.kv.MapClient`.
+//! and the keeper's policy; and its operator, which checks and repairs it
+//! after a restore. The app's key-value calls on the map are `wk.kv.MapClient`.
 //!
 //! ```zig
 //! const admin = wk.shard.Admin.init("kv", "users");
@@ -18,8 +18,6 @@ const directory = @import("directory.zig");
 
 /// The most shards a map has.
 pub const max_shape: u64 = c.WK_SHARD_MAX_SHAPE;
-/// The most shards check visits.
-pub const max_checked: u64 = c.WK_SHARD_MAX_CHECKED;
 
 /// Why a call failed; `lastError()` says more.
 /// - `Closed`: the key's range stayed closed (moving) for the retry time;
@@ -106,31 +104,131 @@ pub const Status = struct {
     }
 };
 
-/// What check found; call `deinit` when done.
-pub const Report = struct {
-    raw: c.wk_shard_report,
+/// What the operator answers; call `deinit` when done.
+pub const Answer = struct {
+    raw: c.wk_map_answer,
 
-    /// Clean only when the highest shard number was given and no line
-    /// blocks.
-    pub fn clean(self: *const Report) bool {
-        return c.wk_shard_report_clean(&self.raw);
+    /// A line of the report; its first word says of which kind it is.
+    pub const Finding = struct {
+        text: []const u8,
+        /// The map is not clean because of it.
+        blocks: bool,
+    };
+
+    /// Nothing is left to do, but to lift the hold. Never with rows in
+    /// `newer`.
+    pub fn clean(self: *const Answer) bool {
+        return self.raw.clean;
     }
 
-    pub fn len(self: *const Report) usize {
+    pub fn len(self: *const Answer) usize {
         return self.raw.line_count;
     }
 
-    /// Line i as the shared vectors write it, into buf; cut short (never
-    /// past buf) when buf is too small, empty when buf is empty.
-    pub fn line(self: *const Report, i: usize, buf: []u8) []const u8 {
-        if (buf.len == 0) return buf[0..0];
-        _ = c.wk_shard_line_format(&self.raw.lines[i], buf.ptr, buf.len);
-        // Bounded by buf: the formatter terminates inside it whenever buf is not empty.
-        return std.mem.sliceTo(buf, 0);
+    pub fn line(self: *const Answer, i: usize) Finding {
+        const l = self.raw.lines[i];
+        return .{ .text = std.mem.span(l.text), .blocks = l.blocks };
     }
 
-    pub fn deinit(self: *Report) void {
-        c.wk_shard_report_free(&self.raw);
+    /// What to do next, in words. The calls that it names are Rust's.
+    pub fn advice(self: *const Answer) []const [*c]const u8 {
+        return if (self.raw.advice_count == 0) &.{} else self.raw.advice[0..self.raw.advice_count];
+    }
+
+    /// `repair` stopped, and did nothing more: rows that the map leaves
+    /// behind, one text for a range. Export and compare them, then repair
+    /// with `accept`.
+    pub fn newer(self: *const Answer) []const [*c]const u8 {
+        return if (self.raw.newer_count == 0) &.{} else self.raw.newer[0..self.raw.newer_count];
+    }
+
+    /// Exactly those rows, as `repair` takes them.
+    pub fn accept(self: *const Answer) []const u8 {
+        return bytes(self.raw.accept);
+    }
+
+    /// Not empty: `repair` has more to do than one call has time for, and
+    /// `waits` says what for.
+    pub fn again(self: *const Answer) []const u8 {
+        return bytes(self.raw.again);
+    }
+
+    pub fn waits(self: *const Answer) []const u8 {
+        return std.mem.span(self.raw.waits);
+    }
+
+    fn bytes(b: c.wk_bytes) []const u8 {
+        if (b.len == 0) return "";
+        return @as([*]const u8, @ptrCast(b.ptr))[0..b.len];
+    }
+
+    pub fn deinit(self: *Answer) void {
+        c.wk_map_answer_free(&self.raw);
+    }
+};
+
+/// The operator of a map: `map-operator.wasm` of a release, which checks and
+/// repairs it after a restore. A plain value, copy it freely. Expose it only
+/// behind the application's access rule.
+pub const Operator = struct {
+    raw: c.wk_map_operator,
+
+    /// The operator, in the class `operator`, of `map` of the shard class
+    /// `class` (both borrowed). Usable at comptime.
+    pub fn init(class: [*:0]const u8, map: [*:0]const u8) Operator {
+        return .{ .raw = .{ .names = .{
+            .class_name = class,
+            .map = map,
+            .directory_class = "directory",
+        } } };
+    }
+
+    pub fn withDirectoryClass(self: Operator, class: [*:0]const u8) Operator {
+        var out = self;
+        out.raw.names.directory_class = class;
+        return out;
+    }
+
+    /// Reads every part of the map, and says what is wrong and what to do
+    /// about it: after a restore, with the map held. `highest` is the highest
+    /// shard number that `wasmkeep actor list --map` prints; without it the
+    /// answer is never clean. Changes nothing.
+    pub fn check(self: *const Operator, highest: ?u64) Error!Answer {
+        var a: Answer = .{ .raw = .{} };
+        const h = highest orelse 0;
+        if (!c.wk_map_operator_check(&self.raw, if (highest != null) &h else null, &a.raw, &last)) return failed();
+        return a;
+    }
+
+    /// Repairs a held map, until it is clean or what is left is yours. If it
+    /// stops with rows in `newer`, it has changed nothing more: export those
+    /// shards, compare, and call it with `accept`. It goes on only if they are
+    /// still exactly those rows. A call takes up to 20 s: if `again` is not
+    /// empty, call it with that, and with the same `accept`, in another event.
+    /// The first call has neither (""). After an error, keep the map held and
+    /// call it again.
+    pub fn repair(self: *const Operator, highest: u64, accept: []const u8, again: []const u8) Error!Answer {
+        var a: Answer = .{ .raw = .{} };
+        if (!c.wk_map_operator_repair(&self.raw, highest, borrowed(accept), borrowed(again), &a.raw, &last)) return failed();
+        return a;
+    }
+
+    /// The rows to delete: at most `rows`, as they were read from the shard's
+    /// incarnation `of`.
+    pub const Drop = struct { rows: u64, of: [*:0]const u8 };
+
+    /// Clears a range that a repair set aside, as the advice writes it out:
+    /// served again by its shard (null), or its rows deleted. Answers what a
+    /// check says then.
+    pub fn clearAside(self: *const Operator, highest: u64, shard: u64, lo: u64, drop: ?Drop) Error!Answer {
+        var a: Answer = .{ .raw = .{} };
+        const d: c.wk_map_drop = if (drop) |x| .{ .rows = x.rows, .of = x.of } else .{};
+        if (!c.wk_map_operator_clear_aside(&self.raw, highest, shard, lo, if (drop != null) &d else null, &a.raw, &last)) return failed();
+        return a;
+    }
+
+    fn borrowed(b: []const u8) c.wk_bytes {
+        return .{ .ptr = b.ptr, .len = b.len };
     }
 };
 
@@ -178,8 +276,8 @@ pub const Admin = struct {
         return op;
     }
 
-    /// Starts merging the entry at `lo` into its left neighbour
-    /// (`keep_right`: the merged entry is this entry's shard's).
+    /// Asks the shard serving the entry at `lo` to give all of it to its left
+    /// neighbour (`keep_right`: to its right one).
     pub fn merge(self: *const Admin, lo: u64, keep_right: bool) Error!u64 {
         var op: u64 = 0;
         if (!c.wk_shard_admin_merge(&self.raw, lo, keep_right, &op, &last)) return failed();
@@ -224,23 +322,6 @@ pub const Admin = struct {
     /// `source` and `sizes`: every shard is asked.
     pub fn status(self: *const Admin) Error!Status {
         return self.read(c.wk_shard_admin_get_status);
-    }
-
-    /// Reads, after a restore, shards 0 to `highest` (null: those the map
-    /// names), the keeper and the directory. Never clean without highest.
-    pub fn check(self: *const Admin, highest: ?u64) Error!Report {
-        var r: Report = .{ .raw = .{} };
-        const h = highest orelse 0;
-        if (!c.wk_shard_admin_check(&self.raw, if (highest != null) &h else null, &r.raw, &last)) return failed();
-        return r;
-    }
-
-    /// Runs check and the repair's rule until the report is clean, with no
-    /// change left to end (#835), or nothing more can be done by it; returns the last report.
-    pub fn repair(self: *const Admin, highest: u64) Error!Report {
-        var r: Report = .{ .raw = .{} };
-        if (!c.wk_shard_admin_repair(&self.raw, highest, &r.raw, &last)) return failed();
-        return r;
     }
 
     /// The keeper's policy (a keeper before 0.17 reads as off).

@@ -1,9 +1,7 @@
 package shard
 
 import (
-	"errors"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/directory"
@@ -196,39 +194,5 @@ func TestSetupBringsTheFirstShardsWordWhereItIsAskedFor(t *testing.T) {
 		if err != nil || n != 1 || !slices.Equal(sent, want) {
 			t.Fatalf("%+v: %d %v, sent %q", c, n, err, sent)
 		}
-	}
-}
-
-// ADR 0058: only the repair of the Rust or the TypeScript SDK confirms a keeper that
-// was put back. This one says so, and does not call the map clean.
-func TestAKeeperPutBackIsToldAndRepairRefuses(t *testing.T) {
-	names := Names{Class: "kv", Map: "users", DirectoryClass: "directory"}
-	m := directory.Map{Version: 1, Entries: []directory.Entry{{Unbounded: true, Target: "kv/users.0", Version: 1}}}
-	view := ShardView{Held: true, Version: 1, Ranges: []RangeView{{Span: Span{}, State: "serving", Version: 1}}}
-	highest, seen := uint64(0), 0
-	for _, line := range vectors(t, "wire-019") {
-		f := strings.Split(line, "|")
-		if f[0] != "keeper-status-0.19" {
-			continue
-		}
-		seen++
-		k, err := DecodeKeeperStatus(unhex(t, f[1]))
-		back := strings.HasPrefix(f[2], "unconfirmed=1")
-		if err != nil || k.Unconfirmed != back {
-			t.Fatalf("%s: %+v %v", line, k, err)
-		}
-		r := Report{Highest: &highest, Shards: []*ShardView{&view}, Keeper: &k, Map: &m}
-		r.Lines = Analyze(names, &highest, r.Shards, &k, &m)
-		if told := slices.ContainsFunc(r.Lines, func(l Line) bool { return l.String() == "unconfirmed" && l.Blocks() }); told != back {
-			t.Fatalf("%s: %v", line, r.Lines)
-		}
-		_, err = RepairPlan(names, r)
-		var e *Error
-		if refused := errors.As(err, &e) && e.Kind == Refused && strings.Contains(e.Message, "the Rust or the TypeScript SDK"); refused != back {
-			t.Fatalf("%s: %v", line, err)
-		}
-	}
-	if seen < 2 {
-		t.Fatal("no vectors")
 	}
 }

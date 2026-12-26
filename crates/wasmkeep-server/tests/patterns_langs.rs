@@ -47,7 +47,7 @@ async fn start(data: &std::path::Path, app: &[u8]) -> (SocketAddr, oneshot::Send
         ..RuntimeConfig::default()
     })
     .unwrap();
-    let mut wasm: Vec<(String, Vec<u8>)> = ["kv", "directory"]
+    let mut wasm: Vec<(String, Vec<u8>)> = ["kv", "directory", "operator"]
         .into_iter()
         .map(|class| {
             (
@@ -69,7 +69,7 @@ async fn start(data: &std::path::Path, app: &[u8]) -> (SocketAddr, oneshot::Send
         .collect();
     let mut config = ActorConfig::new(data);
     config.batched.extend(["leaf".into(), "sum".into()]);
-    for class in ["kv", "directory", "leaf", "sum"] {
+    for class in ["kv", "directory", "operator", "leaf", "sum"] {
         config.access.set(class, wasmkeep_server::Access::Internal);
     }
     let service = ActorService::new(runtime, config, classes).unwrap();

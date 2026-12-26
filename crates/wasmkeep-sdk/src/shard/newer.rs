@@ -71,6 +71,19 @@ pub struct Newer {
     /// row differs. Mostly the directory was put back.
     pub serves: bool,
 }
+impl Newer {
+    /// As a line of a report: what there is, and nothing to accept. `None`: no key.
+    pub(crate) fn line(&self) -> Option<Line> {
+        let keys = self.gone + self.older + self.other;
+        (keys > 0).then_some(Line::LeftBehind {
+            shard: self.shard,
+            named: self.named,
+            lo: self.lo,
+            hi: self.hi,
+            keys,
+        })
+    }
+}
 impl std::fmt::Display for Newer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let hi = self.hi.map_or("max".into(), |h| format!("{h:x}"));
@@ -371,8 +384,9 @@ pub(crate) fn not_compared(names: &Names, report: &Report) -> Vec<String> {
     })
     .collect()
 }
-/// The same, as lines of the report that a repair ends with.
-pub(crate) fn lines_not_compared(names: &Names, report: &Report) -> Vec<Line> {
+/// The same, as lines of the report that a repair ends with; each range if the
+/// comparison found no answer (`compared`).
+pub(crate) fn lines_not_compared(names: &Names, report: &Report, compared: bool) -> Vec<Line> {
     let pairs = pairs(names, report, Some(&[])).into_iter();
     let line = |p: Pair| Line::NotCompared {
         shard: p.shard,
@@ -380,7 +394,10 @@ pub(crate) fn lines_not_compared(names: &Names, report: &Report) -> Vec<Line> {
         lo: p.lo,
         hi: p.hi,
     };
-    pairs.filter(|p| !asked(report, p)).map(line).collect()
+    pairs
+        .filter(|p| !compared || !asked(report, p))
+        .map(line)
+        .collect()
 }
 /// The list, by the calls of `call` (a shard, an op, a body). Rows that the plan
 /// brings to the named shard, or that a running change does, are not on it, nor
@@ -627,6 +644,34 @@ fn get_one(r: &mut Reader<'_>) -> Option<Newer> {
         serves: r.u64()? == 1,
         keys: Vec::new(),
     })
+}
+/// The whole list as one value, which an operator hands back. Without the keys: the
+/// digest speaks for them, or, from a shard that gives none, the range.
+pub(crate) fn to_value(all: &[Newer]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(TAG);
+    for n in all {
+        put_one(w.u64(1), n);
+        w.u64(u64::from(n.digest.is_some()));
+    }
+    w.finish()
+}
+pub(crate) fn from_value(value: &[u8]) -> Option<Vec<Newer>> {
+    let mut all = Vec::new();
+    if value.is_empty() {
+        return Some(all);
+    }
+    let mut r = Reader::new(value);
+    r.bytes().filter(|tag| *tag == TAG)?;
+    while !r.is_empty() {
+        r.u64().filter(|one| *one == 1)?;
+        let mut n = get_one(&mut r)?;
+        if r.u64()? == 0 {
+            n.digest = None;
+        }
+        all.push(n);
+    }
+    Some(all)
 }
 /// The list as a keeper of 0.19 gives it, read over.
 pub(crate) fn skip_0_19(r: &mut Reader<'_>) -> Option<()> {

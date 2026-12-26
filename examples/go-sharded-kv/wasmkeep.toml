@@ -16,6 +16,12 @@ access = "internal"
 component = "directory.wasm"
 access = "internal"
 
+# Checks and repairs the map after a restore. From the release, and there from the
+# start: it cannot be added in the middle of a restore.
+[classes.operator]
+component = "map-operator.wasm"
+access = "internal"
+
 [classes.app]
 component = "app.wasm"
 build = "./build.sh"

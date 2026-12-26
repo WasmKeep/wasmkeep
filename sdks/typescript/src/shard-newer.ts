@@ -100,8 +100,8 @@ export function notCompared(names: Names, report: Checked): string[] {
     });
 }
 /** The same, as lines of the report that a repair ends with. */
-export function linesNotCompared(names: Names, report: Checked): Line[] {
-    return pairs(names, report, []).filter(p => older(report, p).length).map(p => ({ kind: 'not-compared', shard: p.shard, named: p.named, lo: p.lo, hi: p.hi }));
+export function linesNotCompared(names: Names, report: Checked, compared = true): Line[] {
+    return pairs(names, report, []).filter(p => !compared || older(report, p).length).map(p => ({ kind: 'not-compared', shard: p.shard, named: p.named, lo: p.lo, hi: p.hi }));
 }
 type Call = (to: string, op: string, body: Uint8Array) => Uint8Array;
 /** The list, by the calls of `call` (a shard, an op, a body). Rows that the

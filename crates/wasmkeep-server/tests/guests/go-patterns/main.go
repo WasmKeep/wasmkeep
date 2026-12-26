@@ -51,6 +51,7 @@ import (
 var (
 	users = kv.NewMap("kv", "users", wasmkeep.Actors).Route(shard.Shape(2))
 	admin = shard.NewAdmin("kv", "users", wasmkeep.Caller)
+	medic = shard.NewOperator("kv", "users", wasmkeep.Caller)
 	views = aggregate.New("views", wasmkeep.HeaderCaller).Route(aggregate.Directory())
 )
 
@@ -215,18 +216,18 @@ func adminRoute(op, query string) wasmkeep.Response {
 		if h, ok := param(query, "highest"); ok {
 			highest = &h
 		}
-		var r shard.Report
+		var r shard.Answer
 		if op == "repair" && highest != nil {
-			r, err = admin.Repair(*highest)
+			r, err = medic.Repair(*highest, nil, nil)
 		} else {
-			r, err = admin.Check(highest)
+			r, err = medic.Check(highest)
 		}
 		if err == nil {
 			var b strings.Builder
 			for _, l := range r.Lines {
-				b.WriteString(l.String() + "\n")
+				b.WriteString(l.Text + "\n")
 			}
-			if r.Clean() {
+			if r.Clean {
 				b.WriteString("clean\n")
 				return text(200, b.String())
 			}

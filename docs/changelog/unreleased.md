@@ -15,11 +15,19 @@
   left behind without a word. `Newer` has the digest, the map's version, the incarnations of the keeper
   and the directory, and the moment of the comparison besides, so code that builds one by hand must give them; hand back the list as `repair` gave it. A
   list that a keeper of 0.19 kept is asked for again.
+- **`check` and `repair` of a sharded map are gone from Go, Python, C and Zig,** with their reports, lines, steps
+  and plans. They could not compare rows or confirm a keeper that was put back. Call the map's operator instead, which
+  does (`shard.NewOperator`, `shard.Operator`, `wk_map_operator`, `wk.shard.Operator`): deploy `map-operator.wasm`
+  of the release with the map ([the operator of a map](../kv-and-queues.md#the-operator-of-a-map)). In TypeScript the
+  same calls of `shard.Admin`, and `advice` and `clearAside`, are deprecated, and go in 0.21: use `shard.Operator`.
 - **A repair whose keeper is not confirmed shows its list before it does anything, and shows more:** every row that
   the map leaves behind, also of a change that would still have brought it, and each range that a shard serves
   though the map names another, also if no row differs. Accepting the list is the word that it may take that range from
   the shard that serves it: put the directory forward instead if it was put back by mistake. `Newer` has the field
   `serves` for it.
+- **A `repair` of a sharded map that is not held asks for nothing:** clients write meanwhile, so its list was another one
+  by the time that you had accepted it. It returns the report, with the line `left-behind N RANGE M KEYS` for each range
+  that it would have listed. Hold the map to go on from there.
 - **Errors in Rust keep the text of the actor that refused:** `Forbidden` and `Conflict` of
   `shard::Error`, `Full`, `Forbidden` and `Conflict` of `aggregate::Error`, `NotFound` and `Forbidden` of
   `directory::Error`. Write `Forbidden(_)` where you match them. And every `Error` of the clients and
@@ -94,6 +102,11 @@
 
 ### Added
 
+- **A sharded map has an operator:** `map-operator.wasm` in the release, one class that checks and repairs a
+  map after a restore and says what to do next, for an app in any language
+  ([the operator of a map](../kv-and-queues.md#the-operator-of-a-map)). Deploy it with the map;
+  `wasmkeep deploy` warns when it is missing, and `Admin::setup` writes it to the log. Every SDK
+  calls it. A repair that takes longer than a call goes on in the next one.
 - **A sharded map needs no Rust toolchain.** A release carries its two classes as components:
   `sharded-kv.wasm` (the shards and their keeper) and `directory.wasm`, signed like the others. An app in
   TypeScript, Go, Python, C or Zig names them in `wasmkeep.toml`
@@ -174,6 +187,15 @@
 
 ### Fixed
 
+- **A `repair` of a sharded map leaves no range without a server where a shard still has all of its rows** (shards
+  built with the Rust SDK). In two cases it set those rows aside too, so nobody served the range until you had
+  chosen one of two copies; no row was lost. First: a shard that gets a range back in a merge kept rows of it from before,
+  and the keeper was put back: the change waits now, `check` says `blocked`, and the advice says which rows to clear.
+  The keeper takes that change for its own again and grants no other beside it. This needs the shards and the keeper of
+  0.20. Second: the directory was put back to before a split that had been committed. The shard that has the rows serves
+  them again.
+- **The advice of `check` names `repair` no more where only you can go on:** while a change waited for rows aside, it could
+  do so again and again.
 - An empty `x-wasmkeep-caller` counts as no caller in every SDK's queue consumer, database, workflow and store,
   as it did in Go. The node never sends one, so no request is answered otherwise today.
 - `scheme` in TypeScript took a byte order mark or a no-break space before `https` away, and Rust the latter; both

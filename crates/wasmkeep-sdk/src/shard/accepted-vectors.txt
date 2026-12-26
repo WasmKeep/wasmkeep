@@ -40,6 +40,18 @@ apart|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:
 # a target without a row gets them all
 apart|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 committed?:2:8000000000000000-max:1;held 0.19 8000000000000000-max:incoming:0:0:- incoming:2:8000000000000000-max:0|0-8000000000000000:0,8000000000000000-max:1|0>1|raise op=3 shard=2;adopt 0 2 committed 1
 
+# a target that keeps rows aside from before the change: the source stays fenced, though
+# the keeper does not know it
+apart|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 sealed?:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|-|raise op=3 shard=2;adopt 0 3 committed 1
+# ... taken on by a repair before: only the keeper has a step to take
+apart|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 sealed!:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|-|raise op=3 shard=2
+# ... one before 0.19 is cancelled, and one whose keeper is before 0.20 (`apart-0.19`)
+apart-0.19|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 sealed?:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|-|raise op=3 shard=2;adopt 0 3 cancel
+apart|1|held 0.18 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 sealed?:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1|-|raise op=3 shard=2;adopt 0 3 cancel
+# ... the map gives the range to the source again: it need not wait, and serves. A shard
+# before 0.20 cancels no change that late
+apart|1|held 0.20 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 committed!:3:8000000000000000-max:1;held 0.20 8000000000000000-max:aside:0:4:39|0-max:0|-|raise op=3 shard=2;adopt 0 3 cancel
+apart|1|held 0.19 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:2:4:41 committed!:3:8000000000000000-max:1;held 0.19 8000000000000000-max:aside:0:4:39|0-max:0|-|raise op=3 shard=2;adopt 0 3 committed 1
 # the map's shard brings nothing: the target of a split, put back beside an older map
 left|1|held 0.19 0-8000000000000000:serving:2:5:40;held 0.19 8000000000000000-max:serving:2:4:41|0-max:0|unconfirmed|1 8000000000000000-max 0
 # a change that goes on brings its rows

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "wasmkeep-ts build src/index.ts -o ts_fetch.wasm && wasmkeep-ts build src/stub-edge.ts -o stub_edge.wasm && wasmkeep-ts build src/mapped.ts -o mapped_kv.wasm",
+    "build": "wasmkeep-ts build src/index.ts -o ts_fetch.wasm && wasmkeep-ts build src/stub-edge.ts -o stub_edge.wasm && wasmkeep-ts build src/mapped.ts -o mapped_kv.wasm && wasmkeep-ts build src/directory.ts -o directory.wasm",
     "build:starlingmonkey": "wasmkeep-ts build src/index.ts -o ts_fetch-starlingmonkey.wasm --engine starlingmonkey && wasmkeep-ts build src/stub-edge.ts -o stub_edge-starlingmonkey.wasm --engine starlingmonkey"
   },
   "dependencies": {

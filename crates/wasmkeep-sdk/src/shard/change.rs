@@ -1678,7 +1678,7 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
             save(env, row)?;
             Ok(Next::Continue)
         }
-        Opens::NotNamed => set_aside(env, row),
+        Opens::NotNamed => given_back(env, row, now),
         // The target was put back before its seal, or before its first
         // page: section 9's guard.
         Opens::Refused(body)
@@ -1686,8 +1686,26 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
         {
             reset_target(env, row, now, None)
         }
-        Opens::Refused(body) if is_ended(&body) || is_other(&body) => set_aside(env, row),
+        Opens::Refused(body) if is_ended(&body) || is_other(&body) => given_back(env, row, now),
         Opens::Refused(_) => failed(env, row, now),
+    }
+}
+/// The target of a change past its commit does not open: the map does not name it, or it
+/// has ended the change, or has opened from another copy. One of them was put back. The
+/// source has deleted nothing yet. If the map gives all of the range to it, the
+/// change is cancelled and the range serves again; else its rows go aside, and it ends.
+fn given_back<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    match ask(env, row.lo, row.hi)? {
+        Says::Mine(_) => {
+            cancel_closed(env, row, now, "the map gave the range back")?;
+            Ok(Next::Continue)
+        }
+        Says::Part(_) | Says::Others(_) => set_aside(env, row),
+        // This very change is noted still, and the map gives the range to its target.
+        Says::Pending { lo, hi, mine } if !mine && (lo, hi) == (row.lo, row.hi) => {
+            set_aside(env, row)
+        }
+        Says::Unknown | Says::Pending { .. } => failed(env, row, now),
     }
 }
 /// P8: deletes the moved rows, a batch per alarm, then the range.
