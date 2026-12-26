@@ -193,9 +193,10 @@ pub(crate) struct Entry {
     /// record (#520). `None` for any other pass.
     pub(crate) again_ms: Option<u64>,
     /// Owed to the pass that seals old history again (ADR 0051, section 7): it runs
-    /// whatever the class's idle limit and `--no-idle-compaction` say, or the older
-    /// objects would stay for good.
-    pub(crate) reseal: bool,
+    /// whatever the class's idle limit and `--no-idle-compaction` say, and of a class
+    /// that is not deployed any more, or the older objects would stay for good. The
+    /// actor, since the record's key does not tell a long name.
+    pub(crate) reseal: Option<ActorAddress>,
 }
 
 impl Entry {
@@ -219,7 +220,7 @@ impl Entry {
             fruitless: 0,
             erase: false,
             again_ms: None,
-            reseal: false,
+            reseal: None,
         };
         assert_eq!(entry.generation, entry.snapshot_generation);
         assert_eq!(entry.continued, 0);
@@ -283,8 +284,8 @@ pub(crate) struct Queue {
     /// position of the snapshot at the reset ([`Self::owe_erase`]).
     owed: std::sync::Mutex<HashMap<String, SegmentId>>,
     /// The holds that sealed an actor's history again, by record key: the
-    /// generation of each ([`Self::owe_reseal`]).
-    resealed: std::sync::Mutex<HashMap<String, u64>>,
+    /// generation of each, and the actor ([`Self::owe_reseal`]).
+    resealed: std::sync::Mutex<HashMap<String, (u64, ActorAddress)>>,
 }
 
 #[derive(Debug, Default)]
@@ -379,27 +380,28 @@ impl Queue {
 
     /// The hold of `key` at `generation` seals the actor's history again: the entry
     /// that its release queues is let through ([`Entry::reseal`]).
-    pub(crate) fn owe_reseal(&self, key: &str, generation: u64) {
+    pub(crate) fn owe_reseal(&self, key: &str, generation: u64, address: &ActorAddress) {
         let mut resealed = self.resealed.lock().unwrap_or_else(|p| p.into_inner());
         if resealed.len() < QUEUE_MAX || resealed.contains_key(key) {
-            resealed.insert(key.to_owned(), generation);
+            resealed.insert(key.to_owned(), (generation, address.clone()));
         }
     }
 
-    fn take_resealed(&self, hold: &Hold) -> bool {
+    fn take_resealed(&self, hold: &Hold) -> Option<ActorAddress> {
         let mut resealed = self.resealed.lock().unwrap_or_else(|p| p.into_inner());
         // One of a later hold stays: this release is handled late.
-        if resealed.get(&hold.key).is_none_or(|g| *g > hold.generation) {
-            return false;
+        if resealed.get(&hold.key)?.0 > hold.generation {
+            return None;
         }
-        resealed.remove(&hold.key) == Some(hold.generation)
+        let (generation, address) = resealed.remove(&hold.key)?;
+        (generation == hold.generation).then_some(address)
     }
 
     /// Queues `entry`, whose older objects are owed to the pass over old history, or
     /// lets the one through that is there. Not while a pass of the actor releases.
-    pub(crate) fn push_reseal(&self, entry: Entry) -> PushAbsent {
+    pub(crate) fn push_reseal(&self, entry: Entry, address: &ActorAddress) -> PushAbsent {
         let entry = Entry {
-            reseal: true,
+            reseal: Some(address.clone()),
             ..entry
         };
         let key = entry.key.clone();
@@ -407,20 +409,24 @@ impl Queue {
         if pushed == PushAbsent::Present
             && let Some(there) = self.lock().by_key.get_mut(&key)
         {
-            there.reseal = true;
+            there.reseal = Some(address.clone());
         }
         pushed
     }
 
     /// How many entries wait for the pass over old history.
     pub(crate) fn reseals(&self) -> usize {
-        self.lock().by_key.values().filter(|e| e.reseal).count()
+        self.lock()
+            .by_key
+            .values()
+            .filter(|e| e.reseal.is_some())
+            .count()
     }
 
     /// Forgets every entry that `--no-idle-compaction` holds back.
     fn keep_reseals(&self) {
         let mut q = self.lock();
-        let gone = |e: &&Entry| !e.reseal;
+        let gone = |e: &&Entry| e.reseal.is_none();
         let keys: Vec<String> = q
             .by_key
             .values()
@@ -465,7 +471,7 @@ impl Queue {
         let due = q.by_due.iter().take_while(|(due, _)| *due <= now_ms);
         let wanted = due.filter(|(_, key)| {
             let entry = q.by_key.get(key);
-            !reseals || entry.is_some_and(|entry| entry.reseal)
+            !reseals || entry.is_some_and(|entry| entry.reseal.is_some())
         });
         let keys: Vec<String> = wanted.take(most).map(|(_, key)| key.clone()).collect();
         keys.iter().filter_map(|key| q.remove(key)).collect()
@@ -807,7 +813,7 @@ impl Cluster {
             }
             return;
         }
-        if !(self.idle_compaction || reseal) || self.app_refusal().is_some() {
+        if !(self.idle_compaction || reseal.is_some()) || self.app_refusal().is_some() {
             return;
         }
         let now = now_ms();
@@ -1525,10 +1531,11 @@ async fn pass_one(
     app_epoch: String,
     slot: Slot,
 ) -> Compacted {
-    if !cluster.idle_compaction && !entry.reseal {
+    if !cluster.idle_compaction && entry.reseal.is_none() {
         return Compacted::Refused("idle compaction is off on this node".into());
     }
-    let Some(address) = address_of(inner, cluster, &entry.key) else {
+    let known = entry.reseal.clone();
+    let Some(address) = known.or_else(|| address_of(inner, cluster, &entry.key)) else {
         return Compacted::Refused("not an actor address that can be told back".into());
     };
     // ADR 0042, constraint 8: the pass rewrites the record twice, and an
@@ -1544,7 +1551,7 @@ async fn pass_one(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(address.class());
     // So is what the pass over old history owes: its hold carries the origin.
-    if !entry.erase && !entry.reseal && limited {
+    if !entry.erase && entry.reseal.is_none() && limited {
         return Compacted::Refused("the class has an idle limit".into());
     }
     // The erase owed a window after a delete is for a class without an
@@ -1553,9 +1560,11 @@ async fn pass_one(
     if limited {
         entry.again_ms = None;
     }
-    if !read(&inner.classes).contains_key(address.class()) {
+    let deployed = read(&inner.classes).contains_key(address.class());
+    if !deployed && entry.reseal.is_none() {
         return Compacted::Refused("the class is not deployed".into());
     }
+    let _codeless = (!deployed).then(|| inner.codeless.admit(&address));
     if cluster.draining() {
         return Compacted::Refused("this node is draining".into());
     }
@@ -1689,7 +1698,7 @@ mod tests {
             fruitless: 0,
             erase: false,
             again_ms: None,
-            reseal: false,
+            reseal: None,
         }
     }
 
@@ -1717,7 +1726,8 @@ mod tests {
     fn with_compaction_off_only_what_the_pass_over_old_history_owes_is_taken() {
         let q = Queue::default();
         q.push(entry("ordinary", 10));
-        q.push_reseal(entry("owed", 20));
+        let owed = ActorAddress::new("t", "c", "owed").unwrap();
+        q.push_reseal(entry("owed", 20), &owed);
         q.push(entry("another", 15));
         let keys = |v: Vec<Entry>| v.into_iter().map(|e| e.key).collect::<Vec<_>>();
         assert_eq!(keys(q.take_due(30, 9, true)), ["owed"]);

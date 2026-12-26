@@ -392,10 +392,11 @@ async fn a_node_that_is_told_to_leaves_it_to_another() {
     until(&keys, "sealed", all_under(0)).await;
 }
 
-/// What this part of the pass does not do yet is left as it is, and counted: a deleted
-/// actor above all, which a write would keep from ever being removed.
+/// A deleted actor that nobody asks for, the whole app restored in place since: its
+/// delete is written once more under the key in use, no file of it is swept, and it is
+/// removed in its time as any other.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_deleted_actor_is_left_as_it_is() {
+async fn a_deleted_actor_is_sealed_again_and_removed_in_its_time() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let data = tempfile::tempdir().unwrap();
     let before = node("before", &data, &store, Duration::from_secs(30), |_| {}).await;
@@ -406,18 +407,110 @@ async fn a_deleted_actor_is_left_as_it_is() {
     let key = SecretsKey::generate().unwrap();
     let keys = seal_line(&whole(&store), &root("default"), &key, Use::Sealed).await;
     let was = keys.history(None).await.unwrap();
-    assert!(was.plain > 0);
+    assert_eq!((was.plain, was.total()), (2, 2));
+    // What `backup restore` writes, of histories that end by this generation.
+    let restored = wasmkeep_cluster::restored_to::RestoredTo {
+        generation: generation(&store, "default", "t/gone").await,
+        at_ms: 5,
+        id: "a".into(),
+    };
+    let marker = wasmkeep_cluster::restored_to::key(&StateRoot::new("", "default", "default"));
+    let body = restored.encode();
+    store
+        .put(&StorePath::from(marker), body.into())
+        .await
+        .unwrap();
+    let sweeps = async || {
+        let folder = StorePath::from("state/default/default/blob-sweeps");
+        futures_util::StreamExt::count(store.list(Some(&folder))).await
+    };
+    let swept = sweeps().await;
+    let at = StorePath::from(test_key(Family::Owners, "t/gone"));
+    for removes in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let adjust = resealing(&key);
+        let node = node("a", &data, &store, Duration::from_secs(1), |config| {
+            let cluster = config.cluster.as_mut().unwrap();
+            adjust(cluster);
+            if removes {
+                cluster.ended_record_age = Duration::from_secs(1);
+                cluster.expiry_every = Duration::from_millis(300);
+            }
+        })
+        .await;
+        if removes {
+            eventually("it is removed", async || store.head(&at).await.is_err()).await;
+        } else {
+            until(&keys, "sealed", all_under(0)).await;
+            assert_eq!(keys.history(None).await.unwrap().total(), 2);
+            assert_eq!(sweeps().await, swept);
+        }
+        drop(node);
+        after_stopped(data.path()).await;
+    }
+}
+
+/// Actors of a class that is not deployed any more, one of them with an alarm and one
+/// with a name so long that the keys give it as a hash: sealed again all the same, by a
+/// node on which nothing runs them. Asked for there, each is of no class as before, and
+/// with the class back each is what it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn actors_of_a_class_that_went_and_of_a_long_name_are_sealed_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let format = StorePath::from(wasmkeep_cluster::app_format::key("", "default", "default"));
+    let enabled = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+    store.put(&format, enabled.into()).await.unwrap();
+    let long = format!("/actor/t/{}/durable", "Room-".repeat(48));
     let data = tempfile::tempdir().unwrap();
-    let adjust = resealing(&key);
-    let _node = node("a", &data, &store, Duration::from_secs(1), |config| {
-        adjust(config.cluster.as_mut().unwrap());
-    })
-    .await;
-    let stuck = "wasmkeep_reseal_actors{tenant=\"default\",app=\"default\",state=\"stuck\"} 1";
-    eventually("it is counted", async || {
-        let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
-        page.lines().any(|line| line == stuck)
-    })
-    .await;
-    assert_eq!(keys.history(None).await.unwrap(), was);
+    let before = node("before", &data, &store, Duration::from_secs(30), |_| {}).await;
+    for path in [long.as_str(), "/actor/t/y/durable"] {
+        for _ in 0..3 {
+            ask(&before, "POST", path).await;
+        }
+    }
+    ask(&before, "POST", "/actor/t/y/alarm?in=3600000").await;
+    drop(before);
+    after_stopped(data.path()).await;
+    let key = SecretsKey::generate().unwrap();
+    let keys = seal_line(&whole(&store), &root("default"), &key, Use::Sealed).await;
+
+    for (id, classes) in [("without", &["b"][..]), ("with", &["t", "b"])] {
+        let data = tempfile::tempdir().unwrap();
+        let adjust = resealing(&key);
+        let node = node_configured(
+            id,
+            data.path(),
+            &store,
+            Duration::from_millis(500),
+            classes,
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                adjust(cluster);
+                // Longer than the objects are old: the idle pass deletes them, later.
+                cluster.history_retention = Duration::from_secs(5);
+            },
+        )
+        .await;
+        if id == "without" {
+            let of_none = send(node.addr, "GET", "/actor/t/y/durable", "")
+                .await
+                .status;
+            until(&keys, "sealed", all_under(0)).await;
+            let now = send(node.addr, "GET", "/actor/t/y/durable", "")
+                .await
+                .status;
+            assert_eq!(now, of_none);
+            assert_ne!(now, 200);
+        } else {
+            for path in [long.as_str(), "/actor/t/y/durable"] {
+                assert_eq!(ask(&node, "GET", path).await, "3");
+            }
+            assert_ne!(ask(&node, "GET", "/actor/t/y/alarm").await, "none");
+        }
+        drop(node);
+        after_stopped(data.path()).await;
+    }
 }
