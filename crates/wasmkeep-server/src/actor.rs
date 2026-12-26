@@ -45,6 +45,7 @@ use wasmkeep_wit::wasmkeep::actor::websockets::{
 };
 
 mod alarm_delivery;
+mod asked;
 mod blob_sweeps;
 mod classes;
 mod collection;
@@ -1982,15 +1983,18 @@ pub(crate) enum Caller {
         Option<crate::cluster::CallerHold>,
     ),
     Front,
+    /// A command of the operator, through the bucket ([`crate::asks`]).
+    Command,
 }
 
 impl Caller {
     /// The `x-wasmkeep-caller` value: the actor's address (its name
-    /// percent-encoded), or `<tenant>/_front/main`.
+    /// percent-encoded), `<tenant>/_front/main`, or `<tenant>/_command/main`.
     pub(crate) fn value(&self, tenant: &str) -> String {
         match self {
             Self::Actor(a, ..) => encode_address(a),
             Self::Front => format!("{tenant}/{FRONT_CLASS}/{FRONT_NAME}"),
+            Self::Command => format!("{tenant}/_command/main"),
         }
     }
 
@@ -1999,7 +2003,7 @@ impl Caller {
     pub(crate) fn incarnation(&self) -> Option<&str> {
         match self {
             Self::Actor(_, incarnation, _) => incarnation.as_deref(),
-            Self::Front => None,
+            Self::Front | Self::Command => None,
         }
     }
 }

@@ -14,7 +14,7 @@ use wasmkeep_server::apps::{DeleteApp, DeployError};
 const TENANT: &str = "default";
 const APP: &str = "shop";
 
-fn app_ref(store: &Arc<dyn ObjectStore>) -> AppRef {
+pub(super) fn app_ref(store: &Arc<dyn ObjectStore>) -> AppRef {
     AppRef::new(Arc::clone(store), "", TENANT, APP)
 }
 

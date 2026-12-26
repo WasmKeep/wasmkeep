@@ -300,6 +300,8 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
     // Deletes under way (ADR 0028), by request key.
     let deleting: deletes::Active = Arc::default();
     let restoring = restores::Active::default();
+    // What commands ask, being answered.
+    let answering = asked::Active::default();
     // Hand-overs under way, by actor.
     let handing = Handing::default();
     // The records that name this node as their witness, counted while it
@@ -329,6 +331,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         // Draining or not: a draining node deletes the actors it holds.
         deletes::deletes_pass(&inner, &cluster, &deleting);
         restores::restores_pass(&inner, &cluster, &restoring);
+        asked::pass(&inner, &cluster, &answering);
         // Spread actors return home (ADR 0040, section 14): paused while
         // this node drains, which still counts its misplaced actors.
         rebalancing::tick(&inner, &cluster, &awaiting);

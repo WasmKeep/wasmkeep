@@ -624,6 +624,7 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
         return;
     }
     let mut watch = control::ControlWatch::new();
+    let mut asked_with = None;
     loop {
         let next = tokio::time::Instant::now() + every;
         let Some(c) = cluster.upgrade() else {
@@ -632,7 +633,8 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
         if c.identity_taken() {
             return;
         }
-        c.refresh_control_if_changed(&mut watch).await;
+        let marker = c.refresh_control_if_changed(&mut watch).await;
+        c.list_asks_if_changed(marker, &mut asked_with).await;
         drop(c);
         tokio::time::sleep_until(next).await;
     }
@@ -715,7 +717,11 @@ impl Cluster {
     /// ([`Self::refresh_control`]): when it changed since the last listing,
     /// and every [`control::LISTING_FALLBACK_EVERY`] periods anyway (ADR
     /// 0014, amendment of 2026-11-14).
-    pub(super) async fn refresh_control_if_changed(&self, watch: &mut control::ControlWatch) {
+    /// What the marker read, `None` if the read failed.
+    pub(super) async fn refresh_control_if_changed(
+        &self,
+        watch: &mut control::ControlWatch,
+    ) -> Option<Option<Vec<u8>>> {
         use control::Keys as _;
         let marker = self.bounded_control().get_body(control::CHANGED).await;
         if let Err(e) = &marker {
@@ -723,7 +729,88 @@ impl Cluster {
         }
         let read = marker.as_ref().map(Option::as_deref).map_err(|_| ());
         if watch.should_list(read) && self.refresh_control().await {
-            watch.listed(marker.ok());
+            watch.listed(marker.as_ref().ok().cloned());
+        }
+        marker.ok()
+    }
+
+    /// Lists what commands ask ([`crate::asks`]) if `control/changed` reads otherwise
+    /// than before the last listing of it, `asked_with`: no request to the bucket while
+    /// nobody writes there. A listing that fails is tried again the next period.
+    pub(super) async fn list_asks_if_changed(
+        &self,
+        marker: Option<Option<Vec<u8>>>,
+        asked_with: &mut Option<Option<Vec<u8>>>,
+    ) {
+        use control::Keys as _;
+        use std::sync::atomic::Ordering::AcqRel;
+        let again = self.asks_again.swap(false, AcqRel);
+        if marker.is_none() || (marker == *asked_with && !again) {
+            return;
+        }
+        let keys = self.bounded_control();
+        let listed = match keys.list_keys(&crate::asks::folder(&self.root)).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::debug!(error = %e, "listing what commands ask failed; tried again");
+                self.asks_again.fetch_or(again, AcqRel);
+                return;
+            }
+        };
+        *asked_with = marker;
+        let (due, old) = crate::asks::due(&self.root, &listed, &self.node_id, now_ms());
+        *self.asks.lock().unwrap_or_else(|p| p.into_inner()) = due;
+        for key in old {
+            let _ = keys.delete(&key).await;
+        }
+    }
+
+    /// The requests that this node has yet to answer, once each.
+    pub(crate) fn take_asks(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asks.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub(crate) fn look_for_asks_again(&self) {
+        self.asks_again
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Takes the call of the request `key` upon this node; `false`: another has it. An
+    /// error may have been a claim: nobody makes the call then, and the command asks
+    /// again.
+    pub(crate) async fn claim_ask(&self, key: &str) -> Result<bool, String> {
+        use wasmkeep_cluster::lease::Bucket as _;
+        let key = crate::asks::claim_key(key);
+        let claim = (self.control_keys).create(&key, format!("{}\n", self.node_id).into_bytes());
+        match tokio::time::timeout(self.heartbeat_read_attempt, claim).await {
+            Ok(Ok(_)) => Ok(true),
+            Ok(Err(BucketError::Conflict)) => Ok(false),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("no answer to the claim".into()),
+        }
+    }
+
+    /// Whether this node's claim of the request `key` came in time ([`crate::asks::in_time`]);
+    /// not if the request is gone.
+    pub(crate) async fn claimed_in_time(&self, key: &str, within_ms: u64) -> Result<bool, String> {
+        use control::Keys as _;
+        let folder = crate::asks::folder(&self.root);
+        let listed = self.bounded_control().list_keys(&folder).await;
+        let listed = listed.map_err(|e| e.to_string())?;
+        Ok(crate::asks::in_time(key, within_ms, &listed).unwrap_or(false))
+    }
+
+    /// Writes this node's answer to the request `key`: the first one stands. A request
+    /// that a listing from before it brings again finds the call taken, and would say
+    /// that none was made.
+    pub(crate) async fn write_answer(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+        use wasmkeep_cluster::lease::Bucket as _;
+        let key = crate::asks::answer_key(key, &self.node_id);
+        let written = self.control_keys.create(&key, body);
+        match tokio::time::timeout(self.heartbeat_read_attempt, written).await {
+            Ok(Ok(_) | Err(BucketError::Conflict)) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("no answer to the write".into()),
         }
     }
 

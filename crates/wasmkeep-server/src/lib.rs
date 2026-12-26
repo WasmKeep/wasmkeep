@@ -12,6 +12,7 @@ pub mod access;
 mod actor;
 mod alarm;
 pub mod apps;
+pub mod asks;
 pub mod assets;
 pub mod blobs;
 mod channels;
