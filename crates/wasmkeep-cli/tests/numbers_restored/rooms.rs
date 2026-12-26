@@ -54,7 +54,8 @@ impl Browser {
 
 /// A page has a room open that is put back. It stays open: it takes away what the room
 /// no longer has, and shows everything that is written since. The room is the
-/// Rust SDK's, or that of the TypeScript example, which has the other classes.
+/// Rust SDK's, or that of the TypeScript example, which has the other classes but the
+/// directory: that is a release's component, the same for every language.
 async fn an_open_page_of_a_room_put_back(rust: bool) {
     let (example, sdk) = (
         repository("examples/ts-big-room"),
@@ -62,13 +63,20 @@ async fn an_open_page_of_a_room_put_back(rust: bool) {
     );
     let class = |class: &str| example.join(format!("{class}.wasm"));
     let esbuild = sdk.join("node_modules/esbuild").exists();
-    if !skips::is_built(&class("room"))
+    let built = ["room", "pusher", "edge", "relay", "front"].map(class);
+    if !built.iter().all(|wasm| skips::is_built(wasm))
         || !skips::language(esbuild, "sdks/typescript/node_modules (npm ci there)")
     {
         return;
     }
-    let mut classes =
-        ["room", "pusher", "edge", "relay", "directory"].map(|name| (name, class(name)));
+    let directory = prebuilt::guest("examples/sharded-kv/directory", "sharded_kv_directory");
+    let mut classes = [
+        ("room", class("room")),
+        ("pusher", class("pusher")),
+        ("edge", class("edge")),
+        ("relay", class("relay")),
+        ("directory", directory),
+    ];
     if rust {
         classes[0].1 = prebuilt::guest("crates/wasmkeep-sdk/tests/room-guest", "room_guest");
     }

@@ -55,8 +55,33 @@ pub(crate) fn language(there: bool, what: &str) -> bool {
     need(there, what)
 }
 
+/// Whether the build of the component's own folder makes it: its `package.json`
+/// or `build*` names the file, or the name in quotes from which it makes several
+/// (`room` of `room-starlingmonkey.wasm`).
+pub(crate) fn is_made_there(wasm: &Path) -> bool {
+    let file = wasm.file_name().unwrap_or_default().to_string_lossy();
+    let name = file.trim_end_matches(".wasm");
+    let engine = name.find("-starlingmonkey").or_else(|| name.find("-std"));
+    let version = name.find(|c: char| c.is_ascii_digit());
+    let version = version.filter(|n| name[..*n].ends_with('-')).map(|n| n - 1);
+    let base = &name[..engine.or(version).unwrap_or(name.len())];
+    let quoted = [format!("'{base}'"), format!("\"{base}\"")];
+    let entries = wasm.parent().and_then(|p| p.read_dir().ok());
+    entries.into_iter().flatten().flatten().any(|entry| {
+        let of = entry.file_name();
+        let of = of.to_string_lossy();
+        let build = (of == "package.json" || of.starts_with("build")) && entry.path().is_file();
+        let text = build.then(|| std::fs::read_to_string(entry.path()));
+        text.and_then(Result::ok).is_some_and(|text| {
+            text.contains(&*file) || quoted.iter().any(|q| text.contains(q.as_str()))
+        })
+    })
+}
+
 /// Whether this component, which the test does not build itself, is there: see
-/// its README or `build.sh`.
+/// its README or `build.sh`. One that is there though its folder no longer makes
+/// it was left by an older checkout: the test would pass here, and in CI find
+/// nothing.
 pub(crate) fn is_built(wasm: &Path) -> bool {
     // From the repository's root, where all of its folders are there.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -69,6 +94,11 @@ pub(crate) fn is_built(wasm: &Path) -> bool {
     };
     let file = wasm.file_name().unwrap_or_default().display();
     let what = format!("{}/{file}, built", shown.display());
+    assert!(
+        !wasm.exists() || is_made_there(wasm),
+        "{}/{file} is an old file, which no build in its folder makes: delete it",
+        shown.display()
+    );
     language(wasm.exists(), &what)
 }
 
