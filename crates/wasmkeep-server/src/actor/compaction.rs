@@ -458,25 +458,17 @@ impl Queue {
         self.lock().remove(key);
     }
 
-    /// Takes up to `most` entries due at `now_ms`, due first.
-    pub(crate) fn take_due(&self, now_ms: u64, most: usize) -> Vec<Entry> {
+    /// Takes up to `most` entries due at `now_ms`, due first. `reseals`: only those of
+    /// the pass over old history, on a node that runs no other (`--no-idle-compaction`).
+    pub(crate) fn take_due(&self, now_ms: u64, most: usize, reseals: bool) -> Vec<Entry> {
         let mut q = self.lock();
-        let mut taken = Vec::new();
-        while taken.len() < most {
-            let Some((due, _)) = q.by_due.first() else {
-                break;
-            };
-            if *due > now_ms {
-                break;
-            }
-            let Some((_, key)) = q.by_due.pop_first() else {
-                break;
-            };
-            if let Some(entry) = q.by_key.remove(&key) {
-                taken.push(entry);
-            }
-        }
-        taken
+        let due = q.by_due.iter().take_while(|(due, _)| *due <= now_ms);
+        let wanted = due.filter(|(_, key)| {
+            let entry = q.by_key.get(key);
+            !reseals || entry.is_some_and(|entry| entry.reseal)
+        });
+        let keys: Vec<String> = wanted.take(most).map(|(_, key)| key.clone()).collect();
+        keys.iter().filter_map(|key| q.remove(key)).collect()
     }
 
     /// When the next entry is due (Unix ms), if any.
@@ -1459,7 +1451,11 @@ pub(super) async fn compaction_loop(
             }
             if !cluster.idle_passes.is_paused() {
                 while let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
-                    let Some(entry) = cluster.idle_passes.take_due(now_ms(), 1).pop() else {
+                    let Some(entry) = cluster
+                        .idle_passes
+                        .take_due(now_ms(), 1, !cluster.idle_compaction)
+                        .pop()
+                    else {
                         break;
                     };
                     let slot = Slot {
@@ -1529,6 +1525,9 @@ async fn pass_one(
     app_epoch: String,
     slot: Slot,
 ) -> Compacted {
+    if !cluster.idle_compaction && !entry.reseal {
+        return Compacted::Refused("idle compaction is off on this node".into());
+    }
     let Some(address) = address_of(inner, cluster, &entry.key) else {
         return Compacted::Refused("not an actor address that can be told back".into());
     };
@@ -1704,12 +1703,26 @@ mod tests {
         q.push(entry("a", 25));
         assert_eq!(q.len(), 3);
         assert_eq!(q.next_due(), Some(20));
-        assert!(q.take_due(19, 10).is_empty());
+        assert!(q.take_due(19, 10, false).is_empty());
         let keys = |v: Vec<Entry>| v.into_iter().map(|e| e.key).collect::<Vec<_>>();
-        assert_eq!(keys(q.take_due(30, 2)), ["b", "a"]);
+        assert_eq!(keys(q.take_due(30, 2, false)), ["b", "a"]);
         q.remove("c");
-        assert!(q.take_due(30, 2).is_empty());
+        assert!(q.take_due(30, 2, false).is_empty());
         assert_eq!(q.len(), 0);
+    }
+
+    /// A node with `--no-idle-compaction` runs what the pass over old history owes, and
+    /// nothing else, whatever is in the queue and due before it.
+    #[test]
+    fn with_compaction_off_only_what_the_pass_over_old_history_owes_is_taken() {
+        let q = Queue::default();
+        q.push(entry("ordinary", 10));
+        q.push_reseal(entry("owed", 20));
+        q.push(entry("another", 15));
+        let keys = |v: Vec<Entry>| v.into_iter().map(|e| e.key).collect::<Vec<_>>();
+        assert_eq!(keys(q.take_due(30, 9, true)), ["owed"]);
+        assert_eq!(keys(q.take_due(30, 9, true)), [""; 0]);
+        assert_eq!(keys(q.take_due(30, 9, false)), ["ordinary", "another"]);
     }
 
     #[test]
@@ -1746,7 +1759,7 @@ mod tests {
         let now = now_ms() + 3_600_000;
         let mut sweep = Sweep::default();
         sweep.round(&service.inner, &cluster, now).await;
-        let entry = cluster.idle_passes.take_due(now, 1).pop().unwrap();
+        let entry = cluster.idle_passes.take_due(now, 1, false).pop().unwrap();
         let address = ActorAddress::new("default", "t", "busy").unwrap();
         let (end, stopped) = tokio::sync::oneshot::channel();
         let job = service.inner.mailboxes.submit(&address, |_| {
@@ -2168,7 +2181,7 @@ mod tests {
         assert_eq!(q.len(), QUEUE_MAX);
         // An actor already there is still replaced.
         assert!(q.push(entry("k0", 2_000_000)));
-        let first = q.take_due(u64::MAX, 1);
+        let first = q.take_due(u64::MAX, 1, false);
         assert_eq!(first[0].key, "k1", "k0 moved behind the others");
         q.clear();
         assert_eq!(q.len(), 0);

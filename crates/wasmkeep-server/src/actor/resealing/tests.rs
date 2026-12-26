@@ -50,10 +50,10 @@ fn an_actor_is_written_again_unless_all_that_is_old_lies_below_a_good_snapshot()
         (both.clone(), released(2), Owed::Collection(20)),
         (both.clone(), held(2, 2, 3), Owed::Collection(20)),
         (both.clone(), held(3, 2, 3), Owed::Collection(20)),
-        // Of a hold that may not delete below it.
-        (both.clone(), released(3), Owed::Writing),
-        (both.clone(), held(3, 2, 2), Owed::Writing),
-        (both.clone(), held(4, 2, 3), Owed::Writing),
+        // Of a hold that may not delete below it: not written again before it may go.
+        (both.clone(), released(3), Owed::Later(20)),
+        (both.clone(), held(3, 2, 2), Owed::Later(20)),
+        (both.clone(), held(4, 2, 3), Owed::Later(20)),
         // The snapshot and its segment stay.
         (
             and(&[segment(2, 3, 20, true), kept.clone()]),
@@ -99,6 +99,17 @@ struct App {
 
 impl App {
     async fn sealed(idle_compaction: bool, window: Duration) -> Self {
+        Self::sealed_after(idle_compaction, window, |_| Box::pin(async { Ok(()) })).await
+    }
+
+    /// The same, `then` done to the actor before the app is sealed.
+    async fn sealed_after(
+        idle_compaction: bool,
+        window: Duration,
+        then: impl for<'a> FnOnce(&'a mut ActorState) -> BoxFuture<'a, Result<(), String>>
+        + Send
+        + 'static,
+    ) -> Self {
         use crate::secrets::SecretsKey;
         use crate::state_keys::{Current, StateKeys, Use};
         let key = SecretsKey::generate().unwrap();
@@ -130,7 +141,8 @@ impl App {
             .submit(&x, |state: &mut ActorState| {
                 Box::pin(async move {
                     state.ensure_owner().await.map_err(|e| format!("{e:?}"))?;
-                    state.ensure_ready().await
+                    state.ensure_ready().await?;
+                    then(state).await
                 })
             });
         let ran = ran.await;
@@ -168,6 +180,22 @@ impl App {
         };
         app.rests().await;
         app
+    }
+
+    /// An event that writes nothing, unless the actor has to begin.
+    async fn reads(&self) {
+        let job = self
+            .service
+            .inner
+            .mailboxes
+            .submit(&self.x, |state: &mut ActorState| {
+                Box::pin(async move {
+                    state.ensure_owner().await.unwrap();
+                    state.ensure_ready().await.unwrap();
+                })
+            });
+        job.await.unwrap();
+        self.rests().await;
     }
 
     /// Lets the actor go.
@@ -291,4 +319,91 @@ async fn an_actor_that_was_woken_is_looked_at_as_it_is_let_go() {
         assert_eq!(left.len(), 2, "{left:?}");
         assert!(left.iter().all(|o| !o.old), "{left:?}");
     }
+}
+
+/// A read that has no answer is made again less and less often, and one that has is not
+/// made again in its epoch.
+#[tokio::test(start_paused = true)]
+async fn how_the_app_stands_is_asked_once_in_an_epoch() {
+    let second = Duration::from_secs(1);
+    let mut asks = Asks::new(second, second * 8);
+    let mut asked = 0;
+    for _ in 0..60 {
+        if asks.due(1) {
+            asked += 1;
+            asks.asked(false);
+        }
+        tokio::time::advance(second).await;
+    }
+    // At 0, 1, 3, 7, 15 s, then every 8.
+    assert_eq!(asked, 10);
+    assert!(asks.due(2));
+    asks.asked(true);
+    tokio::time::advance(second * 3_600).await;
+    assert!(!asks.due(2));
+    assert!(asks.due(3));
+}
+
+/// What is older than the window goes in the job that writes: no hold that only reads can
+/// come in between and have the actor written once more. Where one did, the actor is left
+/// alone until then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_is_not_written_again_for_a_hold_that_only_read() {
+    let window = Duration::from_secs(3);
+    let app = App::sealed(true, window).await;
+    let before = app.history().await.len();
+    assert_eq!(app.job(app.version().await, false).await, Resealed::Written);
+    let written = app.history().await;
+    // Read by a hold of its own, on a node that takes no part.
+    app.reads().await;
+    let find = async || one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
+    let waits = find().await;
+    assert!(matches!(waits, Resealed::Collecting(_)), "{waits:?}");
+    assert_eq!(app.history().await, written, "written for nothing");
+    assert_eq!(written.len(), before + 2);
+    tokio::time::sleep(window + Duration::from_millis(1_500)).await;
+    let done = find().await;
+    assert!(matches!(done, Resealed::Collecting(_)), "{done:?}");
+    app.rests().await;
+    let left = app.history().await;
+    assert!(left.iter().all(|o| !o.old), "{left:?}");
+}
+
+/// A deleted actor is taken once to find that out, and then left alone: each time its
+/// record would be written, from whose age its removal counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_actor_is_taken_once() {
+    let app = App::sealed_after(true, WINDOW, |state| {
+        Box::pin(async move {
+            let deleted = state.delete_recorded(None, None, true).await;
+            deleted.map_err(|e| e.to_string())
+        })
+    })
+    .await;
+    app.cluster.resealing.set(Some(app.goal));
+    let find = async || one(&app.service.inner, &app.cluster, app.goal, &app.x, true).await;
+    assert_eq!(find().await, Resealed::Deleted);
+    app.rests().await;
+    let version = app.version().await;
+    assert_eq!(find().await, Resealed::Stuck(WAS_DELETED.into()));
+    assert_eq!(app.version().await, version, "taken again");
+    // Used again, it is another matter.
+    let job = app
+        .service
+        .inner
+        .mailboxes
+        .submit(&app.x, |state: &mut ActorState| {
+            Box::pin(async move {
+                state.ensure_owner().await.unwrap();
+                state.ensure_ready().await.unwrap();
+                assert!(
+                    state
+                        .write_host_meta("used", "again".into(), "a test")
+                        .await
+                );
+            })
+        });
+    job.await.unwrap();
+    app.rests().await;
+    assert_ne!(find().await, Resealed::Stuck(WAS_DELETED.into()));
 }
