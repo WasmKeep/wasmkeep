@@ -654,6 +654,65 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["http::fetch", "http.fetch", "http.fetch", "wasmkeep.Fetch", "wk_http_fetch", "wk.fetch"],
         ["http::fetch_all", "http.fetchAll", "http.fetch_all", "wasmkeep.FetchAll", "wk_http_fetch_all", "wk.fetchAll"],
     ]),
+    ("A database kept by one actor", "database.md", &[
+        ["db::Client::new", "new db.Client", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
+        ["db::Client::query", "db.Client.query", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
+        ["db::Client::exec", "db.Client.exec", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
+        ["db::Client::batch", "db.Client.batch", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
+        ["db::Client::read", "db.Client.read", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
+    ]),
+    ("Fronts", "concepts.md#the-front", &[
+        ["export_front!", "defineFront", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+        ["front::is_websocket", "isWebSocket", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+        ["front::hand_off", "handOff", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+        ["front::is_channel_handshake", "isChannelHandshake", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+        ["front::accept_channels", "acceptChannels", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+        ["front::is_channel", "isChannel", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+        ["room::Client::join", "room.join", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],
+    ]),
+    ("Writing a workflow", "workflows.md#writing-a-workflow", &[
+        ["workflow::Run", "workflow.define", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
+        ["workflow::Run::step", "workflow.Run.step", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
+        ["workflow::Run::try_step", "workflow.Run.tryStep", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
+        ["workflow::Run::sleep", "workflow.Run.sleep", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
+        ["workflow::Run::sleep_until", "workflow.Run.sleepUntil", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
+        ["workflow::Run::wait_for_event", "workflow.Run.waitForEvent", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
+    ]),
+    ("Typed clients", "typed-clients.md", &[
+        ["contract!", "defineContract", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
+        ["client::actor_client", "actorClient", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
+        ["client::Client::call", "Client.call", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
+        ["client::Client::batch", "Client.batch", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
+        ["problem::response", "problemResponse", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
+    ]),
+    ("The classes that serve the patterns", "kv-and-queues.md", &[
+        ["kv::MappedShard", "kv.defineMapped", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["directory::Directory", "directory.define", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["aggregate::Node", "aggregate.define", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["broadcast::Room", "broadcast.define", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["broadcast::EdgeActor", "broadcast.defineEdge", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["broadcast::RelayActor", "broadcast.defineRelay", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["broadcast::pusher::handler", "broadcast.definePusher", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["db::handle", "db.handle", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["db::migrate", "db.migrate", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
+        ["kv::Shard", "gap:store-classes", "gap:store-classes", "gap:store-classes", "gap:store-classes", "gap:store-classes"],
+        ["queue::handler::handle", "gap:store-classes", "gap:store-classes", "gap:store-classes", "gap:store-classes", "gap:store-classes"],
+    ]),
+];
+
+/// The public modules of an SDK that no row above names: the SDK, the module, and
+/// where its calls are instead, or why no other SDK has it.
+#[rustfmt::skip]
+const MODULES: &[(&str, &str, &str)] = &[
+    ("Rust", "headers", "the type of a request's headers, which each SDK has beside its requests"),
+    ("TypeScript", "front", "the helpers of the row Fronts, for a front's build"),
+    ("TypeScript", "pg-transactions", "`Transaction` of `pg`, apart because it needs a later node"),
+    ("TypeScript", "contracts", "the typed clients, for code outside an actor"),
+    ("TypeScript", "room-client", "for a browser, whose language is JavaScript"),
+    ("TypeScript", "channels-client", "for a browser, whose language is JavaScript"),
+    ("Python", "headers", "the type of a request's headers, which each SDK has beside its requests"),
+    ("Python", "wire", "the bytes of the clients' requests, for the package itself"),
+    ("Go", "call", "the types that the clients and `wasmkeep` share"),
 ];
 
 const LANGUAGES: [&str; 6] = ["Rust", "TypeScript", "Python", "Go", "C", "Zig"];
@@ -672,6 +731,8 @@ const OTHERWISE: &[(&str, &str, &str)] = &[
     ("Actor::on_websocket_close", "Go", "a field of `wasmkeep.Actor`, whose only connections are WebSockets"),
     ("Actor::on_websocket_close", "C", "`ws` for WebSocket, as short as C names are"),
     ("Actor::on_websocket_close", "Zig", "`ws` for WebSocket, as in the C SDK it is made of"),
+    ("export_front!", "TypeScript", "the module's default export is a front, made by `defineFront`"),
+    ("broadcast::pusher::handler", "TypeScript", "`define` makes a class of actors, and Rust's delegates to a handler"),
     ("env::get", "Go", "one flat namespace, where `get` alone says nothing: the call is the variable"),
     ("env::get", "C", "one flat namespace, where `get` alone says nothing: the call is the variable"),
     ("env::get", "Zig", "one flat namespace, where `get` alone says nothing: the call is the variable"),
@@ -802,27 +863,32 @@ fn inline(d: &Docs) -> String {
         .join(" ")
 }
 
-/// The gaps of `sdks/gaps.txt`: each name and its reason, `#N` (an issue) or
-/// `not-planned`.
-fn gaps() -> BTreeMap<String, String> {
+/// The gaps of `sdks/gaps.txt`: each name, its reason (`#N`, an issue, `if-asked`
+/// or `not-planned`) and what is missing.
+fn gaps() -> BTreeMap<String, (String, String)> {
     let text = std::fs::read_to_string(repository().join("sdks/gaps.txt")).unwrap();
     let words = text
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>());
     words
         .filter(|w| w.first() == Some(&"gap"))
-        .map(|w| (w[1].to_owned(), w[2].to_owned()))
+        .map(|w| (w[1].to_owned(), (w[2].to_owned(), w[3..].join(" "))))
         .collect()
 }
 
 /// What the table says of a function an SDK lacks.
 fn gap_cell(name: &str) -> String {
     let gaps = gaps();
-    let reason = gaps
+    let (reason, _) = gaps
         .get(name)
         .unwrap_or_else(|| panic!("sdks/gaps.txt has no gap {name}"));
+    reason_cell(reason)
+}
+
+fn reason_cell(reason: &str) -> String {
     match reason.strip_prefix('#').map(str::parse::<u32>) {
         Some(Ok(n)) => format!("[not yet](https://github.com/WasmKeep/wasmkeep/issues/{n})"),
+        _ if reason == "if-asked" => "if somebody asks".into(),
         _ => "not planned".into(),
     }
 }
@@ -853,6 +919,13 @@ fn clients(out: &mut String) {
     );
     for (rust, language, why) in OTHERWISE {
         writeln!(out, "| `{rust}` | {language} | {why} |").unwrap();
+    }
+    out.push_str(
+        "\n### What an SDK does not have\n\nEach row above that says so, and the shared test \
+         vectors that an SDK does not read, from `sdks/gaps.txt`.\n\n| | What |\n| --- | --- |\n",
+    );
+    for (reason, what) in gaps().values() {
+        writeln!(out, "| {} | {what} |", reason_cell(reason)).unwrap();
     }
     out.push('\n');
 }
@@ -1167,6 +1240,113 @@ fn every_name_is_in_its_sdk() {
     assert!(missing.is_empty(), "not in the SDK: {missing:#?}");
 }
 
+/// The public modules of an SDK, by the names its calls start with. C has none.
+fn modules(language: &str) -> BTreeSet<String> {
+    let read = |path: &str| std::fs::read_to_string(repository().join(path)).unwrap();
+    let between = |text: &str, before: &str, after: &str| -> Vec<String> {
+        let lines = text.lines().filter_map(|l| l.trim().strip_prefix(before));
+        lines
+            .filter_map(|l| l.split_once(after))
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    };
+    let entries = |path: &str| {
+        let entries = std::fs::read_dir(repository().join(path)).unwrap();
+        entries.map(|e| e.unwrap().path())
+    };
+    let named = |path: PathBuf| path.file_stem().unwrap().to_str().unwrap().to_owned();
+    let found: Vec<String> = match language {
+        "Rust" => {
+            let text = read("crates/wasmkeep-sdk/src/lib.rs").replace(" {", ";");
+            between(&text, "pub mod ", ";")
+        }
+        "TypeScript" => {
+            let mut found = between(
+                &read("sdks/typescript/src/index.ts"),
+                "export * as ",
+                " from",
+            );
+            let package = read("sdks/typescript/package.json");
+            let exports = package.split_once("\"exports\": {").unwrap().1;
+            let exports = exports.split_once('}').unwrap().0;
+            let keys = exports
+                .split(',')
+                .filter_map(|e| e.trim().strip_prefix("\"./"));
+            found.extend(keys.map(|k| k.split_once('"').unwrap().0.to_owned()));
+            found
+        }
+        "Python" => {
+            let files = entries("sdks/python/wasmkeep")
+                .filter(|p| p.extension().is_some_and(|e| e == "py"));
+            files.map(named).collect()
+        }
+        "Go" => {
+            let packages = entries("sdks/go").filter(|p| {
+                p.is_dir()
+                    && std::fs::read_dir(p)
+                        .unwrap()
+                        .any(|e| e.unwrap().path().extension().is_some_and(|e| e == "go"))
+            });
+            packages.map(named).collect()
+        }
+        "Zig" => between(
+            &read("sdks/zig/wasmkeep.zig"),
+            "pub const ",
+            " = @import(\"",
+        ),
+        _ => Vec::new(),
+    };
+    // Made by a generator, or the SDK itself.
+    let own = ["bindings", "wasmkeep", "c", "scripts"];
+    let public = found.into_iter();
+    public
+        .filter(|m| !m.starts_with('_') && !own.contains(&m.as_str()))
+        .collect()
+}
+
+/// A module of one SDK is in a row of the tables, so that each of the others has it
+/// too or says why not, or [`MODULES`] says why it needs none. A list of functions
+/// alone does not see a whole module that another SDK lacks.
+#[test]
+fn every_module_is_in_a_table() {
+    let rows = SDK_NAMES
+        .iter()
+        .map(|(_, names)| names)
+        .chain(CLIENTS.iter().flat_map(|(_, _, rows)| rows.iter()));
+    let mut named: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for names in rows {
+        for (language, cell) in LANGUAGES.iter().zip(names) {
+            for name in cell.split(", ") {
+                let name = name.trim_start_matches("new ").trim_start_matches("wk.");
+                named.insert((language, name.split([':', '.']).next().unwrap()));
+            }
+        }
+    }
+    let mut apart: BTreeSet<(&str, String)> = MODULES
+        .iter()
+        .map(|(l, m, _)| (*l, (*m).to_owned()))
+        .collect();
+    let mut missing = Vec::new();
+    for language in LANGUAGES {
+        let modules = modules(language);
+        assert!(
+            language == "C" || modules.len() > 8,
+            "{language}: {modules:?}"
+        );
+        for module in modules {
+            let row = named.contains(&(language, module.as_str()));
+            if apart.remove(&(language, module.clone())) == row {
+                missing.push(format!("{language}: {module}"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty() && apart.is_empty(),
+        "a module needs a row in CLIENTS or a reason in MODULES, not both: {missing:#?}; \
+         a reason for nothing: {apart:?}"
+    );
+}
+
 /// The letters and digits of a name, without case: `put_with`, `putWith` and
 /// `PutWith` are one word.
 fn word_of(name: &str) -> String {
@@ -1188,8 +1368,9 @@ fn every_name_is_the_same_word() {
     let mut otherwise = BTreeSet::new();
     for names in rows {
         let rust = names[0].split([',', ' ']).next().unwrap();
-        // A value is made as each language makes one.
-        let Some(word) = rust.rsplit("::").next().filter(|w| *w != "new") else {
+        // A value, or a class of actors, is made as each language makes one.
+        let made = |w: &&str| *w == "new" || w.starts_with(|c: char| c.is_ascii_uppercase());
+        let Some(word) = rust.rsplit("::").next().filter(|w| !made(w)) else {
             continue;
         };
         for (language, name) in LANGUAGES.iter().zip(names).skip(1) {
@@ -1214,10 +1395,11 @@ fn every_name_is_the_same_word() {
 /// the vector files).
 #[test]
 fn every_gap_has_an_issue() {
-    for (name, reason) in gaps() {
+    for (name, (reason, _)) in gaps() {
         let issue = reason.strip_prefix('#').and_then(|n| n.parse().ok());
         assert!(
-            reason == "not-planned" || issue.is_some_and(|n: u32| n > 0),
+            ["not-planned", "if-asked"].contains(&reason.as_str())
+                || issue.is_some_and(|n: u32| n > 0),
             "sdks/gaps.txt: gap {name} needs an open issue"
         );
     }

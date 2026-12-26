@@ -3,18 +3,27 @@
 # crates/wasmkeep-wit/tests/api_reference.rs, which writes docs/reference/api.md).
 #
 #   gap <name> <reason> <what is missing>
-#       reason: #N, the open issue that asks for it, or not-planned
+#       reason: #N, the open issue that asks for it, if-asked (nobody needs it
+#       yet: open an issue if you do) or not-planned
 #   vectors <gap> <languages> <files>
 #       shared vector files (under crates/wasmkeep-sdk/src, less
 #       `-vectors.txt`) that these SDKs' tests do not read
 #
-# The API table names a gap as `gap:<name>` in the place of a function. Zig
+# The API table names a gap as `gap:<name>` in the place of a function, and
+# has a row for every public module of an SDK. D, MoonBit, Blood and Goose are
+# experiments and are not held to this: docs/languages.md says what they have. Zig
 # wraps the C SDK, whose tests read the vectors for both. A line whose gap is
 # closed fails too: take it away with the change that closes it.
 
 gap map-operator #1072 Python, Go, C and Zig: `advice`, `clear_aside` and the repair of 0.19 of a sharded map
 gap compares-rows not-planned a repair compares the rows that a map would leave behind, so it has no need to refuse them
 gap pattern-classes not-planned the classes that serve a pattern are in Rust and TypeScript: the others have their clients
+gap store-classes not-planned the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`)
+gap db-client #1092 Python, Go, C and Zig: the client of a database kept by one actor
+gap fronts #1093 Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front`
+gap workflow-engine #1094 Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it
+gap typed-clients if-asked Python and Go: clients made from a contract, whose requests and answers have types
+gap typed-clients-c not-planned C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig
 
 vectors map-operator go,python,c shard/accepted shard/advice shard/aside shard/older-map shard/repair-019
 vectors compares-rows rust,typescript shard/repair-behind

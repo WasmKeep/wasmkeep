@@ -247,8 +247,12 @@ Among them:
 - A timeout or a limit of 0 for a request out is the default: 10 s, and 16 MiB of the answer. An expiry
   of 0 for a key is an expiry: at once.
 
-What an SDK does not have yet, although another one does, is listed with its issue in
-[`sdks/gaps.txt`](../sdks/gaps.txt), or CI fails.
+Not every SDK has everything yet. What Rust, TypeScript, Python, Go, C or Zig lacks although another of
+them has it is in [one list](reference/api.md#what-an-sdk-does-not-have), each with its issue or the reason
+why it is not planned. CI fails when a host function, a module or a shared test file of one SDK is missing
+in another and is not in that list. It does not compare the functions inside a module that both have, but for
+those in the [tables of the clients](reference/api.md#the-clients). D and MoonBit have less:
+their rows in [the table](#which-language-to-use) say what.
 
 ## Component sizes
 

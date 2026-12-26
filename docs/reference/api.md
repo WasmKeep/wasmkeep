@@ -1486,6 +1486,75 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `http::fetch` | `http.fetch` | `http.fetch` | `wasmkeep.Fetch` | `wk_http_fetch` | `wk.fetch` |
 | `http::fetch_all` | `http.fetchAll` | `http.fetch_all` | `wasmkeep.FetchAll` | `wk_http_fetch_all` | `wk.fetchAll` |
 
+### A database kept by one actor
+
+[The guide](../database.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `db::Client::new` | `new db.Client` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::query` | `db.Client.query` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::exec` | `db.Client.exec` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::batch` | `db.Client.batch` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+| `db::Client::read` | `db.Client.read` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) |
+
+### Fronts
+
+[The guide](../concepts.md#the-front).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `export_front!` | `defineFront` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::is_websocket` | `isWebSocket` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::hand_off` | `handOff` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::is_channel_handshake` | `isChannelHandshake` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::accept_channels` | `acceptChannels` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `front::is_channel` | `isChannel` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+| `room::Client::join` | `room.join` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) |
+
+### Writing a workflow
+
+[The guide](../workflows.md#writing-a-workflow).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `workflow::Run` | `workflow.define` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
+| `workflow::Run::step` | `workflow.Run.step` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
+| `workflow::Run::try_step` | `workflow.Run.tryStep` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
+| `workflow::Run::sleep` | `workflow.Run.sleep` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
+| `workflow::Run::sleep_until` | `workflow.Run.sleepUntil` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
+| `workflow::Run::wait_for_event` | `workflow.Run.waitForEvent` | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) |
+
+### Typed clients
+
+[The guide](../typed-clients.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `contract!` | `defineContract` | if somebody asks | if somebody asks | not planned | not planned |
+| `client::actor_client` | `actorClient` | if somebody asks | if somebody asks | not planned | not planned |
+| `client::Client::call` | `Client.call` | if somebody asks | if somebody asks | not planned | not planned |
+| `client::Client::batch` | `Client.batch` | if somebody asks | if somebody asks | not planned | not planned |
+| `problem::response` | `problemResponse` | if somebody asks | if somebody asks | not planned | not planned |
+
+### The classes that serve the patterns
+
+[The guide](../kv-and-queues.md).
+
+| Rust | TypeScript | Python | Go | C | Zig |
+| --- | --- | --- | --- | --- | --- |
+| `kv::MappedShard` | `kv.defineMapped` | not planned | not planned | not planned | not planned |
+| `directory::Directory` | `directory.define` | not planned | not planned | not planned | not planned |
+| `aggregate::Node` | `aggregate.define` | not planned | not planned | not planned | not planned |
+| `broadcast::Room` | `broadcast.define` | not planned | not planned | not planned | not planned |
+| `broadcast::EdgeActor` | `broadcast.defineEdge` | not planned | not planned | not planned | not planned |
+| `broadcast::RelayActor` | `broadcast.defineRelay` | not planned | not planned | not planned | not planned |
+| `broadcast::pusher::handler` | `broadcast.definePusher` | not planned | not planned | not planned | not planned |
+| `db::handle` | `db.handle` | not planned | not planned | not planned | not planned |
+| `db::migrate` | `db.migrate` | not planned | not planned | not planned | not planned |
+| `kv::Shard` | not planned | not planned | not planned | not planned | not planned |
+| `queue::handler::handle` | not planned | not planned | not planned | not planned | not planned |
+
 ### Names that differ
 
 Every other name on this page is the same word in every SDK, and CI holds it to that.
@@ -1501,9 +1570,27 @@ Every other name on this page is the same word in every SDK, and CI holds it to 
 | `Actor::on_websocket_close` | Go | a field of `wasmkeep.Actor`, whose only connections are WebSockets |
 | `Actor::on_websocket_close` | C | `ws` for WebSocket, as short as C names are |
 | `Actor::on_websocket_close` | Zig | `ws` for WebSocket, as in the C SDK it is made of |
+| `export_front!` | TypeScript | the module's default export is a front, made by `defineFront` |
+| `broadcast::pusher::handler` | TypeScript | `define` makes a class of actors, and Rust's delegates to a handler |
 | `env::get` | Go | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | C | one flat namespace, where `get` alone says nothing: the call is the variable |
 | `env::get` | Zig | one flat namespace, where `get` alone says nothing: the call is the variable |
+
+### What an SDK does not have
+
+Each row above that says so, and the shared test vectors that an SDK does not read, from `sdks/gaps.txt`.
+
+| | What |
+| --- | --- |
+| not planned | a repair compares the rows that a map would leave behind, so it has no need to refuse them |
+| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1092) | Python, Go, C and Zig: the client of a database kept by one actor |
+| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1093) | Python, Go, C and Zig: writing a front, `join` of a big room, which only a front calls, and `wasmkeep new --front` |
+| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1072) | Python, Go, C and Zig: `advice`, `clear_aside` and the repair of 0.19 of a sharded map |
+| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients |
+| not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
+| if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
+| not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |
+| [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it |
 
 ## Also available
 
