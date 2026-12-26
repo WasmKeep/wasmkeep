@@ -40,7 +40,7 @@ BY_HAND = {
     'crates/wasmkeep-storage/src/db.rs': 'the same',
     'crates/wasmkeep-cli/tests/soak.rs': 'by hand (bench/soak.sh); it panics without its bucket',
 }
-KNOBS = {'WASMKEEP_TEST_POSTGRES_POOLER', 'WASMKEEP_TEST_OWED_ACTORS', 'WASMKEEP_TEST_EVERY_REQUEST'}
+KNOBS = {'WASMKEEP_TEST_POSTGRES_POOLER', 'WASMKEEP_TEST_OWED_ACTORS', 'WASMKEEP_TEST_EVERY_REQUEST', 'WASMKEEP_TEST_STILL_MS'}
 RUNS = re.compile(r'cargo nextest run|-suites\.sh|check\.sh --connect')
 # Jobs that run tests and keep no file.
 NO_FILE = {
