@@ -677,7 +677,7 @@ many **leaf** actors each take a share of the adds, keep a small sum and pass
 it up every couple of seconds to a **sum** actor, the root, which holds the
 total a little late. Deploy a release's `tree.wasm` as both classes and its
 `directory.wasm` as the directory's
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.1/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
 `aggregate.define()`, the same node in TypeScript, is deprecated and goes in 0.22.
 
 ```ts
@@ -724,7 +724,7 @@ class before the leaves: a 0.16.0 TypeScript root can stop applying under
 
 Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
 `directory.wasm`
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.1/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
 The same classes in TypeScript, `broadcast.define`, `definePusher`, `defineEdge` and `defineRelay`, are
 deprecated and go in 0.22.
 
