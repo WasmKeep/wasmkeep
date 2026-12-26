@@ -720,6 +720,9 @@ thread_local! {
     static NUMBER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`Scaling::with_relay_class`]: which relays an edge takes pushes from.
     static RELAY_CLASS: std::cell::RefCell<String> = std::cell::RefCell::new("relay".into());
+    /// The rows were TypeScript's until now: to look at the directory, which may have
+    /// another name for this class.
+    static TOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`ScaleIo::later`].
     static LATER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -939,7 +942,7 @@ impl ScaleHost {
             static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         if !CHECKED.get() {
-            typescript::take_over(&mut crate::schema::Host)?;
+            TOOK.set(typescript::take_over(&mut crate::schema::Host)?);
             crate::schema::ensure(&mut crate::schema::Host, &PATTERN)?;
             CHECKED.set(true);
         }
@@ -1194,6 +1197,9 @@ impl Scaling<ScaleHost> {
                 false
             })
         };
+        if TOOK.take() {
+            round.agreeing.due();
+        }
         let first = !round.agreeing.began();
         if first && self.io.put_back()? {
             round.agreeing.is_back();
