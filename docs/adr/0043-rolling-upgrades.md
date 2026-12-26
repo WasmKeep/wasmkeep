@@ -1570,7 +1570,10 @@ a node that forwards, moves, sweeps or tells a witness where the bucket is.
 
 - **They are still written** (`membership::SAID_BY_ALL`). A node or a command of 0.19 beside this
   version reads them, and would refuse a deploy, a second app in a process or an `actor restore`
-  without. They go in the version after.
+  without. They go in the version after. **From 0.22 a node says `multi-app` alone,** for
+  a process of 0.19 that serves several apps, one of them under this prefix: it asks every live node there,
+  of any app, and reports itself not ready while one does not say it. That one goes in a later version: such a process
+  serves other apps, and does not follow the versions of this one.
 - **Six are still read,** since a setting, a missing cluster listener or a missing key withholds
   them: `witness`, `place`, `load-moves`, `wasi3`, `traces`, `sealed-state`. `cluster status`
   shows those.

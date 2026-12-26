@@ -246,7 +246,7 @@ fn line_10_says_the_node_reads_secrets_and_older_readers_ignore_it() {
         ..tls_node()
     };
     let body = node.encode();
-    let said = format!("\n\n\nserving\nsecrets\n{}\n", SAID_BY_ALL.join(" "));
+    let said = format!("\n\n\nserving\nsecrets\n{}\n", MULTI_APP);
     assert!(body.ends_with(said.as_bytes()), "{body:?}");
     assert_eq!(NodeInfo::decode(&body), Some(node.clone()));
     // Without line 10 (a node from before ADR 0016).
@@ -490,7 +490,7 @@ fn payload_line_10_carries_the_load_and_older_readers_ignore_it() {
     let payload = String::from_utf8(node.payload()).unwrap();
     let lines: Vec<&str> = payload.lines().collect();
     assert_eq!(lines.len(), 10, "{payload}");
-    assert_eq!(lines[8], SAID_BY_ALL.join(" "));
+    assert_eq!(lines[8], MULTI_APP);
     assert_eq!(
         lines[9],
         "load actors=12 sockets=3 events_per_min=840 front_per_min=90"
@@ -528,38 +528,24 @@ fn payload_line_10_carries_the_load_and_older_readers_ignore_it() {
         String::from_utf8(none.payload()).unwrap().lines().count(),
         9
     );
-    let said = format!("\nsecrets\n{}\n", SAID_BY_ALL.join(" "));
+    let said = format!("\nsecrets\n{}\n", MULTI_APP);
     assert!(none.payload().ends_with(said.as_bytes()));
 }
 
-/// What a node says on line 11, word for word. **The words of the first list are
-/// read by the nodes and commands of 0.19 that this version runs beside**, and by
-/// none of this version: without one of them, a 0.19 refuses a deploy, a second
-/// app in a process, or an `actor restore` (its last five). They go in 0.22 at the
-/// earliest, whatever nothing here reads. No setting of the node withholds one: the
-/// same with the witness, placement and everything else off.
+/// What a node says on line 11, word for word: no setting withholds `multi-app`, which a
+/// process of 0.19 with several apps asks every node of the prefix for.
 #[test]
-fn a_node_says_every_word_that_0_19_reads() {
+fn a_node_says_the_word_that_a_process_of_0_19_asks_for() {
     let mem = Mem::default();
     let t = Cell::new(0);
-    let said = "take front handoff ends flush rate_limits restore actor-restore recorded-head \
-                multi-app assets blobs apart genfloor connect connect-redis connect-mysql \
-                connect-nats connect-postgres-transactions records-removed pool-total \
-                incarnations restore-wait restore-state";
     let line = |m: &Membership<&Mem, At<'_>>| {
         let payload = String::from_utf8(m.lease_payload()).unwrap();
         payload.lines().nth(8).unwrap().to_owned()
     };
     let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
-    assert_eq!(line(&a), said);
+    assert_eq!(line(&a), "multi-app");
     a.set_witness_enabled(true);
-    assert_eq!(
-        line(&a),
-        format!("{said} witness witness-landings witness-open")
-    );
-    for word in ["actor-restore", "blobs", "incarnations", "restore-wait"] {
-        assert!(said.split(' ').any(|w| w == word), "{word}");
-    }
+    assert_eq!(line(&a), "multi-app witness");
     let read = NodeInfo::decode(&a.info().encode()).unwrap();
     assert_eq!(read.capabilities().collect::<Vec<_>>(), ["witness"]);
 }
