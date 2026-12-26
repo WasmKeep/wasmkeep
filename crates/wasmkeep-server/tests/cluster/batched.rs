@@ -950,13 +950,17 @@ async fn an_alarm_moved_by_every_event_keeps_one_entry_retired_after_acknowledge
         "entries named inside a segment were listed: {during:?}"
     );
     p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
-    let after = entries(&p).await;
-    assert_eq!(after.len(), 1, "{after:?}");
-    assert!(
-        after[0].contains(&format!("{:015}", base + 5_000)),
-        "{after:?}"
-    );
+    // The last segment goes 5 s after its first write at the latest, and takes its turn.
+    let last = format!("{:015}", base + 5_000);
+    let started = std::time::Instant::now();
+    loop {
+        let after = entries(&p).await;
+        if after.len() == 1 && after[0].contains(&last) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{after:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let r = b_answers(&p, "/actor/t/x/alarm").await;
     assert_eq!(
         (r.status, r.body.trim(), r.node.as_deref()),

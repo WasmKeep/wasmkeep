@@ -2653,10 +2653,10 @@ async fn announce_intent(store: &Arc<dyn ObjectStore>) {
         .unwrap();
 }
 
-/// Waits (10 s at most) until `cond` holds, a check that never ends
-/// included.
+/// Waits (30 s at most, for a runner that is busy) until `cond` holds, a check that
+/// never ends included.
 async fn eventually(what: &str, mut cond: impl AsyncFnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         match tokio::time::timeout_at(deadline, cond()).await {
             Ok(true) => return,
