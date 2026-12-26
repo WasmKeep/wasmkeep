@@ -482,6 +482,45 @@ impl Cluster {
         ))
     }
 
+    /// The last restore of the whole app, for the actors that have written
+    /// nothing since ([`wasmkeep_cluster::restored_to`]). No answer is tried
+    /// again, as the floor: an actor that ran before it is known would not be
+    /// recognised afterwards.
+    pub(super) async fn read_restored_to(&self) -> Result<(), String> {
+        use wasmkeep_cluster::restored_to::{self, Failed};
+        let key = restored_to::key(&self.root);
+        loop {
+            let read = tokio::time::timeout(
+                self.lease_attempt.saturating_mul(2),
+                restored_to::read(&self.control_keys, &key),
+            )
+            .await;
+            match read {
+                Ok(Ok(found)) => {
+                    if let Some(found) = found {
+                        let _ = self.restored_to.set(found);
+                    }
+                    return Ok(());
+                }
+                Ok(Err(e @ Failed::Unreadable { .. })) => {
+                    return Err(format!(
+                        "what the last restore of the app brought back: {e}; refusing to start. \
+                         A newer version may have written it"
+                    ));
+                }
+                Ok(Err(Failed::Bucket(e))) => {
+                    tracing::warn!(error = %e, "reading what the last restore of the app brought back failed; retrying before starting");
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "reading what the last restore of the app brought back got no answer; retrying before starting"
+                    );
+                }
+            }
+            tokio::time::sleep(self.heartbeat_every / 2).await;
+        }
+    }
+
     /// The app's upgrade floor, read before this node writes its first
     /// lease ([`Self::read_floor`]): `Err(why)` if the node must not
     /// start, the floor in force to go on. A read with no answer proves

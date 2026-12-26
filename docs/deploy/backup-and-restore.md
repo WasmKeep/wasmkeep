@@ -1386,6 +1386,7 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `R blobs/...`, `R blob-usage` | The app's [files](../files.md), and their hourly count | When the app writes a file |
 | `R ended/...` | The index of ended actors, whose records are removed ([ADR 0054](../adr/0054-ownership-records-that-are-removed.md)) | When an actor ends |
 | `R generation-floor` | The generation that the app's new actors start above ([ADR 0045](../adr/0045-the-generation-floor-of-a-restored-app.md)) | By a restore, a removal, and an app's first actor |
+| `R restored-to` | What the last `backup restore` brought back, so that each actor it put back counts it ([ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md#amendment-of-2026-12-26-a-restore-of-the-whole-app-counts)) | By a restore of the whole app |
 | `formats/<tenant>/<app>/` | The app's [upgrade floor](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize), its recorded-head setting and its data keys | By the operator's commands; the floor of a new app by its first node |
 | `cluster/migration`, `cluster/migrated/<tenant>`, `cluster/removed/<tenant>` | Left by the one-time move of the bucket's data to 0.4.0 ([how](upgrading-before-0.15.md)) | By `cluster migrate` of 0.4 to 0.8; read only since |
 | `R leases/<class>/<name>` | One small marker per actor, left by nodes up to 0.9 | No longer; nodes ignore them |

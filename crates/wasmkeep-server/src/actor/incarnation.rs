@@ -106,6 +106,31 @@ pub(super) fn record_init(
     }
 }
 
+/// Counts in `db` the restore `mark` of the whole app that left it as it is,
+/// unless it does already: as [`ActorState::begin_life_after_uncounted`]
+/// counts one, a new life and not one more, since the backup can name a count
+/// that was given. `false`: the actor had ended before the backup and has no
+/// life that anybody could hold numbers of; the next one draws its own.
+pub(super) fn count_whole_app(db: &mut ActorDb, mark: &str) -> Result<bool, String> {
+    let failed = |e| format!("counting a restore of the whole app: {e}");
+    if db.meta(LIFE_KEY).map_err(failed)?.is_none()
+        && db.meta(INIT_VERSION_KEY).map_err(failed)?.is_none()
+    {
+        return Ok(false);
+    }
+    if db.meta(OPERATOR_RESTORE_KEY).map_err(failed)?.as_deref() != Some(mark) {
+        let life = new_life()?;
+        db.set_metas(&[
+            (OPERATOR_RESTORE_KEY, mark),
+            (COUNTED_KEY, mark),
+            (LIFE_KEY, &life),
+            (RESTORES_KEY, "1"),
+        ])
+        .map_err(failed)?;
+    }
+    Ok(true)
+}
+
 /// What a hold learned of its database's incarnation.
 #[derive(Debug, Clone)]
 pub(super) struct Known {
@@ -152,6 +177,37 @@ impl ActorState {
         Ok(())
     }
 
+    /// The restore of the whole app that put this actor back, by its mark, if
+    /// nothing was written since: the head is the one the restore left.
+    pub(super) async fn put_back(&mut self) -> Option<String> {
+        let slot = self.replica().cloned()?;
+        let replica = slot.lock().await;
+        replica.put_back().map(str::to_owned)
+    }
+
+    /// The database counts it now: what this hold uploads from here on has that.
+    pub(super) async fn put_back_counted(&mut self) {
+        if let Some(slot) = self.replica().cloned() {
+            slot.lock().await.put_back_counted();
+        }
+    }
+
+    /// Counts the restore of the whole app in this hold's database, whose
+    /// changes are captured from here on: before anything else is written, so
+    /// that no upload of this hold ends in a head that hides the restore and
+    /// lacks the count. In the bucket before the actor runs
+    /// ([`Self::begin_life_after_uncounted`]).
+    pub(super) async fn count_put_back(&mut self, db: &mut ActorDb) -> Result<(), String> {
+        let Some(mark) = self.put_back().await else {
+            return Ok(());
+        };
+        if count_whole_app(db, &mark)? {
+            self.uncounted_here = self.hold_generation();
+        }
+        self.put_back_counted().await;
+        Ok(())
+    }
+
     /// The restore this hold's database names, and whether nothing counted
     /// it, while the actor may have to wait for it.
     pub(super) fn last_restore(&self) -> Option<(String, bool)> {
@@ -174,6 +230,12 @@ impl ActorState {
     /// count starts at 1: `.0` says "never restored" (ADR 0058, section 1.1).
     pub(super) async fn begin_life_after_uncounted(&mut self) -> Result<(), String> {
         let Some(marker) = self.incarnation.as_ref().and_then(|k| k.uncounted.clone()) else {
+            // One that this hold counted already, and may not have uploaded.
+            let hold = self.hold_generation();
+            if hold.is_some() && self.uncounted_here == hold {
+                self.upload_new_life().await?;
+                self.uncounted_here = None;
+            }
             return Ok(());
         };
         let live = self.live.as_mut().ok_or("actor not ready")?;
@@ -190,6 +252,19 @@ impl ActorState {
         })
         .await
         .map_err(|e| format!("{e:#}"))??;
+        self.upload_new_life().await?;
+        let Found::Value(value) = found else {
+            return Err(format!(
+                "a new life recorded, and the database says {found:?}"
+            ));
+        };
+        self.set_incarnation(Some(value));
+        Ok(())
+    }
+
+    /// A life that this hold began after a restore is as durable as any write,
+    /// or the hold is given up.
+    async fn upload_new_life(&mut self) -> Result<(), String> {
         if self.batched_replica().is_some() {
             let deadline = self.upload_deadline().await;
             if self.flush_to_acknowledged_head(Some(deadline)).await != Some(Barrier::Flushed) {
@@ -202,12 +277,6 @@ impl ActorState {
         if self.live.is_none() || (self.cluster.is_some() && self.held.is_none()) {
             return Err("recording a new life after an uncounted restore: not uploaded".into());
         }
-        let Found::Value(value) = found else {
-            return Err(format!(
-                "a new life recorded, and the database says {found:?}"
-            ));
-        };
-        self.set_incarnation(Some(value));
         Ok(())
     }
 

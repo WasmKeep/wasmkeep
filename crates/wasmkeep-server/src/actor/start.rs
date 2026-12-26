@@ -277,6 +277,7 @@ impl ActorService {
                         address,
                         epoch: factory_epoch,
                         incarnation: None,
+                        uncounted_here: None,
                         app_labels: Arc::clone(&factory_app_labels),
                         app_name: Arc::clone(&factory_app_name),
                         class,

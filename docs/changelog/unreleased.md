@@ -200,6 +200,14 @@
   as it did in Go. The node never sends one, so no request is answered otherwise today.
 - `scheme` in TypeScript took a byte order mark or a no-break space before `https` away, and Rust the latter; both
   leave only spaces and tabs out now, and answer `http`.
+- **An actor can tell that the whole app was restored, also from an old backup.** This concerns apps that you put back
+  with `wasmkeep backup restore`, and whose actors count something that others keep (`WASMKEEP_HOST_INCARNATION`, the
+  SDK's queues, stores, rooms and trees). The value changed, but its count stayed at `.0`, which reads as "never
+  restored" to code that had stored nothing before the backup. Now each actor that was put back starts at `.1`, once.
+  It costs one write to the bucket for each actor, at its first event after the restore. What to do: use 0.20 for `backup restore`
+  and the nodes. The second `actor restore`, to now, that the notes of 0.19.3 ask for is then not needed.
+  Still not noticed: an actor that was created, or deleted and used again, after the backup was taken. It starts anew
+  after the restore, and gives its first numbers again.
 - **With several apps in one process, a restart answers no visitor with `503` while the second app still
   starts:** the public port opens once every app has started, or failed to, and until then a balancer
   tries another node at once. In 0.19.0 and 0.19.1 it opened with the first app. An app that does not

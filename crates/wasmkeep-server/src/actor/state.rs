@@ -146,6 +146,9 @@ pub(super) struct ActorState {
     pub(super) epoch: Arc<str>,
     /// What this hold knows of its incarnation (`incarnation.rs`).
     pub(super) incarnation: Option<super::incarnation::Known>,
+    /// The hold that counted a restore of the whole app in its database, until
+    /// that is known to be uploaded ([`Self::count_put_back`]).
+    pub(super) uncounted_here: Option<u64>,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     pub(super) app_labels: Arc<str>,
     /// Its app, `tenant/app`, for log lines (ADR 0038, section 9).
@@ -2332,6 +2335,10 @@ impl ActorState {
                 return Err(e);
             }
             let mut db = self.start_replication(db).await?;
+            if let Err(e) = self.count_put_back(&mut db).await {
+                self.db = Some(db);
+                return Err(e);
+            }
             // The incarnation this hold's files are under (ADR 0030,
             // section 2), from the restored database: never defaulted
             // from a value that cannot be read.

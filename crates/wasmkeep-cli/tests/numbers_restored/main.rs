@@ -15,6 +15,7 @@ mod support;
 mod queues;
 mod rooms;
 mod trees;
+mod whole_app;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -111,6 +112,14 @@ impl App {
     fn kill(&mut self) {
         let _ = self.node.kill();
         let _ = self.node.wait();
+    }
+
+    /// The node ends as a service manager ends it, with everything uploaded.
+    fn stop(&mut self) {
+        let pid = self.node.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(sent.success());
+        assert!(self.node.wait().unwrap().success());
     }
 
     /// The node dies and comes back: every actor starts again.

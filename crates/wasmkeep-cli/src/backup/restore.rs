@@ -1628,10 +1628,22 @@ async fn execute_in(
             Markers::Kept
         };
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), tp);
-        let floor_key = gf::key(&wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1));
+        let root = wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1);
+        let floor_key = gf::key(&root);
         gf::raise(&keys, &floor_key, GenerationFloor { generation: collected, markers })
             .await
             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        // After the floor, below which no holder starts from here on: what was
+        // brought back, so that each actor counts this restore (ADR 0058). On
+        // every run: a resume in clear removed it with the app's state.
+        let restored = wasmkeep_cluster::restored_to::RestoredTo {
+            generation: collected.saturating_sub(1),
+            at_ms: probe.saturating_add(u64::try_from(probed.elapsed().as_millis())?),
+            id: text(&journal, "nonce")?.to_owned(),
+        };
+        wasmkeep_cluster::restored_to::write(&keys, &wasmkeep_cluster::restored_to::key(&root), &restored)
+            .await
+            .map_err(|e| anyhow::anyhow!("{name}: what was restored: {e}"))?;
         // Then the alarm index derived from the verified committed databases.
         lanes.step("writing the actors' alarms", actors, 0);
         let nonce = text(&journal, "nonce")?;

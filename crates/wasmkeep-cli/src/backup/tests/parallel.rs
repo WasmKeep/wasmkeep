@@ -405,8 +405,8 @@ pub(super) async fn journal(target: &Store) -> Option<Value> {
 }
 
 /// Everything the bucket holds, but for what each operation draws anew: its
-/// ID, here and in the alarms' keys, the epoch of its files, its lock and
-/// its change marker.
+/// ID, here, in the alarms' keys and in what it says that it restored (with the
+/// time), the epoch of its files, its lock and its change marker.
 pub(super) async fn contents(target: &Store) -> BTreeMap<String, Vec<u8>> {
     let epoch = restored_epoch(target).await;
     let nonce = optional(target, "apps/acme/shop/restored").await.unwrap();
@@ -421,8 +421,15 @@ pub(super) async fn contents(target: &Store) -> BTreeMap<String, Vec<u8>> {
         if let Some(nonce) = &nonce {
             name = name.replace(nonce, "ID");
         }
-        let own = nonce.as_deref().map(str::as_bytes) == Some(&bytes[..]);
-        all.insert(name, if own { b"ID".to_vec() } else { bytes });
+        let restored = wasmkeep_cluster::restored_to::decode(&bytes);
+        let bytes = if nonce.as_deref().map(str::as_bytes) == Some(&bytes[..]) {
+            b"ID".to_vec()
+        } else if let Some(restored) = restored.filter(|r| Some(&r.id) == nonce.as_ref()) {
+            format!("up to {}, ID", restored.generation).into_bytes()
+        } else {
+            bytes
+        };
+        all.insert(name, bytes);
     }
     all
 }
@@ -470,6 +477,7 @@ pub(super) async fn orders_hold(
     let steps = [
         actors,
         "state/acme/shop/generation-floor",
+        "state/acme/shop/restored-to",
         "state/acme/shop/alarms/",
         "state/acme/shop/blobs/",
     ];

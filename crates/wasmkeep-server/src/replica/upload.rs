@@ -629,6 +629,11 @@ impl Replica {
                 "replication stopped: {reason}"
             )));
         }
+        if self.put_back.is_some() {
+            // Sent, it would hide for good that the actor was put back. A bug,
+            // since whoever opens the database counts it first: a visible one.
+            return Err(self.refuse("a segment before the restore of the app is counted".into()));
+        }
         self.settle_abandoned();
         // Only a batched segment can be in flight here (a strict `ship`
         // cut half-way left `failed` set, refused above): an inline upload
@@ -745,6 +750,8 @@ impl Replica {
         // In a tenure with a witness, only on an empty backlog, and in the
         // bucket before it returns (ADR 0046): its meaning does not change.
         self.drain_backlog(None).await?;
+        // The database that would count it is gone with this.
+        self.put_back = None;
         let changes = Changes {
             pre_apply: self.checksum,
             ..all
