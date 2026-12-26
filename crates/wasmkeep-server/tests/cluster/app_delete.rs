@@ -1010,24 +1010,22 @@ pub(super) async fn looks_while_it_backs_off(reads: &Reads) {
 }
 
 /// Writes the app's tombstone, and waits until the node has stopped serving the app: its next
-/// look finds it. One look may be under way as it is written, and the stop reads it once more.
+/// look finds it, and the stop reads it once more.
 pub(super) async fn stops_at_its_next_look(
     store: &Arc<dyn ObjectStore>,
     service: &ActorService,
     reads: &Reads,
 ) {
     use super::change_marker::reads_of;
-    let before = reads_of(reads, "deleted");
     assert!(app_ref(store).write_tombstone("test").await.unwrap());
+    // Counted from here: it may have looked any number of times before the write was made.
+    let before = reads_of(reads, "deleted");
     tokio::time::timeout(Duration::from_secs(60), service.app_deleted())
         .await
         .expect("the node did not stop at the tombstone");
     let looks = reads_of(reads, "deleted") - before;
     assert!(looks <= 3, "seen after {looks} looks only");
 }
-
-/// What "a few periods" allows, following every 200 ms.
-pub(super) const A_FEW_PERIODS: Duration = Duration::from_secs(2);
 
 /// ADR 0028, section 5: the tombstone is checked every period even while
 /// the node backs off from a deploy it cannot apply (a backoff that grows
