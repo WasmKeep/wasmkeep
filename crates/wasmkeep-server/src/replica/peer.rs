@@ -378,6 +378,8 @@ struct Shared {
     /// the level ended: the witness holds nothing later, so the landings
     /// that follow are not told.
     late_told: std::sync::atomic::AtomicBool,
+    /// The landings to tell, one call at a time.
+    telling: Arc<Telling>,
     /// The store the level appends to: the witness the hold's record
     /// names, once the level started on it. `None`: a tenure that names
     /// none (yet).
@@ -644,7 +646,14 @@ impl Drop for Peer {
         };
         if self.calls.takes_late_landings(witness) && tokio::runtime::Handle::try_current().is_ok()
         {
-            tell_landed(&self.calls, witness, &self.actor, self.generation, txid);
+            tell_landed(
+                &self.shared,
+                &self.calls,
+                witness,
+                &self.actor,
+                self.generation,
+                txid,
+            );
         }
     }
 }
@@ -670,32 +679,94 @@ fn tell_late(
     if txid >= shared.last_asked.load(Relaxed) {
         shared.late_told.store(true, Relaxed);
     }
-    tell_landed(calls, witness, actor, generation, txid);
+    tell_landed(shared, calls, witness, actor, generation, txid);
+}
+
+/// The landings of a tenure not told yet: the last of each store, and whether a
+/// [`Teller`] is at work.
+#[derive(Debug, Default)]
+pub(super) struct Telling(SyncMutex<(Vec<(Witness, u64)>, bool)>);
+
+impl Telling {
+    fn due(&self) -> std::sync::MutexGuard<'_, (Vec<(Witness, u64)>, bool)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds a landing. Who is to tell it, unless somebody is at work already.
+    pub(super) fn add(self: &Arc<Self>, witness: Witness, txid: u64) -> Option<Teller> {
+        let mut due = self.due();
+        match due.0.iter_mut().find(|(of, _)| *of == witness) {
+            Some((_, last)) => *last = txid.max(*last),
+            None => due.0.push((witness, txid)),
+        }
+        (!std::mem::replace(&mut due.1, true)).then(|| Teller(Some(Arc::clone(self))))
+    }
+}
+
+/// Tells the landings of a tenure, one after the other: there is one at a time. If it is
+/// cut before the last, or panics, the next landing makes another.
+pub(super) struct Teller(Option<Arc<Telling>>);
+
+impl Teller {
+    /// The next landing to tell; `None` once there is none, and then this one is done.
+    pub(super) fn next(&mut self) -> Option<(Witness, u64)> {
+        let telling = self.0.as_ref()?;
+        let mut due = telling.due();
+        if !due.0.is_empty() {
+            return Some(due.0.remove(0));
+        }
+        // Under the lock: whoever adds one from now on finds nobody at work.
+        due.1 = false;
+        drop(due);
+        self.0 = None;
+        None
+    }
+}
+
+impl Drop for Teller {
+    fn drop(&mut self) {
+        if let Some(telling) = &self.0 {
+            telling.due().1 = false;
+        }
+    }
 }
 
 /// Tells the witness, in the background, that the bucket holds the tenure
 /// up to `txid`. Best effort: a witness that misses it keeps the bytes
 /// until the next one, the end of the hold, or a takeover that seals them.
+///
+/// One call at a time: what lands during it is told after it, and then the last alone,
+/// since it says all that the ones before do. After a bucket that was away every segment
+/// of every actor lands at once, and a call for each took every connection that the
+/// witness's port has (#1130).
 fn tell_landed(
+    shared: &Shared,
     calls: &Arc<dyn WitnessCalls>,
     witness: Witness,
     actor: &str,
     generation: u64,
     txid: u64,
 ) {
-    let told = calls.landed(
-        witness,
-        actor.to_owned(),
-        generation,
-        wire::Position { generation, txid },
-    );
-    let wait = calls.patience().answer;
+    let Some(mut teller) = shared.telling.add(witness, txid) else {
+        return;
+    };
+    let (calls, actor) = (Arc::clone(calls), actor.to_owned());
     tokio::spawn(async move {
-        if let Ok(Err(e)) | Err(e) = tokio::time::timeout(wait, told)
-            .await
-            .map_err(|_| "no answer".to_owned())
-        {
-            tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
+        while let Some((witness, txid)) = teller.next() {
+            let told = calls.landed(
+                witness,
+                actor.clone(),
+                generation,
+                wire::Position { generation, txid },
+            );
+            if let Ok(Err(e)) | Err(e) = tokio::time::timeout(calls.patience().answer, told)
+                .await
+                .map_err(|_| "no answer".to_owned())
+            {
+                tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
+            }
         }
     });
 }
@@ -732,6 +803,7 @@ impl Peer {
             asked: std::sync::atomic::AtomicBool::new(false),
             last_asked: std::sync::atomic::AtomicU64::new(0),
             late_told: std::sync::atomic::AtomicBool::new(false),
+            telling: Arc::default(),
             witness: SyncMutex::new(witness),
             spent: std::sync::atomic::AtomicBool::new(false),
             tail: std::sync::atomic::AtomicBool::new(tail),
@@ -1071,7 +1143,9 @@ async fn upload(
         };
         shared.bump();
         match (tell, shared.witness()) {
-            ((true, _), Some(witness)) => tell_landed(&calls, witness, &actor, generation, txid),
+            ((true, _), Some(witness)) => {
+                tell_landed(&shared, &calls, witness, &actor, generation, txid)
+            }
             ((false, Some(at)), _) => tell_late(&shared, &calls, &actor, generation, at),
             _ => {}
         }
@@ -1125,7 +1199,14 @@ impl Tended {
             && asked
             && self.calls.takes_late_landings(old)
         {
-            tell_landed(&self.calls, old, &self.actor, self.generation, txid);
+            tell_landed(
+                &self.shared,
+                &self.calls,
+                old,
+                &self.actor,
+                self.generation,
+                txid,
+            );
         }
         self.shared.bump();
         if let Some(witness) = named {

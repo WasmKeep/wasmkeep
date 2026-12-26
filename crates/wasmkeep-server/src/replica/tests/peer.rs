@@ -79,6 +79,10 @@ struct Witness {
     open_asked: std::sync::atomic::AtomicU32,
     /// `landed` never answers.
     landed_silent: std::sync::atomic::AtomicBool,
+    /// `landed` answers only once this is not set.
+    landed_waits: tokio::sync::watch::Sender<bool>,
+    /// How often `landed` was asked, answered or not.
+    landed_asked: std::sync::atomic::AtomicU32,
     /// A witness of 0.12.0: it does not announce `witness-landings`.
     old: std::sync::atomic::AtomicBool,
     on_append: SyncMutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -185,9 +189,12 @@ impl WitnessCalls for Arc<Witness> {
     ) -> BoxFuture<'static, Result<(), String>> {
         let me = Arc::clone(self);
         Box::pin(async move {
+            me.landed_asked.fetch_add(1, SeqCst);
             if me.landed_silent.load(SeqCst) {
                 return std::future::pending().await;
             }
+            let mut waits = me.landed_waits.subscribe();
+            let _ = waits.wait_for(|waits| !waits).await;
             me.landed.lock().unwrap().push(at.txid);
             me.told.lock().unwrap().push((generation, at));
             if me.v0_13_0.load(SeqCst) && at.generation != generation {
@@ -297,6 +304,68 @@ async fn wal_keys(store: &PutFaults) -> Vec<String> {
         .filter(|k| std::future::ready(k.contains("/wal/")))
         .collect()
         .await
+}
+
+/// Many segments land while the witness has not answered the first landing: it is
+/// asked nothing meanwhile, and once it answers it is told of the last alone. Told of
+/// each at once, a node with some hundred actors took every connection of the witness's
+/// port after its bucket had been away (#1130), and no other node reached it.
+#[tokio::test]
+async fn landings_are_told_one_at_a_time_and_the_last_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.landed_waits.send_replace(true);
+    for n in 0..8 {
+        let step = step(n, 64);
+        let shipped = tokio::time::timeout(PATIENCE, r.ship(&step)).await;
+        shipped.unwrap().unwrap();
+    }
+    tokio::time::timeout(PATIENCE, async {
+        while wal_keys(&store).await.len() < 8 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The uploader tells right after a landing; a call would have begun by then.
+    assert!(r.drain_backlog(None).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(w.landed_asked.load(SeqCst), 1, "asked beside the first");
+    w.landed_waits.send_replace(false);
+    tokio::time::timeout(PATIENCE, async {
+        while w.held_bytes() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let told = w.landed.lock().unwrap().clone();
+    assert_eq!(
+        (told[0], told.last(), told.len()),
+        (1, Some(&8), 2),
+        "{told:?}"
+    );
+}
+
+/// The runtime that told a landing is gone, or its task panicked: the next landing is
+/// told by another. And one that ended by itself does not stop the one after it.
+#[test]
+fn who_tells_the_landings_is_one_at_a_time_and_replaced_when_cut() {
+    let telling = Arc::new(crate::replica::peer::Telling::default());
+    let w = witness_ref();
+    let mut first = telling.add(w, 1).expect("nobody is at work");
+    assert!(telling.add(w, 3).is_none(), "one is");
+    assert!(telling.add(w, 2).is_none());
+    assert_eq!(first.next(), Some((w, 3)), "the last stands for all");
+    assert!(telling.add(w, 4).is_none());
+    drop(first);
+    let mut second = telling.add(w, 5).expect("the first was cut");
+    assert_eq!(second.next(), Some((w, 5)));
+    assert_eq!(second.next(), None);
+    let third = telling.add(w, 6).expect("the second is done");
+    drop(second);
+    assert!(telling.add(w, 7).is_none(), "the third is at work");
+    drop(third);
 }
 
 /// The bucket held still: writes are acknowledged at the witness's

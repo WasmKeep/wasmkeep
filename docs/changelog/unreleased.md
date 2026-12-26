@@ -58,3 +58,8 @@ build that calls one while the module loads stops, and says what to deploy inste
 
 - **TypeScript: a map's policy takes up to 4,096 shards** (`maxShards` of `Admin.auto`), as in every other SDK. It
   refused more than 64.
+- **A bucket that was away no longer makes a witness hard to reach.** Once it answered again, a node with some hundred
+  `peer-held` actors told their witness of every segment that landed in a call of its own, all at once. That could take
+  every connection of the witness's cluster port (1,024) for up to 30 s. Other nodes did not reach it then, and an actor
+  taken over from a node that was cut off could answer `503` for that long. No write was lost. A node makes one such
+  call at a time for each actor now ([#1130](https://github.com/WasmKeep/wasmkeep/issues/1130)).
