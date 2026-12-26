@@ -3,7 +3,8 @@ import * as storage from 'wasmkeep:actor/storage@0.2.0';
 import type { ActorDefinition } from './index';
 import { unpackRelay } from './room-relay';
 import { decode, encode } from './room-utf8';
-/** Stateless, downward-only fan-out. Deploy as an internal class. */
+/** Stateless, downward-only fan-out. Deploy as an internal class.
+ * @deprecated Goes in 0.22, as `define`. */
 export function defineRelay(): ActorDefinition {
     return { fetch(req) {
             const caller = req.headers['x-wasmkeep-caller'];

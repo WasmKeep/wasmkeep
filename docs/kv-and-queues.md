@@ -374,7 +374,7 @@ and of a merge. Your app's calls do not change.
 - **The way back is not tested.** Take a [backup](deploy/backup-and-restore.md) first.
 - **The directory of an aggregation tree or of a big room** (`directory.define()`) is
   `directory.wasm` too. The tree's own classes [are `tree.wasm`](designing-for-hot-actors.md#add-into-an-aggregation-tree)
-  from 0.21; the room's stay in TypeScript.
+  from 0.21, and the room's `big-room.wasm`.
 
 ## Queues
 

@@ -242,6 +242,25 @@ test('R4 durable metadata and operation row roll back together on every checkpoi
             db.close();
         }
 });
+import { readFileSync } from 'node:fs';
+test('the rows of a pusher are those that the Rust SDK takes over', () => {
+    const lines = readFileSync('../../crates/wasmkeep-sdk/src/broadcast/scaling/pusher-vectors.txt', 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
+    const text = (sql: string) => { const v = db.query(sql, []).values[0]?.[0]; return v?.tag === 'text' ? v.val : '-'; };
+    for (const line of lines) {
+        const [name, state, op] = line.split(' ; ');
+        db.install(':memory:');
+        const host = new ScaleHost({ directory: 'directory/bg:r', edgeClass: 'edge' });
+        host.init();
+        db.exec('INSERT INTO wasmkeep_room_scale VALUES (1,?1)', [{ tag: 'text', val: state }]);
+        if (op !== '-')
+            db.exec("INSERT INTO wasmkeep_room_ops VALUES ('x','x',0,?1)", [{ tag: 'text', val: op }]);
+        host.save(host.load()!);
+        assert.equal(text('SELECT data FROM wasmkeep_room_scale'), state, name);
+        assert.equal(text('SELECT args FROM wasmkeep_room_ops'), op, name);
+        db.close();
+    }
+    assert.equal(lines.length, 6);
+});
 import { Core } from '../src/broadcast-core';
 import { Round } from '../src/broadcast-round';
 import * as alarms from './room-alarms-stub';

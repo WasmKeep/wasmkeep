@@ -170,12 +170,18 @@ export function serve(core: Core, op: string, body: Uint8Array, caller: string, 
         throw Error("invalid room operation");
     return w.finish();
 }
+/** @deprecated As `define`. */
 export interface RoomOptions {
     confirm?: boolean;
     /** The pusher's class (section 13): the room `room/lobby` has the
      * pusher `<pusher>/lobby`. Default `pusher`. */
     pusher?: string;
 }
+/** The room's class.
+ *
+ * @deprecated Goes in 0.22: deploy the release's `big-room.wasm` as `room`, `pusher`,
+ * `edge` and `relay`, all in one deploy. It goes on with what they hold, and nobody is
+ * disconnected. The options are its configuration. `Client` and `join` stay. */
 export function define(options: RoomOptions = {}): ActorDefinition {
     if ("edges" in options || "scaling" in options)
         throw Error("invalid room options: edges and scaling moved to broadcast.definePusher() (ADR 0040, section 13)");

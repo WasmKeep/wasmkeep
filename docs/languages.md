@@ -650,16 +650,14 @@ are listed in
 [`conformance/schema/patterns.json`](../conformance/schema/patterns.json),
 which both SDKs' tests check.
 
-**A class's pattern data does not move between SDK languages.** A
-scaled pusher's state is bytes in the Rust SDK and text in the
-TypeScript SDK. From `0.14.1` the init of either refuses the other's
-tables (it names the column and both types) instead of loading no state
-and overwriting it at the next save. A workflow's step results are
+**A class's pattern data does not move between SDK languages.** A workflow's step results are
 stored as the code encodes them (a `Stored` value in Rust, JSON in
 TypeScript), which no column type tells apart: keep a workflow class in
-one language. A sharded map, a directory and an aggregation tree are the exception: the Rust classes take over what
+one language. A sharded map, a directory, an aggregation tree and a big room are the exception: the Rust classes take over what
 the TypeScript ones wrote ([map](kv-and-queues.md#from-the-typescript-classes-to-the-components),
-[tree](designing-for-hot-actors.md#add-into-an-aggregation-tree)). The other SDKs
+[tree](designing-for-hot-actors.md#add-into-an-aggregation-tree),
+[room](designing-for-hot-actors.md#from-typescripts-own-classes)). Not back: TypeScript's pusher refuses
+what the Rust one has written. The other SDKs
 keep no pattern tables of their own.
 
 **The scaling patterns' callers.** The aggregation tree

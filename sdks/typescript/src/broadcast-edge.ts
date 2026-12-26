@@ -18,6 +18,8 @@ interface Config {
     /** The pusher's counter when it gave this; none from an SDK before 0.20.1. */
     by?: number;
 }
+/** The edges' class.
+ * @deprecated Goes in 0.22, as `define`. */
 export function defineEdge(): ActorDefinition {
     const edge = new Edge({ send: trySend, close: (id, code) => host.close(id, code, code === 4801 ? "moved" : "slow") });
     let config: Config | undefined;
