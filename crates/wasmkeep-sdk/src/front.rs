@@ -60,7 +60,17 @@
 pub mod bindings {
     wit_bindgen::generate!({
         path: "wit",
-        world: "front-core",
+        // `types` holds the values of SQL and nothing to call: the clients of a
+        // database speak them, and nothing of it is in the component.
+        inline: "
+            package wasmkeep:sdk-front;
+            world front {
+                include wasmkeep:actor/front-core@0.2.0;
+                import wasmkeep:actor/types@0.2.0;
+            }
+        ",
+        world: "wasmkeep:sdk-front/front",
+        generate_all,
         additional_derives: [PartialEq, Clone],
         // `blobs` streams are the standard library's WASI ones.
         with: {

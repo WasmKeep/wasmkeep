@@ -278,8 +278,10 @@ pub fn held_answer() -> (u16, Vec<u8>) {
 
 /// The live surroundings: the host's storage, alarm, clock, randomness and
 /// calls.
+#[cfg(feature = "actor")]
 #[derive(Debug, Default)]
 pub struct Host;
+#[cfg(feature = "actor")]
 impl Db for Host {
     fn exec(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
         crate::storage::exec(sql, params).map_err(|e| e.to_string())
@@ -296,6 +298,7 @@ impl Db for Host {
         crate::storage::flush().map_err(|e| e.to_string())
     }
 }
+#[cfg(feature = "actor")]
 impl Env for Host {
     fn now_ms(&mut self) -> u64 {
         crate::now_ms()
@@ -614,6 +617,7 @@ pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
     })
 }
 /// [`init_with`] on the host.
+#[cfg(feature = "actor")]
 pub fn init() -> Result<(), Error> {
     init_with(&mut Host)
 }
@@ -666,6 +670,7 @@ pub fn served_version_in(env: &mut impl Env, point: u64) -> Result<Option<u64>, 
     })
 }
 /// [`ranges_in`] on the host.
+#[cfg(feature = "actor")]
 pub fn ranges() -> Result<(Vec<Range>, u64), Error> {
     ranges_in(&mut Host)
 }
@@ -682,6 +687,7 @@ pub fn admit_in(env: &mut impl Env, point: u64) -> Result<Answer, Error> {
     Ok(check(&ranges, version, point))
 }
 /// [`admit_in`] on the host.
+#[cfg(feature = "actor")]
 pub fn admit(point: u64) -> Result<Answer, Error> {
     admit_in(&mut Host, point)
 }
@@ -699,6 +705,7 @@ pub fn serving_in(env: &mut impl Env) -> Result<Vec<(u64, Option<u64>)>, Error> 
         .collect())
 }
 /// [`serving_in`] on the host.
+#[cfg(feature = "actor")]
 pub fn serving() -> Result<Vec<(u64, Option<u64>)>, Error> {
     serving_in(&mut Host)
 }
@@ -923,6 +930,7 @@ pub fn keeper_alarm_with<E: Env, D: Dir>(
     super::auto::alarm(env, dir, config)
 }
 /// [`serve_keeper_with`] on the host.
+#[cfg(feature = "actor")]
 pub fn serve_keeper(caller: &str, op: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
     serve_keeper_with(&mut Host, &mut HostDir, caller, op, body)
 }

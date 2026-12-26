@@ -157,7 +157,6 @@ impl From<crate::SqlError> for Error {
 }
 /// A refusal without a text.
 const REFUSED: &str = "directory refused request";
-#[cfg(any(feature = "actor", test))]
 pub(crate) fn not_found() -> Error {
     Error::NotFound("no such map".into())
 }

@@ -45,11 +45,17 @@
 //!
 //! [ADR 0029]: https://github.com/wasmkeep/wasmkeep/blob/main/docs/adr/0029-a-database-client-as-an-sdk-pattern.md
 
+// The actor's half has no user in a front.
+#![cfg_attr(not(feature = "actor"), allow(dead_code))]
+
 use std::fmt;
 
+#[cfg(feature = "actor")]
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
 use crate::json::{self, Json};
-use crate::{Rows, SqlError, SqlErrorKind, Value, now_ms, storage, wire};
+use crate::{Rows, SqlErrorKind, Value, wire};
+#[cfg(feature = "actor")]
+use crate::{SqlError, now_ms, storage};
 
 const PREFIX: &str = "/wasmkeep-db/v1";
 const READ: &str = "/wasmkeep-db/v1/read";
@@ -591,6 +597,7 @@ fn refuse(r: &Refusal) -> (u16, String) {
     (r.0, error_body(r.1, None, None, &r.2))
 }
 
+#[cfg(feature = "actor")]
 fn sql_error(e: &SqlError, statement: Option<usize>) -> (u16, String) {
     let status = if e.kind == SqlErrorKind::Internal {
         500
@@ -606,6 +613,7 @@ fn sql_error(e: &SqlError, statement: Option<usize>) -> (u16, String) {
 /// Serves [`Client`]'s protocol with the default [`Limits`]. Requests from
 /// outside clients (without `x-wasmkeep-caller`) get `403`: only the app's
 /// actors and its front may use the database.
+#[cfg(feature = "actor")]
 pub fn handle(request: IncomingRequest, out: ResponseOutparam) {
     handle_with(&Limits::default(), request, out, |_| true);
 }
@@ -614,6 +622,7 @@ pub fn handle(request: IncomingRequest, out: ResponseOutparam) {
 /// returns `false`; it gets the caller's `tenant/class/name` as the host
 /// sends it, the name percent-encoded (`room%201`; the front is
 /// `tenant/_front/main`).
+#[cfg(feature = "actor")]
 pub fn handle_allowing(
     request: IncomingRequest,
     out: ResponseOutparam,
@@ -623,6 +632,7 @@ pub fn handle_allowing(
 }
 
 /// Like [`handle_allowing`], with other [`Limits`].
+#[cfg(feature = "actor")]
 pub fn handle_with(
     limits: &Limits,
     request: IncomingRequest,
@@ -644,6 +654,7 @@ pub fn handle_with(
     http::respond(out, status, "application/json", body.as_bytes());
 }
 
+#[cfg(feature = "actor")]
 fn serve(limits: &Limits, request: &IncomingRequest) -> (u16, String) {
     let path = request.path_with_query().unwrap_or_default();
     let write = match path.as_str() {
@@ -672,6 +683,7 @@ fn serve(limits: &Limits, request: &IncomingRequest) -> (u16, String) {
 
 /// Runs a request as one transaction: committed durably (a write) or
 /// rolled back (a read), and rolled back at the first failure.
+#[cfg(feature = "actor")]
 fn run(limits: &Limits, write: bool, statements: &[Statement]) -> (u16, String) {
     if let Some(i) = statements.iter().position(|s| controls_transaction(&s.sql)) {
         let message = "transaction control (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE) is \
@@ -806,6 +818,7 @@ pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
 /// changed, or more recorded migrations than listed (an older component),
 /// is an error, and nothing is applied. So is a migrations table in a form
 /// this SDK does not read (`wasmkeep_schema`).
+#[cfg(feature = "actor")]
 pub fn migrate(migrations: &[&str]) -> Result<usize, Error> {
     let fail = |statement: Option<usize>| {
         move |e: SqlError| Error::Sql {

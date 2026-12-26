@@ -1496,8 +1496,6 @@ mod on_map;
 #[cfg(test)]
 pub(crate) use on_map::mapped::PATTERN as MAPPED_PATTERN;
 #[cfg(feature = "actor")]
-pub(crate) use on_map::past_the_clock;
-#[cfg(feature = "actor")]
 pub use on_map::{KvStore, MAX_MAPPED_VALUE, MappedShard, mapped};
 
 #[cfg(test)]

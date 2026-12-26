@@ -78,8 +78,9 @@ node's actors with `actors.call`:
   FILE` (`NAME=value` lines, as `--env` for a class). `self-address`
   returns `<tenant>/_front/main`.
 - **What the app keeps, it reaches through actors:** a front has the clients of
-  key-value stores, queues, workflows, big rooms and counting trees, and of the
-  connections to a database or a broker. It has no storage, alarms or
+  key-value stores, queues, workflows, databases that an actor keeps, sharded maps
+  (their operator's calls too), big rooms and counting trees, and of the
+  connections to a database server or a broker. It has no storage, alarms or
   WebSockets of its own, since each request gets a new instance; using one is an
   error that says so, in Rust and TypeScript when it is built. A queue delivers to an actor, never to the front.
 - **The host's headers are the host's.** Every `x-wasmkeep-` header or

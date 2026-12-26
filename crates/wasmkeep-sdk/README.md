@@ -412,7 +412,9 @@ impl http::Guest for Front {
 wasmkeep_sdk::export_front!(Front);
 ```
 
-The `front` module has:
+The clients of the patterns need no feature: `kv`, `queue`, `workflow`, `db`,
+`directory`, `shard`, `room` and `aggregate` reach the actors that keep the data.
+What serves them needs `actor`. The `front` module has:
 
 - `actors`, `env`: the same modules as in an actor. The callee reads
   `<tenant>/_front/main` as its caller; `env::get` reads the front's own

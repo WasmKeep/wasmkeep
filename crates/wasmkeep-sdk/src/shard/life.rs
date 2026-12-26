@@ -134,7 +134,7 @@ pub(crate) fn present<E: Env>(env: &mut E) -> Result<(), Error> {
         if first {
             return Ok(());
         }
-        crate::kv::past_the_clock(db, clock)?;
+        past_the_clock(db, clock)?;
         let row = change::load(db)?;
         // Its source has deleted some of it already.
         let part = |r: &Range| {
@@ -409,4 +409,22 @@ pub(crate) fn confirm(env: &mut dyn Db, map: u64, directory: &str) -> Result<(),
             back: false,
         },
     )
+}
+/// A shard that has rows from before again, by a restore or as an operator reopens them:
+/// it has given versions since that it no longer knows of. Its counter goes past the
+/// clock, which no counter reaches by counting. Nothing if its store is another one.
+pub(crate) fn past_the_clock(db: &mut dyn Db, now: u64) -> Result<(), Error> {
+    let q = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wasmkeep_shard_kv_meta'";
+    if db.query(q, &[]).map_err(sql)?.is_empty() {
+        return Ok(());
+    }
+    at_least(db, crate::life::clock(now))
+}
+pub(crate) fn at_least(db: &mut dyn Db, version: u64) -> Result<(), Error> {
+    db.exec(
+        "UPDATE wasmkeep_shard_kv_meta SET seq = max(seq, ?1) WHERE id = 1",
+        &[i(version)],
+    )
+    .map_err(sql)?;
+    Ok(())
 }

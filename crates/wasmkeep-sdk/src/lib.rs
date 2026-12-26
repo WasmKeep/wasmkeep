@@ -58,6 +58,7 @@ pub mod bindings {
             "wasmkeep:actor/actors@0.2.0": crate::front::actors,
             "wasmkeep:actor/calls@0.2.0": crate::front::calls,
             "wasmkeep:actor/env@0.2.0": crate::front::env,
+            "wasmkeep:actor/types@0.2.0": crate::front::bindings::wasmkeep::actor::types,
             "wasmkeep:actor/blobs@0.2.0": crate::front::bindings::wasmkeep::actor::blobs,
             "wasmkeep:connect/types@0.1.0": crate::front::bindings::wasmkeep::connect::types,
             "wasmkeep:connect/postgres@0.1.0": crate::front::bindings::wasmkeep::connect::postgres,
@@ -80,7 +81,6 @@ pub mod client;
 #[cfg(all(test, feature = "actor"))]
 #[allow(clippy::unwrap_used, clippy::panic)] // test code
 mod client_error_tests;
-#[cfg(feature = "actor")]
 pub mod db;
 pub mod directory;
 pub mod front;
@@ -88,7 +88,6 @@ pub mod headers;
 pub mod http;
 mod json;
 pub mod kv;
-#[cfg(feature = "actor")]
 pub(crate) mod life;
 pub mod mysql;
 pub mod nats;
@@ -101,10 +100,8 @@ pub mod redis;
 pub mod room {
     pub use crate::broadcast::{Client, Epoch, History, Message, Position, Publish, pusher_of};
 }
-#[cfg(feature = "actor")]
 mod schema;
 pub mod shard;
-#[cfg(feature = "actor")]
 mod value;
 mod wire;
 pub mod workflow;
@@ -117,8 +114,6 @@ pub use bindings::wasmkeep::actor::alarms;
 /// The actor's own SQLite database.
 #[cfg(feature = "actor")] // a front has none of its own: keep state in an actor, and call it
 pub use bindings::wasmkeep::actor::storage;
-#[cfg(feature = "actor")]
-pub use bindings::wasmkeep::actor::types::{Rows, SqlError, SqlErrorKind, Value};
 /// WebSocket connections to this actor.
 #[cfg(feature = "actor")] // a front has none of its own: keep state in an actor, and call it
 pub use bindings::wasmkeep::actor::websockets;
@@ -126,6 +121,7 @@ pub use bindings::wasmkeep::actor::websockets;
 pub use bindings::wasmkeep::actor::websockets::Message;
 /// Calls to other actors of the same app.
 pub use front::actors;
+pub use front::bindings::wasmkeep::actor::types::{Rows, SqlError, SqlErrorKind, Value};
 /// Several calls to other actors at once ([`calls::call_many`], ADR 0025).
 pub use front::calls;
 /// Configuration and secrets the operator gives this class, or the front
@@ -219,7 +215,6 @@ macro_rules! export {
 }
 
 /// Builds a `Vec<Value>` of SQL parameters: `params![42, "name", None::<i64>]`.
-#[cfg(feature = "actor")]
 #[macro_export]
 macro_rules! params {
     ($($value:expr),* $(,)?) => {

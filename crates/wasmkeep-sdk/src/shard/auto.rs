@@ -1427,7 +1427,7 @@ pub(crate) fn aside<E: Env, S: Store>(
                 };
                 lay(db, lo, hi, to, known.max(word.version))?;
                 // Another shard can have served these keys since.
-                crate::kv::past_the_clock(db, now)?;
+                super::life::past_the_clock(db, now)?;
                 coalesce(db)
             })?;
         }

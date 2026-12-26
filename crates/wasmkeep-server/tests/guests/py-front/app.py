@@ -11,6 +11,7 @@ from wasmkeep import (
     accept_channels,
     actors,
     caller,
+    directory,
     env,
     hand_off,
     host,
@@ -21,6 +22,7 @@ from wasmkeep import (
     queue,
     room,
     scheme,
+    shard,
     unavailable,
     workflow,
 )
@@ -55,6 +57,12 @@ def stores():
     got = store.get("a")
     stale = failure(lambda: store.compare_and_set("a", version + 7, "two"))
     return f"{version} {got.value.decode()} | {stale} | {len(store.list('', None, 10))}"
+
+
+def no_map():
+    """What a map's directory and its keeper say of a map that is not there."""
+    d = failure(lambda: directory.Client("directory/none").entries())
+    return f"{d} | {failure(lambda: shard.Admin('kv', 'none').summary())}"
 
 
 def queues():
@@ -126,6 +134,8 @@ class Script(Front):
             return stores()
         if path == "/kv-map":
             return failure(lambda: kv.MapClient("kv", "nowhere").get("a"))
+        if path == "/no-map":
+            return no_map()
         if path == "/queue":
             return queues()
         if path == "/workflow":
