@@ -2311,9 +2311,10 @@ fn a_change_is_not_made_in_another_map_of_the_same_version() {
             other.map.entries[1].target = "kv/m.3".into();
             *w.dir.borrow_mut() = Some(other.clone());
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runs_all(&w, 200)));
+            // The version moves on where the source has its change shut out.
             assert_eq!(
-                w.map(),
-                other.map,
+                w.map().entries,
+                other.map.entries,
                 "at {step:?}: a range of a third shard was given away"
             );
         }
@@ -4062,6 +4063,56 @@ fn a_commit_that_lands_after_its_grant_ended_changes_nothing() {
         }
     }
     assert!(met > 1, "{met}");
+}
+/// The same with the target put back into its copy, which it keeps aside then. A repair
+/// has the source cancel the change, while its commit is on its way to the directory. The
+/// source serves its range again only once the directory has shut that commit out: before
+/// 0.20.2 the map then gave the range to the target, and no shard that it names served it.
+#[test]
+fn a_commit_that_lands_after_a_repair_cancelled_it_changes_nothing() {
+    use super::repairs::repair_once;
+    WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
+    let film = film(700, Second::None);
+    let key = &film.keys[0];
+    let point = directory::point(key);
+    let (mut met, mut silent) = (0, 0);
+    for (at, f) in film.frames.iter().enumerate() {
+        let sealed = live(f)
+            .change_row("kv/m.0")
+            .is_some_and(|c| c.step == Step::Sealed);
+        let report = live(f).report(Some(SHARDS - 1));
+        let granted = report.keeper.and_then(|k| k.current);
+        if !sealed || granted.is_none_or(|g| g.state != "granted") {
+            continue;
+        }
+        for back in &film.frames[..at] {
+            let w = live(f);
+            let late = {
+                let q = "SELECT change FROM wasmkeep_shard_grants WHERE state = 'granted'";
+                let rows = w.ctx(KEEPER, true).query(q, &[]).unwrap();
+                let bytes = node::blob(rows[0].first()).unwrap();
+                crate::shard::keeper::decode_change(&bytes).unwrap()
+            };
+            w.put_back("kv/m.1", &back.buckets["kv/m.1"]);
+            let _ = repair_once(&w);
+            if !serves_point(&w, "kv/m.0", point) {
+                silent += 1;
+                continue;
+            }
+            met += 1;
+            w.set_hold(None);
+            assert_eq!(put_at(&w, "kv/m.0", key, b"after the repair"), 200);
+            w.late_dir(&late);
+            runs_all(&w, 100);
+            let map = w.map();
+            assert_eq!(map.entries.len(), 1, "the late call changed the map");
+            let has = value_at(&w, "kv/m.0", key).map(|v| v.1);
+            assert_eq!(has.as_deref(), Some(&b"after the repair"[..]));
+            assert!(all_served(&w));
+        }
+    }
+    eprintln!("{met} cancelled by the repair, {silent} not");
+    assert!(met > 20, "{met}");
 }
 /// A target put back to the middle of its copy, once its change is long over: the
 /// map names it for the range, and it has a part of the rows. It serves none.

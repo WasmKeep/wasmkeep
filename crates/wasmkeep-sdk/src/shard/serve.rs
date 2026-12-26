@@ -83,8 +83,21 @@ pub(crate) fn born<E: Env>(env: &mut E) -> Result<Born, Error> {
 }
 /// Asks the keeper whom the map names for `[lo, hi)`, now.
 pub(crate) fn ask<E: Env>(env: &mut E, lo: u64, hi: Option<u64>) -> Result<Says, Error> {
+    says(env, lo, hi, Named::ask(lo, hi))
+}
+/// The same, by the source of change `op` that serves the range again if it is its own:
+/// the keeper has the directory shut that change out before it answers. Its commit can be
+/// on its way still, and would give the range away once this shard has taken writes for it.
+pub(crate) fn ask_ending<E: Env>(
+    env: &mut E,
+    (lo, hi): (u64, Option<u64>),
+    op: Option<u64>,
+) -> Result<Says, Error> {
+    says(env, lo, hi, Named::ask_ending(lo, hi, op))
+}
+fn says<E: Env>(env: &mut E, lo: u64, hi: Option<u64>, body: Vec<u8>) -> Result<Says, Error> {
     let (names, me) = change::names_of(env)?;
-    let Ok((200, body)) = env.call(&names.keeper(), "named", Named::ask(lo, hi)) else {
+    let Ok((200, body)) = env.call(&names.keeper(), "named", body) else {
         return Ok(Says::Unknown);
     };
     let known = |m: &Named| {
