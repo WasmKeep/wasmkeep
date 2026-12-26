@@ -1219,6 +1219,16 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+      # On a release commit the version is ahead of every registry: `wasmkeep new`
+      # names an SDK that nobody can download yet. Once a night the same with the
+      # next version, so that a release is not where it shows. Last, since it
+      # changes the checkout.
+      - name: the projects wasmkeep new writes, at the next version, which no registry has
+        if: ${{ github.event_name == 'schedule' }}
+        run: |
+          python3 -I scripts/release_bump.py try-next
+          cargo update --workspace
+          cargo nextest run -p wasmkeep-cli --test new_project --locked --no-fail-fast
 
   typescript:
     # What takes long and needs no other language: the TypeScript classes of a

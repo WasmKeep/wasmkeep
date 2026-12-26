@@ -16,7 +16,9 @@
 # (`VERSION`, `this_minor`), never from CARGO_PKG_VERSION, which stays.
 #
 # NEXT_RELEASE_VERSION=X.Y.Z overrides the version (default: the workspace
-# version's next minor, X.(Y+1).0). Arguments go to nextest after the
+# version's next minor, X.(Y+1).0). `after-next` is X.(Y+2).0: the release
+# commit of X.(Y+1).0 is the first that CI runs as that, so the nightly does it
+# before. Arguments go to nextest after the
 # suites' own: `--test cluster` alone runs one copy, `--lib --bins` alone the
 # unit tests, and `--partition
 # hash:1/3` or `--profile pr` work as in any run. WASMKEEP_TEST_THREADS=N
@@ -29,7 +31,9 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Carg
 [[ $version =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || {
   echo "the workspace version '$version' is not X.Y.Z" >&2; exit 2; }
 default_next=${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0
+after_next=${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 2)).0
 next=${NEXT_RELEASE_VERSION:-$default_next}
+[ "$next" != after-next ] || next=$after_next
 [[ $next =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "NEXT_RELEASE_VERSION '$next' is not X.Y.Z" >&2; exit 2; }
 suites=(--lib --bins --test cluster --test cluster_over_tls)

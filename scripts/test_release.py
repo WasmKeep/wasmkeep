@@ -465,6 +465,15 @@ class Bump(unittest.TestCase):
         with self.assertRaises(rb.BumpError):
             rb.bump(self.root, '0.13.0', '0.13.1', '2026-12-09')
 
+    def test_try_next_writes_the_version_and_nothing_else_of_a_release(self):
+        kept = {p: (self.root / p).read_text() for p in ('CHANGELOG.md', 'README.md', 'docs/changelog/unreleased.md')}
+        self.assertEqual(rb.try_next(self.root), '0.14.0')
+        for path in ('Cargo.toml', 'sdks/typescript/package.json', 'sdks/c/wasmkeep.h',
+                     'sdks/python/wasmkeep/__init__.py', 'examples/ts-x/package-lock.json'):
+            self.assertIn('"0.14.0"', (self.root / path).read_text(), path)
+        for path, text in kept.items():
+            self.assertEqual((self.root / path).read_text(), text)
+
     def test_a_manifest_behind_stops_before_writing(self):
         (self.root / 'sdks/c/wasmkeep.h').write_text('#define WASMKEEP_SDK_VERSION "0.12.0"\n')
         with self.assertRaises(rb.BumpError):
