@@ -16,6 +16,7 @@ mod bucket;
 mod disk;
 pub(crate) mod host;
 pub(crate) mod keys;
+mod late;
 pub mod links;
 pub(crate) mod serve;
 mod streams;
@@ -31,6 +32,7 @@ use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
 pub(crate) use keys::Namespace;
 pub use keys::epoch;
+pub use late::{FileRequests, Proven};
 
 /// A whole file through `get` or `put`, as a call's body: 16 MiB.
 pub(crate) const MAX_BUFFERED: u64 = 16 * 1024 * 1024;
@@ -123,7 +125,7 @@ impl Drop for Receiving<'_> {
 
 #[derive(Debug)]
 enum Backend {
-    Bucket(bucket::Bucket),
+    Bucket(Arc<bucket::Bucket>),
     Disk(disk::Disk),
     /// Files cannot be kept here: every call is `unavailable` with this.
     Off(String),
@@ -140,8 +142,23 @@ impl Blobs {
     /// Files in the bucket under `prefix` (ending in `/` or empty) and the
     /// app's root `bucket_root` (`state/<t>/<a>/`), spooling streamed
     /// writes in `spool` (emptied now).
+    #[cfg(test)]
     pub(crate) fn on_bucket(
         store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        bucket_root: &str,
+        epoch: &str,
+        spool: PathBuf,
+        max_file: u64,
+    ) -> Self {
+        let requests = FileRequests::unproven(Arc::clone(&store));
+        Self::on_bucket_with(store, requests, prefix, bucket_root, epoch, spool, max_file)
+    }
+
+    /// [`Self::on_bucket`], the deletes and completions sent as `requests` says.
+    pub(crate) fn on_bucket_with(
+        store: Arc<dyn ObjectStore>,
+        requests: FileRequests,
         prefix: &str,
         bucket_root: &str,
         epoch: &str,
@@ -154,8 +171,9 @@ impl Blobs {
                 prefix.len()
             ))
         } else {
-            match bucket::Bucket::new(store, &format!("{prefix}{bucket_root}"), epoch, spool) {
-                Ok(b) => Backend::Bucket(b),
+            let root = format!("{prefix}{bucket_root}");
+            match bucket::Bucket::new(store, &root, epoch, spool, requests) {
+                Ok(b) => Backend::Bucket(Arc::new(b)),
                 Err(e) => Backend::Off(e),
             }
         };
@@ -226,6 +244,9 @@ impl Blobs {
 
     /// The same files, their work counted under `labels`.
     pub(crate) fn with_labels(mut self, labels: Arc<str>) -> Self {
+        if let Backend::Bucket(b) = &self.backend {
+            b.label(&labels);
+        }
         self.labels = labels;
         self
     }
@@ -558,5 +579,7 @@ fn unavailable(e: impl std::fmt::Display) -> BlobError {
     BlobError::Unavailable(e.to_string())
 }
 
+#[cfg(test)]
+mod late_tests;
 #[cfg(test)]
 mod tests;

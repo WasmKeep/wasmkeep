@@ -47,7 +47,8 @@ that much free beside the databases.
   ([bucket versioning](backup-and-restore.md#bucket-versioning)).
 
 Every node also proves the first two at start, on a throwaway object
-under `probe/`, and refuses to run on a store that ignores them. `cluster
+under `probe/`, and refuses to run on a store that ignores them. It asks for [the two
+conditions of files](#the-conditions-of-files) there too, and runs without them. `cluster
 diagnose` goes further, and measures what the start check cannot.
 
 ## Running `cluster diagnose`
@@ -148,6 +149,23 @@ prints the same as one object: `checks` (`name`, `status`, `value`),
 of the checks above, and writes nothing. It says whether this machine's credentials
 and key file will do once the app's state is encrypted in the bucket. Run it on each
 node: [what it checks, and what each line means](encrypted-state.md#check-it-cluster-diagnose---app).
+
+### The conditions of files
+
+Two more lines say whether the bucket honours `If-Match` where only an app's
+[files](../files.md#writing-over-a-file) use it. If it does not, that is a warning, never `FAIL`:
+the nodes send these requests without the condition, and the verdict and exit code are
+unchanged.
+
+| Check | What it shows |
+| --- | --- |
+| `delete-if-match` | A `DELETE` that names another version of the object is refused |
+| `complete-if-match` | So is the completion of a multipart upload |
+
+With `warn`, a delete of a file, or a write of more than 16 MiB, that the network delivers
+late can undo a later write of the same file after its actor moved to another node. AWS S3 and
+OVHcloud Object Storage document both conditions. Cloudflare R2 documents the second, and says
+nothing of the first.
 
 ### Presigned-link checks
 

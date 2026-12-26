@@ -184,6 +184,9 @@ pub struct ClusterConfig {
     /// that is written again. A repeat of one that took effect deletes what was written
     /// there since.
     pub store_once: Arc<dyn ObjectStore>,
+    /// The same bucket, for the deletes and large writes of files: by which clients, and
+    /// what the bucket honours. `None`: they carry no condition.
+    pub file_requests: Option<crate::blobs::FileRequests>,
     /// Key prefix in the bucket, so several clusters can share one.
     pub prefix: String,
     /// Lease timing.
@@ -446,6 +449,7 @@ impl ClusterConfig {
             advertise: advertise.into(),
             store,
             store_once,
+            file_requests: None,
             prefix: String::new(),
             lease: LeaseConfig::default_safe(),
             heartbeat: DEFAULT_HEARTBEAT,
@@ -713,6 +717,8 @@ pub(crate) struct Cluster {
     pub(crate) ttl: Duration,
     /// The shared bucket, for replication.
     pub(crate) store: Arc<dyn ObjectStore>,
+    /// [`ClusterConfig::file_requests`].
+    pub(crate) file_requests: crate::blobs::FileRequests,
     /// The root of every actor-state key (ADR 0022), and the one copy of
     /// the bucket prefix.
     root: StateRoot,
@@ -1242,6 +1248,14 @@ impl Cluster {
             crate::counted_store::counted_with(Arc::clone(&config.store_once), Arc::clone(&writes));
         let bucket =
             ObjectStoreBucket::new(Arc::clone(&store), config.prefix.clone()).with_once(store_once);
+        let file_requests = config.file_requests.as_ref().map_or_else(
+            || crate::blobs::FileRequests::unproven(Arc::clone(&store)),
+            |requests| {
+                requests.wrapped(&config.prefix, &config.node_id, |store| {
+                    crate::counted_store::counted_with(store, Arc::clone(&writes))
+                })
+            },
+        );
         // Three tries to renew the node lease before it runs out (ADR 0020).
         if config.heartbeat > Duration::from_millis(config.lease.ttl_ms() / 3) {
             return Err(crate::Error::LeaseTiming(format!(
@@ -1393,6 +1407,7 @@ impl Cluster {
             secret: tokio::sync::OnceCell::new(),
             ttl: Duration::from_millis(config.lease.ttl_ms()),
             store,
+            file_requests,
             root: StateRoot::new(&config.prefix, root.tenant(), root.app()),
             own_minor,
             own_version: config

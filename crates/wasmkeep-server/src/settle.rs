@@ -352,6 +352,117 @@ pub(crate) fn is_harmless_if_late() -> bool {
     HARMLESS.try_with(|()| ()).is_ok()
 }
 
+/// What a request asks the bucket to find, or refuse it: for the two that the store's
+/// client sends without a condition, a DELETE and the completion of an upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Only {
+    /// This version of the object, by its `ETag` (`If-Match`).
+    IfMatch(String),
+    /// No object (`If-None-Match: *`).
+    IfNew,
+}
+
+/// One such request: its condition, and until when it is sent.
+pub(crate) struct Asked {
+    only: Option<Only>,
+    may_send: Box<dyn Fn() -> bool + Send + Sync>,
+    held_back: std::sync::atomic::AtomicBool,
+    told: tokio::sync::Notify,
+    /// Raised at each attempt without a definite answer.
+    pub(crate) doubt: Doubt,
+    /// The status of the last answer; 0: none.
+    status: std::sync::atomic::AtomicU16,
+}
+
+tokio::task_local! {
+    /// Set within [`Asked::send`].
+    static ASKED: Arc<Asked>;
+}
+
+impl Asked {
+    /// Under `only`, each attempt sent only while `may_send` says so: the store's client
+    /// repeats a request by itself, when whoever wanted it may be gone.
+    pub(crate) fn new(
+        only: Option<Only>,
+        may_send: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            only,
+            may_send: Box::new(may_send),
+            held_back: std::sync::atomic::AtomicBool::new(false),
+            told: tokio::sync::Notify::new(),
+            doubt: Doubt::default(),
+            status: std::sync::atomic::AtomicU16::new(0),
+        })
+    }
+
+    /// Whether the last attempt had an answer that says nothing about the request: the
+    /// store was busy or ill. (501 is one that does.)
+    pub(crate) fn unsaid(&self) -> bool {
+        let status = self.status.load(std::sync::atomic::Ordering::Acquire);
+        self.doubt.raised() && status != http::StatusCode::NOT_IMPLEMENTED.as_u16()
+    }
+
+    /// `request`, a DELETE or the completion of an upload; `None` once an attempt was
+    /// held back.
+    pub(crate) async fn send<T>(self: &Arc<Self>, request: impl Future<Output = T>) -> Option<T> {
+        if !(self.may_send)() {
+            return None;
+        }
+        let answer = tokio::select! {
+            biased;
+            () = self.told.notified() => None,
+            answer = ASKED.scope(Arc::clone(self), request) => Some(answer),
+        };
+        let held_back = self.held_back.load(std::sync::atomic::Ordering::Acquire);
+        answer.filter(|_| !held_back)
+    }
+
+    /// Puts the condition on `request`, or says why it is not sent. The header is not
+    /// signed: Signature Version 4 asks for the host and `x-amz-*` only.
+    fn admit(&self, request: &mut HttpRequest) -> std::result::Result<(), HttpError> {
+        let refuse = |why: &str| {
+            HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other(why.to_owned()),
+            )
+        };
+        if !(self.may_send)() {
+            self.held_back
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.told.notify_one();
+            return Err(refuse("not sent again: nobody waits for it any more"));
+        }
+        let (name, value) = match &self.only {
+            None => return Ok(()),
+            Some(Only::IfMatch(etag)) => (http::header::IF_MATCH, etag.as_str()),
+            Some(Only::IfNew) => (http::header::IF_NONE_MATCH, "*"),
+        };
+        let value = http::HeaderValue::from_str(value)
+            .map_err(|_| refuse("the object's ETag is no header value"))?;
+        request.headers_mut().insert(name, value);
+        Ok(())
+    }
+}
+
+/// The condition of the request being sent, for a store that is no S3 client: one in
+/// memory reads it here, as [`observe`] does.
+#[must_use]
+pub fn condition() -> Option<Only> {
+    ASKED.try_with(|asked| asked.only.clone()).ok().flatten()
+}
+
+/// Whether `request` is one that [`Asked`] is for, and not, say, that of a credential.
+fn is_asked(request: &HttpRequest) -> bool {
+    let query = request.uri().query().unwrap_or_default();
+    let upload = query.split('&').any(|part| part.starts_with("uploadId="));
+    match *request.method() {
+        http::Method::DELETE => !upload,
+        http::Method::POST => upload || query == "delete",
+        _ => false,
+    }
+}
+
 /// Whether an earlier attempt of one write may have landed, although the call has an
 /// answer: put in a request's extensions (`PutOptions::extensions`), and raised by the
 /// client [`observe`] wraps at each attempt without a definite answer. The store sends
@@ -392,7 +503,7 @@ struct Observed {
 
 #[async_trait]
 impl HttpService for Observed {
-    async fn call(&self, req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+    async fn call(&self, mut req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
         use http::{Method, StatusCode};
         if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
             let result = self.inner.execute(req).await;
@@ -412,10 +523,21 @@ impl HttpService for Observed {
         // again by itself.
         let body_says = *req.method() == Method::POST
             || (*req.method() == Method::PUT && req.headers().contains_key("x-amz-copy-source"));
+        let asked = ASKED.try_with(Arc::clone).ok().filter(|_| is_asked(&req));
+        if let Some(asked) = &asked {
+            asked.admit(&mut req)?;
+        }
         let attempt = self.settle.begin();
         let doubt = req.extensions().get::<Doubt>().cloned();
+        let doubt = doubt.or_else(|| asked.as_ref().map(|asked| asked.doubt.clone()));
         let result = self.inner.execute(req).await;
         self.settle.saw(&result);
+        if let Some(asked) = &asked {
+            let status = result.as_ref().map_or(0, |r| r.status().as_u16());
+            asked
+                .status
+                .store(status, std::sync::atomic::Ordering::Release);
+        }
         if body_says && result.as_ref().is_ok_and(|r| r.status().is_success()) {
             return result.map(|r| {
                 r.map(|body| {

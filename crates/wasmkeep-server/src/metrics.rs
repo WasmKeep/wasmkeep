@@ -748,6 +748,7 @@ pub(crate) struct Metrics {
     pub(crate) blob_sweeps: Family<AtomicU64>,
     /// File calls, by app, `op` and `outcome`.
     pub(crate) blob_ops: Family<AtomicU64>,
+    pub(crate) blob_unanswered: Family<AtomicU64>,
     /// Bytes of files through the host, by app and `direction`.
     pub(crate) blob_bytes: Family<AtomicU64>,
     /// Links made, by app and `kind`.
@@ -1714,6 +1715,11 @@ pub(crate) fn blob_op(app: &str, op: &str, outcome: &str) {
     inc(&METRICS
         .blob_ops
         .get_in(app, &[("op", op), ("outcome", outcome)]));
+}
+/// A `delete` of a file of `app`, or the last request of a large `write`, that ended
+/// without an answer: it may still land.
+pub(crate) fn blob_unanswered(app: &str, op: &str) {
+    inc(&METRICS.blob_unanswered.get_in(app, &[("op", op)]));
 }
 /// `n` bytes of `app`'s files through the host, `in` or `out`.
 pub(crate) fn blob_bytes(app: &str, direction: &str, n: u64) {

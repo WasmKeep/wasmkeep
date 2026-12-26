@@ -1425,7 +1425,7 @@ async fn an_operator_delete_ends_the_actors_files() {
 /// It counts those reads, and the sweep's passes (each lists the sweep records once).
 #[derive(Debug, Default)]
 struct Faulty {
-    inner: InMemory,
+    inner: Arc<InMemory>,
     fail_history: AtomicBool,
     fail_record_rewrites: AtomicBool,
     fail_leases: AtomicBool,
@@ -1434,6 +1434,9 @@ struct Faulty {
     /// Deletes of files fail, each counted.
     fail_removals: AtomicBool,
     removals: std::sync::atomic::AtomicUsize,
+    /// Deletes stay on their way, their callers waiting; whoever set it lands them.
+    park_removals: AtomicBool,
+    parked: Arc<std::sync::Mutex<Vec<Removal>>>,
     /// A read of the ownership record of `ghost` waits, each counted.
     hold_ghost: AtomicBool,
     ghost_reads: std::sync::atomic::AtomicUsize,
@@ -1509,6 +1512,25 @@ impl ObjectStore for Faulty {
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
         use futures_util::StreamExt as _;
+        let only = wasmkeep_server::settle::condition();
+        if self.park_removals.load(Ordering::SeqCst) {
+            let parked = Arc::clone(&self.parked);
+            return locations
+                .then(move |path| {
+                    parked.lock().unwrap().push((path.unwrap(), only.clone()));
+                    std::future::pending()
+                })
+                .boxed();
+        }
+        if only.is_some() {
+            let inner = Arc::clone(&self.inner);
+            return locations
+                .then(move |path| {
+                    let (inner, only) = (Arc::clone(&inner), only.clone());
+                    async move { remove(&inner, (path?, only)).await }
+                })
+                .boxed();
+        }
         if !self.fail_removals.load(Ordering::SeqCst) {
             return self.inner.delete_stream(locations);
         }
@@ -3281,4 +3303,89 @@ async fn a_removal_that_failed_is_not_tried_again_at_once() {
         file_keys(&store).await.0.is_empty()
     })
     .await;
+}
+
+/// A DELETE as a node sends it, with its condition.
+type Removal = (
+    object_store::path::Path,
+    Option<wasmkeep_server::settle::Only>,
+);
+
+/// What an S3 bucket makes of it.
+async fn remove(
+    bucket: &InMemory,
+    (path, only): Removal,
+) -> object_store::Result<object_store::path::Path> {
+    use object_store::ObjectStoreExt as _;
+    if let Some(wasmkeep_server::settle::Only::IfMatch(etag)) = only
+        && bucket.head(&path).await?.e_tag != Some(etag)
+    {
+        return Err(object_store::Error::Precondition {
+            path: path.to_string(),
+            source: "another version is there".into(),
+        });
+    }
+    bucket.delete(&path).await?;
+    Ok(path)
+}
+
+/// An event is cut at its time limit with a file's DELETE on the way. The next event writes
+/// the file, on the same node or (`moved`) on another one, and is acknowledged. Then the
+/// DELETE lands.
+async fn a_delete_of_a_cut_event_lands_late(moved: bool) {
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faulty) as _;
+    let files = wasmkeep_server::blobs::FileRequests::new(Arc::clone(&store), Arc::clone(&store));
+    let configure = |c: &mut ActorConfig| {
+        c.wall_per_event = Duration::from_secs(2);
+        c.cluster.as_mut().unwrap().file_requests = Some(files.clone());
+    };
+    let a = class_node_with(
+        Some(("a", &store)),
+        d1.path(),
+        "blob",
+        blob_actor_wasm(),
+        configure,
+    )
+    .await;
+    settle().await;
+    let file = format!("{A}/b/f");
+    let put = call(a.addr, "PUT", &file, "", b"old").await;
+    assert_eq!(put.status, 200, "{}", put.body);
+
+    faulty.park_removals.store(true, Ordering::SeqCst);
+    let cut = call(a.addr, "DELETE", &file, "", b"").await;
+    assert!(cut.status >= 500, "{} {}", cut.status, cut.body);
+    faulty.park_removals.store(false, Ordering::SeqCst);
+    let mut parked = std::mem::take(&mut *faulty.parked.lock().unwrap());
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    let late = parked.remove(0);
+
+    let node = if moved {
+        super::stop_listening(a).await;
+        blob_node("b", d2.path(), &store).await
+    } else {
+        a
+    };
+    let put = call(node.addr, "PUT", &file, "", b"new").await;
+    // On the same node it waits for the first to end, and then says to try again; on
+    // another one nobody knows of it.
+    assert_eq!(put.status == 200, moved, "{} {}", put.status, put.body);
+    if moved {
+        let landed = remove(&faulty.inner, late).await;
+        assert!(landed.is_err(), "the bucket took it");
+        let there = call(node.addr, "GET", &file, "", b"").await;
+        assert_eq!((there.status, there.body.as_str()), (200, "new"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_of_a_cut_event_takes_no_later_file_on_the_same_node() {
+    a_delete_of_a_cut_event_lands_late(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_of_a_cut_event_takes_no_later_file_after_a_move() {
+    a_delete_of_a_cut_event_lands_late(true).await;
 }

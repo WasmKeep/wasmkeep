@@ -10,15 +10,17 @@ use futures_util::StreamExt as _;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use object_store::{
-    Attribute, Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore, PutMode,
+    Attribute, Attributes, GetOptions, GetRange, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, UpdateVersion,
 };
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
 use super::host::Gate;
 use super::keys::{DEFAULT_CONTENT_TYPE, check_key};
+use super::late::{Claim, Claims, Ended, FileRequests, Waiting, ask};
 use super::streams::{Source, Spooled};
 use super::{MAX_BUFFERED, Namespace, Write, now_ms, random_id, unavailable};
+use crate::settle::Only;
 
 /// Heads a listing runs at once to read its entries' types.
 const LIST_HEADS: usize = 16;
@@ -31,6 +33,8 @@ const REPLACE_TRIES: u32 = 8;
 const REPLACE_UNANSWERED: u32 = 3;
 /// Files whose last ETag is remembered, to save a request when they are written again.
 const REMEMBERED: usize = 4_096;
+/// How long an upload that is given up is waited for to end.
+const ABORT: std::time::Duration = std::time::Duration::from_secs(10);
 /// A multipart upload's part size.
 const PART: usize = 8 * 1024 * 1024;
 
@@ -47,6 +51,12 @@ pub(super) struct Bucket {
     /// The ETag each file had when this process last wrote it: a hint, which the
     /// bucket refuses if the file changed since.
     etags: std::sync::Mutex<std::collections::HashMap<Path, String>>,
+    /// How the two requests of a file are sent that name no version by themselves.
+    requests: FileRequests,
+    /// The files that one of them is on its way for.
+    claims: Arc<Claims>,
+    /// The app's metric labels.
+    labels: std::sync::OnceLock<Arc<str>>,
 }
 
 impl std::fmt::Debug for Bucket {
@@ -104,6 +114,7 @@ impl Bucket {
         root: &str,
         epoch: &str,
         spool_dir: PathBuf,
+        requests: FileRequests,
     ) -> Result<Self, String> {
         // What an earlier run of this process spooled is abandoned.
         let _ = std::fs::remove_dir_all(&spool_dir);
@@ -122,7 +133,18 @@ impl Bucket {
             base,
             spool_dir,
             etags: std::sync::Mutex::default(),
+            requests,
+            claims: Arc::default(),
+            labels: std::sync::OnceLock::new(),
         })
+    }
+
+    pub(super) fn label(&self, labels: &Arc<str>) {
+        let _ = self.labels.set(Arc::clone(labels));
+    }
+
+    fn labels(&self) -> Arc<str> {
+        self.labels.get().cloned().unwrap_or_else(|| Arc::from(""))
     }
 
     fn ns_base(&self, ns: &Namespace) -> String {
@@ -222,6 +244,7 @@ impl Bucket {
         gate: &Gate,
     ) -> Result<BlobInfo, BlobError> {
         let path = self.path(ns, key)?;
+        self.claims.free(&path).await?;
         let size = body.len() as u64;
         let mode = match &write.condition {
             Condition::Any => {
@@ -372,12 +395,12 @@ impl Bucket {
         self.spool_dir.join(id)
     }
 
-    /// Uploads a spooled body: one conditional PUT up to 16 MiB; past it a
-    /// multipart upload, which takes no condition (the bucket's multipart
-    /// completion is not conditional here), so a larger body with one is
-    /// `too-large` rather than written without it.
+    /// Uploads a spooled body: one conditional PUT up to 16 MiB; past it a multipart
+    /// upload, whose completion says which version it replaces if the bucket is known to
+    /// honour that ([`FileRequests`]). The caller's own condition is not taken there: a
+    /// larger body with one is `too-large` rather than written without it.
     pub(super) async fn commit(
-        &self,
+        self: &Arc<Self>,
         ns: &Namespace,
         key: &str,
         spooled: Spooled,
@@ -397,11 +420,47 @@ impl Bucket {
             return Err(BlobError::TooLarge);
         }
         let path = self.path(ns, key)?;
+        let mut upload = self.upload(&path, &spooled, write, gate).await?;
+        // Looked at last: a write that comes between this and the completion is seen.
+        let ready = async {
+            let conditional = self.requests.proven().await.completion;
+            let claim = self.claims.claim(&path).await?;
+            let only = if conditional {
+                self.only_what_is_there(&path).await?
+            } else {
+                None
+            };
+            Ok((claim, only))
+        };
+        let (claim, only) = match ready.await {
+            Ok(ready) => ready,
+            Err(e) => {
+                let _ = upload.abort().await;
+                return Err(e);
+            }
+        };
+        match self.complete(claim, only, upload, gate).await? {
+            Ended::Done(r) => Ok(written(key, spooled.size, write, r)),
+            // Not sent again: that would be all of its parts.
+            Ended::Refused => Err(unavailable(
+                "another write of the file came first, and this one left nothing; write it again",
+            )),
+        }
+    }
+
+    /// Sends the parts of a multipart upload to `path`.
+    async fn upload(
+        &self,
+        path: &Path,
+        spooled: &Spooled,
+        write: &Write,
+        gate: &Gate,
+    ) -> Result<Box<dyn MultipartUpload>, BlobError> {
         let options = PutMultipartOptions {
             attributes: attributes(write),
             ..PutMultipartOptions::default()
         };
-        let begun = self.store.put_multipart_opts(&path, options);
+        let begun = self.store.put_multipart_opts(path, options);
         let mut upload = gate.send(begun).await?.map_err(bucket_error)?;
         // One part at a time, in order: a part is read from the spool file
         // only once the one before it was acknowledged.
@@ -427,34 +486,124 @@ impl Bucket {
                 let part = upload.put_part(PutPayload::from(chunk));
                 gate.send(part).await?.map_err(bucket_error)?;
             }
-            gate.send(upload.complete()).await?.map_err(bucket_error)
+            Ok(())
         }
         .await;
-        let r = match sent {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = upload.abort().await;
-                return Err(e);
-            }
-        };
-        self.remember(&path, r.e_tag.as_deref());
-        Ok(written(key, spooled.size, write, r))
+        if let Err(e) = sent {
+            let _ = upload.abort().await;
+            return Err(e);
+        }
+        Ok(upload)
     }
 
-    /// Deletes the file `key`, under `gate` ([`Gate::send`]): a DELETE takes no condition
-    /// that would refuse one that comes after the next owner's file.
+    /// Completes `upload`, in a task of its own that holds the file's claim: if the event
+    /// is cut, the request it sent ends there, and is not sent again. An upload that was
+    /// not completed is aborted, which also stops a completion still on its way.
+    async fn complete(
+        self: &Arc<Self>,
+        claim: Claim,
+        only: Option<Only>,
+        mut upload: Box<dyn MultipartUpload>,
+        gate: &Gate,
+    ) -> Result<Ended<object_store::PutResult>, BlobError> {
+        let (bucket, gate) = (Arc::clone(self), gate.clone());
+        let waiting = Waiting::default();
+        let waits = waiting.watch();
+        let trace = crate::traces::current();
+        let task = tokio::spawn(crate::traces::scope(trace, async move {
+            let named = only.is_some();
+            let labels = bucket.labels();
+            let ended = ask(&labels, "write", &gate, only, waits, upload.complete()).await;
+            let ended = match ended {
+                Ok(Ok(r)) => {
+                    bucket.remember(claim.path(), r.e_tag.as_deref());
+                    return Ok(Ended::Done(r));
+                }
+                Ok(Err(e)) if named && refused(&e) => Ok(Ended::Refused),
+                Ok(Err(e)) => Err(bucket_error(e)),
+                Err(e) => Err(e),
+            };
+            bucket.remember(claim.path(), None);
+            let _ = tokio::time::timeout(ABORT, upload.abort()).await;
+            ended
+        }));
+        let ended = task.await.map_err(unavailable)?;
+        drop(waiting);
+        ended
+    }
+
+    /// Deletes the file `key`, under `gate` ([`Gate::send`]). Where the bucket honours it
+    /// ([`FileRequests`]) the DELETE names the version that it removes, so that one that
+    /// comes late takes nothing that was written since. It runs in a task of its own that
+    /// holds the file's claim, as [`Self::complete`] does.
     pub(super) async fn delete(
-        &self,
+        self: &Arc<Self>,
         ns: &Namespace,
         key: &str,
         gate: &Gate,
     ) -> Result<(), BlobError> {
         let path = self.path(ns, key)?;
-        self.remember(&path, None);
-        match gate.send(self.store.delete(&path)).await? {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(bucket_error(e)),
+        let conditional = self.requests.proven().await.delete;
+        for _ in 0..REPLACE_TRIES {
+            let claim = self.claims.claim(&path).await?;
+            let known = self.remembered(&path);
+            self.remember(&path, None);
+            let only = match known {
+                _ if !conditional => None,
+                Some(etag) => Some(Only::IfMatch(etag)),
+                None => match self.only_what_is_there(&path).await? {
+                    Some(Only::IfNew) => return Ok(()),
+                    only => only,
+                },
+            };
+            match self.delete_only(claim, only, gate).await? {
+                Ended::Done(()) => return Ok(()),
+                // Another version than the one known here: the event still waits, so it
+                // looks again. A task whose event was cut never does.
+                Ended::Refused => {}
+            }
         }
+        Err(unavailable(
+            "the file was written again each time; try again",
+        ))
+    }
+
+    async fn delete_only(
+        &self,
+        claim: Claim,
+        only: Option<Only>,
+        gate: &Gate,
+    ) -> Result<Ended<()>, BlobError> {
+        let store = match &only {
+            Some(_) => self.requests.store(),
+            None => &self.store,
+        };
+        let (store, gate, labels) = (Arc::clone(store), gate.clone(), self.labels());
+        let waiting = Waiting::default();
+        let waits = waiting.watch();
+        let trace = crate::traces::current();
+        let task = tokio::spawn(crate::traces::scope(trace, async move {
+            let named = only.is_some();
+            let request = store.delete(claim.path());
+            match ask(&labels, "delete", &gate, only, waits, request).await? {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(Ended::Done(())),
+                Err(e) if named && refused(&e) => Ok(Ended::Refused),
+                Err(e) => Err(bucket_error(e)),
+            }
+        }));
+        let ended = task.await.map_err(unavailable)?;
+        drop(waiting);
+        ended
+    }
+
+    /// The condition for a request over what is at `path` now; `None` for a store that
+    /// names no version.
+    async fn only_what_is_there(&self, path: &Path) -> Result<Option<Only>, BlobError> {
+        Ok(match self.what_is_there(path).await? {
+            PutMode::Create => Some(Only::IfNew),
+            PutMode::Update(version) => version.e_tag.map(Only::IfMatch),
+            PutMode::Overwrite => None,
+        })
     }
 
     /// The bucket lists whole segments: list under the prefix's last full
@@ -549,11 +698,22 @@ impl Bucket {
 
 /// Whether `e` is of a request that no answer came to. Not one that the bucket refused, as
 /// with a 400: that is final, and a body of 16 MiB is not sent again for it.
-fn no_answer(e: &object_store::Error) -> bool {
+pub(super) fn no_answer(e: &object_store::Error) -> bool {
     std::iter::successors(Some(e as &(dyn std::error::Error + 'static)), |e| {
         e.source()
     })
     .any(|e| e.is::<object_store::client::HttpError>())
+}
+
+/// Whether the bucket refused a request for its condition: a completion over a file that is
+/// gone is `NotFound`.
+pub(super) fn refused(e: &object_store::Error) -> bool {
+    matches!(
+        e,
+        object_store::Error::Precondition { .. }
+            | object_store::Error::AlreadyExists { .. }
+            | object_store::Error::NotFound { .. }
+    )
 }
 
 fn if_match(etag: String) -> PutMode {

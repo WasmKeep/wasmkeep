@@ -1684,6 +1684,38 @@ fn scratch_prefix(url_prefix: &str, scratch: &str) -> Option<String> {
     })
 }
 
+/// Whether the two requests of a file that need it take a condition (ADR 0030, amendment
+/// of 2026-12-26): never `FAIL`, since a node goes without where they do not.
+async fn file_checks(url: &str, prefix: &str) -> [Check; 2] {
+    const NAMES: [&str; 2] = ["delete-if-match", "complete-if-match"];
+    let asked = async {
+        let requests = wasmkeep_cli::open_bucket_files(url)?;
+        let at = object_store::path::Path::from(format!("{prefix}/files/probe"));
+        anyhow::Ok(requests.prove(&at).await?)
+    };
+    let proven = match tokio::time::timeout(Duration::from_secs(60), asked).await {
+        Ok(Ok(proven)) => proven,
+        Ok(Err(e)) => return NAMES.map(|n| check(n, Status::Warn, format!("not known: {e:#}"))),
+        Err(_) => return NAMES.map(|n| check(n, Status::Warn, "not known: no answer within 60 s")),
+    };
+    let line = |name, holds, what: &str| {
+        if holds {
+            let value = format!("{what} for another version is refused");
+            check(name, Status::Pass, value)
+        } else {
+            let value = format!(
+                "{what} for another version is not refused: one that arrives late can undo a \
+                 later write of the file, after its actor moved (docs/files.md)"
+            );
+            check(name, Status::Warn, value)
+        }
+    };
+    [
+        line(NAMES[0], proven.delete, "a DELETE"),
+        line(NAMES[1], proven.completion, "the end of a multipart upload"),
+    ]
+}
+
 /// `wasmkeep cluster diagnose`: the exit code (0 safe, 1 not safe, 2 not
 /// run, not finished, or safe but not cleaned up).
 /// The `blob-links` group (ADR 0030, section 10): a failure is a warning,
@@ -1842,6 +1874,8 @@ pub(crate) fn command(args: &DiagnoseArgs) -> i32 {
         }
     };
     let mut report = report;
+    let files = rt.block_on(file_checks(&args.bucket, &prefix));
+    report.checks.extend(files);
     report
         .checks
         .extend(rt.block_on(link_checks(args, &store, &prefix)));
