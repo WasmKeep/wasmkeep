@@ -1199,7 +1199,9 @@ pub(crate) async fn answers_async(
     match tokio::time::timeout(std::time::Duration::from_secs(10), read).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => anyhow::bail!("bucket {url}: {e}"),
-        Err(_) => anyhow::bail!("bucket {url}: no answer within 10 s"),
+        Err(_) => anyhow::bail!(
+            "bucket {url}: no answer within 10 s: is its endpoint right, and can this machine reach it?"
+        ),
     }
 }
 

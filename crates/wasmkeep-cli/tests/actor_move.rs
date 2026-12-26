@@ -321,9 +321,10 @@ fn a_bucket_that_does_not_answer_is_named_within_seconds() {
             err.contains("Error: bucket s3://b/p: "),
             "{command:?}: {err}"
         );
-        assert_eq!(
-            err.contains("no answer within 10 s"),
-            silent,
+        // Where nobody listens, the client's ten tries end before that or after it: the
+        // pauses between them are random.
+        assert!(
+            !silent || err.contains("no answer within 10 s"),
             "{command:?}: {err}"
         );
         assert!(started.elapsed() < Duration::from_secs(40), "{command:?}");
