@@ -2,7 +2,7 @@
 //! error's kind and text, the same in every SDK.
 
 use crate::actors::{CallError, Response};
-use crate::{aggregate, directory, kv, queue, shard, wire, workflow};
+use crate::{aggregate, db, directory, kv, queue, shard, wire, workflow};
 
 /// The answer of a vector to a call to `address`, as `wire::call` gives it.
 fn answer(address: &str, a: &str) -> Result<Response, String> {
@@ -118,6 +118,21 @@ fn every_error_has_its_kind_and_its_text() {
                     aggregate::Error::Invalid(_) => "invalid",
                     aggregate::Error::Storage(_) => "storage",
                     aggregate::Error::Call(_) => "call",
+                };
+                (kind, e.to_string())
+            }
+            "db" => {
+                let asked = [db::Statement::query("SELECT 1", &[])];
+                let e = known("db/main", a)
+                    .map_err(db::Error::Call)
+                    .and_then(|r| db::decode_reply(r.status, &r.body, &asked))
+                    .unwrap_err();
+                let kind = match e {
+                    db::Error::Sql { .. } => "sql",
+                    db::Error::NotAllowed { .. } => "not-allowed",
+                    db::Error::TooLarge(_) => "too-large",
+                    db::Error::Call(_) => "call",
+                    db::Error::Refused(..) => "refused",
                 };
                 (kind, e.to_string())
             }

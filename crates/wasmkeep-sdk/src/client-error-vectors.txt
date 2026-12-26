@@ -7,6 +7,7 @@
 #         queue     send of `m`, through queue.Client("queue/jobs")
 #         workflow  status of `o1`, through workflow.Client("orders")
 #         aggregate read of the root of tree `t`, one leaf
+#         db        query of `SELECT 1`, through db.Client("db/main")
 #         shard     summary() of the map `m` of the class `kv`: its keeper answers.
 #         directory entries of `directory/d`; its errors have a status, and
 #                   the kind is that status, or `call`
@@ -65,3 +66,13 @@ directory|400 |400|directory 400: directory refused request
 directory|400 invalid directory request or reply|400|directory 400: invalid directory request or reply
 directory|503? late|call|call to directory/d answered 503 of unknown outcome: late
 directory|call:timeout|call|call to directory/d timed out
+db|503 busy|refused|database answered 503: busy
+db|503? the actor's node did not answer in time|call|call to db/main answered 503 of unknown outcome: the actor's node did not answer in time
+db|503? {"error":"too-large","message":"m"}|call|call to db/main answered 503 of unknown outcome: {"error":"too-large","message":"m"}
+db|500 {"error":"unknown-outcome","message":"the commit may have been kept: cut"}|call|the commit may have been kept: cut
+db|413 {"error":"too-large","message":"answer over 8388608 bytes"}|too-large|too large: answer over 8388608 bytes
+db|400 {"error":"sql","kind":"syntax","statement":0,"message":"near \"SELEC\""}|sql|statement 0: syntax error: near "SELEC"
+db|call:timeout|call|call to db/main timed out
+db|call:too-large|call|call to db/main: body too large
+db|call:failed:callee overloaded|call|call to db/main failed: callee overloaded
+db|200 x|refused|database answered 200: malformed reply from database
