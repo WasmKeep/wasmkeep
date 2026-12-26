@@ -313,9 +313,21 @@ export type Line =
     named: bigint;
     lo: bigint;
     hi: bigint | undefined;
+}
+/** At the end of a repair of a map that is not held: `keys` keys of `shard` in a range
+ * that the map gives `named`, which lacks them or has something else, and that nobody
+ * has accepted. Clients write, so the number is one of a moment: hold the map and repair
+ * it to accept them. Does not make the report unclean. */
+ | {
+    kind: 'left-behind';
+    shard: bigint;
+    named: bigint;
+    lo: bigint;
+    hi: bigint | undefined;
+    keys: bigint;
 };
 /** Whether the line makes the report unclean. */
-export function blocks(l: Line): boolean { return l.kind !== 'aside' && l.kind !== 'change' && l.kind !== 'not-held' && l.kind !== 'waits' && l.kind !== 'old-directory' && l.kind !== 'not-compared'; }
+export function blocks(l: Line): boolean { return l.kind !== 'aside' && l.kind !== 'change' && l.kind !== 'not-held' && l.kind !== 'waits' && l.kind !== 'old-directory' && l.kind !== 'not-compared' && l.kind !== 'left-behind'; }
 export const span = (lo: bigint, hi: bigint | undefined): string => `${lo.toString(16)}-${hi === undefined ? 'max' : hi.toString(16)}`;
 /** The line as `report-vectors.txt` writes it (the Rust SDK's `Display`). */
 export function lineText(l: Line): string {
@@ -343,6 +355,7 @@ export function lineText(l: Line): string {
         case 'change': return `change ${l.shard} ${l.op} ${l.step}`;
         case 'not-held': return `not-held ${l.shard}`;
         case 'not-compared': return `not-compared ${l.shard} ${span(l.lo, l.hi)} ${l.named}`;
+        case 'left-behind': return `left-behind ${l.shard} ${span(l.lo, l.hi)} ${l.named} ${l.keys}`;
     }
 }
 /** Clean only when the highest shard number was given and no line makes it

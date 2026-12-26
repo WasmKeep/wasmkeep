@@ -71,6 +71,19 @@ pub struct Newer {
     /// row differs. Mostly the directory was put back.
     pub serves: bool,
 }
+impl Newer {
+    /// As a line of a report: what there is, and nothing to accept. `None`: no key.
+    pub(crate) fn line(&self) -> Option<Line> {
+        let keys = self.gone + self.older + self.other;
+        (keys > 0).then_some(Line::LeftBehind {
+            shard: self.shard,
+            named: self.named,
+            lo: self.lo,
+            hi: self.hi,
+            keys,
+        })
+    }
+}
 impl std::fmt::Display for Newer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let hi = self.hi.map_or("max".into(), |h| format!("{h:x}"));
@@ -371,8 +384,9 @@ pub(crate) fn not_compared(names: &Names, report: &Report) -> Vec<String> {
     })
     .collect()
 }
-/// The same, as lines of the report that a repair ends with.
-pub(crate) fn lines_not_compared(names: &Names, report: &Report) -> Vec<Line> {
+/// The same, as lines of the report that a repair ends with; each range if the
+/// comparison found no answer (`compared`).
+pub(crate) fn lines_not_compared(names: &Names, report: &Report, compared: bool) -> Vec<Line> {
     let pairs = pairs(names, report, Some(&[])).into_iter();
     let line = |p: Pair| Line::NotCompared {
         shard: p.shard,
@@ -380,7 +394,10 @@ pub(crate) fn lines_not_compared(names: &Names, report: &Report) -> Vec<Line> {
         lo: p.lo,
         hi: p.hi,
     };
-    pairs.filter(|p| !asked(report, p)).map(line).collect()
+    pairs
+        .filter(|p| !compared || !asked(report, p))
+        .map(line)
+        .collect()
 }
 /// The list, by the calls of `call` (a shard, an op, a body). Rows that the plan
 /// brings to the named shard, or that a running change does, are not on it, nor

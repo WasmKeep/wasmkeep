@@ -1570,9 +1570,23 @@ pub(crate) fn run_on(
         End::Done(report) => report,
         again @ End::Again { .. } => return Ok(again),
     };
-    told(names, io, (&report, &[]), accepted)?;
+    // Held, that ends the repair. Not held, clients write, and by the time that a list is
+    // accepted it is another one: then it is information, and lines say it.
+    let held = !report.lines.iter().any(|l| matches!(l, Line::NotHeld(_)));
+    let mut compared = true;
+    if held {
+        told(names, io, (&report, &[]), accepted)?;
+    } else if let Ok((list, _)) = unseen(io, (&report, &[]), accepted) {
+        report
+            .lines
+            .extend(list.iter().filter_map(newer::Newer::line));
+    } else {
+        // A map in full run may not answer in time: its shard uploads first. The report
+        // is no worse for it.
+        compared = false;
+    }
     // Nor does an empty list pass for one that says that nothing is newer.
-    let not = newer::lines_not_compared(names, &report);
+    let not = newer::lines_not_compared(names, &report, compared);
     report.lines.extend(not);
     Ok(End::Done(report))
 }
@@ -1590,6 +1604,25 @@ fn told(
     (report, steps): (&Report, &[RepairStep]),
     accepted: &[newer::Newer],
 ) -> Result<Vec<newer::Newer>, Error> {
+    let (new, list) = unseen(io, (report, steps), accepted)?;
+    if new.is_empty() {
+        return Ok(list);
+    }
+    let first = super::advice::before_a_repair(names, report);
+    let said: Vec<_> = first
+        .into_iter()
+        .chain(newer::not_compared(names, report))
+        .collect();
+    let said = (!said.is_empty()).then(|| said.join(" "));
+    Err(Error::Newer(new, said))
+}
+/// The rows that the map leaves behind and that nobody has accepted, as they are now;
+/// and the whole list.
+fn unseen(
+    io: &mut impl RepairIo,
+    (report, steps): (&Report, &[RepairStep]),
+    accepted: &[newer::Newer],
+) -> Result<(Vec<newer::Newer>, Vec<newer::Newer>), Error> {
     let before = report.keeper.as_ref().map_or(&[][..], |k| &k.accepted);
     let known = [accepted, before].concat();
     let steps = brings(report, steps);
@@ -1606,19 +1639,7 @@ fn told(
             .filter(|n| new.iter().any(|o| same(o, n)))
             .collect();
     }
-    if new.is_empty() {
-        Ok(list)
-    } else {
-        let first = super::advice::before_a_repair(names, report);
-        let said: Vec<_> = first
-            .into_iter()
-            .chain(newer::not_compared(names, report))
-            .collect();
-        Err(Error::Newer(
-            new,
-            (!said.is_empty()).then(|| said.join(" ")),
-        ))
-    }
+    Ok((new, list))
 }
 /// A change is not taken on from its commit where its target is ahead: has a row that is
 /// newer than the source's, or another of the same version. The commit has the source send
@@ -1767,7 +1788,12 @@ fn rounds(
                     return Ok(End::Done(report.into()));
                 }
                 Ok(s) => {
-                    told(names, io, (&report, &s), accepted)?;
+                    let list = told(names, io, (&report, &s), accepted)?;
+                    if !kept {
+                        // Or the next repair of a map that is clean asks again.
+                        io.accept(&list)?;
+                        kept = true;
+                    }
                     if !io.time() {
                         return again(None, done, TIME);
                     }

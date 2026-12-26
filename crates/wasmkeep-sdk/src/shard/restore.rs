@@ -342,12 +342,23 @@ pub enum Line {
     NotHeld(u64),
     /// At the end of a repair only: rows of `shard` in a range that the map gives
     /// `named`, and that were not compared, since an SDK before 0.19 runs one of the
-    /// two. Newer ones can be among them. Does not make the report unclean.
+    /// two; or since a map that is not held gave no answer in time. Newer ones can be among them. Does not make the report unclean.
     NotCompared {
         shard: u64,
         named: u64,
         lo: u64,
         hi: Option<u64>,
+    },
+    /// At the end of a repair of a map that is not held: `keys` keys of `shard` in a range
+    /// that the map gives `named`, which lacks them or has something else, and that
+    /// nobody has accepted. Clients write, so the number is one of a moment: hold the map
+    /// and repair it to accept them. Does not make the report unclean.
+    LeftBehind {
+        shard: u64,
+        named: u64,
+        lo: u64,
+        hi: Option<u64>,
+        keys: u64,
     },
 }
 impl Line {
@@ -361,6 +372,7 @@ impl Line {
                 | Self::Waits { .. }
                 | Self::OldDirectory
                 | Self::NotCompared { .. }
+                | Self::LeftBehind { .. }
         )
     }
 }
@@ -423,6 +435,13 @@ impl std::fmt::Display for Line {
                 lo,
                 hi,
             } => write!(f, "not-compared {shard} {} {named}", span(*lo, *hi)),
+            Self::LeftBehind {
+                shard,
+                named,
+                lo,
+                hi,
+                keys,
+            } => write!(f, "left-behind {shard} {} {named} {keys}", span(*lo, *hi)),
         }
     }
 }

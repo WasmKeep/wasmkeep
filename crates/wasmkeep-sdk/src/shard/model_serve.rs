@@ -2979,6 +2979,54 @@ fn a_target_that_only_lacks_rows_gets_them() {
     }
     assert!(half > 2);
 }
+/// A map in full run, not held, with rows aside that an operator has accepted. A client
+/// writes one of those keys, so the list is another one at each `repair`, and by the time
+/// that it is accepted it is another again. Without the hold it is information: the repair
+/// ends, says that the map is not held, and names the range.
+#[test]
+fn a_repair_of_a_map_that_is_not_held_asks_for_nothing() {
+    WHOLE.with_borrow_mut(|w| *w = None);
+    let film = film(700, Second::None);
+    let names = Names::new("kv", "m");
+    let (last, back) = (film.frames.last().unwrap(), &film.frames[0]);
+    let w = restored_with(small(), 7, last, &[("kv/m.0", back), ("directory", back)]);
+    assert!(super::repairs::repair_once(&w).unwrap().clean());
+    w.set_hold(None);
+    runs_all(&w, 60);
+    let mut accepted = Vec::new();
+    for n in 0..3 {
+        writes(&w, "kv/m.0", &film.keys[1], &format!("later {n}"));
+        let mut io = super::repairs::io_of(&w);
+        let r = crate::shard::repair::run(&names, &mut io, &accepted);
+        if let Err(Error::Newer(list, _)) = &r {
+            accepted.clone_from(list);
+        }
+        let r = r.unwrap_or_else(|e| panic!("asked, the {n}. time: {e}"));
+        let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+        assert!(r.clean() && io.steps.is_empty(), "{lines:?} {:?}", io.steps);
+        for part in ["not-held 0", "left-behind 1 8000000000000000-max 0 "] {
+            assert!(
+                lines.iter().any(|l| l.starts_with(part)),
+                "{part}: {lines:?}"
+            );
+        }
+    }
+    // The comparison finds no answer, as when its shard still uploads: the report says
+    // that nothing was compared, and is one.
+    super::repairs::UPLOADS.with(|u| u.set(true));
+    let mut io = super::repairs::io_of(&w);
+    let r = crate::shard::repair::run(&names, &mut io, &[]).unwrap();
+    let lines: Vec<_> = r.lines.iter().map(ToString::to_string).collect();
+    let has = |part: &str| lines.iter().any(|l| l.starts_with(part));
+    assert!(has("not-compared 1 8000000000000000-max 0"), "{lines:?}");
+    assert!(r.clean() && !has("left-behind"), "{lines:?}");
+    super::repairs::UPLOADS.with(|u| u.set(false));
+    // Held, it asks, and the answer holds.
+    w.set_hold(Some("m"));
+    let again = super::repairs::listed(&w, &[]).expect("rows that nobody has seen");
+    super::repairs::repaired_with(&w, &again);
+    assert_eq!(super::repairs::listed(&w, &[]), None);
+}
 /// A client reads a key's version, and writes with it later. Meanwhile the shard that
 /// serves the key is put back to before that version was given: that very version is
 /// never given again, to another value.

@@ -20,6 +20,9 @@
   though the map names another, also if no row differs. Accepting the list is the word that it may take that range from
   the shard that serves it: put the directory forward instead if it was put back by mistake. `Newer` has the field
   `serves` for it.
+- **A `repair` of a sharded map that is not held asks for nothing:** clients write meanwhile, so its list was another one
+  by the time that you had accepted it. It returns the report, with the line `left-behind N RANGE M KEYS` for each range
+  that it would have listed. Hold the map to go on from there.
 - **Errors in Rust keep the text of the actor that refused:** `Forbidden` and `Conflict` of
   `shard::Error`, `Full`, `Forbidden` and `Conflict` of `aggregate::Error`, `NotFound` and `Forbidden` of
   `directory::Error`. Write `Forbidden(_)` where you match them. And every `Error` of the clients and

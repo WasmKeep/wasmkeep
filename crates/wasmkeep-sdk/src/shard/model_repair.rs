@@ -256,6 +256,8 @@ fn world_at(
 
 thread_local! {
     /// The steps of the last repair, with the one that a cut kept back.
+    /// A shard that is asked to compare has still to upload, for as long as it is asked.
+    pub(super) static UPLOADS: Cell<bool> = const { Cell::new(false) };
     /// The keeper is of 0.19: it does not know what an operator has accepted.
     pub(super) static KEEPS_NOTHING: Cell<bool> = const { Cell::new(false) };
     pub(super) static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -354,7 +356,7 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
                 if r.clean() && io.w.lives.get() && io.w.older.borrow().is_empty() {
                     let before = r.keeper.as_ref().map(|k| k.accepted.clone());
                     accepted.extend(before.unwrap_or_default());
-                    io.w.left_behind(&accepted);
+                    io.w.left_behind(&r, &accepted);
                 }
                 return Ok(r);
             }
@@ -657,8 +659,9 @@ impl World {
     }
     /// After a repair that ended clean: a row that the map's shard lacks, or has
     /// under a lower number, or the same with another value, is on a shard that a
-    /// list has named, or travels in a change; or a client deleted it.
-    fn left_behind(&self, accepted: &[newer::Newer]) {
+    /// list has named, or travels in a change; or a client deleted it. Without the hold
+    /// there is no list, and a line of the report names it.
+    fn left_behind(&self, report: &Report, accepted: &[newer::Newer]) {
         let map = self.map();
         let deletes = self.deletes.borrow();
         for n in 0..SHARDS {
@@ -678,8 +681,14 @@ impl World {
                     Some((t, theirs)) => *t <= v && *theirs != value,
                 };
                 let on = |a: &newer::Newer| a.shard == n && a.lo <= p && a.hi.is_none_or(|h| p < h);
+                let line = |l: &Line| {
+                    matches!(l, Line::LeftBehind { shard, lo, hi, .. }
+                        | Line::NotCompared { shard, lo, hi, .. }
+                        if *shard == n && *lo <= p && hi.is_none_or(|h| p < h))
+                };
+                let told = accepted.iter().any(on) || report.lines.iter().any(line);
                 assert!(
-                    !behind || accepted.iter().any(on),
+                    !behind || told,
                     "NOT ON THE LIST: {} of shard {n} at {v}, {to} has {there:?}: {accepted:?}",
                     String::from_utf8_lossy(&k)
                 );
@@ -700,6 +709,9 @@ impl Io<'_> {
 }
 impl Io<'_> {
     fn asks(&self, to: &str, op: &str, body: &[u8]) -> Result<Vec<u8>, Error> {
+        if op == "beside" && UPLOADS.with(Cell::get) {
+            return Err(Error::Call("503 not uploaded".into()));
+        }
         for _ in 0..20 {
             match self.w.deliver(DRIVER, to, op, body) {
                 Ok((200, b)) => return Ok(b),

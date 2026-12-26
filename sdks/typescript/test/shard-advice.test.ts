@@ -214,6 +214,23 @@ test('a repair that ends says which ranges it did not compare', () => {
     assert.deepEqual(end.lines.map(lineText), ['aside 0 8000000000000000-max', 'not-compared 0 8000000000000000-max 1']);
     assert.deepEqual(run('0.19').lines.map(lineText), ['aside 0 8000000000000000-max']);
 });
+test('a repair of a map that is not held asks for nothing, and one that is clean keeps what was accepted', () => {
+    const run = (held: string, accepted: Newer[], uploads = false) => {
+        const kept: Newer[][] = [], report = reportOf('1', `${held} 0.19 0-max:serving:2:5:40;${held} 0.19 8000000000000000-max:aside:2:4:41`, '0-max:0', { ...KEEPER, unconfirmed: false });
+        const page = new Writer().u64(4).u64(0).u64(0).u64(41).u64(0).u64(0).u64(5).u64(6).finish();
+        const last = repairRun(names, {
+            report: () => report, wait: () => false, apply: () => { }, accept: l => { kept.push(l); },
+            newer: (r, steps, known) => newerList(names, r, steps, known, 900n, () => { if (uploads) throw new Error('503'); return page; }),
+        }, accepted);
+        return [last.lines.map(lineText), kept] as const;
+    };
+    assert.deepEqual(run('free', []), [['aside 1 8000000000000000-max', 'not-held 0', 'not-held 1', 'left-behind 1 8000000000000000-max 0 4'], []]);
+    // No answer in time: a report all the same, and it says so.
+    assert.deepEqual(run('free', [], true)[0], ['aside 1 8000000000000000-max', 'not-held 0', 'not-held 1', 'not-compared 1 8000000000000000-max 0']);
+    let list: Newer[] = [];
+    assert.throws(() => run('held', []), e => { list = (e as NewerError).list; return e instanceof NewerError; });
+    assert.deepEqual(run('held', list), [['aside 1 8000000000000000-max'], [list]]);
+});
 test('rows of a change that is forgotten once the keeper is confirmed are told before that', () => {
     // The directory and shard 0 are from before the split; shard 1 is fenced in the
     // merge back, a change that the keeper does not know. Sealed, the plan that follows

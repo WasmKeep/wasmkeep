@@ -981,7 +981,12 @@ first: it says so if putting the directory forward loses nothing. Otherwise expo
 
 **`not-compared N RANGE M`**, at the end of a `repair`: shard `N` has rows in a range that the map gives shard `M`, and
 one of the two is built with TypeScript or with an SDK before 0.19, which cannot say whose rows are newer. Export that
-range of both and compare before you delete any of it.
+range of both and compare before you delete any of it. Without the hold the line can also mean that a shard,
+busy with its clients, gave no answer in time.
+
+**`left-behind N RANGE M KEYS`**, at the end of a `repair` of a map that is not held: shard `N` has that many keys in a
+range that the map gives shard `M`, which lacks them or has something else, and nobody has accepted that. Clients
+write meanwhile, so there is nothing to accept yet. To look into it, hold the map and run `repair`.
 
 **`aside N RANGE`** are rows that a shard keeps and does not serve. They do not make the report unclean, but keep out
 a later merge. Export them and compare: versions do not say which write came last. Then

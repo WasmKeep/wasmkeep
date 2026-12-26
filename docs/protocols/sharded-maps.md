@@ -556,7 +556,9 @@ that has rows there. It counts the keys that the named shard lacks, has under a 
 has under the same version with another value or another expiry. If there are any, it stops
 (`Error::Newer`), shows the counts and at most 100 keys for each range, and goes on only when it is
 called again with that list (`repair_accepting`). The last comparison is made however the rounds
-end, also if the hold was lifted meanwhile: only then can a client have written.
+end, also if the hold was lifted meanwhile: only then can a client have written. Without the hold it asks for
+nothing: a list would be another one by the time that somebody has accepted it. The report says `not-held`, and
+`left-behind` for each range.
 
 > **From 0.20 you accept exactly the rows that were compared.** The value that you hand back has the
 > incarnations of the keeper and the directory, both shards with theirs, the range, the counts, the newest

@@ -827,8 +827,8 @@ export function acts(r: Checked, steps: RepairStep[]): boolean {
  * rows the map leaves behind (ADR 0058, section 5): what `accepted` does not
  * speak of ends it, with a `NewerError`. */
 export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newer[] = []): R {
-    // Ends it with what nobody has accepted yet, if anything; else the whole list.
-    const told = (report: R, planned: RepairStep[]): Newer[] => {
+    // What nobody has accepted yet, as it is now; and the whole list.
+    const unseen = (report: R, planned: RepairStep[]): [Newer[], Newer[]] => {
         // The steps that can bring rows to the shard that the map names. Not before the
         // keeper is confirmed: nothing is planned for what comes after that.
         const steps = report.keeper?.unconfirmed ? undefined : planned;
@@ -840,16 +840,39 @@ export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>, acce
             const left = list;
             list = (io.newer?.(report, steps, []) ?? []).filter(n => left.some(o => o.shard === n.shard && o.named === n.named && o.lo === n.lo && o.hi === n.hi));
         }
+        return [list, all];
+    };
+    // Ends it with that, if there is anything; else answers the whole list.
+    const told = (report: R, planned: RepairStep[]): Newer[] => {
+        const [list, all] = unseen(report, planned);
         const first = beforeARepair(names, report), said = [...(first === undefined ? [] : [first]), ...notCompared(names, report)];
         if (list.length)
             throw new NewerError(list, said.length ? said.join(' ') : undefined);
         return all;
     };
-    // The one way out: however the rounds end, what the map leaves behind is told.
-    const report = rounds(names, io, accepted, told);
-    told(report, []);
+    // The one way out: however the rounds end, what the map leaves behind is told. Held,
+    // that ends the repair. Not held, clients write, and by the time that a list is
+    // accepted it is another one: then it is information, and lines say it.
+    const report = rounds(names, io, accepted, told), left: Line[] = [];
+    let compared = true;
+    if (report.lines.some(l => l.kind === 'not-held')) {
+        try {
+            for (const n of unseen(report, [])[0]) {
+                const keys = n.gone + n.older + n.other;
+                if (keys > 0n)
+                    left.push({ kind: 'left-behind', shard: n.shard, named: n.named, lo: n.lo, hi: n.hi, keys });
+            }
+        }
+        catch {
+            // A map in full run may not answer in time: its shard uploads first. The
+            // report is no worse for it.
+            compared = false;
+        }
+    }
+    else
+        told(report, []);
     // Nor does an empty list pass for one that says that nothing is newer.
-    return { ...report, lines: [...report.lines, ...linesNotCompared(names, report)] };
+    return { ...report, lines: [...report.lines, ...left, ...linesNotCompared(names, report, compared)] };
 }
 /** A change is not taken on from its commit where its target is ahead: has a row that is
  * newer than the source's, or another of the same version. The commit has the source send
@@ -921,7 +944,12 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
                 // and the answer, with its list, is from after the last step.
                 if (last !== undefined)
                     return report;
-                told(report, steps);
+                const list = told(report, steps);
+                if (!kept) {
+                    // Or the next repair of a map that is clean asks again.
+                    io.accept?.(list);
+                    kept = true;
+                }
                 for (const s of steps)
                     if (s.kind === 'raise')
                         io.apply({ kind: 'raise', op: s.op, shard: s.shard });
