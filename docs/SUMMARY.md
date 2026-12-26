@@ -90,6 +90,7 @@
 
 # Changelog
 
+- [0.19.3](changelog/0.19.3.md)
 - [0.19.2](changelog/0.19.2.md)
 - [0.19.1](changelog/0.19.1.md)
 - [0.19.0](changelog/0.19.0.md)

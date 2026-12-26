@@ -8,6 +8,13 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/unreleased.md)
 
+## 0.19.3 (2026-12-26)
+
+- **After a restore, no number is given twice.** `wasmkeep actor restore` took an actor's counters back, so a queue could lose a new message to a late `ack`, a counting tree could skip new adds, a page open on a room could miss messages, and `compare_and_set` could overwrite something never seen. If you use one of these, rebuild its class with this version, and read in the notes what to do about backups made before that.
+- Files that the delete of an actor left in the bucket, because the bucket refused or an upload came late, are removed later in every app. The warning about "a record nobody could judge" no longer follows an ordinary delete.
+
+[Full notes](docs/changelog/0.19.3.md)
+
 ## 0.19.2 (2026-12-25)
 
 - Sharded maps (preview): after you put the directory and a shard back, `repair` could take its first step before it showed which newer rows it would leave behind. Build the app that calls `repair` again; the notes say how to look at a map that was repaired so.
@@ -163,17 +170,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.16.1.md)
 
-## 0.16.0 (2026-12-18)
-
-- **Breaking:** Redis `MIGRATE` and `SENTINEL` are refused. Scripts are too, unless the Redis user cannot run `MIGRATE` and `CLUSTER MEET`.
-- **Breaking:** the error for a database server that is down says `breaker open`, no longer `pool busy`.
-- One limit on database connections can cover the whole cluster (`pool-total`).
-- Go and Python apps can call aggregation trees and sharded maps, and a sharded map can be checked and repaired after a restore (all in preview).
-
-[Full notes](docs/changelog/0.16.0.md)
-
 ## Older versions
 
+- [0.16.0](docs/changelog/0.16.0.md) (2026-12-18, breaking): Redis `MIGRATE` and `SENTINEL` are refused. Scripts are too, unless the Redis user cannot run `MIGRATE` and `CLUSTER MEET`. One limit on database connections can cover the whole cluster (`pool-total`).
 - [0.15.1](docs/changelog/0.15.1.md) (2026-12-15): What a deleted actor leaves in the bucket no longer stays for good when a second node had taken the actor. Delete again an actor left that way.
 - [0.15.0](docs/changelog/0.15.0.md) (2026-12-13, breaking): `wasmkeep cluster markers clean` is gone. Before you upgrade, run it with 0.14 for every app that is not clean. Apps can connect to MySQL, MariaDB, NATS and Redis clusters, and use PostgreSQL transactions across calls.
 - [0.14.1](docs/changelog/0.14.1.md) (2026-12-11): Restoring an app, or deploying a deleted one again, no longer conflicts with the removal of its old versions, once every `wasmkeep` command you use is 0.14.1 or later.

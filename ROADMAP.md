@@ -4,7 +4,7 @@ What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.19.2](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.2).
+published release is [0.19.3](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.19.3).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.19.md)
@@ -35,6 +35,10 @@ itself, and makes the quick restart work more often on a bucket that is slow to 
 **[0.19.2](docs/changelog/0.19.2.md)** mends two things in the Rust SDK: a `repair` of a sharded map after a restore shows
 the rows that it would leave behind before it does anything, and a file reader kept for a later event no longer tells
 the end of a file that it did not read to the end.
+
+**[0.19.3](docs/changelog/0.19.3.md)** gives no number twice after a restore: a queue, a counting tree, a room and a
+key-value store go on behind the numbers that somebody may hold already. If you restore actors that use one of them,
+rebuild their classes with it.
 
 Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first: its seven patches close faults that an
 upgrade can meet.
