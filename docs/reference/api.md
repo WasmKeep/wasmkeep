@@ -1629,6 +1629,7 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 
 | | What |
 | --- | --- |
+| not planned | the client that a page has for a big room is TypeScript alone, as a page is; its rules are in vectors for another one |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust, and each release has those of a map, a counting tree, a big room and a database ready to deploy: the SDKs have their clients |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |

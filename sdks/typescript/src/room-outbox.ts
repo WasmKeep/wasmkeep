@@ -96,7 +96,8 @@ export class Outbox {
         this.current = undefined;
         this.queue.shift();
         m.settle(result);
-        this.next();
+        // The app hears of this one before the next goes.
+        void Promise.resolve().then(() => this.next());
     }
     private next() {
         if (this.current || !this.there || !this.queue.length)
