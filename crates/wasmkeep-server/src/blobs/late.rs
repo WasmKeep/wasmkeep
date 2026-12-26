@@ -96,10 +96,15 @@ impl FileRequests {
         node: &str,
         wrap: impl Fn(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
     ) -> Self {
+        let slash = if prefix.is_empty() || prefix.ends_with('/') {
+            ""
+        } else {
+            "/"
+        };
         Self {
             store: wrap(Arc::clone(&self.store)),
             once: self.once.clone().map(wrap),
-            at: Path::from(format!("{prefix}probe/files-{node}")),
+            at: Path::from(format!("{prefix}{slash}probe/files-{node}")),
             proof: Arc::clone(&self.proof),
         }
     }

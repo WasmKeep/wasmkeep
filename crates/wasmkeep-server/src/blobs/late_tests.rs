@@ -598,6 +598,26 @@ async fn a_check_without_an_answer_is_not_repeated_by_each_delete() {
     assert_eq!(puts, ["p/probe/files-a"; 2]);
 }
 
+/// The check stays in the folder of the bucket that the node was given, with its slash or
+/// without: a sibling of it may belong to somebody else, or be closed to the node's key.
+#[tokio::test]
+async fn the_check_stays_under_the_prefix() {
+    for (prefix, put) in [
+        ("", "probe/files-a"),
+        ("prod", "prod/probe/files-a"),
+        ("prod/", "prod/probe/files-a"),
+    ] {
+        let store = Arc::new(Slow::default());
+        let requests = FileRequests::new(Arc::clone(&store) as _, Arc::clone(&store) as _);
+        requests.wrapped(prefix, "a", |store| store).proven().await;
+        let puts = store.way.puts.lock().unwrap().clone();
+        assert!(
+            !puts.is_empty() && puts.iter().all(|p| p == put),
+            "{prefix:?}: {puts:?}"
+        );
+    }
+}
+
 /// An answer that comes after everybody went on without it is kept, and the check leaves
 /// nothing behind.
 #[tokio::test(start_paused = true)]
