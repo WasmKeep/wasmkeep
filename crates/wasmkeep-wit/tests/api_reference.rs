@@ -667,11 +667,11 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["front::unavailable", "unavailable", "wasmkeep.unavailable", "wasmkeep.Unavailable", "wk_unavailable", "wk.unavailable"],
     ]),
     ("A database kept by one actor", "database.md", &[
-        ["db::Client::new", "new db.Client", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
-        ["db::Client::query", "db.Client.query", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
-        ["db::Client::exec", "db.Client.exec", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
-        ["db::Client::batch", "db.Client.batch", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
-        ["db::Client::read", "db.Client.read", "gap:db-client", "gap:db-client", "gap:db-client", "gap:db-client"],
+        ["db::Client::new", "new db.Client", "db.Client", "db.New", "wk_db_client", "wk.db.Client.init"],
+        ["db::Client::query", "db.Client.query", "db.Client.query", "db.Client.Query", "wk_db_query", "wk.db.Client.query"],
+        ["db::Client::exec", "db.Client.exec", "db.Client.exec", "db.Client.Exec", "wk_db_exec", "wk.db.Client.exec"],
+        ["db::Client::batch", "db.Client.batch", "db.Client.batch", "db.Client.Batch", "wk_db_batch", "wk.db.Client.batch"],
+        ["db::Client::read", "db.Client.read", "db.Client.read", "db.Client.Read", "wk_db_read", "wk.db.Client.read"],
     ]),
     ("Fronts", "concepts.md#the-front", &[
         ["export_front!", "defineFront", "gap:fronts", "gap:fronts", "gap:fronts", "gap:fronts"],

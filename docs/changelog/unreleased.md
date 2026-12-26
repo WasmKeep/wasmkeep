@@ -10,6 +10,12 @@ app at 0.19 before you install this version.
 
 ### Added
 
+- **Python, Go, C and Zig are clients of a database kept by one actor,** as Rust and TypeScript are: `query`,
+  `exec`, and several statements at once, all kept or none (`wasmkeep.db`, the package `sdks/go/db`, `wk_db_*`,
+  `wk.db`; in C and Zig, add `wasmkeep_db.c` to the build). The errors and their texts are the same. The class that
+  owns the tables stays in Rust or TypeScript
+  ([the client](../database.md#python-go-c-and-zig), [#1092](https://github.com/WasmKeep/wasmkeep/issues/1092)).
+
 ### Changed
 
 - **A node gives back the memory that compiling a component took,** at a start without its cache and at a deploy. It kept it for
@@ -61,3 +67,5 @@ app at 0.19 before you install this version.
   `--lift-hold CLASS` still lifts every map that the new configuration does not name. The plan of a deploy says which
   maps it holds and which it opens. With `--replace-lost-version` nobody knows what was held: it says so.
   - **What to do:** use this version for `wasmkeep deploy`, in CI too. The nodes and your components need nothing.
+- `db.Client` and a database class in TypeScript refuse a body that starts with a byte order mark, and an error whose
+  text holds half of a surrogate pair is shown as it came, as in Rust. No SDK sends either.

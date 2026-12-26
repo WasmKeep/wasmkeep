@@ -57,6 +57,11 @@ function route(method: string, path: string, text: string): string | undefined {
     }
     case "POST /notes/delete-in-read":
       return `${main.query("DELETE FROM notes RETURNING id").rows.length}\n`;
+    case "POST /notes/clear":
+      return `${main.exec("DELETE FROM notes")}\n`;
+    case "GET /nowhere":
+      new db.Client("nobody/a").exec("DELETE FROM notes");
+      return "answered\n";
     case "POST /sneaky":
       main.batch([
         { sql: "INSERT INTO notes (body) VALUES ('sneaky')" },
