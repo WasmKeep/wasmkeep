@@ -686,13 +686,13 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["room::Client::join", "room.Client.join", "room.Client.join", "room.Client.Join", "wk_room_join", "wk.room.Client.join"],
     ]),
     ("Tests in which a node dies", "build/testing.md", &[
-        ["test_kit::TestApp", "TestApp", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::start", "TestApp.start", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::Request::send_until_answered", "TestApp.fetchUntilAnswered", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::node_dies", "TestApp.nodeDies", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::node_dies_now", "TestApp.nodeDiesNow", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::TestApp::deaths", "TestApp.deaths", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
-        ["test_kit::every_death", "everyDeath", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp", "TestApp", "test_kit.TestApp", "testkit.App", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::start", "TestApp.start", "test_kit.TestApp", "testkit.Start", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::Request::send_until_answered", "TestApp.fetchUntilAnswered", "test_kit.TestApp.send_until_answered", "testkit.App.SendUntilAnswered", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::node_dies", "TestApp.nodeDies", "test_kit.TestApp.node_dies", "testkit.App.NodeDies", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::node_dies_now", "TestApp.nodeDiesNow", "test_kit.TestApp.node_dies_now", "testkit.App.NodeDiesNow", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::deaths", "TestApp.deaths", "test_kit.TestApp.deaths", "testkit.App.Deaths", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::every_death", "everyDeath", "test_kit.every_death", "testkit.EveryDeath", "gap:test-kit", "gap:test-kit"],
     ]),
     ("Writing a workflow", "workflows.md#writing-a-workflow", &[
         ["workflow::Run", "workflow.define", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
@@ -764,6 +764,7 @@ const OTHERWISE: &[(&str, &str, &str)] = &[
     ("export_front!", "Zig", "a function that is called, as `wk.actor` is: Zig has no macros"),
     ("export_front!", "Python", "a class, as `Actor` is, whose `exports` the module exports"),
     ("test_kit::Request::send_until_answered", "TypeScript", "as `fetch`, which it repeats: JavaScript has no request to send"),
+    ("test_kit::TestApp::start", "Python", "the class itself: `with TestApp(...) as app`"),
     ("db::Client::migrations", "TypeScript", "an option of the constructor: `new db.Client(address, { migrations })`"),
     ("db::Client::migrations", "Python", "an option of the constructor: `db.Client(address, migrations=[...])`"),
     ("db::Client::migrations", "C", "fields of the client: `.migrations` and `.migration_count`"),
@@ -1253,6 +1254,7 @@ fn every_name_is_in_its_sdk() {
                 "redis",
                 "room",
                 "shard",
+                "testkit",
                 "workflow",
             ] {
                 source(

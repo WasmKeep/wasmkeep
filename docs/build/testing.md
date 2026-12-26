@@ -43,6 +43,44 @@ test("an order sent again is kept once", async () => {
 });
 ```
 
+In Python, with unittest, pytest or another:
+
+```python
+from wasmkeep.test_kit import NoAnswer, TestApp
+
+def test_an_order_sent_again_is_kept_once():
+    with TestApp("wasmkeep.toml") as app:
+        order = lambda: app.post("/orders", "tea", {"idempotency-key": "k1"})
+        app.node_dies(after="save", actor="orders/main")
+        with pytest.raises(NoAnswer):
+            order()
+        assert order().status == 200
+        assert app.get("/orders").text() == "tea\n"
+```
+
+In Go, with `go test`:
+
+```go
+import "github.com/wasmkeep/wasmkeep/sdks/go/testkit"
+
+func TestAnOrderSentAgainIsKeptOnce(t *testing.T) {
+	app := testkit.Start(t, "wasmkeep.toml")
+	order := testkit.Request{Method: "POST", Path: "/orders", Body: "tea",
+		Header: map[string]string{"idempotency-key": "k1"}}
+	app.NodeDies(testkit.AfterSave, "orders/main")
+	if _, err := app.Send(order); err == nil {
+		t.Fatal("an answer")
+	}
+	app.SendUntilAnswered(order)
+	if all := app.Get("/orders").Text(); all != "tea\n" {
+		t.Fatal(all)
+	}
+}
+```
+
+The names in the rest of this page are Rust's; [the API reference](../reference/api.md) has
+each beside those of the other languages.
+
 `Before::Save` (`before: "save"`) kills the node before the write is in the bucket: nothing is left of it.
 `After::Save` (`after: "save"`) kills it once the write is there. The client gets no answer in either, and
 cannot tell them apart. That is what your app has to bear.
@@ -68,6 +106,14 @@ let app = TestApp::start(shop);
 
 ```ts
 const app = await TestApp.start("..", { values: { TOKENS: "alice:0123456789abcdef0123456789abcdef" } });
+```
+
+```python
+TestApp("..", values={"TOKENS": "alice:0123456789abcdef0123456789abcdef"})
+```
+
+```go
+app := testkit.Start(t, "..", testkit.Value("TOKENS", "alice:0123456789abcdef0123456789abcdef"))
 ```
 
 A request goes to the front, as a client's does. The actor whose write counts is named as the

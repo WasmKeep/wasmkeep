@@ -1543,13 +1543,13 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
-| `test_kit::TestApp` | `TestApp` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::start` | `TestApp.start` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::Request::send_until_answered` | `TestApp.fetchUntilAnswered` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::node_dies` | `TestApp.nodeDies` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::node_dies_now` | `TestApp.nodeDiesNow` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::TestApp::deaths` | `TestApp.deaths` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
-| `test_kit::every_death` | `everyDeath` | if somebody asks | if somebody asks | if somebody asks | if somebody asks |
+| `test_kit::TestApp` | `TestApp` | `test_kit.TestApp` | `testkit.App` | if somebody asks | if somebody asks |
+| `test_kit::TestApp::start` | `TestApp.start` | `test_kit.TestApp` | `testkit.Start` | if somebody asks | if somebody asks |
+| `test_kit::Request::send_until_answered` | `TestApp.fetchUntilAnswered` | `test_kit.TestApp.send_until_answered` | `testkit.App.SendUntilAnswered` | if somebody asks | if somebody asks |
+| `test_kit::TestApp::node_dies` | `TestApp.nodeDies` | `test_kit.TestApp.node_dies` | `testkit.App.NodeDies` | if somebody asks | if somebody asks |
+| `test_kit::TestApp::node_dies_now` | `TestApp.nodeDiesNow` | `test_kit.TestApp.node_dies_now` | `testkit.App.NodeDiesNow` | if somebody asks | if somebody asks |
+| `test_kit::TestApp::deaths` | `TestApp.deaths` | `test_kit.TestApp.deaths` | `testkit.App.Deaths` | if somebody asks | if somebody asks |
+| `test_kit::every_death` | `everyDeath` | `test_kit.every_death` | `testkit.EveryDeath` | if somebody asks | if somebody asks |
 
 ### Writing a workflow
 
@@ -1615,6 +1615,7 @@ Every other name on this page is the same word in every SDK, and CI holds it to 
 | `export_front!` | Zig | a function that is called, as `wk.actor` is: Zig has no macros |
 | `export_front!` | Python | a class, as `Actor` is, whose `exports` the module exports |
 | `test_kit::Request::send_until_answered` | TypeScript | as `fetch`, which it repeats: JavaScript has no request to send |
+| `test_kit::TestApp::start` | Python | the class itself: `with TestApp(...) as app` |
 | `db::Client::migrations` | TypeScript | an option of the constructor: `new db.Client(address, { migrations })` |
 | `db::Client::migrations` | Python | an option of the constructor: `db.Client(address, migrations=[...])` |
 | `db::Client::migrations` | C | fields of the client: `.migrations` and `.migration_count` |
@@ -1631,7 +1632,7 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
 | not planned | the classes that serve a pattern are in Rust, and each release has those of a map, a counting tree, a big room and a database ready to deploy: the SDKs have their clients |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
-| if somebody asks | Python, Go, C and Zig: tests of an app whose node dies at a write. Those in Rust and TypeScript test an app in any language |
+| if somebody asks | C and Zig: tests of an app whose node dies at a write. Those of the others test an app in any language |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |
 | [not yet](https://github.com/WasmKeep/wasmkeep/issues/1094) | Python, Go, C and Zig: writing a workflow. They start one, follow it, send it events and cancel it |

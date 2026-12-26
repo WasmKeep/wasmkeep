@@ -1216,6 +1216,13 @@ jobs:
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --test connect_redis --locked -E 'not binary(=connect_redis) | test(=the_example_counts_a_visit_once_per_key)'
       - name: the todo front in the languages built here, with its actor
         run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
+      - name: apps whose node dies at every write, from Python and from Go
+        env:
+          WASMKEEP_BIN: ${{ github.workspace }}/target/debug/wasmkeep
+        run: |
+          cargo build -p wasmkeep-cli --locked
+          sdks/python/test/run.sh -k test_kit
+          (cd sdks/go && go test -count=1 ./testkit)
       - name: the projects wasmkeep new writes
         run: cargo nextest run -p wasmkeep-cli --test new_project --locked
       - name: the sharded examples from their project files, with the components as a release names them
@@ -1303,7 +1310,8 @@ jobs:
       - name: the todo front, in Rust and in TypeScript, with its actor
         run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'not test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
       # The test kit as a developer has it: its tests start the command, build the app and
-      # kill its node. The TypeScript one skips itself where WASMKEEP_BIN is not set.
+      # kill its node. The tests of the SDKs skip themselves
+      # where WASMKEEP_BIN is not set.
       - name: apps whose node dies at every write, from Rust and from TypeScript
         env:
           WASMKEEP_BIN: ${{ github.workspace }}/target/debug/wasmkeep
