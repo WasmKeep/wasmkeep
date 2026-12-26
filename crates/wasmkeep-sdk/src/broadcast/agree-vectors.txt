@@ -1,0 +1,30 @@
+# A big room whose pusher and directory do not have the same list, and what the pusher makes
+# of it (ADR 0040, amendment of 2026-12-26). The Rust and the TypeScript SDK both read this.
+# what happened ; the pusher's version and edges ; its change under way (kind, step, edges) ;
+# the directory's version and edges ; whose list holds ; the edges then ; the edges that are
+# ended ; the changes that the directory is given
+# An edge is NAME:FROM-TO, in sixteenths of the space, in hexadecimal; no TO: to its end.
+nothing ; 2 a:0-8 b:8- ; - ; 2 a:0-8 b:8- ; same ; a:0-8 b:8- ; - ; -
+the pusher was put back to before a split ; 1 a:0- ; - ; 2 a:0-8 b:8- ; directory ; a:0-8 b:8- ; - ; -
+the pusher was made anew ; 0 - ; - ; 3 a:0-4 c:4-8 b:8- ; directory ; a:0-4 c:4-8 b:8- ; - ; -
+the pusher was put back to before a merge ; 2 a:0-8 b:8- ; - ; 3 b:0- ; directory ; b:0- ; a:0-8 ; -
+the pusher was put back into a split that ended ; 1 a:0- b:8- ; split 1 a:0- b:8- ; 3 a:0-4 c:4-8 b:8- ; directory ; a:0-4 c:4-8 b:8- ; - ; -
+the pusher was put back into a split whose edge has gone since ; 1 a:0- b:8- ; split 1 a:0- b:8- ; 5 a:0-4 d:4- ; directory ; a:0-4 d:4- ; b:8- ; -
+other edges at the same version ; 2 a:0-8 b:8- ; - ; 2 a:0-4 c:4- ; directory ; a:0-4 c:4- ; b:8- ; -
+a backup had the directory from before a split ; 2 a:0-8 b:8- ; - ; 1 a:0- ; pusher ; a:0-8 b:8- ; - ; split 0 8 b
+the directory was put back by three splits ; 4 a:0-4 c:4-8 b:8-c d:c- ; - ; 1 a:0- ; pusher ; a:0-4 c:4-8 b:8-c d:c- ; - ; split 0 4 c, split 4 8 b, split 8 c d
+the directory was put back to before a merge ; 3 b:0- ; - ; 2 a:0-8 b:8- ; pusher ; b:0- ; - ; merge 8 right
+the directory was put back to before a split and a merge ; 3 b:0- ; - ; 1 a:0- ; pusher ; b:0- ; - ; split 0 8 b, merge 8 right
+the directory has a range too many and one too few ; 6 a:0-4 b:4- ; - ; 3 a:0-8 c:8- ; pusher ; a:0-4 b:4- ; - ; merge 8 left, split 0 4 b
+the directory is gone ; 2 a:0-8 b:8- ; - ; none ; pusher ; a:0-8 b:8- ; - ; create a, split 0 8 b
+a split was under way when the directory was put back ; 4 a:0-8 b:8- c:c- ; split 1 b:8- c:c- ; 2 a:0-8 b:8- ; same ; a:0-8 b:8- ; c:c- ; -
+a split was nearly done when the directory was put back ; 3 a:0- b:8- ; split 2 a:0- b:8- ; 1 a:0- ; pusher ; a:0-8 b:8- ; - ; split 0 8 b
+a merge was under way when the directory was put back ; 5 a:0-8 b:0- ; merge 1 a:0-8 b:8- ; 3 a:0-8 b:8- ; pusher ; b:0- ; a:0-8 ; merge 8 right
+# An edge that has a range from a later number than its pusher counts: it ignores what it is
+# given, and says so. What happened ; the pusher's version and edges ; the directory's ; the
+# pusher's counter ; the number that each edge has, all with a range that is wrong ; the
+# clock, in ms. In the end each has its range, and the counter is past that number.
+@the pusher and the directory were deleted, the edges left ; 0 - ; none ; 0 ; 5000000 ; 9000
+@the pusher was put back, and its host does not say so ; 1 a:0- ; 2 a:0-8 b:8- ; 3 ; 5000000 ; 9000
+@a pass was cut, and goes on where the clock is behind ; 1 a:0- ; 2 a:0-8 b:8- ; 5000000 ; 9000000 ; 6000
+@nothing but the edge knows ; 2 a:0-8 b:8- ; 2 a:0-8 b:8- ; 4 ; 5000000 ; 9000

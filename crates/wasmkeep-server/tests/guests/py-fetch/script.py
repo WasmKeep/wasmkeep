@@ -2,7 +2,10 @@
 alike. crates/wasmkeep-server/tests/languages.rs holds the answers; the
 guests of the other languages have the same routes."""
 
+import random
+import secrets
 import time
+import uuid
 
 import wasmkeep
 from wasmkeep import CallError, Response, SqlError, actors, alarms, env, http, kv, sockets, storage
@@ -226,6 +229,8 @@ ROUTES = {
     "flush": flush,
     "delete-durable": delete_durable,
     "who": who,
+    # What the language draws from, one a word: another instance draws others.
+    "random": lambda req, url: f"{random.random()} {secrets.token_hex(8)} {uuid.uuid4()}",
     "env": lambda req, url: env.get("NOT_SET", "none"),
     "many": many,
     "alarm": alarm,

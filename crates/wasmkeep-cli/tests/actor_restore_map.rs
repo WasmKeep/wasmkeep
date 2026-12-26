@@ -225,13 +225,13 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
         ("kv/users", "is the keeper of"),
         ("directory/shard:users", "is the directory of"),
     ];
-    let hold = |maps: &str| {
+    let hold = |maps: &str, lifted: &[&str]| {
         let file = file("hold.env", &format!("WASMKEEP_SHARD_HOLD={maps}\n"));
-        deploy(&["--config", &format!("kv={file}")]);
+        deploy(&[&["--config", &format!("kv={file}")], lifted].concat());
     };
     for other_held in [false, true] {
         if other_held {
-            hold("carts, orders");
+            hold("carts, orders", &[]);
         }
         for (actor, what) in map {
             let (done, text) = asked(actor, &[]);
@@ -260,7 +260,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     assert!(requests().await > before);
     assert_eq!(bound().await, 0, "no hold to bind it to");
     // Held since a moment ago: a call from before may still arrive.
-    hold("carts,users");
+    hold("carts,users", &["--lift-hold", "kv/orders"]);
     let before = requests().await;
     let (done, text) = asked("kv/users", &[]);
     assert!(!done && text.contains("s ago"), "{text}");
@@ -388,7 +388,7 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
         silent > 0 || restored.elapsed() > Duration::from_secs(25),
         "the restored shard answered at once"
     );
-    hold("carts");
+    hold("carts", &["--lift-hold", "kv/users"]);
     for n in 0..8 {
         assert_eq!(send("GET", &format!("kv/key-{n}")).await, "v");
     }
@@ -715,9 +715,9 @@ async fn a_directory_put_back_is_put_forward_again() {
             &["actor", "sql", "acme/shop", actor, query],
         ))
     };
-    let hold = |maps: &str| {
+    let hold = |maps: &str, lifted: &[&str]| {
         let file = file("hold.env", &format!("WASMKEEP_SHARD_HOLD={maps}\n"));
-        deploy(&["--config", &format!("kv={file}")]);
+        deploy(&[&["--config", &format!("kv={file}")], lifted].concat());
     };
     let put = |moment: &str, more: &[&str]| {
         let args = ["actor", "restore", "directory/shard:users"];
@@ -751,7 +751,7 @@ async fn a_directory_put_back_is_put_forward_again() {
         send("PUT", &format!("kv/key-{n}"), "after").await;
     }
     assert_eq!(entries(), 2);
-    hold("users");
+    hold("users", &[]);
     tokio::time::sleep(Duration::from_secs(33)).await;
     let (done, back) = put(&quiet, &[]);
     assert!(
@@ -831,7 +831,7 @@ async fn a_directory_put_back_is_put_forward_again() {
     assert!(text.ends_with("\nclean\n") || text == "clean\n", "{text}");
     let text = said("check").await;
     assert!(text.contains("Clean. Next: lift the hold"), "{text}");
-    hold("carts");
+    hold("carts", &["--lift-hold", "kv/users"]);
     for n in 0..8 {
         assert_eq!(send("GET", &format!("kv/key-{n}"), "").await, "after");
     }

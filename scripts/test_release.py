@@ -1171,6 +1171,20 @@ exit "$STATUS"
 
 
 class ReleaseTag(unittest.TestCase):
+    def test_the_signing_job_counts_the_components_that_are_built(self):
+        """v0.20.0 was tagged and never published: three components more, and the number
+        of files to sign was still the old one. A tag's workflow cannot be mended."""
+        root = Path(__file__).resolve().parent.parent
+        text = (root / '.github/workflows/release.yml').read_text()
+        rust = text[text.index("components='") + 12:]
+        rust = [line.split()[0] for line in rust[:rust.index("'")].splitlines() if line.strip()]
+        built = int(re.search(r'ls dist/\*\.wasm \| wc -l\)" = (\d+)', text).group(1))
+        others = set(re.findall(r'counter-[a-z]+\.wasm', text))
+        self.assertEqual(built, len(rust) + len(others), (rust, sorted(others)))
+        signed = int(re.search(r'ls \| wc -l\)" = (\d+)', text).group(1))
+        # Two targets with a tarball and an SBOM each, the notices, two SDK archives.
+        self.assertEqual(signed, built + 2 * 2 + 1 + 2)
+
     def test_the_workflows_take_a_release_tag_whole(self):
         # Each workflow's own test of the tag, run by bash as there.
         for name in ('release.yml', 'publish.yml'):

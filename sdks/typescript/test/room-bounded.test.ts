@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { Core, type Store } from "../src/broadcast-core";
 import { Round, ROUND_WORK } from "../src/broadcast-round";
 import { ScaleHost } from "../src/broadcast-scaling";
+import { encodeMap } from "../src/directory-state";
 import * as db from "./directory-storage-stub";
 import * as alarms from "./room-alarms-stub";
 import { useSqlite, encode, decode, byteLength, fits } from "../src/room-utf8";
@@ -117,11 +118,11 @@ test("a scale pass runs one durable step per event and continues on the alarm", 
     install((address, r) => {
         if (!r.path.endsWith("/push"))
             effects.push(`${address} ${r.path}`);
-        return { status: r.path.endsWith("/create") ? 503 : 200, headers: [], body: new TextEncoder().encode(r.path.endsWith("/push") ? '{"e":1,"n":0,"sockets":0,"lagging":0}' : '{"sockets":0}') };
+        return { status: r.path.endsWith("/entries") ? 404 : r.path.endsWith("/create") ? 503 : 200, headers: [], body: new TextEncoder().encode(r.path.endsWith("/push") ? '{"e":1,"n":0,"sockets":0,"lagging":0}' : '{"sockets":0}') };
     });
     // The first event boots the group by one step; the directory's step is the next event's.
     host.run(new Round([]), of(core), 0);
-    assert.deepEqual(effects, ["edge/r.e1 /wasmkeep-edge/v1/init"]);
+    assert.deepEqual(effects, ["directory/bg:r /wasmkeep-directory/v1/entries", "edge/r.e1 /wasmkeep-edge/v1/init"]);
     assert.equal(host.load()!.op!.step, 1);
     // The next step 1 ms on: an alarm left at the delivered time would be cleared.
     assert.equal(alarms.pending, 1n);
@@ -139,7 +140,8 @@ test(`a scale pass merges only on counts its rounds saw low for the whole window
     host.save({ children: [{ name: "edge/r.e1", lo: 0n, hi: 1n << 63n }, { name: "edge/r.e3", lo: 1n << 63n }], next: 4, version: 2n });
     const core = new Core(db);
     core.init();
-    install((_address, r) => ({ status: 200, headers: [], body: new TextEncoder().encode(r.path.endsWith("/push") ? '{"e":1,"n":0,"sockets":0,"lagging":0}' : '{"sockets":0}') }));
+    const map = encodeMap({ version: 2n, entries: host.load()!.children.map(c => ({ lo: c.lo, hi: c.hi, target: c.name, version: 1n, meta: new Uint8Array() })) });
+    install((_address, r) => ({ status: 200, headers: [], body: r.path.endsWith("/entries") ? map : new TextEncoder().encode(r.path.endsWith("/push") ? '{"e":1,"n":0,"sockets":0,"lagging":0}' : '{"sockets":0}') }));
     const warm = new Round([]);
     const run = (now: number) => cold
         ? new ScaleHost({ directory: "directory/bg:r", edgeClass: "edge", capacity: 10, hysteresisMs: 1000 }).run(new Round([]), of(core), now)

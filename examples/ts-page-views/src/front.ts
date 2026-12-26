@@ -12,7 +12,7 @@ const tree = () => new aggregate.Client('views', { route: { leaves: leaves() } }
 /** Any key that spreads the callers: the first X-Forwarded-For value when a proxy sets one, else a random one. Where a hit lands decides only how evenly the leaves are loaded. */
 function spread(req: ActorRequest): string {
   const forwarded = req.headers['x-forwarded-for']?.split(',')[0].trim();
-  return forwarded || Math.random().toString(36).slice(2);
+  return forwarded || crypto.randomUUID();
 }
 function refuse(e: unknown): ActorResponse {
   if (e instanceof aggregate.AggregateError && e.kind === 'conflict') return { status: 409, body: 'the tree has more leaves than LEAVES\n' };

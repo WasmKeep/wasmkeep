@@ -1,7 +1,11 @@
 package redis
 
 import (
+	"math"
+	"os"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	host "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_connect_redis"
@@ -50,5 +54,36 @@ func TestAScriptMayHaveWritten(t *testing.T) {
 		if e := serverError(name, "ERR x"); e.UnknownOutcome != unknown || e.SafeToRetry() || e.Error() != "server: ERR x" {
 			t.Errorf("%s: %+v", name, e)
 		}
+	}
+}
+
+// A float argument reads back as the same double, where its short digits are
+// easy to get wrong.
+func TestFloatArgumentsReadBack(t *testing.T) {
+	text, err := os.ReadFile("../../../crates/wasmkeep-sdk/src/real-vectors.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for line := range strings.Lines(string(text)) {
+		if line[0] == '#' {
+			continue
+		}
+		seen++
+		bits, err := strconv.ParseUint(strings.Split(line, "|")[0], 16, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := math.Float64frombits(bits)
+		sent, err := wireArg(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if back, err := strconv.ParseFloat(string(sent), 64); err != nil || back != v {
+			t.Errorf("%s: sent %s", line, sent)
+		}
+	}
+	if seen != 46 {
+		t.Fatal(seen)
 	}
 }

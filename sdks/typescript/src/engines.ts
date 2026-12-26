@@ -9,7 +9,7 @@
 
 /** Globals StarlingMonkey has and QuickJS does not (docs/languages.md). */
 export const QUICKJS_MISSING: readonly string[] = [
-  "AbortController", "AbortSignal", "Blob", "crypto", "CryptoKey", "Event",
+  "AbortController", "AbortSignal", "Blob", "CryptoKey", "Event",
   "EventTarget", "fetch", "File", "FormData", "Headers", "ReadableStream",
   "Request", "Response", "SubtleCrypto", "TransformStream", "URL",
   "URLSearchParams", "WritableStream", "clearInterval", "clearTimeout",

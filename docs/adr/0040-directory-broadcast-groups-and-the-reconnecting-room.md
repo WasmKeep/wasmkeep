@@ -1804,6 +1804,90 @@ tests check that a cold take whose upgrade
 went away still answers the sockets waiting for it and leaves nothing
 behind. `cluster status` shows the pause.
 
+### 14. A group whose parts do not agree (amendment of 2026-12-26)
+
+The pusher's list, the directory's map and each edge's own range are three copies of one thing.
+A split or a merge changes them in an order that every step can be repeated in, and nothing else
+changed them, so nobody ever compared them. But a part can be put back or deleted by itself, and a
+backup of the app copies each actor at its own moment, so a room that splits meanwhile comes
+back as it never was. Seen, by runs with the 0.19.3 release and with the TypeScript example:
+
+| What happened | One half of the clients |
+| --- | --- |
+| The directory put back to before a split, by itself or by a backup | is sent to the old edge, which refuses it as `moved`: for good. The pusher's next change is refused too (`directory 409`), so the room does not grow either |
+| The pusher put back to before a split, or deleted | is connected, told `ready`, and gets no message until another edge splits |
+| An edge deleted | is refused as `unknown`: for good |
+
+No message is lost from the room's history. (An idle limit takes none of these actors since 0.18.4,
+[ADR 0028](0028-actors-that-end.md).)
+
+**The pusher makes the group agree.** It reads the directory's map and compares it with its own list,
+each taken without a change that is under way:
+
+- **the same:** nothing, or the range again to an edge that refused somebody;
+- **the map's version is as high as the pusher's, or higher:** the directory made changes that the pusher
+  does not know. Its list holds;
+- **the map's version is lower, or there is no map:** the directory lacks changes. The pusher's list
+  holds, and the directory is brought forward by splits and merges. Clients keep their connections: a full
+  room must not land on the one edge that an old map names.
+
+Then, in this order: new relays, its range to each edge (`range`; `init` to one that knows of
+nothing), `drain` and `end` to the edges that only the pusher knew, the directory's changes, and last
+the pusher's own state, without the change that was under way. **Edges are ended before the state is
+stored:** a pass that is cut leaves none that nobody knows. Nothing else is stored, so the next instance
+starts again from what it finds. A directory that came forward half way may have the higher version by
+then: it holds, and the group agrees all the same. The edges that it does not name yet are ended then, with the
+clients that they hold; those join again. That takes a cut between two changes of a directory that is more than
+one change behind. At most eight calls to edges an event, or one change of
+the directory: publishes wait behind no more than that.
+
+The relays follow from the list, as in a split (section 7): those that keep an edge stay, new ones get
+an `init`, others an `end` once the state is stored. A relay keeps nothing, so one that is left does no harm.
+
+**When it looks:**
+
+- at once, if the host's incarnation is another than the one the pusher stored (`wasmkeep_life`, as for
+  the room's epochs): it was put back or made anew, or the whole app was;
+- at once, if the directory answers a change with 409 or 404, or a pusher without a list finds a map;
+- if an edge says in its answer to a push that it refused somebody as `moved`, does not know the
+  pusher, or fails three times in a row: at most every 30 s, and not within 5 s of a split, whose clients
+  may have been looked up before it;
+- when somebody comes to an empty room and the pusher wakes for it;
+- every ten minutes in a room with clients: the net for a cause that nobody thought of.
+
+In a quiet room a refusal shows at the next idle round, 60 s at most.
+
+**Numbers.** After such a pass the pusher's counter goes on from the clock, in microseconds. No name of an edge
+and no operation comes twice. The counter goes into each range as `by`, and an edge ignores a range with
+a lower one: a pusher that was moved, or does not know yet that it was put back, may have sent it. **It
+says so:** its answer has the number that it keeps as `later`. The pusher then goes on from above that number and
+the clock, stores it, and sends again. So the counter need not be right beforehand. It is too low when the
+pusher and the directory were deleted and the edges left, when a pusher was put back whose host gives no
+incarnation, and when a pass goes on at a node whose clock is behind. An `init` with a higher number than
+the edge has is taken as a range: it comes from a pusher that knows nothing of this edge.
+
+An edge before this ignores `by`, as any field that it does not know. A pusher before this sends none, and
+is heard; of an answer it reads only the status, 200.
+
+**What it costs.** Nothing for each message, in a quiet room and in a full one. One read of the map in ten
+minutes, one when an empty room is joined, one when the group boots. A client that joins with a wrong
+point is refused as `moved` too: one read and one durable write of its edge, every 30 s at most. A pass: one call to each edge, and one durable
+write. It closes the connections of an edge whose range gets smaller, as a split does (all of them if
+the edge hibernated: it no longer knows its clients' points), and of an edge that is ended.
+
+**Not covered.** The pusher and the directory both put back by hand, to before an edge that still
+holds clients: neither knows it, and it hears nothing. Its clients are silent until they connect again.
+Restore a room alone, or [set the group up
+anew](../designing-for-hot-actors.md#when-some-clients-cannot-join-or-hear-nothing).
+
+An older build after a rollback reads the state as before: there is no new row but the one in
+`wasmkeep_life`, and the counter is a number like any other.
+
+*Considered:* the directory always holds, which is simpler, but closes a full room for a directory that
+somebody put back; an edge that finds out by itself, which knows no directory and would have to ask at
+each refusal; a word at `backup restore`, which mends nothing. Tests: `agree-vectors.txt` (both SDKs, each case also
+cut at every call), and `numbers_restored/groups.rs` with the binary.
+
 ## Consequences
 
 - A room of tens of thousands of clients is four small classes and a

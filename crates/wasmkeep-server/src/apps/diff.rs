@@ -33,6 +33,8 @@ pub struct Diff {
     pub rules: Vec<(String, String, String)>,
     /// `"class: NAME added"` and the like, names only.
     pub config: Vec<String>,
+    /// `"class: lifted from users"` and the like: the holds of sharded maps.
+    pub holds: Vec<String>,
     /// Kept classes the change makes more open, as `class (before -> after)`.
     pub reopened: Vec<String>,
     /// `"class: NAME now required"` and the like (ADR 0016).
@@ -189,6 +191,8 @@ impl Diff {
                     diff.config.push(format!("{class}: {name} removed"));
                 }
             }
+            diff.holds
+                .extend(super::hold::lines(class, Some(b), Some(a)));
             let none = std::collections::BTreeSet::new();
             let (b, a) = (
                 bm.requires.get(class).unwrap_or(&none),
@@ -283,6 +287,7 @@ impl Diff {
         }));
         out.extend(self.limits.iter().map(|l| format!("limit {l}")));
         out.extend(self.config.iter().map(|l| format!("config {l}")));
+        out.extend(self.holds.iter().map(|l| format!("hold {l}")));
         out.extend(self.requires.iter().map(|l| format!("requires {l}")));
         out.extend(self.expire.iter().cloned());
         out.extend(self.writes.iter().map(|l| format!("writes {l}")));

@@ -388,12 +388,19 @@ pub(crate) fn number_to_string(v: f64) -> String {
     // Rust's `{:e}` gives the fewest digits that read back as `v`. When
     // several strings of that length do, ECMAScript takes the one closest
     // to `v`: the value correctly rounded to that many digits, which
-    // `{:.N$e}` computes exactly (and which reads back too, being closer).
+    // `{:.N$e}` computes exactly. At a power of two that one can read back as
+    // the double below, which is half as far as the one above (2^-24): then
+    // the shortest digits stand.
     let shortest = format!("{:e}", v.abs());
     let len = shortest
         .split_once('e')
         .map_or(1, |(m, _)| m.bytes().filter(u8::is_ascii_digit).count());
-    let sci = format!("{:.*e}", len.saturating_sub(1), v.abs());
+    let rounded = format!("{:.*e}", len.saturating_sub(1), v.abs());
+    let sci = if rounded.parse() == Ok(v.abs()) {
+        rounded
+    } else {
+        shortest
+    };
     let Some((mantissa, exp)) = sci.split_once('e') else {
         return sci;
     };
@@ -549,6 +556,23 @@ mod tests {
                 "a\"\\\u{0}\u{1f}\u{7f}\n\t\u{8}\u{c}\r/é\u{2028}\u{1f600}".into()
             ))
         );
+    }
+
+    /// Powers of two whose nearest short digits read back as the double below.
+    #[test]
+    fn digits_read_back_as_the_same_double() {
+        let lines: Vec<&str> = include_str!("real-vectors.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        assert_eq!(lines.len(), 46);
+        for line in lines {
+            let f: Vec<&str> = line.split('|').collect();
+            let v = f64::from_bits(u64::from_str_radix(f[0], 16).unwrap());
+            assert_eq!(number_to_string(v), f[1], "{line}");
+            assert_eq!(number_to_string(-v), format!("-{}", f[1]), "{line}");
+            assert_eq!(number_from_string(f[1]), Some(v), "{line}");
+        }
     }
 
     #[test]

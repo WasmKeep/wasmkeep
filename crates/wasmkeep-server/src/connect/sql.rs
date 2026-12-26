@@ -526,4 +526,18 @@ mod tests {
             b"NaN".to_vec()
         );
     }
+
+    /// Where the nearest short digits read back as another double.
+    #[test]
+    fn a_real_is_sent_and_read_as_the_same_double() {
+        let lines = include_str!("../../../wasmkeep-sdk/src/real-vectors.txt");
+        for line in lines.lines().filter(|l| !l.starts_with('#')) {
+            let v = f64::from_bits(u64::from_str_radix(&line[..16], 16).unwrap());
+            let sent = param(&Value::Float64(v)).bytes.unwrap();
+            assert!(
+                matches!(value_of(FLOAT8, &sent), Value::Float64(got) if got.to_bits() == v.to_bits()),
+                "{line}"
+            );
+        }
+    }
 }

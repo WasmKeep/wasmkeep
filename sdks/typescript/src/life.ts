@@ -31,11 +31,19 @@ export function putBack(stored: string | undefined, own: string): boolean {
 export function countsOn(db: Sql, pattern: string, own: string | undefined, nowMs: number, raise: (clock: bigint) => void): void {
     if (own === undefined)
         return;
-    const row = db.query("SELECT own FROM wasmkeep_life WHERE pattern = ?1", [text(pattern)])[0]?.[0];
-    const stored = row?.tag === "text" ? row.val : undefined;
+    const stored = storedFor(db, pattern);
     if (stored === own)
         return;
     if (putBack(stored, own))
         raise(BigInt(Math.floor(nowMs)) * 1000n);
+    isOf(db, pattern, own);
+}
+/** Whose `pattern`'s rows are. */
+export function storedFor(db: Sql, pattern: string): string | undefined {
+    const row = db.query("SELECT own FROM wasmkeep_life WHERE pattern = ?1", [text(pattern)])[0]?.[0];
+    return row?.tag === "text" ? row.val : undefined;
+}
+/** They are `own`'s from now on. */
+export function isOf(db: Sql, pattern: string, own: string): void {
     db.exec("INSERT OR REPLACE INTO wasmkeep_life (pattern, own) VALUES (?1, ?2)", [text(pattern), text(own)]);
 }

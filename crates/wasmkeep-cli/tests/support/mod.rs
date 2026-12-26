@@ -21,11 +21,16 @@ use std::time::{Duration, Instant};
 /// A port free a moment ago, for a flag that cannot take port 0 (a
 /// cluster node's `--advertise`). Wait for [`listening_on`] before using
 /// it.
+///
+/// Below the ports that a system gives out by itself (from 32768 on Linux): a node binds
+/// it some 15 s later, and the connections that other tests open meanwhile took it.
 pub fn picked_port() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    use std::hash::{BuildHasher as _, RandomState};
+    let mut ports = (0..1_000_u32).map(|n| {
+        let any = RandomState::new().hash_one(n) % 20_000;
+        SocketAddr::from(([127, 0, 0, 1], 12_000 + any as u16))
+    });
+    ports.find(|at| TcpListener::bind(at).is_ok()).unwrap()
 }
 
 /// The address `child` logged in `log` (`listening on http://ADDR`, at

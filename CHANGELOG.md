@@ -6,9 +6,17 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **The first 0.20 that is published; from 0.19.3, read [0.20.0](docs/changelog/0.20.0.md) too.** Breaking: finalize every app at 0.19 before you install it.
+- **TypeScript, security:** `Math.random()` gave the same numbers in every actor and to every request of a front, since 0.1.0. Build your TypeScript components again, and replace every token and secret that was made with it. `crypto.randomUUID()` and `crypto.getRandomValues()` are there now.
+- Rust: 46 powers of two (such as 2^-44) arrived off by the last bit through the client of a database kept by one actor and typed clients, since 0.4.2. Build the components that use them again.
+- Sharded maps (preview): a deploy opens no map on hold that it leaves out. Big rooms (preview): a room whose parts do not agree after a restore mends itself.
+- A node gives back the memory that compiling a component took: 283 MB instead of 845 after three deploys of one in Python.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.20.0 (2026-12-26)
+
+Tagged, and never published: all of it comes with 0.20.1.
 
 - **Breaking:** finalize every app at 0.19 before you install this version, which refuses one that is not. When you build with the new SDKs, some errors, headers and defaults differ: the notes say what, by language. `cluster verify` can end with 3.
 - Python, Go, C and Zig get files, PostgreSQL, MySQL, Redis and NATS, several calls at once, and `flush`. One call has one name in every SDK.

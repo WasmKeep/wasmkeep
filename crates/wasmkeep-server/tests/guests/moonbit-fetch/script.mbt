@@ -226,6 +226,9 @@ fn script(req : @wasmkeep.Request, route : String, url : String) -> @wasmkeep.Re
       let a = @wasmkeep.self_address()
       "\{a.tenant}/\{a.class}/\{a.name}"
     }
+    // Another instance draws others: the host's. (`Rand::chacha8()` of the core
+    // library has a fixed seed.)
+    "random" => @random.get_random_u64().to_string()
     "env" => @wasmkeep.env("NOT_SET").unwrap_or("none")
     "many" => many()
     "alarm" => {

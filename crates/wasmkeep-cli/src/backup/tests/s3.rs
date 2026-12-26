@@ -41,6 +41,11 @@ struct Log {
     /// How many wait, and how many times those that did were let go.
     held: usize,
     let_go: u64,
+    /// The next listing that begins before this prefix ends with it, and says that there
+    /// is more: once.
+    page: Option<String>,
+    /// That page was sent, and what follows waits.
+    page_sent: bool,
 }
 
 /// Where a multipart upload fails.
@@ -129,6 +134,20 @@ impl S3 {
     /// Answers 503 to the next deletion, once.
     pub fn slow_next_delete(&self) {
         self.log.lock().unwrap().slow_delete = true;
+    }
+
+    /// The next listing over the keys under `prefix`, and more, ends its first page with
+    /// them. Its second page waits for [`Self::next_page`].
+    pub fn page_after(&self, prefix: &str) {
+        self.log.lock().unwrap().page = Some(prefix.to_owned());
+    }
+    pub async fn first_page_sent(&self) {
+        while !self.log.lock().unwrap().page_sent {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    pub fn next_page(&self) {
+        self.log.lock().unwrap().page_sent = false;
     }
 
     /// Takes 3 s, then answers, for the next PUT under `prefix`, once.
@@ -458,7 +477,22 @@ impl S3 {
 
     async fn list(&self, query: &str) -> Reply {
         let prefix = parameter(query, "prefix").unwrap_or_default();
-        let after = parameter(query, "start-after").unwrap_or_default();
+        let mut after = parameter(query, "start-after").unwrap_or_default();
+        let mut end = None;
+        if let Some(token) = parameter(query, "continuation-token") {
+            while self.log.lock().unwrap().page_sent {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            after = token;
+        } else {
+            let mut log = self.log.lock().unwrap();
+            let ends = |p: &mut String| p.starts_with(&prefix) && *p != prefix && after < *p;
+            if let Some(page) = log.page.take_if(ends) {
+                log.page_sent = true;
+                // Behind every key under it.
+                end = Some(format!("{}0", page.trim_end_matches('/')));
+            }
+        }
         let folders = parameter(query, "delimiter").is_some();
         let mut common = BTreeSet::new();
         let mut listed: Vec<_> = self.store.list(None).try_collect().await.unwrap();
@@ -470,6 +504,9 @@ impl S3 {
                 let Some(tail) = key.strip_prefix(&prefix).filter(|_| key > after.as_str()) else {
                     return false;
                 };
+                if end.as_ref().is_some_and(|end| key > end.as_str()) {
+                    return false;
+                }
                 match tail.split_once('/') {
                     Some((folder, _)) if folders => {
                         common.insert(format!("{prefix}{folder}/"));
@@ -492,7 +529,11 @@ impl S3 {
             .into_iter()
             .map(|p| format!("<CommonPrefixes><Prefix>{p}</Prefix></CommonPrefixes>"))
             .collect();
-        let list = format!("<ListBucketResult>{contents}{common}</ListBucketResult>");
+        let more = end.map(|end| {
+            format!("<IsTruncated>true</IsTruncated><NextContinuationToken>{end}</NextContinuationToken>")
+        });
+        let more = more.unwrap_or_default();
+        let list = format!("<ListBucketResult>{contents}{common}{more}</ListBucketResult>");
         ("200 OK", String::new(), list.into_bytes())
     }
 

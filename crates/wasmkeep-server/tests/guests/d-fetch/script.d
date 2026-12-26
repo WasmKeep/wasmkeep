@@ -8,6 +8,8 @@ module script;
 import wasmkeep;
 import wasmkeep_clients;
 
+extern (C) uint arc4random() nothrow @nogc;
+
 /// Ends the event when what must work did not.
 private void must(bool ok) {
     if (!ok) assert(0, "failed");
@@ -196,6 +198,8 @@ Response serve(ref Request req, const(char)[] route, const(char)[] url) @trusted
             const a = self();
             return reply(200, "%.*s/%.*s/%.*s", cast(int) a.tenant.length, a.tenant.ptr, cast(int) a.class_.length,
                 a.class_.ptr, cast(int) a.name.length, a.name.ptr);
+        // Another instance draws others (`rand` of C is the same everywhere).
+        case "random": return reply(200, "%u-%u", arc4random(), arc4random());
         case "env": return say(env("NOT_SET") is null ? "none" : env("NOT_SET"));
         case "many": return many();
         case "alarm":

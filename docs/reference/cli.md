@@ -286,7 +286,7 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 | `--actor <CLASS=PATH>` |  | Actor class to deploy, as CLASS=PATH. |
 | `--access <CLASS=MODE>` |  | Who may reach a class from outside, as CLASS=MODE (`open`, `existing`, `existing:NAME,...`, `internal`; see `serve --access`). |
 | `--config <CLASS=FILE>` |  | Plain configuration for a class, as CLASS=FILE (`NAME=value` lines, read with `env.get`). |
-| `--lift-hold <CLASS>` |  | Lift the hold of a class's sharded maps (`WASMKEEP_SHARD_HOLD` in its configuration) on purpose, once their `check` is clean. |
+| `--lift-hold <CLASS or CLASS/MAP>` |  | Lift the hold of sharded maps (`WASMKEEP_SHARD_HOLD` in the class's configuration) on purpose, once their `check` is clean: CLASS/MAP for one, or CLASS for every map that the new configuration does not name. |
 | `--requires <CLASS=NAMES>` |  | Names a class requires among its values, as CLASS=NAME,NAME... (ADR 0016): while one is not set (by the configuration, the app's secrets or a node's --env), the class refuses its events with 503 instead of running without it. |
 | `--front <PATH>` |  | The app's front (ADR 0023): a stateless `wasi:http` component (.wasm exporting wasi:http/incoming-handler) that receives every request outside /actor/ and calls the app's actors. |
 | `--no-front` |  | Remove the front (with its configuration and required names): requests outside /actor/ then answer 404 |

@@ -51,11 +51,12 @@ pub(super) struct DeployArgs {
     #[arg(long = "config", value_name = "CLASS=FILE", value_parser = parse_actor)]
     config: Vec<(String, PathBuf)>,
 
-    /// Lift the hold of a class's sharded maps (`WASMKEEP_SHARD_HOLD` in its
-    /// configuration) on purpose, once their `check` is clean. Without it, a deploy or
-    /// rollback to a version that does not name the hold is refused. With flags alone,
-    /// it takes the value out of the configuration that is kept. Repeatable.
-    #[arg(long, value_name = "CLASS")]
+    /// Lift the hold of sharded maps (`WASMKEEP_SHARD_HOLD` in the class's configuration)
+    /// on purpose, once their `check` is clean: CLASS/MAP for one, or CLASS for every
+    /// map that the new configuration does not name. Without it, a deploy or rollback to a
+    /// version that does not name every map held now is refused. With flags alone, it
+    /// takes them out of the configuration that is kept. Repeatable.
+    #[arg(long, value_name = "CLASS or CLASS/MAP")]
     lift_hold: Vec<String>,
 
     /// Names a class requires among its values, as CLASS=NAME,NAME... (ADR

@@ -27,6 +27,7 @@
 // First: installs TextEncoder/TextDecoder on engines without them (QuickJS).
 import "./text";
 import "./console";
+import { wake } from "./random";
 import type { ResponseOutparam, IncomingRequest } from "wasi:http/types@0.2.12";
 import { explainMissing } from "./engines";
 import { describeError } from "./errors";
@@ -75,6 +76,7 @@ export function frontExportsFor(definition: FrontDefinition) {
   return {
     incomingHandler: {
       handle(request: IncomingRequest, out: ResponseOutparam): void {
+        wake();
         let response: ActorResponse;
         try {
           response = definition.fetch(toRequest(request));

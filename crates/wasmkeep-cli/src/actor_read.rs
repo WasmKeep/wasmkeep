@@ -607,6 +607,20 @@ mod tests {
         );
         assert_eq!(failure_code(&anyhow::anyhow!("ordinary error")), 1);
     }
+    /// Where the nearest short digits read back as another double.
+    #[test]
+    fn a_real_is_printed_as_digits_that_read_back() {
+        let lines = include_str!("../../wasmkeep-sdk/src/real-vectors.txt");
+        for line in lines.lines().filter(|l| !l.starts_with('#')) {
+            let v = f64::from_bits(u64::from_str_radix(&line[..16], 16).unwrap());
+            for shown in [
+                text_value(&SqlValue::Real(v)),
+                json_value(&SqlValue::Real(v)).to_string(),
+            ] {
+                assert_eq!(shown.parse(), Ok(v), "{line}: {shown}");
+            }
+        }
+    }
     #[test]
     fn output_formats_escape_values_and_preserve_types() {
         let rows = Rows {

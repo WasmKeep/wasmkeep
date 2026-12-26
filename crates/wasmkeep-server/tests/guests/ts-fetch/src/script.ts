@@ -172,6 +172,9 @@ export function script(req: ActorRequest, route: string, url: string): ActorResp
       const a = actors.selfAddress();
       return `${a.tenant}/${a.class}/${a.name}`;
     }
+    // What the language draws from, one a word: another instance draws others.
+    case "random":
+      return `${Math.random()} ${crypto.getRandomValues(new Uint32Array(2)).join("-")} ${crypto.randomUUID()}`;
     case "env":
       return env.get("NOT_SET") ?? "none";
     case "many":

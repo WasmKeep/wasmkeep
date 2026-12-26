@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
+/// Read by the tests of `scaling::agree`.
+pub(in crate::broadcast) const AGREE: &str = include_str!("agree-vectors.txt");
+
 #[test]
 fn numbering_cold_start_and_void() {
     let db = Db::new();

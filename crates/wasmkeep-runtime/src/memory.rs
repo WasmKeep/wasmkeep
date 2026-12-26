@@ -37,15 +37,8 @@ pub fn trim_system_allocator(activity: usize, cooldown: Duration) -> Option<Allo
         ) {
             return None;
         }
-        // SAFETY: Linux GNU targets provide this glibc ABI (size_t -> int).
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
         let started = Instant::now();
-        // SAFETY: malloc_trim is thread-safe, accepts no Rust pointers and
-        // only releases unused glibc chunks, never live allocations or
-        // Wasmtime's separately mapped linear memories.
-        let released = unsafe { malloc_trim(0) != 0 };
+        let released = release();
         let completed = Instant::now();
         policy.completed(completed);
         Some(AllocatorTrim {
@@ -58,6 +51,26 @@ pub fn trim_system_allocator(activity: usize, cooldown: Duration) -> Option<Allo
         let _ = (activity, cooldown);
         None
     }
+}
+
+/// Hands back what a compile took: glibc keeps it otherwise, and a node that compiled
+/// one component of 19 MB held 0.5 GB for it as long as it ran. Whatever the policy
+/// above says: a compile takes seconds, and this some tens of milliseconds.
+pub(crate) fn trim_after_compile() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    release();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release() -> bool {
+    // SAFETY: Linux GNU targets provide this glibc ABI (size_t -> int).
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: malloc_trim is thread-safe, accepts no Rust pointers and
+    // only releases unused glibc chunks, never live allocations or
+    // Wasmtime's separately mapped linear memories.
+    unsafe { malloc_trim(0) != 0 }
 }
 
 /// Default arena cap: available parallelism clamped to 2..8, fallback 2.

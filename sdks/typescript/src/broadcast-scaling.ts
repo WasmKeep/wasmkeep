@@ -9,6 +9,9 @@ import { asSource, type Round, type RoundResult, type Source } from './broadcast
 import type { Core } from './broadcast-core';
 import { ensure, fromStorage } from './schema';
 import { ROOM_SCALE } from './forms';
+import { DirectoryError } from './directory-state';
+import { INCARNATION, init as initLife, isOf, putBack, storedFor } from './life';
+import * as env from 'wasmkeep:actor/env@0.2.0';
 /** Scale windows kept per statement: two parameters each, under SQLite's
  * smallest limit of 999 parameters a statement. */
 const KEPT_PER_WRITE = 256;
@@ -21,9 +24,22 @@ export interface ScaleOptions {
     relayClass?: string;
     hysteresisMs?: number;
 }
+/** The number of the range that an edge kept, if that is what it answered. */
+function laterNumber(body: Uint8Array): number | undefined {
+    try {
+        const has = JSON.parse(new TextDecoder().decode(body))?.later;
+        return Number.isSafeInteger(has) && has >= 0 ? has : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 export class ScaleHost {
     private scaling: Scaling;
     private head = { e: 0, n: 0 };
+    /** The pusher's counter, which goes into each range that an edge is given. */
+    private by = 0;
+    private hasLater?: number;
     private room: string;
     /** `room` is the controller's own address: since 0.7.0 the pusher's
      * (ADR 0040, section 13), whatever the class is named. */
@@ -104,9 +120,47 @@ export class ScaleHost {
         const state = decode(row.val) as ScaleState;
         const op = storage.query('SELECT args FROM wasmkeep_room_ops', []).values[0]?.[0];
         state.op = op?.tag === 'text' ? decode(op.val) : undefined;
+        this.by = state.next;
         return state;
     }
+    map() {
+        try {
+            const map = new Directory(this.options.directory).entries();
+            return { version: map.version, entries: map.entries.map(e => ({ name: e.target, lo: e.lo, hi: e.hi })) };
+        }
+        catch (e) {
+            if (e instanceof DirectoryError && e.status === 404)
+                return undefined;
+            throw e;
+        }
+    }
+    /** Whether the pusher was put back, or made anew, since `settled`. */
+    private putBack(): boolean {
+        const own = env.get(INCARNATION);
+        if (own === undefined)
+            return false;
+        const db = fromStorage(storage);
+        initLife(db);
+        const stored = storedFor(db, ROOM_SCALE.name);
+        if (putBack(stored, own))
+            return true;
+        if (stored === undefined)
+            isOf(db, ROOM_SCALE.name, own);
+        return false;
+    }
+    settled() {
+        const own = env.get(INCARNATION);
+        if (own !== undefined)
+            isOf(fromStorage(storage), ROOM_SCALE.name, own);
+    }
+    countsFrom(next: number) { this.by = next; }
+    later() {
+        const has = this.hasLater;
+        this.hasLater = undefined;
+        return has;
+    }
     save(state: ScaleState, open = false) {
+        this.by = state.next;
         if (!open)
             storage.exec('BEGIN', []);
         try {
@@ -133,6 +187,10 @@ export class ScaleHost {
             dir.create(c.child.name);
             return;
         }
+        if (c.kind === 'change') {
+            dir.change(c.change);
+            return;
+        }
         if (c.kind === 'split' || c.kind === 'merge') {
             const o = c.op;
             dir.change(c.kind === 'split' ? { kind: 'split', lo: o.a.lo, at: o.b.lo, target: o.b.name, meta: new Uint8Array(), expect: o.expect, op: o.id } : { kind: 'merge', lo: o.a.lo > o.b.lo ? o.a.lo : o.b.lo, keep: o.b.lo < o.a.lo ? 'left' : 'right', expect: o.expect, op: o.id });
@@ -142,9 +200,21 @@ export class ScaleHost {
             throw Error('invalid scale command');
         const child = c.child;
         const hex = (n: bigint) => n.toString(16).padStart(16, '0');
-        const body = c.kind === 'end' ? (c.force ? 'force' : '') : JSON.stringify({ room: this.room, relayPrefix: `${this.room.split("/")[0]}/${this.options.relayClass ?? "relay"}/${this.room.split("/").slice(2).join("/")}.r`, lo: hex(child.lo), hi: child.hi === undefined ? undefined : hex(child.hi), state: c.kind === 'drain' ? 'draining' : 'active', cap: this.options.capacity ?? 500, ...this.head });
+        const body = c.kind === 'end' ? (c.force ? 'force' : '') : JSON.stringify({ by: this.by, room: this.room, relayPrefix: `${this.room.split("/")[0]}/${this.options.relayClass ?? "relay"}/${this.room.split("/").slice(2).join("/")}.r`, lo: hex(child.lo), hi: child.hi === undefined ? undefined : hex(child.hi), state: c.kind === 'drain' ? 'draining' : 'active', cap: this.options.capacity ?? 500, ...this.head });
         const r = actors.call(child.name, { method: 'POST', path: `/wasmkeep-edge/v1/${c.kind}`, headers: [], body: new TextEncoder().encode(body) });
-        if (r.status !== 200)
+        if (r.status === 200) {
+            const has = laterNumber(r.body);
+            if (has !== undefined) {
+                this.hasLater = Math.max(this.hasLater ?? 0, has);
+                throw Error(`scale ${c.kind}: the edge has a later range, number ${has}`);
+            }
+        }
+        // 409 from an edge of this SDK, 400 from one of the Rust SDK: it knows of nothing,
+        // since it was deleted, or put back to before it was an edge.
+        const unknown = r.status === 409 || r.status === 400;
+        if (c.kind === 'range' && unknown)
+            this.execute({ kind: 'init', child });
+        else if (r.status !== 200 && !(c.kind === 'drain' && unknown))
             throw Error(`scale ${c.kind} answered ${r.status}`);
     }
     /** One durable step of the pending operation, or of a new one the
@@ -166,7 +236,14 @@ export class ScaleHost {
                 alarms.setAlarm(before);
             return false;
         }
-        this.scaling.step(state, now);
+        try {
+            this.scaling.step(state, now);
+        }
+        catch (e) {
+            // The same step again, under a higher number.
+            this.scaling.goesAbove(state, now);
+            throw e;
+        }
         return true;
     }
     private setHead(e: bigint, n: bigint) {
@@ -191,15 +268,36 @@ export class ScaleHost {
             }
             catch (e) {
                 failed = true;
+                // The directory has another version, or no map.
+                if (e instanceof DirectoryError && (e.status === 409 || e.status === 404))
+                    round.agreeing.due = true;
                 console.error(`room scale step failed, retried in 2 s: ${errorMessage(e)}`);
                 return false;
             }
         };
-        // A group without children boots first, so this round reaches its edge.
+        const agree = (told: string[] = []) => {
+            try {
+                return this.scaling.agree(round.agreeing, state, now, told);
+            }
+            catch (e) {
+                failed = true;
+                console.error(`room group: not agreed, again in 2 s: ${errorMessage(e)}`);
+                return false;
+            }
+        };
+        if (!round.agreeing.began && this.putBack())
+            round.agreeing.isBack();
+        // A group without children boots first, so this round reaches its edge; if there is
+        // a directory already, the pusher was made anew, and goes by that.
         if (!state.children.length) {
             const h = source.pull(undefined, 0, false, now);
             this.setHead(h.e, h.head);
-            stepped = step();
+            if (!state.op)
+                stepped = agree();
+            // The directory was not read: the edge gets what is published all the same, and
+            // it is asked again.
+            failed = false;
+            stepped ||= step();
         }
         round.sync(state.children, state.relays);
         const result = round.run(source, now);
@@ -227,6 +325,9 @@ export class ScaleHost {
             for (const name of this.keepWindows(round.changedWindows()))
                 round.windowKept(name);
         this.scaling.held = held;
+        const told = round.told();
+        if (!stepped && !failed && round.agreeing.isDue(state, now, !result.occupied, told.length > 0))
+            stepped = agree(told);
         if (!stepped && !failed)
             stepped = step();
         // The alarm the round set stands unless scaling has more to do.
@@ -234,7 +335,7 @@ export class ScaleHost {
             // now + 1, not now: a host before 0.7.0 clears an alarm left at
             // the delivered time after on-alarm (ADR 0009, amendment of
             // 2026-11-20). Kept while the SDK supports such hosts.
-            const at = state.op ? now + 1 : now + 20;
+            const at = state.op || round.agreeing.pass ? now + 1 : now + 20;
             alarms.setAlarm(BigInt(at));
             return { ...result, next: at };
         }

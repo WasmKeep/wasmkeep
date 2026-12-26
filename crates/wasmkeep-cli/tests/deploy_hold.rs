@@ -86,8 +86,8 @@ const FLAGS_HOLD: [&str; 5] = [
 fn refused((done, said): (bool, String)) {
     assert!(!done, "{said}");
     for words in [
-        "class kv holds the sharded maps users",
-        "WASMKEEP_SHARD_HOLD=users",
+        "class kv holds sharded maps (WASMKEEP_SHARD_HOLD=users)",
+        "does not name users:",
         "Nothing was written",
         "--lift-hold kv",
     ] {
@@ -131,7 +131,7 @@ async fn a_deploy_from_a_file_without_the_hold_is_refused() {
     );
     // The flag and the value contradict each other.
     let (done, said) = app.deploy(&["--lift-hold", "kv"]);
-    assert!(!done && said.contains("take that line out"), "{said}");
+    assert!(!done && said.contains("take out of that line"), "{said}");
     // The second way out.
     app.file("");
     let (done, said) = app.deploy(&["--lift-hold", "kw"]);
@@ -171,4 +171,68 @@ async fn a_deploy_with_flags_lifts_the_hold_on_purpose_only() {
     app.good(&flags(&["--config", "kv=hold.env"]));
     refused(app.deploy(&flags(&["--rollback"])));
     app.good(&flags(&["--rollback", "--lift-hold", "kv"]));
+}
+
+/// Each map by itself: a line that names fewer than the hold in force, as in an older
+/// copy of the file, lifts the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_names_fewer_held_maps_is_refused() {
+    let app = App::new().await;
+    let hold = |maps: &str| {
+        let line = format!("WASMKEEP_SHARD_HOLD={maps}\n");
+        std::fs::write(app.dir.path().join("hold.env"), line).unwrap();
+    };
+    let refused = |args: &[&str], words: &str| {
+        let (done, said) = app.deploy(args);
+        assert!(!done && said.contains(words), "{args:?}: {words}: {said}");
+    };
+    app.file("config = \"hold.env\"");
+    hold("users, orders");
+    let said = app.good(&[]);
+    assert!(said.contains("hold kv: set for orders, users"), "{said}");
+    // The file, and the same with flags.
+    for args in [&[][..], &FLAGS_HOLD] {
+        for (maps, left_out) in [
+            ("users", "orders"),
+            ("", "orders, users"),
+            ("carts", "orders, users"),
+        ] {
+            hold(maps);
+            refused(args, &format!("does not name {left_out}: "));
+        }
+    }
+    // One by its name opens no other.
+    hold("carts");
+    refused(&["--lift-hold", "kv/users"], "does not name orders: ");
+    // The order says nothing; one more is held besides.
+    hold("orders,users,carts");
+    let said = app.good(&[]);
+    assert!(said.contains("hold kv: set for carts"), "{said}");
+    hold("users,carts");
+    let said = app.good(&["--lift-hold", "kv/orders"]);
+    assert!(said.contains("hold kv: lifted from orders"), "{said}");
+    // A rollback is another version too: from one held map more, back to fewer.
+    hold("users,carts,orders");
+    app.good(&[]);
+    refused(&["--rollback"], "does not name orders: ");
+    let said = app.good(&["--rollback", "--lift-hold", "kv/orders"]);
+    assert!(said.contains("hold kv: lifted from orders"), "{said}");
+    // With flags, a map is taken out of the value that is kept.
+    let flags = |more: &[&'static str]| [&FLAGS_HOLD[..3], more].concat();
+    let said = app.good(&flags(&["--lift-hold", "kv/carts"]));
+    assert!(said.contains("hold kv: lifted from carts"), "{said}");
+    // The class: all that its line leaves out.
+    hold("*");
+    app.good(&[]);
+    hold("users");
+    refused(&[], "does not name every map but users: ");
+    refused(
+        &flags(&["--lift-hold", "kv/users"]),
+        "name instead those that stay held",
+    );
+    let said = app.good(&["--lift-hold", "kv"]);
+    assert!(
+        said.contains("hold kv: lifted from every map but users"),
+        "{said}"
+    );
 }

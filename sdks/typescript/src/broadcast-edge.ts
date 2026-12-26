@@ -15,6 +15,8 @@ interface Config {
     cap?: number;
     e?: number;
     n?: number;
+    /** The pusher's counter when it gave this; none from an SDK before 0.20.1. */
+    by?: number;
 }
 export function defineEdge(): ActorDefinition {
     const edge = new Edge({ send: trySend, close: (id, code) => host.close(id, code, code === 4801 ? "moved" : "slow") });
@@ -77,6 +79,13 @@ export function defineEdge(): ActorDefinition {
                 }
                 if (!next || next.room !== caller || typeof next.lo !== 'string' || !/^[0-9a-f]{16}$/.test(next.lo) || (next.hi !== undefined && (typeof next.hi !== 'string' || !/^[0-9a-f]{16}$/.test(next.hi) || next.hi <= next.lo)) || !['active', 'draining'].includes(next.state) || (next.cap !== undefined && (!Number.isInteger(next.cap) || next.cap < 1 || next.cap > 500)) || ((next.e !== undefined || next.n !== undefined) && ![next.e, next.n].every(n => Number.isSafeInteger(n) && n! >= 0)))
                     return { status: 400 };
+                if (next.by !== undefined && !(Number.isSafeInteger(next.by) && next.by >= 0))
+                    return { status: 400 };
+                // Sent before the pusher moved, or by one that did not know yet that it was
+                // put back: a later one gave another range since.
+                if (config && next.by && next.by < (config.by ?? 0))
+                    // Nothing done: the pusher goes on from above that number.
+                    return { status: 200, body: JSON.stringify({ sockets: host.connections().length, later: config.by }) };
                 const init = req.path.endsWith('/init');
                 if (!init && !config)
                     return { status: 409 };
@@ -88,15 +97,18 @@ export function defineEdge(): ActorDefinition {
                 // stays.
                 const old = config;
                 const widened = next.state !== 'draining' && !!old && old.state !== 'draining' && next.lo <= old.lo && (next.hi === undefined || (old.hi !== undefined && old.hi <= next.hi));
-                if (!init || !config) {
+                // An `init` that is repeated changes nothing. One from a later number is from
+                // a pusher that knows nothing of this edge.
+                const takes = !init || !config || (config.by ?? 0) < (next.by ?? 0);
+                if (takes) {
                     storage.execDurable("INSERT INTO wasmkeep_edge(id,config) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET config=excluded.config", [{ tag: "text", val: JSON.stringify(next) }]);
                     config = next;
                 }
                 if (config!.e !== undefined)
                     edge.stored({ e: config!.e, n: config!.n! });
-                if (!init && widened)
+                if (takes && widened)
                     edge.widen(BigInt('0x' + config!.lo), config!.hi === undefined ? undefined : BigInt('0x' + config!.hi), Array.from(host.connections()));
-                else if (!init)
+                else if (takes)
                     edge.range(BigInt('0x' + config!.lo), config!.hi === undefined ? undefined : BigInt('0x' + config!.hi), config!.state === 'draining', Array.from(host.connections()));
                 return { status: 200, body: JSON.stringify({ sockets: host.connections().length }) };
             }

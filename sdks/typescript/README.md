@@ -566,7 +566,8 @@ engines, pre-initialized with your bundle:
 - **QuickJS**, the default ([QuickJS-ng](https://github.com/quickjs-ng/quickjs)
   through componentize-qjs, shipped with the pinned jco): components of
   about 1.7 MB and about 0.75 MB of memory per resident actor, but few Web
-  APIs: no `URL`, `crypto`, `fetch`, timers or streams. The SDK supplies
+  APIs: no `URL`, `fetch`, timers or streams. The SDK supplies
+  `crypto.randomUUID` and `crypto.getRandomValues`,
   UTF-8 `TextEncoder`/`TextDecoder` and a `console` writing to stdout and
   stderr, as on the other engine; the node logs both
   ([what actors print](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/monitoring.md#what-actors-print)).
@@ -577,6 +578,11 @@ engines, pre-initialized with your bundle:
   SpiderMonkey, is MPL-2.0: a component built this way contains it, so
   distributing the component requires making SpiderMonkey's source
   available ([legal](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/legal.md)).
+
+**Make ids, tokens and anything random in a handler,** not at the top of a module: that code runs
+once, at the build, and every actor and request would have its result. Use `crypto` for a secret,
+never `Math.random`
+([more](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/languages.md)).
 
 Code that uses a global QuickJS lacks fails with an error that says to
 build with `--engine starlingmonkey`: at build time if module code uses

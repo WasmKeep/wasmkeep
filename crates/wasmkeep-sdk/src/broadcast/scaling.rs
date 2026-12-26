@@ -1,6 +1,9 @@
 //! Durable edge and relay scaling. All external effects are replayable.
 use super::*;
 use crate::directory::{Change, Keep};
+mod agree;
+pub(super) use agree::Agreeing;
+use agree::{Pass, Rule};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScaleChild {
     pub name: String,
@@ -51,6 +54,26 @@ pub trait ScaleIo {
     fn load(&self) -> Result<ScaleState, String>;
     fn save(&mut self, state: &ScaleState) -> Result<(), String>;
     fn execute(&mut self, command: ScaleCommand) -> Result<(), String>;
+    /// The directory's map: its version, and its ranges in order. `None`: it has none.
+    fn map(&self) -> Result<Option<(u64, Vec<ScaleChild>)>, String> {
+        Err("this group's directory cannot be read".into())
+    }
+    /// Whether the pusher was put back, or made anew, since [`ScaleIo::settled`].
+    fn put_back(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// The group was made to agree in this life of the pusher.
+    fn settled(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// What the pusher counts goes on from `next`: an edge ignores a range that was given
+    /// under a lower number, by a pusher that has moved since.
+    fn counts_from(&mut self, _next: u64) {}
+    /// The highest number that an edge answered since the last time, instead of taking
+    /// what it was given under a lower one.
+    fn later(&mut self) -> Option<u64> {
+        None
+    }
 }
 /// One layer only; assignments survive wakes and operation replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,41 +383,7 @@ impl<B: ScaleIo> Scaling<B> {
                 .collect(),
             _ => vec![a.name.clone()],
         };
-        let mut relays = s.relays.clone();
-        if names.len() <= 12 {
-            relays.clear();
-        } else if names.len() > 16 || !relays.is_empty() {
-            for r in &mut relays {
-                r.edges.retain(|n| names.contains(n));
-            }
-            relays.retain(|r| !r.edges.is_empty());
-            for name in names {
-                if relays.iter().any(|r| r.edges.contains(&name)) {
-                    continue;
-                }
-                let index = relays
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.edges.len() < 16)
-                    .min_by_key(|(_, r)| r.edges.len())
-                    .map(|(i, _)| i);
-                let index = if let Some(i) = index {
-                    i
-                } else {
-                    let name = format!("{}.r{}", self.relay_prefix, s.next);
-                    s.next = s
-                        .next
-                        .checked_add(1)
-                        .ok_or("scale child counter exhausted")?;
-                    relays.push(Relay {
-                        name,
-                        edges: vec![],
-                    });
-                    relays.len() - 1
-                };
-                relays[index].edges.push(name);
-            }
-        }
+        let relays = agree::relays(names, &s.relays, &self.relay_prefix, &mut s.next)?;
         s.op = Some(ScaleOp {
             relays,
             id,
@@ -515,6 +504,188 @@ impl<B: ScaleIo> Scaling<B> {
         }
         self.io.save(s)
     }
+    /// One piece of a pass that makes the group agree (ADR 0040, amendment of
+    /// 2026-12-26), begun if none is under way: false if there is nothing to do. The edges
+    /// get their range, those that nobody names are ended, a directory that is behind is
+    /// brought forward, and only then the outcome is stored. `told`: the edges that
+    /// refused somebody.
+    pub(super) fn agree(
+        &mut self,
+        a: &mut Agreeing,
+        s: &mut ScaleState,
+        now: u64,
+        told: &[String],
+    ) -> Result<bool, String> {
+        let did = self.agree_once(a, s, now, told);
+        // Asked in any case: a pass over a group that agrees goes on without an edge.
+        if self.goes_above(s, now)? {
+            a.pass = None;
+            a.due = true;
+            return Ok(true);
+        }
+        did
+    }
+    fn agree_once(
+        &mut self,
+        a: &mut Agreeing,
+        s: &mut ScaleState,
+        now: u64,
+        told: &[String],
+    ) -> Result<bool, String> {
+        // Whatever fails, the next try reads the directory again.
+        a.due = true;
+        let pass = match a.pass.take() {
+            Some(pass) => pass,
+            None => match self.pass(a.back, s, now, told)? {
+                Some(pass) => pass,
+                None => {
+                    if a.back {
+                        self.io.settled()?;
+                    }
+                    (a.due, a.back) = (false, false);
+                    return Ok(false);
+                }
+            },
+        };
+        let Some(pass) = self.go_on(pass, s, now)? else {
+            if a.back {
+                self.io.settled()?;
+            }
+            (a.due, a.back) = (false, false);
+            return Ok(true);
+        };
+        a.pass = Some(pass);
+        Ok(true)
+    }
+    /// An edge has a range from a later number than this pusher counts: the counter goes on
+    /// from above that, and from the clock, and is stored. False if none said so.
+    pub(super) fn goes_above(&mut self, s: &mut ScaleState, now: u64) -> Result<bool, String> {
+        let Some(has) = self.io.later() else {
+            return Ok(false);
+        };
+        let mut stored = self.io.load()?;
+        let next = has.saturating_add(1).max(crate::life::clock(now));
+        stored.next = stored.next.max(next);
+        self.io.save(&stored)?;
+        s.next = stored.next;
+        eprintln!("room group: an edge has number {has}, the pusher goes on from {next}");
+        Ok(true)
+    }
+    fn pass(
+        &mut self,
+        back: bool,
+        s: &mut ScaleState,
+        now: u64,
+        told: &[String],
+    ) -> Result<Option<Pass>, String> {
+        let map = self.io.map()?;
+        let plan = agree::plan(s, map.as_ref())?;
+        let version = map.map_or(0, |m| m.0);
+        // Nothing yet: the group boots.
+        if plan.children.is_empty() {
+            return Ok(None);
+        }
+        let same = plan.rule == Rule::Same && s.op.is_none() && !back;
+        if same && told.is_empty() {
+            if s.version != version {
+                s.version = version;
+                self.io.save(s)?;
+            }
+            return Ok(None);
+        }
+        // A counter that was put back would give names and numbers again.
+        let mut next = if same {
+            s.next
+        } else {
+            s.next.max(crate::life::clock(now))
+        };
+        let names = plan.children.iter().map(|c| c.name.clone()).collect();
+        let relays = agree::relays(names, &s.relays, &self.relay_prefix, &mut next)?;
+        self.io.counts_from(next);
+        let known = |r: &Relay| s.relays.iter().any(|old| old.name == r.name);
+        let mut commands: Vec<ScaleCommand> = relays
+            .iter()
+            .filter(|r| !known(r))
+            .map(|r| ScaleCommand::RelayInit(r.name.clone()))
+            .collect();
+        commands.extend(
+            plan.children
+                .iter()
+                .filter(|c| !same || told.contains(&c.name))
+                .map(|c| ScaleCommand::Range(c.clone())),
+        );
+        for c in &plan.end {
+            commands.push(ScaleCommand::Drain(c.clone()));
+            commands.push(ScaleCommand::End(c.clone(), true));
+        }
+        eprintln!(
+            "room group: {:?} decides, {} edges, {} to end",
+            plan.rule,
+            plan.children.len(),
+            plan.end.len()
+        );
+        Ok(Some(Pass {
+            plan,
+            relays,
+            next,
+            version,
+            commands,
+            done: 0,
+            again: same,
+        }))
+    }
+    /// `None` once the outcome is stored.
+    fn go_on(
+        &mut self,
+        mut pass: Pass,
+        s: &mut ScaleState,
+        now: u64,
+    ) -> Result<Option<Pass>, String> {
+        self.io.counts_from(pass.next);
+        let some = pass.commands.iter().skip(pass.done).take(agree::AT_ONCE);
+        let mut did = 0;
+        for command in some {
+            match self.io.execute(command.clone()) {
+                // The lists agree: this edge is asked again after its next refusal.
+                Err(e) if pass.again => eprintln!("room group: an edge has no range yet: {e}"),
+                done => done?,
+            }
+            did += 1;
+        }
+        pass.done += did;
+        if pass.done < pass.commands.len() {
+            return Ok(Some(pass));
+        }
+        if pass.plan.rule == Rule::Pusher {
+            if did > 0 {
+                return Ok(Some(pass));
+            }
+            let Some(map) = self.io.map()? else {
+                let first = pass.plan.children[0].clone();
+                self.io.execute(ScaleCommand::Create(first))?;
+                return Ok(Some(pass));
+            };
+            let op = format!("{}.agree{now}.{}", self.prefix, map.0);
+            if let Some(change) = agree::forward(&map, &pass.plan.children, op) {
+                self.io.execute(ScaleCommand::Change(change))?;
+                return Ok(Some(pass));
+            }
+            pass.version = map.0;
+        }
+        let old = std::mem::replace(&mut s.relays, pass.relays);
+        s.children = pass.plan.children;
+        s.next = pass.next;
+        s.version = pass.version;
+        s.op = None;
+        self.io.save(s)?;
+        // A relay keeps nothing: one that stays does no harm.
+        for r in old {
+            if !s.relays.iter().any(|new| new.name == r.name) {
+                let _ = self.io.execute(ScaleCommand::RelayEnd(r.name));
+            }
+        }
+        Ok(None)
+    }
 }
 #[cfg(test)]
 mod tests;
@@ -531,6 +702,13 @@ pub struct ScaleHost {
     pub room: String,
     pub capacity: u64,
     pub head: Position,
+}
+thread_local! {
+    /// The pusher's counter, which goes into each range that an edge is given. Not in
+    /// [`ScaleHost`], which apps build field by field.
+    static NUMBER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`ScaleIo::later`].
+    static LATER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 fn put_child(w: &mut Writer, c: &ScaleChild) {
     w.bytes(c.name.as_bytes())
@@ -812,7 +990,8 @@ impl ScaleHost {
         let name = parts.next().unwrap_or_default();
         crate::json::write_str(&mut b, &format!("{tenant}/relay/{name}.r"));
         b.push_str(&format!(
-            ",\"lo\":\"{:016x}\",\"state\":\"{}\",\"cap\":{},\"e\":{},\"n\":{}",
+            ",\"by\":{},\"lo\":\"{:016x}\",\"state\":\"{}\",\"cap\":{},\"e\":{},\"n\":{}",
+            NUMBER.get(),
             c.lo,
             if drain { "draining" } else { "active" },
             self.capacity,
@@ -843,10 +1022,54 @@ impl ScaleIo for ScaleHost {
             .first()
             .map(|r| decode_op(r[0].as_bytes().ok_or("invalid scale op")?))
             .transpose()?;
+        NUMBER.set(s.next);
         Ok(s)
     }
     fn save(&mut self, s: &ScaleState) -> Result<(), String> {
+        NUMBER.set(s.next);
         self.write(s, false)
+    }
+    fn map(&self) -> Result<Option<(u64, Vec<ScaleChild>)>, String> {
+        let map = match crate::directory::Client::new(&self.directory).entries() {
+            Ok(map) => map,
+            Err(crate::directory::Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let child = |e: crate::directory::Entry| ScaleChild {
+            name: e.target,
+            lo: e.lo,
+            hi: e.hi,
+            sockets: None,
+        };
+        let entries = map.entries.into_iter().map(child).collect();
+        Ok(Some((map.version, entries)))
+    }
+    fn put_back(&mut self) -> Result<bool, String> {
+        let Some(own) = crate::life::own() else {
+            return Ok(false);
+        };
+        let db = &mut crate::schema::Host;
+        crate::life::init(db)?;
+        let stored = crate::life::stored(db, PATTERN.name)?;
+        if crate::life::put_back(stored.as_deref(), &own) {
+            return Ok(true);
+        }
+        if stored.is_none() {
+            crate::life::is(db, PATTERN.name, &own)?;
+        }
+        Ok(false)
+    }
+    fn settled(&mut self) -> Result<(), String> {
+        match crate::life::own() {
+            Some(own) => crate::life::is(&mut crate::schema::Host, PATTERN.name, &own),
+            None => Ok(()),
+        }
+    }
+    fn counts_from(&mut self, next: u64) {
+        NUMBER.set(next);
+    }
+    fn later(&mut self) -> Option<u64> {
+        LATER.take()
     }
     fn execute(&mut self, c: ScaleCommand) -> Result<(), String> {
         if let ScaleCommand::RelayInit(name) | ScaleCommand::RelayEnd(name) = &c {
@@ -868,6 +1091,13 @@ impl ScaleIo for ScaleHost {
                 Err(format!("relay {op} answered {}", reply.status))
             };
         }
+        // An edge that is given a range and knows of nothing was deleted, or put back to
+        // before it was one.
+        let anew = match &c {
+            ScaleCommand::Range(c) => Some(ScaleCommand::Init(c.clone())),
+            _ => None,
+        };
+        let drains = matches!(c, ScaleCommand::Drain(_));
         let (op, child, drain, force) = match c {
             ScaleCommand::RelayInit(name) | ScaleCommand::RelayEnd(name) => {
                 return Err(format!("invalid relay command: {name}"));
@@ -901,10 +1131,22 @@ impl ScaleIo for ScaleHost {
             vec![],
             body.into_bytes(),
         )?;
-        if r.status != 200 {
-            return Err(format!("scale {op} answered {}", r.status));
+        let answer = std::str::from_utf8(&r.body).ok();
+        let answer = answer.and_then(crate::json::parse_unique);
+        let has = answer.and_then(|a| super::edge::number(&a, "later").ok());
+        if let Some(has) = has.filter(|_| r.status == 200) {
+            LATER.set(LATER.get().max(Some(has)));
+            return Err(format!(
+                "scale {op}: the edge has a later range, number {has}"
+            ));
         }
-        Ok(())
+        // 400 from an edge of this SDK, 409 from one of the TypeScript SDK.
+        let unknown = matches!(r.status, 400 | 409);
+        match anew {
+            Some(init) if unknown => self.execute(init),
+            _ if r.status == 200 || (drains && unknown) => Ok(()),
+            _ => Err(format!("scale {op} answered {}", r.status)),
+        }
     }
 }
 impl Scaling<ScaleHost> {
@@ -924,18 +1166,40 @@ impl Scaling<ScaleHost> {
         // ceiling) is retried 2 s later, its operation kept; it never keeps
         // the round from running or the pusher from saying it is idle, so
         // publishes still poke it (section 13).
+        let refused = std::cell::Cell::new(false);
         let step = |scale: &mut Self, s: &mut ScaleState, failed: &mut bool| {
             scale.advance(s, now).unwrap_or_else(|e| {
                 *failed = true;
+                // The directory has another version, or no map.
+                refused.set(
+                    ["directory 409", "directory 404"]
+                        .iter()
+                        .any(|r| e.starts_with(r)),
+                );
                 eprintln!("room scale step failed, retried in 2 s: {e}");
                 false
             })
         };
-        // A group without children boots first, so this round reaches its edge.
+        let first = !round.agreeing.began();
+        if first && self.io.put_back()? {
+            round.agreeing.is_back();
+        }
+        // A group without children boots first, so this round reaches its edge; if there
+        // is a directory already, the pusher was made anew, and goes by that.
         if s.children.is_empty() {
             let h = source.pull(None, 0, false, now)?;
             self.io.head = Position { e: h.e, n: h.head };
-            stepped = step(self, &mut s, &mut failed);
+            let agreed = if s.op.is_none() {
+                self.agree(&mut round.agreeing, &mut s, now, &[])
+            } else {
+                Ok(false)
+            };
+            stepped = match agreed {
+                Ok(true) => true,
+                // Nothing there; or not read: then the edge gets what is published all the
+                // same, and the directory is asked again.
+                Ok(false) | Err(_) => step(self, &mut s, &mut failed),
+            };
         }
         round.sync_relays(&s.children, &s.relays);
         let result = round.run(source, now)?;
@@ -970,8 +1234,22 @@ impl Scaling<ScaleHost> {
             }
         }
         self.held = Some(held);
+        let told = round.told();
+        let empty = !result.occupied;
+        if !stepped && !failed && round.agreeing.is_due(&s, now, empty, !told.is_empty()) {
+            match self.agree(&mut round.agreeing, &mut s, now, &told) {
+                Ok(did) => stepped = did,
+                Err(e) => {
+                    failed = true;
+                    eprintln!("room group: not agreed, again in 2 s: {e}");
+                }
+            }
+        }
         if !stepped && !failed {
             stepped = step(self, &mut s, &mut failed);
+        }
+        if refused.get() {
+            round.agreeing.due();
         }
         if failed && !stepped {
             let at = result
@@ -986,7 +1264,7 @@ impl Scaling<ScaleHost> {
         }
         // The alarm the round set stands unless scaling has more to do.
         if stepped {
-            let at = if s.op.is_some() {
+            let at = if s.op.is_some() || round.agreeing.goes_on() {
                 // now + 1, not now: a host before 0.7.0 clears an alarm left at
                 // the delivered time after on-alarm (ADR 0009, amendment of
                 // 2026-11-20). Kept while the SDK supports such hosts.
@@ -1096,7 +1374,11 @@ impl Scaling<ScaleHost> {
             }
             return Ok(false);
         }
-        self.step(s, now)?;
-        Ok(true)
+        let stepped = self.step(s, now);
+        if stepped.is_err() {
+            // The same step again, under a higher number.
+            self.goes_above(s, now)?;
+        }
+        stepped.map(|()| true)
     }
 }
