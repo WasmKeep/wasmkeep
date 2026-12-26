@@ -9,6 +9,13 @@
 //! after the bucket has shown, through the client that the node will use, that it is the
 //! kit's own ([`KitBucket::open`]). A node is given a port of 127.0.0.1 and a secret, on
 //! its standard input: no address, no `AWS_*` variable, no option and no file's key.
+//!
+//! The proof is asked for once, at the start, and on purpose: a node ends with its kit, and
+//! a server that took the port later would still have to accept what the secret signs.
+//!
+//! One node at a time. A second one beside it needs more than this: a node waits a second
+//! at least for a peer's heartbeat, longer than the 600 ms after which these timings count
+//! a peer as gone.
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::sync::Arc;
@@ -24,6 +31,7 @@ use crate::WatchedBucket;
 /// The kit's bucket, as `--bucket` names it. It holds one app, at its root.
 pub const BUCKET_URL: &str = "s3://wasmkeep-test-kit";
 const BUCKET: &str = "wasmkeep-test-kit";
+const REGION: &str = "us-east-1";
 /// The first word of the line that the kit writes to a node, with the version of its form.
 const HANDOFF: &str = "wasmkeep-test-kit-1";
 /// Under it the kit's server answers a nonce. A key of no app.
@@ -134,7 +142,7 @@ impl KitBucket {
                 .with_bucket_name(BUCKET)
                 .with_endpoint(format!("http://127.0.0.1:{}", self.port))
                 .with_allow_http(true)
-                .with_region("us-east-1")
+                .with_region(REGION)
                 .with_access_key_id(BUCKET)
                 .with_secret_access_key(&self.secret)
                 .with_http_connector(crate::Observed(Arc::clone(&attempts)))
@@ -143,6 +151,7 @@ impl KitBucket {
         Ok(WatchedBucket {
             store: Arc::new(client().build().context(opening)?),
             once: crate::once_store_of(client()).context(opening)?,
+            files: crate::file_requests_of(client).context(opening)?,
             prefix: String::new(),
             attempts,
         })

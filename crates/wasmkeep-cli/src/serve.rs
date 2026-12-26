@@ -1078,7 +1078,10 @@ fn serve_on(
             cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
             cluster.idle_compaction = !args.no_idle_compaction;
             cluster.idle_sweep = !args.no_idle_sweep;
-            cluster.late_landing = wasmkeep_cli::late_landing(cluster.late_landing);
+            // As the environment sets the client's timeout: the kit's client reads none.
+            if kit.is_none() {
+                cluster.late_landing = wasmkeep_cli::late_landing(cluster.late_landing);
+            }
             if args.no_lease_removal {
                 cluster.lease_removal = None;
             }
