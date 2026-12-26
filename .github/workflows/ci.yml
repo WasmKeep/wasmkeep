@@ -1122,8 +1122,10 @@ jobs:
           for ex in examples/c-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/c-fetch/build.sh
           crates/wasmkeep-server/tests/guests/c-stack/build.sh
+          crates/wasmkeep-server/tests/guests/c-front/build.sh
           for ex in examples/zig-*/; do ZIG="python -m ziglang" "$ex/build.sh"; done
           ZIG="python -m ziglang" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
+          ZIG="python -m ziglang" crates/wasmkeep-server/tests/guests/zig-front/build.sh
           for ex in examples/py-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/py-fetch/build.sh
           crates/wasmkeep-server/tests/guests/py-front/build.sh
@@ -1211,7 +1213,7 @@ jobs:
           WASMKEEP_TEST_NATS_URL: nats://langsuser:langs-test@127.0.0.1:4222
         run: cargo nextest run -p wasmkeep-server --test connect_langs --test connect_examples --test connect_redis --locked -E 'not binary(=connect_redis) | test(=the_example_counts_a_visit_once_per_key)'
       - name: the todo front in the languages built here, with its actor
-        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'test(/^the_front_in_(python|go|standard_go)$/)'
+        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
       - name: the projects wasmkeep new writes
         run: cargo nextest run -p wasmkeep-cli --test new_project --locked
       - name: the sharded examples from their project files, with the components as a release names them
@@ -1311,7 +1313,7 @@ jobs:
         if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: cargo nextest run -p wasmkeep-server --test big_room --locked --run-ignored only -E 'test(=typescript_big_room_full_window_at_default_budget_starlingmonkey)'
       - name: the todo front, in Rust and in TypeScript, with its actor
-        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'not test(/^the_front_in_(python|go|standard_go)$/)'
+        run: cargo nextest run -p wasmkeep-cli --test todo_front --locked -E 'not test(/^the_front_in_(python|go|standard_go|c|zig)$/)'
       - name: a sharded map whose shards are TypeScript, repaired with the Rust SDK, then with the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
       - name: an open page of a big room that is put back, whose room is TypeScript, then Rust

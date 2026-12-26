@@ -45,6 +45,18 @@ extern "C" {
 
 /* ------------------------------------------------------------- values */
 
+/* What an actor has and a front (compiled with -DWK_FRONT, wasmkeep_front.h) has not:
+ * the compiler says why. */
+#ifdef WK_FRONT
+#define WK_IS_FRONT 1
+#define WK_ACTOR_ONLY                                                                                  \
+  __attribute__((unavailable("a front has no storage, alarms or WebSockets of its own, since each "    \
+                             "request gets a new one: keep state in an actor, and call it")))
+#else
+#define WK_IS_FRONT 0
+#define WK_ACTOR_ONLY
+#endif
+
 typedef struct wk_bytes {
   const char *ptr;
   size_t len;
@@ -89,13 +101,13 @@ void wk_set_error_(const char *kind, const char *message);
 
 /* Runs a statement that returns no rows. Returns the rows changed, or -1
  * (see wk_error). */
-int64_t wk_exec_v(const char *sql, const wk_value *params, size_t n);
+int64_t wk_exec_v(const char *sql, const wk_value *params, size_t n) WK_ACTOR_ONLY;
 #define wk_exec(sql, ...) wk_exec_v((sql), WK_PARAMS(__VA_ARGS__))
 
 /* Like wk_exec, but returns only once the write is durable (replicated to
  * the cluster's bucket, or fsynced on a single node). Inside a transaction it
  * takes only COMMIT (or END), which makes the whole transaction durable. */
-int64_t wk_exec_durable_v(const char *sql, const wk_value *params, size_t n);
+int64_t wk_exec_durable_v(const char *sql, const wk_value *params, size_t n) WK_ACTOR_ONLY;
 #define wk_exec_durable(sql, ...) wk_exec_durable_v((sql), WK_PARAMS(__VA_ARGS__))
 
 /* Rows from a query. Free with wk_rows_free. */
@@ -106,7 +118,7 @@ typedef struct wk_rows {
 } wk_rows;
 
 /* Runs a query. Returns false on failure (see wk_error), with *rows empty. */
-bool wk_query_v(wk_rows *rows, const char *sql, const wk_value *params, size_t n);
+bool wk_query_v(wk_rows *rows, const char *sql, const wk_value *params, size_t n) WK_ACTOR_ONLY;
 #define wk_query(rows, sql, ...) wk_query_v((rows), (sql), WK_PARAMS(__VA_ARGS__))
 void wk_rows_free(wk_rows *rows);
 
@@ -127,15 +139,15 @@ static inline wk_bytes wk_get_text(const wk_rows *r, size_t row, size_t col) {
 /* The first column of the first row as an integer, into *value. Returns false
  * (see wk_error) if the query failed, and if it gave no row (kind
  * "internal"); *value is then 0. */
-bool wk_try_query_int_v(int64_t *value, const char *sql, const wk_value *params, size_t n);
+bool wk_try_query_int_v(int64_t *value, const char *sql, const wk_value *params, size_t n) WK_ACTOR_ONLY;
 #define wk_try_query_int(value, sql, ...) wk_try_query_int_v((value), (sql), WK_PARAMS(__VA_ARGS__))
 /* The same, for a query that cannot fail or be without a row (a count):
  * either ends the event as a trap does, with the reason in the log. */
-int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n);
+int64_t wk_query_int_v(const char *sql, const wk_value *params, size_t n) WK_ACTOR_ONLY;
 #define wk_query_int(sql, ...) wk_query_int_v((sql), WK_PARAMS(__VA_ARGS__))
 
 /* Deletes this actor once the current event ends. */
-void wk_delete_self(void);
+void wk_delete_self(void) WK_ACTOR_ONLY;
 
 /* Deletes this actor now, and returns only once the delete is durable
  * (recorded in the cluster's bucket, or the files removed and fsynced on a
@@ -143,7 +155,7 @@ void wk_delete_self(void);
  * Returns false on failure (see wk_error_kind): not-allowed inside a
  * transaction (nothing changed), internal when the delete is not known to be
  * durable (it may still land; calling it again is safe). */
-bool wk_delete_self_durable(void);
+bool wk_delete_self_durable(void) WK_ACTOR_ONLY;
 
 /* Returns once every write this actor committed before the call is durable
  * (in the cluster's bucket, or fsynced on a single node), without running a
@@ -152,7 +164,7 @@ bool wk_delete_self_durable(void);
  * are not known to be durable: fail the request. A wk_error() that starts
  * `not durable: still uploading` means that they stay committed here and
  * usually become durable soon after. */
-bool wk_flush(void);
+bool wk_flush(void) WK_ACTOR_ONLY;
 
 /* This actor's own address. The strings are NUL-terminated and live as long
  * as the instance; "class_name/name" is what wk_call takes (the name is not
@@ -176,25 +188,25 @@ int64_t wk_now_ms(void);
 
 /* The actor's single alarm (ms since the Unix epoch). It fires wk_alarm()
  * at least once, also after a crash or a move to another node. */
-void wk_alarm_set(int64_t at_ms);
-bool wk_alarm_get(int64_t *at_ms);
-void wk_alarm_clear(void);
+void wk_alarm_set(int64_t at_ms) WK_ACTOR_ONLY;
+bool wk_alarm_get(int64_t *at_ms) WK_ACTOR_ONLY;
+void wk_alarm_clear(void) WK_ACTOR_ONLY;
 
 /* --------------------------------------------------------- WebSockets */
 
 /* Sends a message. Returns false if it was not queued; wk_error_kind says why:
  * "unknown-connection" (closed, or another actor's) or "backpressure" (the
  * client is not reading fast enough, and this message was dropped). */
-bool wk_send(uint64_t conn, const char *text);
-bool wk_send_n(uint64_t conn, const char *text, size_t len);
-bool wk_send_binary(uint64_t conn, const void *data, size_t len);
+bool wk_send(uint64_t conn, const char *text) WK_ACTOR_ONLY;
+bool wk_send_n(uint64_t conn, const char *text, size_t len) WK_ACTOR_ONLY;
+bool wk_send_binary(uint64_t conn, const void *data, size_t len) WK_ACTOR_ONLY;
 /* Sends text to every open connection of this actor. */
-void wk_broadcast(const char *text);
-void wk_broadcast_n(const char *text, size_t len);
-void wk_close(uint64_t conn, uint16_t code, const char *reason);
+void wk_broadcast(const char *text) WK_ACTOR_ONLY;
+void wk_broadcast_n(const char *text, size_t len) WK_ACTOR_ONLY;
+void wk_close(uint64_t conn, uint16_t code, const char *reason) WK_ACTOR_ONLY;
 /* This actor's open connections: writes up to `max` ids, returns how many
  * there are. wk_connections(NULL, 0) counts them. */
-size_t wk_connections(uint64_t *out, size_t max);
+size_t wk_connections(uint64_t *out, size_t max) WK_ACTOR_ONLY;
 
 /* -------------------------------------------------------- actor calls */
 
@@ -273,6 +285,11 @@ typedef struct wk_request {
  * clears out and sets wk_error() (kind "body"). A failed read stays failed;
  * successful bytes live until the handler returns. */
 bool wk_request_body_read(wk_request *req, wk_bytes *out);
+/* The same, up to `limit` bytes: a longer body is false with the kind "too-large",
+ * and no more than one byte past the limit was read, whatever Content-Length says.
+ * Check a size this way rather than after reading it all. The body is then gone: any
+ * later read says so too. */
+bool wk_request_body_read_up_to(wk_request *req, size_t limit, wk_bytes *out);
 /* Compatibility helper: traps on failure. Use wk_request_body_read to
  * handle a broken stream or allocation failure without trapping. */
 wk_bytes wk_request_body(wk_request *req);
@@ -337,7 +354,7 @@ static inline void wk_response_header(wk_response *r, const char *name, const ch
 
 /* Fails the current init or alarm event (it is retried); the message shows
  * in the host's logs. */
-void wk_fail(const char *message);
+void wk_fail(const char *message) WK_ACTOR_ONLY;
 
 /* ------------------------------------------------------ outbound HTTP */
 

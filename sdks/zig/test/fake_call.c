@@ -7,6 +7,8 @@
 
 int fake_calls;
 char fake_address[256];
+const char *fake_upgrade;
+char fake_header[512];
 
 const char *wk_error(void) { return ""; }
 const char *wk_error_kind(void) { return ""; }
@@ -47,8 +49,13 @@ bool wk_call_response_header(const wk_call_response *r, size_t i, wk_bytes *name
 /* The queue's delivery handler (wasmkeep_kv.c) links against these; the
  * tests here do not use it. */
 const char *wk_request_header(wk_request *req, const char *name) {
-  (void)req, (void)name;
-  return NULL;
+  (void)req;
+  return strcmp(name, "x-wasmkeep-upgrade") == 0 ? fake_upgrade : NULL;
+}
+/* The last header that a response was given. */
+void wk_response_header_n(wk_response *r, const char *name, const char *value, size_t len) {
+  (void)r;
+  snprintf(fake_header, sizeof fake_header, "%s: %.*s", name, (int)len, value);
 }
 wk_bytes wk_request_body(wk_request *req) {
   (void)req;

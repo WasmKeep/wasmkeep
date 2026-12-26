@@ -41,7 +41,12 @@ pub const version = "0.20.1";
 /// The C SDK (`wasmkeep.h`), translated.
 pub const c = @import("wasmkeep_c");
 
-pub const Error = error{ Sql, Call, Body, Fetch };
+pub const Error = error{ Sql, Call, Body, TooLarge, Fetch };
+
+/// What an actor has and a front (compiled with -DWK_FRONT) has not.
+fn actorOnly() void {
+    if (comptime c.WK_IS_FRONT != 0) @compileError("a front has no storage, alarms or WebSockets of its own, since each request gets a new one: keep state in an actor, and call it");
+}
 
 /// A blob parameter (a plain `[]const u8` binds as text).
 pub const Blob = struct { bytes: []const u8 };
@@ -94,6 +99,7 @@ pub fn lastErrorKind() []const u8 {
 /// Runs a statement that returns no rows; returns the rows changed.
 /// `params` is a tuple: `.{ 42, "text", null, wk.Blob{ .bytes = b } }`.
 pub fn exec(sql: [*:0]const u8, params: anytype) Error!i64 {
+    actorOnly();
     const values = toValues(params);
     const n = c.wk_exec_v(sql, &values, values.len);
     return if (n < 0) error.Sql else n;
@@ -104,6 +110,7 @@ pub fn exec(sql: [*:0]const u8, params: anytype) Error!i64 {
 /// it takes only `COMMIT` (or `END`), which makes the whole transaction
 /// durable.
 pub fn execDurable(sql: [*:0]const u8, params: anytype) Error!i64 {
+    actorOnly();
     const values = toValues(params);
     const n = c.wk_exec_durable_v(sql, &values, values.len);
     return if (n < 0) error.Sql else n;
@@ -160,6 +167,7 @@ pub const Rows = struct {
 
 /// Runs a query.
 pub fn query(sql: [*:0]const u8, params: anytype) Error!Rows {
+    actorOnly();
     const values = toValues(params);
     var rows: Rows = undefined;
     if (!c.wk_query_v(&rows.raw, sql, &values, values.len)) return error.Sql;
@@ -169,6 +177,7 @@ pub fn query(sql: [*:0]const u8, params: anytype) Error!Rows {
 /// The first column of the first row as an integer; `error.Sql` if the
 /// query failed, and if it gave no row.
 pub fn queryInt(sql: [*:0]const u8, params: anytype) Error!i64 {
+    actorOnly();
     const values = toValues(params);
     var n: i64 = 0;
     return if (c.wk_try_query_int_v(&n, sql, &values, values.len)) n else error.Sql;
@@ -176,6 +185,7 @@ pub fn queryInt(sql: [*:0]const u8, params: anytype) Error!i64 {
 
 /// Deletes this actor once the current event ends.
 pub fn deleteSelf() void {
+    actorOnly();
     c.wk_delete_self();
 }
 
@@ -186,6 +196,7 @@ pub fn deleteSelf() void {
 /// a transaction (nothing changed), `internal` when the delete is not known
 /// to be durable (it may still land; calling it again is safe).
 pub fn deleteSelfDurable() Error!void {
+    actorOnly();
     if (!c.wk_delete_self_durable()) return error.Sql;
 }
 
@@ -197,6 +208,7 @@ pub fn deleteSelfDurable() Error!void {
 /// starts `not durable: still uploading` means that they stay committed here
 /// and usually become durable soon after.
 pub fn flush() Error!void {
+    actorOnly();
     if (!c.wk_flush()) return error.Sql;
 }
 
@@ -236,15 +248,18 @@ pub fn nowMs() i64 {
 /// Sets (replaces) the actor's single alarm, in ms since the Unix epoch.
 /// It fires `alarm` at least once, also after a crash or a move.
 pub fn setAlarm(at_ms: i64) void {
+    actorOnly();
     c.wk_alarm_set(at_ms);
 }
 
 pub fn getAlarm() ?i64 {
+    actorOnly();
     var at: i64 = 0;
     return if (c.wk_alarm_get(&at)) at else null;
 }
 
 pub fn clearAlarm() void {
+    actorOnly();
     c.wk_alarm_clear();
 }
 
@@ -254,29 +269,35 @@ pub fn clearAlarm() void {
 /// why: `unknown-connection` (gone) or `backpressure` (the client is not
 /// reading fast enough, and this message was dropped).
 pub fn send(conn: u64, text: []const u8) bool {
+    actorOnly();
     return c.wk_send_n(conn, text.ptr, text.len);
 }
 
 pub fn sendBinary(conn: u64, data: []const u8) bool {
+    actorOnly();
     return c.wk_send_binary(conn, data.ptr, data.len);
 }
 
 /// Sends text to every open connection of this actor.
 pub fn broadcast(text: []const u8) void {
+    actorOnly();
     c.wk_broadcast_n(text.ptr, text.len);
 }
 
 pub fn close(conn: u64, code: u16, reason: [*:0]const u8) void {
+    actorOnly();
     c.wk_close(conn, code, reason);
 }
 
 /// How many connections this actor has open.
 pub fn connectionCount() usize {
+    actorOnly();
     return c.wk_connections(null, 0);
 }
 
 /// Fills `out` with open connection ids; returns those written.
 pub fn connections(out: []u64) []u64 {
+    actorOnly();
     const n = c.wk_connections(out.ptr, out.len);
     return out[0..@min(n, out.len)];
 }
@@ -389,6 +410,16 @@ pub const Request = struct {
         return b.ptr[0..b.len];
     }
 
+    /// The body, up to `limit` bytes: a longer one is `error.TooLarge`, and no more
+    /// than one byte past the limit was read, whatever Content-Length says. Check a
+    /// size this way rather than after reading it all. The body is then gone: any
+    /// later read says so too.
+    pub fn readBodyUpTo(self: *Request, limit: usize) Error![]const u8 {
+        var b: c.wk_bytes = undefined;
+        if (c.wk_request_body_read_up_to(self.raw, limit, &b)) return b.ptr[0..b.len];
+        return if (std.mem.eql(u8, lastErrorKind(), "too-large")) error.TooLarge else error.Body;
+    }
+
     /// Compatibility helper: panics on failure. Use readBody to handle it.
     pub fn body(self: *Request) []const u8 {
         return self.readBody() catch @panic("request body read failed");
@@ -437,6 +468,27 @@ pub const Request = struct {
     pub fn scheme(self: *Request) []const u8 {
         return std.mem.span(c.wk_scheme(self.raw));
     }
+
+    /// Whether the request, received by the front, is a client's WebSocket upgrade,
+    /// which the front may `handOff` to an actor (ADR 0027). The node says so; a
+    /// client cannot send that header.
+    pub fn isWebSocket(self: *Request) bool {
+        return c.wk_is_websocket(self.raw);
+    }
+
+    /// Whether it is a channel's `sub` (ADR 0050): a request that the node made for
+    /// one channel of a channel socket, which the front decides on its own and may
+    /// `handOff` to an actor. `isWebSocket` is false for it: hand a `sub` off only
+    /// where you mean to.
+    pub fn isChannel(self: *Request) bool {
+        return c.wk_is_channel(self.raw);
+    }
+
+    /// Whether it is a client's handshake for a channel socket (ADR 0050), which the
+    /// front may accept with `acceptChannels`.
+    pub fn isChannelHandshake(self: *Request) bool {
+        return c.wk_is_channel_handshake(self.raw);
+    }
 };
 
 /// Who sent a request: a client (or anything that the node does not vouch for),
@@ -452,6 +504,29 @@ pub fn unavailable() Response {
 }
 
 pub const Response = c.wk_response;
+
+/// The answer that accepts a channel socket (ADR 0050): its `sub`s may name `paths`
+/// (one to eight: exact, or a prefix ending in `/*`), and each `sub` shows the front
+/// again the handshake's headers named in `keep` (at most eight). Accepting
+/// authorizes no actor: each `sub` comes to the front, which decides it. Check the
+/// session and the `Origin` here, as for any socket that a browser opens with
+/// cookies; a kept cookie must be checked again at each `sub`. A request that is no
+/// channel handshake is refused (400). A list that is too long, or no path, is a
+/// mistake of the front's: a 500, and the log says which.
+pub fn acceptChannels(req: *Request, paths: []const [*:0]const u8, keep: []const [*:0]const u8) Response {
+    return c.wk_accept_channels(req.raw, @ptrCast(paths.ptr), paths.len, @ptrCast(keep.ptr), keep.len);
+}
+
+/// The answer that hands the client's WebSocket to the actor `class`/`name` (ADR
+/// 0027): the node opens the socket on that actor of the app as an inside caller, so
+/// the class can be `internal`, and its `wsOpen` gets `path` (starting with `/`, query
+/// included). Return it only when `req.isWebSocket()`: to any other request the node
+/// passes it on as a plain 426. Check what you must (a token, the name) first: the
+/// actor trusts the path when its class is `internal`. If the actor refuses, the
+/// client gets a 403 with the actor's error. The strings are copied.
+pub fn handOff(class: [*:0]const u8, name: [*:0]const u8, path: [*:0]const u8) Response {
+    return c.wk_hand_off(class, name, path);
+}
 
 /// A text response, formatted with `std.fmt`.
 pub fn reply(status: u16, comptime fmt: []const u8, args: anytype) Response {
@@ -642,7 +717,7 @@ fn failed(err: anyerror) void {
 /// last said if it is one of its own, go to the log.
 fn logFailure(err: anyerror) void {
     switch (err) {
-        error.Sql, error.Call, error.Body, error.Fetch => std.debug.print("{s}: {s}\n", .{ @errorName(err), lastError() }),
+        error.Sql, error.Call, error.Body, error.TooLarge, error.Fetch => std.debug.print("{s}: {s}\n", .{ @errorName(err), lastError() }),
         else => std.debug.print("{s}\n", .{@errorName(err)}),
     }
 }
@@ -653,6 +728,56 @@ fn ReturnType(comptime f: anytype) type {
 
 fn isErrorUnion(comptime T: type) bool {
     return @typeInfo(T) == .error_union;
+}
+
+/// `T.fetch` as the C SDK calls it; an error that it returns is a 500 which says
+/// `failure`.
+fn exportFetch(comptime T: type, comptime failure: []const u8) void {
+    const S = struct {
+        fn hook(raw: [*c]c.wk_request) callconv(.c) Response {
+            var req = Request{
+                .raw = raw,
+                .method = std.mem.span(raw.*.method),
+                .path = std.mem.span(raw.*.path),
+            };
+            if (comptime isErrorUnion(ReturnType(T.fetch))) {
+                return T.fetch(&req) catch |e| {
+                    logFailure(e);
+                    return reply(500, failure, .{});
+                };
+            }
+            return T.fetch(&req);
+        }
+    };
+    @export(&S.hook, .{ .name = "wk_fetch" });
+}
+
+/// Exports `T`'s `pub fn fetch(req: *wk.Request) wk.Response` (or `!wk.Response`) as
+/// an app's front (ADR 0023): its stateless component, which gets every request
+/// outside `/actor/` and `/_wasmkeep/`, and calls the app's actors as an inside
+/// caller, so that their classes can be `internal`.
+///
+/// ```zig
+/// pub fn fetch(req: *wk.Request) !wk.Response {
+///     _ = req;
+///     var r = wk.call("todos/alice", "GET", "/", "") catch return wk.unavailable();
+///     defer r.deinit();
+///     return wk.reply(200, "{s}", .{r.body()});
+/// }
+///
+/// comptime {
+///     wk.front(@This());
+/// }
+/// ```
+///
+/// It is built for the front's world (examples/zig-todo-front/build.sh). Each request
+/// gets a new instance: a front has no storage, alarms or WebSockets of its own, and
+/// one that uses them does not compile. An error is a 500 which says nothing of it,
+/// and is in the log.
+pub fn front(comptime T: type) void {
+    if (comptime c.WK_IS_FRONT == 0) @compileError("a front is built with -DWK_FRONT, for the front's world: see examples/zig-todo-front/build.sh");
+    // The node's own words, as for a front that stopped.
+    exportFetch(T, "internal server error\n");
 }
 
 /// Exports the hooks `T` declares (the others keep their defaults):
@@ -683,25 +808,7 @@ pub fn actor(comptime T: type) void {
         };
         @export(&S.hook, .{ .name = "wk_alarm" });
     }
-    if (@hasDecl(T, "fetch")) {
-        const S = struct {
-            fn hook(raw: [*c]c.wk_request) callconv(.c) Response {
-                var req = Request{
-                    .raw = raw,
-                    .method = std.mem.span(raw.*.method),
-                    .path = std.mem.span(raw.*.path),
-                };
-                if (comptime isErrorUnion(ReturnType(T.fetch))) {
-                    return T.fetch(&req) catch |e| {
-                        logFailure(e);
-                        return reply(500, "actor error\n", .{});
-                    };
-                }
-                return T.fetch(&req);
-            }
-        };
-        @export(&S.hook, .{ .name = "wk_fetch" });
-    }
+    if (@hasDecl(T, "fetch")) exportFetch(T, "actor error\n");
     if (@hasDecl(T, "wsOpen")) {
         const S = struct {
             fn hook(conn: u64, path: [*c]const u8) callconv(.c) bool {

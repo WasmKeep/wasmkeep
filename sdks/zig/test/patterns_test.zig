@@ -98,13 +98,44 @@ test "a room that refuses gives its status" {
     try std.testing.expectEqualStrings("room/lobby", address());
 }
 
+extern var fake_upgrade: ?[*:0]const u8;
+extern var fake_header: [512]u8;
+
+test "a front asks what a request opens, and answers" {
+    defer fake_upgrade = null;
+    var raw = std.mem.zeroes(wk.c.wk_request);
+    var req = wk.Request{ .raw = &raw, .method = "GET", .path = "/" };
+    for ([_]?[*:0]const u8{ null, "websocket", "channel", "channels" }, 0..) |mark, i| {
+        fake_upgrade = mark;
+        try std.testing.expectEqual(i == 1, req.isWebSocket());
+        try std.testing.expectEqual(i == 2, req.isChannel());
+        try std.testing.expectEqual(i == 3, req.isChannelHandshake());
+        const accepted = wk.acceptChannels(&req, &.{ "/a/*", "/b" }, &.{ "cookie", "x-tenant" });
+        try std.testing.expectEqual(@as(u16, if (i == 3) 200 else 400), accepted.status);
+    }
+    try std.testing.expectEqualStrings("x-wasmkeep-channels-keep: cookie, x-tenant", std.mem.sliceTo(&fake_header, 0));
+    try std.testing.expectEqual(@as(u16, 426), wk.handOff("room", "a b", "/ws").status);
+    try std.testing.expectEqualStrings("x-wasmkeep-handoff-path: /ws", std.mem.sliceTo(&fake_header, 0));
+}
+
+test "a join that cannot be made says why" {
+    fake_calls = 0;
+    const lobby = wk.room.Client.init("room/lobby");
+    try std.testing.expectError(error.Call, lobby.join("directory/bg:lobby", "", null));
+    try std.testing.expectEqual(@as(c_int, 0), fake_calls);
+    try std.testing.expectError(error.Refused, lobby.join("directory/bg:lobby", "alice", .{ .e = 1, .n = 2 }));
+    try std.testing.expectEqualStrings("join lookup answered 404", wk.room.lastError());
+    // The lookup and the poke, and the lookup once more.
+    try std.testing.expectEqual(@as(c_int, 3), fake_calls);
+}
+
 test "every declaration compiles" {
     inline for (.{
         wk.directory,        wk.directory.Entry, wk.directory.Map,    wk.directory.Client,
         wk.aggregate,        wk.aggregate.Page,  wk.aggregate.Client, wk.shard,
-        wk.shard.AutoStatus, wk.shard.Status,    wk.shard.Answer,     wk.shard.Operator, wk.shard.Admin,
-        wk.kv.MapClient,     wk.room,            wk.room.Client,      wk.room.History,
-        wk.room.Json,        wk.room.Publish,
+        wk.shard.AutoStatus, wk.shard.Status,    wk.shard.Answer,     wk.shard.Operator,
+        wk.shard.Admin,      wk.kv.MapClient,    wk.room,             wk.room.Client,
+        wk.room.History,     wk.room.Json,       wk.room.Publish,
     }) |T| std.testing.refAllDecls(T);
 }
 

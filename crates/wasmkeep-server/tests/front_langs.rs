@@ -234,7 +234,7 @@ async fn script(lang: &str, front: &[u8]) {
     ));
     let mut asked = Asked {
         addr,
-        database: !["Python", "Go", "standard Go"].contains(&lang),
+        database: lang.starts_with("Rust") || lang.starts_with("TypeScript"),
         faults: Vec::new(),
     };
     requests(&mut asked, &log).await;
@@ -485,6 +485,22 @@ async fn a_front_in_standard_go() {
         return;
     };
     script("standard Go", &wasm).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_in_c() {
+    let Some(wasm) = built("c-front/c_front.wasm") else {
+        return;
+    };
+    script("C", &wasm).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_in_zig() {
+    let Some(wasm) = built("zig-front/zig_front.wasm") else {
+        return;
+    };
+    script("Zig", &wasm).await;
 }
 
 /// A component that `file` of `tests/guests/` was built to.

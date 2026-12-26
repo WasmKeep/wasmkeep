@@ -108,21 +108,23 @@ Each SDK has the version of the server it is released with
 (the `front` module of `wasmkeep-sdk`, without its default `actor`
 feature), TypeScript (`@wasmkeep/sdk/front`, `wasmkeep-ts build
 --world front`), Python (`wasmkeep.Front`, `python -m wasmkeep build APP
---world front`) and Go (`wasmkeep.ServeFront`), with the `caller`, `host`, `scheme` and `unavailable`
+--world front`), Go (`wasmkeep.ServeFront`), C (`wasmkeep_front.h`) and Zig (`wk.front`), with the `caller`, `host`, `scheme` and `unavailable`
 helpers; see the [Rust](../crates/wasmkeep-sdk/README.md#writing-a-front),
 [TypeScript](../sdks/typescript/README.md#writing-a-front),
-[Python](../sdks/python/README.md#writing-a-front) and
-[Go](../sdks/go/README.md#writing-a-front) READMEs,
+[Python](../sdks/python/README.md#writing-a-front),
+[Go](../sdks/go/README.md#writing-a-front),
+[C](../sdks/c/README.md#writing-a-front) and
+[Zig](../sdks/zig/README.md#writing-a-front) READMEs,
 [`examples/todo-front`](../examples/todo-front), and
-[which language to take](#which-language-for-a-front). C, Zig, D and
-MoonBit build actors only; their front targets come later. Any plain
+[which language to take](#which-language-for-a-front). D and
+MoonBit build actors only. Any plain
 `wasi:http` component is a front too, without the SDK.
 
 **Several calls at once** (`calls.call-many`,
 [ADR 0025](adr/0025-calling-several-actors-at-once.md)): Rust
 (`calls::call_many`), TypeScript (`actors.callMany`), Python
-(`actors.call_many`) and Go (`wasmkeep.CallMany`), from actors and fronts; C
-(`wk_call_many`) and Zig (`wk.callMany`), from actors. D and MoonBit call
+(`actors.call_many`), Go (`wasmkeep.CallMany`), C
+(`wk_call_many`) and Zig (`wk.callMany`), from actors and fronts. D and MoonBit call
 one actor at a time.
 
 **Typed actor clients and structured errors**: TypeScript
@@ -246,7 +248,7 @@ Among them:
   MoonBit.
 - The client of a [big room](designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
   publishes and reads the history with the same bytes and errors. Not in D and MoonBit; the front that
-  lets browsers join is in Rust, TypeScript, Python or Go.
+  lets browsers join is in any of them.
 - Who sent a request is the app's front, another actor by its address, or outside. What a client says of
   itself in the caller's header never counts: the node takes it away, and a value the node would not send
   is outside. Not in D and MoonBit.
@@ -287,8 +289,8 @@ and Goose.
 
 ## Which language for a front
 
-A front ([concepts](concepts.md#the-front)) can be written in Rust, TypeScript, Go
-or Python, and calls actors in any language. Each request gets a new instance of it,
+A front ([concepts](concepts.md#the-front)) can be written in Rust, TypeScript, Python,
+Go, C or Zig, and calls actors in any language. Each request gets a new instance of it,
 so what a language needs to start is paid on **every** request, where an actor pays
 it once and stays:
 
@@ -305,7 +307,7 @@ work too ([the file](../bench/results/2026-12-26-461118d0-fronts.csv),
 [how to run it](../bench/README.md)). A second run was within a third of these.
 TinyGo is not measured yet.
 
-- **Rust** for a busy front: what it takes to start cannot be seen.
+- **Rust**, **C** or **Zig** for a busy front: what it takes to start cannot be seen.
 - **TypeScript** on QuickJS, or **Go**, for most: some two thousand requests a second
   for each core, by the CPU alone. TypeScript has a smaller start here, and Go is
   faster once it computes something.
@@ -316,8 +318,9 @@ TinyGo is not measured yet.
 A front mostly routes and checks who asks, so it is short, and it is easy to write
 again in another language: the actors and their data stay. The same todo app's
 front is there [in Rust](../examples/todo-front/front),
-[in TypeScript](../examples/ts-todo-front), [in Go](../examples/go-todo-front)
-and [in Python](../examples/py-todo-front).
+[in TypeScript](../examples/ts-todo-front), [in Python](../examples/py-todo-front),
+[in Go](../examples/go-todo-front), [in C](../examples/c-todo-front) and
+[in Zig](../examples/zig-todo-front).
 
 ## Component sizes
 

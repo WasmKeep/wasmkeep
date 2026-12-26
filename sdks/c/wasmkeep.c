@@ -47,6 +47,7 @@ static actor_string_t str(const char *s) {
   return out;
 }
 
+#ifndef WK_FRONT
 static wasmkeep_actor_storage_list_value_t to_params(const wk_value *params, size_t n) {
   wasmkeep_actor_storage_list_value_t list = {NULL, n};
   if (n == 0) return list;
@@ -192,6 +193,8 @@ bool wk_flush(void) {
   sql_failed(&err);
   return false;
 }
+
+#endif /* WK_FRONT */
 
 static char *dup_str(const actor_string_t *s) {
   char *out = malloc(s->len + 1);
@@ -708,6 +711,7 @@ bool wk_blobs_link_upload(wk_bytes key, uint64_t size, wk_bytes content_type, ui
   return true;
 }
 
+#ifndef WK_FRONT
 /* -------------------------------------------------------------- alarms */
 
 void wk_alarm_set(int64_t at_ms) { wasmkeep_actor_alarms_set_alarm(at_ms < 0 ? 0 : (uint64_t)at_ms); }
@@ -772,6 +776,8 @@ size_t wk_connections(uint64_t *out, size_t max) {
   actor_list_u64_free(&conns);
   return n;
 }
+
+#endif /* WK_FRONT */
 
 /* --------------------------------------------------------- actor calls */
 
@@ -946,7 +952,12 @@ static bool body_completed(wasi_http_types_own_future_trailers_t trailers) {
   return ok;
 }
 
-bool wk_request_body_read(wk_request *req, wk_bytes *out) {
+/* The kind of a body that is longer than it may be. */
+static const char TOO_LARGE[] = "request body too large";
+
+bool wk_request_body_read(wk_request *req, wk_bytes *out) { return wk_request_body_read_up_to(req, SIZE_MAX - 1, out); }
+
+bool wk_request_body_read_up_to(wk_request *req, size_t limit, wk_bytes *out) {
   request_state *st = req->raw_;
   *out = (wk_bytes){0};
   if (!st->body_read) {
@@ -957,9 +968,15 @@ bool wk_request_body_read(wk_request *req, wk_bytes *out) {
       wasi_http_types_own_input_stream_t stream;
       if (wasi_http_types_method_incoming_body_stream(wasi_http_types_borrow_incoming_body(body), &stream)) {
         for (;;) {
+          if (st->body_len > limit) {
+            st->body_error = TOO_LARGE;
+            break;
+          }
+          /* One byte past the limit says that it is longer. */
+          size_t left = limit - st->body_len, most = left < 65536 ? left + 1 : 65536;
           actor_list_u8_t chunk;
           wasi_io_streams_stream_error_t err;
-          if (!wasi_io_streams_method_input_stream_blocking_read(wasi_io_streams_borrow_input_stream(stream), 65536,
+          if (!wasi_io_streams_method_input_stream_blocking_read(wasi_io_streams_borrow_input_stream(stream), most,
                                                                  &chunk, &err)) {
             if (err.tag != WASI_IO_STREAMS_STREAM_ERROR_CLOSED)
               st->body_error = "request body read failed";
@@ -967,7 +984,7 @@ bool wk_request_body_read(wk_request *req, wk_bytes *out) {
             break;
           }
           if (chunk.len > SIZE_MAX - st->body_len - 1) {
-            st->body_error = "request body too large";
+            st->body_error = TOO_LARGE;
             actor_list_u8_free(&chunk);
             break;
           }
@@ -1002,7 +1019,11 @@ bool wk_request_body_read(wk_request *req, wk_bytes *out) {
     free(st->body);
     st->body = NULL;
     st->body_len = 0;
-    set_error("body", (const uint8_t *)st->body_error, strlen(st->body_error));
+    fail_with(st->body_error == TOO_LARGE ? "too-large" : "body", st->body_error);
+    return false;
+  }
+  if (st->body_len > limit) {
+    fail_with("too-large", TOO_LARGE);
     return false;
   }
   *out = (wk_bytes){st->body ? st->body : "", st->body_len};
@@ -1238,6 +1259,7 @@ void exports_wasi_http_incoming_handler_handle(exports_wasi_http_incoming_handle
 
 /* --------------------------------------------------------------- hooks */
 
+#ifndef WK_FRONT
 static const char *failure;
 
 void wk_fail(const char *message) { failure = message ? message : "failed"; }
@@ -1251,10 +1273,12 @@ static bool finish(actor_string_t *err) {
 
 WK_WEAK void wk_init(void) {}
 WK_WEAK void wk_alarm(void) {}
+#endif /* WK_FRONT */
 WK_WEAK wk_response wk_fetch(wk_request *req) {
   (void)req;
   return wk_reply_static(404, NULL, "no fetch handler\n", strlen("no fetch handler\n"));
 }
+#ifndef WK_FRONT
 /* NULL when the actor does not define them. */
 WK_WEAK bool wk_ws_open(uint64_t conn, const char *path);
 WK_WEAK void wk_ws_message(uint64_t conn, wk_bytes data, bool binary);
@@ -1299,6 +1323,8 @@ void exports_actor_on_websocket_close(uint64_t conn, uint16_t code, actor_string
   free(r);
   actor_string_free(reason);
 }
+
+#endif /* WK_FRONT */
 
 /* ------------------------------------------------------ outbound HTTP */
 

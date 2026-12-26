@@ -6,8 +6,8 @@
 # writes OUT/wasmkeep-c-sdk-LABEL.tar.gz and OUT/wasmkeep-zig-sdk-LABEL.tar.gz
 # (LABEL: the version, or the release workflow's dev label; REF: the commit
 # or tag the READMEs link to, by default HEAD's commit). Each holds the SDK's
-# sources, the bindings `wit-bindgen c` generates for the `actor` world (so
-# a user needs no wit-bindgen), that WIT, a README (sdks/c/archive,
+# sources, the bindings `wit-bindgen c` generates for the `actor` world and
+# for a front's (so a user needs no wit-bindgen), that WIT, a README (sdks/c/archive,
 # sdks/zig/archive) whose links are absolute, LICENSE and the SDK's NOTICE;
 # the Zig archive also holds scripts/componentize-core.sh (the C archive
 # links a component directly with wasi-sdk's wasm32-wasip2 target and needs
@@ -17,7 +17,8 @@
 # into an empty directory outside the repository, with only the counter
 # example's source beside it, it runs the README's build block as written,
 # with a wit-bindgen on PATH that fails, and checks that the component is
-# valid and exports the actor world's hooks. That needs wasi-sdk 25 or later
+# valid and exports the actor world's hooks; then the block for a front, with the
+# todo app's. That needs wasi-sdk 25 or later
 # ($WASI_SDK; scripts/install-wasi-sdk.sh), clang with wasi-libc for the Zig
 # archive's C part, Zig 0.17 ($ZIG), wasm-tools, curl and tar.
 set -euo pipefail
@@ -51,14 +52,16 @@ readme() {
     echo "$1: a placeholder left, or a link that is not absolute" >&2; exit 1
   fi
 }
-# The C SDK's sources into directory $1, and its bindings into $1/gen.
+# The C SDK's sources into directory $1, and its bindings into $1/gen, a front's into
+# $1/gen-front.
 c_files() {
-  mkdir -p "$1/gen"
+  mkdir -p "$1/gen" "$1/gen-front"
   # Every source of the SDK: a new file is in the archive without a list
   # to keep (its tests and the archive's README are in subdirectories).
   install -m 0644 sdks/c/*.h sdks/c/*.c "$1/"
   wit-bindgen c "$wit" --world actor --out-dir "$1/gen" >/dev/null
-  chmod 0644 "$1"/gen/*
+  wit-bindgen c "$wit" --world front --rename-world actor --out-dir "$1/gen-front" >/dev/null
+  chmod 0644 "$1"/gen/* "$1"/gen-front/*
 }
 common() { # directory; "adapter" also installs the componentize script
   cp -r "$wit" "$1/wit"
@@ -94,27 +97,32 @@ pack "$zig"
 
 [ "${CHECK:-1}" = 0 ] && exit 0
 
-# The README's build: its first ```bash block, run as written from the
-# directory that holds the extracted archive and the app.
-try() { # archive, example source, app file name
-  local dir="$work/try-$1" block
+# The README's build of an actor, its first ```bash block, or of a front, the second:
+# run as written from the directory that holds the extracted archive and the app.
+try() { # archive, example source, app file name, block, component, what it exports
+  local dir="$work/try-$1-$4" block
   mkdir -p "$dir/no-wit-bindgen"
   printf '#!/bin/sh\necho "wit-bindgen called: the archive should not need it" >&2\nexit 1\n' \
     > "$dir/no-wit-bindgen/wit-bindgen"
   chmod +x "$dir/no-wit-bindgen/wit-bindgen"
   tar -xzf "$out/$1.tar.gz" -C "$dir"
   cp "$2" "$dir/$3"
-  block=$(awk '/^```bash$/ { on = 1; next } on && /^```$/ { exit } on' "$dir/$1/README.md")
-  [ -n "$block" ] || { echo "$1/README.md: no bash block" >&2; exit 1; }
+  block=$(awk -v n="$4" '/^```bash$/ { on = ++i == n; next } on && /^```$/ { exit } on' "$dir/$1/README.md")
+  [ -n "$block" ] || { echo "$1/README.md: no bash block $4" >&2; exit 1; }
   (cd "$dir" && PATH="$dir/no-wit-bindgen:$PATH" bash -euo pipefail -c "$block")
-  wasm-tools validate "$dir/actor.wasm"
+  wasm-tools validate "$dir/$5"
   # The adapter imports WASI interfaces beyond the world (the host links
   # them inert), so check the exports rather than `component targets`.
-  wasm-tools component wit "$dir/actor.wasm" > "$dir/actor.wit"
-  grep -q 'export on-init: func' "$dir/actor.wit" && grep -q 'export wasi:http/incoming-handler@' "$dir/actor.wit" \
-    || { echo "$1: the component does not export the actor world" >&2; exit 1; }
-  python3 -I scripts/check-call-stack.py "$dir/actor.wasm"
-  echo "built $(wc -c < "$dir/actor.wasm") bytes from $1.tar.gz"
+  wasm-tools component wit "$dir/$5" > "$dir/built.wit"
+  grep -q "$6" "$dir/built.wit" && grep -q 'export wasi:http/incoming-handler@' "$dir/built.wit" \
+    || { echo "$1: $5 is not of its world" >&2; exit 1; }
+  if [ "$4" = 2 ] && grep -qE 'wasmkeep:actor/(storage|alarms|websockets)@' "$dir/built.wit"; then
+    echo "$1: $5 imports what a front has not" >&2; exit 1
+  fi
+  python3 -I scripts/check-call-stack.py "$dir/$5"
+  echo "built $(wc -c < "$dir/$5") bytes from $1.tar.gz"
 }
-try "$c" examples/c-counter/counter.c app.c
-try "$zig" examples/zig-counter/counter.zig app.zig
+try "$c" examples/c-counter/counter.c app.c 1 actor.wasm 'export on-init: func'
+try "$c" examples/c-todo-front/front.c front.c 2 front.wasm 'import wasmkeep:actor/actors@'
+try "$zig" examples/zig-counter/counter.zig app.zig 1 actor.wasm 'export on-init: func'
+try "$zig" examples/zig-todo-front/front.zig front.zig 2 front.wasm 'import wasmkeep:actor/actors@'

@@ -11,7 +11,8 @@ In this directory:
 
 - `zig/`: the SDK (`wasmkeep.zig`, with `blobs.zig`, `pg.zig`, `mysql.zig`, `redis.zig`, `nats.zig`, `kv.zig`, `queue.zig`,
   `workflow.zig`, `directory.zig`, `aggregate.zig`, `shard.zig` and `room.zig`); `version` in `wasmkeep.zig` is `"@SDK_VERSION@"`.
-- `c/`: the C SDK it wraps, and `c/gen/`, the generated bindings.
+- `c/`: the C SDK it wraps, and `c/gen/`, the generated bindings (`c/gen-front/`: those of a
+  front).
 - `wit/`: the WIT they were generated from.
 - `scripts/componentize-core.sh`: turns the core module Zig writes into a
   component, with the WASI 0.1 adapter of the Wasmtime version WasmKeep
@@ -48,6 +49,28 @@ $ZIG build-exe -target wasm32-wasi -fno-entry -mexec-model=reactor -rdynamic -O 
 
 Then serve it with a `wasmkeep` binary of the same version:
 `wasmkeep serve --actor hits=actor.wasm`.
+
+## A front
+
+An app's [front](https://github.com/WasmKeep/wasmkeep/blob/@REF@/sdks/zig/README.md#writing-a-front),
+in `front.zig`, is built with its own bindings, `-DWK_FRONT` and `wasmkeep_front.c`:
+
+```bash
+SDK=wasmkeep-zig-sdk-@VERSION@
+ZIG=${ZIG:-zig}
+mkdir -p gen
+$ZIG translate-c -target wasm32-wasi -lc -DWK_FRONT -I "$SDK/c/gen-front" -I "$SDK/c" "$SDK/c/wasmkeep.h" > gen/wasmkeep_c.zig
+$ZIG build-exe -target wasm32-wasi -fno-entry -mexec-model=reactor -rdynamic -O ReleaseSmall --stack 1048576 \
+  -lc -DWK_FRONT -I "$SDK/c/gen-front" -I "$SDK/c" \
+  "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_front.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" \
+  "$SDK/c/wasmkeep_patterns.c" "$SDK/c/wasmkeep_connect.c" \
+  "$SDK/c/gen-front/actor.c" "$SDK/c/gen-front/actor_component_type.o" \
+  --dep wasmkeep -Mroot=front.zig \
+  --dep wasmkeep_c -Mwasmkeep="$SDK/zig/wasmkeep.zig" \
+  -Mwasmkeep_c=gen/wasmkeep_c.zig \
+  -femit-bin=gen/core.wasm
+"$SDK/scripts/componentize-core.sh" gen/core.wasm front.wasm
+```
 
 ## Next
 

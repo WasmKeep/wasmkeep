@@ -108,6 +108,8 @@ bool wk_directory_entries(const wk_directory *d, wk_directory_map *out, wk_direc
 /* The entry p falls in, as a map of that one entry whose version is the
  * map's. Free *out. */
 bool wk_directory_lookup(const wk_directory *d, uint64_t p, wk_directory_map *out, wk_directory_error *err);
+/* Reads a lookup's answer, as wk_directory_lookup gives it; false if it is none. */
+bool wk_directory_decode_lookup_reply(const void *body, size_t len, wk_directory_map *out);
 
 /* ------------------------------------------------------------------- room */
 
@@ -151,6 +153,8 @@ typedef struct wk_room {
   const char *address, *pusher;
 } wk_room;
 wk_room wk_room_client(const char *address);
+/* The address of its pusher, wherever it comes from. Free it. */
+char *wk_room_pusher(const wk_room *room);
 
 /* A message to publish: UTF-8, at most 64 KiB, and an id of at most 64 bytes. A
  * room that still holds a message with this id keeps that one, and answers its
@@ -800,5 +804,8 @@ bool wk_map_operator_clear_aside(const wk_map_operator *o, uint64_t highest, uin
 #ifdef __cplusplus
 }
 #endif
+
+/* A front (ADR 0023): wasmkeep_front.c, in the build only of a front. */
+#include "wasmkeep_front.h"
 
 #endif

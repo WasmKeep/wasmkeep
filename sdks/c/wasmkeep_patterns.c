@@ -190,6 +190,15 @@ static bool call(const char *address, const char *method, const char *path, cons
   return wk_call_known(address, method, path, headers, count, body ? body : "", body ? len : 0, out, failure, size);
 }
 
+/* An answer's body without the space around it, as an error's text has it. */
+static wk_bytes bare(wk_bytes body) {
+  const char *p = body.ptr;
+  size_t n = body.len;
+  while (n && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++, n--;
+  while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
+  return (wk_bytes){p, n};
+}
+
 /* ----------------------------------------------------------- directory */
 
 uint64_t wk_directory_point(wk_bytes key) {
@@ -345,6 +354,23 @@ bool wk_directory_entries(const wk_directory *d, wk_directory_map *out, wk_direc
   return ok;
 }
 
+bool wk_directory_decode_lookup_reply(const void *body, size_t len, wk_directory_map *out) {
+  memset(out, 0, sizeof *out);
+  void *mem = NULL;
+  rd r = rd_of(body, len, &mem);
+  wk_directory_entry *e = mem_alloc(&mem, sizeof *e);
+  uint64_t version = rd_num(&r);
+  if (r.bad || !read_entry(&r, e) || !wk_reader_empty(&r.r)) {
+    mem_free(&mem);
+    return false;
+  }
+  out->version = version;
+  out->entries = e;
+  out->count = 1;
+  out->mem_ = mem;
+  return true;
+}
+
 bool wk_directory_lookup(const wk_directory *d, uint64_t p, wk_directory_map *out, wk_directory_error *err) {
   memset(out, 0, sizeof *out);
   wk_writer w = {0};
@@ -353,22 +379,10 @@ bool wk_directory_lookup(const wk_directory *d, uint64_t p, wk_directory_map *ou
   bool ok = directory_do(d, "lookup", w.ptr, w.len, &r, err);
   free(w.ptr);
   if (!ok) return false;
-  void *mem = NULL;
-  rd rr = rd_of(r.body.ptr, r.body.len, &mem);
-  wk_directory_entry *e = mem_alloc(&mem, sizeof *e);
-  uint64_t version = rd_num(&rr);
-  ok = !rr.bad && read_entry(&rr, e) && wk_reader_empty(&rr.r);
+  ok = wk_directory_decode_lookup_reply(r.body.ptr, r.body.len, out);
   wk_call_response_free(&r);
-  if (!ok) {
-    mem_free(&mem);
-    directory_fail(err, 400, 0, INVALID_DIRECTORY);
-    return false;
-  }
-  out->version = version;
-  out->entries = e;
-  out->count = 1;
-  out->mem_ = mem;
-  return true;
+  if (!ok) directory_fail(err, 400, 0, INVALID_DIRECTORY);
+  return ok;
 }
 
 /* ----------------------------------------------------------- aggregate */
@@ -513,7 +527,8 @@ static bool agg_attempt(const char *address, const char *op, const void *body, s
   bool unknown = wk_outcome_unknown(r);
   uint16_t status = r->status;
   if (status == 200 || status == 204) return true;
-  lossy(text, sizeof text, r->body.ptr, r->body.len);
+  wk_bytes said = bare(r->body);
+  lossy(text, sizeof text, said.ptr, said.len);
   wk_call_response_free(r);
   char message[600];
   switch (status) {
@@ -745,6 +760,7 @@ static bool shard_invalid(wk_shard_error *err) {
 }
 
 void wk_shard_answer_error(uint16_t status, wk_bytes body, wk_shard_error *err) {
+  body = bare(body);
   char text[512];
   lossy(text, sizeof text, body.ptr, body.len);
   wk_shard_error_kind kind = WK_SHARD_CALL;
@@ -1144,12 +1160,9 @@ static void kv_convert(wk_kv_error *err, const wk_shard_error *e) {
 static void kv_bad_reply(wk_kv_error *err) { kv_fail(err, WK_KV_REFUSED, 200, "shard answered 200: malformed reply from shard"); }
 
 static void kv_refused(wk_kv_error *err, uint16_t status, wk_bytes body) {
-  const char *p = body.ptr;
-  size_t n = body.len;
-  while (n && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++, n--;
-  while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
+  body = bare(body);
   char text[512], message[600];
-  lossy(text, sizeof text, p, n);
+  lossy(text, sizeof text, body.ptr, body.len);
   snprintf(message, sizeof message, "shard answered %u: %s", (unsigned)status, text);
   kv_fail(err, WK_KV_REFUSED, status, message);
 }
@@ -2291,6 +2304,12 @@ wk_room wk_room_client(const char *address) {
   return r;
 }
 
+char *wk_room_pusher(const wk_room *room) {
+  const char *slash = strchr(room->address, '/');
+  return format("%s%s", room->pusher ? "" : "pusher/",
+                room->pusher ? room->pusher : slash ? slash + 1 : room->address);
+}
+
 static bool room_fail(wk_room_error *err, uint16_t status, bool called, const char *message) {
   if (!err) return false;
   err->status = status;
@@ -2341,9 +2360,7 @@ static void put_after(wk_writer *w, const wk_room_position *after) {
 /* The pusher went idle and asks for a poke (ADR 0040, section 13). One that
  * fails three times is ignored: its own alarm (at most 60 s) covers it. */
 static void room_poke(const wk_room *room) {
-  const char *slash = strchr(room->address, '/');
-  char *pusher = format("%s%s", room->pusher ? "" : "pusher/",
-                        room->pusher ? room->pusher : slash ? slash + 1 : room->address);
+  char *pusher = wk_room_pusher(room);
   wk_writer w = {0};
   wk_write_u64(&w, 1);
   bool done = false;

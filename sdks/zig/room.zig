@@ -15,7 +15,13 @@
 //! for (0..page.len()) |i| _ = page.at(i).body;
 //! ```
 //!
-//! A browser joins through a front, which is Rust or TypeScript.
+//! A browser joins through a front, which hands its WebSocket to the edge that has
+//! the client:
+//!
+//! ```zig
+//! // Authorize the client first.
+//! if (req.isWebSocket()) return lobby.join("directory/bg:lobby", client, null);
+//! ```
 const std = @import("std");
 const c = @import("wasmkeep_c");
 
@@ -23,7 +29,8 @@ const c = @import("wasmkeep_c");
 /// - `Refused`: the room's status is not 200 (400: an invalid request; 503: it
 ///   could not);
 /// - `Invalid`: its answer is not one this SDK can read;
-/// - `Call`: the call got no answer. What was published may be there.
+/// - `Call`: the call got no answer (what was published may be there), or `join`
+///   cannot be made as it was asked.
 pub const Error = error{ Refused, Invalid, Call };
 
 var last: c.wk_room_error = .{};
@@ -159,6 +166,19 @@ pub const Client = struct {
     pub fn withPusher(self: Client, pusher: [*:0]const u8) Client {
         var out = self;
         out.raw.pusher = pusher;
+        return out;
+    }
+
+    /// The answer that hands `client`'s WebSocket to the edge of the room that has it:
+    /// return it from a front, to a request that `isWebSocket`. `directory` is the
+    /// address of the room's directory, and `after` the browser's last position.
+    /// Authorize the client first, and give it a name. A room that nobody opened
+    /// before is made on its pusher's alarm, so a first join can fail until that ran;
+    /// the reconnecting client tries again.
+    pub fn join(self: *const Client, directory: [*:0]const u8, client: [*:0]const u8, after: ?Position) Error!c.wk_response {
+        const position = after orelse std.mem.zeroes(Position);
+        var out: c.wk_response = undefined;
+        if (!c.wk_room_join(&self.raw, directory, client, if (after == null) null else &position, &out, &last)) return failed();
         return out;
     }
 

@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <strings.h>
 
+#include "wasmkeep_front.h"
 #include "wasmkeep_wire.h"
 
 static int failures, checks;
@@ -259,19 +260,28 @@ bool wk_call_response_header(const wk_call_response *r, size_t i, wk_bytes *name
 }
 
 /* wasmkeep_kv.c's delivery handler links against these; unused here. */
+static const char *upgrade_header; /* what a request says of its upgrade */
 const char *wk_request_header(wk_request *req, const char *name) {
-  (void)req, (void)name;
-  return NULL;
+  (void)req;
+  return strcmp(name, "x-wasmkeep-upgrade") == 0 ? upgrade_header : NULL;
+}
+/* The headers of the last response that was made, as front-vectors.txt writes them. */
+static char response_headers[2048];
+void wk_response_header_n(wk_response *r, const char *name, const char *value, size_t len) {
+  (void)r;
+  cat(response_headers, sizeof response_headers, "%s%s: %.*s", *response_headers ? " ;; " : "", name, (int)len, value);
 }
 wk_bytes wk_request_body(wk_request *req) {
   (void)req;
   return wk_bytes_of(NULL, 0);
 }
 wk_response wk_reply_static(uint16_t status, const char *content_type, const void *body, size_t len) {
-  (void)content_type, (void)body, (void)len;
+  (void)content_type;
   wk_response r;
   memset(&r, 0, sizeof r);
   r.status = status;
+  r.body = wk_bytes_of(body, len);
+  *response_headers = 0;
   return r;
 }
 wk_response wk_reply_copy(uint16_t status, const char *content_type, const void *body, size_t len) {
@@ -2357,7 +2367,154 @@ static void test_request_vectors(void) {
   lines_free(&l);
 }
 
+/* ------------------------------------------------------------- a front */
+
+/* The next field of a vector's line, NUL-terminated in it. */
+static char *field(char **at) {
+  char *f = *at, *end = strchr(f, '|');
+  *at = end ? end + 1 : f + strlen(f);
+  if (end) *end = 0;
+  return f;
+}
+
+/* `words`, separated by spaces, in out; how many. */
+static size_t words(char *of, const char **out) {
+  size_t n = 0;
+  for (char *w = strtok(of, " "); w; w = strtok(NULL, " ")) out[n++] = w;
+  return n;
+}
+
+static void said(const wk_response *r, char *out, size_t size) {
+  size_t len = r->body.len;
+  while (len && r->body.ptr[len - 1] == '\n') len--;
+  snprintf(out, size, "%u|%s|%.*s", (unsigned)r->status, response_headers, (int)len, r->body.ptr);
+  /* A mistake of the front's own. */
+  if (r->status == 500) snprintf(out, size, "an error");
+}
+
+/* The value of the first header named x-wasmkeep-upgrade, in any case. */
+static const char *upgrade_of(char *headers) {
+  for (char *h = headers; h && *h; h = strstr(h, " ;; ") ? strstr(h, " ;; ") + 4 : NULL) {
+    if (strncasecmp(h, "x-wasmkeep-upgrade: ", 20) != 0) continue;
+    char *end = strstr(h, " ;; ");
+    if (end) *end = 0;
+    return h + 20;
+  }
+  return NULL;
+}
+
+static void test_front_vectors(void) {
+  lines l = vectors("front-vectors.txt");
+  CHECK(l.count > 30);
+  for (size_t i = 0; i < l.count; i++) {
+    char *at = strdup(l.at[i]), *whole = at, got[4096] = "";
+    char *what = field(&at), *first = field(&at);
+    if (strcmp(what, "upgrade") == 0) {
+      upgrade_header = upgrade_of(first);
+      bool plain = wk_is_websocket(NULL), many = wk_is_channel_handshake(NULL), one = wk_is_channel(NULL);
+      CHECK_LINE(plain + many + one <= 1, l.at[i]);
+      snprintf(got, sizeof got, "%s", plain ? "websocket" : many ? "channels" : one ? "channel" : "-");
+    } else if (strcmp(what, "hand-off") == 0) {
+      char *name = field(&at), *path = field(&at);
+      wk_response r = wk_hand_off(first, name, path);
+      said(&r, got, sizeof got);
+    } else if (strcmp(what, "accept") == 0) {
+      const char *paths[16], *keep[16];
+      size_t path_count = words(field(&at), paths), keep_count = words(field(&at), keep);
+      upgrade_header = upgrade_of(first);
+      wk_response r = wk_accept_channels(NULL, paths, path_count, keep, keep_count);
+      said(&r, got, sizeof got);
+    } else {
+      CHECK_STR(what, "join", l.at[i]);
+      char *target = field(&at), *position = field(&at);
+      wk_room_position after;
+      bool has = sscanf(position, "%" SCNu64 " %" SCNu64, &after.e, &after.n) == 2;
+      wk_response r;
+      wk_room_error err;
+      if (wk_room_joined(first, target, has ? &after : NULL, &r, &err)) {
+        for (char *h = response_headers; h && *h; h = strstr(h, " ;; ") ? strstr(h, " ;; ") + 4 : NULL) {
+          char *value = strstr(h, ": ") + 2, *end = strstr(h, " ;; ");
+          cat(got, sizeof got, "%s%.*s", *got ? " " : "", (int)(end ? end - value : (long)strlen(value)), value);
+        }
+      } else {
+        snprintf(got, sizeof got, "an error");
+      }
+    }
+    CHECK_STR(got, at, l.at[i]);
+    free(whole);
+  }
+  upgrade_header = NULL;
+  free(l.at);
+  free(l.buf);
+}
+
+/* How the directory answers a join: the first time, and after. */
+typedef struct join_case {
+  uint16_t first, then;
+  const char *failure;
+  bool cut;
+} join_case;
+
+static void join_answer(int index, const call_seen *c, reply *r) {
+  const join_case *k = fake.ctx;
+  if (strcmp(c->address, "directory/bg:lobby") != 0) return;
+  uint16_t status = index ? k->then : k->first;
+  if (!status) {
+    r->fail = true, r->fail_kind = "failed", r->fail_message = k->failure;
+    return;
+  }
+  r->status = status;
+  if (status != 200) return;
+  wk_write_u64(&r->body, 3);
+  wk_write_u64(&r->body, 0), wk_write_u64(&r->body, 0), wk_write_u64(&r->body, 0);
+  wk_write_bytes(&r->body, "edge/lobby.e1", 13);
+  wk_write_u64(&r->body, 2);
+  wk_write_bytes(&r->body, "", 0);
+  if (k->cut) r->body.len -= 4;
+}
+
+static void test_join(void) {
+  wk_room room = wk_room_client("room/lobby");
+  wk_room_position after = {3, 41};
+  wk_response out;
+  wk_room_error err;
+  join_case found = {200, 0, NULL, false}, late = {404, 200, NULL, false};
+  fake_reset(join_answer, &found);
+  CHECK(wk_room_join(&room, "directory/bg:lobby", "alice", &after, &out, &err) && out.status == 426);
+  CHECK(strstr(response_headers, "/?c=alice&p=3507d047a67c08f4&e=3&n=41") != NULL);
+  CHECK(fake.count == 2);
+  CHECK_STR(fake.calls[0].path, "/wasmkeep-directory/v1/lookup", "the lookup");
+  CHECK_STR(fake.calls[1].address, "pusher/lobby", "the poke");
+  CHECK(fake.calls[0].body.len == 8 && fake.calls[1].body.len == 0);
+  /* A directory that was not there yet is asked once more. */
+  fake_reset(join_answer, &late);
+  CHECK(wk_room_join(&room, "directory/bg:lobby", "alice", NULL, &out, &err) && fake.count == 3);
+  const struct {
+    join_case k;
+    uint16_t status;
+    const char *why;
+  } refused[] = {
+      {{0, 0, "gone", false}, 0, "call to directory/bg:lobby failed: gone"},
+      {{404, 0, "gone", false}, 0, "call to directory/bg:lobby failed: gone"},
+      {{404, 404, NULL, false}, 404, "join lookup answered 404"},
+      {{503, 0, NULL, false}, 503, "join lookup answered 503"},
+      {{200, 0, NULL, true}, 0, "invalid room protocol"},
+  };
+  for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+    join_case k = refused[i].k;
+    fake_reset(join_answer, &k);
+    CHECK(!wk_room_join(&room, "directory/bg:lobby", "alice", NULL, &out, &err) && err.status == refused[i].status);
+    CHECK_STR(err.message, refused[i].why, "a join");
+  }
+  fake_reset(join_answer, &found);
+  CHECK(!wk_room_join(&room, "directory/bg:lobby", "", NULL, &out, &err) && fake.count == 0);
+  CHECK_STR(err.message, "a client needs a name to join", "a join");
+  fake_reset(NULL, NULL);
+}
+
 int main(void) {
+  test_front_vectors();
+  test_join();
   test_request_vectors();
   test_room();
   test_mapped_list_failure_and_version();

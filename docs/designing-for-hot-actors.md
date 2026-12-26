@@ -300,7 +300,7 @@ An actor in any of the supported languages publishes into the room and reads its
 history through its SDK's `room` (`wasmkeep_sdk::room`, `room` of `@wasmkeep/sdk`,
 `wasmkeep.room`, `sdks/go/room`, `wk_room` and `wk.room`:
 [the names](reference/api.md#the-clients)); the room's classes are Rust or
-TypeScript, and the front that admits browsers is in Rust, TypeScript, Python or Go.
+TypeScript, and the front that admits browsers is in any of the supported languages.
 
 Deploy an internal directory, room, pusher, edge and relay class. The front
 admits clients, looks up their edge through the directory and hands off the
