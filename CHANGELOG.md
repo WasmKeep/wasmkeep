@@ -6,6 +6,8 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- An alarm of an actor that cannot start (its `on-init` fails after a deploy) was tried thousands of times a second, and then waited up to five minutes, even once a deploy had mended it. It keeps its pauses now, and runs within about a second of the next deploy or change of a secret.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.21.0 (2026-12-26)

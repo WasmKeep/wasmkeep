@@ -7,30 +7,28 @@ internal tools and staging
 published release is [0.21.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.21.0).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
-the next release. The [upgrade guides](docs/deploy/upgrading-to-0.20.md)
+the next release. The [upgrade guides](docs/deploy/upgrading-to-0.21.md)
 state compatibility requirements; [benchmarks](docs/benchmarks.md) hold
 measured results. This roadmap describes priorities, not release dates or
 a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.20 is the current line.** [Upgrading to 0.20](docs/deploy/upgrading-to-0.20.md) has the order: an app has to be
-finalized at 0.19 before a node of 0.20 takes it over. [Its notes](docs/changelog/0.20.1.md) have every change:
+**0.21 is the current line.** [Upgrading to 0.21](docs/deploy/upgrading-to-0.21.md) has the order: an app has to be
+finalized at 0.20 before a node of 0.21 takes it over. [Its notes](docs/changelog/0.21.0.md) have every change:
 
-- **The SDKs are more alike.** Python, Go, C and Zig get files, the outside databases, several calls at once and the
-  client of a big room, and one call has one name everywhere.
-- **Restores.** An actor notices when the whole app was restored, so its queues and counters give no number twice.
-- **Sharded maps (preview).** A ready component repairs a map after a restore, and a map needs no Rust toolchain.
-- **TypeScript, security.** `Math.random()` gave the same numbers in every actor: build your components again with
-  0.20.1, and replace the tokens and secrets that were made with it.
+- **Every language is on the same parts,** written once in Rust: fronts and the client of a database kept by one actor in
+  Python, Go, C and Zig; counting trees, big rooms and that database as ready components.
+- **Sharded maps (preview).** One command finds an app's maps and says what each needs, and one repairs them after a
+  restore.
+- **Files.** A delete or a large write from an event that was cut takes nothing from a later write of the file.
 
-Coming from 0.18, go to [0.18.7](docs/changelog/0.18.7.md) first, then to [0.19.3](docs/changelog/0.19.3.md).
+If you have TypeScript components built with an SDK before 0.20.1, or C and Zig ones built before 0.20.2, build them
+again: [0.20.1](docs/changelog/0.20.1.md) and [0.20.2](docs/changelog/0.20.2.md) say why.
 
-**The next minor release, 0.21, puts every language on the same parts,** written once in Rust: fronts and the client of a
-database kept by one actor in Python, Go, C and Zig; counting trees, big rooms and that database as ready components;
-and one command that checks and repairs the sharded maps of an app. After it, in this order: actor state encrypted in
-the bucket; what makes building an app easier (a test kit, a browser client, an easier install); connections to the
-outside; and running it (limits and usage per app, a record of changes, alerts).
+**Next, in this order:** 0.22, actor state encrypted in the bucket, and an end to the second implementation of maps, trees,
+rooms and databases in TypeScript; what makes building an app easier (a test kit, a browser client, an easier
+install); connections to the outside; and running it (limits and usage per app, a record of changes, alerts).
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,
