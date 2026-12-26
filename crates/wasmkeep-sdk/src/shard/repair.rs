@@ -1753,10 +1753,16 @@ fn rounds(
         // older one, which this repair has ended since.
         let knows = report.keeper.as_ref().is_some_and(|k| k.sdk > 0);
         let foreign = blocked && knows && has(|l| matches!(l, Line::Ungranted { .. }));
-        if confirmed && repairing(&report) && blocked && !foreign {
-            return Ok(End::Done(report.into()));
+        // No wait brings it on. What else there is to do is done, and then it ends.
+        let stuck = confirmed && repairing(&report) && blocked && !foreign;
+        if stuck {
+            match io.plan(names, &report) {
+                Ok(steps) if acts(&report, &steps) => {}
+                Ok(_) | Err(Error::Refused(_)) => return Ok(End::Done(report.into())),
+                Err(e) => return Err(e),
+            }
         }
-        if confirmed && !hopeless && repairing(&report) && !foreign {
+        if confirmed && !hopeless && repairing(&report) && !foreign && !stuck {
             if !io.wait() {
                 let waits = match super::restore::older(names, &report) {
                     Some(why) => format!("repair is moving a range, and cannot end: {why}"),

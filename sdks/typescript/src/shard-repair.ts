@@ -908,9 +908,20 @@ function rounds<R extends Checked>(names: Names, io: RepairIo<R>, accepted: Newe
         // older one, which this repair has ended since.
         const foreign = !!report.keeper?.sdk && has('blocked') && has('ungranted');
         if (repairing(report) && !report.keeper?.unconfirmed && !foreign) {
-            if (has('blocked'))
-                return report;
-            if (!has('lost', 'stale')) {
+            if (has('blocked')) {
+                // No wait brings it on. What else there is to do is done, and then it ends.
+                let more = false;
+                try {
+                    more = acts(report, io.plan ? io.plan(names, report) : repairPlan(names, report));
+                }
+                catch (e) {
+                    if (!(e instanceof ShardError && e.kind === 'refused'))
+                        throw e;
+                }
+                if (!more)
+                    return report;
+            }
+            else if (!has('lost', 'stale')) {
                 if (!io.wait()) {
                     const why = older(names, report.shards);
                     throw new ShardError('not-built', why ? `repair is moving a range, and cannot end: ${why}` : 'repair is moving a range: keep the map held, and run repair again');

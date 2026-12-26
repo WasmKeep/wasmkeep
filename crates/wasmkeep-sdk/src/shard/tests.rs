@@ -1280,6 +1280,53 @@ fn accepted_vectors() {
     }
     assert_eq!(seen, 46);
 }
+/// Rows aside keep a change out, and no repair brings that on. It takes its other steps
+/// all the same, once, and then ends: here the target has a row left of an older change.
+#[test]
+fn a_repair_does_what_it_can_beside_a_change_that_waits() {
+    struct Io(Report, Vec<String>);
+    impl repair::RepairIo for Io {
+        fn report(&mut self) -> Result<Report, Error> {
+            Ok(self.0.clone())
+        }
+        fn apply(&mut self, step: &RepairStep, _: Option<&str>) -> Result<(), Error> {
+            self.1.push(step.to_string());
+            Ok(())
+        }
+        fn wait(&mut self) -> bool {
+            panic!("it waits for what no wait brings on")
+        }
+    }
+    let names = Names::new("kv", "m");
+    let range = "8000000000000000-max";
+    let source = format!("held 0.19 0-8000000000000000:serving:2:5:40,{range}:closed:2:4:41");
+    let map = "0-8000000000000000:0,8000000000000000-max:1";
+    for (left, step) in [
+        (" open:1:8000000000000000-max:0", Some("end-target 1 1")),
+        ("", None),
+    ] {
+        let shards =
+            format!("{source} committed!:3:{range}:1;held 0.19 {range}:aside:0:4:39{left}");
+        let mut report = report_of(&names, "1", &shards, map);
+        report.keeper.as_mut().unwrap().current = Some(Granted {
+            op: 3,
+            source: "kv/m.0".into(),
+            target: "kv/m.1".into(),
+            state: "committed".into(),
+            begun: 0,
+            ended: None,
+        });
+        let keeper = report.keeper.as_ref();
+        let map = report.map.as_ref();
+        report.lines = analyze(&names, report.highest, &report.shards, keeper, map);
+        let mut io = Io(report, Vec::new());
+        let end = repair::run(&names, &mut io, &[]).unwrap();
+        assert!(end.lines.iter().any(|l| l.to_string() == "blocked 1 3"));
+        let steps = io.1.iter().map(String::as_str);
+        let took: Vec<_> = steps.filter(|s| !s.starts_with("raise")).collect();
+        assert_eq!(took, step.into_iter().collect::<Vec<_>>());
+    }
+}
 /// Which shard has something that which other lacks.
 struct Differs(Vec<(u64, u64)>);
 impl repair::RepairIo for Differs {
