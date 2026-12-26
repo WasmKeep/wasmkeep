@@ -1,4 +1,4 @@
-# Kill test of 0.20.0: the gates
+# Kill test of 0.20.1: the gates
 
 Written and committed before any run on the servers. They do not change once a run has
 started; a correction to the tools after that is listed in the results with its reason.
@@ -8,7 +8,9 @@ page says which, and what differs.
 
 ## What runs
 
-- **The published file:** `wasmkeep-0.20.0-x86_64-unknown-linux-gnu.tar.gz`, checked
+0.20.1 is the first release of 0.20 with files: 0.20.0 was tagged and never published.
+
+- **The published file:** `wasmkeep-0.20.1-x86_64-unknown-linux-gnu.tar.gz`, checked
   against the release's `SHA256SUMS` and its provenance attestation. The SHA-256 of the
   archive and of the `wasmkeep` in it are added here once it is published and before the
   first cell; nothing else on this page changes then. The guests, `ledgerload` and the harness are
