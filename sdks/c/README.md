@@ -282,6 +282,15 @@ order routes use it.
 Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs), [sharded key-value](../../examples/c-sharded-kv).
 For Zig, see the [Zig SDK](../zig), built on this one.
 
+## Tests in which a node dies
+
+[`wasmkeep_test_kit.h`](wasmkeep_test_kit.h) runs your project on a real node and kills the node
+before or after a save of an actor that you name: `wk_test_start`, `wk_test_node_dies`,
+`wk_test_send_until_answered`, and `wk_every_death`, which tries each. It is for your machine
+(Linux, macOS), not for a component: compile `wasmkeep_test_kit.c` with your tests, and leave it
+out of your actor. The kit of any other SDK tests an app in C as well. See
+[test what a death leaves](../../docs/build/testing.md).
+
 ## License
 
 Apache-2.0; see `LICENSE` and `NOTICE`. WasmKeep is alpha.

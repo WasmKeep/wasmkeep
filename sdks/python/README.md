@@ -376,6 +376,13 @@ too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/b
 [`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.22.0/examples/py-todo-front)
 is a whole one.
 
+## Tests in which a node dies
+
+`wasmkeep.test_kit` runs your project on a real node, in unittest, pytest or another, and kills
+the node before or after a save of an actor that you name: `TestApp`, `node_dies`,
+`send_until_answered`, and `every_death`, which tries each. It is for your machine, not for a
+component. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.21.0/docs/build/testing.md).
+
 ## From a clone
 
 The [examples](https://github.com/WasmKeep/wasmkeep/tree/v0.22.0/examples) build

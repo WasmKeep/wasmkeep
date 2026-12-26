@@ -245,7 +245,7 @@ echo '-- a counting tree whose nodes are TypeScript, taken over by the released 
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
 echo '-- the todo front, in every language, and the projects wasmkeep new writes (four languages)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
-echo '-- apps whose node dies at every write, from Rust, TypeScript, Python and Go (the test kit)'
+echo '-- apps whose node dies at every write, in every language that has the test kit'
 cargo build -p wasmkeep-cli --locked
 for dir in examples/orders examples/todo-front/deaths examples/agent; do
   (cd "$dir" && WASMKEEP_BIN="$root/target/debug/wasmkeep" cargo test --locked)
@@ -253,6 +253,8 @@ done
 (cd sdks/typescript && WASMKEEP_BIN="$root/target/debug/wasmkeep" npm test --silent -- test-kit)
 WASMKEEP_BIN="$root/target/debug/wasmkeep" sdks/python/test/run.sh -k test_kit
 (cd sdks/go && WASMKEEP_BIN="$root/target/debug/wasmkeep" go test -count=1 ./testkit)
+WASMKEEP_BIN="$root/target/debug/wasmkeep" sdks/c/test/run.sh
+WASMKEEP_BIN="$root/target/debug/wasmkeep" sdks/zig/test/run.sh
 echo '-- a sharded map whose shards are TypeScript, repaired by the released operator'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test shard_restored -E 'test(/^typescript_/)' "${threads[@]}"
 echo '-- an open page of a big room that is put back, whose room is TypeScript, then Rust'

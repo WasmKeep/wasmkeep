@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Native unit tests of the Zig SDK's clients over the C SDK and a fake
-# actors.call (sdks/zig/test/fake_call.c). Needs only Zig 0.17.
+# actors.call (sdks/zig/test/fake_call.c), and of the test kit. Needs only Zig 0.17.
 #   ZIG="python -m ziglang" ./run.sh to use the pip package.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -21,3 +21,10 @@ $ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wa
   --dep wasmkeep -Mroot=db_test.zig \
   --dep wasmkeep_c -Mwasmkeep=../wasmkeep.zig \
   -Mwasmkeep_c="$out/wasmkeep_c.zig"
+# The test kit is for the machine, and asks a real `wasmkeep` where WASMKEEP_BIN names one.
+printf 'pub const text = @embedFile("test-kit-story.txt");\n' > "$out/story.zig"
+cp ../../test-kit-story.txt "$out/"
+for program in /nowhere/wasmkeep ${WASMKEEP_BIN:+"$WASMKEEP_BIN"}; do
+  WASMKEEP_BIN=$program $ZIG test --dep test_kit --dep story -Mroot=test_kit_test.zig \
+    -Mtest_kit=../test_kit.zig -Mstory="$out/story.zig"
+done

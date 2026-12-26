@@ -11,6 +11,7 @@ In this directory:
 
 - `zig/`: the SDK (`wasmkeep.zig`, with `blobs.zig`, `db.zig`, `pg.zig`, `mysql.zig`, `redis.zig`, `nats.zig`, `kv.zig`, `queue.zig`,
   `workflow.zig`, `directory.zig`, `aggregate.zig`, `shard.zig` and `room.zig`); `version` in `wasmkeep.zig` is `"@SDK_VERSION@"`.
+  `test_kit.zig` is for your tests on this machine, and needs none of the others.
 - `c/`: the C SDK it wraps, and `c/gen/`, the generated bindings (`c/gen-front/`: those of a
   front).
 - `wit/`: the WIT they were generated from.

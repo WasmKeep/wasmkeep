@@ -473,6 +473,13 @@ Without the `actor` feature the crate has `front`, `actors`, `env`,
 `caller`, `http` and `wasi`; `storage`, `alarms`, `websockets`, `Actor`,
 `export!`, `params!`, `db`, `kv`, `queue` and `workflow` need it.
 
+## Tests in which a node dies
+
+With the feature `test-kit`, `test_kit` runs your project on a real node, in `cargo test`, and
+kills the node before or after a save of an actor that you name: `TestApp::start`, `node_dies`,
+`send_until_answered`, and `every_death`, which tries each. See
+[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.21.0/docs/build/testing.md).
+
 ## Versions
 
 The crate has the version of the WasmKeep server it is released with: use

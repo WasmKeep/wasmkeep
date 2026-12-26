@@ -286,6 +286,13 @@ and their tests read the shared vectors in
 
 See [examples/go-page-views](../../examples/go-page-views).
 
+## Tests in which a node dies
+
+The package `testkit` runs your project on a real node, in `go test`, and kills the node before
+or after a save of an actor that you name: `Start`, `NodeDies`, `SendUntilAnswered`, and
+`EveryDeath`, which tries each. It is for your machine, not for a component. See
+[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/main/docs/build/testing.md).
+
 ## Examples and tests
 
 - [`examples/go-counter`](../../examples/go-counter): the counter.

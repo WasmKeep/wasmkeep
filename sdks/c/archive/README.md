@@ -12,6 +12,7 @@ In this directory:
 - `wasmkeep.h` (includes `wasmkeep_kv.h`, `wasmkeep_workflow.h`,
   `wasmkeep_patterns.h` and `wasmkeep_front.h`) and `wasmkeep.c`, `wasmkeep_kv.c`,
   `wasmkeep_wire.c`, `wasmkeep_workflow.c`, `wasmkeep_patterns.c`, `wasmkeep_connect.c`, `wasmkeep_db.c`, `wasmkeep_front.c`: the SDK. `WASMKEEP_SDK_VERSION` in `wasmkeep.h` is `"@SDK_VERSION@"`.
+- `wasmkeep_test_kit.h`, `wasmkeep_test_kit.c`: for your tests on this machine, not for a component.
 - `gen/`: the generated bindings (`actor.h`, `actor.c`,
   `actor_component_type.o`); `gen-front/`: those of a front.
 - `wit/`: the WIT they were generated from.
