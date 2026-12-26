@@ -835,6 +835,18 @@ async fn a_node_serves_an_app_again_that_is_encrypted_no_more() {
     refused(node.gate(1).await);
 }
 
+/// It read the mark when it started, and may read nothing of the app now: that says no less
+/// than before, so it refuses the app for the mark, at once.
+#[tokio::test]
+async fn a_floor_that_cannot_be_read_again_says_what_it_said() {
+    let app = App::sealed(Use::Sealed).await;
+    app.fault(Some(Fault::Denied));
+    let node = app.node();
+    node.marked_in_floor();
+    let why = refused(node.gate(1).await);
+    assert!(why.contains("Its upgrade floor says that it is"), "{why}");
+}
+
 /// The floor says that the app is encrypted, or was about to be, and its line that it is not.
 /// A node that begins with that would write in the clear, and cannot know: it refuses the app
 /// until the line says otherwise. One that ran the app before the mark goes on.
