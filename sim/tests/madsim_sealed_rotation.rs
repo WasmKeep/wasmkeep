@@ -13,7 +13,14 @@
 //! first try may land unanswered, and they are sent again with the same bytes.
 //! Nodes stop (crash, or a clean stop), start again, and are paused. Once its lease
 //! is over a node sends nothing more, but what had left it by then may land for two
-//! minutes. Another takes the actor over meanwhile.
+//! minutes. Another takes the actor over meanwhile. Now and then the witness is lost,
+//! and only the owner that gave the actor up has kept what it held: that one brings it
+//! home. A node that comes back says what it said before in its first heartbeat, and
+//! reads the line before it takes anything.
+//!
+//! The pass that seals old history again writes a segment and a snapshot, and deletes
+//! what lies below a retention window later: under that hold, or under the next if it
+//! wrote nothing, and otherwise it writes once more.
 //!
 //! - Nothing lands under a number below the oldest accepted, or in the clear
 //!   once only sealed objects are.
@@ -54,6 +61,8 @@ fn seeds() -> u64 {
 const LEASE: u64 = 15;
 /// The longest that what had left a process may still land.
 const LATE: u64 = LATE_MS / 1_000;
+/// The retention window.
+const WINDOW: u64 = 120;
 /// How long a run goes on.
 const RUN: u64 = 6_000;
 
@@ -175,6 +184,12 @@ struct World {
     on_the_wire: Vec<(u64, Key, Object)>,
     /// What the witness holds, by tenure and transaction.
     witness: BTreeMap<(u64, u64), Object>,
+    /// Whose tenure that is.
+    owner: Option<usize>,
+    /// The witness is lost: what it held is with that owner alone.
+    witness_lost: bool,
+    /// When each object landed.
+    landed: BTreeMap<Key, u64>,
     acknowledged: BTreeSet<u64>,
     head: u64,
     sealings: u64,
@@ -207,6 +222,13 @@ struct Outcome {
     actors: usize,
     /// Tails that the app would not have taken as they were.
     rescued: usize,
+    /// Of those, brought home by the owner that had kept them.
+    kept: usize,
+    /// First heartbeats of a node that came back and said an older number.
+    older: usize,
+    /// Collections that waited for the window, and those by the hold after.
+    waited: usize,
+    by_the_next: usize,
 }
 
 impl World {
@@ -225,6 +247,9 @@ impl World {
             bucket: BTreeMap::new(),
             on_the_wire: Vec::new(),
             witness: BTreeMap::new(),
+            owner: None,
+            witness_lost: false,
+            landed: BTreeMap::new(),
             acknowledged: BTreeSet::new(),
             head: 0,
             sealings: 0,
@@ -293,6 +318,7 @@ impl World {
             self.violate(LANDED_BELOW);
         }
         self.bucket.insert(key, object);
+        self.landed.insert(key, self.now);
         true
     }
 
@@ -406,12 +432,17 @@ impl World {
         let n = &mut self.nodes[node];
         // An epoch that begins reads the line before anything is acquired.
         let begins = now >= n.renewed + LEASE;
+        let before = n.writing.seals();
         if (n.reads_at <= now || begins) && n.read != line {
             n.read = line;
             n.writing.set(line);
         }
         let seals = if self.mutation == Mutation::SaysWhatItRead {
             n.read
+        } else if begins {
+            // Its first heartbeat goes out before it reads.
+            self.out.older += usize::from(before < line);
+            before
         } else {
             n.writing.seals()
         };
@@ -431,6 +462,9 @@ impl World {
     /// `node` takes the actor: from nobody, or from a holder whose lease lapsed,
     /// which it fences.
     fn take(&mut self, node: usize) {
+        if self.witness_lost && self.owner != Some(node) {
+            return;
+        }
         let from = self.record.holder;
         if let Some(from) = from {
             if from == node || self.valid(from) || self.now < self.nodes[from].renewed + LEASE {
@@ -452,7 +486,9 @@ impl World {
             for (txid, mut object) in held {
                 // Under the number that this node reads, which may be behind.
                 let read = self.nodes[node].read;
-                self.out.rescued += usize::from(!self.takes(object.under));
+                let rescued = usize::from(!self.takes(object.under));
+                self.out.rescued += rescued;
+                self.out.kept += rescued * usize::from(self.witness_lost);
                 if object.under != read && self.mutation != Mutation::TailAsItIs {
                     self.sealings += 1;
                     object = Object {
@@ -482,6 +518,7 @@ impl World {
             self.witness
                 .retain(|(generation, _), _| *generation != tenure);
         }
+        self.witness_lost = false;
         // The restore lists what landed since.
         let listed = self.bucket.iter().filter(|(_, o)| self.takes(o.under));
         let last = listed.map(|(key, _)| match key {
@@ -533,6 +570,7 @@ impl World {
         // At the witness's level: acknowledged once another node holds it.
         if self.record.generation.is_multiple_of(2) {
             self.record.witness = Some(generation);
+            self.owner = Some(node);
             self.witness.insert((generation, txid), object);
             self.acknowledged.insert(txid);
         }
@@ -659,10 +697,42 @@ impl World {
         }
     }
 
+    /// The snapshot under the number in use, with its segment, above all that is older,
+    /// and when the last of that landed.
+    fn above_all_old(&self) -> Option<(u64, u64, u64)> {
+        let good = |key: &Key| self.bucket.get(key).is_some_and(|o| o.under == self.line);
+        let old = self.bucket.iter().filter(|(_, o)| o.under < self.line);
+        let old: Vec<(u64, u64)> = old
+            .map(|(key, _)| match key {
+                Key::Segment { txid, .. } | Key::Snapshot { txid, .. } => (*txid, self.landed[key]),
+            })
+            .collect();
+        let last = old.iter().map(|(txid, _)| *txid).max()?;
+        let landed = old.iter().map(|(_, at)| *at).max()?;
+        self.bucket.keys().rev().find_map(|key| match key {
+            Key::Snapshot { txid, generation }
+                if *txid > last
+                    && good(key)
+                    && good(&Key::Segment {
+                        txid: *txid,
+                        generation: *generation,
+                    }) =>
+            {
+                Some((*txid, *generation, landed))
+            }
+            _ => None,
+        })
+    }
+
     /// The pass that seals old history again: a hold of the actor's own, which
-    /// brings its witness's tail to the bucket, writes a segment and a snapshot
-    /// under the number in use, and lets the rest go.
+    /// brings its witness's tail to the bucket, and writes a segment and a snapshot
+    /// under the number in use. What is below goes a window after it landed.
     fn reseal(&mut self) {
+        let above = self.above_all_old();
+        if above.is_some_and(|(_, _, landed)| self.now < landed + WINDOW) {
+            self.out.waited += 1;
+            return;
+        }
         let Some(node) = (0..3).find(|n| self.valid(*n) && self.nodes[*n].read == self.line) else {
             return;
         };
@@ -683,6 +753,7 @@ impl World {
             // Its own backlog is in the bucket: the record says so.
             if self.record.witness.is_some() {
                 self.witness.clear();
+                self.witness_lost = false;
                 self.record.witness = None;
             }
         } else {
@@ -691,8 +762,21 @@ impl World {
         if self.record.holder != Some(node) || self.out.violation.is_some() {
             return;
         }
-        let txid = self.head + 1;
         let generation = self.record.generation;
+        if let Some((txid, of, _)) = above {
+            let mut keys = self.bucket.keys();
+            let wrote = keys.any(|key| match key {
+                Key::Segment { generation: g, .. } | Key::Snapshot { generation: g, .. } => {
+                    *g == generation
+                }
+            });
+            if of == generation || (of + 1 == generation && !wrote) {
+                self.out.by_the_next += usize::from(of != generation);
+                self.collect(txid, of);
+                return;
+            }
+        }
+        let txid = self.head + 1;
         self.sealings += 1;
         let object = Object {
             under: self.line,
@@ -701,7 +785,6 @@ impl World {
         self.land(Key::Segment { txid, generation }, object);
         self.land(Key::Snapshot { txid, generation }, object);
         self.head = txid;
-        self.collect(txid, generation);
     }
 
     /// What of `uploads` had left its process by now: it lands within [`LATE`], or
@@ -744,6 +827,12 @@ impl World {
             if !self.valid(node) {
                 self.give_up(node);
             }
+            if self.rng.below(1_500) == 0
+                && self.record.witness.is_some()
+                && self.owner == Some(node)
+            {
+                self.witness_lost = true;
+            }
             match self.rng.below(1_500) {
                 // Paused, half-way through whatever it was sending.
                 0..=3 => {
@@ -757,6 +846,8 @@ impl World {
                     let gone = std::mem::take(&mut self.nodes[node].uploads);
                     self.leaves(gone);
                     self.nodes[node].running = false;
+                    // Never both at once: that is a loss, and not of this model's.
+                    self.witness_lost &= self.owner != Some(node);
                     // Whoever asked for its actors gave up with it, or not.
                     if self.rng.chance(50) {
                         self.quiet_until = self.now + self.rng.below(600);
@@ -808,6 +899,10 @@ impl World {
                         // Nobody could: the hold is over all the same, and the
                         // next one, its own included, is a new tenure.
                         None => self.record.holder = None,
+                    }
+                    // Nor could that one, without what this node has kept.
+                    if self.record.holder == Some(node) {
+                        self.record.holder = None;
                     }
                 }
                 self.heartbeat(node);
@@ -871,6 +966,10 @@ fn nothing_lands_below_the_oldest_number_and_nothing_acknowledged_is_lost() {
         seen.actors += out.actors;
         seen.rescued += out.rescued;
         seen.silent += out.silent;
+        seen.kept += out.kept;
+        seen.older += out.older;
+        seen.waited += out.waited;
+        seen.by_the_next += out.by_the_next;
     }
     // The runs reach what they are for.
     let all = [
@@ -883,6 +982,10 @@ fn nothing_lands_below_the_oldest_number_and_nothing_acknowledged_is_lost() {
         seen.actors,
         seen.rescued,
         seen.silent,
+        seen.kept,
+        seen.older,
+        seen.waited,
+        seen.by_the_next,
     ];
     assert!(all.iter().all(|n| *n > 0), "{seen:?}");
 }

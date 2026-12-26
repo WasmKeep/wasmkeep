@@ -2336,6 +2336,7 @@ async fn an_estimate_counts_actors_and_what_is_written_again() {
         "25 KiB more",
         "2 days",
         "n2",
+        "resealing = false",
         "old data keys",
     ] {
         assert!(text.contains(part), "{part}: {text}");

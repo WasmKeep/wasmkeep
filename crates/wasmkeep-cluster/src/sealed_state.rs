@@ -3,7 +3,7 @@
 //! encrypted app writes.
 //!
 //! ```text
-//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word> window=<seconds> idle=kept
+//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word> window=<seconds> idle=kept pass=off
 //! ```
 //!
 //! `seals=<n>` is what the end of a rotation, or of a conversion, waits for:
@@ -33,6 +33,8 @@ pub const MOST: usize = 16;
 
 /// The word of [`SealedState::keeps_idle`].
 const KEPT: &str = "kept";
+/// The word of [`SealedState::pass_off`].
+const OFF: &str = "off";
 
 /// The furthest `state-keys/current` a node checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +71,8 @@ pub struct SealedState {
     pub window: Option<u64>,
     /// It keeps all of an idle actor's history (`idle=kept`).
     pub keeps_idle: bool,
+    /// It takes no part in sealing old history again (`pass=off`).
+    pub pass_off: bool,
 }
 
 impl SealedState {
@@ -101,6 +105,7 @@ impl SealedState {
                 self.window.map(|s| s.to_string()).unwrap_or_default(),
             ),
             ("idle", if self.keeps_idle { KEPT } else { "" }.to_owned()),
+            ("pass", if self.pass_off { OFF } else { "" }.to_owned()),
         ] {
             if !value.is_empty() {
                 let _ = write!(line, " {name}={value}");
@@ -131,6 +136,7 @@ impl SealedState {
                 "window" => out.window = Some(number(value)?),
                 // Another word is a later version's.
                 "idle" => out.keeps_idle = word(value)? == KEPT,
+                "pass" => out.pass_off = word(value)? == OFF,
                 _ => continue,
             }
             if known.contains(&name) {
@@ -250,6 +256,7 @@ mod tests {
             unread: Some("denied".into()),
             window: Some(3600),
             keeps_idle: true,
+            pass_off: true,
         }
     }
 
@@ -257,7 +264,7 @@ mod tests {
     fn a_line_reads_back_and_later_fields_are_passed_over() {
         let line = "sealed-state secrets=00112233445566aa,ffeeddccbbaa9988 keys=0,3 \
                     seen=3:1:sealed-only seals=2 lacks=0123456789abcdef refused=no-key unread=denied \
-                    window=3600 idle=kept";
+                    window=3600 idle=kept pass=off";
         assert_eq!(whole().line(), line);
         assert_eq!(SealedState::parse(line), Some(whole()));
         assert_eq!(

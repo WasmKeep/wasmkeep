@@ -989,7 +989,7 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
         version: String::new(),
         can_witness: false,
         can_witness_landings: false,
-        sealed_seen: None,
+        sealed_state: None,
         can_witness_open: false,
         witness_store: None,
         serving_since: None,
@@ -1056,7 +1056,7 @@ async fn a_rewrite_skips_a_store_without_witness_open_for_an_earlier_head() {
     // Reachable from this plain node, and with a cluster address (a
     // witness is called on the cluster port).
     let peer = |store: u8, open: bool| Peer {
-        sealed_seen: None,
+        sealed_state: None,
         plain: Some("http://x".into()),
         tls: Some("https://x:7443".into()),
         app: "t/default".into(),
@@ -1153,7 +1153,7 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use wasmkeep_cluster::witness::{StoreId, codec::Message};
     let peer = |store: u8, open: bool| Peer {
-        sealed_seen: None,
+        sealed_state: None,
         plain: Some("http://x".into()),
         tls: Some("https://x:7443".into()),
         app: "t/default".into(),
@@ -1285,7 +1285,7 @@ async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
         version: String::new(),
         can_witness: false,
         can_witness_landings: false,
-        sealed_seen: None,
+        sealed_state: None,
         can_witness_open: false,
         witness_store: None,
         serving_since: None,
@@ -1353,7 +1353,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
             version: String::new(),
             can_witness: false,
             can_witness_landings: false,
-            sealed_seen: None,
+            sealed_state: None,
             can_witness_open: false,
             witness_store: None,
             serving_since: None,
@@ -1437,7 +1437,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     version: String::new(),
                     can_witness: false,
                     can_witness_landings: false,
-                    sealed_seen: None,
+                    sealed_state: None,
                     can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
@@ -1465,7 +1465,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     version: String::new(),
                     can_witness: false,
                     can_witness_landings: false,
-                    sealed_seen: None,
+                    sealed_state: None,
                     can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
@@ -1493,7 +1493,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_once_it_listed() {
                     version: String::new(),
                     can_witness: false,
                     can_witness_landings: false,
-                    sealed_seen: None,
+                    sealed_state: None,
                     can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
@@ -1775,7 +1775,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 version: String::new(),
                 can_witness: false,
                 can_witness_landings: false,
-                sealed_seen: None,
+                sealed_state: None,
                 can_witness_open: false,
                 witness_store: None,
                 serving_since: None,
@@ -1803,7 +1803,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 version: String::new(),
                 can_witness: false,
                 can_witness_landings: false,
-                sealed_seen: None,
+                sealed_state: None,
                 can_witness_open: false,
                 witness_store: None,
                 serving_since: None,
@@ -9980,6 +9980,7 @@ async fn pending_pass_release(name: &str) -> PassReleasePending {
             fruitless: 0,
             erase: false,
             again_ms: None,
+            reseal: false,
         },
     );
     gate.refuse_owner_releases
@@ -10591,7 +10592,7 @@ async fn a_witness_whose_process_stops_is_away_not_leaving() {
     use wasmkeep_cluster::witness::StoreId;
     let me = node("me");
     let peer = |drain: Option<DrainState>, can_witness: bool, store: u8| Peer {
-        sealed_seen: None,
+        sealed_state: None,
         plain: Some("http://w".into()),
         tls: Some("https://w:7443".into()),
         app: "t/default".into(),

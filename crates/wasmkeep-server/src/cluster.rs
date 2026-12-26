@@ -747,6 +747,8 @@ pub(crate) struct Cluster {
     unchanged: Mutex<HashMap<ActorAddress, (String, tokio::time::Instant)>>,
     pub(crate) idle_sweep: bool,
     pub(crate) idle_sweeper: tokio::sync::Mutex<crate::actor::idle_sweep::Sweep>,
+    /// What is known of the pass over old history (ADR 0051, section 7).
+    pub(crate) resealing: crate::actor::resealing::Resealing,
     /// [`ClusterConfig::lease_removal`].
     lease_removal: Option<Duration>,
     /// [`ClusterConfig::lease_removal_every`], resolved.
@@ -1054,8 +1056,8 @@ pub(crate) struct Peer {
     /// Its witness store takes landings told outside the level (heartbeat
     /// line 11, `witness-landings`).
     pub(crate) can_witness_landings: bool,
-    /// The furthest `state-keys/current` it says it checked (ADR 0051).
-    pub(crate) sealed_seen: Option<wasmkeep_cluster::sealed_state::Seen>,
+    /// What it says of how the app is encrypted (ADR 0051).
+    pub(crate) sealed_state: Option<wasmkeep_cluster::sealed_state::SealedState>,
     /// Its witness store answers `landed` at a position of an earlier
     /// generation than the tenure's (heartbeat line 11, `witness-open`).
     pub(crate) can_witness_open: bool,
@@ -1157,7 +1159,7 @@ impl Peer {
             version: node.version.clone(),
             can_witness: node.can_witness,
             can_witness_landings: node.can_witness_landings,
-            sealed_seen: node.sealed_state.as_ref().and_then(|s| s.seen.clone()),
+            sealed_state: node.sealed_state.clone(),
             can_witness_open: node.can_witness_open,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
@@ -1416,6 +1418,7 @@ impl Cluster {
             unchanged: Mutex::default(),
             idle_sweep: config.idle_sweep,
             idle_sweeper: tokio::sync::Mutex::default(),
+            resealing: crate::actor::resealing::Resealing::default(),
             lease_removal: config.lease_removal,
             data_dir_held: config.data_dir_held,
             first_read: Mutex::new(config.first_read.clone()),
@@ -2887,7 +2890,7 @@ impl Cluster {
             version: String::new(),
             can_witness: false,
             can_witness_landings: false,
-            sealed_seen: None,
+            sealed_state: None,
             can_witness_open: false,
             witness_store: None,
             serving_since: None,
@@ -3178,6 +3181,53 @@ impl Cluster {
             Some(Ok(Ok(version))) => Some(version),
             _ => None,
         }
+    }
+
+    /// Whether a restore request of `address` is pending, asked of the bucket within one
+    /// heartbeat read attempt.
+    pub(crate) async fn restore_pending(&self, address: &ActorAddress) -> Result<bool, String> {
+        let (class, name) = (address.class(), address.name());
+        control::restore_pending(&self.bounded_control(), &self.root, class, name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The node leases of this app, and the bucket's time from before they were asked
+    /// for: that of this node's own last write of its lease (ADR 0051, section 7).
+    pub(crate) async fn leases_with_times(
+        &self,
+    ) -> Result<(u64, wasmkeep_cluster::object_store::AppLeases), String> {
+        let own = format!(
+            "{}{}",
+            wasmkeep_cluster::membership::NODES_PREFIX,
+            self.node_id
+        );
+        let read = async {
+            let began = self.control_keys.modified_ms(&own).await;
+            let began = began.map_err(|e| e.to_string())?;
+            let began = began.ok_or("this node's lease is not there")?;
+            let leases = self.control_keys.app_leases(&self.serves).await;
+            Ok((began, leases.map_err(|e| e.to_string())?))
+        };
+        // As long as three attempts: one object is read for each node.
+        tokio::time::timeout(self.lease_attempt * 3, read)
+            .await
+            .unwrap_or_else(|_| Err("no answer".into()))
+    }
+
+    /// One page of the app's history, in key order after `after`: the objects' keys as
+    /// written, and where the next page begins.
+    pub(crate) async fn history_page(
+        &self,
+        after: Option<&str>,
+    ) -> Result<wasmkeep_cluster::store::Page, String> {
+        use wasmkeep_cluster::store::{PAGE, Store as _};
+        let folder = self.root.key(Family::History, "");
+        let page = self.control_keys.list_page(&folder, after, PAGE);
+        tokio::time::timeout(self.lease_attempt * 2, page)
+            .await
+            .map_err(|_| "no answer".to_owned())?
+            .map_err(|e| e.to_string())
     }
 
     /// Whether the restore request at `key` (an intent's key) has ended

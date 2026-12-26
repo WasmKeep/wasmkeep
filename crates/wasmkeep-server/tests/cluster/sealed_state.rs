@@ -26,6 +26,7 @@ fn seals(secrets: &[SecretsKey]) -> impl FnOnce(&mut ClusterConfig) + use<> {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     };
     move |cluster| cluster.sealing = sealing
 }
@@ -44,11 +45,11 @@ async fn node_that(
 
 /// The bucket as a node's configuration names it, prefix included: data keys are
 /// bound to it.
-fn whole(store: &Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+pub(super) fn whole(store: &Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
     Arc::new(Prefixed(Arc::clone(store)))
 }
 
-fn root(app: &str) -> StateRoot {
+pub(super) fn root(app: &str) -> StateRoot {
     StateRoot::new(&format!("{PREFIX}/"), "default", app)
 }
 
@@ -89,7 +90,7 @@ async fn info(store: &Arc<dyn ObjectStore>, id: &str) -> NodeInfo {
     NodeInfo::decode(&body).unwrap()
 }
 
-async fn said(store: &Arc<dyn ObjectStore>, id: &str) -> Option<SealedState> {
+pub(super) async fn said(store: &Arc<dyn ObjectStore>, id: &str) -> Option<SealedState> {
     info(store, id).await.sealed_state
 }
 

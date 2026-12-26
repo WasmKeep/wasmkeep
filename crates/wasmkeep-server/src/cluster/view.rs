@@ -979,6 +979,21 @@ impl Cluster {
         self.removes_released_leases()
     }
 
+    /// Whether this node seals the old history of actors that nobody holds again, under
+    /// data key `number` (ADR 0051, section 7): the lowest-id live node of the app
+    /// that seals under it, serves the app, and was not told to leave that alone.
+    /// Two nodes that each take themselves for it are safe: each job holds its actor.
+    pub(crate) fn reseals(&self, number: u64) -> bool {
+        self.sealing.config().reseals
+            && self.collects(|peer| {
+                peer.sealed_state.as_ref().is_some_and(|said| {
+                    said.seals.is_some_and(|seals| seals >= number)
+                        && said.refused.is_none()
+                        && !said.pass_off
+                })
+            })
+    }
+
     fn collects(&self, also: impl Fn(&Peer) -> bool) -> bool {
         if self.draining() || !self.lease_valid_now() {
             return false;

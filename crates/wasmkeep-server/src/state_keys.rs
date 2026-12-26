@@ -57,6 +57,7 @@ use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, pus
 
 mod carry;
 mod history;
+pub(crate) use history::form_of;
 mod operate;
 mod report;
 mod retire;

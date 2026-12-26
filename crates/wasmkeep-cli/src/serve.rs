@@ -132,6 +132,13 @@ pub(super) struct ServeArgs {
     #[arg(long)]
     pub(super) no_idle_sweep: bool,
 
+    /// Leave it to other nodes to seal an app's old history again after
+    /// `state seal` or `state rotate-key` (ADR 0051); this node's own actors
+    /// keep theirs as it is meanwhile, and `--finish` waits for them.
+    /// `[process] resealing = false` in a node file says the same.
+    #[arg(long, hide = !wasmkeep_cluster::upgrade::STATE_SEALING_BUILT)]
+    pub(super) no_resealing: bool,
+
     /// Never remove released node leases (ADR 0020, amendment of
     /// 2026-11-27). By default the lowest-id live node of an app removes
     /// its app's `released` node leases a day after their release, as
@@ -1048,6 +1055,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             cluster.follows_app = args.app.is_some();
             cluster.reads_secrets = !args.no_secrets;
             cluster.sealing.secrets.clone_from(&state_secrets);
+            cluster.sealing.reseals = !args.no_resealing;
             cluster.placement = !args.no_placement;
             cluster.wasi3 = args.experimental_wasi_0_3;
             cluster.rebalance = !args.no_rebalance;

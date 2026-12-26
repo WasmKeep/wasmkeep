@@ -16,7 +16,7 @@ use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::lease::{Bucket, LeaseConfig};
 use wasmkeep_cluster::node_lease::{AcquireError, OwnerRecord, Released};
 use wasmkeep_cluster::replication::{
-    EMPTY, Listing, Plan, Segment, SegmentId, collectable, idle_collectable, plan_restore,
+    EMPTY, Listing, Plan, Segment, SegmentId, collectable, holder_collectable, idle_collectable, plan_restore,
     segment_key, snapshot_key,
 };
 use wasmkeep_sim::driver::Env;
@@ -108,6 +108,10 @@ enum Idle {
     /// its node's clock (`Safe` deletes at once, ignoring the window).
     /// For the backup reader racing passes (`madsim_backup.rs`).
     Windowed,
+    /// As designed, and a holder that wrote nothing deletes below the snapshot that the
+    /// hold before it left (`holder_collectable`, ADR 0051, section 7): one that lets the
+    /// actor go again, and one that writes after that.
+    AtRest,
     /// First passes discovered from bucket records by other nodes.
     Swept,
     /// The same with the backup reader's retention window.
@@ -314,6 +318,9 @@ struct IdleCounts {
     /// Of those, continued once that release's retry ended, on the record
     /// read back.
     continued_after_pending: u64,
+    /// Holders that wrote nothing and sent deletes below the snapshot of the hold
+    /// before them.
+    at_rest: u64,
 }
 
 thread_local! {
@@ -887,6 +894,29 @@ struct Mailbox {
     pass: std::cell::Cell<bool>,
 }
 
+/// The holder of `o`, which wrote nothing, deletes below the snapshot that the hold
+/// before it left, if it may.
+async fn collect_at_rest(node: &Node, bucket: &EpBucket, deletes: &EpBucket, o: &Owner) {
+    let Ok(objects) = bucket.list(PREFIX).await else {
+        return;
+    };
+    let listing = read_listing(objects.iter().map(|(k, _)| k.as_str()));
+    let chosen = holder_collectable(&listing, o.held.generation, o.head);
+    let Some((s, gone)) = chosen.filter(|(_, gone)| !gone.is_empty()) else {
+        return;
+    };
+    IDLE_PROBLEMS.with(|p| p.borrow_mut().extend(pass_violations(&objects, &gone, s)));
+    count_idle(|c| {
+        c.at_rest += 1;
+    });
+    for key in gone {
+        if !node.may_act(&o.held) {
+            break;
+        }
+        let _ = deletes.delete(&format!("{PREFIX}{key}")).await;
+    }
+}
+
 /// The owner hibernates in idle mode (ADR 0042, section 2): an idle
 /// snapshot at its head, one bounded attempt, if its hold wrote the head
 /// and no snapshot is there; then the release. If the release landed, the
@@ -1434,6 +1464,10 @@ async fn run_node(
                     // if enough segments were restored, at the restored
                     // head, whoever wrote it.
                     snapshot_and_collect(node, bucket, deletes, rules, &mut o).await;
+                    if rules.idle == Idle::AtRest && rng.chance(50)
+                    {
+                        collect_at_rest(node, bucket, deletes, &o).await;
+                    }
                     // Idle mode: a wake that only reads, then hibernates.
                     if idle && rng.chance(READ_ONLY_WAKE_PERCENT) {
                         hibernate(node, bucket, rules, &mut o, rng, mailbox, store).await;

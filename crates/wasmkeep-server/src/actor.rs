@@ -68,6 +68,7 @@ mod rebalancing;
 pub(crate) mod reclaim;
 mod removal;
 mod requests;
+pub(crate) mod resealing;
 mod restore_wait;
 mod restores;
 mod routing;
@@ -725,6 +726,9 @@ const ALARM_INDEXED_KEY: &str = "alarm_indexed";
 /// Meta key a new owner writes, and uploads, before it removes index
 /// entries an earlier owner wrote (`fence`): the generation it holds.
 const OWNER_FENCE_KEY: &str = "owner_fence";
+/// Host metadata: the data key number and the generation of the hold that sealed the
+/// actor's history again last (ADR 0051, section 7).
+const STATE_KEY_KEY: &str = "state_key";
 /// Meta key: the highest deploy sequence that ran an event on this actor.
 const DEPLOY_SEQ_KEY: &str = "deploy_seq";
 

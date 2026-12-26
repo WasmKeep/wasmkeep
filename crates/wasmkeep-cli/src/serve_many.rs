@@ -452,6 +452,7 @@ async fn start_runtime(
     cluster.follows_app = true;
     cluster.reads_secrets = !args.no_secrets;
     cluster.sealing.secrets = state_secrets;
+    cluster.sealing.reseals = !args.no_resealing;
     cluster.placement = !args.no_placement;
     cluster.wasi3 = args.experimental_wasi_0_3;
     cluster.rebalance = !args.no_rebalance;

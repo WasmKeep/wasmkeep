@@ -176,6 +176,8 @@ mod ready_early;
 mod recorded_head;
 #[path = "removal.rs"]
 mod removal;
+#[path = "resealing.rs"]
+mod resealing;
 #[path = "restart_at_once.rs"]
 mod restart_at_once;
 mod restore;

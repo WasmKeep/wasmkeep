@@ -994,6 +994,22 @@ fn idle_sweep_is_a_process_switch_on_by_default() {
     assert!(!serve(&[]).unwrap().no_idle_sweep);
 }
 
+#[test]
+fn resealing_is_a_process_switch_on_by_default() {
+    let on = parse(&format!("{LISTEN}{}", app("acme/shop", "shop-1", "")), at()).unwrap();
+    assert_eq!(on.process.resealing, None);
+    assert!(!through_file(&on).no_resealing);
+    let app = app("acme/shop", "shop-1", "");
+    let off = format!("[process]\nresealing = false\n{LISTEN}{app}");
+    let off = parse(&off, at()).unwrap();
+    assert_eq!(off.process.resealing, Some(false));
+    assert!(through_file(&off).no_resealing);
+    let e = err(&format!("[process]\nresealing = 0\n{LISTEN}{app}"));
+    assert!(e.contains("resealing"), "{e}");
+    assert!(serve(&["--no-resealing"]).unwrap().no_resealing);
+    assert!(!serve(&[]).unwrap().no_resealing);
+}
+
 /// ADR 0032, section 3: `connection` is a key of an app's table, never of
 /// the process, mapping a binding to the file of its URL, as
 /// `--connection NAME=FILE` gives it; a name that is not a binding name

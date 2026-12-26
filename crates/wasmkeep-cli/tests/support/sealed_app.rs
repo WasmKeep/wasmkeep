@@ -20,6 +20,20 @@ pub async fn seal_app(
     key: &SecretsKey,
     used: Use,
 ) -> StateKeys {
+    let app = seal_line(store, root, key, used).await;
+    let data_key = app.read(std::slice::from_ref(key), 0).await.unwrap();
+    seal_history(store, root, &[], &data_key).await;
+    app
+}
+
+/// [`seal_app`], its history left as it is: what `state seal` leaves to the nodes.
+#[allow(dead_code)] // not every test crate
+pub async fn seal_line(
+    store: &Arc<dyn ObjectStore>,
+    root: &StateRoot,
+    key: &SecretsKey,
+    used: Use,
+) -> StateKeys {
     // Every app that is sealed has a floor by then. Of one without, this is what
     // its first writer creates.
     let floors = ObjectStoreBucket::new(Arc::clone(store), root.prefix().to_owned());
@@ -31,14 +45,13 @@ pub async fn seal_app(
     }
     let app = StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app());
     let keys = std::slice::from_ref(key);
-    let data_key = app.first(keys).await.unwrap();
+    app.first(keys).await.unwrap();
     let [from, to] = [Use::Unused, used].map(|used| Current {
         number: 0,
         oldest: 0,
         used,
     });
     app.advance(keys, from, to).await.unwrap();
-    seal_history(store, root, &[], &data_key).await;
     app
 }
 

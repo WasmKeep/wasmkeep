@@ -145,6 +145,9 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_placements_received_total` | counter | app, `outcome` | Placed wake-ups received. |
 | `wasmkeep_placement_kept_total` | counter | app, `reason` | Placeable wake-ups kept on this node. |
 | `wasmkeep_placement_apart_total` | counter | app, `outcome` | Wake-ups of an actor whose companion this node held (apart). |
+| `wasmkeep_reseal_actors` | gauge | app, `state` (`waiting`, `collecting`, `stuck`) | Actors whose old history this node is not done with, while an app's old history is sealed again ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)): `waiting` is tried again soon; `collecting` was written, and its old objects wait for the retention window; `stuck` is what the pass cannot do (the log names three). Of the actors that nobody holds, on the app's collecting node only. |
+| `wasmkeep_resealed_actors_total` | counter | app, `outcome` (`written`, `collecting`, `clean`, `elsewhere`, `busy`, `stuck`, `failed`) | Actors looked at for that, by what came of it. |
+| `wasmkeep_resealing` | gauge | app | 1 while this node seals an app's old history again; 0 on a node with `--no-resealing`, or once it is over. |
 | `wasmkeep_sealed_writes_refused_total` | counter | app | Writes not sent because this node refuses the app for its encryption ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
 | `wasmkeep_state_keys_denied` | gauge | app | 1 while this node may not read how the app is encrypted in the bucket ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
 | `wasmkeep_placement_spread_total` | counter | app, `outcome` | Wake-ups of a big room's edge spread over the live nodes (spread). |

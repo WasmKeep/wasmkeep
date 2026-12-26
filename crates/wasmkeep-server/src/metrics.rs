@@ -563,6 +563,13 @@ pub(crate) struct Metrics {
     pub(crate) placement_apart: Family<AtomicU64>,
     /// 1 while this node may not read how an app is encrypted (ADR 0051).
     pub(crate) state_keys_denied: Family<AtomicU64>,
+    /// Whether this node seals an app's old history again (ADR 0051, section 7; a
+    /// gauge).
+    pub(crate) resealing: Family<AtomicU64>,
+    /// What came of the actors that pass looked at, by `outcome`.
+    pub(crate) resealed_actors: Family<AtomicU64>,
+    /// The actors it is not done with, by `state` (a gauge).
+    pub(crate) reseal_actors: Family<AtomicU64>,
     /// Objects of the history of an app that this node refuses for its
     /// encryption, not written (ADR 0051).
     pub(crate) sealed_writes_refused: Family<AtomicU64>,
@@ -1760,6 +1767,20 @@ pub(crate) fn placement_apart(app: &str, outcome: &str) {
 pub(crate) fn state_keys_denied(app: &str, denied: bool) {
     let gauge = METRICS.state_keys_denied.get_in(app, &[]);
     gauge.store(u64::from(denied), Ordering::Relaxed);
+}
+/// Whether this node seals the old history of the app `app` names again.
+pub(crate) fn resealing(app: &str, on: bool) {
+    let gauge = METRICS.resealing.get_in(app, &[]);
+    gauge.store(u64::from(on), Ordering::Relaxed);
+}
+/// What came of one actor that pass looked at.
+pub(crate) fn resealed(app: &str, outcome: &str) {
+    inc(&METRICS.resealed_actors.get_in(app, &[("outcome", outcome)]));
+}
+/// How many actors that pass is not done with, by `state`.
+pub(crate) fn reseal_actors(app: &str, state: &str, n: u64) {
+    let gauge = METRICS.reseal_actors.get_in(app, &[("state", state)]);
+    gauge.store(n, Ordering::Relaxed);
 }
 /// An object of the history of the app `app` names was not written: the app is
 /// refused here, and is or may be encrypted.

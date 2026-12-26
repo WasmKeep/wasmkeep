@@ -518,6 +518,7 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
         t.continuations_changed += c.continuations_changed;
         t.pending_releases += c.pending_releases;
         t.continued_after_pending += c.continued_after_pending;
+        t.at_rest += c.at_rest;
     }
     eprintln!(
         "replication {what}: {} seeds x 30 s: {acked} acknowledged writes, all restored; \
@@ -595,6 +596,25 @@ fn idle_compaction_beside_collection_keeps_every_acknowledged_write() {
         "with idle compaction and collection",
     );
     assert!(c.deleted > 0, "no pass deleted anything: {c:?}");
+}
+
+/// ADR 0051, section 7: a holder that wrote nothing deletes below the snapshot that the
+/// hold right before it left, also when that one ended in a crash, and then goes to sleep
+/// again or writes. That a snapshot above the head it restored is not taken for one is
+/// scripted in `wasmkeep_cluster::replication`'s unit tests: these runs do not get there.
+#[test]
+fn a_holder_that_collects_below_the_snapshot_before_its_own_hold_loses_nothing() {
+    for collect in [Collect::Off, Collect::Safe] {
+        let c = idle_holds(
+            Rules {
+                idle: Idle::AtRest,
+                collect,
+                ..SAFE_IDLE
+            },
+            "with holders that collect at rest",
+        );
+        assert!(c.at_rest > 0, "no holder deleted anything: {c:?}");
+    }
 }
 
 /// The first seed within the budget whose run `fails`, run twice to show

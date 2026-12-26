@@ -1164,6 +1164,24 @@ pub(super) fn render_page(
             &m.state_keys_denied,
         ),
         (
+            "wasmkeep_resealing",
+            "gauge",
+            "1 while this node seals an app's old history again (ADR 0051), by tenant and app; 0 on a node that leaves it to others.",
+            &m.resealing,
+        ),
+        (
+            "wasmkeep_resealed_actors_total",
+            "counter",
+            "Actors looked at to seal their old history again (ADR 0051), by tenant, app and outcome.",
+            &m.resealed_actors,
+        ),
+        (
+            "wasmkeep_reseal_actors",
+            "gauge",
+            "Actors whose old history this node is not done with (ADR 0051), by tenant, app and state.",
+            &m.reseal_actors,
+        ),
+        (
             "wasmkeep_sealed_writes_refused_total",
             "counter",
             "Writes not sent because this node refuses the app for its encryption (ADR 0051), by tenant and app.",

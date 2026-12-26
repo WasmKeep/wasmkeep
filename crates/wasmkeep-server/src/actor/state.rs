@@ -531,7 +531,10 @@ impl ActorState {
     pub(super) async fn idle_snapshot(&mut self, batched: bool) -> Option<BoxFuture<'static, ()>> {
         use crate::replica::{IdleSkip, PeriodicOutcome};
         let cluster = self.cluster.clone()?;
-        if !cluster.idle_compaction {
+        // The older history that `state seal` or `state rotate-key` left goes also where
+        // idle actors keep theirs.
+        let resealing = cluster.resealing_begun();
+        if !cluster.idle_compaction && resealing.is_none() {
             return None;
         }
         let generation = self.hold_generation()?;
@@ -546,7 +549,11 @@ impl ActorState {
         self.settle_flight(None).await;
         // The checks that need nothing of the database first: most
         // hibernations want none.
-        if let Err(skip) = slot.lock().await.idle_snapshot_possible() {
+        let possible = slot.lock().await.idle_snapshot_possible();
+        if let Err(skip) = possible {
+            if let (IdleSkip::NotWriter, Some(goal)) = (&skip, resealing) {
+                return self.collect_resealed_at_rest(goal).await;
+            }
             self.no_idle_snapshot(&skip);
             return None;
         }
@@ -554,14 +561,70 @@ impl ActorState {
             Ok(Some(Some(bytes))) => bytes,
             _ => return None,
         };
-        if let Err(skip) = slot.lock().await.idle_snapshot_wanted(bytes) {
-            self.no_idle_snapshot(&skip);
-            return None;
+        let wanted = slot.lock().await.idle_snapshot_wanted(bytes, false);
+        // Asked for only if the actor's old history needs it (ADR 0051, section 7).
+        let owed = match (&wanted, resealing) {
+            (Ok(()) | Err(IdleSkip::BelowThreshold), Some(goal)) => {
+                self.owes_a_snapshot(goal).await
+            }
+            _ => false,
+        };
+        match wanted {
+            Ok(()) if cluster.idle_compaction || owed => {}
+            Err(IdleSkip::BelowThreshold) if owed => {}
+            Ok(()) => return None,
+            Err(skip) => {
+                self.no_idle_snapshot(&skip);
+                return None;
+            }
         }
         let Ok(permit) = Arc::clone(&cluster.idle_snapshot_slots).try_acquire_owned() else {
             crate::metrics::idle_snapshot("busy");
             return None;
         };
+        let job = self.start_head_snapshot(&slot, batched, owed).await?;
+        let (position, collector) = (job.position(), job.collector());
+        let upload = tokio::spawn(async move {
+            let _permit = permit;
+            job.run().await
+        });
+        let (address, retention) = (self.address.clone(), cluster.history_retention);
+        Some(Box::pin(async move {
+            let outcome = upload.await.unwrap_or(PeriodicOutcome::Failed);
+            let budget = {
+                let mut replica = slot.lock().await;
+                replica.settle_periodic();
+                replica.upload_budget()
+            };
+            if matches!(outcome, PeriodicOutcome::Created | PeriodicOutcome::Existed) {
+                let request = CollectRequest {
+                    collector,
+                    snapshot: position,
+                    retention,
+                    erase: None,
+                };
+                let collected =
+                    tokio::time::timeout(budget, run_collection(&address, &request)).await;
+                if collected.is_err() {
+                    tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), "collection after an idle snapshot cut at its budget; the next pass collects");
+                }
+            }
+        }))
+    }
+
+    /// Copies the database at the acknowledged head and starts its snapshot there
+    /// ([`Replica::start_idle_snapshot`]), the caller being where
+    /// [`Self::idle_snapshot`] is. `None`: not started, logged, and the actor given up
+    /// if it may not go on.
+    ///
+    /// [`Replica::start_idle_snapshot`]: crate::replica::Replica::start_idle_snapshot
+    pub(super) async fn start_head_snapshot(
+        &mut self,
+        slot: &SharedReplica,
+        batched: bool,
+        owed: bool,
+    ) -> Option<crate::replica::PeriodicSnapshot> {
+        use crate::replica::IdleSkip;
         let copied = self
             .db_at()
             .run(move |db| {
@@ -593,48 +656,20 @@ impl ActorState {
             }
         };
         let mut replica = slot.lock().await;
-        let job = match replica.start_idle_snapshot(all).await {
-            Ok(job) => job,
+        match replica.start_idle_snapshot(all, owed).await {
+            Ok(job) => Some(job),
             Err(IdleSkip::Refused(reason)) => {
                 crate::metrics::idle_snapshot("refused");
                 drop(replica);
                 self.abandon(&format!("idle snapshot refused: {reason}"));
-                return None;
+                None
             }
             Err(skip) => {
                 drop(replica);
                 self.no_idle_snapshot(&skip);
-                return None;
+                None
             }
-        };
-        drop(replica);
-        let (position, collector) = (job.position(), job.collector());
-        let upload = tokio::spawn(async move {
-            let _permit = permit;
-            job.run().await
-        });
-        let (address, retention) = (self.address.clone(), cluster.history_retention);
-        Some(Box::pin(async move {
-            let outcome = upload.await.unwrap_or(PeriodicOutcome::Failed);
-            let budget = {
-                let mut replica = slot.lock().await;
-                replica.settle_periodic();
-                replica.upload_budget()
-            };
-            if matches!(outcome, PeriodicOutcome::Created | PeriodicOutcome::Existed) {
-                let request = CollectRequest {
-                    collector,
-                    snapshot: position,
-                    retention,
-                    erase: None,
-                };
-                let collected =
-                    tokio::time::timeout(budget, run_collection(&address, &request)).await;
-                if collected.is_err() {
-                    tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), "collection after an idle snapshot cut at its budget; the next pass collects");
-                }
-            }
-        }))
+        }
     }
 
     fn no_idle_snapshot(&self, skip: &crate::replica::IdleSkip) {

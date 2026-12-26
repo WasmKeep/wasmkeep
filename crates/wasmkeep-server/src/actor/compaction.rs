@@ -192,6 +192,10 @@ pub(crate) struct Entry {
     /// erase, once done, arms one more erase then, on its own release's
     /// record (#520). `None` for any other pass.
     pub(crate) again_ms: Option<u64>,
+    /// Owed to the pass that seals old history again (ADR 0051, section 7): it runs
+    /// whatever the class's idle limit and `--no-idle-compaction` say, or the older
+    /// objects would stay for good.
+    pub(crate) reseal: bool,
 }
 
 impl Entry {
@@ -215,6 +219,7 @@ impl Entry {
             fruitless: 0,
             erase: false,
             again_ms: None,
+            reseal: false,
         };
         assert_eq!(entry.generation, entry.snapshot_generation);
         assert_eq!(entry.continued, 0);
@@ -277,6 +282,9 @@ pub(crate) struct Queue {
     /// Erases owed by deletes (every delete owes one), by record key: the
     /// position of the snapshot at the reset ([`Self::owe_erase`]).
     owed: std::sync::Mutex<HashMap<String, SegmentId>>,
+    /// The holds that sealed an actor's history again, by record key: the
+    /// generation of each ([`Self::owe_reseal`]).
+    resealed: std::sync::Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Debug, Default)]
@@ -369,6 +377,61 @@ impl Queue {
             )
     }
 
+    /// The hold of `key` at `generation` seals the actor's history again: the entry
+    /// that its release queues is let through ([`Entry::reseal`]).
+    pub(crate) fn owe_reseal(&self, key: &str, generation: u64) {
+        let mut resealed = self.resealed.lock().unwrap_or_else(|p| p.into_inner());
+        if resealed.len() < QUEUE_MAX || resealed.contains_key(key) {
+            resealed.insert(key.to_owned(), generation);
+        }
+    }
+
+    fn take_resealed(&self, hold: &Hold) -> bool {
+        let mut resealed = self.resealed.lock().unwrap_or_else(|p| p.into_inner());
+        // One of a later hold stays: this release is handled late.
+        if resealed.get(&hold.key).is_none_or(|g| *g > hold.generation) {
+            return false;
+        }
+        resealed.remove(&hold.key) == Some(hold.generation)
+    }
+
+    /// Queues `entry`, whose older objects are owed to the pass over old history, or
+    /// lets the one through that is there. Not while a pass of the actor releases.
+    pub(crate) fn push_reseal(&self, entry: Entry) -> PushAbsent {
+        let entry = Entry {
+            reseal: true,
+            ..entry
+        };
+        let key = entry.key.clone();
+        let pushed = self.push_absent(entry);
+        if pushed == PushAbsent::Present
+            && let Some(there) = self.lock().by_key.get_mut(&key)
+        {
+            there.reseal = true;
+        }
+        pushed
+    }
+
+    /// How many entries wait for the pass over old history.
+    pub(crate) fn reseals(&self) -> usize {
+        self.lock().by_key.values().filter(|e| e.reseal).count()
+    }
+
+    /// Forgets every entry that `--no-idle-compaction` holds back.
+    fn keep_reseals(&self) {
+        let mut q = self.lock();
+        let gone = |e: &&Entry| !e.reseal;
+        let keys: Vec<String> = q
+            .by_key
+            .values()
+            .filter(gone)
+            .map(|e| e.key.clone())
+            .collect();
+        for key in keys {
+            q.remove(&key);
+        }
+    }
+
     /// Recovery must not overwrite a release or an armed continuation.
     pub(crate) fn push_absent(&self, entry: Entry) -> PushAbsent {
         // Same lock order as continue_at: continuation, then queue.
@@ -430,6 +493,10 @@ impl Queue {
             q.by_due.clear();
         }
         self.owed.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.resealed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.end_all_armed();
     }
 
@@ -721,6 +788,7 @@ impl Cluster {
     /// after it) cleared it, and that entry stays.
     pub(crate) fn note_idle_release(&self, hold: &Hold, written: Option<Version>, read_back: bool) {
         let erase = self.idle_passes.take_owed(hold);
+        let reseal = self.idle_passes.take_resealed(hold);
         let Some(version) = written else {
             self.idle_passes.end_armed(&hold.key, Some(hold.generation));
             return;
@@ -729,7 +797,8 @@ impl Cluster {
             if !read_back {
                 self.idle_passes.remove(&hold.key);
             }
-            if self.idle_compaction && self.app_refusal().is_none() {
+            // With compaction off, only a pass over old history armed one.
+            if self.app_refusal().is_none() {
                 if read_back {
                     self.idle_passes.continue_at(
                         &hold.key,
@@ -746,7 +815,7 @@ impl Cluster {
             }
             return;
         }
-        if !self.idle_compaction || self.app_refusal().is_some() {
+        if !(self.idle_compaction || reseal) || self.app_refusal().is_some() {
             return;
         }
         let now = now_ms();
@@ -783,6 +852,7 @@ impl Cluster {
             fruitless: 0,
             erase,
             again_ms,
+            reseal,
         });
     }
 
@@ -1385,8 +1455,9 @@ pub(super) async fn compaction_loop(
                 return;
             }
             if !cluster.idle_compaction {
-                cluster.idle_passes.clear();
-            } else if !cluster.idle_passes.is_paused() {
+                cluster.idle_passes.keep_reseals();
+            }
+            if !cluster.idle_passes.is_paused() {
                 while let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
                     let Some(entry) = cluster.idle_passes.take_due(now_ms(), 1).pop() else {
                         break;
@@ -1473,7 +1544,8 @@ async fn pass_one(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(address.class());
-    if !entry.erase && limited {
+    // So is what the pass over old history owes: its hold carries the origin.
+    if !entry.erase && !entry.reseal && limited {
         return Compacted::Refused("the class has an idle limit".into());
     }
     // The erase owed a window after a delete is for a class without an
@@ -1618,6 +1690,7 @@ mod tests {
             fruitless: 0,
             erase: false,
             again_ms: None,
+            reseal: false,
         }
     }
 

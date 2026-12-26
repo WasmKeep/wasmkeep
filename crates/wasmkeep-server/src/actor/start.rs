@@ -556,6 +556,14 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 Arc::downgrade(&cluster),
             ));
+            // What `state seal` and `state rotate-key` left under an older key, or in
+            // the clear (ADR 0051, section 7): this node's own actors, and on the
+            // collecting node those of nobody.
+            tokio::spawn(resealing::resealing_loop(
+                Arc::downgrade(&service.inner),
+                Arc::downgrade(&cluster),
+                !config.no_alarms,
+            ));
             // Deleted actors' files and other epochs' (ADR 0030), on the
             // same node.
             tokio::spawn(blob_sweeps::sweep_loop(

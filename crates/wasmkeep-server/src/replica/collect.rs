@@ -14,6 +14,9 @@ use wasmkeep_cluster::replication::split_erased;
 /// to write.
 pub(crate) const COLLECT_BATCH: usize = 20;
 
+/// The snapshot to delete below, and the keys that may go, of a listing.
+type Rule<'a> = dyn Fn(&Listing) -> Option<(SegmentId, Vec<String>)> + Send + Sync + 'a;
+
 /// Garbage collection of one actor's history by its owner (ADR 0012),
 /// detached from the replica: the owner's generation, and a view of its
 /// lease, checked before every batch of deletes.
@@ -120,12 +123,40 @@ impl Collector {
         stop: &(dyn Fn() -> bool + Send + Sync),
         let_go: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<IdleCollected, ReplicaError> {
+        let rule = |listing: &Listing| idle_collectable(listing, self.generation);
+        self.collect_by(&rule, retention, batch, stop, let_go).await
+    }
+
+    /// [`Self::collect_idle`] by the actor's holder, whose acknowledged head is `head`,
+    /// below a snapshot that it finds
+    /// ([`holder_collectable`](wasmkeep_cluster::replication::holder_collectable)).
+    pub(crate) async fn collect_held(
+        &self,
+        head: SegmentId,
+        retention: std::time::Duration,
+        stop: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<IdleCollected, ReplicaError> {
+        let rule = |listing: &Listing| {
+            wasmkeep_cluster::replication::holder_collectable(listing, self.generation, head)
+        };
+        self.collect_by(&rule, retention, COLLECT_BATCH, stop, stop)
+            .await
+    }
+
+    async fn collect_by(
+        &self,
+        rule: &Rule<'_>,
+        retention: std::time::Duration,
+        batch: usize,
+        stop: &(dyn Fn() -> bool + Send + Sync),
+        let_go: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<IdleCollected, ReplicaError> {
         if !self.lease.is_valid() {
             return Err(ReplicaError::Late);
         }
         let listed = self.list().await?;
         let listing = Listing::from_keys(listed.iter().map(|(k, _)| k.as_str()));
-        let Some((snapshot, gone)) = idle_collectable(&listing, self.generation) else {
+        let Some((snapshot, gone)) = rule(&listing) else {
             return Ok(IdleCollected::NoSnapshot);
         };
         // This hold did not make that snapshot, and knows it by its name alone.

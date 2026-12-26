@@ -480,6 +480,30 @@ pub async fn pending_restores<K: Keys>(
         .collect())
 }
 
+/// Whether a restore request of the actor `class`/`name` is pending
+/// ([`pending_restores`]).
+///
+/// # Errors
+///
+/// The listing's.
+pub async fn restore_pending<K: Keys>(
+    keys: &K,
+    root: &StateRoot,
+    class: &str,
+    name: &str,
+) -> Result<bool, BucketError> {
+    let folder = restore_key(root, class, name, "");
+    let listed = keys.list_keys(&folder).await?;
+    let ended = |key: &str| {
+        let outcome = |o: &&str| listed.iter().any(|(k, _)| *k == format!("{key}.{o}"));
+        RESTORE_OUTCOMES.iter().any(outcome)
+    };
+    Ok(listed.iter().any(|(key, at)| {
+        let request = key.strip_prefix(STATE_PREFIX);
+        request.is_some_and(|key| parse_restore(key, *at).is_some()) && !ended(key)
+    }))
+}
+
 fn restore_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {
     root.key(
         Family::Restores,

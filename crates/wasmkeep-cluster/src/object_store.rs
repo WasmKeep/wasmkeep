@@ -273,7 +273,76 @@ impl Directory for ObjectStoreBucket {
 /// one read's time, not one more read per object before it.
 const READS_AT_ONCE: usize = 16;
 
+/// The node leases of one app, each with the bucket's time of its last write
+/// ([`ObjectStoreBucket::app_leases`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppLeases {
+    /// The app's nodes, each with that time.
+    pub nodes: Vec<(crate::membership::NodeInfo, u64)>,
+    /// Objects that are no lease this version reads: each may be a node of the app.
+    pub unread: Vec<String>,
+}
+
+impl AppLeases {
+    /// The leases for [`Quiet::look`](crate::sealed_state::Quiet::look).
+    pub fn seen(&self) -> impl Iterator<Item = crate::sealed_state::LeaseSeen<'_>> {
+        self.nodes.iter().filter_map(|(node, modified_ms)| {
+            Some(crate::sealed_state::LeaseSeen {
+                node: &node.id,
+                instance: node.instance.as_deref()?,
+                state: node.lease?,
+                modified_ms: *modified_ms,
+                said: node.sealed_state.as_ref(),
+            })
+        })
+    }
+}
+
 impl ObjectStoreBucket {
+    /// Every node lease of `app` (`tenant/app`), the body and the time of each from one
+    /// answer: all of them, or an error. A node that is left out would pass for one
+    /// that ended, so an object that goes away between the listing and its read is an
+    /// error too, and one that does not read as a lease is named.
+    ///
+    /// # Errors
+    /// The bucket did not say to the end.
+    pub async fn app_leases(&self, app: &str) -> Result<AppLeases, BucketError> {
+        use crate::control::Keys as _;
+        use crate::membership::NODES_PREFIX;
+        use futures_util::{StreamExt as _, TryStreamExt as _};
+        let listed = self.list_keys(NODES_PREFIX).await?;
+        let reads: Vec<_> = listed
+            .into_iter()
+            .map(|(key, _)| async move {
+                let read = self.get_body_modified(&key).await?;
+                let (body, modified_ms) = read.ok_or_else(|| {
+                    BucketError::Unavailable(format!("{key} went away while it was read"))
+                })?;
+                Ok::<_, BucketError>((key, body, modified_ms))
+            })
+            .collect();
+        let read: Vec<(String, Vec<u8>, u64)> = futures_util::stream::iter(reads)
+            .buffered(self.reads_at_once)
+            .try_collect()
+            .await?;
+        let mut found = AppLeases::default();
+        for (key, body, modified_ms) in read {
+            let node = crate::membership::NodeInfo::decode(&body)
+                .filter(|n| key.strip_prefix(NODES_PREFIX) == Some(n.id.as_str()));
+            match node {
+                Some(node) if node.app == app => found.nodes.push((node, modified_ms)),
+                Some(_) => {}
+                // An operator's fence where no lease was, and the mark that a removed
+                // one leaves: no process of either.
+                None if crate::node_lease::NodeLeaseObject::decode(&body)
+                    .is_some_and(|o| crate::node_lease::created_fence(&o)) => {}
+                None if crate::node_lease::forgotten(&body).is_some() => {}
+                None => found.unread.push(key),
+            }
+        }
+        Ok(found)
+    }
+
     /// The bodies of `objects` (each its key and its location), read up to
     /// the configured concurrency (default [`READS_AT_ONCE`]) at a time, in the order given; one that is gone
     /// (deleted between a listing and its read, or by `cluster forget`) is
@@ -584,6 +653,58 @@ mod tests {
         fn now_ms(&self) -> u64 {
             self.0.load(std::sync::atomic::Ordering::Relaxed)
         }
+    }
+
+    /// Every lease of the app, with the bucket's time of each; what is no lease and may
+    /// be a node's is named, and what surely is none is passed over.
+    #[tokio::test]
+    async fn the_leases_of_an_app_are_all_there_or_named() {
+        use crate::lease::Bucket as _;
+        use crate::node_lease::{NodeLeaseObject, NodeState, encode_forgotten};
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let bucket = ObjectStoreBucket::new(store, "p/".to_owned());
+        let lease = |id: &str, app: &str, state: NodeState| {
+            let payload = format!("{id}\nhttp://{id}\n0.19.0\n{app}\n\n\nserving\n\n\n");
+            let lease = NodeLeaseObject {
+                state,
+                instance: Some("one".into()),
+                written_at_ms: 1,
+            };
+            lease.encode_with(payload.as_bytes())
+        };
+        let fence_over_nothing = NodeLeaseObject {
+            state: NodeState::Fenced,
+            instance: None,
+            written_at_ms: 1,
+        };
+        for (key, body) in [
+            ("nodes/a", lease("a", "acme/shop", NodeState::Live)),
+            ("nodes/b", lease("b", "acme/shop", NodeState::Released)),
+            ("nodes/c", lease("c", "acme/other", NodeState::Live)),
+            ("nodes/moved", lease("d", "acme/shop", NodeState::Live)),
+            ("nodes/later", b"wasmkeep-node 9\nlive x\n1\n".to_vec()),
+            ("nodes/fence", fence_over_nothing.encode()),
+            ("nodes/gone", encode_forgotten(1)),
+        ] {
+            bucket.create(key, body).await.unwrap();
+        }
+        let found = bucket.app_leases("acme/shop").await.unwrap();
+        let seen: Vec<_> = found
+            .seen()
+            .map(|lease| (lease.node, lease.instance, lease.state))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", "one", NodeState::Live),
+                ("b", "one", NodeState::Released)
+            ]
+        );
+        for (node, at) in &found.nodes {
+            let key = format!("nodes/{}", node.id);
+            assert_eq!(bucket.modified_ms(&key).await.unwrap(), Some(*at));
+        }
+        assert_eq!(found.unread, ["nodes/later", "nodes/moved"]);
     }
 
     fn clock(t: u64) -> (At, Arc<std::sync::atomic::AtomicU64>) {
