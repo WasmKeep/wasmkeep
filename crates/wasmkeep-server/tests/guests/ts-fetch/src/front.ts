@@ -2,7 +2,7 @@
 // answer alike: crates/wasmkeep-server/tests/front_langs.rs says what each route is
 // asked, and holds the answers. Rust has the same routes (../../sdk-front).
 import {
-  CallError, acceptChannels, actors, caller, defineFront, env, handOff, host, http, isChannel, isWebSocket, room, scheme, unavailable,
+  CallError, acceptChannels, actors, caller, defineFront, env, handOff, host, http, isChannel, isWebSocket, kv, queue, room, scheme, unavailable, workflow,
   type ActorResponse, type CallResponse,
 } from "@wasmkeep/sdk/front";
 
@@ -39,6 +39,38 @@ function join(query: string): ActorResponse {
   }
 }
 
+const failure = (f: () => unknown): string => {
+  try {
+    return `ran: ${f()}`;
+  } catch (e) {
+    return (e as Error).message;
+  }
+};
+const text = (b: Uint8Array) => new TextDecoder().decode(b);
+
+/** A key-value store: a version, what was put, a condition that does not hold, the keys. */
+function stores(): string {
+  const store = new kv.Client("kv", 2);
+  const version = store.put("a", "one");
+  const got = store.get("a");
+  const stale = failure(() => store.compareAndSet("a", version + 7, "two"));
+  return `${version} ${got ? text(got.value) : ""} | ${stale} | ${store.list("", undefined, 10).length}`;
+}
+
+function queues(): string {
+  const inbox = new queue.Client("queue/inbox");
+  const id = inbox.send("hello");
+  const [message] = inbox.lease(10, 5000);
+  return `${id} ${text(message.body)} ${inbox.ack(message)} ${inbox.ack(message)}`;
+}
+
+function workflows(): string {
+  const orders = new workflow.Client("orders");
+  const none = failure(() => orders.status("nobody"));
+  const started = orders.start("o-1", "item=tea");
+  return `${none} | ${!["running", "waiting"].includes(started.state)} | ${orders.cancel("o-1").state}`;
+}
+
 export default defineFront({
   fetch(req) {
     const [path, query = ""] = req.path.split("?");
@@ -72,6 +104,14 @@ export default defineFront({
       }
       case "/fetch":
         return fetched(param(query, "url") ?? "");
+      case "/kv":
+        return stores();
+      case "/kv-map":
+        return failure(() => kv.Client.onMap("kv", "nowhere").get("a"));
+      case "/queue":
+        return queues();
+      case "/workflow":
+        return workflows();
       case "/twice":
         return fields?.get("x-twice") ?? "none";
       case "/headers":

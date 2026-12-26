@@ -5,7 +5,7 @@
 use wasmkeep_sdk::front::actors::CallError;
 use wasmkeep_sdk::front::{self, Caller, actors, calls, env};
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
-use wasmkeep_sdk::room;
+use wasmkeep_sdk::{kv, queue, room, workflow};
 
 struct Front;
 
@@ -43,6 +43,33 @@ fn said(r: Result<actors::Response, CallError>) -> String {
         Ok(r) => format!("{}:{}", r.status, String::from_utf8_lossy(&r.body).trim_end()),
         Err(e) => kind(&e).into(),
     }
+}
+
+/// A key-value store: a version, what was put, a condition that does not hold, the keys.
+fn stores() -> Result<String, kv::Error> {
+    let store = kv::Client::new("kv", 2);
+    let version = store.put("a", "one")?;
+    let got = store.get("a")?.map(|e| String::from_utf8_lossy(&e.value).into_owned());
+    let stale = store.compare_and_set("a", Some(version + 7), "two").unwrap_err();
+    let keys = store.list("", None, 10)?.len();
+    Ok(format!("{version} {} | {stale} | {keys}", got.unwrap_or_default()))
+}
+
+fn queues() -> Result<String, queue::Error> {
+    let inbox = queue::Client::new("queue/inbox");
+    let id = inbox.send("hello")?;
+    let leased = inbox.lease(10, 5_000)?;
+    let body = String::from_utf8_lossy(&leased[0].body).into_owned();
+    Ok(format!("{id} {body} {} {}", inbox.ack(&leased[0])?, inbox.ack(&leased[0])?))
+}
+
+fn workflows() -> Result<String, workflow::Error> {
+    let orders = workflow::Client::new("orders");
+    let none = orders.status("nobody").unwrap_err();
+    let started = orders.start("o-1", "item=tea")?;
+    let ended = orders.cancel("o-1")?.state;
+    let ended = if ended == workflow::State::Cancelled { "cancelled" } else { "goes on" };
+    Ok(format!("{none} | {} | {ended}", started.state.is_finished()))
 }
 
 impl http::Guest for Front {
@@ -111,6 +138,13 @@ impl http::Guest for Front {
                 });
                 text(out, &got.unwrap_or_else(|e| e));
             }
+            "/kv" => text(out, &stores().unwrap_or_else(|e| e.to_string())),
+            "/kv-map" => {
+                let e = kv::Client::on_map("kv", "nowhere").get("a").unwrap_err();
+                text(out, &e.to_string());
+            }
+            "/queue" => text(out, &queues().unwrap_or_else(|e| e.to_string())),
+            "/workflow" => text(out, &workflows().unwrap_or_else(|e| e.to_string())),
             "/twice" => text(out, headers.get("x-twice").unwrap_or("none")),
             "/headers" => {
                 let all = [("content-type", "a/b"), ("x-good", "1"), ("bad name", "2"), ("x-after", "3")];

@@ -87,7 +87,6 @@ pub mod front;
 pub mod headers;
 pub mod http;
 mod json;
-#[cfg(feature = "actor")]
 pub mod kv;
 #[cfg(feature = "actor")]
 pub(crate) mod life;
@@ -95,7 +94,6 @@ pub mod mysql;
 pub mod nats;
 pub mod pg;
 pub mod problem;
-#[cfg(feature = "actor")]
 pub mod queue;
 pub mod redis;
 /// The client of a big room (ADR 0040), under the name every SDK has it by; the
@@ -109,19 +107,20 @@ pub mod shard;
 #[cfg(feature = "actor")]
 mod value;
 mod wire;
-#[cfg(feature = "actor")]
 pub mod workflow;
 
+// The compiler shows the line of the gate to a front that uses one of these three.
+
 /// The actor's pending alarm.
-#[cfg(feature = "actor")]
+#[cfg(feature = "actor")] // a front has none of its own: keep state in an actor, and call it
 pub use bindings::wasmkeep::actor::alarms;
 /// The actor's own SQLite database.
-#[cfg(feature = "actor")]
+#[cfg(feature = "actor")] // a front has none of its own: keep state in an actor, and call it
 pub use bindings::wasmkeep::actor::storage;
 #[cfg(feature = "actor")]
 pub use bindings::wasmkeep::actor::types::{Rows, SqlError, SqlErrorKind, Value};
 /// WebSocket connections to this actor.
-#[cfg(feature = "actor")]
+#[cfg(feature = "actor")] // a front has none of its own: keep state in an actor, and call it
 pub use bindings::wasmkeep::actor::websockets;
 #[cfg(feature = "actor")]
 pub use bindings::wasmkeep::actor::websockets::Message;

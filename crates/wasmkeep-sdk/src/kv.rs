@@ -21,6 +21,9 @@
 //! kv.compare_and_set("user:42", Some(version), b"Ada L.")?; // Err(Conflict) if it changed
 //! ```
 //!
+//! A front has the clients too (`default-features = false`); the shards are actors,
+//! and need the `actor` feature.
+//!
 //! Limits, stated plainly: one shard handles one operation at a time, so
 //! throughput per shard is about one durable write per bucket round trip
 //! (a [`PutOptions::local`] write skips that wait); there are no
@@ -35,16 +38,22 @@
 //! [ADR 0015]: https://github.com/wasmkeep/wasmkeep/blob/main/docs/adr/0015-kv-and-queues-as-sdk-patterns.md
 //! [ADR 0049]: https://github.com/wasmkeep/wasmkeep/blob/main/docs/adr/0049-sharding-on-the-directory.md
 
+// The shards' half of what goes over the wire has no user in a front.
+#![cfg_attr(not(feature = "actor"), allow(dead_code))]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
 use crate::directory::{self, Map};
+#[cfg(feature = "actor")]
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
+use crate::now_ms;
 pub use crate::shard::Route;
 use crate::shard::{Failure, Io, Live, Names, Reply, covers_once, parse_refusal, routed};
 use crate::wire::{self, Reader, Writer};
-use crate::{SqlError, Value, alarms, now_ms, params, storage};
+#[cfg(feature = "actor")]
+use crate::{SqlError, Value, alarms, params, storage};
 
 /// Keys are at most this long (bytes).
 pub const MAX_KEY_LEN: usize = 1024;
@@ -180,6 +189,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(feature = "actor")]
 impl From<SqlError> for Error {
     fn from(e: SqlError) -> Self {
         Error::Storage(e.to_string())
@@ -794,6 +804,7 @@ fn check_key(key: &[u8]) -> Result<(), Error> {
 /// The TTL header of a write. Absent, the key does not expire; present, it
 /// must be a whole number of milliseconds that fits in 64 bits, or the
 /// write is answered `400` instead of being stored without expiry.
+#[cfg(feature = "actor")]
 pub(crate) fn ttl_header(headers: &[(String, String)]) -> Result<Option<u64>, (u16, Vec<u8>)> {
     match wire::header(headers, TTL) {
         None => Ok(None),
@@ -806,6 +817,7 @@ pub(crate) fn ttl_header(headers: &[(String, String)]) -> Result<Option<u64>, (u
 
 /// An expiry as the table stores it: past SQLite's integer range it is
 /// kept at the largest one, still an expiry rather than none.
+#[cfg(feature = "actor")]
 fn stored_expiry(at: Option<u64>) -> Option<i64> {
     at.map(|t| i64::try_from(t).unwrap_or(i64::MAX))
 }
@@ -1000,8 +1012,10 @@ impl ReadCache {
 /// only other actors (an outside client gets `403`), and uses the actor's
 /// alarm to delete expired keys.
 #[derive(Debug)]
+#[cfg(feature = "actor")]
 pub struct Shard;
 
+#[cfg(feature = "actor")]
 impl crate::Actor for Shard {
     fn on_init() -> Result<(), String> {
         shard::init().map_err(|e| e.to_string())
@@ -1012,6 +1026,7 @@ impl crate::Actor for Shard {
     }
 }
 
+#[cfg(feature = "actor")]
 impl http::Guest for Shard {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
         shard::handle(request, out);
@@ -1021,6 +1036,7 @@ impl http::Guest for Shard {
 /// The shard side: the table, the operations on it and the protocol
 /// [`Client`] speaks. For a shard class with code of its own; otherwise
 /// export [`Shard`].
+#[cfg(feature = "actor")]
 pub mod shard {
     use super::*;
 
@@ -1473,6 +1489,7 @@ pub mod shard {
     }
 }
 
+#[cfg(feature = "actor")]
 #[path = "kv/mapped.rs"]
 mod on_map;
 /// The mapped store's tables' form, for the schema module's tests.
@@ -1480,6 +1497,7 @@ mod on_map;
 pub(crate) use on_map::mapped::PATTERN as MAPPED_PATTERN;
 #[cfg(feature = "actor")]
 pub(crate) use on_map::past_the_clock;
+#[cfg(feature = "actor")]
 pub use on_map::{KvStore, MAX_MAPPED_VALUE, MappedShard, mapped};
 
 #[cfg(test)]
