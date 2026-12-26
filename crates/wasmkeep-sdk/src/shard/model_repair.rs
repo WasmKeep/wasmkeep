@@ -343,9 +343,12 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
                 // A part put back meanwhile has it otherwise.
                 if parts == io.w.incarnations()
                     && io.w.lives.get()
+                    && !io.w.unaware.get()
                     && io.w.older.borrow().is_empty()
                 {
-                    io.w.has_a_server(&r, &fenced, &ahead, &format!("{:?}", io.steps));
+                    let context = format!("{:?}", io.steps);
+                    io.w.is_not_left_whole(&r, &fenced, &ahead, &context);
+                    io.w.has_a_server(&r, &context);
                 }
                 // An SDK before 0.19 cannot compare: the advice says so instead.
                 if r.clean() && io.w.lives.get() && io.w.older.borrow().is_empty() {
@@ -453,7 +456,7 @@ impl World {
     /// A repair has ended: where a source held a range whole for the shard that the map
     /// names, which had nothing newer, somebody serves it, or a line says what is in the
     /// way. `none` alone is no reason: the rows were there.
-    fn has_a_server(
+    fn is_not_left_whole(
         &self,
         report: &Report,
         fenced: &[(u64, Option<u64>, u64, u64)],
@@ -468,7 +471,7 @@ impl World {
             let lines: Vec<_> = report.lines.iter().map(ToString::to_string).collect();
             assert!(
                 *ahead || !none,
-                "LEFT WITHOUT A SERVER: {lo:x}, whole on {source} for {target}: {lines:?} after {context}"
+                "SET ASIDE WHOLE: {lo:x}, whole on {source} for {target}: {lines:?} after {context}"
             );
         }
     }
@@ -482,6 +485,175 @@ impl World {
                 && hi.is_none_or(|h| p < h)
                 && there.is_some_and(|(t, own)| v >= t && own != value)
         })
+    }
+    /// A repair has ended. In a copy of this world the hold is lifted and everything runs:
+    /// then each range of the map answers a read, or a line of the report over that range
+    /// says that it does not, and the advice what to do.
+    ///
+    /// Asked of every repair that ends, but for three kinds of worlds: one whose hosts do
+    /// not count a restore, one with shards of an older SDK, and one in which a part was
+    /// put back while the repair ran. `WASMKEEP_SHARD_KINDS=1` prints what it met.
+    fn has_a_server(&self, report: &Report, context: &str) {
+        let film = FILM.with_borrow_mut(Option::take);
+        let calls = CALLS.with_borrow_mut(Option::take);
+        let commits = COMMITS.with_borrow_mut(Option::take);
+        let w = restored_with(self.config, 7, &self.frame(), &[]);
+        let keys: Vec<_> = (0..SHARDS).flat_map(|n| w.held_by(&shard(n))).collect();
+        let answers = |p: u64| {
+            let named = w.map().lookup(p).unwrap().target.clone();
+            let ranges = node::ranges_in(&mut w.ctx(&named, true)).unwrap().0;
+            let mut over = ranges.iter().filter(|r| r.state == State::Serving);
+            let key = keys.iter().find(|(k, _)| directory::point(k) == p);
+            let read = |k: &[u8]| w.client(&named, k, KeyOp::Get);
+            over.any(|r| r.lo <= p && r.hi.is_none_or(|h| p < h))
+                && key.is_none_or(|(k, _)| matches!(read(k), Ok((200 | 404, _))))
+        };
+        let mut points: Vec<u64> = keys.iter().map(|(k, _)| directory::point(k)).collect();
+        points.extend(w.map().entries.iter().map(|e| e.lo));
+        for v in report.shards.iter().flatten() {
+            points.extend(v.ranges.iter().map(|r| r.lo));
+        }
+        points.sort_unstable();
+        points.dedup();
+        for _ in 0..200 {
+            points.retain(|p| !answers(*p));
+            let Some((at, name)) = w.next_alarm().filter(|_| !points.is_empty()) else {
+                break;
+            };
+            w.now.set(w.now.get().max(at) + 7);
+            w.fire(&name);
+        }
+        let told = |p: u64| {
+            let within = |lo: u64, hi: Option<u64>| lo <= p && hi.is_none_or(|h| p < h);
+            let changes = |op: u64| {
+                let all = report.shards.iter().flatten();
+                all.filter_map(|v| v.change.as_ref())
+                    .any(|c| c.op == Some(op) && within(c.lo, c.hi))
+            };
+            report.lines.iter().filter(|l| l.blocks()).any(|l| match l {
+                Line::Two { lo, hi, .. }
+                | Line::Unserved { lo, hi }
+                | Line::Lost { lo, hi, .. }
+                | Line::Stale { lo, hi, .. }
+                | Line::Incoming { lo, hi, .. }
+                | Line::Unnamed { lo, hi, .. } => within(*lo, *hi),
+                Line::Blocked { op, .. }
+                | Line::Behind { op, .. }
+                | Line::Ungranted { op, .. }
+                | Line::Orphan { op, .. } => changes(*op),
+                _ => false,
+            })
+        };
+        let advice = crate::shard::advice::advice(&Names::new("kv", "m"), report);
+        let lines: Vec<_> = report.lines.iter().map(ToString::to_string).collect();
+        if std::env::var("WASMKEEP_SHARD_KINDS").is_ok() {
+            eprintln!(
+                "ASKED clean {} left {} {lines:?}",
+                report.clean(),
+                points.len()
+            );
+        }
+        for p in points {
+            let say = |what: &str| {
+                let text =
+                    format!("LEFT WITHOUT A SERVER, {what}: {p:x}: {lines:?} after {context}");
+                if std::env::var("WASMKEEP_SHARD_KINDS").is_ok() {
+                    eprintln!("{text}");
+                } else {
+                    panic!("{text}");
+                }
+            };
+            if report.clean() {
+                say("and clean");
+            } else if !told(p) {
+                say("no line");
+            } else if advice.is_empty() {
+                say("no advice");
+            }
+        }
+        w.serves_what_was_blocked(report, &format!("{lines:?} after {context}"));
+        FILM.with_borrow_mut(|f| *f = film);
+        CALLS.with_borrow_mut(|c| *c = calls);
+        COMMITS.with_borrow_mut(|c| *c = commits);
+    }
+    /// The hold is lifted while rows aside keep a change out, and each shard asks for
+    /// other changes. Then the operator clears those rows as the advice says, and the map
+    /// serves that range. If nothing but this is wrong.
+    fn serves_what_was_blocked(&self, report: &Report, context: &str) {
+        let only = |l: &&Line| !matches!(l, Line::Blocked { .. } | Line::Ungranted { .. });
+        if report.clean() || report.lines.iter().filter(|l| l.blocks()).any(|l| only(&l)) {
+            return;
+        }
+        let run = || {
+            for _ in 0..80 {
+                let Some((at, name)) = self.next_alarm() else {
+                    break;
+                };
+                self.now.set(self.now.get().max(at) + 7);
+                self.fire(&name);
+            }
+        };
+        let change = |op: u64| {
+            let all = report.shards.iter().flatten();
+            let mut all = all.filter_map(|v| v.change.as_ref());
+            all.find(|c| c.source && c.op == Some(op)).unwrap()
+        };
+        // Whatever else was left over: the keeper has it for its own.
+        let current = report.keeper.as_ref().and_then(|k| k.current.as_ref());
+        let blocked = |l: &Line| matches!(l, Line::Blocked { op, .. } if current.is_some_and(|g| g.op == *op));
+        let lines = &report.lines;
+        assert!(
+            lines.iter().any(blocked),
+            "NOT THE KEEPER'S: {current:?}: {context}"
+        );
+        for e in &self.map().entries {
+            let at = e.lo + e.hi.map_or(u64::MAX - e.lo, |h| h - e.lo) / 2;
+            let left = Kind::Merge {
+                keep: directory::Keep::Left,
+            };
+            let right = Kind::Merge {
+                keep: directory::Keep::Right,
+            };
+            for kind in [left, right, Kind::Split { at }] {
+                let mut b = Writer::default();
+                let (lo, hi) = (e.lo, e.hi);
+                change::Ask { lo, hi, kind }.encode(&mut b);
+                let _ = self.deliver(DRIVER, &e.target, "start", &b.finish());
+                run();
+            }
+        }
+        for l in &report.lines {
+            let Line::Blocked { shard, op } = l else {
+                continue;
+            };
+            let c = change(*op);
+            let over = |lo: u64, hi: Option<u64>| {
+                hi.is_none_or(|h| c.lo < h) && c.hi.is_none_or(|h| lo < h)
+            };
+            self.set_hold(Some("m"));
+            for l in &report.lines {
+                if let Line::Aside {
+                    shard: n, lo, hi, ..
+                } = l
+                    && n == shard
+                    && over(*lo, *hi)
+                {
+                    drops_aside(self, *n, *lo);
+                }
+            }
+            self.set_hold(None);
+            run();
+            let named = self.map().lookup(c.lo).unwrap().target.clone();
+            let ranges = node::ranges_in(&mut self.ctx(&named, true)).unwrap().0;
+            let serves = |r: &Range| {
+                r.state == State::Serving && r.lo <= c.lo && r.hi.is_none_or(|h| c.lo < h)
+            };
+            assert!(
+                ranges.iter().any(serves),
+                "CLEARED, AND NOT SERVED: {:x}: {context}",
+                c.lo
+            );
+        }
     }
     /// After a repair that ended clean: a row that the map's shard lacks, or has
     /// under a lower number, or the same with another value, is on a shard that a

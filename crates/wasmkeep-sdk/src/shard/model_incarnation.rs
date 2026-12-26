@@ -2177,8 +2177,9 @@ fn stories() -> Vec<Story> {
             Story::new(frames_reopened(seed).0, (0, 1), keys)
         }));
     }
-    all.push(filmed(&|| chained(65, false)));
-    all.push(filmed(&|| chained(66, true)));
+    all.push(filmed(&|| chained(65, false, false)));
+    all.push(filmed(&|| chained(66, true, false)));
+    all.push(filmed(&|| chained(67, true, true)));
     all
 }
 
@@ -2186,7 +2187,9 @@ fn stories() -> Vec<Story> {
 /// merge back, so that its target held the range before; or (`third`) a
 /// split, then another of the range it gave, to a third shard. Clients write
 /// all along, and every frame of both is a moment to be put back to.
-fn chained(seed: u64, third: bool) -> Story {
+/// Or that one comes back (`back`): its target held the range before, and has a
+/// neighbour that can merge into it meanwhile.
+fn chained(seed: u64, third: bool, back: bool) -> Story {
     let mut r = Run::new(seed, small());
     let keys = upper_keys(&r);
     for k in &keys {
@@ -2194,17 +2197,19 @@ fn chained(seed: u64, third: bool) -> Story {
     }
     faults_off_but(&r.w, Box::new(|_, _, _, _| Fate::Deliver));
     let (mut rng, mut frames, mut first) = (Rng::new(seed), Vec::new(), 0);
-    for change in 0..2 {
+    let part = HALF + HALF / 4;
+    for change in 0..2 + u64::from(back) {
         let source = match (change, third) {
             (0, _) => split_half(&mut r),
+            (2, _) => {
+                let keep = directory::Keep::Left;
+                r.start(part, Kind::Merge { keep }).unwrap()
+            }
             (_, false) => {
                 let keep = directory::Keep::Left;
                 r.start(HALF, Kind::Merge { keep }).unwrap()
             }
-            (_, true) => {
-                let at = HALF + HALF / 4;
-                r.start(HALF, Kind::Split { at }).unwrap()
-            }
+            (_, true) => r.start(HALF, Kind::Split { at: part }).unwrap(),
         };
         first = frames.len();
         for n in 0..5_000 {
@@ -2223,7 +2228,11 @@ fn chained(seed: u64, third: bool) -> Story {
         }
         assert!(r.go(5_000, 0), "change {change}");
     }
-    let sides = if third { (1, 2) } else { (1, 0) };
+    let sides = match (third, back) {
+        (_, true) => (2, 1),
+        (true, _) => (1, 2),
+        _ => (1, 0),
+    };
     Story::chained(frames, first, sides, keys)
 }
 
@@ -2955,7 +2964,7 @@ fn two_copies_of_which_none_is_complete_are_served_again_by_the_calls_advised() 
 /// A backup restored whole: each actor at its own moment, and a new scope
 /// for all, so that every member leaves its change and the map serves nothing
 /// until it is repaired (ADR 0058, section 7). A run reads many actors at once,
-/// in the order of their names, which are the app's: the four of a change are
+/// in the order of their names, which are the app's: the five of a map are
 /// taken here in any order, at any distance. Held and repaired, as the backup
 /// guide says, or repaired only later, it loses no row.
 #[test]
@@ -2965,23 +2974,25 @@ fn a_backup_restored_whole_loses_nothing_and_ends() {
     for seed in 0..histories(36) {
         let story = &stories[(seed % stories.len() as u64) as usize];
         let f = &story.frames;
-        let (source, target) = (shard(story.source), shard(1 - story.source));
+        let (source, target) = (shard(story.source), shard(story.target));
+        let third = shard(3 - story.source - story.target);
         let mut rng = Rng::new(seed ^ 0x6261_636b);
         for _ in 0..4 {
             rng.next();
         }
         let mut at = || rng.below(f.len() as u64) as usize;
-        let (a, b, k, d) = (at(), at(), at(), at());
+        let (a, b, k, d, c) = (at(), at(), at(), at(), at());
         let settings = Settings::of(seed);
         for held in [true, false] {
             let end = {
-                let back: [(&str, &Frame); 4] = [
+                let back: [(&str, &Frame); 5] = [
                     (&source, &f[a]),
                     (&target, &f[b]),
+                    (&third, &f[c]),
                     (KEEPER, &f[k]),
                     ("directory", &f[d]),
                 ];
-                let last = &f[a.max(b).max(k).max(d)];
+                let last = &f[a.max(b).max(k).max(d).max(c)];
                 let w = restored_with(settings.config(), seed, last, &back);
                 for a in w.actors.values() {
                     let mut a = a.borrow_mut();

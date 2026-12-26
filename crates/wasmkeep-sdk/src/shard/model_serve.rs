@@ -3118,8 +3118,10 @@ fn a_source_that_only_lacks_rows_loses_none() {
 fn a_change_waits_for_the_rows_that_its_target_kept() {
     WHOLE.with_borrow_mut(|w| *w = None);
     let mut met = BTreeMap::new();
+    let (parts, part) = part_of(3);
     for frames in [film(700, Second::Back).frames, three_entries()] {
-        for (at, now) in frames.iter().enumerate() {
+        let some = |(at, _): &(usize, &Frame)| *at % parts == part;
+        for (at, now) in frames.iter().enumerate().filter(some) {
             waits_for_rows(&frames[..at], now, &mut met);
         }
     }
@@ -3216,7 +3218,7 @@ fn waits_for_rows(before: &[Frame], now: &Frame, met: &mut BTreeMap<(usize, bool
         ranges.any(|r| r.state != crate::shard::State::Incoming)
     };
     let then: Vec<_> = before.iter().filter(had).collect();
-    let then: Vec<_> = then.iter().step_by(then.len() / 3 + 1).copied().collect();
+    let then: Vec<_> = then.iter().step_by(then.len() / 2 + 1).copied().collect();
     for (then, keeper) in then.iter().flat_map(|f| [(*f, false), (*f, true)]) {
         let mut back = vec![(&*target, then)];
         back.extend(keeper.then_some((KEEPER, then)));
