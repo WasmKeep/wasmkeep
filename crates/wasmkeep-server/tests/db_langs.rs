@@ -1,6 +1,6 @@
 //! The database pattern (ADR 0029) across SDKs: every database class
-//! (Rust `examples/db/database`, TypeScript `examples/ts-db` on QuickJS and
-//! StarlingMonkey) against every app (Rust `examples/db/app` and the
+//! (Rust `examples/db/database`, TypeScript `tests/guests/ts-fetch` on QuickJS and
+//! StarlingMonkey, and `examples/patterns/db`, which a release has) against every app (Rust `examples/db/app` and the
 //! TypeScript one, on both engines), with the same routes and the same
 //! answers byte for byte. The SDKs that have the client alone (Python, Go, C and
 //! Zig) answer the same routes from a guest (`/db/...` in `tests/guests/*-fetch`),
@@ -57,6 +57,10 @@ fn component(lang: &str, role: &str) -> Option<Vec<u8>> {
         });
         return Some(if role == "database" { db } else { app }.clone());
     }
+    if lang == "component" {
+        let db = guests::build_guest("../../examples/patterns/db", "patterns_db");
+        return Some(db);
+    }
     if let Some((_, file)) = GUESTS.iter().find(|(l, _)| *l == lang) {
         let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests");
         return skips::built(&guests.join(file));
@@ -65,8 +69,12 @@ fn component(lang: &str, role: &str) -> Option<Vec<u8>> {
         "quickjs" => format!("{role}.wasm"),
         _ => format!("{role}-starlingmonkey.wasm"),
     };
+    let folder = match role {
+        "database" => "tests/guests/ts-fetch",
+        _ => "../../examples/ts-db",
+    };
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/ts-db")
+        .join(folder)
         .join(&file);
     skips::built(&path)
 }
@@ -85,7 +93,14 @@ async fn start(data: &std::path::Path, db: &[u8], app: &[u8]) -> (SocketAddr, on
             app.to_vec(),
         ),
     ];
-    let svc = ActorService::new(runtime, ActorConfig::new(data), classes).unwrap();
+    let mut config = ActorConfig::new(data);
+    // The limits, for the component; the other classes have them in their code.
+    let limits = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ts-db/db.env"),
+    );
+    let limits = wasmkeep_server::env::parse(&limits.unwrap()).unwrap();
+    config.config.insert("db".into(), limits);
+    let svc = ActorService::new(runtime, config, classes).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -291,6 +306,8 @@ pairs! {
     starlingmonkey_app_starlingmonkey_database: "starlingmonkey", "starlingmonkey";
     starlingmonkey_app_typescript_database: "quickjs", "starlingmonkey";
     typescript_app_starlingmonkey_database: "starlingmonkey", "quickjs";
+    typescript_app_released_database: "component", "quickjs";
+    starlingmonkey_app_released_database: "component", "starlingmonkey";
     python_app_rust_database: "rust", "python";
     go_app_rust_database: "rust", "go";
     go_standard_app_rust_database: "rust", "go_standard";

@@ -171,7 +171,8 @@ that has it, and `db_langs` runs every client against a real handler.
 | Language | Database handler | Database client |
 | --- | --- | --- |
 | Rust | `db::handle`, `db::migrate` | `db::Client` |
-| TypeScript (both engines) | `db.define`, `db.handle`, `db.migrate` | `db.Client` |
+| TypeScript (both engines) | `db.define`, `db.handle`, `db.migrate`: deprecated, gone in 0.22 | `db.Client` |
+| Any | `db.wasm` of a release, from 0.21 | |
 | Python | Not planned | `db.Client` |
 | Go (TinyGo and standard) | Not planned | `db.New` |
 | C (`wasmkeep_db.c` in the build) | Not planned | `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read` |

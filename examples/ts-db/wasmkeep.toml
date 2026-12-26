@@ -1,0 +1,22 @@
+# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "notes"
+
+# The database: one actor for each, here `db/main`. A component of the release, the same
+# in every language. The app brings the schema (src/app.ts).
+[classes.db]
+component = "db.wasm"
+config = "db.env"
+access = "internal"
+
+[classes.app]
+component = "app.wasm"
+build = "npm run build"
+access = "open"
+watch = ["src"]
+
+[dev]
+port = 8080

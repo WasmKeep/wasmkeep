@@ -46,10 +46,15 @@
 //! [ADR 0029]: https://github.com/wasmkeep/wasmkeep/blob/main/docs/adr/0029-a-database-client-as-an-sdk-pattern.md
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::http::{self, IncomingRequest, Method, ResponseOutparam};
 use crate::json::{self, Json};
 use crate::{Rows, SqlError, SqlErrorKind, Value, now_ms, storage, wire};
+
+mod migrations;
+use migrations::Named;
+pub use migrations::handle_migrating;
 
 const PREFIX: &str = "/wasmkeep-db/v1";
 const READ: &str = "/wasmkeep-db/v1/read";
@@ -193,6 +198,8 @@ impl Default for Limits {
 #[derive(Debug, Clone)]
 pub struct Client {
     address: String,
+    migrations: Arc<[String]>,
+    named: Option<Named>,
 }
 
 impl Client {
@@ -202,7 +209,48 @@ impl Client {
     pub fn new(address: &str) -> Self {
         Self {
             address: address.to_owned(),
+            migrations: Arc::default(),
+            named: None,
         }
+    }
+
+    /// The schema, for a database whose class is `db.wasm` of a release: statements, in
+    /// order. A request to a database that has not applied them all brings them first,
+    /// and is then sent again. Only ever append to the list, and give the same one to
+    /// every client of the database.
+    ///
+    /// A list that is a beginning of what is applied goes on, so old code works while a
+    /// deploy rolls: a migration must leave the version before working.
+    pub fn migrations(mut self, migrations: &[&str]) -> Self {
+        self.migrations = migrations.iter().map(|&sql| sql.to_owned()).collect();
+        self.named = migrations::named(&self.migrations);
+        self
+    }
+
+    /// Applies the [`migrations`](Self::migrations) that the database lacks, each once and
+    /// in its own durable transaction; how many. For a deploy step: a slow one is then in
+    /// no user's request.
+    pub fn migrate(&self) -> Result<usize, Error> {
+        if self.migrations.is_empty() {
+            return Ok(0);
+        }
+        let body = migrations::encode_list(&self.migrations);
+        let response = self
+            .post(migrations::MIGRATE, body)
+            .map_err(|e| migrations::call_failed(&e))?;
+        migrations::decode_migrated(response.status, &response.body)
+            .map_err(|e| migrations::explained(migrations::code(&response.body).as_deref(), e))
+    }
+
+    fn post(&self, path: &str, body: String) -> Result<crate::actors::Response, String> {
+        let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+        wire::call_known(
+            &self.address,
+            "POST",
+            path.to_owned(),
+            headers,
+            body.into_bytes(),
+        )
     }
 
     /// The database's address.
@@ -242,11 +290,20 @@ impl Client {
     }
 
     fn send(&self, path: &str, statements: &[Statement]) -> Result<Vec<Outcome>, Error> {
-        let body = encode_request(statements).into_bytes();
-        let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-        let response = wire::call_known(&self.address, "POST", path.to_owned(), headers, body)
-            .map_err(Error::Call)?;
+        let body = migrations::encode_named(statements, self.named.as_ref());
+        let mut response = self.post(path, body.clone()).map_err(Error::Call)?;
+        if self.named.is_none() {
+            return decode_reply(response.status, &response.body, statements);
+        }
+        // Nothing ran: the migrations, then the same request.
+        if response.status == 409
+            && migrations::code(&response.body).as_deref() == Some("migrate-first")
+        {
+            self.migrate()?;
+            response = self.post(path, body).map_err(Error::Call)?;
+        }
         decode_reply(response.status, &response.body, statements)
+            .map_err(|e| migrations::explained(migrations::code(&response.body).as_deref(), e))
     }
 }
 
@@ -448,12 +505,22 @@ fn encode_request(statements: &[Statement]) -> String {
 #[derive(Debug, PartialEq)]
 struct Refusal(u16, &'static str, String);
 
+#[cfg(test)]
 fn decode_request(body: &[u8], limits: &Limits) -> Result<Vec<Statement>, Refusal> {
+    decode(body, limits).map(|(statements, _)| statements)
+}
+
+/// A request, and the client's migrations if it names some.
+fn decode(body: &[u8], limits: &Limits) -> Result<(Vec<Statement>, Option<Named>), Refusal> {
     let bad = |m: &str| Refusal(400, "bad-request", m.to_owned());
     let text = std::str::from_utf8(body).map_err(|_| bad("the body is not UTF-8"))?;
     let j = json::parse(text).ok_or_else(|| bad("the body is not JSON"))?;
-    if !j.has_only(&["statements"]) {
+    if !j.has_only(&["statements", "migrations"]) {
         return Err(bad("expected {\"statements\": [...]} and nothing else"));
+    }
+    let named = j.get("migrations").map(migrations::read_named);
+    if named == Some(None) {
+        return Err(bad("migrations must be a count and a digest"));
     }
     let items = j
         .get("statements")
@@ -522,7 +589,8 @@ fn decode_request(body: &[u8], limits: &Limits) -> Result<Vec<Statement>, Refusa
                 rows,
             })
         })
-        .collect()
+        .collect::<Result<_, _>>()
+        .map(|statements| (statements, named.flatten()))
 }
 
 /// Whether `sql`'s first keyword controls a transaction (`BEGIN`,
@@ -635,17 +703,19 @@ pub fn handle_with(
 ) {
     let (status, body) = match wire::caller(&request) {
         Some(caller) if allow(&caller) => serve(limits, &request),
-        _ => (
-            403,
-            error_body(
-                "forbidden",
-                None,
-                None,
-                "only the app's actors and its front may use this database",
-            ),
-        ),
+        _ => forbidden(),
     };
     http::respond(out, status, "application/json", body.as_bytes());
+}
+
+fn forbidden() -> (u16, String) {
+    let message = "only the app's actors and its front may use this database";
+    (403, error_body("forbidden", None, None, message))
+}
+
+fn body_too_large(limits: &Limits) -> Refusal {
+    let message = format!("request body over {} bytes", limits.max_request_bytes);
+    Refusal(413, "too-large", message)
 }
 
 fn serve(limits: &Limits, request: &IncomingRequest) -> (u16, String) {
@@ -662,14 +732,12 @@ fn serve(limits: &Limits, request: &IncomingRequest) -> (u16, String) {
         return refuse(&Refusal(405, "method", "use POST".into()));
     }
     let Some(body) = http::read_body(request, limits.max_request_bytes) else {
-        return refuse(&Refusal(
-            413,
-            "too-large",
-            format!("request body over {} bytes", limits.max_request_bytes),
-        ));
+        return refuse(&body_too_large(limits));
     };
-    match decode_request(&body, limits) {
-        Ok(statements) => run(limits, write, &statements),
+    match decode(&body, limits) {
+        Ok((statements, named)) => named
+            .and_then(|named| migrations::own(&named))
+            .unwrap_or_else(|| run(limits, write, &statements)),
         Err(r) => refuse(&r),
     }
 }
@@ -844,7 +912,7 @@ pub fn migrate(migrations: &[&str]) -> Result<usize, Error> {
             )));
         }
     }
-    let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+    let now = now_ms();
     for (i, sql) in migrations.iter().enumerate().skip(applied.len()) {
         if controls_transaction(sql) {
             return Err(Error::NotAllowed {
@@ -852,22 +920,27 @@ pub fn migrate(migrations: &[&str]) -> Result<usize, Error> {
                 message: "a migration may not control the transaction".into(),
             });
         }
-        storage::exec("BEGIN", &[]).map_err(fail(Some(i)))?;
-        let version = i64::try_from(i).unwrap_or(i64::MAX);
-        let step = storage::exec(sql, &[])
-            .and_then(|_| {
-                storage::exec(
-                    "INSERT INTO wasmkeep_db_migrations (version, sql, applied_at) VALUES (?1, ?2, ?3)",
-                    &[Value::Integer(version), Value::Text((*sql).to_owned()), Value::Integer(now)],
-                )
-            })
-            .and_then(|_| storage::exec_durable("COMMIT", &[]));
-        if let Err(e) = step {
-            let _ = storage::exec("ROLLBACK", &[]);
-            return Err(fail(Some(i))(e));
-        }
+        apply(i, sql, now).map_err(fail(Some(i)))?;
     }
     Ok(migrations.len() - applied.len())
+}
+
+/// Migration `i` and its row, in one durable transaction.
+fn apply(i: usize, sql: &str, now: u64) -> Result<(), SqlError> {
+    storage::exec("BEGIN", &[])?;
+    let row = [
+        Value::Integer(i64::try_from(i).unwrap_or(i64::MAX)),
+        Value::Text(sql.to_owned()),
+        Value::Integer(i64::try_from(now).unwrap_or(i64::MAX)),
+    ];
+    let put = "INSERT INTO wasmkeep_db_migrations (version, sql, applied_at) VALUES (?1, ?2, ?3)";
+    let step = storage::exec(sql, &[])
+        .and_then(|_| storage::exec(put, &row))
+        .and_then(|_| storage::exec_durable("COMMIT", &[]));
+    if step.is_err() {
+        let _ = storage::exec("ROLLBACK", &[]);
+    }
+    step.map(drop)
 }
 
 #[cfg(test)]

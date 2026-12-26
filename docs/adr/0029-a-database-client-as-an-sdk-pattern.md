@@ -210,3 +210,35 @@ because its callers are the app's own code:
   Reals are written as ECMAScript's `Number::toString` writes them (the
   closest of the shortest strings that read back), which the Rust SDK
   reproduces (compared with node on two million doubles).
+
+## Amendment of 2026-12-26: the class is a component of the release, and the client brings the schema
+
+The handler runs no code of the app but for three things: the migrations, who may call, and the limits. The
+last two are configuration of a ready component (`db.wasm`, `examples/patterns/db`). Migrations are not:
+
+- a deploy that changes only configuration does not run `on-init` again;
+- a value is one line, and an applied statement is compared byte for byte;
+- the SQL, and the code that needs it, would be deployed from two places.
+
+So the client has the list. **On the wire,** beside what stays as it was:
+
+- A request of such a client has one more key, `"migrations":{"count":N,"digest":"<16 hex>"}`. In the body and not in
+  a header: a class from before refuses it (`400 bad-request`) instead of running it on an old schema. A client
+  without a list, or with an empty one, sends the bytes of before.
+- The digest is a chain, `d(i) = point(d(i-1) ":" statement)`, `point` being the directory's hash: every SDK has it.
+  It is there against accidents, not attacks. The database computes its own from the rows; the table is unchanged.
+- `409 migrate-first`: the database is behind, or has another list. Nothing ran. The client sends the list to
+  `POST /wasmkeep-db/v1/migrate` (`{"migrations":[...]}`, answered `{"applied":n,"count":m}`), then the request once more.
+- `409 migrations-differ`: the list parts from what is applied. The message names the statement.
+- `409 migration-failed`: with the statement and SQLite's message; the same list gets it from memory for 30 s.
+- A client without a list in front of a database that has none applied gets a word more in `no such table` and
+  `no such column`: what is missing.
+
+A list that is a true beginning of what is applied goes on. A class with migrations of its own takes a client
+that has the same list, or a beginning of it, so that an app moves in two steps without a refused request.
+
+**Who may bring a list** is who may use the database: it can send any SQL already. `MIGRATORS` narrows it, against
+accidents.
+
+**Tests:** `db/migrate-vectors.txt`, read by each SDK that has it (Rust and TypeScript; Python, Go, C and Zig are to
+follow), `crates/wasmkeep-server/tests/db_component.rs`, and `tests/db_langs.rs` with the component as the class.
