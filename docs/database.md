@@ -66,20 +66,24 @@ Python, Go, C and Zig cannot bring one yet: call the database from them, and mig
   rolled back, old code runs on the newer tables; its shorter list is accepted. Add a table or a
   column in one release, and drop the old one in a later one.
 - **Run a slow one in a deploy step,** not in the first user's request: `main.migrate()` from a route of
-  your own applies what is missing and says how many. Each migration has the time of one event (30 s, and
-  2 s of SQLite's CPU). What is applied when it is cut stays applied; call again.
+  your own applies what is missing and says how many. What is applied stays applied if it is cut; call again.
+- **Each migration must end within one event:** 30 s, and 2 s of SQLite's CPU, also in `migrate()`. One that
+  takes longer is cut and undone with its instance, nobody remembers that it failed, and every
+  request starts it again: the database is then down until the list changes. Change many rows from your own
+  code, some thousand at a time, and keep the migrations to the tables.
 - **A migration that fails** is answered to every request that brings this list, with its number and SQLite's
   message (`database answered 409: migration 2 (from 0) failed: ...`), and the request does not run. The
   database does not start it again for 30 s, unless the list changes. Those before it stay applied.
 - **Two lists that part** (`migration 1 (from 0) is another one here`): the one that came first holds, and the
   other is refused until somebody acts. The usual way there is a rollback, then the text of a bad migration
-  corrected. Put the applied text back into the list, and append the correction as a new migration.
+  corrected; or another checkout, with other line ends: the message says at which byte the texts part, and
+  shows `\r`. Put the applied text back into the list, and append the correction as a new migration.
 
 Its settings are configuration, a `config` file of the class:
 
 | Setting | |
 | --- | --- |
-| `CALLERS` | Who may use it, with commas: `front`, a class of the app (`worker`), or one actor (`worker/main`; `{name}` is the database's own name, so `worker/{name}` gives each worker its own database). Everybody in the app, if it is not set |
+| `CALLERS` | Who may use it, with commas: `front` (the app's front, not a class of that name), a class of the app (`worker`), or one actor (`worker/main`; `{name}` is the database's own name, so `worker/{name}` gives each worker its own database). Everybody in the app, if it is not set |
 | `MIGRATORS` | Who of them may bring migrations. All of them, if it is not set. An aid against accidents: whoever may use the database may send it any SQL |
 | `MAX_REQUEST_BYTES`, `MAX_STATEMENTS`, `MAX_SQL_BYTES`, `MAX_PARAMS`, `MAX_RESPONSE_BYTES` | [The limits](#limits) of one request |
 
@@ -132,7 +136,9 @@ wasmkeep_sdk::export!(Db);
 TypeScript's `db.define`, `db.handle` and `db.migrate` are deprecated in 0.21 and go in 0.22; the client stays.
 
 1. Build with the 0.21 SDK, give every client the same list as the class (`migrations`), and deploy.
-2. Give the class `db.wasm`, move `limits` and `allow` to its configuration, and deploy.
+2. Give the class `db.wasm`, move `limits` and `allow` to its configuration, and deploy. **Add no migration in
+   this deploy:** after a rollback across it the old class would meet a longer list than its own, and the
+   database would be shut for as long as you are rolled back.
 
 The tables and what is applied stay as they are. In one step it works too, but while nodes change over
 (they ask for a new version every 3 s), a request from the new client to a class of before
