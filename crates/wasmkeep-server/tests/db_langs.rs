@@ -1,6 +1,6 @@
-//! The database pattern (ADR 0029) across SDKs: every database class
-//! (Rust `examples/db/database`, TypeScript `tests/guests/ts-fetch` on QuickJS and
-//! StarlingMonkey, and `examples/patterns/db`, which a release has) against every app (Rust `examples/db/app` and the
+//! The database pattern (ADR 0029) across SDKs: both database classes
+//! (`examples/db/database`, an app's own, and `examples/patterns/db`, which a
+//! release has) against every app (Rust `examples/db/app` and the
 //! TypeScript one, on both engines), with the same routes and the same
 //! answers byte for byte. The SDKs that have the client alone (Python, Go, C and
 //! Zig) answer the same routes from a guest (`/db/...` in `tests/guests/*-fetch`),
@@ -12,7 +12,7 @@
 //! blobs, null), errors, the answer and statement limits, the schema
 //! migrations, and outside clients refused.
 //!
-//! The Rust classes are built here; the TypeScript ones are prebuilt
+//! The Rust ones are built here; the TypeScript apps are prebuilt
 //! (`npm run build` and `npm run build:starlingmonkey` in
 //! examples/ts-db): a missing one is skipped, or fails with
 //! `WASMKEEP_REQUIRE_LANGS=1` (CI). So are the guests (`build.sh` of each).
@@ -69,12 +69,8 @@ fn component(lang: &str, role: &str) -> Option<Vec<u8>> {
         "quickjs" => format!("{role}.wasm"),
         _ => format!("{role}-starlingmonkey.wasm"),
     };
-    let folder = match role {
-        "database" => "tests/guests/ts-fetch",
-        _ => "../../examples/ts-db",
-    };
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(folder)
+        .join("../../examples/ts-db")
         .join(&file);
     skips::built(&path)
 }
@@ -299,13 +295,7 @@ macro_rules! pairs {
 pairs! {
     rust_app_rust_database: "rust", "rust";
     typescript_app_rust_database: "rust", "quickjs";
-    rust_app_typescript_database: "quickjs", "rust";
-    typescript_app_typescript_database: "quickjs", "quickjs";
     starlingmonkey_app_rust_database: "rust", "starlingmonkey";
-    rust_app_starlingmonkey_database: "starlingmonkey", "rust";
-    starlingmonkey_app_starlingmonkey_database: "starlingmonkey", "starlingmonkey";
-    starlingmonkey_app_typescript_database: "quickjs", "starlingmonkey";
-    typescript_app_starlingmonkey_database: "starlingmonkey", "quickjs";
     typescript_app_released_database: "component", "quickjs";
     starlingmonkey_app_released_database: "component", "starlingmonkey";
     python_app_rust_database: "rust", "python";
@@ -313,8 +303,6 @@ pairs! {
     go_standard_app_rust_database: "rust", "go_standard";
     c_app_rust_database: "rust", "c";
     zig_app_rust_database: "rust", "zig";
-    python_app_typescript_database: "quickjs", "python";
-    go_app_typescript_database: "quickjs", "go";
     python_app_released_database: "component", "python";
     go_app_released_database: "component", "go";
     go_standard_app_released_database: "component", "go_standard";

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 
-/// The schema of TypeScript's class (tests/guests/ts-fetch/src/database.ts), which the
+/// The schema of TypeScript's class (tests/guests/ts-released/src/notes.ts), which the
 /// client has too.
 const SCHEMA: [&str; 3] = [
     "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)",
@@ -177,10 +177,10 @@ async fn an_app_moves_to_the_released_classes_and_its_actors_come_to_the_late_no
 }
 
 async fn rolls(at_the_late_one: bool) {
-    let guests = "crates/wasmkeep-server/tests/guests/ts-fetch";
-    let [room, database] =
-        ["big_room", "database"].map(|w| repository(&format!("{guests}/{w}.wasm")));
-    let tree = repository("crates/wasmkeep-server/tests/guests/ts-released/tree-0.20.2.wasm");
+    // The last TypeScript SDK that has these classes.
+    let guests = "crates/wasmkeep-server/tests/guests/ts-released";
+    let [room, tree, database] =
+        ["big-room", "tree", "notes"].map(|w| repository(&format!("{guests}/{w}-0.21.0.wasm")));
     let front = repository("examples/ts-big-room/front.wasm");
     let there = [&room, &tree, &database, &front].map(|w| skips::is_built(w));
     if there.contains(&false) || !skips::language(super::groups::node(), "node") {

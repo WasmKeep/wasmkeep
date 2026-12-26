@@ -8,7 +8,6 @@ import type { Value } from "wasmkeep:actor/types@0.2.0";
 import { point } from "./directory-state";
 export const READ = "/wasmkeep-db/v1/read";
 export const WRITE = "/wasmkeep-db/v1/write";
-export const PREFIX = "/wasmkeep-db/v1";
 
 import { fromSql, sqlValue, type SqlValue } from "./sql-value";
 
@@ -36,42 +35,6 @@ export interface Rows {
 
 /** What one statement answered. */
 export type Outcome = Rows | { changes: number };
-
-/** The caps a database applies to each request (the host's own limits
- * apply as well). */
-export interface Limits {
-  /** The request body (default 4 MiB). Blobs travel as hex. */
-  maxRequestBytes: number;
-  /** Statements in one request (default 100). */
-  maxStatements: number;
-  /** The SQL text of one statement, in UTF-8 bytes (default 100,000). */
-  maxSqlBytes: number;
-  /** Parameters of one statement (default 100). */
-  maxParams: number;
-  /** The encoded answer (default 8 MiB). */
-  maxResponseBytes: number;
-}
-
-export const DEFAULT_LIMITS: Limits = {
-  maxRequestBytes: 4 * 1024 * 1024,
-  maxStatements: 100,
-  maxSqlBytes: 100_000,
-  maxParams: 100,
-  maxResponseBytes: 8 * 1024 * 1024,
-};
-
-/** The limits, each left out (or `undefined`) at its default. A value that
- * is not a non-negative number throws: a limit must never turn into none. */
-export function limitsOf(given: Partial<Limits> | undefined): Limits {
-  const limits: Limits = { ...DEFAULT_LIMITS };
-  for (const key of Object.keys(DEFAULT_LIMITS) as (keyof Limits)[]) {
-    const v = given?.[key];
-    if (v === undefined) continue;
-    if (typeof v !== "number" || Number.isNaN(v) || v < 0) throw new RangeError(`limit ${key} must be a number >= 0`);
-    limits[key] = v;
-  }
-  return limits;
-}
 
 export type SqlErrorKind =
   | "syntax"
@@ -269,39 +232,10 @@ export function encodeRequest(statements: readonly Statement[]): string {
   });
 }
 
-/** A statement as the handler runs it. */
-export interface Decoded {
-  sql: string;
-  params: Value[];
-  rows: boolean;
-}
-
-/** A refusal of a whole request: status, code, message. */
-export interface Refusal {
-  status: number;
-  code: string;
-  message: string;
-}
-
 function only(j: unknown, allowed: string[]): j is Record<string, unknown> {
   return (
     typeof j === "object" && j !== null && !Array.isArray(j) && Object.keys(j).every((k) => allowed.includes(k))
   );
-}
-
-/** UTF-8 length of `s` (as Rust's `str::len`). */
-export function utf8Length(s: string): number {
-  let n = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) n += 1;
-    else if (c < 0x800) n += 2;
-    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
-      n += 4;
-      i++;
-    } else n += 3;
-  }
-  return n;
 }
 
 // A byte order mark stays, so the body is not JSON, as in the Rust SDK.
@@ -322,121 +256,6 @@ export function digests(list: readonly string[]): string[] {
 /** `undefined` for an empty list. */
 export function named(list: readonly string[]): Named | undefined {
   return list.length === 0 ? undefined : { count: list.length, digest: digests(list)[list.length - 1] };
-}
-
-function readNamed(j: unknown): Named | undefined {
-  if (!only(j, ["count", "digest"])) return undefined;
-  const { count, digest } = j;
-  const whole = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
-  return whole && typeof digest === "string" && /^[0-9a-f]{16}$/.test(digest) ? { count, digest } : undefined;
-}
-
-/** Reads a request body, as the Rust handler does; `named` gets the client's
- * migrations, if it names some. */
-export function decodeRequest(body: Uint8Array, limits: Limits, named?: (n: Named) => void): Decoded[] | Refusal {
-  const bad = (message: string): Refusal => ({ status: 400, code: "bad-request", message });
-  const big = (message: string): Refusal => ({ status: 413, code: "too-large", message });
-  let text: string;
-  try {
-    text = strict.decode(body);
-  } catch {
-    return bad("the body is not UTF-8");
-  }
-  let j: unknown;
-  try {
-    j = JSON.parse(text);
-  } catch {
-    return bad("the body is not JSON");
-  }
-  if (!only(j, ["statements", "migrations"])) return bad('expected {"statements": [...]} and nothing else');
-  if (j.migrations !== undefined) {
-    const n = readNamed(j.migrations);
-    if (n === undefined) return bad("migrations must be a count and a digest");
-    named?.(n);
-  }
-  const items = j.statements;
-  if (!Array.isArray(items)) return bad("statements must be an array");
-  if (items.length === 0) return bad("no statements");
-  if (items.length > limits.maxStatements) {
-    return big(`${items.length} statements, more than ${limits.maxStatements}`);
-  }
-  const out: Decoded[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const item: unknown = items[i];
-    const no = (m: string) => bad(`statement ${i}: ${m}`);
-    if (!only(item, ["sql", "params", "rows"])) return no("expected sql, params and rows only");
-    const sql = item.sql;
-    if (typeof sql !== "string" || !wellFormed(sql)) return no("sql must be a string");
-    let rows = false;
-    if (item.rows === true) rows = true;
-    else if (item.rows !== undefined && item.rows !== false) return no("rows must be true or false");
-    let params: unknown[] = [];
-    if (item.params !== undefined) {
-      if (!Array.isArray(item.params)) return no("params must be an array");
-      params = item.params;
-    }
-    if (utf8Length(sql) > limits.maxSqlBytes) {
-      return big(`statement ${i}: SQL longer than ${limits.maxSqlBytes} bytes`);
-    }
-    if (params.length > limits.maxParams) return big(`statement ${i}: more than ${limits.maxParams} parameters`);
-    const values: Value[] = [];
-    for (const p of params) {
-      const v = valueFrom(p);
-      if (v === undefined) return no("a parameter is not a wire value");
-      values.push(v);
-    }
-    out.push({ sql, params: values, rows });
-  }
-  return out;
-}
-
-/** An error answer: `{"error": code, "kind"?, "statement"?, "message"}`. */
-export function errorBody(code: string, message: string, kind?: string, statement?: number): string {
-  return JSON.stringify({ error: code, kind, statement, message });
-}
-
-/** The fewest bytes `v` takes in an answer, read off its length without
- * encoding it: a blob is `{"blob":""}` and two hex digits a byte, text its
- * quotes and at least one byte a UTF-16 unit (escapes only add). */
-function leastLength(v: Value): number {
-  switch (v.tag) {
-    case "blob":
-      return 11 + 2 * v.val.length;
-    case "text":
-      return 2 + v.val.length;
-    default:
-      return 4;
-  }
-}
-
-/** The fewest bytes `values` take as rows: brackets, commas and each
- * value's `leastLength`. */
-function leastRowsLength(values: Value[][]): number {
-  let n = 0;
-  for (let i = 0; i < values.length; i++) {
-    const row = values[i];
-    n += (i > 0 ? 1 : 0) + 2 + Math.max(row.length - 1, 0);
-    for (let j = 0; j < row.length; j++) n += leastLength(row[j]);
-  }
-  return n;
-}
-
-/** One query's answer: `{"columns": [...], "rows": [[...], ...]}`, or
- * `undefined` once it passes `max` bytes on top of `used`. An answer whose
- * least size is already over `max` is refused before anything is encoded,
- * so refusing it costs the handler next to nothing of its CPU budget. */
-export function rowsBody(columns: string[], values: Value[][], used: number, max: number): string | undefined {
-  const parts: string[] = [`{"columns":${JSON.stringify(columns)},"rows":[`];
-  let size = used + utf8Length(parts[0]);
-  if (size + leastRowsLength(values) > max) return undefined;
-  for (let i = 0; i < values.length; i++) {
-    const row = (i > 0 ? "," : "") + JSON.stringify(values[i].map(wireValue));
-    size += utf8Length(row);
-    if (size > max) return undefined;
-    parts.push(row);
-  }
-  parts.push("]}");
-  return parts.join("");
 }
 
 // --------------------------------------------------------------- answers
@@ -578,36 +397,4 @@ export function migrateCallFailed(e: string): DbError {
     "call",
     `migrations: ${e}. Nothing else of this request ran, and each migration is applied once: it is safe to send again`,
   );
-}
-
-// ---------------------------------------------------- transaction control
-
-function space(c: string): boolean {
-  return c === " " || c === "\t" || c === "\n" || c === "\f" || c === "\r" || c === ";";
-}
-
-/** Whether `sql`'s first keyword controls a transaction (`BEGIN`,
- * `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), skipping
- * whitespace, comments and empty statements, as the Rust SDK's
- * `db::controls_transaction`. */
-export function controlsTransaction(sql: string): boolean {
-  let at = 0;
-  for (;;) {
-    const c = sql[at];
-    if (c !== undefined && space(c)) at++;
-    else if (c === "-" && sql[at + 1] === "-") {
-      while (at < sql.length && sql[at] !== "\n") at++;
-    } else if (c === "/" && sql[at + 1] === "*") {
-      at += 2;
-      while (at < sql.length && !(sql[at] === "*" && sql[at + 1] === "/")) at++;
-      at += 2;
-    } else break;
-  }
-  let end = at;
-  // SQLite's identifier characters: letters, digits, `_`, `$`, and any
-  // character from U+0080 (so `COMMITé` is a name, not `COMMIT`).
-  while (end < sql.length && (/[A-Za-z0-9_$]/.test(sql[end]) || sql.charCodeAt(end) >= 0x80)) end++;
-  // ASCII case only, as Rust's `eq_ignore_ascii_case`.
-  const word = sql.slice(at, end).replace(/[A-Z]/g, (c) => c.toLowerCase());
-  return ["begin", "commit", "end", "rollback", "savepoint", "release"].includes(word);
 }

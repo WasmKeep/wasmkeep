@@ -1,5 +1,4 @@
-// TypeScript's own database class, deprecated in 0.21: a release has it in Rust (`db.wasm`).
-// The schema and the limits of examples/db/database, so that either answers either app.
+// A database class with the schema and the limits of examples/db/database.
 import { db } from "@wasmkeep/sdk";
 
 export default db.define({

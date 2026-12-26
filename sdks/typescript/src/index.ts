@@ -36,8 +36,8 @@ import type { IncomingRequest, ResponseOutparam } from "wasi:http/types@0.2.12";
 import { release, respond, toRequest } from "./handler";
 import type { ActorRequest, ActorResponse } from "./request";
 
-/** A database kept by one actor (`db.define({ migrations })`,
- * `new db.Client("db/main")`); see ./db.ts. */
+/** The client of a database kept by one actor (`new db.Client("db/main", { migrations })`);
+ * see ./db.ts. */
 export * as db from "./db";
 export * as shard from "./shard";
 export * as directory from "./directory";

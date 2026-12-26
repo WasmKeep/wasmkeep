@@ -13,7 +13,7 @@
       ]
     },
     {
-      "pattern": "db", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "db", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_db_migrations", "columns": [["version", "INTEGER"], ["sql", "TEXT"], ["applied_at", "INTEGER"]] }
       ]

@@ -1575,8 +1575,8 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | `broadcast::EdgeActor` | `broadcast.defineEdge` | not planned | not planned | not planned | not planned |
 | `broadcast::RelayActor` | `broadcast.defineRelay` | not planned | not planned | not planned | not planned |
 | `broadcast::pusher::handler` | `broadcast.definePusher` | not planned | not planned | not planned | not planned |
-| `db::handle` | `db.handle` | not planned | not planned | not planned | not planned |
-| `db::migrate` | `db.migrate` | not planned | not planned | not planned | not planned |
+| `db::handle` | not planned | not planned | not planned | not planned | not planned |
+| `db::migrate` | not planned | not planned | not planned | not planned | not planned |
 | `kv::Shard` | not planned | not planned | not planned | not planned | not planned |
 | `queue::handler::handle` | not planned | not planned | not planned | not planned | not planned |
 

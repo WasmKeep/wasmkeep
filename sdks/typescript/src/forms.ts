@@ -4,22 +4,6 @@
  * exported by the package. `conformance/schema/patterns.json` lists them,
  * and `test/schema.test.ts` checks both agree. */
 import type { Pattern } from "./schema";
-/** The `db` migrations' table. */
-export const DB: Pattern = {
-    name: "db",
-    version: 1,
-    tables: [
-        {
-            name: "wasmkeep_db_migrations",
-            ddl: `CREATE TABLE IF NOT EXISTS wasmkeep_db_migrations (
-            version INTEGER PRIMARY KEY,
-            sql TEXT NOT NULL,
-            applied_at INTEGER NOT NULL
-        )`,
-            columns: [["version", "INTEGER"], ["sql", "TEXT"], ["applied_at", "INTEGER"]],
-        },
-    ],
-};
 /** The directory's tables. */
 export const DIRECTORY: Pattern = {
     name: "directory",

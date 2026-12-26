@@ -7,7 +7,5 @@ stub_edge-starlingmonkey.wasm
 directory.wasm
 big_room.wasm
 big_room-starlingmonkey.wasm
-database.wasm
-database-starlingmonkey.wasm
 front.wasm
 front-starlingmonkey.wasm
