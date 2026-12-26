@@ -41,8 +41,11 @@ pub struct Ask {
     pub deploy: u64,
     /// How long after its own date its call may be claimed (ms).
     pub within_ms: u64,
+    /// The maps that must be held where a node says that it has settled
+    /// ([`Answer::settled`]): `CLASS/MAP`.
+    pub held: Vec<String>,
     /// A call to the operator of a map.
-    pub call: Call,
+    pub call: Option<Call>,
 }
 
 /// A call to `operator/<map>` (`crates/wasmkeep-sdk/src/shard/operator-vectors.txt`).
@@ -50,7 +53,7 @@ pub struct Ask {
 pub struct Call {
     /// The map's name.
     pub map: String,
-    /// `check`. A node refuses what it does not know.
+    /// `check` or `repair`. A node refuses what it does not know.
     pub op: String,
     /// The call's body.
     pub body: Vec<u8>,
@@ -63,6 +66,10 @@ pub struct Answer {
     pub deploy: u64,
     /// Its WasmKeep version.
     pub version: String,
+    /// Asked about held maps, of the deploy that the request is for: no event of those
+    /// classes that began before the hold is running here any more, and each actor of
+    /// them on this node runs with the hold. Or why it cannot say so.
+    pub settled: Option<Result<(), String>>,
     /// What came of the call, from the node that made it.
     pub called: Option<Called>,
 }
@@ -79,24 +86,37 @@ pub enum Called {
 impl Ask {
     /// As it is written.
     pub fn encode(&self) -> Vec<u8> {
-        let call = json!({"map": self.call.map, "op": self.call.op, "body": hex(&self.call.body)});
-        let ask = json!({"run": self.run, "deploy": self.deploy, "within_ms": self.within_ms, "call": call});
+        let mut ask = json!({"run": self.run, "deploy": self.deploy, "within_ms": self.within_ms});
+        if !self.held.is_empty() {
+            ask["held"] = json!(self.held);
+        }
+        if let Some(call) = &self.call {
+            ask["call"] = json!({"map": call.map, "op": call.op, "body": hex(&call.body)});
+        }
         ask.to_string().into_bytes()
     }
 
     /// `None`: it is not one that this version reads. What a later one adds is ignored.
     pub fn decode(body: &[u8]) -> Option<Self> {
         let v: Value = serde_json::from_slice(body).ok()?;
-        let call = &v["call"];
+        let held = match v.get("held") {
+            None => Vec::new(),
+            Some(maps) => maps.as_array()?.iter().map(text).collect::<Option<_>>()?,
+        };
+        let call = match v.get("call") {
+            None => None,
+            Some(call) => Some(Call {
+                map: text(&call["map"])?,
+                op: text(&call["op"])?,
+                body: unhex(call["body"].as_str()?)?,
+            }),
+        };
         Some(Self {
             run: text(&v["run"])?,
             deploy: v["deploy"].as_u64()?,
             within_ms: v["within_ms"].as_u64()?,
-            call: Call {
-                map: text(&call["map"])?,
-                op: text(&call["op"])?,
-                body: unhex(call["body"].as_str()?)?,
-            },
+            held,
+            call,
         })
     }
 }
@@ -105,6 +125,11 @@ impl Answer {
     /// As it is written.
     pub fn encode(&self) -> Vec<u8> {
         let mut answer = json!({"deploy": self.deploy, "version": self.version});
+        match &self.settled {
+            None => {}
+            Some(Ok(())) => answer["settled"] = json!(true),
+            Some(Err(why)) => answer["settled"] = json!(why),
+        }
         match &self.called {
             None => {}
             Some(Called::Answered(status, body)) => {
@@ -127,9 +152,15 @@ impl Answer {
             )),
             (None, None) => None,
         };
+        let settled = match v.get("settled") {
+            None => None,
+            Some(Value::Bool(true)) => Some(Ok(())),
+            Some(why) => Some(Err(text(why)?)),
+        };
         Some(Self {
             deploy: v["deploy"].as_u64()?,
             version: text(&v["version"])?,
+            settled,
             called,
         })
     }
@@ -200,7 +231,7 @@ pub(crate) fn due(
 }
 
 /// Lowercase hex.
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(2 * bytes.len());
     for b in bytes {
@@ -210,7 +241,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The inverse of [`hex`].
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }
@@ -270,26 +301,40 @@ mod tests {
             run: "r1".into(),
             deploy: 7,
             within_ms: 20_000,
-            call: Call {
+            held: vec!["kv/users".into()],
+            call: Some(Call {
                 map: "users".into(),
                 op: "check".into(),
                 body: vec![0, 255],
-            },
+            }),
         };
-        let text = r#"{"call":{"body":"00ff","map":"users","op":"check"},"deploy":7,"later":1,"run":"r1","within_ms":20000}"#;
+        let text = r#"{"call":{"body":"00ff","map":"users","op":"check"},"deploy":7,"held":["kv/users"],"later":1,"run":"r1","within_ms":20000}"#;
         assert_eq!(Ask::decode(text.as_bytes()), Some(ask.clone()));
-        assert_eq!(Ask::decode(&ask.encode()), Some(ask));
-        for (called, more) in [
-            (None, ""),
+        assert_eq!(Ask::decode(&ask.encode()), Some(ask.clone()));
+        let least = Ask {
+            held: Vec::new(),
+            call: None,
+            ..ask
+        };
+        let text = r#"{"deploy":7,"run":"r1","within_ms":20000}"#;
+        assert_eq!(Ask::decode(text.as_bytes()), Some(least.clone()));
+        assert_eq!(Ask::decode(&least.encode()), Some(least));
+        let answered = Some(Called::Answered(200, vec![0]));
+        for (settled, called, more) in [
+            (None, None, ""),
+            (None, answered, r#","status":200,"body":"00""#),
             (
-                Some(Called::Answered(200, vec![0])),
-                r#","status":200,"body":"00""#,
+                None,
+                Some(Called::Failed("why".into())),
+                r#","failed":"why""#,
             ),
-            (Some(Called::Failed("why".into())), r#","failed":"why""#),
+            (Some(Ok(())), None, r#","settled":true"#),
+            (Some(Err("busy".into())), None, r#","settled":"busy""#),
         ] {
             let answer = Answer {
                 deploy: 7,
                 version: "0.21.0".into(),
+                settled,
                 called,
             };
             let text = format!(r#"{{"deploy":7,"version":"0.21.0","later":1{more}}}"#);
@@ -297,6 +342,9 @@ mod tests {
             assert_eq!(Answer::decode(&answer.encode()), Some(answer));
         }
         assert_eq!(Ask::decode(b"{}"), None);
+        // Not taken for a node that has settled.
+        let not = br#"{"deploy":7,"version":"1","settled":false}"#;
+        assert_eq!(Answer::decode(not), None);
         assert_eq!(
             Answer::decode(br#"{"deploy":7,"version":"1","status":200}"#),
             None

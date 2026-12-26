@@ -267,6 +267,11 @@ impl AppRef {
         }
 
         let read = self.read_current().await?;
+        if let Some(seq) = changes.only_on
+            && read.as_ref().is_none_or(|(current, _)| current.seq != seq)
+        {
+            return Err(DeployError::Conflict);
+        }
         let mut recreated = None;
         if read.is_none() {
             self.check_new().await?;
@@ -787,6 +792,8 @@ impl AppRef {
                 manifest.classes.contains_key(c) || old.is_some_and(|m| m.contains_key(c))
             };
             super::hold::check(&self.name(), (before, &set), known, &changes.lift_hold)?;
+            let lifted = super::hold::lifted(before, &set);
+            uploads.extend(lifted.map(|text| (super::hold::LIFTED.to_owned(), text)));
         }
         let mut diff = Diff::between(base.as_ref().map(|(_, m, s)| (m, s)), (&manifest, &set));
         let replaced = (!lost_notes.is_empty())
@@ -1242,6 +1249,11 @@ impl AppRef {
         let then = Settings { access, config };
         let known = |c: &str| manifest.classes.contains_key(c) || back.classes.contains_key(c);
         super::hold::check(&self.name(), (&now, &then), known, lift_hold)?;
+        let lifted = super::hold::lifted(&now, &then);
+        let lifted: Vec<_> = lifted
+            .into_iter()
+            .map(|text| (super::hold::LIFTED.to_owned(), text))
+            .collect();
         let diff = Diff::between(Some((&manifest, &now)), (&back, &then));
         if !allow_reopen && !diff.reopened.is_empty() {
             return Err(DeployError::Reopens(diff.reopened.join(", ")));
@@ -1269,7 +1281,7 @@ impl AppRef {
         );
         let contents = Contents {
             manifest: &back,
-            uploads: &[],
+            uploads: &lifted,
             copies: &copies,
             // Those of the current version are its own to keep.
             assets_of: (back.assets.is_some() && back.assets != manifest.assets)

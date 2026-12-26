@@ -9,7 +9,7 @@ use super::{DeployError, Settings};
 use crate::env::Vars;
 
 /// The configuration value, as the SDKs read it.
-const HOLD: &str = "WASMKEEP_SHARD_HOLD";
+pub const HOLD: &str = "WASMKEEP_SHARD_HOLD";
 /// Every map of the class.
 const ALL: &str = "*";
 
@@ -46,6 +46,34 @@ pub(super) fn lines(class: &str, before: Option<&Vars>, after: Option<&Vars>) ->
     lines.extend(opened(before, after).map(|maps| format!("{class}: lifted from {maps}")));
     lines.extend(opened(after, before).map(|maps| format!("{class}: set for {maps}")));
     lines
+}
+
+/// The object of a version, beside its manifest, that says which holds it lifted. For
+/// whoever wonders later why a map was opened: no node reads it, and the `wasmkeep` of
+/// before 0.21 does not write it.
+pub(super) const LIFTED: &str = "lifted-holds";
+
+/// What that object says of the change from `before` to `after`; `None`: it lifts none.
+pub(super) fn lifted(before: &Settings, after: &Settings) -> Option<Vec<u8>> {
+    let mut text = String::new();
+    for (class, vars) in &before.config {
+        if let Some(maps) = opened(Some(vars), after.config.get(class)) {
+            text.push_str(&format!("{class}: {maps}\n"));
+        }
+    }
+    (!text.is_empty()).then(|| text.into_bytes())
+}
+
+/// The maps that these values hold, in the order of their names: `*` is every map.
+pub fn held(vars: &Vars) -> BTreeSet<String> {
+    holds(Some(vars)).into_iter().map(str::to_owned).collect()
+}
+
+/// Whether `value` (that of a class's hold) names this map, by its name or by `*`.
+pub fn names(value: &str, map: &str) -> bool {
+    let vars = Vars::from([(HOLD.to_owned(), value.to_owned())]);
+    let held = holds(Some(&vars));
+    held.contains(ALL) || held.contains(map)
 }
 
 /// A table that the shards of a map make, in every SDK that has them.
@@ -210,6 +238,17 @@ mod tests {
         assert_eq!(says("a", "b"), both);
         assert_eq!(lines("kv", Some(&vars("a")), None), both[..1]);
         assert_eq!(lines("kv", None, None), [""; 0]);
+    }
+
+    #[test]
+    fn a_version_says_what_it_lifts_and_a_value_what_it_holds() {
+        let said = |before, after| lifted(&settings(before), &settings(after));
+        assert_eq!(said(Some("b,a"), Some("b")).unwrap(), b"kv: a\n");
+        assert_eq!(said(Some("a"), None).unwrap(), b"kv: a\n");
+        assert_eq!(said(Some("a"), Some("a,b")), None);
+        assert_eq!(said(None, None), None);
+        assert!(names("a, b", "b") && names("*", "b"));
+        assert!(!names("a, bc", "b") && !names("", "b"));
     }
 
     #[test]
