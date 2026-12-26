@@ -1439,12 +1439,14 @@ impl Encrypted {
             "none found: `--finish` can run".to_owned()
         } else if nodes.iter().all(|(_, said)| said.pass == Some(Pass::Off)) {
             "nobody works on it (--no-resealing)".to_owned()
-        } else if is(Pass::Waits) && !is(Pass::Runs) {
-            "waits for what nodes may still send".to_owned()
+        } else if !is(Pass::Runs) && !is(Pass::Clean) {
+            "not begun: waits for what nodes may still send".to_owned()
         } else if stuck > 0 {
             format!("{left} actor(s) known to be left, {stuck} stuck")
-        } else {
+        } else if left > 0 {
             format!("{left} actor(s) known to be left")
+        } else {
+            "none known to be left; the nodes look once more".to_owned()
         };
         Some(Self {
             name: app.to_owned(),
@@ -2455,7 +2457,7 @@ mod tests {
             (
                 ["seen=0:0:sealed seals=0 pass=waits", sealed],
                 "converting",
-                "waits for what nodes may still send",
+                "not begun: waits for what nodes may still send",
                 false,
             ),
             (

@@ -460,6 +460,33 @@ async fn a_run_cut_short_is_no_run() {
     assert!(cut > 10, "{cut}");
 }
 
+/// An object that the app takes no more, where the backup has to read it: the run is a
+/// partial one, which no restore takes, and the command names the object and what to do. A
+/// node may well leave such a one out; a backup says that somebody should look.
+#[tokio::test]
+async fn an_object_that_the_app_takes_no_more_makes_a_backup_partial() {
+    let app = App::sealed(Use::SealedOnly).await;
+    let listed: Vec<_> = app.f.source.list(None).try_collect().await.unwrap();
+    let segment = |meta: &&object_store::ObjectMeta| {
+        let at = meta.location.as_ref();
+        at.contains("/shop/actors/") && at.contains("/wal/")
+    };
+    let last = listed.iter().filter(segment);
+    let last = last.max_by_key(|m| m.location.clone());
+    let last = last.unwrap().location.clone();
+    let late = b"LTX1 and more".to_vec();
+    app.f.source.put(&last, late.into()).await.unwrap();
+    let source = app.f.source.clone();
+    let made = app.create_from(&source, History::Head, &[&app.file]).await;
+    let says = [
+        "partial backup",
+        last.as_ref(),
+        "safe place",
+        "move it away",
+    ];
+    why(made, &says);
+}
+
 /// The data keys go, or cannot be read, once the history was copied: no run.
 #[tokio::test]
 async fn a_backup_that_cannot_read_the_data_keys_completes_no_run() {

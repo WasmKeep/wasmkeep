@@ -1000,13 +1000,6 @@ fn unmarked(key: &str, marked: bool, report: &AppReport) -> Option<Problem> {
     })
 }
 
-/// What becomes of such an object, and what to do.
-const TAKEN_NO_MORE: &str = "It came after `--finish` had looked: from a machine whose clock had \
-                             stood still, or from somebody who may write to the bucket. An actor \
-                             opens without it, or stays closed if it may hold an acknowledged \
-                             write: a node's log says which. Copy it to a safe place, then move it \
-                             away";
-
 /// Where the app's data keys and what says how it stands are.
 fn state_keys_folder(root: &StateRoot) -> String {
     format!(
@@ -1570,8 +1563,10 @@ impl Run {
         let Some(current) = stands else { return };
         if current.used == Use::SealedOnly && history.plain > 0 {
             let why = format!(
-                "{} history objects are plain, and the app takes only encrypted ones ({}). {TAKEN_NO_MORE}",
-                history.plain, history.plain_example
+                "{} history objects are plain, and the app takes only encrypted ones ({}). {}",
+                history.plain,
+                history.plain_example,
+                history::TAKEN_NO_MORE
             );
             self.add([problem(folder.as_str(), "encryption", why)]);
         }
@@ -1579,9 +1574,10 @@ impl Run {
         if below > 0 {
             let why = format!(
                 "{below} history objects are encrypted under a data key below {}, the oldest the \
-                 app takes{}. {TAKEN_NO_MORE}",
+                 app takes{}. {}",
                 current.oldest,
-                example(history.sealed.values().next())
+                example(history.sealed.values().next()),
+                history::TAKEN_NO_MORE
             );
             self.add([problem(folder.as_str(), "encryption", why)]);
         }

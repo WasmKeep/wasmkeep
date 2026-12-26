@@ -2624,6 +2624,19 @@ async fn flush_chunk(
     Ok(())
 }
 
+/// The first of `failures`, each with its actor and why, a line for each.
+fn failures_said(failures: &[Value]) -> String {
+    let mut said = String::new();
+    for failure in failures.iter().take(10) {
+        let of = |field: &str| failure[field].as_str().unwrap_or("?");
+        said.push_str(&format!("\n  {}: {}", of("actor"), of("error")));
+    }
+    if failures.len() > 10 {
+        said.push_str(&format!("\n  and {} more", failures.len() - 10));
+    }
+    said
+}
+
 async fn create(
     args: &Create,
     source: &Store,
@@ -3022,7 +3035,8 @@ async fn create_undo(
     }
     ensure!(
         failures.is_empty() || undo_fence.is_some(),
-        "partial backup; failed actors are recorded, verification will refuse it"
+        "partial backup; failed actors are recorded, verification will refuse it:{}",
+        failures_said(&failures)
     );
     Ok(id)
     }.await;

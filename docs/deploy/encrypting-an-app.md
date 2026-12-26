@@ -1,0 +1,192 @@
+# Encrypting an app's state, from start to end
+
+**No release does this yet.** This page is how it will go, with the output of a build that
+does it ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). What must be ready
+before is in [Before you encrypt an app's state](encrypted-state.md): rights, keys, jobs and
+versions.
+
+It is a decision for each app, and there is no way back. The app is served all the while.
+
+| Step | Who does it | How long |
+|---|---|---|
+| [1. Try the copy of your key](#1-first-the-key) | you | minutes |
+| [2. `state seal`](#2-encrypt-from-now-on) | you | a minute |
+| [3. What was there before](#3-what-was-there-before) | the nodes, by themselves | the retention window at least, an hour by default |
+| [4. `state seal --finish`](#4-the-end) | you | 2 minutes, and longer for a large app |
+
+## 1. First the key
+
+**Whoever loses the secrets key loses the state of every app encrypted under it, and every
+backup of it, for good.** Nothing in the bucket, in WasmKeep or with your provider opens it,
+and no command helps.
+
+| What is gone | What happens | What to do |
+|---|---|---|
+| The key file on one node | That node refuses the app and hands its actors over. The others go on | Put the file back. `cluster status` names the key it lacks |
+| The key file on every node | The app answers `503` | Bring your copy back, put it on every node |
+| Every copy | The state is lost | Nothing |
+
+So keep a copy away from the nodes, from the bucket and from the archive of your backups, and
+bring it back now, from where it is kept:
+
+- `state seal` takes its path, and encrypts nothing unless that copy opens the app's data
+  key.
+- `state try-copy` tries it again. Do that after each change of the key, and each time you
+  try a backup. `state status` shows when it was last done, and says so if it never was.
+
+```bash
+wasmkeep state try-copy --bucket s3://live/prod --app acme/shop /media/safe/copy.key
+```
+
+```text
+acme/shop: this copy holds secrets key 1f722d6aa2ec5100, and opens data key 0 with nothing else. `wasmkeep state status` shows the date.
+```
+
+**Practise it once,** on a cluster that is not in production: start one node without
+`--secrets-key`, look at `cluster status`, put the file back. Then restore a backup into an
+empty bucket with your copy of the key and nothing else.
+
+## 2. Encrypt from now on
+
+```bash
+wasmkeep state seal --bucket s3://live/prod --app acme/shop \
+  --secrets-key /etc/wasmkeep/secrets.key --key-is-backed-up /media/safe/copy.key \
+  --backups-are-upgraded --files-stay-plain
+```
+
+- `--backups-are-upgraded`: every machine that runs `wasmkeep backup` for this bucket has a
+  version that backs up an encrypted app, and the key.
+- `--files-stay-plain`: [files](../files.md) are not encrypted. Asked for only if the app can
+  use them.
+
+Without `--yes` it says what will follow, and changes nothing:
+
+```text
+The nodes will write each actor once more, in the background, and remove its old objects later:
+  41 actors, 101 objects, 77 KiB
+  about 1022 requests to the bucket
+  about 31 KiB more in the bucket until the old objects go, and one entry for each actor in the next backup
+It is over at the earliest after 1 h (the nodes' --history-retention-secs) from the last of those writes; then --finish ends it.
+A node that should do none of it: `resealing = false` under [process] in its node file (or `serve --no-resealing`), and a restart. Other nodes do it then, but not that of the actors it holds.
+Nothing is written. Run it again with --yes to go on.
+```
+
+With `--yes`:
+
+```text
+Waiting until these nodes opened the first data key: a, b
+Waiting until these nodes encrypt under data key 0: a, b
+acme/shop: sealed, for good. New state is encrypted under data key 0. What was there before stays plain until it is converted: `wasmkeep state status --history` counts it. Files (`wasmkeep:actor/blobs`) and static assets are not encrypted.
+Every live node encrypts under data key 0.
+```
+
+It refuses, before anything is encrypted, beside a node that could not serve the app then,
+and names the node and what it lacks. If it stops half way, run it again: it goes on from
+there.
+
+## 3. What was there before
+
+The nodes write each actor once more, encrypted, and delete its old objects once those are
+older than their `--history-retention-secs`. Until then, whoever can read the bucket reads
+them. `cluster status` has a line for the app:
+
+```text
+ENCRYPTED APP  NOW         DATA KEY  AGE  OLD HISTORY
+acme/shop      converting  0         4m   12 actor(s) known to be left
+```
+
+| `OLD HISTORY` | What it means |
+|---|---|
+| `not begun: waits for what nodes may still send` | For two minutes, or as long as a node does not say what it encrypts under |
+| `12 actor(s) known to be left` | The nodes are at it, or wait for the retention window |
+| `... 3 stuck` | Three that they cannot do. `--finish` names each with what to do; a node's log says why |
+| `none known to be left; the nodes look once more` | You can try `--finish` |
+| ``none found: `--finish` can run`` | The nodes looked at the whole history and found nothing |
+| `nobody works on it (--no-resealing)` | Every node was told not to |
+
+`wasmkeep_reseal_actors` is the same as a [metric](../reference/metrics.md).
+
+## 4. The end
+
+```bash
+wasmkeep state seal --bucket s3://live/prod --app acme/shop \
+  --secrets-key /etc/wasmkeep/secrets.key --finish
+```
+
+It waits two minutes, for what a node may still be sending. Then it reads the first bytes of
+every object of the app's history: two for each actor, more or less, 32 at once. The app is
+served meanwhile, and nothing changes before the last moment. Stop it whenever you like.
+
+Too early, it says what is in the way:
+
+```text
+Error: 80 object(s) of the history are still in the clear, or under an older data key, and could never be read again:
+  - 40 actor(s) that the nodes have not written again yet, or cannot (counter/c1, counter/c10, counter/c11, ...). [...]
+Nothing written
+```
+
+Run it again later. Each line names actors, why, and what to do. Once nothing is left:
+
+```text
+Waiting until nothing older can come from a, b, about 118 s
+Looking at every object of the app's history
+acme/shop: the conversion is over, for good. The app takes encrypted objects only: one in the clear is refused.
+289 objects were looked at.
+```
+
+If a node had ended without a word, it is named, with one more thing to do: run
+`wasmkeep cluster verify` a day later.
+
+## A new data key
+
+If a data key may have leaked, or because it is old:
+
+```bash
+wasmkeep state rotate-key --bucket s3://live/prod --app acme/shop --secrets-key ... --yes
+wasmkeep state rotate-key --bucket s3://live/prod --app acme/shop --secrets-key ... --finish
+```
+
+It goes as above, from step 2. Until `--finish`, what is under the old key is still taken, so
+whoever has that key and may write to the bucket can put something there. The old data keys
+are kept, since your backups need them: **a backup from before is as readable to whoever has
+the old key as it was.** To change the *secrets* key, which wraps the data keys, see
+[secrets in the bucket](../cluster-deploying.md#secrets-in-the-bucket).
+
+## When an actor stays closed
+
+After `--finish`, an object in the clear, or under a retired data key, is one that the app
+takes no more. None should be there. One comes from a machine whose clock had stood still (a
+virtual machine that its host paused), or from somebody who may write to your bucket and
+should not.
+
+- **No acknowledged write can be in it:** the actor opens without it. A node logs a warning
+  with the actor and the object, and `wasmkeep_restore_left_out_objects_total` counts it.
+- **One may be:** the actor stays closed (`500`), and the log of its node says:
+
+  ```text
+  the app takes these objects no more, in the clear or under a retired data key, and one may hold an acknowledged write, so the actor stays closed: [...]
+  ```
+
+What to do, in this order:
+
+1. **Copy the object to a safe place.** It may be the only one with that write.
+2. **Find out where it comes from.** `wasmkeep cluster verify --app acme/shop --secrets-key
+   FILE` names every such object. More than one, or one with a time at which no machine was
+   paused, means that somebody else writes to your bucket: change those credentials first.
+3. **Bring the actor back:**
+   - the log says that the object is the last of the actor's history: move it away, and the
+     actor opens with what came before. The writes in that object are gone for the actor; you
+     have them in your copy;
+   - the log says that the history has a gap, or does not reach its recorded end: moving it
+     away does not help. A backup has the actor as it was.
+
+`503` is something else: the node cannot read the data keys now, or the bucket does not list
+everything yet. The log says which, and it passes by itself or with the key.
+
+## When a backup is partial for an object
+
+`backup create` does not leave such an object out, even where the actor opens without it: it
+is a sign that somebody should look. The run is then a partial one: it has every other actor,
+the command ends with an error that names the actor, the object and what to do, and `backup
+verify` and `backup restore` refuse that run. Do steps 1 and 2 above, then move the object
+away, and the next backup is whole.

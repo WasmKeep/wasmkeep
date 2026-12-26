@@ -286,7 +286,7 @@ not moved, to a number whose copies were proven.
 | A read does not see what was just written: a cache in front of the bucket keeps the answer that an object was absent, so neither of the two sees the other's mark | Refused: before it draws, wraps or deletes, a command asks for an object, finds it absent, writes it and asks again. The deploy docs require it. **A cache that fails only at times is not covered** |
 | The bucket's listings are behind its writes | **Not covered.** `--finish` and `rotate-key` list the numbers to find one drawn meanwhile. The deploy docs require listings that are consistent after a write, for this as for restores; `cluster diagnose` checks it |
 | A backup lists the keys before the history, and an object is sealed under a number drawn in between | It lists them after, and `backup` and `backup verify` fail a run that holds an object whose number has no copy in it (section 7) |
-| The secrets key file is lost or destroyed | **Not covered: the state is lost.** `state seal` requires `--key-is-backed-up` (section 7). `app delete` told the operator to destroy the app's secrets key; that line is corrected in 0.17.6, since a backup may still need the key |
+| The secrets key file is lost or destroyed | **Not covered: the state is lost.** `state seal` requires a copy, and tries it (section 7). `app delete` told the operator to destroy the app's secrets key; that line is corrected in 0.17.6, since a backup may still need the key |
 | The bucket is lost, and its backup has no keys | A run of a sealed app carries every wrapped key (section 7, run format 3) |
 | The bucket is copied with another tool while a key is rotated | An object sealed under `n` was written after key `n` was: copy `formats/` last, or stop the cluster, as the backup page says already |
 | The prefix changes | The copies do not open under it. They do as those of the prefix they come from, which a restore is given (section 7) |
@@ -912,8 +912,14 @@ them; the docs say so, as ADR 0016 says for secrets.
 
 **Losing the secrets key** loses the app's state. Unlike secrets (ADR
 0016's `reset` writes a set from a file), there is nothing to write state
-back from. `wasmkeep state seal` therefore refuses without
-`--key-is-backed-up`, and prints the secrets key id it wraps under. The
+back from. `wasmkeep state seal` therefore takes the path of a copy of the
+key, `--key-is-backed-up COPY`, which is another file than the one given. That copy
+must open the app's data key before the app is sealed under it. A word that there is a
+copy is not enough: what is lost when it is not true is everything. `wasmkeep state
+try-copy COPY` does the same at any later time, for every data key that is wrapped under
+that secrets key. Each try leaves an object, `formats/T/A/state-keys-tried/<secrets key
+id>`, whose time is when: `state status` shows it, and says "to do" for a key of which no
+copy was ever tried, as after a change of the secrets key. Nothing else relies on it. The
 docs put this first. A lost data key object (deleted from the bucket)
 is the same loss for every object sealed under it; no command removes a
 data key (section 2), and a backup copies every wrapped key its run needs.
@@ -1154,7 +1160,7 @@ it seals a run again.
 
 ### 8. Opting in, converting, and turning it off
 
-- **`wasmkeep state seal --app T/A --key-is-backed-up --backups-are-upgraded`**
+- **`wasmkeep state seal --app T/A --key-is-backed-up COPY --backups-are-upgraded`**
   first says what the pass of section 7 will do, from one listing: actors, objects,
   about how many requests and how many bytes more, and that `--finish` cannot pass
   before the nodes' retention window has gone since the last actor was written. Without
@@ -1164,7 +1170,7 @@ it seals a run again.
      the secrets keys given, does not refuse the app, and saw no line later than the
      one that is there. It names each that could not, with what to do;
   2. creates `state-keys/current` as `none`, draws data key 0 (section 2)
-     and names it in `current` as `unused`;
+     and names it in `current` as `unused`. The copy of the secrets key must open it;
   3. waits until every live node says in its heartbeat that it opened key 0, for
      `--wait` seconds (600), writing the app's change marker again every 10 s;
   4. marks the app's upgrade floor (section 9), checks everything of step 1
@@ -1259,6 +1265,11 @@ it seals a run again.
 
 - **Files.** `state seal` refuses an app whose deployed version uses files
   unless it is given `--files-stay-plain`, and says what that means.
+- **How far it is** is in the heartbeats: whether a node waits to begin with old history,
+  is at it, or looked at the whole of it and found nothing (`pass=waits`, `runs`, `clean`),
+  how many actors it knows of that are left or that it cannot do, and when the data key in
+  use was drawn. `cluster status` makes one line of them for each encrypted app, and says
+  when `--finish` can run.
 - **`wasmkeep state status --app T/A`** prints whether the app is sealed and
   sealed-only, its data key numbers, the current and the oldest accepted
   one, the age of each (which takes a secrets key), the ids of the secrets
@@ -1628,7 +1639,7 @@ does not add.
 | `state-keys/current` names a number whose object is missing | As ADR 0016's missing set: read again, then fail closed after 30 s. Never seal under an older key silently |
 | The clock of the machine that draws a key is wrong | The key works. Its age is wrong or unknown, which costs at most one early rotation (section 2) |
 | Data key rotation interrupted at any step | Every key opens (none is deleted). Before `current` moved, running the command again draws the next number, and the one reserved stays unused; after, it goes on with the passes. `--finish` reports what still needs the old key |
-| The secrets key is lost | The sealed state is lost. Documented; `state seal` requires `--key-is-backed-up` |
+| The secrets key is lost | The sealed state is lost. Documented; `state seal` requires a copy that opens the app's data key |
 | A backup restored into another prefix | History keeps its bytes; data keys are wrapped again with `--from-secrets-key`, and the copy gets a number of its own |
 | A backup restored under another app name | Refused for a sealed app |
 | A node of the previous minor version starts after opt-in | Refused by the floor. If started by force, it answers 500 for sealed actors and deletes nothing (the gate table's row) |

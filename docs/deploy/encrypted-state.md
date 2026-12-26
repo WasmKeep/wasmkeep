@@ -7,7 +7,9 @@ be no way back. In 0.19 that command and `state rotate-key` are not in the help,
 refuse.
 
 This page is what must be true by then: rights, keys and jobs. You can prepare it now,
-with the check below. None of it changes anything today.
+with the check below. None of it changes anything today. How it goes from there, and what
+to do when something is wrong, is in
+[Encrypting an app's state, from start to end](encrypting-an-app.md).
 
 **An upgrade alone changes nothing and stops nothing.** An app that you do not encrypt
 needs none of this: a node whose credentials do not reach the data keys serves it as
@@ -67,7 +69,7 @@ each app `T/A` that you want to encrypt:
 | **Backup, `cluster verify`, the feed, `actor export`, `sql` and `history`, `inspect`** | GET and LIST on `state-keys/` | They read what opens the history |
 | **`backup restore`** into the bucket | GET, LIST and PUT | It brings the app's data keys |
 | **`actor restore`** | GET and LIST on `state-keys/` | It encrypts what it writes if the app is |
-| **Whoever encrypts an app, or changes a key** (`state seal`, `state rotate-key`, `secrets rotate-key`) | GET, LIST and PUT; DELETE for `secrets rotate-key --finish` | They write the data keys |
+| **Whoever encrypts an app, changes a key, or tries a copy of one** (`state seal`, `state rotate-key`, `state try-copy`, `secrets rotate-key`) | GET, LIST and PUT; DELETE for `secrets rotate-key --finish` | They write the data keys |
 
 - **LIST is not optional.** On S3 it is `s3:ListBucket` on the *bucket*, with a
   condition on the prefix if you use one. Without it S3 answers "denied" and not "not
@@ -123,8 +125,10 @@ provider opens it.
    ```
 
    `secrets: the key opens them` says that this copy is good now. For an app without
-   secrets, compare the key id with the one that your nodes' file shows. Once the app
-   is encrypted, `wasmkeep state status --secrets-key COPY` says it for each data key.
+   secrets, compare the key id with the one that your nodes' file shows. `state seal`
+   will ask for the path of the copy, and encrypt nothing unless it opens the app's data
+   key. Once the app is encrypted, `wasmkeep state try-copy COPY` tries it again, and
+   `state status` shows when that was last done.
 3. Do it again after each change of the key, and keep the old key for as long as you
    keep a backup made under it.
 

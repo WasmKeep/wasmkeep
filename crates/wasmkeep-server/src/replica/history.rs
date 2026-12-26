@@ -24,7 +24,7 @@ use wasmkeep_storage::{ltx, readonly, wal};
 use crate::sealed::{ObjectName, Opened};
 
 mod opener;
-pub use opener::{Opener, Place};
+pub use opener::{Opener, Place, TAKEN_NO_MORE};
 
 /// Requested boundary on the current ancestry, never an abandoned branch.
 #[derive(Debug, Clone, Copy, Default)]
