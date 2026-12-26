@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.20.0 (2026-12-26)
+
 - **Breaking:** finalize every app at 0.19 before you install this version, which refuses one that is not. When you build with the new SDKs, some errors, headers and defaults differ: the notes say what, by language. `cluster verify` can end with 3.
 - Python, Go, C and Zig get files, PostgreSQL, MySQL, Redis and NATS, several calls at once, and `flush`. One call has one name in every SDK.
 - An actor notices when the whole app was restored, also from an old backup, so its queues and counters give no number twice.
 - Sharded maps (preview) get an operator, a ready component that repairs a map after a restore and says what to do next. A map needs no Rust toolchain any more.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.20.0.md)
 
 ## 0.19.3 (2026-12-26)
 
@@ -166,17 +170,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.17.0.md)
 
-## 0.16.1 (2026-12-19)
-
-- **Breaking:** a query on the exact labels of the metric `wasmkeep_bucket_requests_total` must now sum over a new one, `family`.
-- **Breaking:** building needs TinyGo 0.45 or newer for Go actors on TinyGo, and wasi-sdk 25 or newer for C actors.
-- Go actors no longer run out of memory from the data they read. Rebuild them to get the fix.
-- Actors in Python, C and Zig can send HTTP requests.
-
-[Full notes](docs/changelog/0.16.1.md)
-
 ## Older versions
 
+- [0.16.1](docs/changelog/0.16.1.md) (2026-12-19, breaking): A query on the exact labels of the metric `wasmkeep_bucket_requests_total` must now sum over a new one, `family`. Go actors no longer run out of memory from the data they read. Rebuild them to get the fix.
 - [0.16.0](docs/changelog/0.16.0.md) (2026-12-18, breaking): Redis `MIGRATE` and `SENTINEL` are refused. Scripts are too, unless the Redis user cannot run `MIGRATE` and `CLUSTER MEET`. One limit on database connections can cover the whole cluster (`pool-total`).
 - [0.15.1](docs/changelog/0.15.1.md) (2026-12-15): What a deleted actor leaves in the bucket no longer stays for good when a second node had taken the actor. Delete again an actor left that way.
 - [0.15.0](docs/changelog/0.15.0.md) (2026-12-13, breaking): `wasmkeep cluster markers clean` is gone. Before you upgrade, run it with 0.14 for every app that is not clean. Apps can connect to MySQL, MariaDB, NATS and Redis clusters, and use PostgreSQL transactions across calls.
