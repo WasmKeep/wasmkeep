@@ -151,7 +151,14 @@ fn old_map(m: &Map) -> old::directory::Map {
 }
 fn old_error(e: directory::Error) -> old::directory::Error {
     match e {
+        // From 0.20 both say what the directory answered.
+        #[cfg(wasmkeep_released_020)]
+        directory::Error::NotFound(m) => old::directory::Error::NotFound(m),
+        #[cfg(wasmkeep_released_020)]
+        directory::Error::Forbidden(m) => old::directory::Error::Forbidden(m),
+        #[cfg(not(wasmkeep_released_020))]
         directory::Error::NotFound(_) => old::directory::Error::NotFound,
+        #[cfg(not(wasmkeep_released_020))]
         directory::Error::Forbidden(_) => old::directory::Error::Forbidden,
         directory::Error::Conflict(v) => old::directory::Error::Conflict(v),
         e => old::directory::Error::Call(e.to_string()),

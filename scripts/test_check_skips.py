@@ -25,11 +25,22 @@ jobs:
       - run: cargo nextest run
       - with:
           name: skips-shards
+  languages:
+    env:
+      WASMKEEP_REQUIRE_LANGS: "1"
+    steps:
+      - run: ./scripts/skips-here.sh languages
+      - name: rooms
+        run: cargo nextest run -p wasmkeep-server --test room --locked
+      - with:
+          name: skips-languages
   full-suite:
     needs:
       - fmt
       - shards
+      - languages
 '''
+LINE = 'cargo nextest run -p wasmkeep-server --test room --locked'
 FILES = {
     ROOM: '#[test]\nfn a_room() {\n    let Some(wasm) = skips::built(&path) else { return; };\n}\n',
     'scripts/skips.txt': '# lines\n',
@@ -101,6 +112,35 @@ class Skips(unittest.TestCase):
     def test_a_job_that_keeps_no_list(self):
         self.write('.github/workflows/ci.yml', WORKFLOW.replace('          name: skips-shards\n', ''))
         self.reading('the job shards runs tests and keeps no list')
+
+    def only(self, line, *expected, more=''):
+        """The languages job with this line in the place of its own."""
+        self.write('.github/workflows/ci.yml', WORKFLOW.replace(LINE, line + more))
+        self.reading(*expected)
+
+    def test_a_component_that_no_job_builds_for_the_test(self):
+        # As it was: a new file of tests beside the one that the job names.
+        test = '#[test]\nfn b() {\n    asks();\n}\n#[test]\nfn c() {\n    say("asks"); // asks\n}\nfn asks() {\n    skips::is_built(&wasm);\n}\n'
+        self.write('crates/wasmkeep-server/tests/room/rooms.rs', test)
+        self.write('crates/wasmkeep-server/tests/room/groups.rs', test)
+        self.only(LINE + " -E 'test(=a_room) | test(/^rooms::/)'", 'groups.rs: b needs a component')
+        self.only(LINE + " -E 'test(=a_room) | test(/^(rooms|groups)::/)'")
+        self.only(LINE + " -E 'not test(groups)'", 'groups.rs: b needs a component')
+        self.only(LINE + " -E '!test(nothing) & binary(=room)'")
+        self.only(LINE)
+        # Another package, another binary, only at night, only the ignored ones.
+        for line in (LINE.replace('server', 'cli'), LINE.replace('room', 'chat'), LINE + ' --run-ignored only'):
+            self.only(line, *['needs a component'] * 3)
+        self.only(LINE, *['needs a component'] * 3, more='\n        if: ${{ github.event_name == \'schedule\' }}')
+
+    def test_tests_that_a_macro_makes(self):
+        self.write(ROOM, 'fn built() {\n    skips::built(&wasm)\n}\nmacro_rules! each {\n    ($n:ident) => {};\n}\n')
+        self.only(LINE)
+        self.only(LINE.replace('room', 'chat'), 'room.rs: * needs a component')
+
+    def test_a_filter_that_it_cannot_read(self):
+        with self.assertRaises(ValueError):
+            self.only(LINE + " -E 'deps(wasmkeep-server)'")
 
     def test_a_job_that_the_full_suite_does_not_wait_for(self):
         self.write('.github/workflows/ci.yml', WORKFLOW.replace('      - shards\n', ''))

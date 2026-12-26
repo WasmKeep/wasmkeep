@@ -16,10 +16,7 @@ use super::*;
 /// How often the collecting node runs its passes in these tests.
 const PASS: Duration = Duration::from_millis(300);
 
-/// The version these nodes report: one that writes the removal's formats.
-const VERSION: &str = "0.20.0";
-
-/// A node of 0.15 serving the test actor as classes `t` (`existing`
+/// A node of this version serving the test actor as classes `t` (`existing`
 /// access) and `v` (`open`), ended records removed a second after their
 /// last write, `adjust` applied last.
 pub(super) async fn removing(
@@ -53,7 +50,6 @@ async fn removing_under(
             rules.set("t", wasmkeep_server::Access::Existing);
             config.access = rules;
             let cluster = config.cluster.as_mut().unwrap();
-            cluster.version = Some(VERSION.to_owned());
             cluster.expiry_every = PASS;
             cluster.late_landing = Duration::from_secs(1);
             cluster.ended_record_age = Duration::from_secs(1);
@@ -447,20 +443,8 @@ async fn a_stale_mark_is_finished_by_the_acquisition_that_meets_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collecting_node_started_beside_10000_deleted_actors_acquires_none() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    // The app as a node of 0.15 left it: finalized at 0.15, its generation
+    // The app as the version before left it: finalized, its generation
     // floor written.
-    store
-        .put(
-            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
-                "default", "default",
-            )),
-            wasmkeep_cluster::app_format::floor::encode(
-                wasmkeep_cluster::app_format::floor::OLDEST,
-            )
-            .into(),
-        )
-        .await
-        .unwrap();
     markers_cleaned(&store, "default", "default").await;
     let released = b"wasmkeep-owner 1\n- -\n4\n".to_vec();
     let mut puts = Vec::new();
@@ -1657,18 +1641,6 @@ async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
     const PERIOD: Duration = Duration::from_secs(8);
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (store, log) = super::generation_floor::counting(&shared);
-    shared
-        .put(
-            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
-                "default", "default",
-            )),
-            wasmkeep_cluster::app_format::floor::encode(
-                wasmkeep_cluster::app_format::floor::OLDEST,
-            )
-            .into(),
-        )
-        .await
-        .unwrap();
     markers_cleaned(&shared, "default", "default").await;
     // Released records that never wrote (an empty history), each with its
     // entry: ended, and removable once their records are old enough.
@@ -1783,18 +1755,6 @@ async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_leaves_a_never_uploaded_local_database_to_be_adopted() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    store
-        .put(
-            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
-                "default", "default",
-            )),
-            wasmkeep_cluster::app_format::floor::encode(
-                wasmkeep_cluster::app_format::floor::OLDEST,
-            )
-            .into(),
-        )
-        .await
-        .unwrap();
     markers_cleaned(&store, "default", "default").await;
     let owner = object_store::path::Path::from(test_key(Family::Owners, "t/x"));
     store
@@ -1832,18 +1792,7 @@ async fn ended_actors_in(
     floor: u64,
     names: &[(&str, u64)],
 ) {
-    store
-        .put(
-            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
-                "default", "default",
-            )),
-            wasmkeep_cluster::app_format::floor::encode(
-                wasmkeep_cluster::app_format::floor::OLDEST,
-            )
-            .into(),
-        )
-        .await
-        .unwrap();
+    finalized(store, "default", "default").await;
     let root = StateRoot::new("", "default", "default");
     let key = object_store::path::Path::from(wasmkeep_cluster::generation_floor::key(&root));
     let floor = wasmkeep_cluster::generation_floor::GenerationFloor {

@@ -1801,6 +1801,19 @@ pub enum Born {
     TooOld(String),
 }
 
+/// The lowest floor that a node of this version starts on beside other nodes of the
+/// app ([`floor_from_below`]): the minor version before this one, and never below
+/// [`floor::OLDEST`], which stays when a release removes no reader. A major version has
+/// none before it ([`Minor::previous`]): before 1.0, `floor_from_below` and this have to
+/// say which 0.x comes before.
+///
+/// # Errors
+/// This build has no minor version ([`this_minor`]).
+pub fn lowest_floor() -> Result<Minor, String> {
+    let before = this_minor()?.previous();
+    Ok(before.map_or(floor::OLDEST, |m| m.max(floor::OLDEST)))
+}
+
 /// The floor the first writer of an app that holds nothing gives it (ADR
 /// 0043, section 3): its first deploy, its first node, or a restore into it.
 /// The lower of the writer's own version (`own`: the `wasmkeep` that deploys,

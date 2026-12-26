@@ -622,7 +622,8 @@ impl AppRef {
             self.prefix.clone(),
         );
         let floor = floor::relative_key(&self.tenant, &self.app);
-        floor::raise(&keys, &floor, floor::OLDEST)
+        let lowest = wasmkeep_cluster::upgrade::lowest_floor().map_err(DeployError::Refused)?;
+        floor::raise(&keys, &floor, lowest)
             .await
             .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
         // The tombstone the wait was timed from is still the one there:
@@ -655,6 +656,32 @@ impl AppRef {
             ))
         })?;
         Ok(true)
+    }
+
+    /// The nodes whose lease of this app is still there and whose version is below what
+    /// [`Self::recreate`] raised the floor to, each with its version: one that waits for
+    /// the app to come back would be kept out of it, and nothing else says so, since no
+    /// node of a deleted app is live.
+    ///
+    /// # Errors
+    /// The bucket.
+    pub async fn left_below_the_floor(&self) -> Result<Option<String>, DeployError> {
+        use wasmkeep_cluster::upgrade;
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        let lowest = upgrade::lowest_floor().map_err(DeployError::Refused)?;
+        let served = self.name();
+        // Stopped or not, all of them.
+        let older = upgrade::older_nodes(&keys, &served, lowest, "", 0, 0)
+            .await
+            .map_err(bucket)?;
+        let named: Vec<_> = [older.not_stopped, older.stopped]
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok((!named.is_empty()).then(|| named.join(", ")))
     }
 
     /// The bucket stamps (`Last-Modified`) of the heartbeats of the nodes

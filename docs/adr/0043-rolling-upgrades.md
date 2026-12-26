@@ -1537,9 +1537,9 @@ it: its next deploy or its first node raises the floor (`born_finalized`), to th
 lower of its own version and the lowest live one under the prefix, and to 0.19 at
 least. An older node could lose nothing there.
 
-**Exempt:** `app delete`; `deploy --recreate`, which raises the floor to 0.19 before
-it writes `recreated`, so that neither the old floor nor old leases stop the new
-app; `cluster upgrade finalize`, `forget`, `fence` and `drain`; `actor delete`;
+**Exempt:** `app delete`; `deploy --recreate`, which raises the floor before it writes
+`recreated`, to the minor version before its own and to 0.19 at least, so that neither
+the old floor nor old leases stop the new app; `cluster upgrade finalize`, `forget`, `fence` and `drain`; `actor delete`;
 `backup create`.
 
 **A restore** ends on 0.19 at least (section 3): the higher of the target's floor and

@@ -75,6 +75,11 @@ case "$tag" in
   v0.[0-9].* | v0.1[0-8].*) ;;
   *) RUSTFLAGS="$RUSTFLAGS --cfg wasmkeep_released_019" ;;
 esac
+# From 0.20 the directory's "not found" and "forbidden" have a text.
+case "$tag" in
+  v0.[0-9].* | v0.1[0-9].*) ;;
+  *) RUSTFLAGS="$RUSTFLAGS --cfg wasmkeep_released_020" ;;
+esac
 cd "$copy"
 cargo nextest run -p wasmkeep-sdk --all-features --lib --no-fail-fast --profile walks \
   -E 'test(/::beside::/)' "$@"
