@@ -19,7 +19,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::node_lease::NodeState;
+mod quiet;
+pub use quiet::{LATE_MS, LeaseSeen, NotQuiet, Quiet};
 
 /// The capability word of a node that opens and seals the history of an
 /// encrypted app, and has a secrets key to do it with. Also the first word of
@@ -199,23 +200,6 @@ impl Writing {
     }
 }
 
-/// Whether the node whose lease object is in `state`, with `said` as its line,
-/// has nothing more to send under a number below `number`, nor in the clear, but
-/// requests already on the wire: what the end of a rotation asks of **every**
-/// node lease of the app, live or not.
-///
-/// A lease outlives its node's lapse, fenced by a takeover or not, by a day at
-/// least ([`crate::lease_removal`]), with the last thing the node said. A node
-/// that is paused, or cut off, may go on with an upload once it wakes, whatever
-/// its lease says by then: so it counts until it said that it sends nothing
-/// older, or until its lease is gone. A released lease is that of a process that
-/// ended.
-#[must_use]
-pub fn seals_from(state: Option<NodeState>, said: Option<&SealedState>, number: u64) -> bool {
-    state == Some(NodeState::Released)
-        || said.is_some_and(|said| said.seals.is_some_and(|seals| seals >= number))
-}
-
 fn seen(value: &str) -> Option<Seen> {
     let mut parts = value.split(':');
     let seen = Seen {
@@ -333,22 +317,6 @@ mod tests {
         assert_eq!(writing.seals(), Some(0));
         writing.end(held);
         assert_eq!(writing.seals(), Some(1));
-    }
-
-    #[test]
-    fn a_node_counts_until_it_said_so_or_stopped() {
-        let said = |seals| SealedState {
-            seals,
-            ..SealedState::default()
-        };
-        for state in [NodeState::Live, NodeState::Fenced] {
-            assert!(seals_from(Some(state), Some(&said(Some(2))), 2));
-            assert!(!seals_from(Some(state), Some(&said(Some(1))), 2));
-            assert!(!seals_from(Some(state), Some(&said(None)), 0));
-            assert!(!seals_from(Some(state), None, 0));
-        }
-        assert!(seals_from(Some(NodeState::Released), None, 2));
-        assert!(!seals_from(None, None, 0));
     }
 
     /// However many keys a node opened, its line stays small, and names the
