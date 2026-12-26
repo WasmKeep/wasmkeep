@@ -2158,6 +2158,8 @@ undo a write.
 
 ### What it does not close
 
+*(The second and third point: see the amendment of 2026-12-26.)*
+
 - **Back to the same content.** An `etag` names content, not a write. If the file is again exactly
   what the late write was to replace, it is taken.
 - **A DELETE** takes no condition in the bucket client, and not in every bucket: a late one removes
@@ -2210,3 +2212,66 @@ All three go away if no name is ever written twice. Sketch, for a format of its 
   the app's upgrade floor.
 
 An app can have the same today by never writing a key twice, and [the guide](../files.md) says how.
+
+## Amendment of 2026-12-26: a delete and a large write whose event was cut
+
+The amendment above left two requests that name no version: the DELETE, and the completion of a
+multipart upload. An event is cut (a time limit, a move, a stop) with one of them on its way, the next
+event writes the file and that is acknowledged, and then the first one lands: the newer file is gone.
+
+### What buckets allow
+
+| | `If-Match` on DELETE | On the completion |
+| --- | --- | --- |
+| AWS S3 (its documentation) | yes | `If-Match`, `If-None-Match` |
+| OVHcloud Object Storage (its documentation; tried on 2026-12-25) | yes | both |
+| Cloudflare R2 (its documentation) | not mentioned | both; a refusal ends the upload |
+| moto 5.2.5, for tests (tried) | yes | `If-None-Match` only |
+
+- The bulk request, `DeleteObjects`, takes the condition in its body. OVHcloud answers that with 501,
+  so a file is deleted by a single `DELETE`, by a client of its own. The sweep of deleted actors keeps
+  the bulk request: nobody writes those keys again.
+- The bucket client offers neither condition. The layer that sees each of its attempts adds the header
+  (`settle::Asked`), after the request was signed: Signature Version 4 requires the host and the
+  `x-amz-*` headers only.
+- **It is not enough.** An `ETag` names content, and an event that is cut and runs again often writes the
+  same content again. A late DELETE of the first is a DELETE of the second.
+
+### Decision
+
+1. **The two requests say which version they are for,** the one this process wrote last or the one that
+   a `HEAD` finds, where the bucket was seen to honour it.
+2. **They run in a task that holds the file, for the node's files and not for the event.** Whoever writes
+   or deletes the file next on that node waits until the task has ended, five seconds at most, and is
+   `unavailable` after that.
+3. **A task whose event was cut never looks again.** If its request is refused, something newer is there,
+   and to delete that would be the fault itself. Only an event that still waits looks at the file again,
+   for a delete. A large write is told `unavailable`: to send it again is to send all its parts. The client's own repeats are held back as well: each attempt asks first
+   whether the event still waits and the actor is still held. An upload that was not completed is
+   aborted, which also stops a completion on its way.
+4. **One such request has 60 s in all.** One of a cut event is not repeated and ends with the client's
+   timeout, 30 s. After that the file is free again, and the request counts as unanswered
+   (`wasmkeep_blob_unanswered_total`). To hold the file longer would refuse its writes after each timeout.
+5. **A node asks the bucket at its start,** after the check of the conditional writes: a DELETE and a
+   completion for another version must be refused. It is asked once for each process, by eight small
+   requests on one object of the node's. A bucket that does not honour one of them is logged, `cluster diagnose` warns, and the node
+   sends that request without the condition. Nobody waits
+   more than five seconds for the answer. Without one the requests go without a condition, until it comes;
+   the bucket is asked again a minute later. The check is a task of its own, so a wait that is given up leaves
+   nothing half done.
+
+### What stays
+
+- After a move: a late DELETE takes a file that was written again with the same content, and on a bucket
+  that ignores the condition any later file. A mark in the actor's database would tell the next holder;
+  it would have to be in the bucket before the request leaves, so each delete would cost a durable commit,
+  and a takeover up to 40 s of refused writes.
+- The hold on the file is the process's. A restart or a lapse of the lease loses it, a link that
+  another node serves does not see it, and the front's files have no owner.
+- A late write that found no file is taken after a delete, as before.
+- Parts of an upload that was cut while they were sent stay until the bucket's own rule removes them.
+
+### Costs
+
+An ordinary write: none. A delete: a `HEAD` if this process did not write the file last. A file over 16 MiB:
+a `HEAD` beside at least five requests. No format changes, and nodes without this can run beside it.

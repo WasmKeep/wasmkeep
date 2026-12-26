@@ -49,6 +49,18 @@
 
 ### Fixed
 
+- **Files: a delete, or the end of a write over 16 MiB, takes nothing from a later write of the file.** When an event was cut
+  while it did one (a time limit, a move, a stop), that request could arrive late and take away a newer file that was
+  already acknowledged ([#1048](https://github.com/WasmKeep/wasmkeep/issues/1048)).
+  - On one server the next write of the file waits for it, five seconds at most, and is `unavailable` after that: try
+    again. If the bucket gives no answer, the file can stay closed for up to 40 seconds after a cut, and for up to 70
+    while the event waits. A delete of a file that this server did not write last costs one more request.
+  - From another server the bucket refuses it, if it honours `If-Match` there: AWS S3 and OVHcloud document it for both,
+    Cloudflare R2 for large writes only. `wasmkeep cluster diagnose` tells you about yours
+    ([how](../files.md#writing-over-a-file)).
+- **Files over 16 MiB: a write is `unavailable`, and leaves nothing, if another write of the file came first at its very
+  end.** Write it again. Give the bucket a rule that aborts incomplete multipart uploads after a day
+  ([files](../files.md)).
 - **A `repair` of a sharded map that cancels a change past its commit,** since the map was put back, first has the directory
   shut out a commit that was made again and is still on its way (Rust SDK). It could arrive after the target had dropped its
   copy, and nobody served the range then. Build the shards' class with this version.

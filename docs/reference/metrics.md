@@ -258,6 +258,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `wasmkeep_blob_ops_total` | counter | app, `op`, `outcome` | File calls. |
+| `wasmkeep_blob_unanswered_total` | counter | app, `op` (`delete`, `write`) | Deletes and large writes of files with an attempt that got no answer: it may still land. |
 | `wasmkeep_blob_bytes_total` | counter | app, `direction` (`in`, `out`) | Bytes of files through the host, node links included. |
 | `wasmkeep_blob_links_total` | counter | app, `kind` (`download`, `upload`) | Links to files made. |
 | `wasmkeep_blob_links_mode` | gauge | none | 1 when this process presigns downloads, 0 for node links only. |

@@ -378,8 +378,9 @@ impl ActorService {
         );
         let blobs = Arc::new(
             match &cluster {
-                Some(c) => crate::blobs::Blobs::on_bucket(
+                Some(c) => crate::blobs::Blobs::on_bucket_with(
                     Arc::clone(&c.store),
+                    c.file_requests.clone(),
                     root.prefix(),
                     &root.bucket(),
                     &config.blob_epoch,
