@@ -73,7 +73,7 @@ PUBLIC_DOC_ROUTES = {"/metrics"}
 # complete candidates rather than exempting a whole line, directory, or /var.
 REVIEWED_PATHS = {
     # HTTP routes of the examples, and the user of a `mysql://` URL.
-    CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history"},
+    CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history", "/rooms/lobby", "/rooms/lobby/join"},
     # Public ingress-policy grammar and literal HTTP route examples (ADR 0036).
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
     # Addresses of pages that went, redirected by the site.
