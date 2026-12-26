@@ -214,10 +214,32 @@ fn parts(list: &[String], applied: &[String]) -> Option<usize> {
     list.iter().zip(applied).position(|(a, b)| a != b)
 }
 
-fn start(sql: &str) -> String {
-    let short: String = sql.chars().take(60).collect();
-    let more = if short.len() < sql.len() { "..." } else { "" };
-    format!("`{}{more}`", short.replace(['\n', '\r', '\t'], " "))
+/// Where two texts part, and what each has there: a line end shows as `\\r\\n`.
+fn apart(applied: &str, client: &str) -> String {
+    let same = applied
+        .char_indices()
+        .zip(client.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(applied.len().min(client.len()), |((at, _), _)| at);
+    let from = applied[..same]
+        .char_indices()
+        .rev()
+        .nth(19)
+        .map_or(0, |(at, _)| at);
+    let there = |text: &str| {
+        let shown: String = text[from..].chars().take(50).collect();
+        let more = if from + shown.len() < text.len() {
+            "..."
+        } else {
+            ""
+        };
+        format!("\"{}\"{more}", shown.escape_debug())
+    };
+    format!(
+        "they part at byte {same}; from byte {from} on {} is applied, and the client has {}",
+        there(applied),
+        there(client)
+    )
 }
 
 fn migrate(list: &[String]) -> (u16, String) {
@@ -231,10 +253,9 @@ fn migrate(list: &[String]) -> (u16, String) {
     let now = now_ms();
     if let Some(i) = parts(list, &applied) {
         let message = format!(
-            "migration {i} (from 0) is another one here: {} is applied, and the client has {}. Put \
-             the applied text back into the list, and append what should be different as a new one",
-            start(&applied[i]),
-            start(&list[i])
+            "migration {i} (from 0) is another one here: {}. Put the applied text back into the \
+             list, and append what should be different as a new one",
+            apart(&applied[i], &list[i])
         );
         let body = error_body("migrations-differ", None, Some(i), &message);
         return (409, body);
@@ -350,9 +371,12 @@ pub fn handle_migrating(
     let path = request.path_with_query().unwrap_or_default();
     let lists = path == MIGRATE;
     let (status, body) = match wire::caller(&request) {
-        Some(caller) if allow(&caller) && (!lists || may_migrate(&caller)) => {
-            serve(limits, &request, &path)
+        Some(caller) if allow(&caller) && lists && !may_migrate(&caller) => {
+            let message = "this caller may use the database, and may not bring migrations: they are \
+                           for somebody else to apply (MIGRATORS)";
+            (403, error_body("forbidden", None, None, message))
         }
+        Some(caller) if allow(&caller) => serve(limits, &request, &path),
         _ => forbidden(),
     };
     http::respond(out, status, "application/json", body.as_bytes());
@@ -487,6 +511,26 @@ mod tests {
         assert_eq!(asks(&all, Some(&failed), 100).unwrap().1, "migrate-first");
         assert_eq!(asks(&other, Some(&failed), 99).unwrap().1, "migrate-first");
         assert_eq!(asks(&all[..2], Some(&failed), 99), None);
+    }
+
+    #[test]
+    fn two_texts_are_shown_where_they_part() {
+        let unix = "CREATE TABLE todos (\n  id INTEGER PRIMARY KEY,\n  text TEXT\n)";
+        let said = apart(unix, &unix.replace('\n', "\r\n"));
+        assert!(
+            said.starts_with("they part at byte 20; from byte 0 on \"CREATE TABLE todos (\\n  id"),
+            "{said}"
+        );
+        assert!(
+            said.contains("the client has \"CREATE TABLE todos (\\r\\n  id"),
+            "{said}"
+        );
+        let said = apart("été 1", "été 2");
+        assert!(said.starts_with("they part at byte 6;"), "{said}");
+        assert_eq!(
+            apart("SELECT 1", "SELECT 1 "),
+            "they part at byte 8; from byte 0 on \"SELECT 1\" is applied, and the client has \"SELECT 1 \""
+        );
     }
 
     #[test]

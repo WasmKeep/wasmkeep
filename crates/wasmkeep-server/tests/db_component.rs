@@ -119,7 +119,7 @@ async fn the_clients_list_makes_the_schema() {
         let said = node
             .ask("app/a", &[A, "CREATE TABLE b (y)"], "query", COUNT)
             .await;
-        assert!(said.contains("409: migration 1 (from 0) is another one here: `CREATE TABLE b (   x INTEGER )` is applied"), "{said}");
+        assert!(said.contains(r#"409: migration 1 (from 0) is another one here: they part at byte 16; from byte 0 on "CREATE TABLE b (\n  x INTEGER\n)" is applied, and the client has "CREATE TABLE b (y)""#), "{said}");
     }
     assert_eq!(node.ask("app/a", &[A, B], "query", COUNT).await, "2");
     node.stop().await;
@@ -180,9 +180,10 @@ async fn its_configuration_says_who_may_use_it() {
     )
     .await;
     // `MIGRATORS`: the list is refused, and with it the request.
-    assert_eq!(
-        node.ask("other/main", &[A], "query", COUNT).await,
-        forbidden
+    let said = node.ask("other/main", &[A], "query", COUNT).await;
+    assert!(
+        said.contains("403: this caller may use the database, and may not bring migrations"),
+        "{said}"
     );
     assert_eq!(node.ask("app/x", &[A], "query", COUNT).await, "0");
     assert_eq!(node.ask("other/main", &[A], "query", COUNT).await, "0");

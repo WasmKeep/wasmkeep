@@ -2,8 +2,8 @@
 //! `db`, or under any other name. It runs no code of an app: the schema comes from the app's
 //! client (`migrations`). Its settings are configuration (`config` in `wasmkeep.toml`):
 //!
-//! - `CALLERS`: who may use it, with commas: `front`, a class of the app (`worker`), or one
-//!   actor (`worker/main`; `{name}` stands for the database's own name). Everybody in the
+//! - `CALLERS`: who may use it, with commas: `front` (the app's front, not a class of that
+//!   name), a class of the app (`worker`), or one actor (`worker/main`; `{name}` stands for the database's own name). Everybody in the
 //!   app, if it is not set;
 //! - `MIGRATORS`: who of them may bring migrations (default: all of them);
 //! - `MAX_REQUEST_BYTES`, `MAX_STATEMENTS`, `MAX_SQL_BYTES`, `MAX_PARAMS`,
@@ -51,7 +51,8 @@ fn listed(name: &str, who: &Caller) -> Result<bool, String> {
         found |= match who {
             Caller::Front => entry == "front",
             Caller::Actor(who) => {
-                who.tenant == own.tenant
+                // `front` is the app's front, never a class of that name.
+                entry != "front"
                     && who.class == class
                     && actor.is_none_or(|actor| actor == who.name)
             }
@@ -70,7 +71,10 @@ impl Guest for Database {
             .and_then(|limits| Ok((limits, listed("CALLERS", &who)?, listed("MIGRATORS", &who)?)));
         match told {
             Ok((limits, may, may_migrate)) => {
-                db::handle_migrating(&limits, request, out, |_| may, |_| may_migrate);
+                // Of this app, whatever `CALLERS` says or does not.
+                let own = format!("{}/", actors::self_address().tenant);
+                let allow = |caller: &str| may && caller.starts_with(&own);
+                db::handle_migrating(&limits, request, out, allow, |_| may_migrate);
             }
             Err(why) => {
                 eprintln!("database: {why}");
