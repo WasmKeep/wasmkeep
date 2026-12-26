@@ -101,6 +101,17 @@ pub struct SealingConfig {
     /// read: [`crate::secret_store::STALE_AFTER`]. Tests shorten it.
     #[doc(hidden)]
     pub stale_after: Duration,
+    /// Whether this node seals old history again after `state seal` or `state
+    /// rotate-key`: that of the actors it holds, and as the app's collecting node that
+    /// of those nobody holds. `serve --no-resealing` turns it off.
+    pub reseals: bool,
+    /// How often it goes over the actors it holds, and tries again what failed. Tests
+    /// shorten it.
+    #[doc(hidden)]
+    pub reseal_every: Duration,
+    /// [`wasmkeep_cluster::sealed_state::LATE_MS`]. Tests shorten it.
+    #[doc(hidden)]
+    pub late: Duration,
 }
 
 impl Default for SealingConfig {
@@ -110,6 +121,9 @@ impl Default for SealingConfig {
             on: STATE_SEALING_BUILT,
             serves: STATE_SEALING_BUILT && SEALS_HISTORY,
             stale_after: crate::secret_store::STALE_AFTER,
+            reseals: true,
+            reseal_every: Duration::from_secs(10 * 60),
+            late: Duration::from_millis(wasmkeep_cluster::sealed_state::LATE_MS),
         }
     }
 }
@@ -149,6 +163,28 @@ impl Block {
             lacks: Vec::new(),
             met: None,
         }
+    }
+}
+
+/// See [`Sealing::goal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Goal(Current);
+
+impl Goal {
+    /// The data key number that everything is to be sealed under.
+    pub(crate) fn number(self) -> u64 {
+        self.0.number
+    }
+
+    /// Whether the app would take an object of this form no more. One that is neither
+    /// sealed nor an LTX file, or of a later form, is none that a reader opens.
+    pub(crate) fn refuses(self, form: Result<&Form, &str>) -> bool {
+        let under = match form {
+            Ok(Form::Plain) => None,
+            Ok(Form::Sealed { number, .. }) => Some(*number),
+            Err(_) => return true,
+        };
+        object::refuses(&self.0, under).is_some()
     }
 }
 
@@ -679,6 +715,7 @@ impl Sealing {
             unread: known.denied.map(|_| "denied".into()),
             window: self.keeps.get().map(|(window, _)| window.as_secs()),
             keeps_idle: self.keeps.get().is_some_and(|(_, idle)| *idle),
+            pass_off: !self.config.reseals,
         };
         (word, Some(line))
     }
@@ -1228,6 +1265,34 @@ impl Sealing {
         })
     }
 
+    /// How the app will stand once nothing of its history needs an older key, nor is in
+    /// the clear, while something may ([ADR 0051], section 7): what the pass over old
+    /// history works for. `None`: there is nothing to do, or this node refuses the app.
+    ///
+    /// [ADR 0051]: ../../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
+    pub(crate) fn goal(&self) -> Option<Goal> {
+        if self.blocked() {
+            return None;
+        }
+        let line = self.current()?;
+        let goal = Current {
+            oldest: line.number,
+            used: Use::SealedOnly,
+            ..line
+        };
+        (goal != line).then_some(Goal(goal))
+    }
+
+    /// How this node takes part in that pass.
+    pub(crate) fn config(&self) -> &SealingConfig {
+        &self.config
+    }
+
+    /// The labels of the app on the metrics page.
+    pub(crate) fn labels(&self) -> &Arc<str> {
+        &self.labels
+    }
+
     fn current(&self) -> Option<Current> {
         match self.known().stands {
             Stands::Sealed(line) => Some(line),
@@ -1479,7 +1544,7 @@ impl Cluster {
             .iter()
             .filter(|(_, peer)| peer.app == self.serves && peer.believed_until_ms > now);
         let seen = live.filter_map(|(id, peer)| {
-            let line = Current::seen(peer.sealed_seen.as_ref()?)?;
+            let line = Current::seen(peer.sealed_state.as_ref()?.seen.as_ref()?)?;
             Some((line, id.clone()))
         });
         seen.collect()

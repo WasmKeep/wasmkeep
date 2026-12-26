@@ -30,7 +30,7 @@ fn load(actors: u64, room: u64) -> Load {
 /// A live peer of `t/default` in the view, its heartbeat seen now.
 fn peer(place: bool, seen: Option<Load>, written_at: u64) -> Peer {
     Peer {
-        sealed_seen: None,
+        sealed_state: None,
         plain: Some("http://peer".into()),
         tls: None,
         app: "t/default".into(),

@@ -24,7 +24,7 @@ impl ActorState {
             .await
     }
     /// What `read` finds in the actor's database, wherever that is open.
-    async fn read_database<T: Send + 'static>(
+    pub(super) async fn read_database<T: Send + 'static>(
         &mut self,
         read: impl FnOnce(&mut ActorDb) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {

@@ -763,9 +763,13 @@ impl Replica {
     /// and barriers, and taken in at the next apply
     /// ([`Self::settle_periodic`]). Unlike a periodic snapshot it leaves
     /// the periodic schedule as it was: its failure is not a failed try.
+    ///
+    /// `owed`: the actor's older history needs it (ADR 0051, section 7), whatever was
+    /// written since the last snapshot.
     pub(crate) async fn start_idle_snapshot(
         &mut self,
         all: Changes,
+        owed: bool,
     ) -> Result<PeriodicSnapshot, IdleSkip> {
         if let Err(e) = self.finish_sidecar().await {
             return Err(IdleSkip::Stopped(e.to_string()));
@@ -774,7 +778,7 @@ impl Replica {
             return Err(IdleSkip::Uploading);
         }
         let bytes = u64::from(all.commit).saturating_mul(u64::from(all.page_size));
-        self.idle_snapshot_wanted(bytes)?;
+        self.idle_snapshot_wanted(bytes, owed)?;
         if let Err(e) = self.refuse_unless_at_head(&all, SnapshotKind::Idle, false) {
             return Err(IdleSkip::Refused(e.to_string()));
         }
@@ -809,9 +813,9 @@ impl Replica {
     /// Whether a hibernation should take an idle snapshot of a database of
     /// `bytes` ([`Self::start_idle_snapshot`]'s conditions), asked before
     /// the database is copied, and again by that call.
-    pub(crate) fn idle_snapshot_wanted(&mut self, bytes: u64) -> Result<(), IdleSkip> {
+    pub(crate) fn idle_snapshot_wanted(&mut self, bytes: u64, owed: bool) -> Result<(), IdleSkip> {
         self.idle_snapshot_possible()?;
-        if self.since_snapshot < IDLE_SNAPSHOT_EVERY && bytes > IDLE_SNAPSHOT_SMALL_BYTES {
+        if !owed && self.since_snapshot < IDLE_SNAPSHOT_EVERY && bytes > IDLE_SNAPSHOT_SMALL_BYTES {
             return Err(IdleSkip::BelowThreshold);
         }
         if bytes > IDLE_SNAPSHOT_MAX_BYTES {

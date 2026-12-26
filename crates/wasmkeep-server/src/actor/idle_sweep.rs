@@ -470,6 +470,14 @@ pub(crate) mod tests {
     pub(crate) fn fixture_with(
         mut cluster: ClusterConfig,
     ) -> (tempfile::TempDir, ActorService, Arc<Cluster>) {
+        cluster.history_retention = Duration::from_secs(60);
+        fixture_as(cluster)
+    }
+
+    /// [`fixture_with`], with the window of `cluster`.
+    pub(crate) fn fixture_as(
+        cluster: ClusterConfig,
+    ) -> (tempfile::TempDir, ActorService, Arc<Cluster>) {
         let dir = tempfile::tempdir().unwrap();
         let wasm = super::super::admission_tests::guests::build_guest(
             "tests/guests/test-actor",
@@ -478,7 +486,6 @@ pub(crate) mod tests {
         let runtime = crate::test_runtime();
         let component = runtime.compile(&wasm).unwrap();
         let mut config = ActorConfig::new(dir.path());
-        cluster.history_retention = Duration::from_secs(60);
         config.cluster = Some(cluster);
         let service =
             ActorService::new(runtime, config, vec![("t".into(), component, wasm)]).unwrap();

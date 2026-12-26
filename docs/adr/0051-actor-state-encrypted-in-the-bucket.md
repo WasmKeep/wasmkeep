@@ -734,20 +734,53 @@ hand; what is stored has what that needs (section 2).
    It proves nothing about what is in the bucket. A witness, or an owner that kept a
    copy, may hold bytes sealed under `n`, and that holds nothing up: whoever takes the
    actor over seals them again (section 5).
-3. **Re-sealing.** A pass on the collecting node, bounded per pass as
-   idle expiry is, picks actors by **what their objects need**, not by
-   snapshot age: it lists the actor's prefix and reads the first 32 bytes
-   of each listed object (a ranged GET, a new kind of read for history,
-   added with this build), and picks the actor if any object is plain or
-   sealed under a number below `n+1`. That includes the segment at a
-   snapshot's position, which collection keeps (`collectable` in
-   `replication.rs`) even when the snapshot itself is new. For a picked
-   actor: acquire it (which first resolves any witness tail, uploading
-   what the witness held), make one write of the host's own that changes no
-   data of the guest (the data key number, in the database's host
-   metadata), uploaded as an ordinary sealed segment at the head's txid
-   + 1, write the idle snapshot (ADR 0042) at it, release. Collection
-   removes the older objects one retention window later (ADR 0012).
+3. **Re-sealing** (`actor/resealing.rs`). The nodes do it by themselves, each once
+   nothing older can come from any node any more. An actor is picked by **what its
+   objects need**, not by snapshot age: by the first 32 bytes of each (a ranged GET, a
+   kind of read for history that this adds), if any is plain or sealed under a number
+   below `n+1`. That includes the segment at a snapshot's position, which collection
+   keeps even when the snapshot itself is new. An actor found clean stays clean.
+
+   **Who picks.** The app's collecting node (the lowest id among the live nodes that
+   seal under `n+1` and take part) lists the app's history in key order, for the actors
+   that nobody holds; every node goes over those it holds itself, and those it keeps
+   parked, every ten minutes. The first of these is by the history and not by the
+   ownership records, since `--finish` judges objects, and an actor's may have no
+   record. The cursor is in memory: a restart costs requests. A round that finds nothing
+   says in the log that `--finish` can run, and the next is a day later; one that
+   got on, a retention window later.
+
+   **What it does**, with the actor held and no guest code run, from the history
+   listed then:
+   - if all that is old lies below a snapshot that is not, which this hold may collect
+     from, only the collection is owed: nothing is written;
+   - otherwise one write of the host's own that changes no data of the guest
+     (`state_key`: the data key number and the hold's generation, in the database's
+     host metadata), an ordinary segment, and an idle snapshot (ADR 0042) at it.
+     Before it, what a restore of the whole app owes the actor is counted as before any
+     first write (ADR 0049), and the bucket is asked once more for a restore request of
+     it, which goes first.
+
+   An actor that nobody holds is taken only as its record was read, and given back with
+   the idle time that it had; its alarm is this node's to ring meanwhile. The actor's
+   incarnation, its count of restores and the namespace of its files stay. Four run at
+   once, only while the node has room, and an event that waits goes first.
+
+   **Collection** is the idle pass's (ADR 0042), a retention window after the release,
+   or the holder's own under the same hold. It runs also for a class with an idle limit
+   and with `--no-idle-compaction`, or the old objects would stay for good. An actor
+   that is woken in between makes the node forget what it owes, so while the pass runs,
+   whoever lets an actor go looks at its history once more: one that wrote takes the
+   snapshot that is needed, and one that was only read deletes below the snapshot of the
+   hold right before its own. No other hold was in between, whose late upload could need
+   what lies below (ADR 0012, condition 2).
+
+   **Left for the next step, and counted as `stuck`:** a deleted actor, whose head may
+   not move past its delete (ADR 0054); a database above 64 MiB; a name that the keys do
+   not tell (a hash); a class that is not deployed; what a removed actor left.
+
+   `serve --no-resealing` (`[process] resealing = false`) keeps a node out of it, its own
+   actors included; it says so in its heartbeat (`pass=off`), and another collects.
 
    Two other ways were refused. A new snapshot at the existing head: its
    name exists already, and the segment at that position would stay. A
@@ -778,9 +811,8 @@ relies on a snapshot it did not make itself (an idle pass, or an upload that
 finds its name taken) looks at the snapshot's first bytes, and does not count
 one that the app takes no more.
 
-The pass visits every actor the app has a record for, so its cost
-follows records, which today are never removed (#483); the record on
-keeping ownership records bounds that.
+The pass reads the first bytes of every object of the app once a round, and once a day
+while nobody finishes it.
 
 Rotation does not reach copies: a backup taken before step 4 still holds
 objects sealed under `n` and the wrapped `n`. After a compromise, the

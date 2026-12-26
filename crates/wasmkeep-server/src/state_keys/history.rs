@@ -187,15 +187,25 @@ impl StateKeys {
 type Found = (String, Option<Result<Form, String>>);
 
 async fn first_bytes(store: Arc<dyn ObjectStore>, meta: ObjectMeta) -> object_store::Result<Found> {
-    let key = meta.location.to_string();
-    if meta.size == 0 {
+    let form = form_of(store.as_ref(), &meta.location, meta.size).await?;
+    Ok((meta.location.to_string(), form))
+}
+
+/// What the object of `size` at `location` says it is, by its first bytes, or why it
+/// is nothing; `None`: it is gone.
+pub(crate) async fn form_of(
+    store: &dyn ObjectStore,
+    location: &StorePath,
+    size: u64,
+) -> object_store::Result<Option<Result<Form, String>>> {
+    if size == 0 {
         // No range of an empty object can be asked for.
-        return Ok((key, Some(Err("empty".into()))));
+        return Ok(Some(Err("empty".into())));
     }
-    let range = 0..meta.size.min(PEEK_LEN as u64);
-    match store.get_range(&meta.location, range).await {
-        Ok(first) => Ok((key, Some(peek(&first).map_err(|e| e.to_string())))),
-        Err(object_store::Error::NotFound { .. }) => Ok((key, None)),
+    let range = 0..size.min(PEEK_LEN as u64);
+    match store.get_range(location, range).await {
+        Ok(first) => Ok(Some(peek(&first).map_err(|e| e.to_string()))),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }

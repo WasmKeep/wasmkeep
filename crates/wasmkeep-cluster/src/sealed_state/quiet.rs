@@ -84,6 +84,8 @@ pub struct Quiet {
     number: u64,
     /// How long a lease that is not written again lasts for everybody.
     lasts_ms: u64,
+    /// [`LATE_MS`].
+    late_ms: u64,
     /// By node and process. One whose lease object is gone, or another process's
     /// now, stays: nothing says that it ended but that time passes.
     known: BTreeMap<(String, String), Known>,
@@ -98,9 +100,17 @@ impl Quiet {
         Self {
             number,
             lasts_ms: lease.ttl_ms().saturating_add(lease.grace_ms()),
+            late_ms: LATE_MS,
             known: BTreeMap::new(),
             now_ms: 0,
         }
+    }
+
+    /// Another time than [`LATE_MS`], for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_late_ms(self, late_ms: u64) -> Self {
+        Self { late_ms, ..self }
     }
 
     /// Takes a listing of every node lease of the app in, a whole one. `began_ms`: the
@@ -180,7 +190,7 @@ impl Quiet {
         };
         // Whatever became of it since, it had said so.
         let ended_ms = known.said_ms.map_or(ended_ms, |said| said.min(ended_ms));
-        Some(ended_ms.saturating_add(LATE_MS))
+        Some(ended_ms.saturating_add(self.late_ms))
     }
 }
 

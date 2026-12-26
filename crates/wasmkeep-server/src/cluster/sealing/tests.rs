@@ -203,6 +203,7 @@ impl App {
             on: true,
             serves: true,
             stale_after: STALE,
+            ..SealingConfig::default()
         })
     }
 
@@ -400,6 +401,7 @@ async fn an_app_whose_key_is_not_here_is_refused_by_the_name_of_that_key() {
             on: true,
             serves: true,
             stale_after: STALE,
+            ..SealingConfig::default()
         });
         let why = refused(node.gate(1).await);
         assert!(
@@ -675,6 +677,7 @@ async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     let broken = app.node();
     refused(other.gate(1).await);
@@ -702,6 +705,7 @@ async fn a_line_that_was_read_stands_while_the_next_read_is_denied() {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     node.gate(1).await.unwrap();
     app.advance(line(0, 0, Use::Unused), line(0, 0, Use::Sealed))
@@ -1235,6 +1239,7 @@ async fn a_read_has_time_for_each_request_it_makes() {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     node.gate(1).await.unwrap();
     assert_eq!(app.asked().len(), 6);
@@ -1245,6 +1250,7 @@ async fn a_read_has_time_for_each_request_it_makes() {
         on: true,
         serves: true,
         stale_after: STALE,
+        ..SealingConfig::default()
     });
     let started = Instant::now();
     let all = futures_util::future::join_all((0..20).map(|_| node.gate(1))).await;

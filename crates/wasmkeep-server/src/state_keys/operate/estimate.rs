@@ -78,6 +78,11 @@ impl Estimate {
             "It is over at the earliest after {window} from the last of those writes; then \
              --finish ends it."
         );
+        out.push_str(
+            "A node that should do none of it: `resealing = false` under [process] in its node \
+             file (or `serve --no-resealing`), and a restart. Other nodes do it then, but not \
+             that of the actors it holds.\n",
+        );
         if leaked {
             out.push_str(
                 "Until --finish, objects under the old data keys are still accepted: whoever has \

@@ -61,7 +61,7 @@ pub(crate) const MAX_PER_PASS: usize = 1_000;
 /// Resident slots the pass leaves free: a round sizes its jobs into the
 /// room above them, and a job beyond the first [`removal::JOBS_MIN`]
 /// running starts only while they are left.
-const ROOM_KEPT: usize = 2;
+pub(super) const ROOM_KEPT: usize = 2;
 
 /// How often a job above the round's first few looks for room again.
 const ROOM_WAIT: Duration = Duration::from_millis(50);
@@ -851,7 +851,7 @@ async fn examine(
 
 /// Whether `address` is in use on this node: a mailbox, a hold, parked,
 /// or an open socket.
-fn in_use_here(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) -> bool {
+pub(super) fn in_use_here(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) -> bool {
     inner.mailboxes.contains(address)
         || cluster.holds_here(address)
         || cluster.is_parked(address)

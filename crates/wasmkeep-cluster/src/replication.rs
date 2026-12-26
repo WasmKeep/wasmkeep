@@ -253,6 +253,28 @@ pub fn idle_collectable(
     ))
 }
 
+/// What the holder of generation `own` may delete below a snapshot that is there, while
+/// the acknowledged head of its hold is `head` (ADR 0051, section 7): the snapshot, and
+/// the keys, as [`idle_collectable`] gives them.
+///
+/// Once it wrote, a snapshot of its own (ADR 0012). Before that, one of the hold right
+/// before it, at or below the head that this one restored. Every acquisition raises the
+/// generation by one, so no other hold was in between, whose upload could still come and
+/// need what lies below: that is the danger which ADR 0012's second condition is about.
+/// And one above the restored head is not its to count on: it landed after the restore,
+/// and what this hold writes next follows the head, which would go.
+pub fn holder_collectable(
+    listing: &Listing,
+    own: u64,
+    head: SegmentId,
+) -> Option<(SegmentId, Vec<String>)> {
+    if head.generation != own && head.generation.checked_add(1) != Some(own) {
+        return None;
+    }
+    let (snapshot, gone) = idle_collectable(listing, head.generation)?;
+    (snapshot.txid <= head.txid).then_some((snapshot, gone))
+}
+
 fn hex16(s: &str) -> Option<u64> {
     (s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| u64::from_str_radix(s, 16).ok())
