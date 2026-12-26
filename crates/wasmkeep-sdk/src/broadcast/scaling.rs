@@ -1022,6 +1022,21 @@ impl ScaleHost {
         b
     }
 }
+impl ScaleHost {
+    /// The pusher's state for somebody who only looks: nothing is created, and rows of
+    /// the TypeScript SDK's pusher are read as they are.
+    pub fn peek(&self) -> Result<ScaleState, String> {
+        let there = "SELECT 1 FROM sqlite_master WHERE name='wasmkeep_room_ops'";
+        let there = storage::query(there, &[]).map_err(|e| e.to_string())?;
+        if there.is_empty() {
+            return Ok(ScaleState::default());
+        }
+        match typescript::state(&mut crate::schema::Host)? {
+            Some(state) => Ok(state),
+            None => self.load(),
+        }
+    }
+}
 impl ScaleIo for ScaleHost {
     fn load(&self) -> Result<ScaleState, String> {
         let rows = storage::query("SELECT data FROM wasmkeep_room_scale WHERE id=1", &[])
@@ -1197,7 +1212,8 @@ impl Scaling<ScaleHost> {
                 false
             })
         };
-        if TOOK.take() {
+        // A change that was carried over ends first, step by step.
+        if s.op.is_none() && TOOK.take() {
             round.agreeing.due();
         }
         let first = !round.agreeing.began();
