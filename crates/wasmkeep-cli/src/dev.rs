@@ -19,6 +19,11 @@ fn cargo() -> std::process::Command {
     std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
 }
 
+/// What Cargo lacks on this machine, to follow an error.
+fn lacks(dir: &Path) -> String {
+    crate::needs::after_failure(&crate::needs::Machine::this(), dir, "cargo build")
+}
+
 impl Project {
     fn new(dir: PathBuf) -> anyhow::Result<Self> {
         let manifest = dir
@@ -30,7 +35,7 @@ impl Project {
             .args(["metadata", "--no-deps", "--format-version", "1"])
             .stderr(std::process::Stdio::inherit())
             .output()
-            .context("running cargo metadata")?;
+            .with_context(|| format!("running cargo metadata{}", lacks(&dir)))?;
         anyhow::ensure!(output.status.success(), "cargo metadata failed");
         let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
         let package = metadata["packages"]
@@ -76,7 +81,7 @@ impl Project {
         let stdout = child.stdout.take().context("Cargo stdout unavailable")?;
         let artifact = build_artifact(std::io::BufReader::new(stdout), &self.package_id);
         let status = child.wait().context("waiting for cargo")?;
-        anyhow::ensure!(status.success(), "cargo build failed");
+        anyhow::ensure!(status.success(), "cargo build failed{}", lacks(&self.dir));
         let artifact = artifact?;
         std::fs::read(&artifact).with_context(|| format!("reading {}", artifact.display()))
     }

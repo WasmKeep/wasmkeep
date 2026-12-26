@@ -1195,7 +1195,8 @@ pub(crate) fn run_build(dir: &Path, what: &str, command: &str) -> anyhow::Result
     let status = status.with_context(|| format!("running the build of {what}"))?;
     anyhow::ensure!(
         status.success(),
-        "the build of {what} failed ({status}): {command}"
+        "the build of {what} failed ({status}): {command}{}",
+        crate::needs::after_failure(&crate::needs::Machine::this(), dir, command)
     );
     Ok(())
 }

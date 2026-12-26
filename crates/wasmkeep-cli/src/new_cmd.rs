@@ -124,6 +124,12 @@ pub(crate) fn run(args: &NewArgs) -> anyhow::Result<()> {
             .with_context(|| format!("cannot write {}", path.display()))?;
     }
     print!("{}", next_steps(&plan, &args.dir));
+    let machine = crate::needs::Machine::this();
+    let build = part(plan.lang, false).build;
+    let lacks = crate::needs::before_the_first(&machine, &args.dir, build);
+    if !lacks.is_empty() {
+        println!("\nbefore that, on this machine:{lacks}");
+    }
     Ok(())
 }
 

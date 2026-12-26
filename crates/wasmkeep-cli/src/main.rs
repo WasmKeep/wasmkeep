@@ -22,6 +22,7 @@ mod dev_project;
 mod diagnose;
 mod map_cmd;
 mod map_operator;
+mod needs;
 mod new_cmd;
 mod node_file;
 mod project;
