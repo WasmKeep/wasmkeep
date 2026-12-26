@@ -171,11 +171,29 @@ test("401: signed out, and nothing waits for whoever signs in next", async () =>
     const a = r.send("a"), b = r.send("b");
     await settle();
     await r.posts[0].answer(new Response(null, { status: 401 }));
+    // Once can be a proxy: the same message asks again.
+    assert.equal(r.states.at(-1), "ready");
+    r.clock.tick(2000);
+    await settle();
+    assert.equal(r.posts[1].body, "a");
+    await r.posts[1].answer(new Response(null, { status: 401 }));
     assert.equal(r.states.at(-1), "signed-out");
     assert.deepEqual([a.is, b.is], [["not-sent", 401], ["not-sent", undefined]]);
     r.client.connect();
     await r.ready(4);
-    assert.equal(r.posts.length, 1);
+    assert.equal(r.posts.length, 2);
+    r.client.close();
+});
+test("one 401 costs a message a moment, no more", async () => {
+    const r = await room();
+    await r.ready(4);
+    const a = r.send("a");
+    await settle();
+    await r.posts[0].answer(new Response(null, { status: 401 }));
+    r.clock.tick(2000);
+    await settle();
+    await r.posts[1].answer(at(5));
+    assert.deepEqual(a.is, { e: 1, n: 5 });
     r.client.close();
 });
 test("an end tells what may have been sent from what was not", async () => {

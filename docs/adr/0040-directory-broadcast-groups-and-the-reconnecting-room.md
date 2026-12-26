@@ -532,11 +532,13 @@ drains or the edge moved).
    the access away. A refused join looks to a browser like a server that is
    not there (1006). So after two joins in a row that did not open, the client asks
    for one row of the history: `401` or `403` there, or in answer to any history request,
-   says that the page is signed out. This needs a front that judges the
+   says that the page is signed out, if a second request 1 to 3 s later says so too: once, a proxy or a
+   firewall can answer so to somebody who is signed in. This needs a front that judges the
    join and the history by the same rule. Any other answer, or none, and the client goes on by rule 5.
 8. **A page that slept** (amended 2026-12-26): when it is looked at again, or its network
    is back, the client pings at once if it heard nothing for 10 s, and waits at most
-   2 s more, at random, for its next join.
+   2 s more, at random, for its next join. A socket that turns out dead within 15 s of it
+   waits as after 4801: many pages wake at once.
 
 Delivery is therefore **at least once, in order**: every message that
 stays in the history reaches every connected client, once or repeated;

@@ -522,14 +522,22 @@ for (const status of [401, 403])
         d.sockets[1].onclose?.({ code: 1006 });
         await settle();
         assert.deepEqual(d.queries, ["https://x/history?limit=1"]);
+        // A proxy or a firewall can say so once to somebody who is signed in.
+        assert.equal(d.states.at(-1), "disconnected");
+        d.clock.tick(499);
+        await settle();
+        d.clock.tick(1501);
+        await settle();
+        assert.equal(d.queries.length, 2);
         assert.equal(d.states.at(-1), "signed-out");
+        const tried = d.sockets.length;
         d.clock.tick(600000);
-        assert.equal(d.sockets.length, 2);
+        assert.equal(d.sockets.length, tried);
         assert.equal(d.clock.tasks.size, 0);
         assert(!d.listens());
         // Signed in again.
         d.client.connect();
-        assert.equal(d.sockets.length, 3);
+        assert.equal(d.sockets.length, tried + 1);
         await d.ready();
         assert.equal(d.states.at(-1), "ready");
         d.client.close();
@@ -574,6 +582,10 @@ test("a history that answers 401 on an open socket: signed out, the socket close
     await d.ready();
     d.sockets[0].frame({ t: "behind", e: 1, n: 9 });
     await settle();
+    assert.equal(d.states.at(-1), "ready");
+    d.clock.tick(2000);
+    await settle();
+    assert.equal(d.queries.length, 2);
     assert.equal(d.states.at(-1), "signed-out");
     assert(d.sockets[0].closed);
     d.clock.tick(600000);
@@ -663,4 +675,58 @@ test("the page's own events wake it, only while somebody can see it", () => {
     }
     // Outside a page (Node, a worker of a kind that has no such events): nothing.
     pageWakes(() => { })();
+});
+test("one 401 or 403 from something in between signs nobody out", async () => {
+    // At a history request: asked again on the same socket.
+    let answers = [403, 200, 401, 200];
+    const page = () => new Response(JSON.stringify({ head: { e: 1, n: 2 }, messages: [], more: false }));
+    const d = driven(() => { const status = answers.shift()!; return status === 200 ? page() : new Response(null, { status }); });
+    await d.ready();
+    for (let k = 0; k < 2; k++) {
+        d.sockets[0].frame({ t: "behind", e: 1, n: 2 });
+        await settle();
+        d.clock.tick(2000);
+        await settle();
+    }
+    assert.deepEqual(answers, []);
+    assert.equal(d.states.at(-1), "ready");
+    assert.deepEqual(d.errors, []);
+    d.client.close();
+    // After refused joins.
+    answers = [403, 503];
+    const e = driven(() => new Response(null, { status: answers.shift()! }));
+    e.sockets[0].onclose?.({ code: 1006 });
+    e.clock.tick(250);
+    e.sockets[1].onclose?.({ code: 1006 });
+    await settle();
+    e.clock.tick(2000);
+    await settle();
+    assert.deepEqual(answers, []);
+    assert.equal(e.states.at(-1), "connecting");
+    e.client.close();
+});
+test("after a wake, a socket that turns out dead joins again within 2 s, not half a second", async () => {
+    for (const dies of ["by the ping", "at once"]) {
+        const d = driven();
+        await d.ready();
+        d.clock.tick(20000);
+        d.wake();
+        if (dies === "at once") d.sockets[0].onclose?.({ code: 1006 });
+        else d.clock.tick(10000);
+        assert.equal(d.states.at(-1), "disconnected");
+        d.clock.tick(999);
+        assert.equal(d.sockets.length, 1, dies);
+        d.clock.tick(1);
+        assert.equal(d.sockets.length, 2, dies);
+        d.client.close();
+    }
+    // Long after it, as ever.
+    const d = driven();
+    await d.ready();
+    d.wake();
+    d.clock.tick(20000);
+    d.sockets[0].onclose?.({ code: 1006 });
+    d.clock.tick(250);
+    assert.equal(d.sockets.length, 2);
+    d.client.close();
 });

@@ -74,7 +74,7 @@ async function run(events: string[]): Promise<string[]> {
 }
 const file = readFileSync("../../crates/wasmkeep-sdk/src/broadcast/client-vectors.txt", "utf8");
 const scenarios = file.split("\n\n").map(s => ({ name: s.split("\n").filter(l => l.startsWith("#")).map(l => l.slice(2)).join(" "), lines: s.split("\n").filter(l => l && !l.startsWith("#")) })).filter(s => s.lines.length);
-test("the vectors are all there", () => { assert.equal(scenarios.length, 17); });
+test("the vectors are all there", () => { assert.equal(scenarios.length, 18); });
 for (const { name, lines } of scenarios)
     test(`client vectors: ${name}`, async () => {
         assert.deepEqual(await run(lines.filter(l => !l.startsWith("> "))), lines);

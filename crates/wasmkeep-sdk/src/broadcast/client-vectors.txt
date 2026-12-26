@@ -201,8 +201,27 @@ refused
 > disconnected
 > get limit=1
 status 401
+wait 500
+> connecting
+> join 1 5
+wait 1500
+> get limit=1
+status 403
 > signed-out
 wait 600000
+
+# Once is not enough: a proxy can say so to somebody who is signed in.
+start 1 5
+> connecting
+> join 1 5
+open
+{"t":"behind","e":1,"n":6}
+> get 1.5
+status 403
+wait 2000
+> get 1.5
+page {"head":{"e":1,"n":6},"more":false,"messages":[{"position":{"e":1,"n":6},"at":9,"body":"six"}]}
+> message 1 6 six
 
 # The same, with a server that is not there.
 start
@@ -236,7 +255,8 @@ wake
 wait 10000
 > disconnected
 wake
-wait 250
+wait 999
+wait 1
 > connecting
 > join 1 5
 
@@ -289,6 +309,9 @@ send b two
 open
 {"t":"ready","e":1,"n":4}
 > ready
+> post a one
+publish 401
+wait 2000
 > post a one
 publish 401
 > signed-out

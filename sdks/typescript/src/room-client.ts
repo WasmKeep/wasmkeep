@@ -266,9 +266,13 @@ export function pageWakes(wake: () => void): () => void {
         globalThis.removeEventListener?.("online", wake);
     };
 }
-/** The front answered 401 or 403. */
+/** The front answered 401 or 403, twice. */
 class SignedOut extends Error {
 }
+const denied = (status: number) => status === 401 || status === 403;
+/** How long until it is asked again: once, a proxy or a firewall can say so to somebody
+ * who is signed in. */
+const confirm = (random: () => number) => 1000 + random() * 2000;
 export interface ClientOptions extends Omit<ReceiverOptions, "history"> {
     join: string;
     history: string;
@@ -301,6 +305,8 @@ export class RoomClient {
     private stable?: unknown;
     /** The next attempt, while it waits, and when it comes. */
     private retry?: { id: unknown; at: number };
+    /** When the page was last looked at again. */
+    private woke = -Infinity;
     /** Asks the open socket whether it lives, unless it just said so. */
     private ask?: () => void;
     private unwatch?: () => void;
@@ -330,6 +336,7 @@ export class RoomClient {
             post: message => this.post(message),
             later: (fn, ms) => { this.later(fn, ms); },
             pause: tries => backoff(tries, this.random),
+            confirm: () => confirm(this.random),
             signedOut: () => this.stop("signed-out", 401),
         });
     }
@@ -354,8 +361,11 @@ export class RoomClient {
     /** Sends `body` once the room is there, after what was sent before it. Again under the same
      * `id` until there is an answer, so the room has it once. Resolves with its position, if
      * the front tells it. Rejects with a `SendError`: with `unknown` the room may have it, and
-     * the same id is safe to use again for as long as the room keeps the message. Nothing waits
-     * across `close()`, a sign-out, or a reload of the page. */
+     * the same id is safe to use again for as long as the room keeps the message.
+     *
+     * While the room is away a message waits, however long that takes. Nothing waits across
+     * `close()`, a sign-out, or a reload of the page. **When another user signs in, call
+     * `close()` first and make a new client:** what waits would go out as that user. */
     send(body: string, id = newId()): Promise<Position | undefined> {
         if (this.options.publish === undefined)
             throw Error("`publish` is not set");
@@ -395,6 +405,7 @@ export class RoomClient {
     private wake() {
         if (this.stopped)
             return;
+        this.woke = this.clock.now();
         this.ask?.();
         const at = this.clock.now() + this.random() * 2000;
         if (this.retry && at < this.retry.at) {
@@ -417,9 +428,11 @@ export class RoomClient {
         try {
             const url = new URL(this.options.history);
             url.searchParams.set("limit", "1");
-            const response = await this.get(url, signal);
-            if (!signal.aborted && !this.opened && (response.status === 401 || response.status === 403))
-                this.stop("signed-out");
+            for (let times = 0; !signal.aborted && !this.opened && denied((await this.get(url, signal)).status);) {
+                if (++times === 2 && !signal.aborted && !this.opened)
+                    return this.stop("signed-out");
+                await this.wait(confirm(this.random), signal);
+            }
         }
         catch { /* not there: the next join tells */ }
         finally {
@@ -447,7 +460,10 @@ export class RoomClient {
             this.cancel(this.heartbeat);
             this.cancel(this.stable);
             this.options.onState?.("disconnected");
-            this.again(this.clock.now() + backoff(this.attempt++, this.random, code));
+            // Tabs that wake together find their sockets dead together: spread like the
+            // clients of an edge that moved.
+            const now = this.clock.now();
+            this.again(now + backoff(this.attempt++, this.random, now - this.woke < 15000 ? 4801 : code));
             if (!wasOpen)
                 void this.why();
         };
@@ -558,6 +574,15 @@ export class RoomClient {
             this.cancel(timer);
         }
     }
+    private wait(ms: number, signal: AbortSignal) {
+        return new Promise<void>((resolve, reject) => {
+            const aborted = () => { this.cancel(id); reject(Error("closed")); };
+            const id = this.later(() => { signal.removeEventListener("abort", aborted); resolve(); }, ms);
+            signal.addEventListener("abort", aborted, { once: true });
+            if (signal.aborted)
+                aborted();
+        });
+    }
     private get(url: URL, signal: AbortSignal) {
         return this.request(cut => (this.options.fetch ?? fetch)(url.toString(), { signal: cut }), signal);
     }
@@ -565,7 +590,7 @@ export class RoomClient {
      * `Retry-After` plus full jitter; only a 4xx is an error. Each request
      * has a 30 s deadline; the waits between them do not count. */
     private async fetchHistory(p: Position | undefined, signal: AbortSignal): Promise<History> {
-        for (let k = 0;; k++) {
+        for (let k = 0, times = 0;; k++) {
             signal.throwIfAborted();
             const url = new URL(this.options.history);
             if (p)
@@ -577,21 +602,20 @@ export class RoomClient {
                 this.limit = Math.min(HISTORY_PAGE, this.limit * 2);
                 return JSON.parse(response.text!) as History;
             }
-            if (response.status === 401 || response.status === 403)
-                throw new SignedOut(`history answered ${response.status}`);
+            if (denied(response.status)) {
+                if (++times === 2)
+                    throw new SignedOut(`history answered ${response.status}`);
+                await this.wait(confirm(this.random), signal);
+                continue;
+            }
+            times = 0;
             if (response.status !== 429 && response.status < 500)
                 throw Error(`history answered ${response.status}`);
             // A 503 is the room unavailable (a takeover), not a page too
             // big for the front: it keeps the page.
             if (response.status >= 500 && response.status !== 503)
                 this.limit = Math.max(1, Math.floor(this.limit / 2));
-            await new Promise<void>((resolve, reject) => {
-                const aborted = () => { this.cancel(id); reject(Error("closed")); };
-                const id = this.later(() => { signal.removeEventListener("abort", aborted); resolve(); }, response.retry + backoff(k, this.random));
-                signal.addEventListener("abort", aborted, { once: true });
-                if (signal.aborted)
-                    aborted();
-            });
+            await this.wait(response.retry + backoff(k, this.random), signal);
         }
     }
 }

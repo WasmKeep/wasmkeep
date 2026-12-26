@@ -25,10 +25,14 @@ export interface OutboxIo {
     /** Calls `fn` later, and not at all after an end. */
     later(fn: () => void, ms: number): void;
     pause(tries: number): number;
+    /** How long until a 401 is asked again. */
+    confirm(): number;
     signedOut(): void;
 }
 interface Waiting extends Outgoing {
     tries: number;
+    /** 401s in a row. */
+    denied: number;
     /** A try had no answer that says what became of it. */
     unsure: boolean;
     /** What had arrived when it was first sent. */
@@ -54,7 +58,7 @@ export class Outbox {
         return new Promise((resolve, reject) => {
             if (this.queue.length >= WAITING)
                 return reject(new SendError(message.id, "not-sent", `${WAITING} messages wait already`));
-            this.queue.push({ ...message, tries: 0, unsure: false, from: { n: 0, bytes: 0 },
+            this.queue.push({ ...message, tries: 0, denied: 0, unsure: false, from: { n: 0, bytes: 0 },
                 settle: result => { result instanceof SendError ? reject(result) : resolve(result); } });
             this.next();
         });
@@ -125,8 +129,11 @@ export class Outbox {
         const status = answer?.status;
         if (answer && answer.status < 300)
             return this.done(m, answer.position);
-        if (status === 401)
+        m.denied = status === 401 ? m.denied + 1 : 0;
+        if (m.denied === 2)
             return this.io.signedOut();
+        if (status === 401)
+            return this.again(m, this.io.confirm());
         if (status !== undefined && status !== 429 && status < 500)
             return this.fail(m, `the front answered ${status}`, status);
         // Nobody ran what was held back by a rate limit.
@@ -134,12 +141,15 @@ export class Outbox {
             m.unsure = true;
         if (m.tries >= TRIES)
             return this.fail(m, `${TRIES} tries failed`, status);
+        this.again(m, (answer?.retry ?? 0) + this.io.pause(m.tries - 1));
+    }
+    private again(m: Waiting, ms: number) {
         this.io.later(() => {
             if (this.current !== m)
                 return;
             // The room went away: again from here once it is back.
             this.current = undefined;
             this.next();
-        }, (answer?.retry ?? 0) + this.io.pause(m.tries - 1));
+        }, ms);
     }
 }

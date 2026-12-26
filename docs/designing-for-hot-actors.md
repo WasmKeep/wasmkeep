@@ -455,7 +455,7 @@ Use `RoomClient` or implement all of the ADR's client rules:
   jitter (up to 30 seconds); handle 4801, 4802, 1012 and failed opens.
 - Ping after 45 seconds without a frame; reconnect after another 10 seconds
   without a response. Honour HTTP 429/503 and `Retry-After`.
-- Stop when access ended: after a close with 4403, and after a `401` or `403` from the history. A browser
+- Stop when access ended: after a close with 4403, and after a second `401` or `403` in a row from the history. A browser
   cannot see why a join was refused, so after two failed joins `RoomClient` asks the history: let the front
   judge the join and the history by the same rule. `onState` then says `signed-out` or `ended`, and `connect()`
   starts again from the last position.
@@ -486,8 +486,7 @@ separate workload, not evidence for this pattern's capacity.
 let done = room::Client::new("room/lobby").disconnect("ann")?;   // closed: 2, moved: 0
 ```
 
-- `closed` counts the connections of this client. They end with 4403. `RoomClient` joins
-  again after it as after any close, up to every 30 s, and your front refuses it each time.
+- `closed` counts the connections of this client. They end with 4403, and `RoomClient` stops with `ended`.
 - `moved` counts connections whose client the edge no longer knew, because it had slept since they came. They end with
   4801, whoever they are: they join again within 2 s and miss nothing, and the front refuses the one that you mean.
   At a room that slept this can be a whole edge, up to 500.

@@ -736,8 +736,8 @@ has no such operation; the front then converts the binary page itself.
 Numbers above 2^53 - 1 are refused rather than rounded.
 
 Let `/history` refuse whom `/join` refuses, with `401` or `403`: a browser cannot see the status of a refused
-WebSocket, so `RoomClient` asks the history and then stops, with the state `signed-out`. A close with 4403, as
-`disconnect` makes it, ends it too (`ended`). `connect()` starts again.
+WebSocket, so `RoomClient` asks the history, twice, and then stops, with the state `signed-out`. A close with 4403,
+as `disconnect` makes it, ends it too (`ended`). `connect()` starts again.
 
 `RoomClient` also sends, if you give it `publish`, the address of your front's route:
 
@@ -749,7 +749,9 @@ It posts `{"id": "...", "body": "..."}`. Publish the body under that id, and ans
 the room gives. (A function in the place of the address serves a front with routes of its own.) Messages go one at a time, in order,
 while the room is there. One without an answer goes again under the same id, so the room has it once.
 A `SendError` says `not-sent`, or `unknown` where a try had no answer. What waits is lost with the page, and
-given up at `close()` and at a sign-out. A `403` refuses that one message; a `401` signs the page out.
+given up at `close()` and at a sign-out; while the room is away it waits, however long that takes. A `403` refuses
+that one message; two `401` in a row sign the page out. **When another user signs in, call `close()` and make a
+new client:** what waits would go out as that user.
 
 Deploy the pusher batched. The room records one durable epoch boundary at the
 first operation after each cold start, history included, so reconnects learn
