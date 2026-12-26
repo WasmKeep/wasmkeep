@@ -103,6 +103,8 @@ REVIEWED_PATHS = {
         "/hold", "/hold?how=pass", "/hold?how=x", "/hold?how={how}", "/pass", "/x?how=late",
     },
     "bench/kill/node.py": {"/start", "/kill", "/stop", "/wipe"},
+    # Routes of the todo app's front.
+    "bench/fronts.py": {"/api", "/api/todos", "/metrics"},
     "bench/channels-room/README.md": {
         "/channels", "/r/*", "/r/R/join?name=U", "/r/R/publish?name=P",
         "/r/R/history?name=U", "/r/R/stats?name=U", "/r/R/revoke?name=U",
@@ -193,6 +195,8 @@ REVIEWED_LITERALS = {
         "'s/^Model name: *//p'",
         '$(dirname "$0")/..',
     ),
+    # The lines of the project file that `sed` changes.
+    "docs/tutorials/first-app.md": (r"/^\[front\]/,/^watch/",),
     # The same reviewed expressions in the one-node bucket comparison's runner.
     "bench/bucket.sh": (
         "'s/^Model name: *//p'",
