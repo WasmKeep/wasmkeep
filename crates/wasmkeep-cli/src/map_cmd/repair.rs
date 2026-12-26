@@ -173,6 +173,7 @@ pub(super) async fn run(args: &RepairArgs) -> anyhow::Result<bool> {
         accepted,
         ends: BTreeMap::new(),
         nodes,
+        held: Vec::new(),
         switching: Arc::clone(&switching),
     };
     let done = {
@@ -406,6 +407,9 @@ struct Run<'a> {
     accepted: BTreeMap<String, Vec<u8>>,
     ends: BTreeMap<String, Ends>,
     nodes: Vec<Node>,
+    /// The maps that this round repairs, all of them held: what each node has said, it has
+    /// said of all.
+    held: Vec<String>,
     /// Between a deploy and its note.
     switching: Arc<AtomicBool>,
 }
@@ -495,8 +499,8 @@ impl Run<'_> {
             self.switching.store(false, Ordering::SeqCst);
             noted?;
         }
-        let names: Vec<String> = names.into_iter().collect();
-        self.settled(&names).await
+        self.held = names.into_iter().collect();
+        self.settled(&self.held.clone()).await
     }
 
     async fn lift(&mut self, maps: &[Map]) -> anyhow::Result<()> {
@@ -674,7 +678,7 @@ impl Run<'_> {
             self.still_current().await?;
             if let Some(node) = came_since(&self.nodes, &nodes::of_app(self.app).await?) {
                 println!("  {} has started: asked first", node.named());
-                self.settled(std::slice::from_ref(&keeper)).await?;
+                self.settled(&self.held.clone()).await?;
             }
             let body = wire::repair(names, highest, &accept, &again);
             let said = self.call(map, "repair", body).await?;

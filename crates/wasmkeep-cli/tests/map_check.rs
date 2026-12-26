@@ -660,13 +660,12 @@ async fn a_repair_waits_until_a_silent_node_is_fenced() {
     let node = shop.two_maps();
     let gone = shop.node("b");
     shop.keeper_back("users", true);
+    // The node beside it fences it, and that waits in the bucket's door.
+    shop.live.hold_puts(Some("prod/nodes/b"));
     drop(gone);
     std::thread::sleep(Duration::from_secs(11));
     let (mut run, log) = shop.repairs("repair.log", &[]);
-    let out = says(&log, "Every node runs with the hold");
-    let lease = shop.live.store.get(&"prod/nodes/b".into()).await.unwrap();
-    let lease = String::from_utf8(lease.bytes().await.unwrap().to_vec()).unwrap();
-    assert!(lease.contains("\nfenced "), "{lease}");
+    let out = says(&log, "  deploy ");
     let named = "node b (";
     let fence = "If it has: wasmkeep cluster fence b --bucket s3://live/prod";
     let first = |what: &str| out.find(what).unwrap_or(out.len());
@@ -674,6 +673,16 @@ async fn a_repair_waits_until_a_silent_node_is_fenced() {
         out.contains(named) && first(fence) < first("Holding"),
         "{out}"
     );
+    std::thread::sleep(Duration::from_secs(10));
+    let out = says(&log, fence);
+    assert!(!out.contains("Every node runs with the hold"), "{out}");
+    shop.live.let_go();
+    std::thread::sleep(Duration::from_millis(500));
+    shop.live.hold_puts(None);
+    says(&log, "Every node runs with the hold");
+    let lease = shop.live.store.get(&"prod/nodes/b".into()).await.unwrap();
+    let lease = String::from_utf8(lease.bytes().await.unwrap().to_vec()).unwrap();
+    assert!(lease.contains("\nfenced "), "{lease}");
     assert_eq!(run.wait().unwrap().code(), Some(0));
     println!("{}", says(&log, "\nkv/users: clean, open"));
     shop.ask(&node, "app", "PUT", "kv/key-1", "after");
@@ -733,4 +742,58 @@ async fn a_repair_that_is_interrupted_says_what_is_held() {
         assert!(out.contains(&format!("\nkv/{map}: clean, open")), "{out}");
         shop.ask(&node, class, "PUT", "kv/key-1", "after");
     }
+}
+
+/// A node that starts in the middle of a repair may have read the version from before the
+/// hold: it is asked before the next map is touched, and the repair goes on once it runs
+/// with the hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_starts_in_the_middle_of_a_repair_is_asked_first() {
+    let shop = Shop {
+        live: S3::start("live", "us-east-1").await,
+        dir: tempfile::tempdir().unwrap(),
+    };
+    let node = shop.two_maps();
+    for map in ["orders", "users"] {
+        shop.keeper_back(map, true);
+    }
+    let (mut run, log) = shop.repairs("repair.log", &[]);
+    says(&log, "Every node runs with the hold");
+    // The request for the first map waits in the bucket's door until the node is there.
+    shop.live.hold_puts(Some("prod/control/asks/"));
+    says(&log, "Repairing kv/orders");
+    let begun = Instant::now();
+    while shop.live.held() == 0 {
+        assert!(begun.elapsed().as_secs() < 60, "it asks for nothing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _new = shop.node("b");
+    let live = |line: &str| line.starts_with("b ") && line.contains(" yes ");
+    let begun = Instant::now();
+    while !shop.good(&["cluster", "status"]).lines().any(live) {
+        assert!(begun.elapsed().as_secs() < 60, "the new node is not live");
+    }
+    shop.live.let_go();
+    std::thread::sleep(Duration::from_millis(500));
+    shop.live.hold_puts(None);
+    assert_eq!(run.wait().unwrap().code(), Some(0));
+    let out = says(&log, "\nkv/users: clean, open");
+    println!("{out}");
+    let at = |what: &str| {
+        out.find(what)
+            .unwrap_or_else(|| panic!("no {what:?}: {out}"))
+    };
+    let started = at("has started: asked first");
+    assert!(
+        at("Repairing kv/users") < started && out.contains("node b ("),
+        "{out}"
+    );
+    // Settled anew, with the new node among those that say so.
+    assert_eq!(
+        out.matches("Every node runs with the hold").count(),
+        2,
+        "{out}"
+    );
+    assert!(shop.log("b").contains("serving the deployed version"));
+    shop.ask(&node, "app", "PUT", "kv/key-1", "after");
 }
