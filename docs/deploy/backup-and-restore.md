@@ -287,6 +287,10 @@ When the selected app version imports `blobs` but the run has no file manifest, 
 prints a warning to stderr and continues. An empty file manifest is valid
 and does not warn.
 
+**A big room may come back with parts that do not agree,** if it was adding or removing an edge while
+the backup ran. If some of its clients cannot join after a restore, or hear nothing, [set its group up
+anew](../designing-for-hot-actors.md#when-some-clients-cannot-join-or-hear-nothing). Its history stays.
+
 ### An app that is encrypted in the bucket
 
 No release encrypts actor state in the bucket yet
