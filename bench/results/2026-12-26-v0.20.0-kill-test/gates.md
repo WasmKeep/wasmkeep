@@ -24,7 +24,7 @@ In this order. About five hours if nothing is run again.
 
 | Part | Cell | What happens | Kills |
 | --- | --- | --- | --- |
-| 1 | **The relay's trial** | one round `hung`. It does not count: it shows that `uploads.py` works with this bucket, whose signatures are checked, which moto's are not | 1 |
+| 1 | **The relay's trial** | one round `hung`. It does not count: it shows that `uploads.py`, which signs every request again, works with this bucket and over TLS | 1 |
 | 2 | **Many deaths** | 7,200 s, a node killed every 180 s in turn, down for 75 s | 39 |
 | 3 | **Old tenures, short history** | 6,900 s, `--history-retention-secs 300`: a, b, c, a, b, c killed, 930 s apart; then a clean stop of a | 6 |
 | 3 | **A node and its witness** | 12 rounds of `pairs.py`, 4 of each ending | 24 |
@@ -93,4 +93,10 @@ process changes, a disk is 80 % full, a machine has less than 1,000 MB of memory
 
 Each cell was tried on one workstation, short, on three systems of their own with
 everything that starts, guards, stops, collects, judges and cleans up, and with a bucket
-behind a delay of 15 ms. The trial's figures are in the results.
+behind a delay of 15 ms (MinIO, which checks signatures): a build of `main` shortly before
+the release. Many deaths, old tenures, uploads that hang and Starts passed. The rounds of a
+node and its witness were valid and void as a cell: with a bucket that fast nothing was
+lost. A run from which four acknowledged writes had been taken away failed, as it must.
+
+One fault of the tools was found there and corrected: a cell of one round `hung` read its
+nodes before they were ready again, and failed for it. A round ends now when they are.
