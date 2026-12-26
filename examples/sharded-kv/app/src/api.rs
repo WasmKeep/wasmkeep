@@ -86,11 +86,13 @@ fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), S
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n >= 1)
         .unwrap_or(1);
-    let client = kv::Client::on_map("kv", "users")
+    // The map: `MAP` in the app's environment, `users` when unset.
+    let map = env::get("MAP").unwrap_or_else(|| "users".into());
+    let client = kv::Client::on_map("kv", &map)
         .route(kv::Route::Shape(shards))
         .retry_for(500);
-    let admin = Admin::new("kv", "users");
-    let operator = Operator::new("kv", "users");
+    let admin = Admin::new("kv", &map);
+    let operator = Operator::new("kv", &map);
     let text = |s: String| Ok((200, s.into_bytes()));
     if route.starts_with("/admin/") {
         if !authorized(r) {
@@ -279,6 +281,11 @@ fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), S
                 Some(entry) => (200, entry.value),
                 None => (404, b"no such key\n".to_vec()),
             })
+        }
+        (Method::Delete, Some(key)) if !key.is_empty() => {
+            let there = client.delete(key).map_err(|e| e.to_string())?;
+            name_shard(&client, headers);
+            text(format!("{there}\n"))
         }
         (Method::Get, _) if route == "/kv" => {
             let keys = client

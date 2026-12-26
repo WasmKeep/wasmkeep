@@ -101,13 +101,10 @@ async fn settle(inner: &Arc<ServiceInner>, maps: &[String]) -> Result<(), String
         let Some(served) = read(&inner.classes).get(class).cloned() else {
             continue;
         };
-        // With what the node itself gives the class (`--env`), which wins.
+
         let hold = served.env.get(crate::apps::hold::HOLD);
         if !hold.is_some_and(|v| crate::apps::hold::names(v, map)) {
-            return Err(format!(
-                "its own values for class {class} (--env, or the app's secrets) take the hold \
-                 of {map} away"
-            ));
+            return Err(format!("it runs class {class} without the hold of {map}"));
         }
         classes.insert(class);
     }

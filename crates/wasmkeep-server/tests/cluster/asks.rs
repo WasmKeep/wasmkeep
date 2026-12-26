@@ -160,7 +160,7 @@ async fn a_node_has_settled_once_the_events_of_before_the_hold_have_ended() {
     assert!(!of_another.is_finished(), "of no matter here");
     // A map that is not held, a class that is not here, another deploy.
     let why = settled(deploy, &["t/users", "t/carts"]).await.unwrap_err();
-    assert!(why.contains("the hold of carts away"), "{why}");
+    assert!(why.contains("without the hold of carts"), "{why}");
     assert_eq!(settled(deploy, &["gone/users"]).await, Ok(()));
     for other in [deploy - 1, deploy + 1] {
         let why = settled(other, &["t/users"]).await.unwrap_err();

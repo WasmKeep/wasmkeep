@@ -298,11 +298,31 @@ fn merge_values(
         }
         out.insert(name.clone(), value.clone());
     }
+    if let Some(deployed) = deployed {
+        crate::apps::hold::keep(deployed, &mut out);
+    }
     Arc::new(out)
 }
 
 #[cfg(test)]
 mod tests {
+    /// A node's own value, or a secret, adds to the hold of sharded maps that was deployed,
+    /// and never takes it away: every node holds what the deploy holds.
+    #[test]
+    fn no_node_takes_a_deployed_hold_away() {
+        use crate::apps::hold::HOLD;
+        let vars = |value: &str| crate::env::Vars::from([(HOLD.to_owned(), value.to_owned())]);
+        let merged = |local: &str, deployed: &str, secret: Option<&str>| {
+            let (local, secret) = (std::sync::Arc::new(vars(local)), secret.map(vars));
+            super::merge_values("kv", local, Some(&vars(deployed)), secret.as_ref())[HOLD].clone()
+        };
+        assert_eq!(merged("", "users", None), "users");
+        assert_eq!(merged("carts", "users", Some("")), "carts,users");
+        assert_eq!(merged("carts", "*", None), "*,carts");
+        assert_eq!(merged("users", "users", None), "users");
+        assert_eq!(merged("carts", "", None), "carts");
+    }
+
     /// A class named batched runs batched (ADR 0034, section 15), one named
     /// `peer-held` acknowledges on a witness (ADR 0046); never one not
     /// named.

@@ -69,6 +69,16 @@ pub fn held(vars: &Vars) -> BTreeSet<String> {
     holds(Some(vars)).into_iter().map(str::to_owned).collect()
 }
 
+/// Puts the maps that `deployed` holds back into `values`, where a layer over it named
+/// others: one node without them would serve what the others do not.
+pub(crate) fn keep(deployed: &Vars, values: &mut Vars) {
+    let (there, held) = (held(values), held(deployed));
+    if !held.is_subset(&there) {
+        let all: Vec<_> = there.union(&held).cloned().collect();
+        values.insert(HOLD.to_owned(), all.join(","));
+    }
+}
+
 /// Whether `value` (that of a class's hold) names this map, by its name or by `*`.
 pub fn names(value: &str, map: &str) -> bool {
     let vars = Vars::from([(HOLD.to_owned(), value.to_owned())]);

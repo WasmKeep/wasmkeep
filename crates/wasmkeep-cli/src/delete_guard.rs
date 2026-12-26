@@ -29,7 +29,7 @@ type Store = std::sync::Arc<dyn ObjectStore>;
 pub(crate) struct Bucket<'a> {
     pub(crate) store: &'a Store,
     pub(crate) root: &'a StateRoot,
-    pub(crate) opener: Opener,
+    pub(crate) opener: std::sync::Arc<Opener>,
 }
 
 /// An actor that others are found by.
@@ -79,7 +79,7 @@ async fn look(
     let bucket = Bucket {
         store,
         root,
-        opener,
+        opener: opener.into(),
     };
     bucket.lost_without(actor).await
 }
@@ -674,7 +674,7 @@ mod tests {
         let bucket = Bucket {
             store: &store,
             root: &root,
-            opener: Opener::new(&store, &root, Vec::new()),
+            opener: Opener::new(&store, &root, Vec::new()).into(),
         };
         assert_eq!(bucket.size(&actor).await.unwrap(), 20);
     }
