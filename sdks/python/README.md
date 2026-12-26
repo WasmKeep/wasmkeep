@@ -264,7 +264,7 @@ limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.20.1/e
 
 `wasmkeep.db` sends SQL to an actor that keeps an app's shared tables. That
 class is written in Rust or TypeScript
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.0/docs/database.md)); only the client is in Python.
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.20.1/docs/database.md)); only the client is in Python.
 
 ```python
 from wasmkeep import db
