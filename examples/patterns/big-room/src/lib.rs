@@ -20,7 +20,7 @@
 use std::cell::{Cell, RefCell};
 
 use wasmkeep_sdk::broadcast::{
-    EdgeActor, Position, RelayActor, Round, ScaleHost, ScaleIo, ScaleKind, Scaling, handler, pusher,
+    EdgeActor, Position, RelayActor, Round, ScaleHost, ScaleKind, Scaling, handler, pusher,
 };
 use wasmkeep_sdk::http::{Guest, IncomingRequest, Method, ResponseOutparam, respond};
 use wasmkeep_sdk::{Actor, Caller, Message, actors, caller, env, export};
@@ -184,9 +184,7 @@ impl Config {
 
     fn stats(&self) -> Result<String, String> {
         let state = if self.edges.is_empty() {
-            let host = self.host();
-            host.init()?;
-            host.load()?
+            self.host().peek()?
         } else {
             Default::default()
         };

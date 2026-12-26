@@ -6,7 +6,7 @@
 use super::*;
 
 /// Clients of one room, in both halves of its space, that join again when they are closed.
-struct Clients {
+pub(super) struct Clients {
     process: Child,
     said: std::sync::Arc<std::sync::Mutex<String>>,
 }
@@ -20,11 +20,15 @@ impl Drop for Clients {
 
 impl Clients {
     fn join(app: &App, room: &Room, names: std::ops::Range<u32>) -> Self {
+        Self::at(app.addr, room.join, names)
+    }
+
+    pub(super) fn at(addr: std::net::SocketAddr, join: &str, names: std::ops::Range<u32>) -> Self {
         use std::io::BufRead as _;
         let script = repository("crates/wasmkeep-cli/tests/fixtures/room_clients.mjs");
         let mut process = Command::new("node")
             .arg(script)
-            .arg(format!("ws://{}{}", app.addr, room.join))
+            .arg(format!("ws://{addr}{join}"))
             .args([names.start.to_string(), names.end.to_string()])
             .stdout(Stdio::piped())
             .spawn()
@@ -41,7 +45,7 @@ impl Clients {
     }
 
     /// The last message that everybody has, in the half that is behind.
-    fn have(&self) -> u64 {
+    pub(super) fn have(&self) -> u64 {
         let said = self.said.lock().unwrap().clone();
         let numbers: Vec<_> = said.split(' ').filter_map(|n| n.parse().ok()).collect();
         match numbers[..] {
@@ -372,7 +376,62 @@ async fn a_typescript_room_goes_on_with_the_released_classes() {
         .await;
 }
 
-fn node() -> bool {
+/// The directory does not know of the new edge yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_before_its_directory_knows_is_ended_by_the_released_classes() {
+    a_split_goes_on("directory/", 1).await;
+}
+
+/// The directory knows, and the first edge has all of its range still.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_before_the_first_edge_knows_is_ended_by_the_released_classes() {
+    a_split_goes_on("edge/lobby.e1", 2).await;
+}
+
+/// TypeScript's pusher splits, and the bucket keeps this `actor`'s write waiting: so the
+/// change stands at `step` when the released classes take over.
+async fn a_split_goes_on(actor: &str, step: u32) {
+    let Some((typescript, front)) = typescript_rooms() else {
+        return;
+    };
+    let released = prebuilt::guest("examples/patterns/big-room", "patterns_big_room");
+    let app = App::start(&typescript, Some(front.clone())).await;
+    let config = app.dir.path().join("room.env");
+    std::fs::write(&config, "CAPACITY=150\n").unwrap();
+    LOBBY.publish(&app);
+    let stay = Clients::join(&app, &LOBBY, 0..20);
+    LOBBY.reaches(&app, &stay, 60, "before").await;
+    let held = format!("prod/state/acme/shop/actors/{actor}");
+    app.live.hold_puts(Some(&held));
+    let more = Clients::join(&app, &LOBBY, 20..140);
+    let at = format!("step: {step}");
+    let sql = "SELECT 'step: ' || step FROM wasmkeep_room_ops";
+    let stands = || {
+        let mut ask = command(&app.live);
+        ask.args(["actor", "sql", "acme/shop", "pusher/lobby", sql]);
+        let output = ask.args(BUCKET).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).contains(&at) && app.live.held() > 0
+    };
+    app.wait_for(stands, "the split at its step");
+    App::deploy_with(&app.live, &classes(&released), Some(front), Some(&config));
+    let edges = || app.ask("GET", LOBBY.edges, "").1;
+    app.wait_for(|| edges().contains("changing"), "the released pusher");
+    let under_way = edges();
+    app.live.hold_puts(None);
+    app.wait_for(
+        || edges().contains(r#""changing":null"#),
+        "the end of the split",
+    );
+    eprintln!("taken over at {under_way}, then {}", edges());
+    assert!((LOBBY.two)(&edges()), "{}", edges());
+    LOBBY.reaches(&app, &more, 60, "after the split").await;
+    LOBBY.reaches(&app, &stay, 30, "after the split").await;
+    let log = std::fs::read_to_string(app.dir.path().join("node.log")).unwrap();
+    let group: Vec<_> = log.lines().filter(|l| l.contains("room group")).collect();
+    eprintln!("{}", group.join("\n"));
+}
+
+pub(super) fn node() -> bool {
     let version = Command::new("node").arg("--version").output();
     version.is_ok_and(|o| o.status.success())
 }

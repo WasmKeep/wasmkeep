@@ -14,17 +14,9 @@ use crate::schema::Sql;
 /// Rows that nobody can read are dropped: the pusher is then as one that was deleted, and
 /// goes by the directory.
 pub(super) fn take_over(db: &mut impl Sql) -> Result<bool, String> {
-    let declared = "SELECT 1 FROM pragma_table_info('wasmkeep_room_scale') WHERE name='data' AND upper(type)='TEXT'";
-    if db.query(declared, &[])?.is_empty() {
+    let Some((state, op)) = rows(db)? else {
         return Ok(false);
-    }
-    let mut text = |sql: &str| -> Result<Option<String>, String> {
-        let rows = db.query(sql, &[])?;
-        let first = rows.first().and_then(|r| r.first());
-        Ok(first.and_then(Value::as_str).map(str::to_owned))
     };
-    let state = text("SELECT data FROM wasmkeep_room_scale WHERE id=1")?;
-    let op = text("SELECT args FROM wasmkeep_room_ops LIMIT 1")?;
     let read = state.as_deref().map(|state| read(state, op.as_deref()));
     if let Some(None) = read {
         // A change under way goes with them. The directory has it, or has it not.
@@ -42,6 +34,33 @@ pub(super) fn take_over(db: &mut impl Sql) -> Result<bool, String> {
         let _ = db.exec("ROLLBACK", &[]);
     }
     moved.map(|()| true)
+}
+
+type Rows = (Option<String>, Option<String>);
+
+/// The state and the change as text; `None` if the tables are not TypeScript's.
+fn rows(db: &mut impl Sql) -> Result<Option<Rows>, String> {
+    let declared = "SELECT 1 FROM pragma_table_info('wasmkeep_room_scale') WHERE name='data' AND upper(type)='TEXT'";
+    if db.query(declared, &[])?.is_empty() {
+        return Ok(None);
+    }
+    let mut text = |sql: &str| -> Result<Option<String>, String> {
+        let rows = db.query(sql, &[])?;
+        let first = rows.first().and_then(|r| r.first());
+        Ok(first.and_then(Value::as_str).map(str::to_owned))
+    };
+    let state = text("SELECT data FROM wasmkeep_room_scale WHERE id=1")?;
+    let op = text("SELECT args FROM wasmkeep_room_ops LIMIT 1")?;
+    Ok(Some((state, op)))
+}
+
+/// TypeScript's state, left as it is; `None` if the tables are not its.
+pub(super) fn state(db: &mut impl Sql) -> Result<Option<ScaleState>, String> {
+    let Some((state, op)) = rows(db)? else {
+        return Ok(None);
+    };
+    let read = state.and_then(|state| read(&state, op.as_deref()));
+    Ok(Some(read.unwrap_or_default()))
 }
 
 fn put(db: &mut impl Sql, state: Option<&ScaleState>) -> Result<(), String> {
