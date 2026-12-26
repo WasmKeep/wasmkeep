@@ -467,6 +467,32 @@ real-bucket run, at 3,000 to 6,000 clients with stalled readers, is on
 node, and 10,000 clients, are not measured. The older single-actor room trial above is a
 separate workload, not evidence for this pattern's capacity.
 
+### Take a client's access away
+
+1. **First let your front refuse the client:** at the join, at the history and at the publish. Whoever is closed
+   joins again, and an edge asks nobody.
+2. Then call `disconnect` with the name that the client joined under, from the front or an actor. Every SDK has it
+   ([the names](reference/api.md#big-rooms)):
+
+```rust
+let done = room::Client::new("room/lobby").disconnect("ann")?;   // closed: 2, moved: 0
+```
+
+- `closed` counts the connections of this client. They end with 4403. `RoomClient` joins
+  again after it as after any close, up to every 30 s, and your front refuses it each time.
+- `moved` counts connections whose client the edge no longer knew, because it had slept since they came. They end with
+  4801, whoever they are: they join again within 2 s and miss nothing, and the front refuses the one that you mean.
+  At a room that slept this can be a whole edge, up to 500.
+- The counts are what the edges say of connections. They are not a number of people.
+- **An error means: ask again.** An edge that was not reached is never counted as zero. An edge class from before
+  0.22, or one made with the TypeScript SDK, cannot do it, and the error says so.
+
+For 30 s the edge also refuses the client, for a join that your front had allowed just before. It keeps that in
+memory: **an edge that moves, restarts or dies in those seconds forgets it, so where it matters, call `disconnect`
+again after 30 s.** Somebody whom you let in again at once waits that long at most.
+
+From outside there is no way to this call. Only the app's front and actors can make it, as they can publish.
+
 ### From TypeScript's own classes
 
 `broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` are deprecated in 0.21 and go in 0.22.

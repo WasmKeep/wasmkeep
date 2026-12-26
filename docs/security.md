@@ -573,7 +573,8 @@ stating:
 - **Ending a grant is the app's.** The host keeps no grant: a session
   that expires does not close the channels it opened. The app revokes
   through its actor, which closes the user's connections (every one of
-  them); a new deploy of the front tells every channel socket an older
+  them); in a big room with
+  [`disconnect`](designing-for-hot-actors.md#take-a-clients-access-away); a new deploy of the front tells every channel socket an older
   front accepted to reconnect.
 - **One connection, many sessions.** A channel socket holds a session for
   itself and one per channel (33 at the defaults) and may run 4 fronts at

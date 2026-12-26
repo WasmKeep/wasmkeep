@@ -94,3 +94,26 @@ test("history-json falls back to the binary page on a room without it", () => {
     host(() => ({ status: 400, headers: [], body: new TextEncoder().encode("invalid position") }));
     assert.throws(() => new Client("room/old").historyJSON({ e: 9n, n: 0n }));
 });
+test("the bytes of disconnect, shared with every SDK", () => {
+    const hex = (s: string) => Uint8Array.from(s.match(/../g) ?? [], h => parseInt(h, 16));
+    const lines = readFileSync("../../crates/wasmkeep-sdk/src/broadcast/disconnect-vectors.txt", "utf8").trim().split("\n").filter(l => !l.startsWith("#"));
+    assert.equal(lines.length, 11);
+    for (const line of lines) {
+        const [name, request, status, answer, result] = line.split("|");
+        host((address, r) => {
+            assert.deepEqual([address, r.path, r.body], ["pusher/lobby", "/wasmkeep-pusher/v1/disconnect", hex(request)]);
+            return { status: Number(status), headers: [], body: hex(answer) };
+        });
+        let got: string;
+        try {
+            const d = new Client("room/lobby").disconnect(name);
+            got = `${d.closed} ${d.moved}`;
+        }
+        catch (e) {
+            // The error is its text alone.
+            got = (e as Error).message;
+        }
+        assert.equal(got, result.replace(/^![0-9]+ /, ""), line);
+    }
+    assert.throws(() => new Client("room/lobby").disconnect(""), /needs a name/);
+});

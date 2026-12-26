@@ -29,7 +29,7 @@ function text(r: Reader): string {
 }
 function end(r: Reader) {
     if (!r.isEmpty())
-        throw Error("invalid room trailing bytes");
+        throw Error("invalid room protocol");
 }
 function position(r: Reader): Position {
     return { e: number(r), n: number(r) };
@@ -43,7 +43,15 @@ export function pusherOf(room: string): string {
     const slash = room.indexOf("/");
     return `pusher/${slash < 0 ? room : room.slice(slash + 1)}`;
 }
-const POKE = "/wasmkeep-pusher/v1/poke";
+const POKE = "/wasmkeep-pusher/v1/poke", DISCONNECT = "/wasmkeep-pusher/v1/disconnect";
+/** What `Client.disconnect` did, as the edges count it. */
+export interface Disconnected {
+    /** Connections of this client that were closed for good (4403). */
+    closed: number;
+    /** Connections closed because the edge had slept since and no longer knew whose they were
+     * (4801). They join again by themselves within 2 s and miss nothing; this client is refused. */
+    moved: number;
+}
 /** What a room without `history-json` answers it (TypeScript, Rust). */
 const OLD = ["invalid room operation", "invalid room protocol"].map(s => enc.encode(s));
 /** Front helper; no calls from an edge or relay. */
@@ -84,6 +92,34 @@ export class Client {
                 break;
         }
         return out;
+    }
+    /** Closes every connection that `client` has to the room, for an app that takes its access
+     * away. **Let the front refuse the client first:** a client that is closed joins again. For
+     * 30 s more the edge refuses it too, for a join that the front allowed a moment before; an
+     * edge that moves or restarts forgets that, so call again after 30 s where it matters.
+     * Throws if an edge was not reached: ask again. */
+    disconnect(client: string): Disconnected {
+        if (client === "")
+            throw Error("a client needs a name to be disconnected");
+        const result = callKnown(this.pusher, "POST", DISCONNECT, [], new Writer().bytes(enc.encode(client)).finish());
+        if ("error" in result)
+            throw Error(result.error);
+        const { status, body } = result.reply;
+        if (status === 200) {
+            const r = new Reader(body), out = { closed: Number(number(r)), moved: Number(number(r)) };
+            end(r);
+            return out;
+        }
+        if (status === 404)
+            throw Error("the room's pusher is from an SDK before 0.22 and disconnects nobody");
+        let said = "";
+        try {
+            // It says what went wrong, and at which edge.
+            if (status === 501 || status === 503)
+                said = dec.decode(body);
+        }
+        catch { /* not a text */ }
+        throw Error(said || `pusher answered ${status}`);
     }
     history(after?: Position, limit = 2000, last?: number): History {
         const w = new Writer().u64(after ? 1 : 0);

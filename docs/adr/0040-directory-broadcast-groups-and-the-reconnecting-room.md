@@ -1914,6 +1914,28 @@ pusher that is deleted goes by the directory. Two nodes with both versions are r
 with a room, a tree and a database.
 Run in `numbers_restored/groups.rs`, by a deploy forward, back and forward again.
 
+### 16. Taking one client's access away (amendment of 2026-12-26, 0.22)
+
+`room::Client::disconnect(name)` asks the pusher, which asks each edge whose range has the point of the name: two while
+a split or a merge is under way. It also asks the edge that the directory names, for a pusher that was put back. Who
+may ask is who may publish. The edge closes the client's connections with 4403.
+
+**An edge that slept does not know whose a connection is:** it keeps names in memory. It closes those with 4801, as
+it does with an unknown one when its range gets smaller (section 7). They join again through the front, which refuses the
+client by then.
+
+*Considered:* a row for each connection. 200 clients that joined one edge at once and left, on a bucket that takes 20 ms,
+cost 406 uploads in a strict class, and it took 5.0 s until all were in, against none and 0.7 s; batched it was 21 uploads.
+And a host function that tells the path a socket was opened with: exact and without a write, but a new function in every
+SDK and a floor for the component. It is the one to take if apps revoke often in quiet rooms.
+
+**A join that is on its way** when the call comes is refused by the edge for 30 s, in memory and without a write. An edge
+that moves in that time forgets it, and a second call closes who came in.
+
+**No edge is counted that did not do it.** One that cannot be reached is an error, and so is one from before 0.22, which
+answers 400. The others do their part all the same. The bytes are in `disconnect-vectors.txt`, read by every SDK. Tests:
+`room_disconnect.rs`, on a node, with the released component; and in the middle of a split.
+
 ## Consequences
 
 - A room of tens of thousands of clients is four small classes and a

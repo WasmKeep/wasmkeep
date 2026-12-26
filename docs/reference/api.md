@@ -1485,6 +1485,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | --- | --- | --- | --- | --- | --- |
 | `room::Client::new` | `new room.Client` | `room.Client` | `room.New` | `wk_room_client` | `wk.room.Client.init` |
 | `room::Client::publish` | `room.Client.publish` | `room.Client.publish` | `room.Client.Publish` | `wk_room_publish` | `wk.room.Client.publish` |
+| `room::Client::disconnect` | `room.Client.disconnect` | `room.Client.disconnect` | `room.Client.Disconnect` | `wk_room_disconnect` | `wk.room.Client.disconnect` |
 | `room::Client::history` | `room.Client.history` | `room.Client.history` | `room.Client.History` | `wk_room_history` | `wk.room.Client.history` |
 | `room::Client::history_json` | `room.Client.historyJSON` | `room.Client.history_json` | `room.Client.HistoryJSON` | `wk_room_history_json` | `wk.room.Client.historyJson` |
 

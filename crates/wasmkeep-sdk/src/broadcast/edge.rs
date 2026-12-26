@@ -148,7 +148,12 @@ impl SocketIo for HostSockets {
         }
     }
     fn close(&mut self, id: u64, code: u16) {
-        crate::websockets::close(id, code, if code == 4802 { "slow" } else { "moved" });
+        let why = match code {
+            4802 => "slow",
+            ENDED => "access ended",
+            _ => "moved",
+        };
+        crate::websockets::close(id, code, why);
     }
 }
 #[derive(Debug)]
@@ -177,6 +182,11 @@ impl Cursor {
         }
     }
 }
+/// The close code for a client whose access the app took away (ADR 0050, section 3).
+pub(super) const ENDED: u16 = 4403;
+/// How long an edge refuses a client after [`Edge::disconnect`]: a join that the front
+/// allowed a moment before may still come.
+pub(super) const REFUSED_MS: u64 = 30_000;
 #[derive(Debug, Default)]
 pub struct Edge {
     pub head: Option<Position>,
@@ -188,6 +198,10 @@ pub struct Edge {
     size: usize,
     cursors: BTreeMap<u64, Cursor>,
     points: BTreeMap<u64, u64>,
+    /// Whose connection it is. In memory: after a hibernation nobody knows.
+    pub(super) names: BTreeMap<u64, String>,
+    /// Who was disconnected, and until when they are refused.
+    pub(super) ended: Vec<(String, u64)>,
     slow: u64,
     opens: u64,
     refusals: [u64; 3],
@@ -222,6 +236,46 @@ impl Ack {
 impl Edge {
     pub fn set_point(&mut self, id: u64, point: u64) {
         self.points.insert(id, point);
+    }
+    pub fn set_name(&mut self, id: u64, name: String) {
+        self.names.insert(id, name);
+    }
+    /// Closes every connection of `name` with [`ENDED`], and those that nobody knows any
+    /// more with 4801: they join again through the front, which refuses `name` by now, and
+    /// miss nothing. How many of each. The range does it so too ([`Edge::range`]).
+    pub fn disconnect(
+        &mut self,
+        name: &str,
+        now: u64,
+        ids: &[u64],
+        io: &mut impl SocketIo,
+    ) -> (u64, u64) {
+        self.ended
+            .retain(|(who, until)| who != name && *until > now);
+        self.ended
+            .push((name.into(), now.saturating_add(REFUSED_MS)));
+        let (mut closed, mut moved) = (0, 0);
+        for id in ids {
+            match self.names.get(id) {
+                Some(who) if who == name => {
+                    io.close(*id, ENDED);
+                    closed += 1;
+                }
+                Some(_) => continue,
+                None => {
+                    io.close(*id, 4801);
+                    moved += 1;
+                }
+            }
+            self.forget(*id);
+        }
+        (closed, moved)
+    }
+    /// Whether `name` was disconnected a moment ago.
+    pub fn refuses(&self, name: &str, now: u64) -> bool {
+        self.ended
+            .iter()
+            .any(|(who, until)| who == name && now < *until)
     }
     /// A range that contains the one the edge held (a merge's neighbour,
     /// or a call replayed): every socket it holds was admitted under the
@@ -303,6 +357,7 @@ impl Edge {
     pub fn forget(&mut self, id: u64) {
         self.cursors.remove(&id);
         self.points.remove(&id);
+        self.names.remove(&id);
     }
     /// The head of a stored configuration (`init`, `range`, `drain`), on an
     /// edge that knows none: clients that open now resume from it. Sockets

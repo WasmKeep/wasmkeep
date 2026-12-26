@@ -35,10 +35,11 @@ from .directory import DirectoryError, decode_lookup_reply, point
 from .front import hand_off
 from .wire import Reader, Writer
 
-__all__ = ["CallFailed", "Client", "Epoch", "History", "Message", "Position", "Publish", "RoomError", "joined", "pusher_of"]
+__all__ = ["CallFailed", "Client", "Disconnected", "Epoch", "History", "Message", "Position", "Publish", "RoomError", "joined", "pusher_of"]
 
 PREFIX = "/wasmkeep-room/v1/"
 POKE = "/wasmkeep-pusher/v1/poke"
+DISCONNECT = "/wasmkeep-pusher/v1/disconnect"
 LOOKUP = "/wasmkeep-directory/v1/lookup"
 # The last whole number that every browser has.
 _BROWSER_MAX = (1 << 53) - 1
@@ -96,6 +97,19 @@ class History:
     reset: Optional[Position]
     more: bool
     messages: List[Message]
+
+
+@dataclass(frozen=True)
+class Disconnected:
+    """What `Client.disconnect` did, as the edges count it.
+
+    - `closed`: connections of this client that were closed for good (4403);
+    - `moved`: connections closed because the edge had slept since and no longer
+      knew whose they were (4801). They join again by themselves within 2 s and
+      miss nothing; this client is refused."""
+
+    closed: int
+    moved: int
 
 
 class RoomError(Exception):
@@ -205,6 +219,32 @@ class Client:
         except DirectoryError:
             raise RoomError() from None
         return joined(client, entry.target, after)
+
+    def disconnect(self, client: str) -> Disconnected:
+        """Closes every connection that `client` has to the room, for an app that
+        takes its access away. **Let the front refuse the client first:** a client
+        that is closed joins again. For 30 s more the edge refuses it too, for a
+        join that the front allowed a moment before; an edge that moves or
+        restarts forgets that, so call again after 30 s where it matters. Raises
+        `RoomError` if an edge was not reached: ask again. Or `CallFailed`."""
+        if not client:
+            raise RoomError(message="a client needs a name to be disconnected")
+        status, reply = call(self.pusher, "POST", DISCONNECT, {}, Writer().bytes(client.encode()).finish())
+        if status == 200:
+            r = Reader(reply)
+            done = Disconnected(_num(r), _num(r))
+            _end(r)
+            return done
+        if status == 404:
+            raise RoomError(404, "the room's pusher is from an SDK before 0.22 and disconnects nobody")
+        said = ""
+        if status in (501, 503):
+            # It says what went wrong, and at which edge.
+            try:
+                said = reply.decode()
+            except UnicodeDecodeError:
+                pass
+        raise RoomError(status, said or f"pusher answered {status}")
 
     def publish(self, messages: Sequence[Union[str, Publish]]) -> List[Position]:
         """Publishes 1 to 64 messages (at most 256 KiB in all), in order and

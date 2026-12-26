@@ -1022,7 +1022,33 @@ impl ScaleHost {
         b
     }
 }
+/// Every child whose range has `point`, and the one the directory names for it.
+pub(super) fn holders(children: &[ScaleChild], point: u64, named: Option<String>) -> Vec<String> {
+    let has = |c: &&ScaleChild| c.lo <= point && c.hi.is_none_or(|hi| point < hi);
+    let mut edges: Vec<String> = children
+        .iter()
+        .filter(has)
+        .map(|c| c.name.clone())
+        .collect();
+    if let Some(named) = named.filter(|named| !edges.contains(named)) {
+        edges.push(named);
+    }
+    edges
+}
 impl ScaleHost {
+    /// The edges that may have a client, by the point of its name: every one whose range
+    /// has it, which are two while a split or a merge is under way, and the one that the
+    /// directory sends it to, if this pusher does not know of it.
+    pub fn edges_at(&self, point: u64) -> Result<Vec<String>, String> {
+        let state = self.peek()?;
+        let named = match crate::directory::Client::new(&self.directory).lookup(point) {
+            Ok((entry, _)) => Some(entry.target),
+            // No map: nobody ever joined.
+            Err(crate::directory::Error::NotFound(_)) => None,
+            Err(e) => return Err(format!("{} was not reached: {e}", self.directory)),
+        };
+        Ok(holders(&state.children, point, named))
+    }
     /// The pusher's state for somebody who only looks: nothing is created, and rows of
     /// the TypeScript SDK's pusher are read as they are.
     pub fn peek(&self) -> Result<ScaleState, String> {

@@ -122,6 +122,12 @@ impl Actor for EdgeActor {
             storage::delete_self();
             return Err("unknown".into());
         };
+        // As the front wrote it; the broken one that no SDK writes stays as it came.
+        let name = wire::query_param(&path, "c").unwrap_or_default();
+        let name = crate::front::percent_decode(name).unwrap_or_else(|| name.into());
+        if EDGE.with_borrow(|e| e.refuses(&name, crate::now_ms())) {
+            return Err("access ended".into());
+        }
         let point = wire::query_param(&path, "p").ok_or("moved")?;
         if point.len() != 16
             || u64::from_str_radix(point, 16).is_err()
@@ -159,6 +165,7 @@ impl Actor for EdgeActor {
                 Err("full".into())
             } else {
                 edge.set_point(id, point);
+                edge.set_name(id, name);
                 Ok(())
             }
         })
@@ -197,6 +204,19 @@ impl http::Guest for EdgeActor {
                 }
                 storage::delete_self();
                 return Ok("{}".into());
+            }
+            if path == "/wasmkeep-edge/v1/disconnect" {
+                let Some(old) = old else {
+                    return Err("unknown edge".into());
+                };
+                if old.room != caller {
+                    return Err("forbidden".into());
+                }
+                let ids = crate::websockets::connections();
+                let (closed, moved) = EDGE.with_borrow_mut(|e| {
+                    e.disconnect(body, crate::now_ms(), &ids, &mut HostSockets)
+                });
+                return Ok(format!("{{\"closed\":{closed},\"moved\":{moved}}}"));
             }
             if path == "/wasmkeep-edge/v1/handover" {
                 // ADR 0040, section 13: the controller names its successor (a
@@ -333,7 +353,11 @@ impl http::Guest for EdgeActor {
             Ok(body) => http::respond(out, 200, "application/json", body.as_bytes()),
             Err(e) => http::respond(
                 out,
-                if e == "forbidden" { 403 } else { 400 },
+                match e.as_str() {
+                    "forbidden" => 403,
+                    "unknown edge" => 409,
+                    _ => 400,
+                },
                 "text/plain",
                 e.as_bytes(),
             ),

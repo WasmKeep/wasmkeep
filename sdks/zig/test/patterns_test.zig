@@ -87,6 +87,14 @@ test "a keeper without a policy route reads as off" {
     try std.testing.expectError(error.Refused, admin.autoOff());
 }
 
+test "a disconnect goes to the pusher, and an old one says so" {
+    // The fake answers 404.
+    const lobby = wk.room.Client.init("room/lobby");
+    try std.testing.expectError(error.Refused, lobby.disconnect("ann"));
+    try std.testing.expectEqualStrings("the room's pusher is from an SDK before 0.22 and disconnects nobody", wk.room.lastError());
+    try std.testing.expectEqualStrings("pusher/lobby", address());
+}
+
 test "a room that refuses gives its status" {
     fake_calls = 0;
     const lobby = wk.room.Client.init("room/lobby");

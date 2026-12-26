@@ -66,7 +66,10 @@ impl http::Guest for Front {
                 "pusher/r",
                 &wasmkeep_sdk::actors::Request {
                     method: "POST".into(),
-                    path: format!("/test-hysteresis?ms={}", query(&path, "ms").unwrap_or("1000")),
+                    path: format!(
+                        "/test-hysteresis?ms={}",
+                        query(&path, "ms").unwrap_or("1000")
+                    ),
                     headers: vec![],
                     body: vec![],
                 },
@@ -160,12 +163,18 @@ fn r6(path: &str, out: http::ResponseOutparam) {
             n: query(path, "n").unwrap().parse().unwrap(),
         };
         return match room.history(Some(from), 2000, None) {
-            Ok(h) if h.reset.is_some() => {
-                http::respond(out, 409, "text/plain", b"reset: the cursor is of another epoch")
-            }
-            Ok(h) if h.lost.is_some() => {
-                http::respond(out, 409, "text/plain", b"lost: numbers after the cursor are gone")
-            }
+            Ok(h) if h.reset.is_some() => http::respond(
+                out,
+                409,
+                "text/plain",
+                b"reset: the cursor is of another epoch",
+            ),
+            Ok(h) if h.lost.is_some() => http::respond(
+                out,
+                409,
+                "text/plain",
+                b"lost: numbers after the cursor are gone",
+            ),
             Ok(h) => {
                 let ns = h
                     .messages
@@ -197,6 +206,22 @@ fn r6(path: &str, out: http::ResponseOutparam) {
             format!("edge/{name}.e{}", query(path, "edge").unwrap()),
             format!("/test-refuse-range?on={}", query(path, "on").unwrap()),
         ),
+        "/r6/refuse-disconnect" => call(
+            format!("edge/{name}.e{}", query(path, "edge").unwrap()),
+            format!(
+                "/test-refuse-disconnect?status={}",
+                query(path, "status").unwrap()
+            ),
+        ),
+        "/r6/forget-edges" => call(format!("pusher/{name}"), "/test-forget-edges".into()),
+        // Past the pusher.
+        "/r6/disconnect-at-edge" => call(
+            query(path, "edge").unwrap().into(),
+            "/wasmkeep-edge/v1/disconnect".into(),
+        ),
+        "/r6/disconnect" => room
+            .disconnect(query(path, "c").unwrap())
+            .map(|d| format!("{},{}", d.closed, d.moved)),
         // A publish whose poke is lost: the room numbers it, nobody pokes.
         "/r6/publish-unpoked" => {
             let body = b"unpoked";

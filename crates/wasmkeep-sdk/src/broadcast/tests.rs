@@ -765,3 +765,60 @@ fn pull_answers_the_pusher_only_and_publish_carries_the_poke_flag() {
     serve(&mut room, "pull", &idle.finish());
     assert_eq!(flag(serve(&mut room, "publish", &publish)), Some(1), "idle");
 }
+/// The bytes of `disconnect`, shared with every SDK.
+#[test]
+fn shared_disconnect_vectors() {
+    let hex = |s: &str| crate::wire::unhex(s).unwrap();
+    let mut read = 0;
+    for line in include_str!("disconnect-vectors.txt").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let [name, request, status, answer, result] = line.split('|').collect::<Vec<_>>()[..]
+        else {
+            panic!("{line}")
+        };
+        assert_eq!(protocol::naming(name), hex(request), "{line}");
+        let got = match protocol::disconnected(status.parse().unwrap(), &hex(answer)) {
+            Ok(d) => format!("{} {}", d.closed, d.moved),
+            Err(e) => e,
+        };
+        // The Rust client tells the text alone.
+        let want = result
+            .strip_prefix('!')
+            .map_or(result, |r| r.split_once(' ').unwrap().1);
+        assert_eq!(got, want, "{line}");
+        read += 1;
+    }
+    assert_eq!(read, 11);
+}
+
+/// Who is asked about a client: in a split the new edge and the old one, which keeps its range
+/// to the end; in a merge the one that goes and its neighbour, which has the range already.
+#[test]
+fn both_edges_of_a_change_may_have_a_client() {
+    let child = |name: &str, lo: u64, hi: Option<u64>| ScaleChild {
+        name: name.into(),
+        lo,
+        hi,
+        sockets: None,
+    };
+    let at = |children: &[ScaleChild], point, named: &str| {
+        super::scaling::holders(children, point, Some(named.into())).join(" ")
+    };
+    let split = [child("a", 0, None), child("b", 100, None)];
+    assert_eq!(at(&split, 150, "a"), "a b");
+    assert_eq!(at(&split, 150, "b"), "a b");
+    assert_eq!(at(&split, 99, "a"), "a");
+    // b goes, and a has its range too: the map names a by now.
+    let merge = [
+        child("a", 0, Some(200)),
+        child("b", 100, Some(200)),
+        child("c", 200, None),
+    ];
+    assert_eq!(at(&merge, 150, "a"), "a b");
+    assert_eq!(at(&merge, 200, "c"), "c");
+    // A pusher that was put back.
+    assert_eq!(at(&[], 5, "x"), "x");
+    assert!(super::scaling::holders(&[], 5, None).is_empty());
+}
