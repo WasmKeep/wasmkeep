@@ -449,58 +449,71 @@ async fn a_connection_cut_after_commit_is_retried_with_its_key_and_lands_once() 
     }
 }
 
+/// One test for each language: compiling a component takes most of the time.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_outcome_stays_unknown_when_the_retry_cannot_connect() {
+    unknown_stays_unknown("rust").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_outcome_stays_unknown_on_quickjs() {
+    unknown_stays_unknown("quickjs").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_outcome_stays_unknown_on_starlingmonkey() {
+    unknown_stays_unknown("starlingmonkey").await;
+}
+
+async fn unknown_stays_unknown(lang: &str) {
     let (url, db) = database_or_skip!();
-    for lang in ["rust", "quickjs", "starlingmonkey"] {
-        let Some(wasm) = component(lang) else {
-            continue;
-        };
-        let proxy = cut_after_commit(db).await;
-        let dir = tempfile::tempdir().unwrap();
-        // One connection: once it is cut, the retry needs a new one.
-        let node = start(dir.path(), &wasm, &through(&url, proxy.addr), proxy.addr, 1).await;
-        let run = unique(&format!("mixed-{lang}-"));
-        let customer = format!("c-{run}");
-        assert_eq!(
-            send(node, "POST", &customer, "/setup", None, "").await,
-            (200, "ready\n".into())
-        );
-        // The first attempt's COMMIT is cut (unknown outcome), the retry
-        // finds no connection (unavailable): the answer must not say that
-        // nothing was written.
-        proxy.armed.store(true, Ordering::SeqCst);
-        proxy.refusing.store(true, Ordering::SeqCst);
-        let (status, body) = send(node, "POST", &customer, "/orders", Some(&run), "tea").await;
-        assert_eq!(proxy.cuts.load(Ordering::SeqCst), 1, "{lang}: cut");
-        assert_eq!(status, 503, "{lang}: {body}");
-        assert!(
-            body.starts_with("outcome unknown (")
-                && body.ends_with("resend with the same Idempotency-Key\n"),
-            "{lang}: {body}"
-        );
-        // The client resends with the same key once the database is back:
-        // the order is there once (the cut COMMIT landed) or placed now.
-        proxy.refusing.store(false, Ordering::SeqCst);
-        let mut resent = (0, String::new());
-        for _ in 0..50 {
-            resent = send(node, "POST", &customer, "/orders", Some(&run), "tea").await;
-            if resent.0 != 503 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    let Some(wasm) = component(lang) else {
+        return;
+    };
+    let proxy = cut_after_commit(db).await;
+    let dir = tempfile::tempdir().unwrap();
+    // One connection: once it is cut, the retry needs a new one.
+    let node = start(dir.path(), &wasm, &through(&url, proxy.addr), proxy.addr, 1).await;
+    let run = unique(&format!("mixed-{lang}-"));
+    let customer = format!("c-{run}");
+    assert_eq!(
+        send(node, "POST", &customer, "/setup", None, "").await,
+        (200, "ready\n".into())
+    );
+    // The first attempt's COMMIT is cut (unknown outcome), the retry
+    // finds no connection (unavailable): the answer must not say that
+    // nothing was written.
+    proxy.armed.store(true, Ordering::SeqCst);
+    proxy.refusing.store(true, Ordering::SeqCst);
+    let (status, body) = send(node, "POST", &customer, "/orders", Some(&run), "tea").await;
+    assert_eq!(proxy.cuts.load(Ordering::SeqCst), 1, "{lang}: cut");
+    assert_eq!(status, 503, "{lang}: {body}");
+    assert!(
+        body.starts_with("outcome unknown (")
+            && body.ends_with("resend with the same Idempotency-Key\n"),
+        "{lang}: {body}"
+    );
+    // The client resends with the same key once the database is back:
+    // the order is there once (the cut COMMIT landed) or placed now.
+    proxy.refusing.store(false, Ordering::SeqCst);
+    let mut resent = (0, String::new());
+    for _ in 0..50 {
+        resent = send(node, "POST", &customer, "/orders", Some(&run), "tea").await;
+        if resent.0 != 503 {
+            break;
         }
-        assert!(
-            resent == (200, format!("already placed {run}\n"))
-                || resent == (201, format!("placed {run}\n")),
-            "{lang}: {resent:?}"
-        );
-        assert_eq!(
-            send(node, "GET", &customer, "/orders", None, "").await,
-            (200, format!("{run} tea\ntotal 1\n")),
-            "{lang}: once"
-        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    assert!(
+        resent == (200, format!("already placed {run}\n"))
+            || resent == (201, format!("placed {run}\n")),
+        "{lang}: {resent:?}"
+    );
+    assert_eq!(
+        send(node, "GET", &customer, "/orders", None, "").await,
+        (200, format!("{run} tea\ntotal 1\n")),
+        "{lang}: once"
+    );
 }
 
 /// A proxy to the database that holds every `COMMIT` while armed, until
