@@ -9,11 +9,11 @@ C=../../c
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 $ZIG translate-c -lc -I "$C" "$C/wasmkeep.h" > "$out/wasmkeep_c.zig"
-$ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wasmkeep_workflow.c" "$C/wasmkeep_patterns.c" \
+$ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wasmkeep_workflow.c" "$C/wasmkeep_patterns.c" "$C/wasmkeep_front.c" \
   --dep workflow -Mroot=workflow_test.zig \
   --dep wasmkeep_c -Mworkflow=../workflow.zig \
   -Mwasmkeep_c="$out/wasmkeep_c.zig"
-$ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wasmkeep_workflow.c" "$C/wasmkeep_patterns.c" \
+$ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wasmkeep_workflow.c" "$C/wasmkeep_patterns.c" "$C/wasmkeep_front.c" \
   --dep wasmkeep -Mroot=patterns_test.zig \
   --dep wasmkeep_c -Mwasmkeep=../wasmkeep.zig \
   -Mwasmkeep_c="$out/wasmkeep_c.zig"

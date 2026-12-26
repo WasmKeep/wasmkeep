@@ -223,6 +223,20 @@ fn the_front_in_standard_go() {
     }
 }
 
+#[test]
+fn the_front_in_c() {
+    if let Some(front) = built("c-todo-front/front.wasm") {
+        does_it_all(&front);
+    }
+}
+
+#[test]
+fn the_front_in_zig() {
+    if let Some(front) = built("zig-todo-front/front.wasm") {
+        does_it_all(&front);
+    }
+}
+
 fn signs_in_and_reaches_the_internal_actor(server: &Server) {
     let a = server.addr;
 

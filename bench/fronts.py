@@ -30,6 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = 'target/wasm32-wasip2/release'
 FRONTS = {
     'Rust': f'examples/todo-front/front/{TARGET}/todo_front.wasm',
+    'C': 'examples/c-todo-front/front.wasm',
+    'Zig': 'examples/zig-todo-front/front.wasm',
     'Go (TinyGo)': 'examples/go-todo-front/front.wasm',
     'Go (standard)': 'examples/go-todo-front/front-std.wasm',
     'TypeScript (QuickJS)': 'examples/ts-todo-front/front.wasm',
