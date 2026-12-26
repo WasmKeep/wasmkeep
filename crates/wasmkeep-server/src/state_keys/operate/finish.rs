@@ -33,7 +33,7 @@ use wasmkeep_cluster::app_changed;
 use wasmkeep_cluster::generation_floor;
 use wasmkeep_cluster::lease::Bucket as _;
 use wasmkeep_cluster::node_lease::OwnerRecord;
-use wasmkeep_cluster::object_store::{AppLeases, ObjectStoreBucket};
+use wasmkeep_cluster::object_store::{AppLeases, ObjectStoreBucket, written_key};
 use wasmkeep_cluster::replication::Listing;
 use wasmkeep_cluster::restored_to::{self, RestoredTo};
 use wasmkeep_cluster::sealed_state::{Pass, Quiet};
@@ -512,8 +512,10 @@ impl Operator {
                 && goal.refuses(form.as_ref().map_err(String::as_str))
             {
                 read.left.objects += 1;
-                let actor = key.strip_prefix(&actors);
-                match (form, actor.and_then(|key| key.rsplitn(3, '/').nth(2))) {
+                // As its key was written: what is read of it is asked for by that.
+                let actor = written_key(&actors, &meta.location);
+                let actor = actor.as_deref().and_then(|key| key.rsplitn(3, '/').nth(2));
+                match (form, actor) {
                     (Err(why), _) => {
                         let name = format!("{key} ({why})");
                         read.left.count(Kind::Unreadable, name);

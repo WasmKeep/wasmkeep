@@ -253,6 +253,66 @@ async fn what_is_in_the_way_is_named_with_its_remedy() {
     .await;
 }
 
+/// A name that the keys spell otherwise, and that a store spells once more: its record and
+/// its history are found, and it is named as its operator knows it.
+#[tokio::test]
+async fn an_actor_with_an_escaped_name_is_named_with_its_own_reason() {
+    let app = sealed().await;
+    node_with(&app.app, "n1", serving(&app.keys, Some(SEALED))).await;
+    let name = wasmkeep_storage::encode_segment("Room 1");
+    let at = async |object: &str, key: Option<&DataKey>| {
+        let ltx = b"LTX1 and a file".to_vec();
+        let named = ObjectName::history(&root(), "cart", &name, object);
+        let body = key.map_or_else(
+            || ltx.clone(),
+            |key| seal(key, &named, ltx.clone()).unwrap(),
+        );
+        let at = root().bucket_key(Family::History, &format!("cart/{name}/{object}"));
+        put_at(&app.app, &at, &body).await;
+    };
+    at(&object(0), None).await;
+    let without = app.operator.without_a_record().await.unwrap();
+    assert_eq!(without.actors, 0, "above the floor");
+    let gone = RecordedHead {
+        tail: Some(Tail {
+            node: NodeName::new("gone").unwrap(),
+            store: StoreId([1; 16]),
+            generation: 1,
+        }),
+        ..RecordedHead::UNKNOWN
+    };
+    let record = |recorded| OwnerRecord {
+        holder: None,
+        generation: 1,
+        recorded,
+    };
+    app.record(&name, &record(Some(gone))).await;
+    let parts = ["acknowledged writes on node gone (cart/Room 1)"];
+    app.refused(Finish::Conversion, &parts).await;
+    // Written again: what is left of it goes after the window.
+    app.record(&name, &record(None)).await;
+    at(&object(1), Some(&app.first)).await;
+    at(&snapshot(2), Some(&app.first)).await;
+    let parts = ["1 actor(s) that are written again (cart/Room 1)"];
+    app.refused(Finish::Conversion, &parts).await;
+
+    // Without a record, below the floor, it is named so too.
+    let relative = StateRoot::new("", "acme", "shop");
+    let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+        generation: 4,
+        markers: wasmkeep_cluster::generation_floor::Markers::None,
+    };
+    let key = wasmkeep_cluster::generation_floor::key(&relative);
+    put_at(&app.app, &format!("prod/{key}"), &floor.encode()).await;
+    let owner = root().bucket_key(Family::Owners, &format!("cart/{name}"));
+    app.deletes(&owner).await;
+    let without = app.operator.without_a_record().await.unwrap();
+    assert_eq!(
+        (without.actors, without.named),
+        (1, vec!["cart/Room 1".into()])
+    );
+}
+
 /// What an `actor restore` staged may be in the clear; the whole app may be on its way
 /// out, or back.
 #[tokio::test]

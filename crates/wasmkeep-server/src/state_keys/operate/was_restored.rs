@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use futures_util::TryStreamExt as _;
+use wasmkeep_cluster::object_store::written_key;
 use wasmkeep_cluster::was_restored::{self, WasRestored};
 
 use super::finish::shown;
@@ -99,7 +100,8 @@ impl Operator {
         Ok(said)
     }
 
-    /// The keys below the folder `base`, relative to it, in the order the store lists them.
+    /// The keys below the folder `base`, relative to it and as they were written, in the
+    /// order the store lists them.
     fn listed<'a>(
         &'a self,
         base: &str,
@@ -109,8 +111,8 @@ impl Operator {
         let listed = self.store.list(Some(&at));
         listed
             .map_ok(move |meta| {
-                let key = meta.location.as_ref();
-                key.strip_prefix(&folder).unwrap_or(key).to_owned()
+                let key = written_key(&folder, &meta.location);
+                key.unwrap_or_else(|| meta.location.to_string())
             })
             .map_err(|e| OperateError::App(format!("listing the app: {e}")))
     }
