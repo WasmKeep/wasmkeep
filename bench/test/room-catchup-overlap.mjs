@@ -17,7 +17,7 @@ let n = 0;
 globalThis.fetch = async (url, init) => {
   if (init?.method === 'POST') {
     n++;
-    texts.push(JSON.parse(init.body).text);
+    texts.push(JSON.parse(init.body).body);
     if (n === 1) for (const s of sockets) s.onmessage?.({data:JSON.stringify({t:'behind',e:1,n:1})});
     else for (const s of sockets) s.onmessage?.({data:live(n, texts[n - 1])});
     return Response.json([{e:1,n}]);

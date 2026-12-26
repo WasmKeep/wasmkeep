@@ -115,7 +115,7 @@ const stop = new AbortController();
 const start = performance.now();
 setPhase('0-admit');
 const endpoint = (base, path, name) => {
-  const u = new URL(path, base.href.endsWith('/') ? base.href : base.href + '/');
+  const u = new URL((path === 'stats' ? '' : 'rooms/lobby/') + path, base.href.endsWith('/') ? base.href : base.href + '/');
   u.searchParams.set('name', name);
   return u;
 };
@@ -208,11 +208,11 @@ function addClient(stalledReader = false) {
       return historySlot(async () => {
         const response = await boundedFetch(url, init);
         if (!response.ok) return response;
-        const h = await response.json();
+        const text = await response.text(), h = JSON.parse(text);
         recovered.clear(); coverage.page(h.messages);
         for (const m of h.messages) recovered.add(`${m.position.e}.${m.position.n}`);
         if (h.messages.length && new URL(url).searchParams.has('after')) bump('gaps_recovered');
-        return { ok: true, status: response.status, json: async () => h };
+        return new Response(text, { status: response.status });
       }, init?.signal);
     },
     onMessage(p, body) {
@@ -297,7 +297,7 @@ try {
       const sent = performance.now(), id = `${run}-${publisher}-${seq++}`;
       const head = `${prefix}${sent}:`;
       const text = payloadBytes ? head + 'x'.repeat(Math.max(0, payloadBytes - head.length)) : head + 'payload';
-      const body = JSON.stringify({ id, text });
+      const body = JSON.stringify({ id, body: text });
       const retryBudget = v.smoke ? Math.max(1, Math.min(2000, end - performance.now())) : 30000;
       const positions = await publishWithRetry({
         body,

@@ -8,7 +8,7 @@ export async function publishWithRetry({body, send, budgetMs=30000, now=()=>perf
     try {
       const response=await send(body, Math.max(1, Math.ceil(deadline-now())));
       if(response.ok) {
-        const positions=await response.json();
+        const positions=[await response.json()].flat();
         if(!Array.isArray(positions)||positions.length!==1||positions.some(p=>!Number.isSafeInteger(p.e)||p.e<1||!Number.isSafeInteger(p.n)||p.n<1)) {
           failure('invalid_ack');
         } else return positions;

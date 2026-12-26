@@ -12,7 +12,7 @@ let n = 0;
 globalThis.fetch = async (url, init) => {
   if (init?.method === 'POST') {
     n++;
-    if (n === 1) for (const s of sockets) s.onmessage?.({data:JSON.stringify({t:'m',e:1,b:0,n,m:[{a:0,d:JSON.parse(init.body).text}]})});
+    if (n === 1) for (const s of sockets) s.onmessage?.({data:JSON.stringify({t:'m',e:1,b:0,n,m:[{a:0,d:JSON.parse(init.body).body}]})});
     return Response.json([{e:1,n}]);
   }
   return Response.json({edges:1,relays:0});

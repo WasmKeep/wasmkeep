@@ -79,7 +79,7 @@ REVIEWED_PATHS = {
     # Addresses of pages that went, redirected by the site.
     "docs/book.toml": {"/dogfood.html", *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 15))},
     "docs/adr/0029-a-database-client-as-an-sdk-pattern.md": {"/wasmkeep-db/v1/migrate"},
-    "docs/designing-for-hot-actors.md": {"/stats"},
+    "docs/designing-for-hot-actors.md": {"/stats", "/rooms/", "/rooms/lobby", "/rooms/lobby/join"},
     "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
     "bench/compare/src/main.rs": {"/actor/counter/{name}", "/counter/{name}", "/work"},
     "bench/compare/src/cluster.rs": {
@@ -150,6 +150,7 @@ REVIEWED_PATHS = {
     # literal, and the dev server's proxy address, none of them files.
     "docs/build/react.md": {
         "/${input.id}", "/input.id/toggle", "/src/main.tsx", "/actor", "/l/groceries", "/l/{name}", "/assets/",
+        "/rooms", "/rooms/", "/rooms/...", "/rooms/${name}", "/rooms/{name}",
         "/^/", "/.exec", "/toggle$/.exec", "/?$/.exec", "/^/l/",
     },
 
@@ -176,6 +177,8 @@ if os.path.exists(_LOCAL):
 REVIEWED_LITERALS = {
     # A tool's default folder, in anyone's home directory (0.16.1).
     CHANGELOG: ("`~/.wasi-sdk`",),
+    # The names that a front lets in, as a pattern.
+    "docs/build/react.md": ("(/^[a-z0-9-]{1,32}$/.test(list)",),
     # A Redis URL's database index, not a filename.
     "docs/connect-redis.md": ("`/0` to `/9999`",),
     # Where the first hour installs the binary: a common place in anyone's home.
