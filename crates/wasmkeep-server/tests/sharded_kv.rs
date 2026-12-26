@@ -216,6 +216,10 @@ fn shard_of(r: &reqwest::Response) -> Option<(String, u64)> {
 /// `WASMKEEP_REQUIRE_LANGS=1` (CI).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn python_front_writes_under_a_split() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("wasmkeep=info")
+        .with_test_writer()
+        .try_init();
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/py-sharded-kv/sharded-kv.wasm");
     let Some(app) = skips::built(&path) else {
