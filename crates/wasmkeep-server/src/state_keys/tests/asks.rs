@@ -213,7 +213,7 @@ async fn a_line_that_changes_while_it_is_read_lets_nothing_out() {
     plain.first(&keys).await.unwrap();
     let older = body_of(&plain, CURRENT).await.unwrap();
     let (app, _) = encrypted().await;
-    for older in [None, Some(older)] {
+    for older in [None, Some(older), Some(b"none\n".to_vec())] {
         for nth in 0..12 {
             let store = meanwhile(&app, nth, app.path(CURRENT), older.clone()).await;
             let asker = Asker::new(&store, &root(), keys.to_vec());
