@@ -1701,6 +1701,10 @@ fn given_back<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next
             Ok(Next::Continue)
         }
         Says::Part(_) | Says::Others(_) => set_aside(env, row),
+        // This very change is noted still, and the map gives the range to its target.
+        Says::Pending { lo, hi, mine } if !mine && (lo, hi) == (row.lo, row.hi) => {
+            set_aside(env, row)
+        }
         Says::Unknown | Says::Pending { .. } => failed(env, row, now),
     }
 }
