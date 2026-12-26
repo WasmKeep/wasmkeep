@@ -953,8 +953,8 @@ impl Pass {
         let mut own: HashSet<ActorAddress> = parked.collect();
         let held = |a: &ActorAddress| cluster.holds_here(a);
         own.extend(inner.mailboxes.addresses().into_iter().filter(held));
-        self.later.retain(|address, _| own.contains(address));
         own.retain(|address| !cluster.resealing.is_clean(address));
+        self.later.retain(|address, _| own.contains(address));
         let all = own.len();
         own.retain(|address| cluster.resealing.stuck(address, None).is_none());
         self.stuck_here = all - own.len();
@@ -988,7 +988,10 @@ impl Pass {
             note(cluster, &address, &outcome);
             cluster.resealing.note(goal, &address, &outcome, None);
             match outcome {
-                Resealed::Clean | Resealed::Removed | Resealed::Elsewhere => {}
+                // Nothing goes later any more: one that never sleeps counted as left for ever.
+                Resealed::Clean | Resealed::Removed | Resealed::Elsewhere => {
+                    self.later.remove(&address);
+                }
                 Resealed::Written => {
                     self.later.insert(address, due_ms(cluster, now_ms()));
                 }

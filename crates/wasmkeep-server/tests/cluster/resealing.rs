@@ -215,6 +215,13 @@ async fn an_actor_that_runs_all_the_while_is_sealed_again_under_its_hold() {
         write().await;
         until(&keys, "sealed under its hold", all_under(number)).await;
         write().await;
+        // And says so while the actor goes on: `cluster status` then says that `--finish`
+        // can run.
+        eventually("nothing is known to be left", async || {
+            let said = said(&store, "a").await;
+            said.is_some_and(|said| said.pass == Some(Pass::Clean) && said.left == Some(0))
+        })
+        .await;
     }
     assert_eq!(generation(&store, "shop", "t/x").await, held, "one hold");
 }
