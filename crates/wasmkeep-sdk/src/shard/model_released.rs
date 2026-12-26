@@ -781,3 +781,45 @@ fn a_repair_of_a_map_beside_the_released_sdk() {
     eprintln!("REPAIRS {n}: {ends:#?}");
     assert!(!ends.keys().any(|k| k.contains("BAD") || k.contains("LOST")));
 }
+
+/// The target runs the released SDK. It was put back to when it had opened the change, and
+/// the directory to before it. Its range is aside, its row says "open", and it does not
+/// know the word that it serves none of the range. The source, which has every row, serves
+/// all the same once a repair has run.
+#[cfg(wasmkeep_released_019)]
+#[test]
+fn a_cancel_ends_at_a_target_of_the_released_sdk() {
+    let (frames, _) = super::repairs::frames_with(700, false, 0);
+    let live = |f: &super::repairs::Frame| super::repairs::restored(700, f, &[]);
+    let opened = |f: &&super::repairs::Frame| {
+        let w = live(f);
+        let step = |n: u64| w.change_row(&shard(n)).map(|c| c.step);
+        let waits = matches!(step(0), Some(Step::Sealed | Step::Committed));
+        waits && step(1) == Some(Step::Open)
+    };
+    let now = frames.iter().find(opened).unwrap();
+    for keeper in [false, true] {
+        let mut back = vec![("directory", &frames[0]), ("kv/m.1", now)];
+        back.extend(keeper.then_some((KEEPER, &frames[0])));
+        let w = super::repairs::restored(700, now, &back);
+        takes(&w, &shard(1), false);
+        let r = super::repairs::repair_once(&w);
+        let lines = r.map(|r| r.lines.iter().map(ToString::to_string).collect::<Vec<_>>());
+        all_take(&w, true);
+        w.set_hold(None);
+        for _ in 0..80 {
+            let Some((at, name)) = w.next_alarm() else {
+                break;
+            };
+            w.now.set(w.now.get().max(at) + 7);
+            w.fire(&name);
+        }
+        let ranges = node::ranges_in(&mut w.ctx(&shard(0), true)).unwrap().0;
+        let all = ranges.iter().all(|r| r.state == State::Serving);
+        assert!(
+            all && w.change_row(&shard(0)).is_none(),
+            "{lines:?} {ranges:?}"
+        );
+        all_released(false);
+    }
+}
