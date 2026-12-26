@@ -6,8 +6,9 @@ const maps = ["mapped", "directory", "database"];
 for (const [version, names] of [
   ["0.18.7", maps],
   ["0.19.0", maps],
-  // The last that has them all.
-  ["0.20.2", [...maps, "tree"]],
+  ["0.20.2", maps],
+  // The last that has them.
+  ["0.21.0", ["tree", "notes", "big-room"]],
 ])
   for (const name of names)
     execFileSync(

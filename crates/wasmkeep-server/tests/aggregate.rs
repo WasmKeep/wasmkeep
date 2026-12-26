@@ -494,7 +494,7 @@ async fn across_releases(which: &str, releases: [Release; 4]) {
 fn typescript_nodes() -> Option<[Vec<u8>; 3]> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/guests/ts-released/tree-0.20.2.wasm"
+        "/tests/guests/ts-released/tree-0.21.0.wasm"
     );
     let node = skips::built(path.as_ref())?;
     Some([node.clone(), node, directory()])
