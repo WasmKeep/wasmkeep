@@ -1496,6 +1496,10 @@ are sealed.
   too, and must be those outside. Its id begins with the time at which it was made, and a node
   makes no call for a request that the bucket dates more than ten minutes from it: one that
   was put back.
+  **Within those ten minutes** it makes the call once more: nodes keep no list of what they
+  did. A `check` changes nothing, and a `repair` finds done what it did. The time in the id is
+  the operator's clock and the date the bucket's, so a shorter time would refuse whoever has
+  a clock that is some minutes wrong.
 - **The answer** is sealed under the key that was in use before the call, so that none is made
   whose answer cannot be sealed.
 - **Under a retired number** a request is refused with "run the command again", which reads
