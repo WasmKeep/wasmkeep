@@ -244,7 +244,7 @@ echo '-- a counting tree whose nodes are TypeScript, taken over by the released 
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked --test aggregate -E 'test(/^typescript_/)' "${threads[@]}"
 echo '-- the todo front, in every language, and the projects wasmkeep new writes (four languages)'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"
-echo '-- a sharded map whose shards are TypeScript, repaired with the Rust SDK'
+echo '-- a sharded map whose shards are TypeScript, repaired by the released operator'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test shard_restored -E 'test(/^typescript_/)' "${threads[@]}"
 echo '-- an open page of a big room that is put back, whose room is TypeScript, then Rust'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test numbers_restored -E 'test(/^rooms::/)' "${threads[@]}"

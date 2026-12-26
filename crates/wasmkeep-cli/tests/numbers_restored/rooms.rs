@@ -54,8 +54,8 @@ impl Browser {
 
 /// A page has a room open that is put back. It stays open: it takes away what the room
 /// no longer has, and shows everything that is written since. The room is the
-/// Rust SDK's, or TypeScript's, which has the other classes but the
-/// directory: that is a release's component, the same for every language.
+/// Rust SDK's, or that of the last TypeScript SDK that has one, which has the other classes
+/// but the directory: that is a release's component, the same for every language.
 async fn an_open_page_of_a_room_put_back(rust: bool) {
     let (example, sdk) = (
         repository("examples/ts-big-room"),
@@ -63,7 +63,7 @@ async fn an_open_page_of_a_room_put_back(rust: bool) {
     );
     let class = |class: &str| match class {
         "front" => example.join("front.wasm"),
-        _ => repository("crates/wasmkeep-server/tests/guests/ts-fetch/big_room.wasm"),
+        _ => repository("crates/wasmkeep-server/tests/guests/ts-released/big-room-0.21.0.wasm"),
     };
     let esbuild = sdk.join("node_modules/esbuild").exists();
     let built = ["room", "pusher", "edge", "relay", "front"].map(class);

@@ -2668,7 +2668,7 @@ fn a_repair_in_several_calls_ends_as_one_in_a_single_call() {
 /// Then the hold comes back, and a repair ends what is left.
 ///
 /// Reversed, the source's change ending last, it loses rows of a sealed source of an
-/// SDK before 0.19; that code is not here, but in the TypeScript SDK's test.
+/// SDK before 0.19. That code is not here: `repair-vectors.txt` holds the order.
 #[test]
 fn a_repair_cut_off_after_any_step_loses_no_row_once_the_hold_is_lifted() {
     let stories = stories();

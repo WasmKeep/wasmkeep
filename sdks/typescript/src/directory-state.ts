@@ -29,12 +29,6 @@ export type Change = ({
     expect: bigint;
     op: string;
 };
-export interface State {
-    owner: string;
-    map: Map;
-    lastOp?: string;
-    lastResult?: Uint8Array;
-}
 export class DirectoryError extends Error {
     /** What the directory said, or why its answer cannot be read. */
     constructor(readonly status: number, readonly detail: string, readonly version?: bigint) { super(`directory ${status}: ${detail}`); this.name = "DirectoryError"; }
@@ -55,59 +49,12 @@ export function point(key: string | Uint8Array): bigint {
     h = BigInt.asUintN(64, h * 0xc4ceb9fe1a85ec53n);
     return h ^ (h >> 33n);
 }
-export function create(owner: string, target: string, meta: Uint8Array): State {
-    targetMeta(target, meta);
-    return { owner, map: { version: 1n, entries: [{ lo: 0n, hi: undefined, target, meta: meta.slice(), version: 1n }] } };
-}
 export function lookup(map: Map, p: bigint): Entry {
     toU64(p);
     const e = map.entries.find(e => e.lo <= p && (e.hi === undefined || p < e.hi));
     if (!e)
         return invalid();
     return e;
-}
-export function change(state: State, caller: string, c: Change): State {
-    if (caller !== state.owner)
-        throw new DirectoryError(403, "not the owner");
-    if (!c.op || toBytes(c.op).length > 1024)
-        invalid();
-    if (state.lastOp === c.op)
-        return state;
-    if (c.expect !== state.map.version)
-        throw new DirectoryError(409, "version conflict", state.map.version);
-    const version = state.map.version + 1n;
-    if (version > 0x7fffffffffffffffn)
-        invalid();
-    const entries = state.map.entries.map(e => ({ ...e, meta: e.meta.slice() }));
-    const i = entries.findIndex(e => e.lo === c.lo);
-    if (i < 0)
-        invalid();
-    if (c.kind === "split") {
-        toU64(c.at);
-        targetMeta(c.target, c.meta);
-        if (entries.length >= MAX_ENTRIES || c.at <= c.lo || (entries[i].hi !== undefined && c.at >= entries[i].hi!))
-            invalid();
-        const hi = entries[i].hi;
-        entries[i].hi = c.at;
-        entries[i].version = version;
-        entries.splice(i + 1, 0, { lo: c.at, hi, target: c.target, meta: c.meta.slice(), version });
-    }
-    else {
-        if (i === 0 || (c.keep !== "left" && c.keep !== "right"))
-            invalid();
-        const [right] = entries.splice(i, 1);
-        entries[i - 1].hi = right.hi;
-        entries[i - 1].version = version;
-        if (c.keep === "right") {
-            entries[i - 1].target = right.target;
-            entries[i - 1].meta = right.meta;
-        }
-    }
-    const map = { version, entries };
-    return { owner: state.owner, map, lastOp: c.op, lastResult: encodeMap(map) };
-}
-export function writeEntry(w: Writer, e: Entry): Writer {
-    return w.u64(e.lo).u64(e.hi === undefined ? 0 : 1).u64(e.hi ?? 0n).bytes(toBytes(e.target)).u64(e.version).bytes(e.meta);
 }
 export function number(r: Reader): bigint { const n = r.u64(); if (n === undefined)
     return invalid(); return n; }
@@ -131,12 +78,6 @@ export function readEntry(r: Reader): Entry {
     targetMeta(target, meta);
     return { lo, hi: has === 1n ? upper : undefined, target, version, meta };
 }
-export function encodeMap(map: Map): Uint8Array {
-    const w = new Writer().u64(map.version).u64(map.entries.length);
-    for (const e of map.entries)
-        writeEntry(w, e);
-    return w.finish();
-}
 export function decodeMap(body: Uint8Array): Map {
     const r = new Reader(body), version = number(r), count = number(r);
     if (count === 0n || count > BigInt(MAX_ENTRIES) || version === 0n || version > 0x7fffffffffffffffn)
@@ -159,13 +100,4 @@ export function encodeChange(c: Change): Uint8Array {
         w.u64(c.keep === "right" ? 1 : 0);
     }
     return w.u64(c.expect).bytes(toBytes(c.op)).finish();
-}
-export function decodeChange(kind: "split" | "merge", r: Reader): Change {
-    const lo = number(r);
-    if (kind === "split")
-        return { kind, lo, at: number(r), target: text(r), meta: bytes(r), expect: number(r), op: text(r) };
-    const keep = number(r);
-    if (keep !== 0n && keep !== 1n)
-        invalid();
-    return { kind, lo, keep: keep === 0n ? "left" : "right", expect: number(r), op: text(r) };
 }

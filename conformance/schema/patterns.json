@@ -1,5 +1,5 @@
 {
-  "about": "The forms of the SDKs' own tables in an actor's database (issue 480). The record table holds one row per pattern naming the version of the form its tables are in; no row is version 1, the form the 0.14.0 SDKs wrote. An SDK refuses a pattern whose row names a version it does not know (later than its own, below 1, or not an integer), or whose existing tables declare a column of its form with another type, and writes the row only when it creates the pattern's tables. Two forms with the same pattern and version and different sdks are the same tables as each SDK writes them: their column types differ, so neither reads the other's. Each SDK's tests check that the forms it declares are the ones listed here for it, and that its CREATE TABLE statements give these columns.",
+  "about": "The forms of the SDKs' own tables in an actor's database (issue 480). The record table holds one row per pattern naming the version of the form its tables are in; no row is version 1, the form the 0.14.0 SDKs wrote. An SDK refuses a pattern whose row names a version it does not know (later than its own, below 1, or not an integer), or whose existing tables declare a column of its form with another type, and writes the row only when it creates the pattern's tables. Two forms with the same pattern and version and different sdks are the same tables as each SDK writes them: their column types differ, so neither reads the other's; `typescript-0.21` is the last TypeScript SDK that wrote that form, which databases still have. Each SDK's tests check that the forms it declares are the ones listed here for it, and that its CREATE TABLE statements give these columns.",
   "record":{ "table": "wasmkeep_schema", "columns": [["pattern", "TEXT"], ["version", "INTEGER"]] },
   "patterns": [
     {
@@ -19,7 +19,7 @@
       ]
     },
     {
-      "pattern": "directory", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "directory", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_directory_map", "columns": [["id", "INTEGER"], ["owner", "TEXT"], ["version", "INTEGER"], ["last_op", "TEXT"], ["last_result", "BLOB"]] },
         { "table": "wasmkeep_directory_entries", "columns": [["lo", "BLOB"], ["target", "TEXT"], ["version", "INTEGER"], ["meta", "BLOB"]] }
@@ -39,7 +39,7 @@
       ]
     },
     {
-      "pattern": "life", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "life", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_life", "columns": [["pattern", "TEXT"], ["own", "TEXT"]] }
       ]
@@ -52,14 +52,14 @@
       ]
     },
     {
-      "pattern": "room", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "room", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_room_history", "columns": [["n", "INTEGER"], ["e", "INTEGER"], ["at", "INTEGER"], ["id", "TEXT"], ["body", "TEXT"]] },
         { "table": "wasmkeep_room_epochs", "columns": [["e", "INTEGER"], ["base", "INTEGER"]] }
       ]
     },
     {
-      "pattern": "room.edge", "version": 1, "sdks": ["rust", "typescript"],
+      "pattern": "room.edge", "version": 1, "sdks": ["rust"],
       "tables": [
         { "table": "wasmkeep_edge", "columns": [["id", "INTEGER"], ["config", "TEXT"]] }
       ]
@@ -74,7 +74,7 @@
       ]
     },
     {
-      "pattern": "room.scale", "version": 1, "sdks": ["typescript"],
+      "pattern": "room.scale", "version": 1, "sdks": ["typescript-0.21"],
       "tables": [
         { "table": "wasmkeep_room_scale", "columns": [["id", "INTEGER"], ["data", "TEXT"]] },
         { "table": "wasmkeep_room_ops", "columns": [["id", "TEXT"], ["kind", "TEXT"], ["step", "INTEGER"], ["args", "TEXT"]] },

@@ -69,16 +69,6 @@ without it, and says so to CI: `full suite` fails when a test did all of its
 work in no job (`scripts/check-skips.py`). `scripts/skips.txt` holds the
 exceptions, each with its reason; macOS and the nightly do not count.
 
-Five tests of the TypeScript rooms, at the default CPU budget, depend on the
-speed of the machine, so no CI run has them. **For a minor release** (X.Y.0),
-the maintainer who makes it runs them once, on an idle workstation, after the
-release pull request is merged and before `release.sh tag`:
-`./scripts/check.sh --full` does it, once `sdks/typescript`, `examples/ts-big-room` and
-`crates/wasmkeep-server/tests/guests/ts-fetch` are built from that commit, for both engines
-(`npm run build`, `npm run build:starlingmonkey`): a missing component fails there, an old one
-would be tested. The result goes in a comment on that pull
-request.
-
 A job's time limit is about twice what the job takes. One that used more than
 two thirds of it is named in the summary of `full suite`, with a warning: divide
 it, or raise the limit, before a slow runner stops it.

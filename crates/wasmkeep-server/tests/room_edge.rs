@@ -297,8 +297,9 @@ async fn room_edge_slow_socket_and_restart() {
 
 // A full 512-item retained buffer, 500 caught-up loopback sockets, 2 pushes/s.
 // Keep the default 50 ms event CPU budget; bulk replay is a separate workload.
-async fn fanout_budget(engine: &str) {
-    // nextest runs engines in separate processes; keep loopback sockets <=500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fanout_500_default_budget() {
+    // nextest runs each test in its own process; keep loopback sockets <=500.
     let lock = std::fs::File::create(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fanout-test.lock"),
     )
@@ -308,30 +309,7 @@ async fn fanout_budget(engine: &str) {
         .with_env_filter("wasmkeep_runtime=debug,wasmkeep_server=warn")
         .with_test_writer()
         .try_init();
-    let wasm = if engine == "rust" {
-        guests::build_guest("../wasmkeep-sdk/tests/room-edge-guest", "room_edge_guest")
-    } else {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let tmp = tempfile::tempdir().unwrap();
-        let output = tmp.path().join("edge.wasm");
-        assert!(
-            std::process::Command::new("node")
-                .current_dir(root)
-                .args([
-                    "sdks/typescript/bin/wasmkeep-ts.mjs",
-                    "build",
-                    "crates/wasmkeep-server/tests/guests/room-fanout/edge.ts",
-                    "--engine",
-                    engine,
-                    "-o"
-                ])
-                .arg(&output)
-                .status()
-                .unwrap()
-                .success()
-        );
-        std::fs::read(output).unwrap()
-    };
+    let wasm = guests::build_guest("../wasmkeep-sdk/tests/room-edge-guest", "room_edge_guest");
     let runtime_config = RuntimeConfig {
         measure_fuel: true,
         ..RuntimeConfig::default()
@@ -365,7 +343,7 @@ async fn fanout_budget(engine: &str) {
     }
     for n in 513..=516 {
         let response = request(addr, "/actor/fanout/e/push").await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{engine}: {response}");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         for ws in &mut sockets {
             let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
                 .await
@@ -381,25 +359,7 @@ async fn fanout_budget(engine: &str) {
     drop(sockets);
     let _ = stop.send(());
     server.await.unwrap().unwrap();
-    fuel::assert_ceiling(match engine {
-        "rust" => 10_000_000,
-        "quickjs" => 250_000_000,
-        _ => 500_000_000,
-    });
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "load-sensitive: the in-test node build is sensitive to CPU contention; scripts/check.sh --full runs it"]
-async fn fanout_500_quickjs_default_budget() {
-    fanout_budget("quickjs").await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "load-sensitive: the in-test node build is sensitive to CPU contention; scripts/check.sh --full runs it"]
-async fn fanout_500_starlingmonkey_default_budget() {
-    fanout_budget("starlingmonkey").await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fanout_500_rust_default_budget() {
-    fanout_budget("rust").await;
+    fuel::assert_ceiling(10_000_000);
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
@@ -615,47 +575,19 @@ async fn room_edge_full_hibernation_pushes_one_publish_with_no_history_fetch() {
     let _ = server.await;
 }
 
-/// The guest for an engine: the Rust room-edge guest, or a TypeScript one.
-fn engine_guest(engine: &str, ts: &str) -> Vec<u8> {
-    if engine == "rust" {
-        return guests::build_guest("../wasmkeep-sdk/tests/room-edge-guest", "room_edge_guest");
-    }
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let tmp = tempfile::tempdir().unwrap();
-    let output = tmp.path().join("edge.wasm");
-    assert!(
-        std::process::Command::new("node")
-            .current_dir(root)
-            .args([
-                "sdks/typescript/bin/wasmkeep-ts.mjs",
-                "build",
-                ts,
-                "--engine",
-                engine,
-                "-o"
-            ])
-            .arg(&output)
-            .status()
-            .unwrap()
-            .success()
-    );
-    std::fs::read(output).unwrap()
-}
 // ADR 0040, section 5: one edge woken from hibernation by a push, holding
 // 500 sockets and no cursors. Each wake, header-only (500 ready frames)
 // and carrying a message (500 m frames), stays within the default 50 ms
 // event CPU budget: no trap, and every event under the fanout ceilings.
-async fn wake_budget(engine: &str) {
-    // nextest runs engines in separate processes; keep loopback sockets <=500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_500_default_budget() {
+    // nextest runs each test in its own process; keep loopback sockets <=500.
     let lock = std::fs::File::create(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fanout-test.lock"),
     )
     .unwrap();
     lock.lock().unwrap();
-    let wasm = engine_guest(
-        engine,
-        "crates/wasmkeep-server/tests/guests/room-fanout/wake.ts",
-    );
+    let wasm = guests::build_guest("../wasmkeep-sdk/tests/room-edge-guest", "room_edge_guest");
     let runtime_config = RuntimeConfig {
         measure_fuel: true,
         ..RuntimeConfig::default()
@@ -687,9 +619,9 @@ async fn wake_budget(engine: &str) {
         // Every cursor is gone; the 500 sockets stay.
         hibernated(&service).await;
         let response = request(addr, &format!("/actor/wake/e/{kind}")).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{engine}: {response}");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         let ack: serde_json::Value = serde_json::from_str(&body_of(&response)).unwrap();
-        assert_eq!(ack["sockets"], 500, "{engine} {kind}: {ack}");
+        assert_eq!(ack["sockets"], 500, "{kind}: {ack}");
         for ws in &mut sockets {
             let f = json_frame(ws, kind).await;
             if kind == "header" {
@@ -706,22 +638,5 @@ async fn wake_budget(engine: &str) {
     drop(sockets);
     let _ = stop.send(());
     server.await.unwrap().unwrap();
-    fuel::assert_ceiling(match engine {
-        "rust" => 10_000_000,
-        "quickjs" => 250_000_000,
-        _ => 500_000_000,
-    });
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wake_500_rust_default_budget() {
-    wake_budget("rust").await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wake_500_quickjs_default_budget() {
-    wake_budget("quickjs").await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "speed-sensitive: a slow CI runner's CPU can trap on the real 50 ms budget; scripts/check.sh --full runs it"]
-async fn wake_500_starlingmonkey_default_budget() {
-    wake_budget("starlingmonkey").await;
+    fuel::assert_ceiling(10_000_000);
 }

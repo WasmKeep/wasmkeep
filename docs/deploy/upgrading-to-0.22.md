@@ -8,11 +8,11 @@ component that you deployed runs on as it is, on nodes of 0.22 too.
 
 | What | What changes | Are you concerned? |
 | --- | --- | --- |
-| [The TypeScript classes behind a sharded map, a counting tree, a big room and a database](#classes-in-typescript-are-gone) | The SDK has none of them | You call `kv.defineMapped`, `directory.define`, `aggregate.define`, `broadcast.define`, `definePusher`, `defineRelay`, `db.define`, `db.handle` or `db.migrate`, or write a shard class on `shard` |
+| [The TypeScript classes behind a sharded map, a counting tree, a big room and a database](#classes-in-typescript-are-gone) | The SDK has none of them | You call `kv.defineMapped`, `directory.define`, `aggregate.define`, `broadcast.define`, `definePusher`, `defineEdge`, `defineRelay`, `db.define`, `db.handle` or `db.migrate`, or write a shard class on `shard` |
 | [`check`, `repair`, `advice` and `clearAside` of `shard.Admin`](#check-and-repair-a-map) in TypeScript | `shard.Operator` has them | You call them. Look before you build: they are what you need after a restore |
 | [Some old names](#old-names) in TypeScript, Go, C and Zig | The name that every SDK has stays | You use one |
 
-**What does not change:** `broadcast.defineEdge` stays until 0.23. The clients stay as they are.
+**What does not change:** the clients stay as they are.
 
 ## Classes in TypeScript are gone
 
@@ -24,7 +24,7 @@ app with 0.22:
 | `kv.defineMapped`, `directory.define` | `sharded-kv.wasm`, `directory.wasm` | Both in one deploy, with `map-operator.wasm` ([steps](../kv-and-queues.md#from-the-typescript-classes-to-the-components)) |
 | A shard class of your own on `shard` | A class in Rust, or `sharded-kv.wasm` if it is a key-value store | Nothing moves the rows of a class of your own: test it on a copy first |
 | `aggregate.define` | `tree.wasm`, as the leaf and the sum class | Both in one deploy; `flushEveryMs` becomes `FLUSH_EVERY_MS` ([steps](../designing-for-hot-actors.md#add-into-an-aggregation-tree)) |
-| `broadcast.define`, `definePusher`, `defineRelay` | `big-room.wasm`, as `room`, `pusher`, `edge` and `relay` | All four in one deploy. **Your classes must have been built with 0.20.1 or later.** A fixed list of edges goes into `EDGES` ([steps](../designing-for-hot-actors.md#from-typescripts-own-classes)) |
+| `broadcast.define`, `definePusher`, `defineEdge`, `defineRelay` | `big-room.wasm`, as `room`, `pusher`, `edge` and `relay` | All four in one deploy. **Your classes must have been built with 0.20.1 or later.** A fixed list of edges goes into `EDGES` ([steps](../designing-for-hot-actors.md#from-typescripts-own-classes)). An edge of your own that closed one user's connections: `disconnect` of the client does that ([how](../designing-for-hot-actors.md#take-a-clients-access-away)) |
 | `db.define`, `db.handle`, `db.migrate` | `db.wasm` | **Two deploys, the first with the SDK of 0.21:** the client with the list of migrations, then the component ([steps](../database.md#from-a-class-of-your-own-to-the-component)) |
 
 **A build says so.** The type checker finds none of these names. A build without it stops at one that is called while the

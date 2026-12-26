@@ -1,46 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { create, change, lookup, point, DirectoryError } from "../src/directory-state";
-const owner = "app/owner";
-const initial = () => create(owner, "edge/a", new Uint8Array([1]));
-const split = (lo: bigint, at: bigint, expect: bigint, op: string) => ({ kind: "split" as const, lo, at, target: "edge/b", meta: new Uint8Array([2]), expect, op });
-test("split, merge, versions, replay and conflicts", () => {
-    const a = initial(), b = change(a, owner, split(0n, 1n << 63n, 1n, "s"));
-    assert.equal(lookup(a.map, (1n << 64n) - 1n).target, "edge/a");
-    assert.deepEqual(b.map.entries.map(e => e.version), [2n, 2n]);
-    assert.deepEqual(change(b, owner, split(0n, 1n << 63n, 1n, "s")), b);
-    assert.throws(() => change(b, owner, split(0n, 10n, 1n, "other")), e => e instanceof DirectoryError && e.version === 2n);
-    for (const keep of ["left", "right"] as const) {
-        const c = change(b, owner, { kind: "merge", lo: 1n << 63n, keep, expect: 2n, op: "m" });
-        assert.equal(c.map.entries.length, 1);
-        assert.equal(c.map.entries[0].hi, undefined);
-        assert.equal(c.map.entries[0].version, 3n);
-        assert.equal(c.map.entries[0].target, keep === "left" ? "edge/a" : "edge/b");
-    }
-});
-test("ownership, limits, boundaries and arbitrary sequence coverage", () => {
-    let a = initial();
-    assert.throws(() => change(a, "other", split(0n, 1n, 1n, "x")));
-    assert.throws(() => change(a, owner, split(0n, 0n, 1n, "x")));
-    assert.throws(() => create(owner, "edge/a", new Uint8Array(1025)));
-    a.map = { version: 4096n, entries: Array.from({ length: 4096 }, (_, i) => ({ lo: BigInt(i), hi: i === 4095 ? undefined : BigInt(i + 1), target: "edge/a", version: 1n, meta: new Uint8Array() })) };
-    assert.throws(() => change(a, owner, split(4095n, 4096n, 4096n, "full")));
-    a = initial();
-    let seed = 17n;
-    for (let n = 0; n < 300; n++) {
-        seed = BigInt.asUintN(64, seed * 6364136223846793005n + 1n);
-        const e = lookup(a.map, seed), before = a;
-        a = change(a, owner, n % 3 === 0 && a.map.entries.length > 1 ? { kind: "merge", lo: a.map.entries[1].lo, keep: "right", expect: a.map.version, op: String(n) } : split(e.lo, seed, a.map.version, String(n)));
-        assert.deepEqual(lookup(before.map, seed), e);
-        assert.equal(a.map.entries[0].lo, 0n);
-        assert.equal(a.map.entries.at(-1)?.hi, undefined);
-        for (let i = 1; i < a.map.entries.length; i++) {
-            assert.equal(a.map.entries[i - 1].hi, a.map.entries[i].lo);
-            assert(a.map.entries[i - 1].lo < a.map.entries[i].lo);
-        }
-    }
-});
+import { install as host } from "./host-stub";
+import { Client, DirectoryError, point } from "../src/directory";
+import { Writer, hex, toBytes } from "../src/wire";
 test("shared point vectors", () => {
     const text = readFileSync("../../crates/wasmkeep-sdk/src/directory/point-vectors.txt", "utf8");
     for (const line of text.trimEnd().split("\n")) {
@@ -48,12 +11,42 @@ test("shared point vectors", () => {
         assert.equal(point(Uint8Array.from(hex.match(/../g) ?? [], b => parseInt(b, 16))), BigInt("0x" + expected));
     }
 });
-test("unchanged versions, adjacent boundaries and old operation ids", () => {
-    const a = change(initial(), owner, split(0n, 100n, 1n, "a"));
-    const b = change(a, owner, split(100n, 200n, 2n, "b"));
-    assert.deepEqual(b.map.entries.map(e => e.version), [2n, 3n, 3n]);
-    assert.throws(() => change(b, owner, split(0n, 100n, 1n, "a")), e => e instanceof DirectoryError && e.version === 3n);
-    assert.throws(() => change(b, owner, split(0n, 100n, 3n, "boundary")));
-    assert.throws(() => change(b, owner, { kind: "merge", lo: 0n, keep: "left", expect: 3n, op: "zero" }));
-    assert.doesNotThrow(() => create(owner, "edge/a", new Uint8Array(1024)));
+const HALF = 1n << 63n;
+const entry = (w: Writer, lo: bigint, hi: bigint, target: string, version: bigint) => w.u64(lo).u64(hi ? 1 : 0).u64(hi).bytes(toBytes(target)).u64(version).bytes(new Uint8Array([7]));
+test("the client sends each request and reads its answer", () => {
+    const map = () => entry(entry(new Writer().u64(2).u64(2), 0n, HALF, "edge/a", 2n), HALF, 0n, "edge/b", 2n).finish();
+    let sent = "";
+    let answer: { status: number; body: Uint8Array } = { status: 200, body: new Uint8Array() };
+    host((address, r) => {
+        assert.equal(address, "directory/map");
+        sent = `${r.path.split("/").at(-1)} ${hex(r.body)}`;
+        return { ...answer, headers: [] };
+    });
+    const c = new Client("directory/map"), asks = <T>(f: () => T, op: string, body: Writer): T => { const v = f(); assert.equal(sent, `${op} ${hex(body.finish())}`); return v; };
+    answer = { status: 200, body: map() };
+    const meta = new Uint8Array([7]), read = asks(() => c.entries(), "entries", new Writer());
+    assert.deepEqual(read, { version: 2n, entries: [{ lo: 0n, hi: HALF, target: "edge/a", version: 2n, meta }, { lo: HALF, hi: undefined, target: "edge/b", version: 2n, meta }] });
+    asks(() => c.create("edge/a", meta), "create", new Writer().bytes(toBytes("edge/a")).bytes(meta));
+    asks(() => c.change({ kind: "split", lo: 0n, at: HALF, target: "edge/b", meta, expect: 1n, op: "s" }), "split", new Writer().u64(0).u64(HALF).bytes(toBytes("edge/b")).bytes(meta).u64(1).bytes(toBytes("s")));
+    asks(() => c.change({ kind: "merge", lo: HALF, keep: "right", expect: 2n, op: "m" }), "merge", new Writer().u64(HALF).u64(1).u64(2).bytes(toBytes("m")));
+    answer = { status: 200, body: entry(new Writer().u64(2), HALF, 0n, "edge/b", 2n).finish() };
+    assert.deepEqual(asks(() => c.lookup(HALF + 1n), "lookup", new Writer().u64(HALF + 1n)), { entry: read.entries[1], version: 2n });
+    asks(() => c.transfer("t/app/o"), "transfer", new Writer().bytes(toBytes("t/app/o")));
+    asks(() => c.delete(3n), "delete", new Writer().u64(3));
+    // A 409 has the version that the map has; any other refusal its words.
+    answer = { status: 409, body: new Writer().u64(9).finish() };
+    assert.throws(() => c.delete(3n), e => e instanceof DirectoryError && e.status === 409 && e.version === 9n);
+    answer = { status: 403, body: toBytes("not the owner") };
+    assert.throws(() => c.entries(), e => e instanceof DirectoryError && e.status === 403 && e.detail === "not the owner");
+    // Nothing that is no target is sent.
+    sent = "";
+    for (const bad of ["edge", "/a", "edge/", "edge/a\n", "edge/" + "x".repeat(1024)])
+        assert.throws(() => c.create(bad), DirectoryError);
+    assert.throws(() => c.create("edge/a", new Uint8Array(1025)), DirectoryError);
+    assert.equal(sent, "");
+    // A map that does not cover everything once is refused.
+    for (const body of [new Writer().u64(1).u64(0), entry(new Writer().u64(2).u64(1), 0n, HALF, "edge/a", 2n), entry(new Writer().u64(2).u64(1), 1n, 0n, "edge/a", 2n), entry(new Writer().u64(1).u64(1), 0n, 0n, "edge/a", 2n)]) {
+        answer = { status: 200, body: body.finish() };
+        assert.throws(() => c.entries(), DirectoryError);
+    }
 });

@@ -105,7 +105,7 @@ export * as workflow from "./workflow-client";
 export * as db from "./db";
 /** The client of a map's directory (`new directory.Client("directory/m")`); see
  * ./directory-client.ts. */
-export * as directory from "./directory-front";
+export * as directory from "./directory";
 /** An operator's calls to a sharded map (`new shard.Admin("kv", "users")`); see
  * ./shard-client.ts. */
 export * as shard from "./shard";

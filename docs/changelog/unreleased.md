@@ -5,8 +5,8 @@
 ### Breaking changes
 
 What 0.20 and 0.21 deprecated is gone ([upgrading to 0.22](../deploy/upgrading-to-0.22.md)). **Components that you deployed
-run on as they are:** this is about code that you build again. A TypeScript build that calls one of these names stops and
-says what to deploy instead.
+run on as they are:** this is about code that you build again. TypeScript's type checker has none of these names. A
+build that calls one while the module loads stops, and says what to deploy instead.
 
 - **TypeScript: the classes behind a sharded map, a counting tree, a big room and a database.** Deploy the components of
   the release in their place; the data stays.
@@ -25,9 +25,10 @@ says what to deploy instead.
     shard.Operator(class, map)` has all of it,** through `map-operator.wasm`. It also repairs shards that are still
     TypeScript's.
   - Trees: `aggregate.define`, `init`, `handle` and `alarm`.
-  - Rooms: `broadcast.define`, `definePusher`, `defineRelay`, `Core`, `serve`, `Round`, `local`, `Pulled`, `Source`,
-    `errorMessage`, `ROW_COST`, `IDLE_EXPIRY`, `JSON_PAGE`, `JSON_ROWS`, `JSON_BYTES` and `ScaleOptions`. **`broadcast.defineEdge` stays until 0.23,** under
-    the released room and pusher ([#1119](https://github.com/WasmKeep/wasmkeep/issues/1119)).
+  - Rooms: `broadcast.define`, `definePusher`, `defineEdge`, `defineRelay`, `Core`, `serve`, `Round`, `local`, `Pulled`, `Source`,
+    `errorMessage`, `ROW_COST`, `IDLE_EXPIRY`, `JSON_PAGE`, `JSON_ROWS`, `JSON_BYTES` and `ScaleOptions`.
+    An edge of your own that closed one user's connections: `room.Client` has `disconnect` for that
+    ([#1119](https://github.com/WasmKeep/wasmkeep/issues/1119)).
   - Databases: `db.define`, `handle`, `migrate`, `MigrationError`, `controlsTransaction`, `DEFAULT_LIMITS` and `Limits`.
   - And the types that only these took or gave: `aggregate.DefineOptions`; `broadcast.RoomOptions`, `PusherOptions`, `Store`,
     `Pull`, `Raw` and `Row`; `db.HandlerOptions`; `kv.MappedOptions` and `KeyOp`; `shard.Action`, `Adopt`, `ChangeRow`,
@@ -50,8 +51,8 @@ says what to deploy instead.
 
 ### Changed
 
-- **A node's heartbeat says fewer words.** The 25 that only a node of 0.19 of the same app read are gone. `multi-app` stays until
-  0.23, for a process of 0.19 that serves several apps under the same prefix. Nothing to do.
+- **A node's heartbeat says fewer words.** The 25 that only a node of 0.19 of the same app read are gone. `multi-app` stays, for
+  a process of 0.19 that serves several apps under the same prefix; it goes in a later version. Nothing to do.
 
 ### Fixed
 

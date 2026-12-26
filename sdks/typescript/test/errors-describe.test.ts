@@ -2,7 +2,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { describeError } from "../src/errors";
-import { errorMessage } from "../src/broadcast-core";
 class ComponentError extends Error {
     constructor(readonly payload: unknown) { super(`${String(payload)} (see error.payload)`); }
 }
@@ -11,7 +10,6 @@ test("a WIT error value shows its fields, not [object Object]", () => {
     assert(/"tag":"closed"/.test(closed), closed);
     assert(!/object Object/.test(closed), closed);
     assert(/not durable.*"n":"1"/.test(describeError(new ComponentError({ kind: "internal", message: "not durable: still uploading", n: 1n }))));
-    assert.equal(errorMessage(new ComponentError({ kind: "internal", message: "not durable: still uploading" })), "not durable: still uploading");
     assert.equal(describeError({ kind: "x" }), '{"kind":"x"}');
     assert.equal(describeError(new TypeError("bad")), "TypeError: bad");
     assert.equal(describeError("refused"), "refused");

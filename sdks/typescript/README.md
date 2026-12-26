@@ -709,10 +709,6 @@ it has.
 Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
 `directory.wasm`
 ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.21.1/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
-**An edge of your own** is `broadcast.defineEdge()`, under the release's `room`, `pusher` and `relay`: for what
-its edge cannot do yet, such as closing one user's connections
-([#1119](https://github.com/WasmKeep/wasmkeep/issues/1119)). It is deprecated and goes in 0.23.
-
 A stateless front imports `broadcast` from `@wasmkeep/sdk/front` and uses
 `new broadcast.Client("room/name")`. It authorizes HTTP publishes and
 `GET /history?after=e.n` requests before calling `publish` or `history`.

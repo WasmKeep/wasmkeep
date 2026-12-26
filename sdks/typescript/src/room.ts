@@ -2,4 +2,4 @@
  * publish into the room, read its history, and hand a browser's socket to its
  * edge from a front. The room's classes are in `broadcast`. */
 export { Client, historyJSON, join, pusherOf } from "./broadcast-client";
-export type { Epoch, History, Message, Position, Publish } from "./broadcast-core";
+export type { Epoch, History, Message, Position, Publish } from "./room-types";

@@ -162,6 +162,8 @@ struct Lossy<'a, 'b> {
     core: &'a mut Room<'b>,
     random: &'a RefCell<Random>,
     lost: f64,
+    /// How many were asked for.
+    pulls: usize,
 }
 impl Source for Lossy<'_, '_> {
     fn pull(
@@ -171,6 +173,7 @@ impl Source for Lossy<'_, '_> {
         idle: bool,
         now: u64,
     ) -> Result<Pull, String> {
+        self.pulls += 1;
         if self.random.borrow_mut().next() < self.lost {
             return Err("timeout".into());
         }
@@ -214,6 +217,7 @@ fn model(seed: u32, relays: bool) -> Counts {
             core,
             random: &random,
             lost: if faults { 0.15 } else { 0.0 },
+            pulls: 0,
         };
         round
             .run_over(&mut source, now, &mut |requests| {
@@ -500,6 +504,32 @@ fn a_rounds_work_is_bounded_whatever_the_edges_lag() {
             assert!(work <= ROUND_WORK, "round {i}: {work}, {read} rows read");
             assert_eq!(result.next, Some(i * 20 + 20));
         }
+    }
+}
+/// Each pull is a call to the room, and they are made one after the other.
+#[test]
+fn a_round_pulls_for_16_positions_at_most() {
+    let db = RefCell::new(Db::new());
+    let mut core = room(&db);
+    fill(&db, 1..=40, 1, 1);
+    let edges: Vec<_> = (0..40).map(|i| format!("edge/e{i:03}")).collect();
+    let mut round = round(&edges, &[]);
+    let random = RefCell::new(Random(1));
+    for now in [0, 20, 40, 60] {
+        let mut source = Lossy {
+            core: &mut core,
+            random: &random,
+            lost: 0.0,
+            pulls: 0,
+        };
+        let result = round
+            .run_over(&mut source, now, &mut |requests| {
+                let stays = |(name, _): &(String, Request)| ok(acknowledged(1, number(name), 1, 0));
+                requests.iter().map(stays).collect()
+            })
+            .unwrap();
+        assert!((1..=MAX_PULLS).contains(&source.pulls), "{}", source.pulls);
+        assert_eq!(result.next, Some(now + 20));
     }
 }
 #[test]

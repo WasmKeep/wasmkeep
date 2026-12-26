@@ -142,8 +142,7 @@ fn r4_hysteresis_and_pair_thresholds() {
     c[0].sockets = Some(7);
     assert_eq!(scale_decision(&c, 10, 60001, None, None), None);
 }
-/// ADR 0040, section 7 (amendment of 2026-12-14), with the TypeScript
-/// SDK's same case (`room-scale.test.ts`): an empty edge between two
+/// ADR 0040, section 7 (amendment of 2026-12-14): an empty edge between two
 /// neighbours drains into the one that held fewer, and one socket in
 /// any quarter of its window keeps it.
 #[test]
@@ -180,8 +179,7 @@ fn r4_an_empty_edge_merges_into_the_lower_neighbour_and_one_count_holds_it() {
     let h = [Some(5), held, Some(3)];
     assert_eq!(decision(&c, Some(&h), 10, 60000, None, None, 60000), None);
 }
-/// ADR 0040, section 7 (amendment of 2026-11-28), with the TypeScript
-/// SDK's same case (`room-scale.test.ts`).
+/// ADR 0040, section 7 (amendment of 2026-11-28).
 #[test]
 fn r4_merge_waits_for_a_held_low_window_and_a_minute_after_a_merge() {
     let child = |lo: u64, hi: Option<u64>, n: u64| ScaleChild {

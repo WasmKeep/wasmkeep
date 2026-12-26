@@ -498,9 +498,8 @@ your front again.
 
 ### From TypeScript's own classes
 
-`broadcast.define`, `definePusher` and `defineRelay` went in 0.22; those that are deployed run on. `defineEdge` stays
-until 0.23, for an edge that does what the release's cannot do yet, such as closing one user's connections
-([#1119](https://github.com/WasmKeep/wasmkeep/issues/1119)): it works under the released pusher and relays.
+`broadcast.define`, `definePusher`, `defineEdge` and `defineRelay` went in 0.22; those that are deployed run on, the
+edges also under the released room, pusher and relays.
 
 **Your classes must have been built with 0.20.1 or later.** If they were not, build them with 0.21, the last SDK that has
 them, and deploy them first. Then give the four classes `big-room.wasm`,

@@ -1569,12 +1569,12 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
 | `kv::MappedShard` | not planned | not planned | not planned | not planned | not planned |
-| `directory::Directory` | `directory.define` | not planned | not planned | not planned | not planned |
+| `directory::Directory` | not planned | not planned | not planned | not planned | not planned |
 | `aggregate::Node` | not planned | not planned | not planned | not planned | not planned |
-| `broadcast::Room` | `broadcast.define` | not planned | not planned | not planned | not planned |
-| `broadcast::EdgeActor` | `broadcast.defineEdge` | not planned | not planned | not planned | not planned |
-| `broadcast::RelayActor` | `broadcast.defineRelay` | not planned | not planned | not planned | not planned |
-| `broadcast::pusher::handler` | `broadcast.definePusher` | not planned | not planned | not planned | not planned |
+| `broadcast::Room` | not planned | not planned | not planned | not planned | not planned |
+| `broadcast::EdgeActor` | not planned | not planned | not planned | not planned | not planned |
+| `broadcast::RelayActor` | not planned | not planned | not planned | not planned | not planned |
+| `broadcast::pusher::handler` | not planned | not planned | not planned | not planned | not planned |
 | `db::handle` | not planned | not planned | not planned | not planned | not planned |
 | `db::migrate` | not planned | not planned | not planned | not planned | not planned |
 | `kv::Shard` | not planned | not planned | not planned | not planned | not planned |
@@ -1600,7 +1600,6 @@ Every other name on this page is the same word in every SDK, and CI holds it to 
 | `export_front!` | C | the hook itself: a front defines it alone, and is built with -DWK_FRONT |
 | `export_front!` | Zig | a function that is called, as `wk.actor` is: Zig has no macros |
 | `export_front!` | Python | a class, as `Actor` is, whose `exports` the module exports |
-| `broadcast::pusher::handler` | TypeScript | `define` makes a class of actors, and Rust's delegates to a handler |
 | `db::Client::migrations` | TypeScript | an option of the constructor: `new db.Client(address, { migrations })` |
 | `db::Client::migrations` | Python | an option of the constructor: `db.Client(address, migrations=[...])` |
 | `db::Client::migrations` | C | fields of the client: `.migrations` and `.migration_count` |
@@ -1615,7 +1614,7 @@ Each row above that says so, and the shared test vectors that an SDK does not re
 | | What |
 | --- | --- |
 | not planned | a map is checked and repaired by its operator, a component of the release, in Rust; the SDKs call it |
-| not planned | the classes that serve a pattern are in Rust and TypeScript: the others have their clients. A release has those of a map, a counting tree, a big room and a database ready to deploy |
+| not planned | the classes that serve a pattern are in Rust, and each release has those of a map, a counting tree, a big room and a database ready to deploy: the SDKs have their clients |
 | not planned | the classes of a key-value store and a queue are in Rust, and each release has them ready to deploy (`kv.wasm`, `queue.wasm`) |
 | if somebody asks | Python and Go: clients made from a contract, whose requests and answers have types |
 | not planned | C and Zig: clients made from a contract. Read an answer with a JSON library in C, and with `std.json` into a struct of your own in Zig |

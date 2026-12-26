@@ -11,7 +11,6 @@ import { decodeListing, decodeMapEntry, mappedGet, mappedPut, mappedDelete } fro
 import { KvError } from '../src/kv';
 const vectors = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/shard/${name}-vectors.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
 const unhex = (v: string) => Uint8Array.from(v.match(/../g) ?? [], b => parseInt(b, 16));
-const hp = (v: string) => BigInt('0x' + v);
 const hx = (n: bigint) => n.toString(16).padStart(16, '0');
 /** A map of one shard, and `cuts` more. */
 function mapOf(cuts = 0): Map {

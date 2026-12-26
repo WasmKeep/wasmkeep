@@ -1,6 +1,7 @@
+import { gone } from "./gone";
 import { Reader, Writer } from "./wire";
 import { call, callKnown, oneOfMany } from "./call";
-import type { Position, Publish, History, Message } from "./broadcast-core";
+import type { Position, Publish, History, Message } from "./room-types";
 import { historyJSON } from "./room-history";
 const PREFIX = "/wasmkeep-room/v1/", enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function number(r: Reader): bigint {
@@ -193,11 +194,8 @@ function named(client: string) {
     if (client === '')
         throw Error('a client needs a name to join');
 }
-/** @deprecated It is `new Client(room).join(directory, client, after)`, as in every
- * SDK; this name goes in 0.22. */
-export function join(room: string, directory: string, client: string, after?: Position, pusher = pusherOf(room)) {
-    return new Client(room, pusher).join(directory, client, after);
-}
+/** Went in 0.22: it is `new Client(room).join(directory, client, after)`, as in every SDK. */
+export const join = gone("room.join", "0.22", "write `new room.Client(room).join(directory, client, after)`, as in every SDK");
 /** The answer that hands `client`'s socket to `target`, the edge of its point. */
 export function joined(client: string, target: string, after?: Position) {
     named(client);

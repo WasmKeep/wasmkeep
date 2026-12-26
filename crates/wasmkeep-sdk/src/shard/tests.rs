@@ -2105,8 +2105,7 @@ fn a_repair_step_round_trips_through_its_call() {
 }
 
 /// ADR 0049, amendment of 2026-12-18, A3: the policy's decision, its
-/// counts and the middle of a shard's bytes, from `policy-vectors.txt`
-/// (shared with the TypeScript SDK).
+/// counts and the middle of a shard's bytes, from `policy-vectors.txt`.
 #[cfg(feature = "actor")]
 #[test]
 fn policy_vectors() {

@@ -1,5 +1,4 @@
-// A big room's classes in TypeScript, deprecated in 0.21: a release has them in Rust.
-// One component for all four; the class says which it is.
+// A big room's four classes in one component; the class says which it is.
 import { actors, broadcast, defineActor, storage, type ActorDefinition } from "@wasmkeep/sdk";
 
 const pusher = broadcast.definePusher({ scaling: { directory: "directory/bg:lobby", edgeClass: "edge", relayClass: "relay", capacity: 150 } });

@@ -7,7 +7,7 @@ import { install as host } from "./host-stub";
 import { leafFor, AggregateError, decodeReadReply, decodeListReply, decodeStats, outcome, signedBits, type Total } from "../src/aggregate-state";
 import { point, type Map as DirMap } from "../src/directory-state";
 import * as aggregate from "../src/aggregate";
-import { Reader, Writer, hex, toBytes } from "../src/wire";
+import { Reader, hex, toBytes } from "../src/wire";
 
 const vectors = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/aggregate/${name}`, "utf8").split("\n").filter(l => l !== "" && !l.startsWith("#"));
 const unhex = (s: string) => Uint8Array.from(s.match(/../g) ?? [], b => parseInt(b, 16));

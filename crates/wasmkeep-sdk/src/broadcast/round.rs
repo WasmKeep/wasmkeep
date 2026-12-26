@@ -923,7 +923,7 @@ mod work_tests {
     }
 }
 /// ADR 0040, section 7, amendments of 2026-11-28: the windows the round
-/// keeps, with the TypeScript SDK's same cases (`room-scale.test.ts`).
+/// keeps.
 #[cfg(test)]
 mod window_tests {
     #![allow(clippy::unwrap_used)]

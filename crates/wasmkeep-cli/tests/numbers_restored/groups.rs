@@ -251,7 +251,7 @@ async fn a_room_reaches_everybody_after_a_backup_of_the_app_taken_while_it_split
     assert!(edges.split(',').count() > 2, "{edges}");
 }
 
-/// The TypeScript SDK's own room, pusher, edges and directory.
+/// The room, pusher and edges of the last TypeScript SDK that has them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_typescript_room_reaches_everybody_after_one_of_its_parts_was_put_back() {
     let Some((classes, front)) = typescript_rooms() else {
@@ -284,10 +284,10 @@ fn classes(of_the_room: &std::path::Path) -> Classes {
     own.into_iter().chain([("directory", directory)]).collect()
 }
 
-/// TypeScript's classes, and the example's front.
+/// The classes of the last TypeScript SDK that has them, and the example's front.
 fn typescript_rooms() -> Option<(Classes, PathBuf)> {
     let front = repository("examples/ts-big-room/front.wasm");
-    let room = repository("crates/wasmkeep-server/tests/guests/ts-fetch/big_room.wasm");
+    let room = repository("crates/wasmkeep-server/tests/guests/ts-released/big-room-0.21.0.wasm");
     let there = skips::is_built(&front) && skips::is_built(&room);
     (there && skips::language(node(), "node")).then(|| (classes(&room), front))
 }

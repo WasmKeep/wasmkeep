@@ -148,10 +148,13 @@ for (const [code, name, component, engine] of [
   ["class extends kv.KvStore {}, new kv.KvStore()", "`kv.KvStore`", "sharded-kv.wasm", "quickjs"],
   ["aggregate.define()", "`aggregate.define`", "tree.wasm", "quickjs"],
   ["db.define({ migrations: [] })", "`db.define`", "db.wasm", "quickjs"],
+  ["directory.define()", "`directory.define`", "directory.wasm", "quickjs"],
+  ["broadcast.definePusher({ edges: [] })", "`broadcast.define`, `definePusher`", "big-room.wasm", "quickjs"],
+  ["broadcast.defineEdge()", "`defineEdge`", "big-room.wasm", "quickjs"],
   ["{ alarm: shard.onAlarm() }", "`shard.onAlarm`", "sharded-kv.wasm", "quickjs"],
 ] as const) {
   test(`${code} on ${engine}: the build says what to deploy instead`, () => {
-    const said = refused({ code: `import { aggregate, db, kv, shard } from ${JSON.stringify(join(sdk, "src", "index.ts"))};\nexport default (${code});\n` }, "--engine", engine);
+    const said = refused({ code: `import { aggregate, broadcast, db, directory, kv, shard } from ${JSON.stringify(join(sdk, "src", "index.ts"))};\nexport default (${code});\n` }, "--engine", engine);
     for (const word of [name, " went in 0.22: ", component]) assert(said.includes(word), said);
   });
 }
