@@ -9,7 +9,7 @@ use wasmkeep_cluster::membership::{self, NodeInfo};
 use wasmkeep_cluster::node_lease::NodeState;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::StateRoot;
-use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried};
+use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, Terms};
 
 use super::wire;
 
@@ -215,18 +215,22 @@ impl Asked<'_> {
         until: Instant,
     ) -> anyhow::Result<Answers> {
         let key = asks::key(self.root, &control::new_ordered_request_id());
+        let terms = Terms {
+            deploy,
+            within_ms: u64::try_from(CLAIM_WITHIN.as_millis())?,
+        };
         let call = match call {
             None => None,
             // Before anything is written.
             Some(call) => {
-                let carried = self.asker.carry(&key, call).await;
+                let carried = self.asker.carry(&key, call, terms).await;
                 Some(carried.map_err(anyhow::Error::msg)?)
             }
         };
         let ask = Ask {
             run: self.run.clone(),
             deploy,
-            within_ms: u64::try_from(CLAIM_WITHIN.as_millis())?,
+            within_ms: terms.within_ms,
             held: held.to_vec(),
             call,
         };

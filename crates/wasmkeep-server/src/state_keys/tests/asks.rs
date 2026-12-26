@@ -2,13 +2,20 @@
 
 use wasmkeep_cluster::state_root::StateRoot;
 
-use super::commands::{all, forbidding, put_at};
+use super::commands::{all, forbidding, meanwhile, put_at};
 use super::*;
-use crate::asks::{Answer, Ask, Asker, Call, Called, Carried, Carries, carries, key, open_called};
+use crate::asks::{
+    Answer, Ask, Asker, Call, Called, Carried, Carries, Terms, carries, key, open_called,
+};
 use crate::sealed::{ObjectName, SealedError, seal};
 
 const ID: &str = "0123456789abcdef";
 const ROW: &str = "alice@example.org";
+
+const TERMS: Terms = Terms {
+    deploy: 7,
+    within_ms: 5,
+};
 
 fn root() -> StateRoot {
     StateRoot::new("prod", "acme", "shop")
@@ -48,7 +55,7 @@ async fn what_an_encrypted_apps_maps_are_asked_is_encrypted() {
     let (app, keys) = encrypted().await;
     let at = key(&root(), ID);
     let asker = asker(&app, &keys);
-    let carried = asker.carry(&at, call()).await.unwrap();
+    let carried = asker.carry(&at, call(), TERMS).await.unwrap();
     let ask = Ask {
         run: "r".into(),
         deploy: 7,
@@ -135,7 +142,7 @@ async fn an_answer_is_taken_as_the_request_went() {
     let (app, keys) = encrypted().await;
     let at = key(&root(), ID);
     let asker = asker(&app, &keys);
-    let sealed = asker.carry(&at, call()).await.unwrap();
+    let sealed = asker.carry(&at, call(), TERMS).await.unwrap();
     let plain = Carried::Plain(call());
     let good = || Called::Answered(200, b"clean".to_vec());
     let told = Called::Failed("run it again".into());
@@ -154,7 +161,7 @@ async fn a_command_that_does_not_know_asks_nothing() {
     let (app, keys) = encrypted().await;
     let before = all(&app).await;
     let refused = async |asker: Asker, says: &str| {
-        let refused = asker.carry(&at, call()).await.unwrap_err();
+        let refused = asker.carry(&at, call(), TERMS).await.unwrap_err();
         for part in [says, "othing is asked"] {
             assert!(refused.contains(part), "{part}: {refused}");
         }
@@ -167,7 +174,7 @@ async fn a_command_that_does_not_know_asks_nothing() {
         match forbidden.0 {
             "GET" => refused(asker, "permission").await,
             // It is there, and says it.
-            _ => drop(asker.carry(&at, call()).await.unwrap()),
+            _ => drop(asker.carry(&at, call(), TERMS).await.unwrap()),
         }
     }
     assert_eq!(all(&app).await, before);
@@ -178,15 +185,80 @@ async fn a_command_that_does_not_know_asks_nothing() {
     }
     refused(asker(&app, &keys), "by its upgrade floor").await;
 
+    // Marked, with a line that says otherwise: it is being encrypted, or an older line was
+    // put back.
+    let (_, app) = new_app();
+    app.first(&keys).await.unwrap();
+    app.mark().await.unwrap();
+    refused(asker(&app, &keys), "is being encrypted").await;
+
     // One that never was encrypted is asked as before.
     let (_, app) = new_app();
     for keys in [&keys[..], &[]] {
-        let carried = asker(&app, keys).carry(&at, call()).await;
+        let carried = asker(&app, keys).carry(&at, call(), TERMS).await;
         assert_eq!(carried, Ok(Carried::Plain(call())));
     }
     // With the credentials refused it is not known.
     let store = forbidding(&app, ("GET", "prod/formats/acme/shop/state-keys")).await;
     refused(Asker::new(&store, &root(), Vec::new()), "is not known").await;
+}
+
+/// The line goes away, or an older one is put back, between any two requests of the command:
+/// it never takes the app for one that is not encrypted.
+#[tokio::test]
+async fn a_line_that_changes_while_it_is_read_lets_nothing_out() {
+    let at = key(&root(), ID);
+    let (_, plain) = new_app();
+    let keys = two_keys();
+    plain.first(&keys).await.unwrap();
+    let older = body_of(&plain, CURRENT).await.unwrap();
+    let (app, _) = encrypted().await;
+    for older in [None, Some(older)] {
+        for nth in 0..12 {
+            let store = meanwhile(&app, nth, app.path(CURRENT), older.clone()).await;
+            let asker = Asker::new(&store, &root(), keys.to_vec());
+            let carried = asker.carry(&at, call(), TERMS).await;
+            let plain = matches!(carried, Ok(Carried::Plain(_)));
+            assert!(!plain, "at request {nth}: {carried:?}");
+        }
+    }
+}
+
+/// The time in an id is when it was made: what is put back later has another date.
+#[test]
+fn a_request_is_of_the_time_that_its_id_says() {
+    let made = 0x0012_3456_789a_u64;
+    let at = key(&root(), &format!("{made:011x}bcdef"));
+    let ttl = crate::asks::TTL_MS;
+    for (dated, of_then) in [
+        (made, true),
+        (made + ttl, true),
+        (made - ttl, true),
+        (made + ttl + 1, false),
+        (made - ttl - 1, false),
+    ] {
+        assert_eq!(crate::asks::is_of_its_time(&at, dated), of_then, "{dated}");
+    }
+    assert!(!crate::asks::is_of_its_time("control/asks/a/b/short", 0));
+}
+
+/// What is left of a command that was cut off is named by `state status`, once the app takes
+/// it no more.
+#[tokio::test]
+async fn a_status_names_what_maps_were_asked_and_the_app_takes_no_more() {
+    let (app, keys) = encrypted().await;
+    let plain = r#"{"call":{"map":"m","op":"check","body":""}}"#;
+    let there = put_ask(&app, ID, plain.as_bytes()).await;
+    let now = crate::alarm::now_ms();
+    let names = async |app: &StateKeys| {
+        let report = app.report(&keys, None, now).await.unwrap();
+        assert_eq!(report.problems, Vec::<String>::new());
+        report.to_do.iter().any(|one| one.contains(&there))
+    };
+    assert!(!names(&app).await, "it still takes both");
+    let (sealed, only) = (current(0, 0, Use::Sealed), current(0, 0, Use::SealedOnly));
+    app.advance(&keys, sealed, only).await.unwrap();
+    assert!(names(&app).await);
 }
 
 /// What each object of the folder has, for whoever ends a conversion or a rotation.
@@ -211,6 +283,11 @@ fn what_an_ask_carries_is_seen_without_a_key() {
             Carries::InTheClear,
         ),
         (r#"{"call":{"sealed":"00"}}"#, Carries::Unknown),
+        // What stands beside a call says nothing of it.
+        (
+            r#"{"call":{"map":"m","op":"check","body":""},"sealed":"00"}"#,
+            Carries::InTheClear,
+        ),
         ("not json", Carries::Unknown),
     ] {
         assert_eq!(carries(body.as_bytes()), has, "{body}");

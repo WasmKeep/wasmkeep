@@ -800,6 +800,15 @@ impl Cluster {
         Ok(crate::asks::in_time(key, within_ms, &listed).unwrap_or(false))
     }
 
+    /// When the bucket has the request `key` from; `None`: it is gone.
+    pub(crate) async fn asked_at(&self, key: &str) -> Result<Option<u64>, String> {
+        use control::Keys as _;
+        let folder = crate::asks::folder(&self.root);
+        let listed = self.bounded_control().list_keys(&folder).await;
+        let listed = listed.map_err(|e| e.to_string())?;
+        Ok(listed.into_iter().find(|(k, _)| k == key).map(|(_, at)| at))
+    }
+
     /// What this node's answer to the request `key` is sealed as.
     pub(crate) fn answer_name(&self, key: &str) -> crate::sealed::ObjectName {
         let id = crate::asks::id_of(key);

@@ -854,7 +854,13 @@ impl Sealing {
             .await;
         let floor = match &found {
             Err(StateKeyError::Bucket(NoAnswer::Failed(why))) => return Err(why.clone()),
-            Err(StateKeyError::Bucket(_)) | Ok(None) => self.floor(found.is_ok()).await,
+            Err(StateKeyError::Bucket(_)) => self.floor().await,
+            // The mark that this node read at its start: every line that says `sealed` comes
+            // after it, and this one is read after it too.
+            Ok(None) => Ok(self.marked().then_some(Marked::Sealed)),
+            Ok(Some((line, _))) if line.used == Use::Unused => {
+                Ok(self.marked().then_some(Marked::Sealed))
+            }
             _ => Ok(None),
         };
         let floor = floor.map_err(|e| e.to_string())?;
@@ -872,6 +878,19 @@ impl Sealing {
             }
         };
         let (line, key) = self.found(found);
+        // Which of the two "no line" is: only where it matters.
+        let line = match line {
+            Found::Absent if floor.is_some() => {
+                let glance = within(self.attempt, 1, self.keys.glance()).await;
+                match glance.map_err(|e| e.to_string())? {
+                    Glance::Absent => Found::Absent,
+                    Glance::NoKey => Found::NoKey,
+                    // It came since: the next read has it whole.
+                    Glance::Stands(_) => return Err("it changed meanwhile".into()),
+                }
+            }
+            line => line,
+        };
         let answer = Answer {
             line,
             floor,
@@ -919,15 +938,8 @@ impl Sealing {
         Err(why)
     }
 
-    /// What the app's upgrade floor says of an app that has no line (`absent`), or
-    /// whose line may not be read. `None`: nothing against the first.
-    async fn floor(&self, absent: bool) -> Result<Option<Marked>, StateKeyError> {
-        if absent {
-            // The mark comes after `none`, which a command that died leaves.
-            let gone = self.marked()
-                && within(self.attempt, 1, self.keys.glance()).await? == Glance::Absent;
-            return Ok(gone.then_some(Marked::Sealed));
-        }
+    /// What the app's upgrade floor says of an app whose line may not be read.
+    async fn floor(&self) -> Result<Option<Marked>, StateKeyError> {
         if self.marked() {
             return Ok(Some(Marked::Sealed));
         }
@@ -983,6 +995,7 @@ impl Sealing {
         let (word, why) = match reason {
             Reason::WentBack { line, seen, by } => ("went-back", self.behind(*line, *seen, by)),
             Reason::KeysGone => ("keys-gone", self.gone()),
+            Reason::HalfWay => (wasmkeep_cluster::sealed_state::HALF_WAY, self.half_way()),
             Reason::Denied { why, by } => {
                 let says = match by {
                     Told::Nobody => String::new(),
@@ -1084,6 +1097,20 @@ impl Sealing {
              backup or from versions the bucket kept (a rule that expires objects there must \
              go), or finish the copy if the bucket is being copied. This node looks again \
              every few seconds, and goes on by itself",
+            self.app, self.folder
+        )
+    }
+
+    /// The floor says that the app is encrypted, or was about to be, and the line that it is
+    /// not.
+    fn half_way(&self) -> String {
+        format!(
+            "{} is not served: its upgrade floor says that it is encrypted in the bucket, or was \
+             about to be, and its {}current says that it is not. Either `wasmkeep state seal` was \
+             stopped between the two: run it again, it goes on from there. Or an older one was \
+             put back: bring the later one back, from a backup or from versions the bucket kept. \
+             This node looks again every few seconds, and goes on by itself. Nothing of the app \
+             runs here meanwhile, or plain history might be written into an encrypted app",
             self.app, self.folder
         )
     }

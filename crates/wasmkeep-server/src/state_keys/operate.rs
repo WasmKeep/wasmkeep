@@ -162,9 +162,9 @@ pub enum OperateError {
     /// app's floor was marked.
     #[error(
         "{why}. The app is not encrypted, and is served as before. But {floor} says now that it \
-         may be, and that stays: a node that may not read the app's state-keys/ refuses the app \
-         from now on, and no other node does; a `wasmkeep` too old to know of it backs the app \
-         up no more. Put right what is named above and run `wasmkeep state seal` again: it goes \
+         may be, and that stays. A node that runs goes on. One that starts refuses the app if it \
+         may not read the app's state-keys/, or if no other live node sees what it reads there; a \
+         `wasmkeep` too old to know of it backs the app up no more. Put right what is named above and run `wasmkeep state seal` again: it goes \
          on from there"
     )]
     Marked {
@@ -181,6 +181,19 @@ pub enum OperateError {
          a backup or from a version the bucket kept. Nothing written"
     )]
     KeysLost(String),
+    /// Its line says that it is not encrypted, and its history that it is.
+    #[error(
+        "state-keys/current says `{}`, that the app is not encrypted, and its history holds an \
+         encrypted object: {object}. An older line was put back. `wasmkeep state seal \
+         --rewrite-current` writes the later one again. Nothing written",
+        .line.shown()
+    )]
+    PutBack {
+        /// The line.
+        line: Current,
+        /// One of them.
+        object: String,
+    },
     /// The app's secrets key is being changed, and not every one was given.
     #[error(
         "the app's data key is also wrapped under secrets key {}, which was not given: a node or \
@@ -546,10 +559,23 @@ impl Operator {
         let line = self.keys.current().await?;
         self.check_nodes(secrets, line).await?;
         self.check_recorded_head().await?;
-        if line.is_none() {
-            let history = self.keys.history(Some(SAMPLE)).await?;
+        // An app that is marked was encrypted, unless this command was stopped the last time.
+        let marked =
+            self.keys.marked().await? == wasmkeep_cluster::sealed_state::standing::Marked::Sealed;
+        if line.is_none() || marked {
+            // One that was says so in its history: everything since is sealed. Then this
+            // would seal it under a number that it used before. All of it is looked at, but
+            // for an app that nothing says it of.
+            let some = (!marked).then_some(SAMPLE);
+            let history = self.keys.history(some).await?;
             if let Some(under) = history.sealed.into_values().next() {
-                return Err(OperateError::KeysLost(under.example));
+                return Err(match line {
+                    None => OperateError::KeysLost(under.example),
+                    Some(line) => OperateError::PutBack {
+                        line,
+                        object: under.example,
+                    },
+                });
             }
         }
         self.keys.first(secrets).await?;
@@ -694,7 +720,10 @@ impl Operator {
             Standing::Line {
                 line,
                 unchecked: None,
-            } if seen.is_none_or(|seen| !line.is_behind(&seen)) => {
+            } if seen.is_none_or(|seen| !line.is_behind(&seen))
+                // One that says "not encrypted" over encrypted history was put back.
+                && (line.used > Use::Unused || history.sealed.is_empty()) =>
+            {
                 return Err(OperateError::LineIsRight(*line));
             }
             Standing::NoKeys => {

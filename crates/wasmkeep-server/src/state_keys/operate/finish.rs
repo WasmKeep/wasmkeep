@@ -306,6 +306,7 @@ impl Operator {
             }
             self.check_no_ask(to).await?;
             self.keys.advance(secrets, line, to).await?;
+            self.sweep_asks(to).await;
             return Ok(Finished {
                 current: to,
                 already: false,
@@ -454,48 +455,37 @@ impl Operator {
     /// of rows in it and that the line `to` refuses ([`crate::asks`]). What is too old for
     /// anybody goes: a node deletes it too, but only when it looks.
     async fn check_no_ask(&self, to: Current) -> Result<(), OperateError> {
-        use crate::asks::{Carries, TTL_MS, carries, folder};
-        let failed = |doing| bucket(doing, "control/asks/");
-        let at = StorePath::from(self.full_root().whole(&folder(&self.full_root())));
-        let listed = self.store.list(Some(&at)).try_collect::<Vec<_>>().await;
-        let listed = listed.map_err(failed("list"))?;
-        if listed.is_empty() {
+        let (refused, old) = self.asks(to).await?;
+        for at in old {
+            self.deletes_ask(&at).await?;
+        }
+        if refused.is_empty() {
             return Ok(());
         }
+        let refused = refused.iter().map(ToString::to_string).collect();
+        Err(OperateError::Asked(refused))
+    }
+
+    async fn asks(&self, to: Current) -> Result<(Vec<StorePath>, Vec<StorePath>), OperateError> {
         let now = self.bucket_now().await?;
-        let mut there = Vec::new();
-        for meta in listed {
-            let modified = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
-            if now.saturating_sub(modified) > TTL_MS {
-                self.store
-                    .delete(&meta.location)
-                    .await
-                    .map_err(failed("delete"))?;
-                continue;
-            }
-            // The claim of a node has its name in it, and no more.
-            if meta.location.as_ref().ends_with("=claim") {
-                continue;
-            }
-            let body = match self.store.get(&meta.location).await {
-                Ok(found) => found.bytes().await.map_err(failed("read"))?,
-                Err(object_store::Error::NotFound { .. }) => continue,
-                Err(e) => return Err(failed("read")(e).into()),
-            };
-            let taken = match carries(&body) {
-                Carries::Nothing => true,
-                Carries::InTheClear => to.takes(None),
-                Carries::Under(number) => to.takes(Some(number)),
-                Carries::Unknown => false,
-            };
-            if !taken {
-                there.push(meta.location.to_string());
-            }
+        let found = crate::asks::refused_by(self.store.as_ref(), &self.full_root(), to, now).await;
+        found.map_err(|e| bucket("read", "control/asks/")(e).into())
+    }
+
+    async fn deletes_ask(&self, at: &StorePath) -> Result<(), OperateError> {
+        let gone = self.store.delete(at).await;
+        gone.map_err(|e| bucket("delete", at.as_ref())(e).into())
+    }
+
+    /// Takes away what came between the last look and the line that refuses it. No node acts
+    /// on it any more. The change is made: whatever goes wrong here, `state status` names it.
+    async fn sweep_asks(&self, to: Current) {
+        let Ok((refused, _)) = self.asks(to).await else {
+            return;
+        };
+        for at in refused {
+            let _ = self.deletes_ask(&at).await;
         }
-        if there.is_empty() {
-            return Ok(());
-        }
-        Err(OperateError::Asked(there))
     }
 
     /// Reads the first bytes of the whole history, and finds what the line `to` refuses.

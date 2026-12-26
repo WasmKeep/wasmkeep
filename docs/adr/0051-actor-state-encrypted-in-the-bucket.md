@@ -1492,14 +1492,22 @@ are sealed.
   each call: denied is not absent, a floor that says `state-sealed` without a line is not
   either, and without the secrets key it writes nothing. A plain answer to a sealed request is
   not believed, but for why there is none.
+- **Not once more:** the deploy that the request is for, and how long it holds, are inside
+  too, and must be those outside. Its id begins with the time at which it was made, and a node
+  makes no call for a request that the bucket dates more than ten minutes from it: one that
+  was put back.
+- **The answer** is sealed under the key that was in use before the call, so that none is made
+  whose answer cannot be sealed.
 - **Under a retired number** a request is refused with "run the command again", which reads
   the line anew.
 - **`--finish` looks here too**, before the history is read and again right before the line
   moves. It deletes what is older than ten minutes, and refuses beside a call or an answer
   that is in the clear, or under a number that the new line refuses. Why a call failed is in a
-  node's own words, and holds up nothing.
+  node's own words, and holds up nothing. What comes between that look and the line is
+  deleted right after it, and `state status` names what is there all the same.
 - **A version before this form** does not know it. Its nodes would leave the request alone, its
-  commands could not read the answer. There is none of either: that rests on the app's floor,
+  commands could not read the answer. That no node that knows no better is there rests on the
+  app's floor,
   which `map check` and `map repair` ask from this release on. 0.21's do not ask it: what one
   sends an encrypted app is in the clear, and has keys of rows only if it was given a list of
   accepted ones. No node acts on it, and `--finish` waits for it.
@@ -1560,11 +1568,31 @@ floor, **lists the nodes again**, and only then moves `current` to `sealed`. So 
 node that starts meanwhile finds the line, or is found by the second listing.
 
 If that second listing stops the command, the line stays on an app that is not
-sealed. It harms only nodes that may not read `state-keys/`, which refuse the app
-from then on; every other node reads `unused` there and serves it. The command
-says so, and goes on from there when it is run again. No command takes the line
+sealed: it is **half way**. Nodes that may not read `state-keys/` refuse the app from
+then on. The others are below. The command says so, and goes on from there when it is
+run again. No command takes the line
 off: whether `current` says `unused` and whether another `state seal` is about to
 change that cannot be tested together, on two objects.
+
+**A floor that says `state-sealed`, and a line that says `none` or `unused`,** come from a
+command that was stopped half way, or from an older `current` that somebody put back.
+The bucket does not tell the two apart. A node that took the line at its word would, in
+the second case, write new history in the clear into an encrypted app, acknowledge it,
+and have it refused once the right line is back. So it is believed only with a witness:
+
+- **a node that serves the app in the clear already** goes on. It did so before the
+  floor was marked, or began beside one that did;
+- **a node that begins** (it reads the floor before the line) serves it if a live node
+  says that it checked that very line. Had one seen a later, that is rule 2 of section 8;
+- **otherwise it refuses the app**, `refused=half-way` in its heartbeat, and says both
+  causes. That is all nodes of an app that started again half way: it stands still until
+  `state seal` is run again. This is the price, and it is paid only after a command that
+  ended with an error that says so.
+
+`state seal` does not take such a refusal for a node that cannot serve the app. Before it
+goes on beside a marked floor it reads the first bytes of all of the history, and stops at
+the first sealed object: then the line was put back, and `--rewrite-current` writes the
+later one. `map check` and `map repair` ask nothing of such an app.
 
 **A line that is lost is put back** by `state seal` on an app that is sealed
 already, by an authentic `current`. It asks no node first: the one that needs the
@@ -1592,12 +1620,8 @@ the line is there and nothing is under `state-keys/`, it refuses the app: an
 expiry rule deleted the keys, or a copy of the bucket is not complete. This holds
 in a build that seals nothing too.
 
-**What stays open:**
-
-| Left by, or made by | A node that never saw the app sealed |
-|---|---|
-| The line beside `current` at `none` or `unused`: a command that died, or somebody who put an old `current` back | serves the app as one that is not sealed. Nothing in the bucket tells the two apart |
-| A line of `current` that says `unused` and names a key that the node does not have: anybody can write one, since only that key checks its MAC | serves it too |
+**What stays open:** an older `current` put back **and** the mark taken off the floor. A node
+that never saw the app sealed then serves it as one that is not, if no live node saw more.
 
 **Against whom.** Whoever can delete the line can as a rule write under
 `state-keys/` too, and gains nothing by it. Credentials that may write the floor
@@ -1671,8 +1695,8 @@ name. They can:
 
 **What stays open** when an authentic `unused` line is put back, or all of
 `state-keys/` is deleted and the line `state-sealed` taken out of the app's floor
-with it (section 9): a node that never saw the app sealed serves it as
-one that is not, writes new actors and their history in the clear, and
+with it (section 9), or the mark alone beside an `unused` line: a node that never saw
+the app sealed serves it as one that is not, writes new actors and their history in the clear, and
 acknowledges them, until it meets a first sealed object. Every fresh node is
 such a node: a new machine, or one whose data directory is new.
 

@@ -252,20 +252,17 @@ impl Sealing {
         }
     }
 
-    /// `words` for a command, sealed as `name` ([`crate::asks`]) under the data key in use.
+    /// The data key in use, for what a command is answered ([`crate::asks`]).
     ///
     /// # Errors
-    /// The app is not known to be encrypted, or its key is not here: they go nowhere.
-    pub(crate) fn seal_words(&self, name: &ObjectName, words: Vec<u8>) -> Result<Vec<u8>, String> {
-        let key = {
-            let known = self.known();
-            match known.standing.writes() {
-                Writes::Under(_) => known.sealing_key(),
-                Writes::Plain | Writes::Not(_) => None,
-            }
+    /// The app is not known to be encrypted, or its key is not here.
+    pub(crate) fn words_key(&self) -> Result<Arc<DataKey>, String> {
+        let known = self.known();
+        let key = match known.standing.writes() {
+            Writes::Under(_) => known.sealing_key(),
+            Writes::Plain | Writes::Not(_) => None,
         };
-        let key = key.ok_or_else(|| format!("how {} is encrypted is not known", self.app))?;
-        sealed::seal(&key, name, words).map_err(|failed| failed.error.to_string())
+        key.ok_or_else(|| format!("how {} is encrypted is not known", self.app))
     }
 
     fn begin(self: &Arc<Self>) -> Result<(Option<Arc<DataKey>>, Unsent), NotSealed> {

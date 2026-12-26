@@ -761,7 +761,6 @@ async fn a_sealed_object_is_not_explained_by_the_floor() {
 /// The floor as the node read it at its start says that the app is sealed, and
 /// nothing is under `state-keys/`: an expiry rule, or a copy that is not whole.
 /// The app is refused until they are back, by a build that seals nothing too.
-/// `none`, which a command that died leaves, is not that.
 #[tokio::test]
 async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
     let app = App::sealed(Use::Sealed).await;
@@ -791,12 +790,58 @@ async fn a_marked_app_whose_keys_are_all_gone_is_refused() {
     }
     again(&nodes[0], 1).await;
     assert!(!nodes[0].blocked());
+}
 
-    let none = App::new();
-    none.put("current", b"none\n".to_vec()).await;
-    let node = none.node();
-    node.marked_in_floor();
-    node.gate(1).await.unwrap();
+/// The floor says that the app is encrypted, or was about to be, and its line that it is not.
+/// A node that begins with that would write in the clear, and cannot know: it refuses the app
+/// until the line says otherwise. One that ran the app before the mark goes on.
+#[tokio::test]
+async fn an_app_that_is_half_way_is_not_begun() {
+    for none in [false, true] {
+        let app = App::sealed(Use::Unused).await;
+        if none {
+            app.put("current", b"none\n".to_vec()).await;
+        }
+        let runs = app.node();
+        runs.gate(1).await.unwrap();
+        // Read at its start, before anything else.
+        let begins = app.node();
+        begins.marked_in_floor();
+        let why = refused(begins.gate(1).await);
+        for part in [
+            "`wasmkeep state seal`",
+            "p/formats/acme/shop/state-keys/current",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        again(&begins, 1).await;
+        assert_eq!(word(&begins).as_deref(), Some("half-way"));
+        assert_eq!(begins.encrypts(), None);
+        // It announces that it can: the command goes on beside it.
+        assert!(begins.said().0);
+        for epoch in [1, 2] {
+            again(&runs, epoch).await;
+            runs.gate(epoch).await.unwrap();
+            assert_eq!(runs.encrypts(), Some(false), "none: {none}");
+        }
+        if none {
+            continue;
+        }
+        // Beside a live node that sees the same line it begins.
+        let beside = app.node();
+        beside.marked_in_floor();
+        let same = line(0, 0, Use::Unused);
+        beside.ask_peers(Box::new(move || vec![(same, "runs".to_owned())]));
+        beside.gate(1).await.unwrap();
+        assert_eq!(beside.encrypts(), Some(false));
+
+        app.advance(same, line(0, 0, Use::Sealed)).await;
+        for node in [&runs, &begins, &beside] {
+            again(node, 2).await;
+            node.gate(2).await.unwrap();
+            assert_eq!(node.encrypts(), Some(true));
+        }
+    }
 }
 
 /// Without LIST alone, on a bucket that says all the same that `current` is

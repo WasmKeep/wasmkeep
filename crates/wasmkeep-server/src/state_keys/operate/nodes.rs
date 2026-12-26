@@ -74,7 +74,9 @@ fn lacks(node: &NodeInfo, ids: &[&str]) -> Option<String> {
             "{id} saw a state-keys/current of a later version than this command knows"
         ));
     }
-    if let Some(word) = &said.refused {
+    // What this command was stopped at the last time, and goes on from.
+    let half_way = |word: &&String| *word == wasmkeep_cluster::sealed_state::HALF_WAY;
+    if let Some(word) = said.refused.as_ref().filter(|word| !half_way(word)) {
         return Some(format!(
             "{id} refuses the app already ({word}): its log says why"
         ));

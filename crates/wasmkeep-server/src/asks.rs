@@ -30,21 +30,25 @@
 //! answer for a request. The rest stays as it is: each node of the app answers it, and it
 //! names what the bucket's keys name too. There is no way down:
 //!
-//! - a node of such an app makes no call that came in the clear, and says so;
+//! - a node of such an app makes no call that came in the clear, and says so. Nor one that
+//!   the bucket dates otherwise than its id does, or that was sealed for another deploy: it
+//!   was put back;
 //! - a command reads how the app stands before each call ([`Asker`]). It writes nothing if
 //!   it may not read that, or lacks the secrets key;
 //! - `state seal --finish` and `state rotate-key --finish` end beside no such object that
 //!   the app would take no more ([`Carries`]).
 //!
 //! A version before this form does not know it: its node leaves the request alone, and its
-//! command cannot read the answer. That neither is there rests on the app's upgrade floor,
-//! as for the history.
+//! command cannot read the answer. That no node that knows no better is there rests on the
+//! app's upgrade floor, as for the history.
 //!
 //! [ADR 0051]: ../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
 use std::sync::Arc;
 
-use object_store::ObjectStore;
+use futures_util::TryStreamExt as _;
+use object_store::path::Path as StorePath;
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use serde_json::{Value, json};
 use wasmkeep_cluster::membership::validate_node_id;
 use wasmkeep_cluster::sealed_state::standing::Marked;
@@ -52,7 +56,7 @@ use wasmkeep_cluster::state_root::StateRoot;
 
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, Opened};
 use crate::secrets::SecretsKey;
-use crate::state_keys::{NoAnswer, StateKeyError, StateKeys, Use};
+use crate::state_keys::{Current, NoAnswer, StateKeyError, StateKeys, Use};
 
 /// How long these objects are kept at most, by the bucket's clock.
 pub const TTL_MS: u64 = 10 * 60 * 1000;
@@ -237,7 +241,17 @@ impl Answer {
     }
 }
 
-/// Seals `call` as that of the request at `key`.
+/// For what a call is made, which the request says in the clear too: each node answers it.
+/// Sealed with the call, so that an old request cannot be put back for another deploy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Terms {
+    /// [`Ask::deploy`].
+    pub deploy: u64,
+    /// [`Ask::within_ms`].
+    pub within_ms: u64,
+}
+
+/// Seals `call`, asked for on `terms`, as that of the request at `key`.
 ///
 /// # Errors
 /// As [`sealed::seal`].
@@ -245,16 +259,34 @@ pub fn seal_call(
     root: &StateRoot,
     key: &str,
     call: &Call,
+    terms: Terms,
     under: &DataKey,
 ) -> Result<Vec<u8>, sealed::SealedError> {
-    let words = call.to_json().to_string().into_bytes();
+    let mut words = call.to_json();
+    words["deploy"] = json!(terms.deploy);
+    words["within_ms"] = json!(terms.within_ms);
+    let words = words.to_string().into_bytes();
     let sealed = sealed::seal(under, &ObjectName::asked(root, id_of(key)), words);
     sealed.map_err(|failed| failed.error)
 }
 
-/// The call that [`seal_call`] sealed, of its opened bytes.
-pub(crate) fn call_in(words: &[u8]) -> Option<Call> {
-    Call::of_json(&serde_json::from_slice(words).ok()?)
+/// What [`seal_call`] sealed, of its opened bytes.
+pub(crate) fn call_in(words: &[u8]) -> Option<(Call, Terms)> {
+    let words: Value = serde_json::from_slice(words).ok()?;
+    let terms = Terms {
+        deploy: words["deploy"].as_u64()?,
+        within_ms: words["within_ms"].as_u64()?,
+    };
+    Some((Call::of_json(&words)?, terms))
+}
+
+/// Whether the request at `key`, which the bucket dates `at_ms`, was made about then, by the
+/// time in its id ([`wasmkeep_cluster::control::new_ordered_request_id`]). One that was put
+/// back later was not: its id is part of what is sealed, and its date is the bucket's.
+pub(crate) fn is_of_its_time(key: &str, at_ms: u64) -> bool {
+    let made = id_of(key).get(..11);
+    let made = made.and_then(|ms| u64::from_str_radix(ms, 16).ok());
+    made.is_some_and(|made| made.abs_diff(at_ms) <= TTL_MS)
 }
 
 /// `called` as it is sealed.
@@ -308,8 +340,12 @@ pub(crate) fn carries(body: &[u8]) -> Carries {
     let Ok(Value::Object(v)) = serde_json::from_slice(body) else {
         return Carries::Unknown;
     };
+    // The call first: what else is there says nothing of it.
     let call = v.get("call");
-    let sealed = call.and_then(|call| call.get("sealed")).or(v.get("sealed"));
+    let sealed = match call {
+        Some(call) => call.get("sealed"),
+        None => v.get("sealed"),
+    };
     match sealed {
         Some(object) => match object.as_str().and_then(unhex).map(|o| sealed::peek(&o)) {
             Some(Ok(Form::Sealed { number, .. })) => Carries::Under(number),
@@ -318,6 +354,45 @@ pub(crate) fn carries(body: &[u8]) -> Carries {
         None if call.is_some() || v.contains_key("status") => Carries::InTheClear,
         None => Carries::Nothing,
     }
+}
+
+/// What lies in the folder of the app of `root`, the bucket prefix with it, that has keys of
+/// rows and that the app takes no more, as it stands by `line`; and apart what is older than
+/// anybody waits for, by `now_ms` of the bucket's clock.
+pub(crate) async fn refused_by(
+    store: &dyn ObjectStore,
+    root: &StateRoot,
+    line: Current,
+    now_ms: u64,
+) -> object_store::Result<(Vec<StorePath>, Vec<StorePath>)> {
+    let at = StorePath::from(root.whole(&folder(root)));
+    let (mut refused, mut old) = (Vec::new(), Vec::new());
+    for meta in store.list(Some(&at)).try_collect::<Vec<_>>().await? {
+        let modified = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
+        if now_ms.saturating_sub(modified) > TTL_MS {
+            old.push(meta.location);
+            continue;
+        }
+        // The claim of a node has its name in it, and no more.
+        if meta.location.as_ref().ends_with("=claim") {
+            continue;
+        }
+        let body = match store.get(&meta.location).await {
+            Ok(found) => found.bytes().await?,
+            Err(object_store::Error::NotFound { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let taken = match carries(&body) {
+            Carries::Nothing => true,
+            Carries::InTheClear => line.takes(None),
+            Carries::Under(number) => line.takes(Some(number)),
+            Carries::Unknown => false,
+        };
+        if !taken {
+            refused.push(meta.location);
+        }
+    }
+    Ok((refused, old))
 }
 
 /// How a command asks for a call: sealed, if the app is encrypted.
@@ -342,18 +417,23 @@ impl Asker {
         }
     }
 
-    /// `call` as the request at `key` has it. How the app stands is read each time: a
+    /// `call`, on `terms`, as the request at `key` has it. How the app stands is read each time: a
     /// command goes on for long, and an app may be encrypted meanwhile, or its data key
     /// rotated.
     ///
     /// # Errors
     /// Whether the app is encrypted is not known, or the key that it takes was not given:
     /// nothing is to be written then.
-    pub async fn carry(&self, key: &str, call: Call) -> Result<Carried<Call>, String> {
+    pub async fn carry(
+        &self,
+        key: &str,
+        call: Call,
+        terms: Terms,
+    ) -> Result<Carried<Call>, String> {
         let Some(under) = self.in_use().await? else {
             return Ok(Carried::Plain(call));
         };
-        let sealed = seal_call(&self.root, key, &call, &under);
+        let sealed = seal_call(&self.root, key, &call, terms, &under);
         sealed.map(Carried::Sealed).map_err(|e| e.to_string())
     }
 
@@ -408,8 +488,11 @@ impl Asker {
             // An older line was put back, or all of the keys are gone: the floor knows.
             return match self.keys.marked().await.map_err(unread)? {
                 Marked::Never => Ok(None),
-                // Without a line to go with it, `state seal` was about to encrypt it.
-                Marked::Sealed if line.is_some() => Ok(None),
+                // Or an older line was put back: nothing tells the two apart.
+                Marked::Sealed if line.is_some() => Err(format!(
+                    "{app} is being encrypted, by its upgrade floor, and its data keys do not say \
+                     so yet: run this again when `wasmkeep state seal` has ended. Nothing is asked"
+                )),
                 Marked::Sealed => Err(format!(
                     "{app} is encrypted in the bucket, by its upgrade floor, and its data keys \
                      are not there. Nothing is asked"
@@ -427,7 +510,12 @@ impl Asker {
             ));
         }
         let read = self.keys.read_current(&self.secrets).await;
-        Ok(read.map_err(unread)?.map(|(_, key)| key))
+        match read.map_err(unread)? {
+            Some((line, key)) if line.used > Use::Unused => Ok(Some(key)),
+            _ => Err(format!(
+                "how {app} is encrypted in the bucket changed while it was read. Nothing is asked"
+            )),
+        }
     }
 }
 

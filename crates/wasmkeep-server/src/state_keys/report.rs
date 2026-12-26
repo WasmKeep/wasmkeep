@@ -12,6 +12,8 @@ use super::{
     Current, History, Plain, RESERVATION, StateKeyError, StateKeys, Use, age, answered, copy_name,
     created_ms, id_of, parse_copy, unwrap_copy,
 };
+use wasmkeep_cluster::state_root::StateRoot;
+
 use crate::secrets::SecretsKey;
 
 /// How the app stands.
@@ -118,6 +120,26 @@ impl StateKeys {
             notes: Vec::new(),
             not_checked: Vec::new(),
         };
+        if let Some(line) = report.line().filter(|line| line.used > Use::Unused) {
+            let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
+            let found = crate::asks::refused_by(self.store.as_ref(), &root, line, now_ms).await;
+            match found.map(|(refused, old)| [refused, old].concat()) {
+                Ok(there) if there.is_empty() => {}
+                Ok(there) => report.to_do.push(format!(
+                    "what `map check` or `map repair` asked is still there, in the clear, under a \
+                     data key that the app takes no more, or older than anybody waits for, and \
+                     may have keys of rows in it: {}. Once no such command runs, delete it",
+                    there
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                Err(e) => report
+                    .not_checked
+                    .push(format!("what maps were asked (control/asks/): {e}")),
+            }
+        }
         for (number, listed) in self.list().await? {
             let mut one = Number {
                 reserved: listed.reserved,

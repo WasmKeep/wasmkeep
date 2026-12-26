@@ -56,8 +56,10 @@ pub enum KeyFault<W> {
 /// What one read of the app's line found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found<W> {
-    /// There is none, or it is `none`: no data key.
+    /// There is none.
     Absent,
+    /// It says that there is no data key: one is being drawn, or was about to be.
+    NoKey,
     /// A line, and whether its key opens, which proves it.
     Line(Current, Result<(), KeyFault<W>>),
     /// The credentials may not read it.
@@ -72,8 +74,8 @@ pub struct Answer<W> {
     /// The line.
     pub line: Found<W>,
     /// What the app's upgrade floor says, if it was asked: it is where the line is absent
-    /// or denied. Of an absent line [`Marked::Sealed`] counts only if the mark was read
-    /// before the line was found absent.
+    /// or denied, or says that the app is not encrypted. Of all but a denied one
+    /// [`Marked::Sealed`] counts only if the mark was read before the line was.
     pub floor: Option<Marked>,
     /// The lines that live nodes say they checked, from before the bucket was asked, each
     /// with the node's id.
@@ -97,6 +99,11 @@ pub enum Reason<W> {
     },
     /// The app's floor says that it is encrypted, and there is no line.
     KeysGone,
+    /// The floor says so, and the line says that it is not. Either the command that encrypts
+    /// the app was stopped between the two, or an older line was put back. Nothing tells them
+    /// apart to a node that has not run the app in the clear in this process, and hears of no
+    /// live one that sees the same line: it would write in the clear into an encrypted app.
+    HalfWay,
     /// The line may not be read.
     Denied {
         /// The bucket's words.
@@ -430,9 +437,14 @@ impl<W: Clone + PartialEq> Standing<W> {
         let there = there.map(|there| there && !explains);
         let kind = match line {
             Found::Absent => self.absent(floor, &peers),
+            // It is behind whatever was seen, as an absent one.
+            Found::NoKey => match self.absent(None, &peers) {
+                Kind::Fine(..) if self.is_half_way(floor) => Kind::Refuse(Reason::HalfWay),
+                kind => kind,
+            },
             Found::Denied(why) => self.denies(epoch, floor, why, &peers),
             Found::Broken(why) => Kind::Refuse(Reason::Broken(why)),
-            Found::Line(line, key) => self.reads(line, key, peers),
+            Found::Line(line, key) => self.reads(line, key, floor, peers),
         };
         Verdict {
             kind,
@@ -512,8 +524,10 @@ impl<W: Clone + PartialEq> Standing<W> {
         &self,
         line: Current,
         key: Result<(), KeyFault<W>>,
+        floor: Option<Marked>,
         mut peers: Vec<(Current, String)>,
     ) -> Kind<W> {
+        let alike = peers.iter().any(|(seen, _)| *seen == line);
         if let Some(seen) = self.furthest.filter(|seen| line.is_behind(seen)) {
             return Kind::Refuse(went_back(Some(line), seen, &[]));
         }
@@ -527,7 +541,11 @@ impl<W: Clone + PartialEq> Standing<W> {
         } else {
             Stands::Plain
         };
+        let half_way = !sealed && !alike && self.is_half_way(floor);
         match key {
+            Ok(()) | Err(KeyFault::OtherSecrets { .. } | KeyFault::Missing(_)) if half_way => {
+                Kind::Refuse(Reason::HalfWay)
+            }
             Ok(()) => Kind::Fine(stands, Some(line)),
             Err(KeyFault::Forged(why)) => Kind::Refuse(Reason::Broken(why)),
             // Nothing is sealed under an unused key: the app runs where no key is configured.
@@ -542,6 +560,13 @@ impl<W: Clone + PartialEq> Standing<W> {
             },
             Err(KeyFault::Broken(why)) => Kind::Refuse(Reason::Broken(why)),
         }
+    }
+
+    /// Whether a line that says "not encrypted" is not to be believed: see
+    /// [`Reason::HalfWay`]. A node that runs the app in the clear already goes on: it did so
+    /// before the floor was marked, or a live node bore the line out.
+    fn is_half_way(&self, floor: Option<Marked>) -> bool {
+        floor == Some(Marked::Sealed) && self.stands != Stands::Plain
     }
 
     /// Records `verdict`, of a read that began at `began_ms` in lease epoch `epoch`.
@@ -699,6 +724,53 @@ mod tests {
         let why = "denied";
         assert_eq!(standing.reason(), Some(&Reason::Denied { why, by }));
         assert_eq!(standing.takes(None), None, "it cannot tell any more");
+    }
+
+    /// The floor says that the app is encrypted, or was about to be, and the line that it is
+    /// not. Who begins then does not believe the line by itself.
+    #[test]
+    fn a_line_that_the_floor_contradicts_is_believed_by_who_runs_and_with_a_witness() {
+        let unused = line(0, Use::Unused);
+        let half = |found, peers| Answer {
+            floor: Some(Marked::Sealed),
+            peers,
+            ..answer(found)
+        };
+        let fault = Err(KeyFault::Missing("gone"));
+        for found in [
+            Found::Line(unused, Ok(())),
+            Found::Line(unused, fault),
+            Found::NoKey,
+        ] {
+            let mut fresh = Standing::new(NODE);
+            told(&mut fresh, half(found.clone(), Vec::new()));
+            assert_eq!(fresh.reason(), Some(&Reason::HalfWay), "{found:?}");
+            assert_eq!(fresh.writes(), Writes::Not(Some(&Reason::HalfWay)));
+            // The command goes on from there.
+            told(
+                &mut fresh,
+                answer(Found::Line(line(0, Use::Sealed), Ok(()))),
+            );
+            assert_eq!(fresh.writes(), Writes::Under(0));
+
+            // `none` is behind the line that it checked.
+            if found != Found::NoKey {
+                let mut runs = plain();
+                told(&mut runs, half(found, Vec::new()));
+                assert_eq!(runs.writes(), Writes::Plain, "it goes on as before");
+            }
+        }
+        let witness = |line| vec![(line, "b".to_owned())];
+        let mut fresh = Standing::new(NODE);
+        told(
+            &mut fresh,
+            half(Found::Line(unused, Ok(())), witness(unused)),
+        );
+        assert_eq!(fresh.writes(), Writes::Plain);
+        let mut fresh = Standing::new(NODE);
+        let later = witness(line(0, Use::Sealed));
+        told(&mut fresh, half(Found::Line(unused, Ok(())), later));
+        assert!(matches!(fresh.reason(), Some(Reason::WentBack { .. })));
     }
 
     /// Found by the simulation. In the middle of an epoch the line may not be read any

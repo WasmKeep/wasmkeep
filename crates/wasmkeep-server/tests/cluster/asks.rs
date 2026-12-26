@@ -3,7 +3,7 @@ use super::app_delete::{app_node_following, app_ref};
 use super::*;
 use wasmkeep_cluster::control::{self, Keys as _};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
-use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried};
+use wasmkeep_server::asks::{self, Answer, Ask, Asker, Call, Called, Carried, Terms};
 
 /// Files the request, and gives what these nodes answer.
 async fn answers(
@@ -274,7 +274,11 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
     let key = || asks::key(&at, &control::new_ordered_request_id());
     let state = whole(&store);
     let asker = Asker::new(&state, &root("shop"), vec![secret.clone()]);
-    let before = asker.carry(&key(), call()).await.unwrap();
+    let terms = Terms {
+        deploy,
+        within_ms: 60_000,
+    };
+    let before = asker.carry(&key(), call(), terms).await.unwrap();
     assert_eq!(before, Carried::Plain(call()));
     let called = ask(&key(), before, false).await;
     assert_eq!(called.iter().flatten().count(), 1, "one makes it");
@@ -302,7 +306,7 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
     }
 
     let made = async |of: &str| {
-        let sealed = asker.carry(of, call()).await.unwrap();
+        let sealed = asker.carry(of, call(), terms).await.unwrap();
         assert!(matches!(sealed, Carried::Sealed(_)));
         let called = ask(of, sealed.clone(), true).await;
         let nodes = ["node-a", "node-b"].into_iter().zip(called);
@@ -314,9 +318,26 @@ async fn the_nodes_of_an_encrypted_app_are_asked_and_answer_sealed() {
     };
     let said = made(&key()).await;
     assert!(matches!(said, Called::Answered(..)), "{said:?}");
+    // One that was sealed for another deploy, and one that is put back later than its id
+    // says: neither is made, though each opens.
+    let changed = key();
+    let other_deploy = Terms {
+        deploy: deploy + 1,
+        ..terms
+    };
+    let earlier = format!("{}{:011x}{}", asks::folder(&at), 1_000_000_u64, "abcde");
+    for (key, terms) in [(changed, other_deploy), (earlier, terms)] {
+        let sealed = asker.carry(&key, call(), terms).await.unwrap();
+        for called in ask(&key, sealed, true).await {
+            let Some(Carried::Plain(Called::Failed(why))) = called else {
+                panic!("{called:?}");
+            };
+            assert!(why.contains("was put back"), "{why}");
+        }
+    }
     // One request under the id of another: no node takes it for its own.
     let (one, other) = (key(), key());
-    let moved = asker.carry(&one, call()).await.unwrap();
+    let moved = asker.carry(&one, call(), terms).await.unwrap();
     for called in ask(&other, moved.clone(), true).await {
         assert!(matches!(called, Some(Carried::Plain(Called::Failed(_)))));
     }

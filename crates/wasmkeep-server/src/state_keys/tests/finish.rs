@@ -653,9 +653,13 @@ async fn nothing_ends_beside_what_maps_are_asked_in_the_clear() {
         op: "check".into(),
         body: Vec::new(),
     };
+    let terms = crate::asks::Terms {
+        deploy: 1,
+        within_ms: 1,
+    };
     let relative = StateRoot::new("", "acme", "shop");
     let at = crate::asks::key(&relative, id);
-    let sealed = seal_call(&relative, &at, &call, &app.first).unwrap();
+    let sealed = seal_call(&relative, &at, &call, terms, &app.first).unwrap();
     let sealed = format!(r#"{{"call":{{"sealed":"{}"}}}}"#, crate::asks::hex(&sealed));
     let plain = r#"{"call":{"map":"users","op":"check","body":""}}"#;
     // In nobody's way: what every node answers, a claim, and one under the key in use.
@@ -691,6 +695,29 @@ async fn nothing_ends_beside_what_maps_are_asked_in_the_clear() {
     node_with(&app.app, "n1", serving(&app.keys, Some(line))).await;
     let refused = app.refused(Finish::Rotation, &[id]).await;
     assert!(matches!(refused, OperateError::Asked(all) if all.len() == 1));
+}
+
+/// One that comes between the last look and the line goes right after it: no node acts on it.
+#[tokio::test]
+async fn what_came_with_the_line_that_refuses_it_is_deleted() {
+    let (bucket, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    let at = "prod/control/asks/acme/shop/0123456789abcdef".to_owned();
+    let plain = br#"{"call":{"map":"users","op":"check","body":""}}"#.to_vec();
+    *bucket.follows.lock().unwrap() = Some(("current".into(), vec![(at.clone(), plain)]));
+    let lease = LeaseConfig::new(300, 100, 50, 20).unwrap();
+    let operator = operator.with_pace(lease, Duration::ZERO, Duration::from_millis(20));
+    let wait = Wait {
+        most: Duration::from_secs(5),
+        say: &|_| {},
+    };
+    operator
+        .finish(Finish::Conversion, &keys, wait)
+        .await
+        .unwrap();
+    assert!(bucket.follows.lock().unwrap().is_none(), "it came");
+    assert!(!all(&app).await.contains_key(&at));
 }
 
 /// A copy of the secrets key opens the app's data key before anything is sealed under it,

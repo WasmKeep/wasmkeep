@@ -64,6 +64,10 @@ impl Pass {
     }
 }
 
+/// What a node says that refuses the app since its floor says that it is encrypted, or was
+/// about to be, and its line that it is not ([`standing::Reason::HalfWay`]).
+pub const HALF_WAY: &str = "half-way";
+
 /// The furthest `state-keys/current` a node checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {

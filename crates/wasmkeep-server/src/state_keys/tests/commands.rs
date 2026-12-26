@@ -763,17 +763,14 @@ impl Raced {
     }
 }
 
-/// A copy of the bucket of `app` in which each request of that kind in that folder is denied.
-pub(super) async fn forbidding(
-    app: &StateKeys,
-    forbids: (&'static str, &'static str),
-) -> Arc<dyn ObjectStore> {
+/// A copy of the bucket of `app`, whose requests `of` says more of.
+async fn copy_of(app: &StateKeys, of: impl FnOnce(&mut Raced)) -> Arc<dyn ObjectStore> {
     let inner = Arc::new(InMemory::new());
     for (at, body) in all(app).await {
         let at = StorePath::from(at);
         inner.put(&at, body.into()).await.unwrap();
     }
-    Arc::new(Meanwhile(Arc::new(Raced {
+    let mut raced = Raced {
         inner,
         requests: 0.into(),
         at: usize::MAX,
@@ -782,10 +779,37 @@ pub(super) async fn forbidding(
         deletes: Mutex::default(),
         keeps: false,
         denies: None,
-        forbids: Some(forbids),
+        forbids: None,
         denied: Mutex::default(),
         absent: None,
-    })))
+    };
+    of(&mut raced);
+    Arc::new(Meanwhile(Arc::new(raced)))
+}
+
+/// One in which each request of that kind in that folder is denied.
+pub(super) async fn forbidding(
+    app: &StateKeys,
+    forbids: (&'static str, &'static str),
+) -> Arc<dyn ObjectStore> {
+    copy_of(app, |raced| raced.forbids = Some(forbids)).await
+}
+
+/// One in which `body` comes to `at` right before the nth request; `None`: it goes.
+pub(super) async fn meanwhile(
+    app: &StateKeys,
+    nth: usize,
+    at: StorePath,
+    body: Option<Vec<u8>>,
+) -> Arc<dyn ObjectStore> {
+    copy_of(app, |raced| {
+        raced.at = nth;
+        match body {
+            Some(body) => raced.objects.push((at, body)),
+            None => raced.removed.push(at),
+        }
+    })
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -1263,10 +1287,14 @@ async fn a_denied_request_is_never_read_as_damage() {
             break;
         }
         let of = store.denied.lock().unwrap().clone().unwrap();
-        if of.contains("state-keys-tried/") {
-            // Not a right that a status needs: it says what it could not see.
+        // Not rights that a status needs: it says what it could not see.
+        let beside = [
+            ("state-keys-tried/", "was last tried"),
+            ("control/asks", "what maps were asked"),
+        ];
+        if let Some((_, says)) = beside.iter().find(|(folder, _)| of.contains(folder)) {
             let not = said.unwrap().not_checked.join(" ");
-            assert!(not.contains("was last tried"), "at {at}: {not}");
+            assert!(not.contains(says), "at {at}: {not}");
             continue;
         }
         assert!(denied(said.as_ref().unwrap_err()), "at {at}: {said:?}");
@@ -1766,6 +1794,40 @@ async fn an_app_is_sealed_once_and_for_good() {
     assert_eq!((done.current, done.already), (sealed, true));
     bucket.broken.lock().unwrap().clear(); // the objects this test placed
     check(&bucket, &keys, &[], "sealed").await;
+}
+
+/// The command was stopped between the mark and the line, and every node of the app started
+/// again: they refuse it, and that is not in the way of the command, which goes on.
+#[tokio::test]
+async fn an_app_that_is_half_way_is_encrypted_by_the_next_run() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let older = body_of(&app, CURRENT).await.unwrap();
+    app.mark().await.unwrap();
+    let half_way = SealedState {
+        refused: Some(wasmkeep_cluster::sealed_state::HALF_WAY.into()),
+        keys: vec![0],
+        ..serving(&keys, None)
+    };
+    node_with(&app, "n1", half_way).await;
+    let done = operator.seal(&keys, &keys[0], Wait::none()).await.unwrap();
+    assert_eq!(done.current, current(0, 0, Use::Sealed));
+
+    // An older line was put back, and all nodes began since: it looks the same. The history
+    // tells, wherever the encrypted object is.
+    let under = app.read(&keys, 0).await.unwrap();
+    for n in 0..5 {
+        history_object(&app, n, None).await;
+    }
+    let object = history_object(&app, 9, Some(&under)).await;
+    put_raw(&app, CURRENT, &older).await;
+    let refused = operator.seal(&keys, &keys[0], Wait::none()).await;
+    let refused = refused.unwrap_err();
+    assert!(matches!(&refused, OperateError::PutBack { object: o, .. } if *o == object));
+    // As it says.
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    assert_eq!(plan.number, 0);
 }
 
 /// The mark is in the app's floor before the line says `sealed`, and the nodes
