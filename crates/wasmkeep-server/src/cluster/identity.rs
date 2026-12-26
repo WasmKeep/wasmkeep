@@ -89,6 +89,10 @@ pub async fn first_lease_read(
 pub(crate) enum Stopped {
     /// Another process writes this node id.
     Twin,
+    /// During the start check, another process's `live` write of this node
+    /// id appeared: one that runs, or the last write of one that was
+    /// killed, landing late. The start cannot tell which.
+    WrittenAtStart,
     /// A peer or an operator fenced this node's lease.
     Fenced,
     /// Another process wrote this node's lease `released`.
@@ -109,6 +113,7 @@ impl Stopped {
     pub(crate) fn words(self) -> &'static str {
         match self {
             Self::Twin => "another process runs with this node id",
+            Self::WrittenAtStart => "another process wrote this node's lease while it started",
             Self::Fenced => "this node was fenced",
             Self::Released => "this node's lease was released by another process",
             Self::Deleted => "this node's lease object was deleted",
@@ -136,6 +141,21 @@ impl Stopped {
     pub(crate) fn identity(self, detail: &str) -> Identity {
         Identity::Taken(self, format!("{}: {detail}", self.words()))
     }
+}
+
+/// What a start says that found node id `node`'s lease written by another
+/// process (advertised at `address`) during its check, whose next one waits
+/// for `wait` (whole seconds, rounded up).
+pub(super) fn written_at_start_message(node: &str, address: &str, wait: Duration) -> String {
+    let secs = wait.as_millis().div_ceil(1000);
+    format!(
+        "node {node}'s lease changed (advertised at {address}). Either another process runs with \
+         this node id, or the one before was killed and a write it had sent arrived late: this \
+         start cannot tell. It ends here, and the next one checks again for about {secs} s. \
+         A late write comes once, so nothing is to be done if the next start passes (with no \
+         supervisor, start the node again yourself). If it ends the same way, another process \
+         runs: stop it, or give this node an id of its own"
+    )
 }
 
 /// The start check's line, before the wait: what it waits for, and for how
@@ -1011,6 +1031,13 @@ impl Cluster {
                     // Classified as a lease write's re-read classifies it.
                     let body = now.as_ref().map(|(body, _)| body.as_slice());
                     let verdict = Stopped::of(wasmkeep_cluster::node_lease::LostCause::of(body));
+                    if verdict == Stopped::Twin {
+                        let info = body.and_then(decode);
+                        let address = info.as_ref().map_or("an unknown address", |i| &i.address);
+                        let why =
+                            written_at_start_message(&self.node_id, address, self.alarm_overdue);
+                        return (Stopped::WrittenAtStart.identity(&why), None, None);
+                    }
                     let by = match body {
                         Some(body) => match decode(body) {
                             Some(i) => format!("advertised at {}", i.address),

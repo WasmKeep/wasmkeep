@@ -277,7 +277,7 @@ async fn a_refused_start_frees_its_place_for_the_next_try() {
     let starting = refused.starting();
     let why = refused.node_id_checked().await.unwrap_err();
     assert!(
-        why.starts_with("another process runs with this node id: "),
+        why.starts_with("another process wrote this node's lease while it started: "),
         "{why}"
     );
     // As a failed start does: the runtime and its guard dropped.

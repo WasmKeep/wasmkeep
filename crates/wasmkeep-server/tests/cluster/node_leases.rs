@@ -117,12 +117,13 @@ async fn a_second_node_with_a_live_nodes_id_runs_nothing() {
     let twin = node("a", db.path(), &store, Duration::from_secs(30)).await;
     let why = twin.service.node_id_checked().await.unwrap_err();
     assert!(
-        why.starts_with("another process runs with this node id: ") && why.contains("node a"),
+        why.starts_with("another process wrote this node's lease while it started: ")
+            && why.contains("node a"),
         "{why}"
     );
     assert_eq!(
         twin.service.not_ready(),
-        Some("another process runs with this node id")
+        Some("another process wrote this node's lease while it started")
     );
     // Neither alice (a's) nor a new actor runs on the twin.
     for name in ["alice", "bob"] {

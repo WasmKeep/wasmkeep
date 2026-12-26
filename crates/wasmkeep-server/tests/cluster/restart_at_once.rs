@@ -344,7 +344,7 @@ async fn a_first_read_that_hangs_takes_no_running_nodes_lease() {
     })
     .await;
     let refused = other.service.node_id_checked().await.unwrap_err();
-    assert!(refused.contains("another writer"), "{refused}");
+    assert!(refused.contains("changed (advertised at"), "{refused}");
     let r = send_runnable(a.addr, "POST", "/actor/t/x/durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
 }

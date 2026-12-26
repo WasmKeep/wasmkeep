@@ -190,3 +190,9 @@
   a line at `info` now, and a warning when the write before it had failed too.
   `wasmkeep_node_lease_conflicts_total{found}` counts what the node found
   ([metrics](../monitoring.md#metrics)).
+- **A start no longer claims that another process runs with its node id when it cannot know.** After a
+  `SIGKILL`, a lease write that the dead process had sent can reach the bucket seconds later, and the next
+  start took it for a second process. It says both now, that the next start checks again for about 15 s,
+  and that you have to act only if that one ends the same way. The reason in `/_wasmkeep/ready`, in
+  `wasmkeep_not_ready` and in the exit line is new for this case: `another process wrote this node's lease while it started`
+  ([node not ready](../troubleshooting.md#node-not-ready)).
