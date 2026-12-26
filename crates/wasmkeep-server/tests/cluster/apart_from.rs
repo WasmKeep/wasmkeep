@@ -153,7 +153,7 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
     store
         .put(
             &"formats/default/default/floor".into(),
-            floor::encode(floor::OLDEST).into(),
+            floor::encode(super::floor_before()).into(),
         )
         .await
         .unwrap();

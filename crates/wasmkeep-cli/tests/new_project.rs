@@ -312,6 +312,13 @@ fn link_go_sdk(temp: &Path, dir: &Path) {
         "go",
         &["work", "init", "./hits", sdk.to_str().unwrap()],
     );
+    // componentize-go lists the modules, and then `go` asks for the version that go.mod
+    // names all the same. Its tag comes after the release commit was tested.
+    let replace = format!(
+        "github.com/wasmkeep/wasmkeep/sdks/go@v{VERSION}={}",
+        sdk.display()
+    );
+    run(temp, "go", &["work", "edit", "-replace", &replace]);
     let listed = Command::new("gofmt").arg("-l").arg(dir).output().unwrap();
     assert!(listed.stdout.is_empty(), "gofmt: {listed:?}");
     run(dir, "go", &["vet", "."]);
