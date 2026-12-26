@@ -57,6 +57,9 @@ pub(super) async fn class_node_with(
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
+        // Ten times the default: writing a file of 17 MiB takes StarlingMonkey 10 to
+        // 20 ms of it on a fast machine, and a busy runner went past the 50.
+        cpu_budget: Duration::from_millis(500),
         ..RuntimeConfig::default()
     })
     .unwrap();
