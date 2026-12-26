@@ -1,8 +1,11 @@
 #!/bin/sh
 # Installs WasmKeep on Linux: one file, `wasmkeep`, of a release on GitHub.
 #
-#   sh install.sh [--version X.Y.Z] [--dir DIR]
-#   sh install.sh --server [--version X.Y.Z] [--yes]
+#   sh install.sh [--version X.Y.Z] [--dir DIR] [--require-signature]
+#   sh install.sh --server [--version X.Y.Z] [--yes] [--require-signature]
+#
+# Run it as yourself, not as root: what needs root it asks `sudo` for, one command at a time,
+# and the download and its checks are not among that.
 #
 # Without --server: the binary into ~/.local/bin (for root, /usr/local/bin), and nothing else.
 #
@@ -21,13 +24,16 @@
 #
 # A second run takes the steps that are not done yet, so one that was cut goes on. What is
 # there stays as it is: a user, a directory with other rights, a unit that you changed. It says
-# so where that differs. Only the binary is replaced, by a newer one, in one step: a running
+# so where that differs. One thing is refused: a /var/lib/wasmkeep that is not root's, or that
+# others may write to, since its owner could put a link where root is about to write. Only the
+# binary is replaced, by a newer one, in one step: a running
 # service goes on with the old one until you restart it.
 #
 # Nothing is touched before the download is whole and its SHA-256 is the release's. That finds
 # a damaged file, not a false one, since both come from one place; with cosign 3 on this
 # machine the signature is checked too, which says who built it. It says which of the two it
-# did. An older version over a newer one is refused.
+# did; with --require-signature, for a server that a script sets up, it stops where it cannot
+# check it. An older version over a newer one is refused.
 #
 # To take a server away: `systemctl disable --now wasmkeep`, delete the unit, the binary and the
 # user (`userdel wasmkeep`), and, only if you want its data gone too, /var/lib/wasmkeep.
@@ -162,18 +168,23 @@ check_target() {
 }
 
 fetch() {
-  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --retry 3 --output "$work/$1" "$releases/v$version/$1" \
     || refuse "the download of $1 failed, and nothing was changed. Is $version a release? https://github.com/WasmKeep/wasmkeep/releases"
 }
 
 download() {
   file=wasmkeep-$version-$arch-unknown-linux-gnu.tar.gz
+  signed=false
+  cosign=$(cosign version 2>/dev/null | awk '$1 == "GitVersion:" { print $2 }') || cosign=
+  case $cosign in
+    v[3-9].* | v[1-9][0-9]*.*) ;;
+    *) ! $require || refuse "--require-signature needs cosign 3, and ${cosign:-none} is here: nothing was changed. https://docs.sigstore.dev/cosign/system_config/installation/" ;;
+  esac
   say "downloading $file"
   fetch SHA256SUMS
   fetch "$file"
-  signed=false
-  case $(cosign version 2>/dev/null | awk '$1 == "GitVersion:" { print $2 }') in
+  case $cosign in
     v[3-9].* | v[1-9][0-9]*.*)
       fetch SHA256SUMS.sigstore.json
       cosign verify-blob --bundle "$work/SHA256SUMS.sigstore.json" \
@@ -197,7 +208,9 @@ download() {
   fi
   tar -xzf "$work/$file" -C "$work" || refuse "$file cannot be unpacked: nothing was changed"
   new=$work/${file%.tar.gz}/wasmkeep
-  [ -f "$new" ] || refuse "$file has no wasmkeep in it: nothing was changed"
+  if [ ! -f "$new" ] || [ -L "$new" ] || [ -L "${new%/*}" ]; then
+    refuse "$file has no wasmkeep in it, or a link: nothing was changed"
+  fi
 }
 
 # Puts $new at $to in one step: beside it first, asked for its version there, then renamed.
@@ -245,6 +258,16 @@ server() {
     fi
     [ -d "$dir" ] || dirs="$dirs $dir"
   done
+  # Whoever may write there could swap a directory in it for a link, between a look at it and
+  # what root does.
+  if [ -d "$home" ]; then
+    has=$(stat -c '%U %a' "$home")
+    case $has in
+      "root "*[2367] | "root "*[2367]?) refuse "$home is there and others than root may write to it ($has): nothing was changed. sudo chmod go-w $home, once you know why" ;;
+      "root "*) ;;
+      *) refuse "$home is there and not root's ($has): nothing was changed. See what it is first" ;;
+    esac
+  fi
   if [ -L "$unit" ] || { [ -e "$unit" ] && [ ! -f "$unit" ]; }; then
     refuse "$unit is a link or no file: nothing was changed"
   fi
@@ -296,6 +319,11 @@ server() {
     fi
   fi
 
+  shell=$(awk -F: '$1 == "wasmkeep" { print $7 }' /etc/passwd)
+  case $shell in
+    */nologin | */false) ;;
+    *) say "  note: the user wasmkeep was there, with the shell '$shell': somebody may log in as it. It is left as it is" ;;
+  esac
   note_directory "$home/app" root 755
   note_directory "$home/data" wasmkeep 700
   note_directory "$home/cache" wasmkeep 700
@@ -315,7 +343,7 @@ server() {
 }
 
 main() {
-  dir='' mode=user yes=false replace=true there='' work=''
+  dir='' mode=user yes=false require=false replace=true there='' work=''
   while [ $# -gt 0 ]; do
     case $1 in
       --version)
@@ -330,6 +358,7 @@ main() {
         ;;
       --server) mode=server ;;
       --yes) yes=true ;;
+      --require-signature) require=true ;;
       --unit)
         unit_text
         exit 0
@@ -338,6 +367,7 @@ main() {
         say "sh install.sh [--version X.Y.Z] [--dir DIR]    the binary, into ~/.local/bin or DIR"
         say "sh install.sh --server [--version X.Y.Z] [--yes]    a server: the binary, a user, its directories and a systemd unit"
         say "sh install.sh --unit    prints that unit"
+        say "--require-signature stops where cosign 3 cannot check who built it. Run it as yourself: it says where it needs root."
         say "What each does and leaves alone is at the top of the file."
         exit 0
         ;;

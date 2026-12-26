@@ -50,6 +50,12 @@ release 0.13.0
 echo more >>"$t/releases/0.13.0/wasmkeep-0.13.0-$arch-unknown-linux-gnu.tar.gz"
 release 0.14.0
 : >"$t/releases/0.14.0/SHA256SUMS"
+# One whose binary is a link.
+link=wasmkeep-0.16.0-$arch-unknown-linux-gnu
+mkdir -p "$t/releases/0.16.0" "$t/make/$link"
+ln -s /bin/true "$t/make/$link/wasmkeep"
+tar -czf "$t/releases/0.16.0/$link.tar.gz" -C "$t/make" "$link"
+(cd "$t/releases/0.16.0" && sha256sum -- *.tar.gz >SHA256SUMS)
 # Its own version, for a run without --version.
 own=$(sed -n 's/^version=//p' "$script")
 release "$own"
@@ -114,13 +120,17 @@ CUT=no
 refuses "a file that is not the release's" "the download is damaged or false" --version 0.13.0 --dir "$d"
 refuses "sums without the file" "does not name wasmkeep-0.14.0" --version 0.14.0 --dir "$d"
 refuses "a binary that is not that version" "it said '0.11.0'" --version 0.12.0 --dir "$d"
+refuses "an archive with a link in it" "or a link: nothing was changed" --version 0.16.0 --dir "$d"
 refuses "a version that was never released" "Is 0.15.0 a release?" --version 0.15.0 --dir "$d"
 for v in 1.2 1.2.3.4 latest 1..2 ../../x 1.2.x ''; do
   refuses "'$v' is no version" "is not a version" --version "$v" --dir "$d"
 done
 refuses "an unknown word" "unknown: --sever" --sever
 
+refuses "no cosign, and a signature is required" "needs cosign 3, and none is here" --require-signature --dir "$d"
 stub cosign 'echo "GitVersion:    v2.4.1"'
+refuses "nor does cosign 2 do" "needs cosign 3, and v2.4.1 is here" --require-signature --dir "$d"
+check "which it knows before it downloads" asked_nothing
 rm -rf "$d"
 installs "cosign 2 is not asked" "0.11.0" --version 0.11.0 --dir "$d"
 check "and that is said" said "that needs cosign 3"
@@ -128,6 +138,8 @@ stub cosign '[ "$1" = version ] && { echo "GitVersion:    v3.0.2"; exit; }; echo
 rm -rf "$d"
 installs "cosign 3 checks the signature" "0.11.0" --version 0.11.0 --dir "$d"
 check "and that is said" said "its signature says"
+rm -rf "$d"
+installs "and that satisfies --require-signature" "0.11.0" --require-signature --version 0.11.0 --dir "$d"
 check "for this tag" grep -q -- "refs/tags/v0.11.0 .*token.actions.githubusercontent.com .*SHA256SUMS\$" "$t/cosign"
 stub cosign '[ "$1" = version ] && { echo "GitVersion:    v3.0.2"; exit; }; echo "no matching signatures" >&2; exit 1'
 refuses "a signature that is not right" "the signature of the release is not right" --dir "$d"
@@ -205,6 +217,19 @@ CUT=no
 check "a cut download: nothing changed" [ -z "$(all)" ]
 check "nor a user made" sh -c '! id wasmkeep >/dev/null 2>&1'
 
+# Its parent is there already, and not root's alone.
+no_user() { ! id wasmkeep >/dev/null 2>&1; }
+mkdir "$home"
+for rights in "daemon 755" "root 775" "root 757" "root 1777" "root 2775"; do
+  chown "${rights% *}" "$home"
+  chmod "${rights#* }" "$home"
+  run --server --yes --version 0.10.0
+  check "$home with '$rights' is refused" [ "$status" != 0 ]
+  check "and nothing changed" sh -c '[ -z "$(ls -A /var/lib/wasmkeep)" ] && [ ! -e /usr/local/bin/wasmkeep ]'
+  check "nor a user made" no_user
+done
+rmdir "$home"
+
 # It ends in the middle: the unit cannot be written.
 real=$(command -v install)
 stub install "case \$* in *wasmkeep.service*) echo 'install: no space left' >&2; exit 1 ;; esac; exec $real \"\$@\""
@@ -244,6 +269,9 @@ check "and of the directory" said "$home/data is there with 'wasmkeep 755'"
 check "the service is the reader's to restart" said "sudo systemctl restart wasmkeep"
 run --server --yes --version 0.10.0
 check "an older one over it is refused" said "newer than 0.10.0"
+sed -i '/^wasmkeep:/s#:[^:]*$#:/bin/sh#' /etc/passwd
+run --server --version 0.11.0
+check "a user who can log in is said" said "with the shell '/bin/sh'"
 run --server --version 0.11.0
 check "with an app there: how to start it" said "sudo systemctl enable --now wasmkeep"
 
