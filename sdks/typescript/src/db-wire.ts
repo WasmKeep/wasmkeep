@@ -5,6 +5,7 @@
 
 import type { Value } from "wasmkeep:actor/types@0.2.0";
 
+import { point } from "./directory-state";
 export const READ = "/wasmkeep-db/v1/read";
 export const WRITE = "/wasmkeep-db/v1/write";
 export const PREFIX = "/wasmkeep-db/v1";
@@ -306,8 +307,33 @@ export function utf8Length(s: string): number {
 // A byte order mark stays, so the body is not JSON, as in the Rust SDK.
 const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** Reads a request body, as the Rust handler does. */
-export function decodeRequest(body: Uint8Array, limits: Limits): Decoded[] | Refusal {
+/** A client's list of migrations: how long it is, and its digest. */
+export interface Named {
+  count: number;
+  digest: string;
+}
+
+/** The digest of each beginning of `list`: a chain, as in every SDK. */
+export function digests(list: readonly string[]): string[] {
+  let last = "";
+  return list.map((sql) => (last = point(`${last}:${sql}`).toString(16).padStart(16, "0")));
+}
+
+/** `undefined` for an empty list. */
+export function named(list: readonly string[]): Named | undefined {
+  return list.length === 0 ? undefined : { count: list.length, digest: digests(list)[list.length - 1] };
+}
+
+function readNamed(j: unknown): Named | undefined {
+  if (!only(j, ["count", "digest"])) return undefined;
+  const { count, digest } = j;
+  const whole = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
+  return whole && typeof digest === "string" && /^[0-9a-f]{16}$/.test(digest) ? { count, digest } : undefined;
+}
+
+/** Reads a request body, as the Rust handler does; `named` gets the client's
+ * migrations, if it names some. */
+export function decodeRequest(body: Uint8Array, limits: Limits, named?: (n: Named) => void): Decoded[] | Refusal {
   const bad = (message: string): Refusal => ({ status: 400, code: "bad-request", message });
   const big = (message: string): Refusal => ({ status: 413, code: "too-large", message });
   let text: string;
@@ -322,7 +348,12 @@ export function decodeRequest(body: Uint8Array, limits: Limits): Decoded[] | Ref
   } catch {
     return bad("the body is not JSON");
   }
-  if (!only(j, ["statements"])) return bad('expected {"statements": [...]} and nothing else');
+  if (!only(j, ["statements", "migrations"])) return bad('expected {"statements": [...]} and nothing else');
+  if (j.migrations !== undefined) {
+    const n = readNamed(j.migrations);
+    if (n === undefined) return bad("migrations must be a count and a digest");
+    named?.(n);
+  }
   const items = j.statements;
   if (!Array.isArray(items)) return bad("statements must be an array");
   if (items.length === 0) return bad("no statements");
@@ -487,6 +518,66 @@ export function decodeReply(status: number, body: Uint8Array, statements: readon
     if (o === undefined) throw badReply();
     return o;
   });
+}
+
+// ------------------------------------------------------------- migrations
+
+export const MIGRATE = "/wasmkeep-db/v1/migrate";
+
+/** {@link encodeRequest}, by a client with these migrations. */
+export function encodeNamed(statements: readonly Statement[], n: Named | undefined): string {
+  const body = encodeRequest(statements);
+  return n === undefined ? body : `${body.slice(0, -1)},"migrations":{"count":${n.count},"digest":"${n.digest}"}}`;
+}
+
+function parsed(body: Uint8Array): unknown {
+  try {
+    return JSON.parse(strict.decode(body));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The `error` of an answer that is one. */
+export function codeOf(body: Uint8Array): unknown {
+  const j = parsed(body);
+  return typeof j === "object" && j !== null ? (j as { error?: unknown }).error : undefined;
+}
+
+/** `f`, whose error says so if the answer `body` is that of a class from before
+ * a client could have migrations. */
+export function explaining<T>(body: Uint8Array, f: () => T): T {
+  try {
+    return f();
+  } catch (e) {
+    const code = codeOf(body);
+    if (!(e instanceof DbError) || e.kind !== "refused" || (code !== "bad-request" && code !== "not-found")) throw e;
+    throw new DbError(
+      "refused",
+      `${e.detail} (a database class that is older than this client takes no migrations from it: ` +
+        "deploy db.wasm of 0.21 or later, or leave them out of the client)",
+      { status: e.status },
+    );
+  }
+}
+
+/** How many migrations an answer of {@link MIGRATE} says were applied. */
+export function decodeMigrated(status: number, body: Uint8Array): number {
+  return explaining(body, () => {
+    if (status !== 200) decodeReply(status, body, []);
+    const j = parsed(body);
+    const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+    if (!only(j, ["applied", "count"]) || !count(j.count) || !count(j.applied)) throw badReply();
+    return j.applied;
+  });
+}
+
+/** The error of a call to {@link MIGRATE} that failed, or whose outcome is not known. */
+export function migrateCallFailed(e: string): DbError {
+  return new DbError(
+    "call",
+    `migrations: ${e}. Nothing else of this request ran, and each migration is applied once: it is safe to send again`,
+  );
 }
 
 // ---------------------------------------------------- transaction control

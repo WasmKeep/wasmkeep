@@ -4,8 +4,8 @@ Every actor has its own SQLite database. For tables several actors
 share (users, orders, a catalogue), the SDKs have a
 **database pattern**: one actor owns the tables, like a Cloudflare D1
 database, and the app's other actors and its front send it SQL with a
-client over `actors.call`. The class that owns the tables is written in Rust or
-TypeScript; its clients in those, and in [Python, Go, C and
+client over `actors.call`. From 0.21 the class that owns the tables comes ready with a
+release, `db.wasm`; its clients are in Rust, TypeScript and [Python, Go, C and
 Zig](#python-go-c-and-zig). It gets what every actor gets (replication,
 failover, the access rules) and has the same limits. Why, and the exact
 wire format, are in [ADR 0029](adr/0029-a-database-client-as-an-sdk-pattern.md).
@@ -21,10 +21,74 @@ A working app: [`examples/db`](../examples/db) (Rust) and
 
 ## The database class
 
-A class with the SDK's handler and its schema, deployed `internal` (the
-project file's default; `--access db=internal` with `wasmkeep serve`), so
-outside requests never even create an actor. Each actor of the class is
-one database: `db/main`, or `db/eu` and `db/us`, or one per tenant.
+Name `db.wasm` of a [release](https://github.com/WasmKeep/wasmkeep/releases) in the app's
+[`wasmkeep.toml`](project-file.md), beside your own class:
+
+```toml
+[classes.db]
+component = "db.wasm"
+access = "internal"
+
+[classes.app]
+component = "app.wasm"
+access = "open"
+```
+
+Each actor of the class is one database: `db/main`, or `db/eu` and `db/us`, or one per tenant. Outside
+requests never even create an actor. The class has no code of yours, so **your client brings the schema:**
+
+```ts
+import { db } from "@wasmkeep/sdk";
+
+const main = new db.Client("db/main", {
+  migrations: [
+    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX todos_done ON todos (done)",
+  ],
+});
+main.exec("INSERT INTO todos (text) VALUES (?1)", ["buy milk"]);
+```
+
+```rust
+let main = db::Client::new("db/main").migrations(&[
+    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX todos_done ON todos (done)",
+]);
+```
+
+Python, Go, C and Zig cannot bring one yet: call the database from them, and migrate from Rust or TypeScript.
+
+- **Each migration runs once,** in its own durable transaction, before the first request that needs it. The
+  request then runs as if nothing had been. Later ones cost nothing more.
+- **Only ever append to the list,** and give the same one to every client of the database: keep it in one
+  module. Leave the table `wasmkeep_db_migrations` alone in your own SQL.
+- **A migration must leave the version before working.** While a deploy rolls, and for as long as you have
+  rolled back, old code runs on the newer tables; its shorter list is accepted. Add a table or a
+  column in one release, and drop the old one in a later one.
+- **Run a slow one in a deploy step,** not in the first user's request: `main.migrate()` from a route of
+  your own applies what is missing and says how many. Each migration has the time of one event (30 s, and
+  2 s of SQLite's CPU). What is applied when it is cut stays applied; call again.
+- **A migration that fails** is answered to every request that brings this list, with its number and SQLite's
+  message (`database answered 409: migration 2 (from 0) failed: ...`), and the request does not run. The
+  database does not start it again for 30 s, unless the list changes. Those before it stay applied.
+- **Two lists that part** (`migration 1 (from 0) is another one here`): the one that came first holds, and the
+  other is refused until somebody acts. The usual way there is a rollback, then the text of a bad migration
+  corrected. Put the applied text back into the list, and append the correction as a new migration.
+
+Its settings are configuration, a `config` file of the class:
+
+| Setting | |
+| --- | --- |
+| `CALLERS` | Who may use it, with commas: `front`, a class of the app (`worker`), or one actor (`worker/main`; `{name}` is the database's own name, so `worker/{name}` gives each worker its own database). Everybody in the app, if it is not set |
+| `MIGRATORS` | Who of them may bring migrations. All of them, if it is not set. An aid against accidents: whoever may use the database may send it any SQL |
+| `MAX_REQUEST_BYTES`, `MAX_STATEMENTS`, `MAX_SQL_BYTES`, `MAX_PARAMS`, `MAX_RESPONSE_BYTES` | [The limits](#limits) of one request |
+
+A value that is wrong is named in the answer of every request (`500`) and in the log.
+
+### A class of your own
+
+In Rust you can write the class yourself, for a route of your own beside the SDK's handler, or your own code
+in one transaction with the tables. It has its migrations in its code:
 
 ```rust
 use wasmkeep_sdk::{db, http};
@@ -52,30 +116,29 @@ impl http::Guest for Db {
 wasmkeep_sdk::export!(Db);
 ```
 
-In TypeScript, the whole class is one call:
-
-```ts
-import { db } from "@wasmkeep/sdk";
-
-export default db.define({
-  migrations: [
-    "CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
-    "CREATE INDEX todos_done ON todos (done)",
-  ],
-});
-```
-
 - **Migrations** run in `init`, each once, in its own durable
   transaction, recorded in the table `wasmkeep_db_migrations`. Only ever
   append to the list: an edited entry, or a component listing fewer
   migrations than the database has applied, fails init and applies
   nothing. Leave that table alone in your own SQL.
-- **Who may call**: `db::handle_allowing(request, out, |caller| ...)`
-  (TypeScript: `allow` in `db.define` or `db.handle`) refuses callers
+- **Who may call**: `db::handle_allowing(request, out, |caller| ...)` refuses callers
   you do not list; it gets `tenant/class/name` as the host sends it, the
   name percent-encoded (`room%201`), the front being `tenant/_front/main`.
-- **Limits**: `db::handle_with(&limits, ...)` (TypeScript: `limits`)
-  changes the caps below.
+- **Limits**: `db::handle_with(&limits, ...)` changes the caps below.
+- **A client with migrations** may call it too, if its list is the class's own or a beginning of it.
+
+### From a class of your own to the component
+
+TypeScript's `db.define`, `db.handle` and `db.migrate` are deprecated in 0.21 and go in 0.22; the client stays.
+
+1. Build with the 0.21 SDK, give every client the same list as the class (`migrations`), and deploy.
+2. Give the class `db.wasm`, move `limits` and `allow` to its configuration, and deploy.
+
+The tables and what is applied stay as they are. In one step it works too, but while nodes change over
+(they ask for a new version every 3 s), a request from the new client to a class of before
+0.21 is refused, `400`, and runs nothing. The way back is the same two deploys the other way round.
+**What a component cannot do:** your own code beside `db.handle` in one transaction. In TypeScript, keep such
+tables in the storage of an actor of your own.
 
 ## The client
 

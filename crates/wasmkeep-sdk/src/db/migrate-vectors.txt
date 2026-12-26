@@ -1,0 +1,41 @@
+# The migrations of a database that a client brings (ADR 0029, amendment of 2026-12-26). A
+# client without any sends what wire-vectors.txt says. Read by the unit tests of each SDK that
+# has them (sdks/gaps.txt).
+#
+# digest|<list>|<digest>            the digest of a list: a chain from the empty text, each link
+#                                   point(<last> ":" <statement>) as 16 hex digits, `point` of the directory
+# request|<SQL>|<list>|<body>       one write, by a client with this list
+# list|<list>|<body>                what it sends to /wasmkeep-db/v1/migrate
+# migrated|<status>|<body>|<result> what it makes of the answer: `applied <n>`, or `error <text>`
+# unknown|<text>|<result>           what it says when that call failed, or its outcome is not known
+#
+# list: each statement in hex, with commas; `-` for none
+digest|435245415445205441424c4520746f646f732028696420494e5445474552205052494d415259204b45592c20746578742054455854204e4f54204e554c4c29|899ca126fa795963
+digest|435245415445205441424c4520746f646f732028696420494e5445474552205052494d415259204b45592c20746578742054455854204e4f54204e554c4c29,43524541544520494e44455820746f646f735f74657874204f4e20746f646f7320287465787429|4b973f7782be9fb0
+digest|61,6263|0a1190b6b419b356
+digest|6162,63|fa2f150b1c949a79
+digest|610a|26771b32339a8895
+digest|61|28f71f9709168a62
+digest|610d0a|013ef30c081852c6
+digest|435245415445205441424c4520c3a974c3a920287829,2d2d20f09f9880|262739de7abd6a03
+digest|53454c454354203130|0f222321a357a1f0
+request|INSERT INTO todos (text) VALUES ('x')|-|{"statements":[{"sql":"INSERT INTO todos (text) VALUES ('x')","params":[],"rows":false}]}
+request|INSERT INTO todos (text) VALUES ('x')|435245415445205441424c4520746f646f732028696420494e5445474552205052494d415259204b45592c20746578742054455854204e4f54204e554c4c29|{"statements":[{"sql":"INSERT INTO todos (text) VALUES ('x')","params":[],"rows":false}],"migrations":{"count":1,"digest":"899ca126fa795963"}}
+request|INSERT INTO todos (text) VALUES ('x')|435245415445205441424c4520746f646f732028696420494e5445474552205052494d415259204b45592c20746578742054455854204e4f54204e554c4c29,43524541544520494e44455820746f646f735f74657874204f4e20746f646f7320287465787429|{"statements":[{"sql":"INSERT INTO todos (text) VALUES ('x')","params":[],"rows":false}],"migrations":{"count":2,"digest":"4b973f7782be9fb0"}}
+list|435245415445205441424c4520746f646f732028696420494e5445474552205052494d415259204b45592c20746578742054455854204e4f54204e554c4c29,43524541544520494e44455820746f646f735f74657874204f4e20746f646f7320287465787429|{"migrations":["CREATE TABLE todos (id INTEGER PRIMARY KEY, text TEXT NOT NULL)","CREATE INDEX todos_text ON todos (text)"]}
+list|53454c45435420276122625c270a,c3a9|{"migrations":["SELECT 'a\"b\\'\n","é"]}
+migrated|200|{"applied":1,"count":3}|applied 1
+migrated|200|{"applied":0,"count":3}|applied 0
+migrated|200|{"applied":1}|error database answered 200: malformed reply from database
+migrated|200|{"count":1}|error database answered 200: malformed reply from database
+migrated|200|{"applied":-1,"count":1}|error database answered 200: malformed reply from database
+migrated|200|{"applied":1,"count":1,"more":1}|error database answered 200: malformed reply from database
+migrated|200|{"results":[]}|error database answered 200: malformed reply from database
+migrated|200|not JSON|error database answered 200: malformed reply from database
+migrated|409|{"error":"migration-failed","statement":1,"message":"migration 1 (from 0) failed: syntax error: near \"CREAT\": syntax error"}|error database answered 409: migration 1 (from 0) failed: syntax error: near "CREAT": syntax error
+migrated|409|{"error":"migrations-differ","statement":0,"message":"migration 0 (from 0) is another one here"}|error database answered 409: migration 0 (from 0) is another one here
+migrated|403|{"error":"forbidden","message":"no"}|error database answered 403: no
+migrated|413|{"error":"too-large","message":"request body over 9 bytes"}|error too large: request body over 9 bytes
+migrated|404|{"error":"not-found","message":"no such path /x"}|error database answered 404: no such path /x (a database class that is older than this client takes no migrations from it: deploy db.wasm of 0.21 or later, or leave them out of the client)
+migrated|400|{"error":"bad-request","message":"what"}|error database answered 400: what (a database class that is older than this client takes no migrations from it: deploy db.wasm of 0.21 or later, or leave them out of the client)
+unknown|call to db/main: timeout|migrations: call to db/main: timeout. Nothing else of this request ran, and each migration is applied once: it is safe to send again

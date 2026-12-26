@@ -668,6 +668,8 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
     ]),
     ("A database kept by one actor", "database.md", &[
         ["db::Client::new", "new db.Client", "db.Client", "db.New", "wk_db_client", "wk.db.Client.init"],
+        ["db::Client::migrations", "new db.Client", "gap:db-migrations", "gap:db-migrations", "gap:db-migrations", "gap:db-migrations"],
+        ["db::Client::migrate", "db.Client.migrate", "gap:db-migrations", "gap:db-migrations", "gap:db-migrations", "gap:db-migrations"],
         ["db::Client::query", "db.Client.query", "db.Client.query", "db.Client.Query", "wk_db_query", "wk.db.Client.query"],
         ["db::Client::exec", "db.Client.exec", "db.Client.exec", "db.Client.Exec", "wk_db_exec", "wk.db.Client.exec"],
         ["db::Client::batch", "db.Client.batch", "db.Client.batch", "db.Client.Batch", "wk_db_batch", "wk.db.Client.batch"],
@@ -745,6 +747,7 @@ const OTHERWISE: &[(&str, &str, &str)] = &[
     ("Actor::on_websocket_close", "Zig", "`ws` for WebSocket, as in the C SDK it is made of"),
     ("export_front!", "TypeScript", "the module's default export is a front, made by `defineFront`"),
     ("broadcast::pusher::handler", "TypeScript", "`define` makes a class of actors, and Rust's delegates to a handler"),
+    ("db::Client::migrations", "TypeScript", "an option of the constructor: `new db.Client(address, { migrations })`"),
     ("env::get", "Go", "one flat namespace, where `get` alone says nothing: the call is the variable"),
     ("env::get", "C", "one flat namespace, where `get` alone says nothing: the call is the variable"),
     ("env::get", "Zig", "one flat namespace, where `get` alone says nothing: the call is the variable"),

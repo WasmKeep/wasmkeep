@@ -1,8 +1,5 @@
-// The database class of the db example, in TypeScript: one actor per
-// database (`db/main`), its schema applied by `db.migrate` on start,
-// serving the SDK's protocol to the app's other actors only (an outside
-// client gets 403). The same schema and limits as the Rust class in
-// examples/db/database, so either answers either app.
+// TypeScript's own database class, deprecated in 0.21: a release has it in Rust (`db.wasm`).
+// The schema and the limits of examples/db/database, so that either answers either app.
 import { db } from "@wasmkeep/sdk";
 
 export default db.define({

@@ -491,6 +491,27 @@ impl http::Guest for TestActor {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        // A client of `db/main` (db_component): the statement, then its migrations.
+        if path == "/db-client" {
+            use wasmkeep_sdk::db::Client;
+            let body = http::read_body(&request, 1 << 20).unwrap_or_default();
+            let body = String::from_utf8(body).unwrap_or_default();
+            let mut texts = body.split('\u{1}');
+            let sql = texts.next().unwrap_or_default();
+            let list: Vec<&str> = texts.collect();
+            let client = Client::new("db/main").migrations(&list);
+            let said = match query_param(&full, "do").as_deref() {
+                Some("migrate") => client.migrate().map(|n| n.to_string()),
+                Some("exec") => client.exec(sql, &[]).map(|n| n.to_string()),
+                _ => client.query(sql, &[]).map(|rows| {
+                    let first = rows.values.first().and_then(|r| r.first());
+                    first.and_then(Value::as_i64).unwrap_or(-1).to_string()
+                }),
+            };
+            let said = said.unwrap_or_else(|e| e.to_string());
+            http::respond(out, 200, "text/plain", said.as_bytes());
+            return;
+        }
         if let Some(route) = path.strip_prefix("/sdk/") {
             let url = query_param(&full, "url").unwrap_or_default();
             script::serve(&request, out, route, &url);

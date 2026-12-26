@@ -1285,8 +1285,8 @@ jobs:
           (cd crates/wasmkeep-server/tests/guests/ts-released && npm ci && npm run build)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
-      - name: a sharded map whose classes are those of released TypeScript SDKs, moved to the Rust ones
-        run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --locked --no-fail-fast
+      - name: a sharded map and a database whose classes are those of released TypeScript SDKs, moved to the Rust ones
+        run: cargo nextest run -p wasmkeep-server --test typescript_to_rust_maps --test db_component --locked --no-fail-fast
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
       # runner's few cores push over.
@@ -1371,6 +1371,7 @@ jobs:
             examples/sharded-kv/operator
             examples/patterns/tree
             examples/patterns/big-room
+            examples/patterns/db
             examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger

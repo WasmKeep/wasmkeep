@@ -9,3 +9,5 @@ directory.wasm
 tree.wasm
 big_room.wasm
 big_room-starlingmonkey.wasm
+database.wasm
+database-starlingmonkey.wasm
