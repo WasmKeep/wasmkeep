@@ -72,13 +72,15 @@ toml.workspace = true
 # The read-only, counted store of `cluster verify` (the `ObjectStore` trait is
 # an async-trait); also the LIST/GET-only sources of tests. Already locked.
 async-trait.workspace = true
+# HMAC-SHA256: the test kit's bucket checks who signed a request; already in the tree.
+ring.workspace = true
+# Why a request of a dead node has no answer; already a workspace dependency.
+thiserror.workspace = true
 
 [dev-dependencies]
 wat.workspace = true
 # io-util: the fake S3 server of the link proof's tests reads and writes its sockets.
 tokio = { workspace = true, features = ["test-util", "io-util"] }
-# HMAC-SHA256 for that server's SigV4 check, independent of object_store's signer; already in the tree.
-ring.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -28,6 +28,8 @@ use wasmkeep_server::{ClusterConfig, LeaseConfig};
 
 use crate::WatchedBucket;
 
+pub mod bucket;
+
 /// The kit's bucket, as `--bucket` names it. It holds one app, at its root.
 pub const BUCKET_URL: &str = "s3://wasmkeep-test-kit";
 const BUCKET: &str = "wasmkeep-test-kit";
