@@ -29,7 +29,8 @@
 - **The errors of a directory and of a counting tree say why, in every SDK:** `directory 403: not the
   owner`, where they said `directory 403: directory refused request`. The kinds and the statuses are the
   same: match on those.
-- **This version takes over an app from 0.19 on.** An app that has actors in the bucket, or registered
+- **This version takes over an app from 0.19 on** ([upgrading to 0.20](../deploy/upgrading-to-0.20.md) has
+  the order, and what cannot be undone from which moment). An app that has actors in the bucket, or registered
   nodes, and is not finalized at 0.19 is refused: by a node, by a server with `--app` and a bucket, and by
   every command that writes to it. Nothing is written. Before you install this version:
   1. start each app once on 0.19 (0.19.1 or later), also an app that no node serves now, and one of a version before 0.18
