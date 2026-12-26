@@ -1431,6 +1431,9 @@ struct Faulty {
     /// Deletes of files fail, each counted.
     fail_removals: AtomicBool,
     removals: std::sync::atomic::AtomicUsize,
+    /// Deletes stay on their way, their callers waiting; whoever set it lands them.
+    park_removals: AtomicBool,
+    parked: Arc<std::sync::Mutex<Vec<object_store::path::Path>>>,
     /// A read of the ownership record of `ghost` waits, each counted.
     hold_ghost: AtomicBool,
     ghost_reads: std::sync::atomic::AtomicUsize,
@@ -1506,6 +1509,17 @@ impl ObjectStore for Faulty {
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
         use futures_util::StreamExt as _;
+        if self.park_removals.load(Ordering::SeqCst) {
+            let parked = Arc::clone(&self.parked);
+            return locations
+                .then(move |path| {
+                    if let Ok(path) = path {
+                        parked.lock().unwrap().push(path);
+                    }
+                    std::future::pending()
+                })
+                .boxed();
+        }
         if !self.fail_removals.load(Ordering::SeqCst) {
             return self.inner.delete_stream(locations);
         }
@@ -3278,4 +3292,58 @@ async fn a_removal_that_failed_is_not_tried_again_at_once() {
         file_keys(&store).await.0.is_empty()
     })
     .await;
+}
+
+/// An event is cut at its time limit with a file's DELETE on the way. The next event writes
+/// the file, on the same node or (`moved`) on another one, and is acknowledged. Then the
+/// DELETE lands.
+async fn a_delete_of_a_cut_event_lands_late(moved: bool) {
+    use object_store::ObjectStoreExt as _;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faulty) as _;
+    let short = |c: &mut ActorConfig| c.wall_per_event = Duration::from_secs(2);
+    let a = class_node_with(
+        Some(("a", &store)),
+        d1.path(),
+        "blob",
+        blob_actor_wasm(),
+        short,
+    )
+    .await;
+    settle().await;
+    let file = format!("{A}/b/f");
+    let put = call(a.addr, "PUT", &file, "", b"old").await;
+    assert_eq!(put.status, 200, "{}", put.body);
+
+    faulty.park_removals.store(true, Ordering::SeqCst);
+    let cut = call(a.addr, "DELETE", &file, "", b"").await;
+    assert!(cut.status >= 500, "{} {}", cut.status, cut.body);
+    faulty.park_removals.store(false, Ordering::SeqCst);
+    let parked = std::mem::take(&mut *faulty.parked.lock().unwrap());
+    assert_eq!(parked.len(), 1, "{parked:?}");
+
+    let node = if moved {
+        super::stop_listening(a).await;
+        blob_node("b", d2.path(), &store).await
+    } else {
+        a
+    };
+    let put = call(node.addr, "PUT", &file, "", b"new").await;
+    // An honest refusal would do; what was acknowledged stays.
+    if put.status == 200 {
+        let _ = faulty.inner.delete(&parked[0]).await;
+        let there = call(node.addr, "GET", &file, "", b"").await;
+        assert_eq!((there.status, there.body.as_str()), (200, "new"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_of_a_cut_event_takes_no_later_file_on_the_same_node() {
+    a_delete_of_a_cut_event_lands_late(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_of_a_cut_event_takes_no_later_file_after_a_move() {
+    a_delete_of_a_cut_event_lands_late(true).await;
 }

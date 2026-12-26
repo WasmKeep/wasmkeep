@@ -559,4 +559,6 @@ fn unavailable(e: impl std::fmt::Display) -> BlobError {
 }
 
 #[cfg(test)]
+mod late_tests;
+#[cfg(test)]
 mod tests;
