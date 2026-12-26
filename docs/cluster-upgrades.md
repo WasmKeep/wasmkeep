@@ -95,7 +95,9 @@ page says; these are the checks and the commands it uses.
   pending` (every live node runs the new version, the floor is still the
   old one), `no live node`, `node below the floor`, or `refused`. It names
   the nodes that block a finalize. Exit code 0 for `one version`, 3 while
-  an upgrade is under way, 1 when something needs attention.
+  an upgrade is under way, 1 when something needs attention. It also says
+  for which app no node of the version that you ask with would start, and
+  what to do first: ask with the new `wasmkeep` before the first node.
   `wasmkeep cluster status` prints the same floor and state in one line
   per app.
 - **`wasmkeep cluster upgrade finalize --yes`** ends the upgrade: it

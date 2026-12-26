@@ -29,14 +29,14 @@ as it is. (0.20.0 was tagged and never published.)
    wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
    ```
 
-2. **Look at the floor of each app:**
+2. **Ask the new command, before you install 0.21 on a node.** On any machine that has the `wasmkeep` of 0.21:
 
    ```bash
    wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX
    ```
 
-   Each says `floor: 0.20`. **Read that line, not only the exit code:** with `floor: 0.19` and no live node it ends
-   with 3 and names no fault, and a node of 0.21 does not start for that app. Start it once on 0.20, and finalize.
+   It only reads. Each app says `floor: 0.20`. One that says `floor: 0.19` was not finalized: the command warns that
+   no node of 0.21 starts for it, says what to do first, and ends with 1. Start it once on 0.20, and finalize.
 3. **Make a backup** ([back up and restore](backup-and-restore.md)).
 4. **Move one node at a time.** For each:
 
@@ -96,8 +96,8 @@ When you build with the SDK of 0.21, look at these:
 - **TypeScript:** `room.join(room, directory, client, after)` is deprecated: write `new room.Client(room).join(directory,
   client, after)`. A front that throws answers `internal server error`, where it was `internal error`.
 - **C and Zig:** the error texts of sharded maps and counting trees have no newline at their end.
-- **The names that 0.20 deprecated are still there,** also where a comment in the SDK says that they go in 0.21. Move
-  away from them now.
+- **The names that 0.20 deprecated are still there,** where its comments and notes said that they go in 0.21. They go
+  in 0.22: move away from them now.
 
 ## Classes in TypeScript move to components
 

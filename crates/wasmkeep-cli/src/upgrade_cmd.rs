@@ -127,7 +127,7 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
                 .block_on(read_too_old(&bucket, named(&args.app).as_deref(), &apps))
                 .map_err(|e| anyhow::anyhow!("reading the apps' upgrade floors: {e}"))?;
             let code = if old.is_empty() {
-                status_exit(&apps)
+                status_exit(&apps, this)
             } else {
                 1
             };
@@ -171,10 +171,11 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
 }
 
 /// The exit code of `upgrade status` over `apps`: the worst of their
-/// states (1 over 3 over 0); 3 with no app at all.
-pub(crate) fn status_exit(apps: &[AppUpgrade]) -> u8 {
+/// states (1 over 3 over 0), 1 also where no node of this version starts
+/// ([`start_warning`]); 3 with no app at all.
+pub(crate) fn status_exit(apps: &[AppUpgrade], this: Minor) -> u8 {
     let codes = || apps.iter().map(|a| a.state.exit_code());
-    if codes().any(|c| c == 1) {
+    if codes().any(|c| c == 1) || apps.iter().any(|a| start_warning(a, this).is_some()) {
         1
     } else if apps.is_empty() || codes().any(|c| c == 3) {
         3
@@ -239,6 +240,27 @@ pub(crate) fn too_old_text(old: &[(String, String)]) -> String {
         let _ = writeln!(out, "  {app}: {why}");
     }
     out
+}
+
+/// That a node of this version is refused by the app's floor, as its start says it
+/// ([`upgrade::floor_from_below`]), and what to do first: for who asks before the first
+/// node. Nothing where one of this version serves the app: the state says `finalize`
+/// then. An app from before the oldest floor is named by [`too_old_text`].
+pub(crate) fn start_warning(app: &AppUpgrade, this: Minor) -> Option<String> {
+    let found = app.floor.ok()?;
+    let floor = floor::in_force(found);
+    let serves = app.nodes.iter().any(|n| n.live && n.minor == Some(this));
+    let refused = upgrade::floor_from_below(found, this, !app.nodes.is_empty(), &[]).is_err();
+    if floor < floor::OLDEST || serves || !refused {
+        return None;
+    }
+    let before = this.previous()?;
+    Some(format!(
+        "no node of {this} starts for {}: its floor is {floor}, so its upgrade to {before} was \
+         never finalized. First bring every node of it to {before} (start one, if none runs), and \
+         run `wasmkeep cluster upgrade finalize` with that version's `wasmkeep`",
+        app.app
+    ))
 }
 
 /// A read-only command warns and goes on when a live node is outside
@@ -311,7 +333,8 @@ pub(crate) fn status_text(bucket: &str, apps: &[AppUpgrade], this: Minor) -> Str
                 .collect();
             crate::status::table(&mut out, ["  NODE", "VERSION", "LIVE"], &rows);
         }
-        if let Some(warning) = reader_warning(app, this) {
+        let warnings = [start_warning(app, this), reader_warning(app, this)];
+        for warning in warnings.into_iter().flatten() {
             let _ = writeln!(out, "  warning: {warning}");
         }
         out.push('\n');
@@ -354,9 +377,10 @@ pub(crate) fn status_json(apps: &[AppUpgrade], this: Minor) -> Value {
         "apps": apps.iter().map(app_json).collect::<Vec<_>>(),
         "warnings": apps
             .iter()
-            .filter_map(|a| reader_warning(a, this))
+            .flat_map(|a| [start_warning(a, this), reader_warning(a, this)])
+            .flatten()
             .collect::<Vec<_>>(),
-        "exit_code": status_exit(apps),
+        "exit_code": status_exit(apps, this),
     })
 }
 
