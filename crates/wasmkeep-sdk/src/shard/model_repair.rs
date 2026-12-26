@@ -360,6 +360,19 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
                 }
                 return Ok(r);
             }
+            // It has waited for thousands of alarms by then ([`Io::wait`]).
+            Err(Error::NotBuilt(why)) => {
+                let same = parts == io.w.incarnations();
+                let new = io.w.older.borrow().is_empty() && !io.w.unaware.get();
+                let lines = io.w.report(Some(io.w.highest())).lines;
+                let lines: Vec<_> = lines.iter().map(ToString::to_string).collect();
+                assert!(
+                    !(same && new && io.w.lives.get()),
+                    "THE REPAIR NEVER ENDS: {why}: {lines:?} after {:?}",
+                    io.steps
+                );
+                return Err(Error::NotBuilt(why));
+            }
             r => return r,
         }
     }

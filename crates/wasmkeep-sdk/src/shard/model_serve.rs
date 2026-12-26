@@ -3152,8 +3152,15 @@ fn a_source_that_the_map_names_again_serves_though_its_target_had_opened() {
     writes(&live, "kv/m.1", &key, "after it had opened");
     live.ctx("kv/m.1", true).flush().unwrap();
     let now = live.frame();
+    // Every state that the directory was in. It writes the map and the note of a change in
+    // one transaction, so there is none in which a change is noted and not made.
+    let mut all: Vec<&Frame> = frames.iter().chain([&now]).collect();
+    all.dedup_by_key(|f| f.dir.clone());
+    let states = all.iter().map(|f| f.dir.as_ref().unwrap());
+    let states: Vec<_> = states.map(|d| (d.map.version, d.open.is_some())).collect();
+    assert_eq!(states, [(1, false), (2, true)]);
     for keeper in [false, true] {
-        let mut back = vec![("directory", &frames[0])];
+        let mut back = vec![("directory", all[0])];
         back.extend(keeper.then_some((KEEPER, &frames[0])));
         let w = restored_with(small(), 7, &now, &back);
         let rows = w.held_by("kv/m.0");
