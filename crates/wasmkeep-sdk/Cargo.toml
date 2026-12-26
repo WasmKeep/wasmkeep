@@ -40,6 +40,9 @@ fault-injection = ["actor"]
 # the Rust side of the TypeScript SDK's typed clients. No dependency, and
 # independent of `actor`: a front can use it too.
 client = []
+# Tests of an app whose node dies at a write (`test_kit`): for `[dev-dependencies]`, on the
+# machine that runs `cargo test`. No dependency.
+test-kit = []
 
 # The crate is a guest library: document it for the target actors build for.
 [package.metadata.docs.rs]
@@ -54,4 +57,4 @@ rusqlite.workspace = true
 # Turns `client` on for this crate's own tests and for workspace clippy and
 # nextest (scripts/check.sh), which build default features only. Dropped from
 # the published package: a dev-dependency has no version.
-wasmkeep-sdk = { path = ".", features = ["client"] }
+wasmkeep-sdk = { path = ".", features = ["client", "test-kit"] }

@@ -3,8 +3,7 @@
 //! it in lines of JSON: one request on standard input, one answer on standard output.
 //!
 //! - First it says `{"ready":{"url":...,"form":1,...}}`, `form` being that of these lines.
-//!   The URL stays: a request that comes
-//!   while a node is dead waits for the next one.
+//!   The URL stays: a request that comes while a node is dead waits for the next one.
 //! - `{"do":"die","at":"before-save","actor":"orders/main"}` kills the node at that actor's
 //!   next durable write, before it is in the bucket; `after-save`, once it is; `now`, at
 //!   once. The next node starts by itself, with an empty disk unless `"disk":"kept"`.

@@ -10,6 +10,7 @@
 - [Your first hour](tutorials/first-actor.md)
 - [Your first app](tutorials/first-app.md)
 - [A React app](build/react.md)
+- [Test what a death leaves](build/testing.md)
 - [From one node to three](tutorials/one-node-to-three.md)
 - [Going to production](tutorials/going-to-production.md)
 - [Languages](languages.md)

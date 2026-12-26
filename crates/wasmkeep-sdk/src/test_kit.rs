@@ -1,0 +1,497 @@
+//! Tests of an app whose node dies: at the moment of a write, which no request from outside
+//! can choose. For this machine, in `cargo test`; not for a component.
+//!
+//! ```toml
+//! [dev-dependencies]
+//! wasmkeep-sdk = { version = "0.23", features = ["test-kit"] }
+//! ```
+//!
+//! ```no_run
+//! use wasmkeep_sdk::test_kit::{After, TestApp, every_death};
+//!
+//! #[test]
+//! fn an_order_sent_again_is_kept_once() {
+//!     let app = TestApp::start("wasmkeep.toml");
+//!     let order = || app.post("/orders").header("idempotency-key", "k1").body("tea").send();
+//!     app.node_dies(After::Save("orders/main")); // at its next durable write, once
+//!     assert!(order().is_err()); // no answer: it may have happened
+//!     assert_eq!(order().unwrap().status(), 200); // on a new node, with an empty disk
+//!     assert_eq!(app.get("/orders").send().unwrap().text(), "tea\n");
+//! }
+//!
+//! #[test]
+//! fn an_order_is_kept_once_wherever_the_node_dies() {
+//!     every_death("wasmkeep.toml", |app| {
+//!         let order = || app.post("/orders").header("idempotency-key", "k1").body("tea").send();
+//!         while order().is_err() {}
+//!         assert_eq!(app.get("/orders").send().unwrap().text(), "tea\n");
+//!     });
+//! }
+//! ```
+//!
+//! It builds the project and runs it on a real node, with a bucket in memory, and needs the
+//! `wasmkeep` command of this version: on `PATH`, or named by `WASMKEEP_BIN`. The app's
+//! language does not matter: the test speaks HTTP to it.
+//!
+//! **What it does not promise.** One node at a time dies, at a write: not between two of
+//! them, and not in every order that a network can bring. A client that tries again within
+//! seconds finds the actor here, about 1.3 s after a death; in production that takes 15 s
+//! or more. An alarm that is overdue rings within half a second here, and within 10 s
+//! there. No clock can be moved.
+
+#![allow(clippy::panic)] // a fault of the kit is the test's, which panics
+
+use std::cell::Cell;
+use std::fmt;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpStream;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use crate::json::{self, Json};
+
+/// The form of the lines that `wasmkeep test-kit` speaks.
+const FORM: u64 = 1;
+
+/// The node dies before the write is in the bucket: nothing is left of it.
+#[derive(Debug, Clone, Copy)]
+pub enum Before<'a> {
+    /// The next durable write of this actor (`orders/main`).
+    Save(&'a str),
+}
+
+/// The node dies once the write is in the bucket, and before anybody hears of it.
+#[derive(Debug, Clone, Copy)]
+pub enum After<'a> {
+    /// The next durable write of this actor (`orders/main`).
+    Save(&'a str),
+}
+
+/// [`Before`] or [`After`].
+#[derive(Debug, Clone, Copy)]
+pub struct Moment<'a> {
+    at: &'static str,
+    actor: &'a str,
+}
+impl<'a> From<Before<'a>> for Moment<'a> {
+    fn from(Before::Save(actor): Before<'a>) -> Self {
+        let at = "before-save";
+        Self { at, actor }
+    }
+}
+impl<'a> From<After<'a>> for Moment<'a> {
+    fn from(After::Save(actor): After<'a>) -> Self {
+        let at = "after-save";
+        Self { at, actor }
+    }
+}
+
+struct Kit {
+    process: Child,
+    input: Option<ChildStdin>,
+    said: BufReader<ChildStdout>,
+}
+
+impl Kit {
+    fn line(&mut self) -> Json {
+        let mut line = String::new();
+        let read = self.said.read_line(&mut line);
+        json::parse(line.trim())
+            .filter(|_| read.is_ok())
+            .unwrap_or_else(|| panic!("the test kit ended: its log is above"))
+    }
+
+    /// The answer to one request.
+    fn ask(&mut self, asked: &str) -> Result<Json, String> {
+        let input = self.input.as_mut();
+        // One that ended says so in the next line.
+        let _ = input.map(|input| writeln!(input, "{asked}").and_then(|()| input.flush()));
+        let said = self.line();
+        match said.get("error").and_then(Json::as_str) {
+            Some(why) => Err(why.to_owned()),
+            None => Ok(said.get("ok").cloned().unwrap_or(Json::Null)),
+        }
+    }
+}
+
+/// An app of a `wasmkeep.toml` on a node of its own. It ends when this is dropped.
+pub struct TestApp {
+    url: String,
+    kit: Mutex<Kit>,
+}
+
+impl fmt::Debug for TestApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestApp")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TestApp {
+    /// Builds the project (a `wasmkeep.toml`, or its directory) and starts it. The local
+    /// values, `.env.local`, reach the front and every class, as with `wasmkeep dev`.
+    ///
+    /// # Panics
+    /// The app does not build or start, or there is no `wasmkeep` command: this is for tests.
+    #[must_use]
+    pub fn start(project: impl AsRef<Path>) -> Self {
+        Self::start_with(project, &[])
+    }
+
+    /// [`Self::start`], its node with these flags of `wasmkeep serve`, such as
+    /// `--allow-outbound 127.0.0.1` for a server of the test's own.
+    ///
+    /// # Panics
+    /// As [`Self::start`].
+    #[must_use]
+    pub fn start_with(project: impl AsRef<Path>, serve: &[&str]) -> Self {
+        let program = std::env::var_os("WASMKEEP_BIN").unwrap_or_else(|| "wasmkeep".into());
+        let mut process = Command::new(&program)
+            .args(["test-kit", "--project"])
+            .arg(project.as_ref())
+            .arg("--")
+            .args(serve)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the test kit needs the wasmkeep command, on PATH or named by WASMKEEP_BIN \
+                     (here {}): {e}",
+                    program.display()
+                )
+            });
+        let input = process.stdin.take();
+        let Some(said) = process.stdout.take() else {
+            panic!("the test kit has no output");
+        };
+        let mut kit = Kit {
+            process,
+            input,
+            said: BufReader::new(said),
+        };
+        let first = kit.line();
+        let ready = first.get("ready");
+        let form = ready.and_then(|r| r.get("form")).and_then(Json::as_count);
+        assert!(
+            form == Some(FORM),
+            "this SDK and the wasmkeep command do not fit each other: use the same version"
+        );
+        let url = ready.and_then(|r| r.get("url")).and_then(Json::as_str);
+        Self {
+            url: url.unwrap_or_default().to_owned(),
+            kit: Mutex::new(kit),
+        }
+    }
+
+    /// Where the app answers, `http://127.0.0.1:PORT`: the same through every death. A
+    /// request that comes while a node is dead waits for the next one.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Kills the node at this moment, once. The next one starts by itself, with an empty
+    /// disk: what it has is what the bucket has.
+    ///
+    /// # Panics
+    /// The app has no such class, or another death is still to come.
+    pub fn node_dies<'a>(&self, moment: impl Into<Moment<'a>>) {
+        let Moment { at, actor } = moment.into();
+        let mut line = format!("{{\"do\":\"die\",\"at\":\"{at}\",\"actor\":");
+        json::write_str(&mut line, actor);
+        line.push('}');
+        self.told(&line);
+    }
+
+    /// Kills the node now, and returns when the next one is there.
+    ///
+    /// # Panics
+    /// The next node did not start.
+    pub fn node_dies_now(&self) {
+        self.told(r#"{"do":"die","at":"now"}"#);
+    }
+
+    /// How many nodes have died. A test that waits for a death may ask whether it came.
+    ///
+    /// # Panics
+    /// The kit ended.
+    #[must_use]
+    pub fn deaths(&self) -> usize {
+        let status = self.told(r#"{"do":"status"}"#);
+        let deaths = status.get("deaths").and_then(Json::as_array);
+        deaths.map_or(0, <[Json]>::len)
+    }
+
+    /// A GET of this path.
+    pub fn get(&self, path: &str) -> Request<'_> {
+        self.request("GET", path)
+    }
+
+    /// A POST to this path.
+    pub fn post(&self, path: &str) -> Request<'_> {
+        self.request("POST", path)
+    }
+
+    /// Any other request.
+    pub fn request(&self, method: &str, path: &str) -> Request<'_> {
+        Request {
+            app: self,
+            line: format!("{method} {path}"),
+            headers: String::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn told(&self, line: &str) -> Json {
+        let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = kit.ask(line);
+        drop(kit);
+        said.unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    fn stalls(&self) -> u64 {
+        let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = kit.ask(r#"{"do":"status"}"#).ok();
+        status
+            .and_then(|s| s.get("stalls")?.as_count())
+            .unwrap_or(0)
+    }
+}
+
+thread_local! {
+    /// A case of [`every_death`] says itself what a stall means.
+    static IN_A_CASE: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !IN_A_CASE.get() {
+            let stalls = catch_unwind(AssertUnwindSafe(|| self.stalls())).unwrap_or(0);
+            if stalls > 0 {
+                eprintln!(
+                    "note: this machine stalled {stalls} times during this test, for longer than a \
+                     node's lease. The failure may come from that alone: run it again"
+                );
+            }
+        }
+        let kit = self.kit.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // The end of its input ends the kit, and its node.
+        drop(kit.input.take());
+        let _ = kit.process.wait();
+    }
+}
+
+/// Runs `test` once without a death, and then once for each death that can come: before
+/// each write that the app saved in the first run, and after it. Each run has the app as
+/// it was deployed. Allow some 3 s for each: a test whose app saves ten times takes a
+/// minute.
+///
+/// Write the test as its clients behave: one that has no answer sends the same again.
+///
+/// # Panics
+/// With `test`, after a line that says where the node died. If the machine stood still
+/// meanwhile, the run is made again; the third time it says that the machine stalled.
+pub fn every_death(project: impl AsRef<Path>, test: impl Fn(&TestApp)) {
+    let app = TestApp::start(project);
+    let mut said = app.told(r#"{"do":"case"}"#);
+    while said.get("case").is_some_and(|case| *case != Json::Null) {
+        IN_A_CASE.set(true);
+        let ran = catch_unwind(AssertUnwindSafe(|| test(&app)));
+        IN_A_CASE.set(false);
+        said = match ran {
+            Ok(()) => app.told(r#"{"do":"case"}"#),
+            Err(why) => {
+                let said = app.told(r#"{"do":"case","failed":true}"#);
+                if let Some(stalled) = said.get("stalled").and_then(Json::as_str) {
+                    panic!("{stalled}");
+                }
+                if let Some(place) = said.get("failed").and_then(Json::as_str) {
+                    eprintln!("every_death: {place}");
+                    IN_A_CASE.set(true);
+                    drop(app);
+                    IN_A_CASE.set(false);
+                    resume_unwind(why);
+                }
+                eprintln!("every_death: this machine stalled: the same once more");
+                said
+            }
+        };
+    }
+    let of = |name: &str| said.get(name).and_then(Json::as_count).unwrap_or(0);
+    let (deaths, missed) = (of("deaths"), of("missed"));
+    assert!(
+        deaths > 0,
+        "every_death: the app saved nothing in this test, so no node died"
+    );
+    if missed > 0 {
+        eprintln!(
+            "every_death: {missed} of {deaths} deaths did not come: this test does not save the \
+             same number of times in each run"
+        );
+    }
+}
+
+/// A request to the app: [`TestApp::get`], [`TestApp::post`].
+#[derive(Debug)]
+#[must_use = "it is sent by `send`"]
+pub struct Request<'a> {
+    app: &'a TestApp,
+    line: String,
+    headers: String,
+    body: Vec<u8>,
+}
+
+impl Request<'_> {
+    /// Adds a header.
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push_str(&format!("{name}: {value}\r\n"));
+        self
+    }
+
+    /// The body.
+    pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    /// Sends it.
+    ///
+    /// # Errors
+    /// No whole answer came: the node died, or a minute went by. What was asked for may
+    /// have happened.
+    pub fn send(self) -> Result<Response, NoAnswer> {
+        let host = self.app.url.trim_start_matches("http://");
+        let ask = || -> std::io::Result<Vec<u8>> {
+            let mut stream = TcpStream::connect(host)?;
+            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+            let head = format!(
+                "{} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n{}\r\n",
+                self.line,
+                self.body.len(),
+                self.headers
+            );
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&self.body)?;
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw)?;
+            Ok(raw)
+        };
+        let raw = ask().map_err(|e| NoAnswer(e.to_string()))?;
+        Response::read(&raw).ok_or_else(|| NoAnswer("the connection ended before it".into()))
+    }
+}
+
+/// No answer came, so nobody knows whether it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoAnswer(String);
+impl fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no answer ({}): it may have happened", self.0)
+    }
+}
+impl std::error::Error for NoAnswer {}
+
+/// The app's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    /// Its status.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The first value of this header, its name in any case.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let named = |(n, _): &&(String, String)| n.eq_ignore_ascii_case(name);
+        self.headers.iter().find(named).map(|(_, v)| v.as_str())
+    }
+
+    /// Its body.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Its body as text; what is not UTF-8 as `U+FFFD`.
+    #[must_use]
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// `None` unless all of it is there.
+    fn read(raw: &[u8]) -> Option<Self> {
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(raw.get(..end)?).ok()?;
+        let mut lines = head.split("\r\n");
+        let status = lines.next()?.split(' ').nth(1)?.parse().ok()?;
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_owned(), value.trim().to_owned()))
+            .collect();
+        let rest = raw.get(end + 4..)?;
+        let mut answer = Self {
+            status,
+            headers,
+            body: Vec::new(),
+        };
+        let chunked = answer
+            .header("transfer-encoding")
+            .is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
+        answer.body = if chunked {
+            unchunked(rest)?
+        } else if let Some(length) = answer.header("content-length") {
+            rest.get(..length.parse().ok()?)?.to_vec()
+        } else {
+            rest.to_vec()
+        };
+        Some(answer)
+    }
+}
+
+fn unchunked(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = std::str::from_utf8(rest.get(..line)?).ok()?;
+        let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+        if size == 0 {
+            return Some(body);
+        }
+        body.extend_from_slice(rest.get(line + 2..)?.get(..size)?);
+        rest = rest.get(line + 2 + size + 2..)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // test code
+
+    use super::*;
+
+    #[test]
+    fn an_answer_that_was_cut_is_none() {
+        let whole = b"HTTP/1.1 201 Created\r\nX-A: 1\r\nContent-Length: 5\r\n\r\nhello";
+        let read = Response::read(whole).unwrap();
+        assert_eq!((read.status(), read.text().as_str()), (201, "hello"));
+        assert_eq!(read.header("x-a"), Some("1"));
+        for cut in [0, 10, whole.len() - 6, whole.len() - 1] {
+            assert_eq!(Response::read(&whole[..cut]), None, "{cut}");
+        }
+        let chunks =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n";
+        assert_eq!(Response::read(chunks).unwrap().text(), "hello");
+        assert_eq!(Response::read(&chunks[..chunks.len() - 6]), None);
+    }
+}

@@ -46,6 +46,7 @@ wit="$root/crates/wasmkeep-wit/wit"
 rust_examples=(
   'hello||'
   'counter||actor'
+  'orders||actor'
   'rate-limiter||actor'
   'chat-room||actor'
   'watch/monitor|watch_monitor|actor'

@@ -102,6 +102,8 @@ pub mod room {
 }
 mod schema;
 pub mod shard;
+#[cfg(all(feature = "test-kit", not(target_family = "wasm")))]
+pub mod test_kit;
 mod value;
 mod wire;
 pub mod workflow;

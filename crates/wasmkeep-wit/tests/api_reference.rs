@@ -685,6 +685,14 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["front::is_channel", "isChannel", "wasmkeep.is_channel", "wasmkeep.Request.IsChannel", "wk_is_channel", "wk.Request.isChannel"],
         ["room::Client::join", "room.Client.join", "room.Client.join", "room.Client.Join", "wk_room_join", "wk.room.Client.join"],
     ]),
+    ("Tests in which a node dies", "build/testing.md", &[
+        ["test_kit::TestApp", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::start", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::node_dies", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::node_dies_now", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::TestApp::deaths", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+        ["test_kit::every_death", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit", "gap:test-kit"],
+    ]),
     ("Writing a workflow", "workflows.md#writing-a-workflow", &[
         ["workflow::Run", "workflow.define", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],
         ["workflow::Run::step", "workflow.Run.step", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine", "gap:workflow-engine"],

@@ -1351,6 +1351,7 @@ jobs:
           workspaces: |
             examples/hello
             examples/counter
+            examples/orders
             examples/rate-limiter
             examples/chat-room
             examples/watch/monitor
