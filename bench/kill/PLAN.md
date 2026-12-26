@@ -123,7 +123,9 @@ that changes who may write or when a write is acknowledged:
    words and counters did, not the wait: a short one, one stop and one kill of each node.
 5. **Old tenures, short history: again** if collection, snapshots or restores changed.
 6. **Old tenures, as shipped, 3 h: not again.** The short one shows the same with an option.
-7. **An upgrade under load** from the last minor release is in no cell yet, and belongs to each.
+7. **An upgrade under load** from the last release: with 1, from 0.21. The nodes begin with the
+   version before and come back as this one after their first death (`node.py --later`,
+   `upgrade.sh`), and both apps are finalized then.
 8. The end of a cell, the tampered run and the trial on one machine: with every cell.
 9. All of it on **the candidate's own file,** the one that is then published.
 10. A patch release: only the cell whose part it changes.

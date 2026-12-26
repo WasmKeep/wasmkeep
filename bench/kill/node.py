@@ -3,11 +3,12 @@
 kills it on request: the node is this process's own child, so nothing else on
 the machine can be hit.
 
-    node.py --listen IP:PORT --allow IP[,IP...] --log FILE --events FILE [--data DIR] -- BINARY serve ...
+    node.py --listen IP:PORT --allow IP[,IP...] --log FILE --events FILE [--data DIR] [--later BINARY] -- BINARY serve ...
 
 `POST /start`, `/kill` (SIGKILL) and `/stop` (SIGTERM, then wait) answer when
 done; `GET /` says whether the node runs. With --data, `POST /wipe` takes the
-stopped node's data directory away (renamed to DIR.gone-N): a disk lost. Each request must come from an
+stopped node's data directory away (renamed to DIR.gone-N): a disk lost. With --later,
+every start but the first runs that file instead: an upgrade, one node at a time. Each request must come from an
 address of --allow. Before a signal, the child's executable is checked against
 BINARY. --events gets one JSON line per start, signal and exit; an exit nobody
 asked for is `exit-unasked`, which fails the test. Standard library only.
@@ -25,9 +26,9 @@ import time
 
 
 class Node:
-    def __init__(self, command, log, events):
+    def __init__(self, command, log, events, later=None):
         self.command, self.log, self.events = command, log, events
-        self.binary = os.path.realpath(command[0])
+        self.binary, self.later = os.path.realpath(command[0]), later
         self.child = None
         self.asked = set()
         self.lock = threading.Lock()
@@ -43,9 +44,12 @@ class Node:
         with self.lock:
             if self.running():
                 return 409, "already running"
+            if self.child is not None and self.later:
+                self.command = [self.later, *self.command[1:]]
+                self.binary = os.path.realpath(self.later)
             with open(self.log, "ab") as log:
                 self.child = subprocess.Popen(self.command, stdout=log, stderr=log)
-            self.event("start", pid=self.child.pid)
+            self.event("start", pid=self.child.pid, binary=self.binary)
             threading.Thread(target=self.watch, args=(self.child,), daemon=True).start()
             return 200, f"started {self.child.pid}"
 
@@ -88,10 +92,11 @@ def main():
     parser.add_argument("--log", required=True)
     parser.add_argument("--events", required=True)
     parser.add_argument("--data")
+    parser.add_argument("--later")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    node = Node(command, args.log, args.events)
+    node = Node(command, args.log, args.events, args.later)
     allowed = set(args.allow.split(","))
 
     class Handler(http.server.BaseHTTPRequestHandler):

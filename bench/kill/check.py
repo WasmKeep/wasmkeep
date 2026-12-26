@@ -312,6 +312,14 @@ def judge(run, wanted_kills):
     for name in ("writes_acked", "plain_writes_acked", "failover_actors", "alarms_fired", "takeover_reads_ok"):
         verdict.valid(name, numbers.get(name, 0) > 0, str(numbers.get(name)))
 
+    if (run / "upgrade.log").exists():
+        # The nodes began with an earlier version and came back as another one by one.
+        told = (run / "upgrade.log").read_text(encoding="utf-8").splitlines()
+        ran = {n: [e.get("binary") for e in es if e["event"] == "start"] for n, es in events.items()}
+        rolled = all(len(b) > 1 and b[0] != b[1] and len(set(b[1:])) == 1 for b in ran.values())
+        verdict.gate("upgraded and finalized under load", told[-1:] == ["upgraded"], told[-1] if told else "nothing said")
+        verdict.valid("each node began with the version before", rolled, "yes" if rolled else str(ran))
+
     judge_restores(verdict, run)
     owners = [json.loads(line) for line in open(run / "owners.jsonl", encoding="utf-8")]
     for class_ in (*LEDGERS, "room"):
