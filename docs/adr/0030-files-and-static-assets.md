@@ -840,7 +840,8 @@ once a minute and, for each record:
   - *An actor removed since* (no ownership record, and no history) is judged
     deleted. Nothing of an earlier hold can land a day after the record's
     last write, and the next actor at the address draws an incarnation of
-    its own (`blob_sweep::begins`, 0.17.6). Not covered: a node before
+    its own (`blob_sweep::begins`, 0.17.6). No hold is taken for it, so the
+    node's lease is checked after both reads. Not covered: a node before
     0.17.6 that creates the actor again at `0` between this read and the
     removal of the files of `0`.
   - *An app without the recorded head*: an idle actor is taken if files are
@@ -854,6 +855,9 @@ once a minute and, for each record:
     `outcome="aged_out"` counts it once. Such is an actor made again at the
     address that another node holds all along, or whose class is no longer
     deployed. With no file there, it is dropped without a word.
+
+  A removal the bucket refused is tried again after half an hour too. An
+  idle actor taken for it waited that long already, for its last hold.
 
   A node before 0.19.3 that collects during an upgrade still drops at 25 hours.
 

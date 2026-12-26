@@ -262,9 +262,11 @@ bucket is the backstop:
   check was given up, most of which left no file. From 0.19.3 the check is made
   in each of these cases, and given up only when no file is there; the counter
   and one line in the log, with the folder, say when files wait for more than
-  25 hours. What an earlier version left is not found again: a folder
+  25 hours. What an earlier version left is not found again (a folder
   `blobs/<epoch>/<class>/<id>/` of the app is that of the actor whose name has
-  the SHA-256 `<id>`, and holds only leftovers if there is no such actor. An
+  the SHA-256 `<id>`): do not delete it by hand, since an actor made again at
+  the same name keeps its files there too. The lifecycle rule above is the way
+  to remove it. An
   [in-place restore](deploy/backup-and-restore.md#restore-an-online-archive)
   of a fresh backup brings back only the files of actors that exist.
 - **Incomplete multipart uploads**: streamed writes larger than 16 MiB
