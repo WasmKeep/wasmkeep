@@ -78,6 +78,8 @@ REVIEWED_PATHS = {
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
     # Addresses of pages that went, redirected by the site.
     "docs/book.toml": {"/dogfood.html", *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 15))},
+    "docs/adr/0029-a-database-client-as-an-sdk-pattern.md": {"/wasmkeep-db/v1/migrate"},
+    "docs/designing-for-hot-actors.md": {"/stats"},
     "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
     "bench/compare/src/main.rs": {"/actor/counter/{name}", "/counter/{name}", "/work"},
     "bench/compare/src/cluster.rs": {
