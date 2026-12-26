@@ -7629,6 +7629,45 @@ fn a_peer_is_known_to_live_by_its_second_heartbeat() {
     }
 }
 
+/// ADR 0051: a node says that it serves the app by a line. What it saw counts at once; that
+/// it serves only once it was seen to live, and not while it says that it refuses.
+#[tokio::test]
+async fn a_peer_vouches_for_a_line_once_it_is_known_to_live() {
+    use wasmkeep_cluster::sealed_state::{SealedState, Seen};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::over_one_client("b", "http://b", store);
+    config.version = Some("0.20.0".into());
+    let b = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut state = SealedState {
+        keys: vec![0],
+        seen: Some(Seen {
+            number: 0,
+            oldest: 0,
+            used: "unused".into(),
+        }),
+        ..SealedState::default()
+    };
+    let said = |state: &SealedState, renewed| {
+        let info = NodeInfo {
+            sealed_state: Some(state.clone()),
+            written_at_ms: now_ms(),
+            ..node_info("a")
+        };
+        let mut peer = Peer::of(&info, 10_000).unwrap();
+        peer.renewed = renewed;
+        b.peers.write().unwrap().insert("a".into(), peer);
+        let said = b.seen_by_peers();
+        (said.seen.len(), said.serving.len())
+    };
+    assert_eq!(said(&state, false), (1, 0));
+    assert_eq!(said(&state, true), (1, 1));
+    state.unread = Some("denied".into());
+    assert_eq!(said(&state, true), (1, 0));
+    state.unread = None;
+    state.refused = Some("half-way".into());
+    assert_eq!(said(&state, true), (1, 0));
+}
+
 /// ADR 0040, section 14: a peer's settle time counts from when this node
 /// first saw it `serving`, across refreshes of the same process; another
 /// state, or a new process, starts it again.
