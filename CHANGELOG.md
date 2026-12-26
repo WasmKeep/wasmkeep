@@ -7,6 +7,7 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 ## Unreleased
 
 - **A test kit:** your app on a real node that dies at the write you choose, in your own test runner, from Rust, TypeScript, Python, Go, C and Zig. `every_death` tries each write.
+- **An easier start:** a build that fails for want of a tool says which, and what to type; `install.sh` puts a release's binary on Linux in place, or with `--server` a node with its user and unit.
 
 [Full notes](docs/changelog/unreleased.md)
 
