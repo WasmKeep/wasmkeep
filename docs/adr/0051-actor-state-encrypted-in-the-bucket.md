@@ -704,20 +704,32 @@ hand; what is stored has what that needs (section 2).
    [section 9](#9-the-gate-and-mixed-versions)). Run while a live node does not yet
    follow the last rotation, the command draws nothing and waits for that one.
 2. Nodes seal new objects under `n+1` once they have read `current`. The
-   command waits until **every node lease of the app** says that its node
-   seals under `n+1` or later (section 9), live or not, but one that was
-   released; then it records **T**: that moment plus `LATE_WRITES` (40 s).
-   A node that is paused or cut off is not live, and may still go on with an
-   upload when it wakes, since its HTTP client looks at no lease. Its lease
-   object keeps the last thing it said, and is not removed before it is a day
-   old (ADR 0020). The command names such a node: it comes back and says so, or
-   the operator who knows that it is gone forgets it, or its lease is removed.
-   **Not covered:** a process that is paused while another takes its node id,
-   whose lease object replaces the first. T only
-   orders the pass; it proves nothing about what is in the bucket. A witness
-   may hold bytes sealed under `n` for as long as its tenure is unresolved,
-   and that holds nothing up: whoever takes the actor over seals them again
-   (section 5).
+   command waits until every live node says that it does. **When nothing older can
+   come from any node any more** is a rule of its own, which the pass of step 3 asks
+   before it begins and `--finish` before it reads (`sealed_state::Quiet`). Every
+   node lease of the app must, for **two minutes**, say `seals` at `n+1` or later
+   (section 9); or be released; or have ended without a word: fenced, or not written
+   again for longer than it lasts. The times are the bucket's own, on the lease
+   objects, and for "now" the latest that the bucket has shown. Two minutes are
+   longer than a bucket, or a gateway before it, keeps a connection on which nothing
+   comes.
+
+   What it stands on: every request of an actor's history is made in one place, which
+   asks the node's lease each time the request goes on, also in a process that was
+   frozen meanwhile. A node that comes back reads `current` in its new epoch before it
+   writes. So a crashed node costs two minutes, not the day for which its lease object
+   stays. The staged and copied objects of `actor restore` and `backup restore` come
+   from a command without a lease: step 4 looks for those by themselves.
+
+   **Not covered: a machine whose clock stood still**, a virtual machine that its host
+   paused. By its own clock its lease is valid for a few seconds after it wakes, and one
+   small upload can land before its next lease write is refused; a fence does not
+   prevent it. `--finish` names the nodes that it counted as ended without a word, and
+   says to run `cluster verify` a day later.
+
+   It proves nothing about what is in the bucket. A witness, or an owner that kept a
+   copy, may hold bytes sealed under `n`, and that holds nothing up: whoever takes the
+   actor over seals them again (section 5).
 3. **Re-sealing.** A pass on the collecting node, bounded per pass as
    idle expiry is, picks actors by **what their objects need**, not by
    snapshot age: it lists the actor's prefix and reads the first 32 bytes
