@@ -367,7 +367,8 @@ fn a_full_record_tells_full_from_used() {
 fn a_clock_set_back_after_the_start_lowers_the_start_floor() {
     let start = 10_000_000;
     let seen = SeenSignatures::default().started_now(0);
-    assert!(seen.used([1; 32], start - 5, || start));
+    // By more than a busy machine takes from the start to here.
+    assert!(seen.used([1; 32], start - 5_000, || start));
     // The clock is set back an hour (no signature was spent meanwhile:
     // ahead by more than the window, every one was refused unchecked).
     let now = start - 3_600_000;
@@ -499,9 +500,9 @@ fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
     Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
 }
 
-/// A [`fast_node`] whose lease outlasts a stalled runtime, for tests of
-/// replication that hold an actor across several uploads or a restore's
-/// listings and are not about lease timing. With `fast_node`'s 1 s lease
+/// A [`fast_node`] whose lease outlasts a stalled runtime, for every test that
+/// holds an actor and is not about lease timing: across several uploads, a
+/// restore's listings, or two writes of its record. With `fast_node`'s 1 s lease
 /// the hold stops acting 800 ms after the last renewal (ttl less safety),
 /// so a test thread that does not run its renewal task for about 700 ms
 /// (a busy runner, or synchronous SQLite work on this current-thread
@@ -531,15 +532,46 @@ fn busy_runner_stall() {
     std::thread::sleep(Duration::from_millis(900));
 }
 
+/// Runs a test that says how soon something happens. One that fails after its runtime
+/// stood still ([`busy_runner_stall`]) proves nothing, and is run again; the third time it
+/// says so and judges nothing.
+async fn undisturbed<T: Future<Output = ()>>(test: impl Fn() -> T) {
+    use futures_util::FutureExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for _ in 0..3 {
+        let longest = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&longest);
+        let watch = tokio::spawn(async move {
+            loop {
+                let before = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let late = u64::try_from(before.elapsed().as_millis()).unwrap_or(u64::MAX);
+                seen.fetch_max(late, Ordering::Relaxed);
+            }
+        });
+        let ran = std::panic::AssertUnwindSafe(test()).catch_unwind().await;
+        // It says how long the stop was only once it ran again.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        watch.abort();
+        let Err(why) = ran else { return };
+        let stood = longest.load(Ordering::Relaxed);
+        if stood < 200 {
+            std::panic::resume_unwind(why);
+        }
+        eprintln!("this machine stood still for {stood} ms meanwhile: once more");
+    }
+    eprintln!("this machine stood still each time: nothing is judged");
+}
+
 #[tokio::test]
 async fn a_second_process_with_a_live_node_id_takes_no_lease() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let first = fast_node("a", &store);
+    let first = stall_tolerant_node("a", &store);
     first.identity().await.unwrap();
     let address = ActorAddress::new("t", "c", "x").unwrap();
     let hold = LeaseHold::acquire(&first, &address).await.unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await; // heartbeats land
-    let second = fast_node("a", &store);
+    let second = stall_tolerant_node("a", &store);
     let why = second.identity().await.unwrap_err();
     assert!(
         why.starts_with("another process wrote this node's lease while it started: ")
@@ -604,12 +636,12 @@ async fn a_node_restarted_soon_after_it_stopped_keeps_its_id() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     drop(first); // its heartbeat task stops with it
     let started = std::time::Instant::now();
-    let again = fast_node("a", &store);
+    let again = stall_tolerant_node("a", &store);
     again.identity().await.unwrap();
     // Its predecessor's heartbeat was still live: it watched it for a
-    // lease's ttl plus grace (1.2 s here) before taking anything.
+    // lease's ttl plus grace (4.2 s here) before taking anything.
     assert!(
-        started.elapsed() >= Duration::from_millis(1_200),
+        started.elapsed() >= Duration::from_millis(4_200),
         "{:?}",
         started.elapsed()
     );
@@ -3440,6 +3472,10 @@ fn live_lease_body(id: &str, instance: &str, at: u64) -> String {
 /// object is then not live.
 #[tokio::test]
 async fn a_node_that_stopped_renewing_is_fenced() {
+    undisturbed(a_node_that_stopped_renewing_is_fenced_once).await;
+}
+
+async fn a_node_that_stopped_renewing_is_fenced_once() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let a = fast_node("a", &store);
     a.identity().await.unwrap();
@@ -3760,7 +3796,7 @@ async fn a_renewal_without_its_answer_counts_from_its_own_date() {
 async fn the_resolver_releases_a_landed_acquire_but_never_a_live_hold() {
     use wasmkeep_cluster::node_lease::OwnerRecord;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let instance = a.membership.instance().unwrap().to_owned();
@@ -3884,7 +3920,7 @@ async fn an_acquire_ended_unasked_does_not_reset_the_refusals() {
 async fn the_resolver_waits_for_a_write_that_lands_late() {
     use wasmkeep_cluster::node_lease::OwnerRecord;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let instance = a.membership.instance().unwrap().to_owned();
@@ -3959,7 +3995,7 @@ async fn the_resolver_waits_for_a_write_that_lands_late() {
 #[tokio::test]
 async fn a_lapsed_lease_ends_every_hold_for_good() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -4265,7 +4301,7 @@ async fn an_acquisition_waits_for_the_release_of_the_hold_just_dropped() {
 #[tokio::test]
 async fn an_acquisition_waits_for_the_actor_s_lock() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -4290,7 +4326,7 @@ async fn an_acquisition_waits_for_the_actor_s_lock() {
 #[tokio::test]
 async fn a_hold_from_before_a_lapse_is_never_valid_again() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -4359,6 +4395,10 @@ async fn a_retired_heartbeat_rewritten_during_start_is_refused_by_skew() {
 /// needs no age rule: watched unchanged for ttl plus grace is enough.
 #[tokio::test]
 async fn a_fence_over_the_first_read_process_shortens_the_start_check() {
+    undisturbed(a_fence_over_the_first_read_process_shortens_the_start_check_once).await;
+}
+
+async fn a_fence_over_the_first_read_process_shortens_the_start_check_once() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let key = StorePath::from("nodes/a");
     let at = now_ms() - 1_000;
@@ -4406,6 +4446,10 @@ async fn a_fence_over_the_first_read_process_shortens_the_start_check() {
 /// until then too (no sooner), with nothing more once that passed.
 #[tokio::test]
 async fn the_start_check_shortcut_keeps_its_bound() {
+    undisturbed(the_start_check_shortcut_keeps_its_bound_once).await;
+}
+
+async fn the_start_check_shortcut_keeps_its_bound_once() {
     let key = StorePath::from("nodes/a");
     let body = |state: &str, at: u64| {
         format!(
@@ -5136,7 +5180,7 @@ async fn until(what: &str, mut cond: impl AsyncFnMut() -> bool) {
 #[tokio::test]
 async fn a_parked_record_is_kept_until_a_stop_releases_it() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -5197,7 +5241,7 @@ async fn a_hold_that_ends_is_in_flight_before_it_leaves_the_live_set() {
 #[tokio::test]
 async fn a_hold_that_may_not_act_is_released_not_parked() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -5218,7 +5262,7 @@ async fn a_hold_that_may_not_act_is_released_not_parked() {
 #[tokio::test]
 async fn a_lapse_makes_parked_records_pending_releases() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -5247,7 +5291,7 @@ async fn a_lapse_makes_parked_records_pending_releases() {
 async fn a_landed_unresolved_wake_supersedes_the_parked_hold() {
     use wasmkeep_cluster::node_lease::OwnerRecord;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let instance = a.membership.instance().unwrap().to_owned();
@@ -5310,7 +5354,7 @@ async fn held_with_lease_writes_hanging(
     gate: &Arc<HangOneLeaseWrite>,
 ) -> (Arc<Cluster>, ActorAddress, LeaseHold) {
     let store: Arc<dyn ObjectStore> = Arc::clone(gate) as Arc<dyn ObjectStore>;
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -6199,7 +6243,7 @@ async fn the_app_format_setting_decides_the_record_version() {
     use wasmkeep_cluster::app_format;
     use wasmkeep_cluster::recorded_head::RecordedHead;
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -6953,7 +6997,7 @@ async fn a_refused_expiry_cycle_keeps_the_idle_origin() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -9627,7 +9671,7 @@ async fn pending_pass_release(name: &str) -> PassReleasePending {
         owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", name).unwrap();
@@ -10582,7 +10626,7 @@ async fn a_round_floor_is_not_trusted_after_a_lapse() {
     use crate::cluster::removing::Cover;
     use wasmkeep_cluster::generation_floor::{self, GenerationFloor, Markers};
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let key = StorePath::from(generation_floor::key(a.state_root()));

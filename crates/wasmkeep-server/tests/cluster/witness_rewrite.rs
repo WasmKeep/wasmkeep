@@ -423,23 +423,19 @@ async fn a_collected_head_does_not_stand_for_the_witnesss_tail() {
         return;
     }
     let (t, witness, other, n) = owned_by_a_past_its_recorded_head().await;
+    keep_from_taking(&t, other);
     t.flaky[0].hold_wal_puts.send_replace(true);
     for more in 1..=3 {
         write_on_a(&t, n + more).await;
     }
-    t.kill("a");
-    t.kill(witness);
+    stand_still();
+    kill_both(&t, witness, other).await;
     // It is acquired, and waits for the store that its record names.
     let started = std::time::Instant::now();
     let mut waited = 0;
     while waited < 3 {
         let r = poll_get(t.node(other).addr, PATH).await;
-        // `a` may still serve until its lease runs out; never the taker.
-        assert!(
-            !(r.status == 200 && r.node.as_deref() == Some(other)),
-            "served without its witness: {}",
-            r.body
-        );
+        assert_ne!(r.status, 200, "served without its witness: {}", r.body);
         let rec = record(&t.shared).await.unwrap();
         if r.status == 503 && rec.holder.is_none() && rec.generation >= 2 + waited {
             let tail = rec.tail().map(|t| t.node.as_str().to_owned());
