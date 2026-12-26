@@ -339,8 +339,7 @@ pub(crate) fn past_the_clock(db: &mut dyn Db, now: u64) -> Result<(), crate::sha
     if db.query(q, &[]).map_err(sql)?.is_empty() {
         return Ok(());
     }
-    // In microseconds: it has given fewer than a million a second since the last time.
-    at_least(db, now.saturating_mul(1_000))
+    at_least(db, crate::life::clock(now))
 }
 fn at_least(db: &mut dyn Db, version: u64) -> Result<(), crate::shard::Error> {
     db.exec(

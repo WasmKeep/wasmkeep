@@ -86,6 +86,8 @@ pub mod http;
 mod json;
 #[cfg(feature = "actor")]
 pub mod kv;
+#[cfg(feature = "actor")]
+pub(crate) mod life;
 pub mod mysql;
 pub mod nats;
 pub mod pg;
